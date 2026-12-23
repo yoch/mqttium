@@ -23,11 +23,11 @@ use mqttiumd_contract::will::WillSpec;
 type Open<'a, S> = &'a dyn Fn(&DurableState) -> S;
 
 /// The operation of every command, after which comes that of the Will.
-const SEQUENCE: u64 = 1;
+pub const SEQUENCE: u64 = 1;
 
 /// As many sessions as targets, one of which left the Will that is published,
 /// and a clock for the messages that expire.
-fn world() -> World<MemoryStore> {
+pub fn world() -> World<MemoryStore> {
     let recipients = 4 * MIN_WIDE_TARGETS as u64;
     let limits = Limits {
         stored_bytes: 4 * recipients * RECIPIENT_BYTES,

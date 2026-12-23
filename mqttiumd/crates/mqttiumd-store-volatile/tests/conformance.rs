@@ -14,7 +14,7 @@ use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
-use mqttiumd_lab::store::{replay_conformance, retained_conformance};
+use mqttiumd_lab::store::{replay_conformance, retained_conformance, wide_conformance};
 use mqttiumd_store_api::{
     AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, RunLimits,
 };
@@ -55,8 +55,8 @@ fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
 }
 
-#[test]
-fn an_image_with_a_wide_receipt_is_damaged() {
+/// Runs a case of a store opened on an image that holds a given state.
+fn from_an_image(case: fn(&dyn Fn(&DurableState) -> VolatileHandle)) {
     let dir = temp_dir("kinds");
     let open = |state: &DurableState| {
         let next = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -68,13 +68,23 @@ fn an_image_with_a_wide_receipt_is_damaged() {
         VolatileHandle::open_or_create(&path, incarnation, limits, None, true)
             .expect("the image opens")
     };
-    conformance::a_receipt_of_an_unknown_kind_is_damage(&open, conformance::wide);
+    case(&open);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn wide_commands_leave_no_trace() {
-    conformance::unknown_kinds_leave_no_trace(&VolatileStore::create, conformance::wide);
+fn a_receipt_with_the_targets_of_a_wide_publication_is_damage() {
+    from_an_image(|open| {
+        conformance::a_receipt_of_an_unknown_kind_is_damage(open, conformance::wide);
+    });
+}
+
+#[test]
+fn wide_publications_are_those_of_the_reference() {
+    from_an_image(|open| wide_conformance::a_wide_publication_goes_to_every_target(open));
+    from_an_image(|open| wide_conformance::a_damaged_receipt_of_a_wide_publication_is_seen(open));
+    let open = |state: &DurableState| VolatileStore::reopen(state.clone());
+    wide_conformance::a_refused_wide_publication_reaches_nobody(&open);
 }
 
 /// A store that serves large replays in pages.

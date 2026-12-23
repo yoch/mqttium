@@ -4626,6 +4626,7 @@ mod tests {
     use mqttiumd_lab::store::conformance::{World, operation_id, publication_id, wide};
     use mqttiumd_lab::store::replay_conformance;
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
+    use mqttiumd_lab::store::wide_conformance;
     use mqttiumd_store_api::DurableState;
     use mqttiumd_store_sqlite::{OpenError, StoredState};
 
@@ -4926,22 +4927,27 @@ mod tests {
         ));
     }
 
-    /// A record of a kind the format of the log does not have is damage, not a
-    /// command the store refuses.
+    /// A wide publication comes back from its record as it was, its targets
+    /// included; a refused one is refused again.
     #[test]
-    fn a_record_of_a_wide_kind_is_damage() {
-        let mut world = World::with_limits(&VolatileStore::create, limits());
-        let commands = wide(&world, 1);
-        let served = world.admission(1, 7, b"payload", &[]);
-        let mut recovered = |command: &Command| {
+    fn a_wide_publication_comes_back_from_its_record() {
+        let world = wide_conformance::world();
+        let state = world.store.snapshot().unwrap();
+        // With one target less at most, each is refused.
+        let mut narrow = state.clone();
+        narrow.limits.max_targets_per_admission -= 1;
+        for command in wide(&world, wide_conformance::SEQUENCE) {
             let mut body = 1u16.to_be_bytes().to_vec();
-            encode_command_record(&mut body, command);
-            replay_frame_body(&body, &mut world.store)
-        };
-        for command in &commands {
-            assert!(matches!(recovered(command), Err(OpenError::Corrupt)));
+            encode_command_record(&mut body, &command);
+            for (state, admitted) in [(&state, true), (&narrow, false)] {
+                let mut store = VolatileStore::reopen(state.clone());
+                let applied = store.apply(&command);
+                assert_eq!((applied.wrote(), applied.committed_now()), (true, admitted));
+                let mut recovered = VolatileStore::reopen(state.clone());
+                replay_frame_body(&body, &mut recovered).unwrap();
+                assert_eq!(recovered.snapshot(), store.snapshot());
+            }
         }
-        assert!(recovered(&served).is_ok());
     }
 
     /// The comparison of two tags: equal only when every byte is, whichever

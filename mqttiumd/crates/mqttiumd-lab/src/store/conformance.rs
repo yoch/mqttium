@@ -24,7 +24,7 @@ use mqttiumd_contract::ids::{
     LogicalOwnerId, OperationId, OperationSeq, PayloadId, PayloadSeq, PublicationId,
     PublicationSeq, RequestId, RequestSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
-use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
+use mqttiumd_contract::message_expiry::MessageExpiry;
 use mqttiumd_contract::outcome::{
     CommitFacts, EpochOpened, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreReply,
     StoreViolation,
@@ -4850,28 +4850,6 @@ pub fn wide_from<S>(world: &World<S>, sequence: u64, first: SessionId) -> Vec<Co
         payload: command.payload.clone(),
     })
     .into()
-}
-
-/// A store whose format does not have a kind writes nothing of a command of
-/// that kind, no receipt either: it could not read the recipe back.
-pub fn unknown_kinds_leave_no_trace<S: DurableStore>(
-    make: &dyn Fn(StoreIncarnation, Limits) -> S,
-    unknown: fn(&World<S>, u64) -> Vec<Command>,
-) {
-    let mut world = World::new(make);
-    let before = world.store.snapshot().expect("healthy durable snapshot");
-    for command in unknown(&world, 1) {
-        let applied = world.store.apply(&command);
-        assert_eq!(
-            outcome(applied.reply()),
-            StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
-        );
-        assert!(!applied.wrote());
-    }
-    assert_eq!(
-        world.store.snapshot().expect("healthy durable snapshot"),
-        before
-    );
 }
 
 /// A receipt whose recipe is of a kind the format of the store does not have

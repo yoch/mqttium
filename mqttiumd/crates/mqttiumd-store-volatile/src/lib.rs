@@ -24,13 +24,13 @@ mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mqttiumd_contract::admission::{Admission, WillMessage};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, DeliveryCause,
-    EpochLedger, EpochPhase, FinishDelivery, InlineClaim, LedgerOpening, OpenEpoch, Recipe,
-    ReleaseInbound,
+    ChangeSubscriptions, ClaimDelivery, Command, ConsumeDelivery, DeliveryCause, EpochLedger,
+    EpochPhase, FinishDelivery, FrozenRecipe, LedgerOpening, OpenEpoch, Recipe, ReleaseInbound,
 };
 use mqttiumd_contract::effects::InboundPhase;
 use mqttiumd_contract::flat_map::shared::ScopedSharedMap;
@@ -41,7 +41,7 @@ use mqttiumd_contract::ids::{
     StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{
-    ExpireDelivery, ExpiringAdmission, ExpiryState, MarkDeliveryStarted, MessageExpiry, MessageTime,
+    ExpireDelivery, ExpiryState, MarkDeliveryStarted, MessageExpiry, MessageTime,
 };
 use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::outcome::{
@@ -55,14 +55,13 @@ use mqttiumd_contract::receipts::{
     ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::replay_page::InlineBounds;
-use mqttiumd_contract::retained::RetainMask;
 use mqttiumd_contract::retained_trie::RetainedTrie;
 use mqttiumd_contract::scoped_map::ScopedKey;
 use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
-use mqttiumd_contract::will::{WillIntent, WillPublication, WillState};
+use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
     DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
@@ -231,73 +230,6 @@ impl InlineLive {
             target_revision: self.target_revision,
             packet_id: self.packet_id,
             claim: self.operation,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Admission<'a> {
-    expiry: Option<MessageExpiry>,
-    properties: Option<&'a std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
-    operation: OperationId,
-    request: Option<mqttiumd_contract::ids::RequestId>,
-    /// A Will's frozen ClientID and owner; None for a client's PUBLISH.
-    will_source: Option<(&'a [u8], Option<&'a SharedBytes>)>,
-    publication: PublicationId,
-    source_session: SessionId,
-    source_revision: Revision,
-    inbound: Option<(InboundPacketId, mqttiumd_contract::ids::ExchangeId)>,
-    route_revision: Revision,
-    qos: Qos,
-    retain: bool,
-    topic: &'a SharedBytes,
-    payload: mqttiumd_contract::command::PayloadRef,
-    costs: mqttiumd_contract::command::Costs,
-    targets: &'a [mqttiumd_contract::command::Target],
-}
-
-impl<'a> From<&'a AdmitPublication> for Admission<'a> {
-    fn from(a: &'a AdmitPublication) -> Self {
-        Self {
-            expiry: None,
-            properties: None,
-            operation: a.operation,
-            request: Some(a.request),
-            will_source: None,
-            publication: a.publication,
-            source_session: a.source.session,
-            source_revision: a.source.session_revision,
-            inbound: Some((a.source.packet_id, a.source.exchange)),
-            route_revision: a.route_revision,
-            qos: a.qos,
-            retain: a.retain,
-            topic: &a.topic,
-            payload: a.payload,
-            costs: a.costs,
-            targets: a.targets.as_slice(),
-        }
-    }
-}
-
-impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
-    fn from(a: &'a mqttiumd_contract::retained::RetainedQos0) -> Self {
-        Self {
-            expiry: None,
-            properties: None,
-            operation: a.operation,
-            request: Some(a.request),
-            will_source: None,
-            publication: a.publication,
-            source_session: a.session,
-            source_revision: a.session_revision,
-            inbound: None,
-            route_revision: a.route_revision,
-            qos: Qos::AtMostOnce,
-            retain: true,
-            topic: &a.topic,
-            payload: a.payload,
-            costs: a.costs,
-            targets: a.targets.as_slice(),
         }
     }
 }
@@ -794,6 +726,8 @@ impl VolatileStore {
                 | Recipe::RetainedPublication(_)
                 | Recipe::RetainedQos0(_)
                 | Recipe::ExpiringPublication(_)
+                | Recipe::WideAdmit(_)
+                | Recipe::WideRetainedQos0(_)
                 | Recipe::FinishDelivery(_)
                 | Recipe::ReleaseInbound(_)
                 | Recipe::ChangeSubscriptions(_)
@@ -1323,7 +1257,6 @@ impl VolatileStore {
                     || !matches!(self.will_receipt_capacity(&command.recipe), Ok(true))
                     || self.charged(self.accounts, Accounts::RECEIPT).is_err()
                     || self.revision.checked_add(1).is_none()
-                    || recipe.is_wide()
             }
         }
     }
@@ -1378,10 +1311,7 @@ impl VolatileStore {
     }
 
     #[inline]
-    fn will_receipt_capacity(
-        &self,
-        frozen: &mqttiumd_contract::command::FrozenRecipe,
-    ) -> Result<bool, ReadError> {
+    fn will_receipt_capacity(&self, frozen: &FrozenRecipe) -> Result<bool, ReadError> {
         let opening = tables::is_open_will(frozen.get()).then(|| frozen.canonical_len());
         self.open_receipts.has_room(opening)
     }
@@ -1520,9 +1450,8 @@ impl VolatileStore {
 
     fn commit_rejection(
         &mut self,
-        recipe: &Recipe,
         operation: OperationId,
-        stored_recipe: VRecipe,
+        frozen: FrozenRecipe,
         reason: RejectReason,
     ) -> Applied {
         // Without a receipt slot nothing certain is said, whatever the
@@ -1535,14 +1464,14 @@ impl VolatileStore {
             Err(cause) => return Applied::unknown(cause),
         };
         // A refused replay burns the identities it reserved, as a served one.
-        let witness_bounds = witness::bounds(recipe)
+        let witness_bounds = witness::bounds(frozen.get())
             .ok()
             .flatten()
             .filter(|bounds| bounds.payload.is_none());
         self.accounts = next_accounts;
         self.record_operation(
             operation,
-            stored_recipe,
+            VRecipe::of(frozen),
             Decision::Rejected(reason),
             witness_bounds,
         );
@@ -1883,23 +1812,13 @@ impl VolatileStore {
         }
     }
 
+    /// Executes a publication, which takes the place of the Will `remove_will`
+    /// if it is the message of one.
     fn exec_publication(
         &mut self,
         admit: Admission<'_>,
-        retained_mask: Option<&RetainMask>,
         payload: &mut Option<SharedBytes>,
         remove_will: Option<OperationId>,
-    ) -> Step<CommitFacts> {
-        self.exec_publication_with_claim(admit, retained_mask, payload, remove_will, &[])
-    }
-
-    fn exec_publication_with_claim(
-        &mut self,
-        admit: Admission<'_>,
-        retained_mask: Option<&RetainMask>,
-        payload: &mut Option<SharedBytes>,
-        remove_will: Option<OperationId>,
-        inline_claims: &[InlineClaim],
     ) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         let operation = admit.operation;
@@ -1937,7 +1856,9 @@ impl VolatileStore {
         } else {
             false
         };
-        let targets = admit.targets;
+        let (targets, inline_claims) = (admit.targets, admit.claims);
+        // Those a claim may come with, and that name their delivery.
+        let listed = targets.listed();
         if targets.len() > self.limits.max_targets_per_admission
             || (admit.will_source.is_none() && admit.topic.len() > self.limits.max_topic_bytes)
             || admit.route_revision != self.route_revision
@@ -1961,7 +1882,7 @@ impl VolatileStore {
         // An inbound QoS 2 exchange: a Will at QoS 2 has none.
         let exactly_once = admit.qos == Qos::ExactlyOnce && admit.will_source.is_none();
         let raw_ref_count = u64::try_from(targets.len()).map_err(|_| failed)?
-            + u64::from(retained_mask.is_some() && length > 0);
+            + u64::from(admit.retained && length > 0);
         if admit.costs.payload_bytes != admit.payload.length
             || admit.costs.references.get() != raw_ref_count
             || admit.costs.exchange_slots.get() != u64::from(exactly_once)
@@ -1983,7 +1904,7 @@ impl VolatileStore {
         // non-fresh retry leaves the other rows inline.
         if !self.inline_live.is_empty()
             && (!strictly_fresh
-                || targets
+                || listed
                     .iter()
                     .any(|target| target.delivery.publication != admit.publication))
         {
@@ -1991,7 +1912,7 @@ impl VolatileStore {
             self.spill_inline_where(|publication, row| {
                 publication == own
                     || row.payload_id == payload
-                    || targets
+                    || listed
                         .iter()
                         .any(|target| target.delivery.publication == publication)
             });
@@ -2017,7 +1938,7 @@ impl VolatileStore {
             admit.topic.as_slice(),
             admit.properties.map(std::sync::Arc::as_ref),
         );
-        if retained_mask.is_some() {
+        if admit.retained {
             if !self.validated {
                 read::validate_retained(self, ReadBudget::complete()).map_err(|_| failed)?;
             }
@@ -2052,7 +1973,7 @@ impl VolatileStore {
             }
         }
         // Target preflight.
-        for target in targets {
+        for (target, _) in targets.iter(admit.publication) {
             self.active_session(target.session, target.session_revision)
                 .map_err(CommitErr::Refused)?;
             if !expired
@@ -2062,18 +1983,18 @@ impl VolatileStore {
                 return Err(failed);
             }
         }
-        if !expired && targets.len() > 1 {
-            if targets.len() <= 8 {
-                for i in 0..targets.len() {
-                    for j in (i + 1)..targets.len() {
-                        if targets[i].delivery == targets[j].delivery {
+        if !expired && listed.len() > 1 {
+            if listed.len() <= 8 {
+                for i in 0..listed.len() {
+                    for j in (i + 1)..listed.len() {
+                        if listed[i].delivery == listed[j].delivery {
                             return Err(failed);
                         }
                     }
                 }
             } else {
                 let mut seen = BTreeSet::new();
-                for target in targets {
+                for target in listed {
                     if !seen.insert(target.delivery) {
                         return Err(failed);
                     }
@@ -2091,7 +2012,7 @@ impl VolatileStore {
                     return Err(failed);
                 }
                 prev_index = Some(claim.target_index);
-                let target = targets.get(usize::from(claim.target_index)).ok_or(failed)?;
+                let target = listed.get(usize::from(claim.target_index)).ok_or(failed)?;
                 if target.effective_qos == Qos::AtMostOnce
                     || (!(strictly_fresh && target.delivery.publication == admit.publication)
                         && self.outbound.contains_key(&target.delivery))
@@ -2103,7 +2024,7 @@ impl VolatileStore {
                 }
                 if inline_claims.len() <= 16
                     && inline_claims[..pos].iter().any(|earlier| {
-                        targets[usize::from(earlier.target_index)].session == target.session
+                        listed[usize::from(earlier.target_index)].session == target.session
                     })
                 {
                     return Err(failed);
@@ -2112,7 +2033,7 @@ impl VolatileStore {
             if inline_claims.len() > 16 {
                 let mut seen = BTreeSet::new();
                 for claim in inline_claims {
-                    if !seen.insert(targets[usize::from(claim.target_index)].session) {
+                    if !seen.insert(listed[usize::from(claim.target_index)].session) {
                         return Err(failed);
                     }
                 }
@@ -2153,7 +2074,7 @@ impl VolatileStore {
             .map_err(CommitErr::Refused)?;
         // The producer's owner is copied here, at the retained write only.
         let retained_producer: Option<(Vec<u8>, Option<Vec<u8>>)> =
-            if retained_mask.is_some() && length > 0 && !expired {
+            if admit.retained && length > 0 && !expired {
                 let (client, owner) = if let Some((client, owner)) = admit.will_source {
                     (client.to_vec(), owner.map(|o| o.as_slice().to_vec()))
                 } else {
@@ -2176,11 +2097,11 @@ impl VolatileStore {
         // The one-to-one QoS 1 inline claim is held as one row.
         let compact = strictly_fresh
             && !expired
-            && targets.len() == 1
+            && listed.len() == 1
             && inline_claims.len() == 1
             && admit.qos == Qos::AtLeastOnce
             && !admit.retain
-            && retained_mask.is_none()
+            && !admit.retained
             && admit.expiry.is_none()
             && admit.properties.is_none()
             && admit.will_source.is_none()
@@ -2189,16 +2110,16 @@ impl VolatileStore {
             && !release_old_retained
             && reference_count == 1
             && inline_claims[0].target_index == 0
-            && targets[0].delivery
+            && listed[0].delivery
                 == DeliveryId {
                     publication: admit.publication,
                     index: 0,
                 }
-            && targets[0].effective_qos == Qos::AtLeastOnce
-            && targets[0].cause == DeliveryCause::LiveExact;
+            && listed[0].effective_qos == Qos::AtLeastOnce
+            && listed[0].cause == DeliveryCause::LiveExact;
         if compact {
             // --- Infallible mutation phase (inline row) ---
-            let target = &targets[0];
+            let target = &listed[0];
             let packet_id = inline_claims[0].packet_id;
             self.note_identities(admit.publication, admit.payload.id);
             self.paths.compact += 1;
@@ -2273,15 +2194,16 @@ impl VolatileStore {
             );
         }
         if !expired {
-            for (target_index, target) in targets.iter().enumerate() {
+            let order_rev = self.commit_revision();
+            for (target, retain) in targets.iter(admit.publication) {
                 let obligation = ObligationRecord {
-                    retain: retained_mask.is_some_and(|mask| mask.is_set(target_index)),
+                    retain,
                     target: target.session,
                     target_revision: target.session_revision,
                     qos: target.effective_qos,
                     cause: target.cause,
                     phase: ObligationPhase::Pending,
-                    order_rev: self.commit_revision(),
+                    order_rev,
                 };
                 self.obligations.insert(target.delivery, obligation);
                 self.obligations_by_target
@@ -2296,7 +2218,7 @@ impl VolatileStore {
             }
         }
         for claim in inline_claims {
-            let target = &targets[usize::from(claim.target_index)];
+            let target = &listed[usize::from(claim.target_index)];
             self.outbound.insert(
                 target.delivery,
                 OutboundRecord {
@@ -2353,55 +2275,13 @@ impl VolatileStore {
 
     fn exec_will_publish(
         &mut self,
-        value: &WillPublication,
+        message: &WillMessage<'_>,
         payload: &mut Option<SharedBytes>,
     ) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        let intent = self.wills.get(value.will).ok_or(failed)?;
-        // A receiver gets the Will at most at the QoS its client asked for.
-        if intent.state != WillState::Pending
-            || value
-                .targets
-                .as_slice()
-                .iter()
-                .any(|target| target.effective_qos > intent.spec.qos)
-            || (value.live_retain.is_some() && !intent.spec.retain)
-            || (value.live_retain.is_none() && intent.spec.retain && !value.targets.is_empty())
-            || value.topic != intent.spec.topic
-            || payload.as_ref() != Some(&intent.spec.payload)
-            || value.payload.length.get() != intent.spec.payload.len() as u64
-        {
-            return Err(failed);
-        }
-        let source_session = intent.session;
-        let source_client = intent.client_id.clone();
-        let source_owner = intent.owner.clone();
-        let qos = intent.spec.qos;
-        // A refused retained Will writes no retained value.
-        let retain = value.live_retain.is_some();
-        self.exec_publication(
-            Admission {
-                expiry: None,
-                properties: None,
-                operation: value.operation,
-                request: None,
-                will_source: Some((source_client.as_slice(), source_owner.as_ref())),
-                publication: value.publication,
-                source_session,
-                source_revision: Revision::new(0),
-                inbound: None,
-                route_revision: value.route_revision,
-                qos,
-                retain,
-                topic: &value.topic,
-                payload: value.payload,
-                costs: value.costs,
-                targets: value.targets.as_slice(),
-            },
-            value.live_retain.as_ref(),
-            payload,
-            Some(value.will),
-        )
+        let intent = self.wills.get(message.will).ok_or(failed)?.clone();
+        let admit = message.admission(&intent, payload.as_ref()).ok_or(failed)?;
+        self.exec_publication(admit, payload, Some(message.will))
     }
 
     /// Whether `earlier`, executed first, may change what a retained replay
@@ -2426,10 +2306,10 @@ impl VolatileStore {
                     || self.sessions.get(&session).is_none()
                     || self.session_of(command) == Some(session)
             }
-            _ => match (earlier.replay_subscriptions(), earlier.admission()) {
+            _ => match (earlier.replay_subscriptions(), Admission::of(earlier)) {
                 (Some(replay), _) => replay.update.session == session,
-                (None, Some(admission)) => admission.retain,
-                // A retained QoS 0 value or a Will.
+                (None, Some(admission)) => admission.retained,
+                // A Will.
                 (None, None) => true,
             },
         }
@@ -3449,14 +3329,14 @@ impl VolatileStore {
 
     fn apply_owned_inner(
         &mut self,
-        frozen: mqttiumd_contract::command::FrozenRecipe,
+        frozen: FrozenRecipe,
         mut payload: Option<SharedBytes>,
         ruling: Ruling,
     ) -> Applied {
         let settled = Applied::settled;
         let operation = frozen.operation();
         // Single-pass recognition without touching canonical bytes on the live path.
-        if operation.incarnation() != self.ledger.incarnation() || frozen.get().is_wide() {
+        if operation.incarnation() != self.ledger.incarnation() {
             return settled(Settled::Rejected(RejectReason::PreconditionFailed));
         }
         if (operation.epoch() <= self.collected_through && operation.epoch().get() != 0)
@@ -3514,13 +3394,7 @@ impl VolatileStore {
             Err(error) => return Applied::unknown(UnknownCause::Read(error)),
         }
         if phase != EpochPhase::Open {
-            let recipe_clone = frozen.clone();
-            return self.commit_rejection(
-                recipe_clone.get(),
-                operation,
-                VRecipe::Frozen(frozen),
-                RejectReason::PreconditionFailed,
-            );
+            return self.commit_rejection(operation, frozen, RejectReason::PreconditionFailed);
         }
         if !self.inline_live.is_empty() && !Self::handles_inline_rows(frozen.get()) {
             match frozen.get() {
@@ -3531,13 +3405,7 @@ impl VolatileStore {
         match self.identity_was_used(frozen.get()) {
             Ok(false) => {}
             Ok(true) => {
-                let recipe_clone = frozen.clone();
-                return self.commit_rejection(
-                    recipe_clone.get(),
-                    operation,
-                    VRecipe::Frozen(frozen),
-                    RejectReason::PreconditionFailed,
-                );
+                return self.commit_rejection(operation, frozen, RejectReason::PreconditionFailed);
             }
             Err(error) => return Applied::unknown(UnknownCause::Read(error)),
         }
@@ -3545,109 +3413,22 @@ impl VolatileStore {
         let (result, witness_bounds) = {
             let recipe = frozen.get();
             let res = match recipe {
-                Recipe::AnnotatedPublication(annotated) => {
-                    let props = Some(&annotated.properties);
-                    match annotated.inner.as_ref() {
-                        Recipe::AdmitPublication(admit) => {
-                            let mut a = Admission::from(admit);
-                            a.properties = props;
-                            self.exec_publication(a, None, &mut payload, None)
-                        }
-                        Recipe::ClaimedPublication(claimed) => {
-                            let mut a = Admission::from(&claimed.admission);
-                            a.properties = props;
-                            self.exec_publication_with_claim(
-                                a,
-                                None,
-                                &mut payload,
-                                None,
-                                core::slice::from_ref(&claimed.claim),
-                            )
-                        }
-                        Recipe::MultiClaimedPublication(claimed) => {
-                            let mut a = Admission::from(&claimed.admission);
-                            a.properties = props;
-                            self.exec_publication_with_claim(
-                                a,
-                                None,
-                                &mut payload,
-                                None,
-                                claimed.claims.as_slice(),
-                            )
-                        }
-                        Recipe::RetainedPublication(value) => {
-                            let mut a = Admission::from(&value.admission);
-                            a.properties = props;
-                            self.exec_publication(
-                                a,
-                                Some(&value.retain_targets),
-                                &mut payload,
-                                None,
-                            )
-                        }
-                        Recipe::RetainedQos0(value) => {
-                            let mut a = Admission::from(value);
-                            a.properties = props;
-                            self.exec_publication(
-                                a,
-                                Some(&value.retain_targets),
-                                &mut payload,
-                                None,
-                            )
-                        }
-                        Recipe::ExpiringPublication(value) => {
-                            let (mut admit, mask) = match &value.admission {
-                                ExpiringAdmission::Qos12(v) => (
-                                    Admission::from(&v.admission),
-                                    v.admission.retain.then_some(&v.retain_targets),
-                                ),
-                                ExpiringAdmission::Qos0(v) => {
-                                    (Admission::from(v), Some(&v.retain_targets))
-                                }
-                                ExpiringAdmission::WideQos12(_)
-                                | ExpiringAdmission::WideQos0(_) => {
-                                    return settled(Settled::Rejected(
-                                        RejectReason::PreconditionFailed,
-                                    ));
-                                }
-                            };
-                            admit.expiry = Some(value.expiry);
-                            admit.properties = props;
-                            self.exec_publication(admit, mask, &mut payload, None)
-                        }
-                        _ => Err(CommitErr::Refused(RejectReason::PreconditionFailed)),
-                    }
+                Recipe::AnnotatedPublication(_)
+                | Recipe::ExpiringPublication(_)
+                | Recipe::AdmitPublication(_)
+                | Recipe::ClaimedPublication(_)
+                | Recipe::MultiClaimedPublication(_)
+                | Recipe::RetainedPublication(_)
+                | Recipe::RetainedQos0(_)
+                | Recipe::WideAdmit(_)
+                | Recipe::WideRetainedQos0(_) => match Admission::of(recipe) {
+                    Some(admit) => self.exec_publication(admit, &mut payload, None),
+                    None => Err(CommitErr::Refused(RejectReason::PreconditionFailed)),
+                },
+                Recipe::WillPublication(value) => {
+                    self.exec_will_publish(&value.into(), &mut payload)
                 }
-                Recipe::WillPublication(value) => self.exec_will_publish(value, &mut payload),
-                Recipe::AdmitPublication(admit) => {
-                    self.exec_publication(Admission::from(admit), None, &mut payload, None)
-                }
-                Recipe::ClaimedPublication(claimed) => self.exec_publication_with_claim(
-                    Admission::from(&claimed.admission),
-                    None,
-                    &mut payload,
-                    None,
-                    core::slice::from_ref(&claimed.claim),
-                ),
-                Recipe::MultiClaimedPublication(claimed) => self.exec_publication_with_claim(
-                    Admission::from(&claimed.admission),
-                    None,
-                    &mut payload,
-                    None,
-                    claimed.claims.as_slice(),
-                ),
-                Recipe::RetainedPublication(value) => self.exec_publication(
-                    Admission::from(&value.admission),
-                    Some(&value.retain_targets),
-                    &mut payload,
-                    None,
-                ),
-                Recipe::RetainedQos0(value) => self.exec_publication(
-                    Admission::from(value),
-                    Some(&value.retain_targets),
-                    &mut payload,
-                    None,
-                ),
+                Recipe::WideWill(value) => self.exec_will_publish(&value.into(), &mut payload),
                 Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => {
                     let ruled = match ruling {
                         Ruling::Subscribe(ruled) => Some(ruled),
@@ -3661,20 +3442,6 @@ impl VolatileStore {
                         _ => None,
                     };
                     self.exec_page(command, ruled)
-                }
-                Recipe::ExpiringPublication(value) => {
-                    let (mut admit, mask) = match &value.admission {
-                        ExpiringAdmission::Qos12(v) => (
-                            Admission::from(&v.admission),
-                            v.admission.retain.then_some(&v.retain_targets),
-                        ),
-                        ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
-                        ExpiringAdmission::WideQos12(_) | ExpiringAdmission::WideQos0(_) => {
-                            return settled(Settled::Rejected(RejectReason::PreconditionFailed));
-                        }
-                    };
-                    admit.expiry = Some(value.expiry);
-                    self.exec_publication(admit, mask, &mut payload, None)
                 }
                 Recipe::MarkDeliveryStarted(cmd) => self.exec_started(cmd),
                 Recipe::ExpireDelivery(cmd) => self.exec_expired(cmd),
@@ -3708,9 +3475,6 @@ impl VolatileStore {
                 Recipe::PreparePubrel(cmd) => self.exec_pubrel(cmd),
                 Recipe::ConsumeDelivery(cmd) => self.exec_consume(cmd),
                 Recipe::SessionLifecycle(cmd) => self.exec_session(cmd),
-                Recipe::WideAdmit(_) | Recipe::WideRetainedQos0(_) | Recipe::WideWill(_) => {
-                    Err(CommitErr::Refused(RejectReason::PreconditionFailed))
-                }
             };
             let wb = if res.is_ok() {
                 witness::bounds(recipe).ok().flatten()
@@ -3730,22 +3494,14 @@ impl VolatileStore {
                 }
                 self.record_operation(
                     operation,
-                    VRecipe::Frozen(frozen),
+                    VRecipe::of(frozen),
                     Decision::Committed(facts),
                     witness_bounds,
                 );
                 self.revision += 1;
                 Applied::committed(facts)
             }
-            Err(CommitErr::Refused(reason)) => {
-                let recipe_clone = frozen.clone();
-                self.commit_rejection(
-                    recipe_clone.get(),
-                    operation,
-                    VRecipe::Frozen(frozen),
-                    reason,
-                )
-            }
+            Err(CommitErr::Refused(reason)) => self.commit_rejection(operation, frozen, reason),
             Err(CommitErr::NotWritten(cause)) => Applied::unknown(cause),
         }
     }

@@ -502,7 +502,7 @@ fn a_reader_that_does_not_know_the_kinds_refuses_them_within_a_wrapper_too() {
         (annotated(expiring(WideQos12(admit()))), 26),
         (annotated(expiring(WideQos0(qos0()))), 27),
     ] {
-        assert!(recipe.is_wide_or_paged());
+        assert!(recipe.is_wide());
         assert_eq!(
             Recipe::decode_canonical(&encode(&recipe), FORMAT_MAX_TARGETS, MAX_TOPIC),
             Err(RecipeError::UnknownKind(kind))

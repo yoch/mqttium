@@ -69,7 +69,6 @@ fn a_page_has_the_bytes_of_its_layout() {
 
 #[test]
 fn a_reader_that_does_not_know_the_kind_refuses_it() {
-    assert!(Recipe::ReplayPage(page()).is_wide_or_paged());
     assert_eq!(
         Recipe::decode_canonical(&encode(page()), 0, 65_535),
         Err(RecipeError::UnknownKind(29))
