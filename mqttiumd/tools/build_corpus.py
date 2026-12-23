@@ -2270,7 +2270,7 @@ snapshot = env(
         "last_opened_epoch": "1",
         "opened_by": {"startup_hex": "a7" * 16, "ticket": "1"},
         "collected_through": "0",
-        "state_revision": "1",
+        "state_revision": "7",
         "next_session": "4",
     },
     sessions=[
@@ -2335,6 +2335,7 @@ snapshot = env(
             "target_revision": "1",
             "cause": "LiveExact",
             "effective_qos": 1,
+            "order_rev": "7",
             "phase": "Queued",
         }
         for index, target in enumerate(["2", "3"])
@@ -2363,6 +2364,8 @@ legacy_session_snapshot = copy.deepcopy(snapshot)
 for row in legacy_session_snapshot["sessions"]:
     row.pop("expiry")
     row.pop("opened_by")
+for row in legacy_session_snapshot["obligations"]:
+    row.pop("order_rev")
 ok("store-snapshot-legacy-session-defaults.json", legacy_session_snapshot)
 OUTBOUND_SLOT = {
     "delivery_id": {"publication_id": PUBLICATION, "index": 0},
