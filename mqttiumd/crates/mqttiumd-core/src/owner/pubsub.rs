@@ -3450,6 +3450,7 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<super::Change, Stop> {
         if !self.page_reads_admitted {
+            draft.page_refused = true;
             return Err(Stop::Need(super::PAGE_REFUSED));
         }
         let connections = &self.pubsub.connections;
@@ -3458,6 +3459,7 @@ impl Owner {
             .map_or(WORK_PAGE_LIMIT, |free| free.min(WORK_PAGE_LIMIT));
         let bytes = connections.page_bytes(generation);
         if rows == 0 || !self.pubsub.has_room(self.pubsub.taken_bytes(), bytes) {
+            draft.page_refused = true;
             return Err(Stop::Need(CapacityNeed {
                 resource: Resource::PayloadBytes,
                 amount: bytes,

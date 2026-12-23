@@ -1014,8 +1014,9 @@ impl From<AllocationFailed> for Stop {
 const IMPOSSIBLE: Stop = Stop::Fatal(CoreFault::ImpossibleInput);
 /// What a read of stored work selected while none is admitted
 /// (`Owner::set_page_reads_admitted`) waits for: the room of its page, a
-/// result slot the adapter's release of a page returns. No other plan
-/// asks for result slots on a release.
+/// result slot the adapter's release of a page returns. A claim that finds no
+/// room for its answer asks for the same (`sessions::no_reply_room`): it is
+/// `Draft::page_refused` that tells a read.
 const PAGE_REFUSED: CapacityNeed = CapacityNeed {
     resource: Resource::ResultSlots,
     amount: 1,
@@ -1267,6 +1268,8 @@ struct Draft {
     /// applied with it. Kept here, not in `Change`, whose size the
     /// publication path pays.
     queue_planned: Option<(OperationId, alloc::boxed::Box<queue_bound::QueuePlan>)>,
+    /// Whether the plan is refused for the read of stored work it selected.
+    page_refused: bool,
 }
 
 impl Draft {
@@ -1330,6 +1333,7 @@ impl Draft {
         self.delegated_inline_resolved = None;
         self.non_inline_resolved = None;
         self.effects.pubrel = None;
+        self.page_refused = false;
     }
 
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
@@ -3008,6 +3012,7 @@ impl Owner {
             non_inline_resolved: None,
             queue_resolved: None,
             queue_planned: None,
+            page_refused: false,
         }
     }
 
@@ -3152,14 +3157,7 @@ impl Owner {
         let change = match &mut planned {
             Ok(change) => change,
             Err(stop) => {
-                self.last_step_page_refused = matches!(input, Input::WorkAvailable { .. })
-                    && match stop {
-                        Stop::Need(need) => {
-                            need.resource == Resource::PayloadBytes
-                                || (!self.page_reads_admitted && *need == PAGE_REFUSED)
-                        }
-                        _ => false,
-                    };
+                self.last_step_page_refused = draft.page_refused;
                 return (stopped(*stop), 0);
             }
         };
