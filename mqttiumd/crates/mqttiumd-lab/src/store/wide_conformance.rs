@@ -187,9 +187,7 @@ pub fn a_damaged_receipt_of_a_wide_publication_is_seen<S: DurableStore>(open: Op
     });
     // The facts of another kind.
     damaged(&|record| {
-        record.decision = Decision::Committed(CommitFacts::RetainedQos0Stored {
-            publication: publication,
-        });
+        record.decision = Decision::Committed(CommitFacts::RetainedQos0Stored { publication });
     });
 }
 

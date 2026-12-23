@@ -437,7 +437,8 @@ pub fn a_subscription_counts_its_copies_by_qos<S: DurableStore>(
         let command = admitted(&w, seq, topic.as_bytes(), b"1", qos, &[]);
         commit(&mut w.store, &command);
     }
-    let cases: [(&[(&[u8], Qos, u8)], _); 5] = [
+    type Filters<'a> = &'a [(&'a [u8], Qos, u8)];
+    let cases: [(Filters<'_>, _); 5] = [
         (&[(b"a/#", Qos::AtLeastOnce, 0)], (2, 1)),
         (
             &[(b"a/#", Qos::ExactlyOnce, 0), (b"a/2", Qos::AtMostOnce, 0)],
