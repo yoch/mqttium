@@ -1,0 +1,277 @@
+{
+  "module": "MShardQos0Hold.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The rule of MQos0Hold when the deliveries of a session belong to a shard: the coordinator tells the shard, in one queue, the key of each row stored at QoS 0 and whether a command that may store one is open, in the step that applies the answer and without waiting for the SUBACK; the attach carries that question and not the key; the shard ends the hold from what it has read and sent. A copy read before its hold arrives, a session without connection, a lost connection, a restart, a refused command, a command fenced and issued again under a new key, a Will that commits after a row with a higher key, a page that has the row before its answer is known, a key told between two pages.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MShardQos0Hold-repaired-subscribe.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Connect": "tested in repaired-stored",
+        "Attach": "tested in repaired-stored"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-stored.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-wills.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Suback": "tested in repaired-subscribe"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-one-owner.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-cut.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold"
+      ],
+      "disabled_actions": {
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Restart": "tested in repaired-restart"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-restart.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold"
+      ],
+      "disabled_actions": {
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-reach-copy-before-its-hold.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyBeforeItsHoldWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-hold-for-an-absent-session.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHoldForAnAbsentSessionWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-held-by-a-command.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHeldByACommandWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-old-message.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOldMessageWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-row-behind-the-reads.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowBehindTheReadsWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-page-with-the-row.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageWithTheRowWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-key-below-the-cursor.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoKeyBelowTheCursorWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-gap-without-an-earlier-hold.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGapWithoutAnEarlierHoldWitness"
+    },
+    {
+      "config": "MShardQos0Hold-mut-close-with-the-suback.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-coordinator-ends-the-hold.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-close-needs-a-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-detach-forgets-the-hold.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-attach-says-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-refusal-is-not-told.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-recovery-tells-no-shard.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-read-in-flight-counts.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-raise-keeps-the-read.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-raise-asks-for-no-read.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    },
+    {
+      "config": "MShardQos0Hold-mut-asked-at-every-page.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The hold of live QoS 0 behind the stored rows is not yet built; the README names what it belongs to."
+      }
+    }
+  ]
+}
