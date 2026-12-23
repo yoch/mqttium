@@ -127,14 +127,37 @@ pub(super) struct External {
     pub(super) route_retry_ready: bool,
     /// The persistence admits another command.
     pub(super) persist_room: bool,
-    /// The control receipts admit another lifecycle command.
-    pub(super) control_receipts: bool,
-    /// The set-forming rules: operations that fit in the persistence, the
-    /// control receipts and the outbox (the least of the three).
+    /// The set-forming rules: operations that fit in the persistence and
+    /// the outbox (the lesser of the two).
     pub(super) room: usize,
+    /// The set-forming rules: operations that leave a receipt for one that
+    /// does not open after them, and for an open. Opens have a part of the
+    /// receipts of their own, and never the last: either may be left with
+    /// none. An operation that finds none is not eligible: it waits for a
+    /// receipt, and those of the other kind go past it.
+    pub(super) control_receipts: usize,
+    pub(super) open_receipts: usize,
     /// Sessions that can still be created: the session capacity less the
     /// sessions held.
     pub(super) fresh_room: usize,
+}
+
+impl External {
+    /// Whether an operation that opens, or one that does not, finds a
+    /// receipt behind `taken` others of its set.
+    pub(super) fn receipt(&self, opens: bool, taken: usize) -> bool {
+        taken
+            < if opens {
+                self.open_receipts
+            } else {
+                self.control_receipts
+            }
+    }
+
+    /// Whether no lifecycle operation can be admitted, whatever it is.
+    pub(super) fn full(&self) -> bool {
+        !self.persist_room || self.room == 0 || !(self.receipt(false, 0) || self.receipt(true, 0))
+    }
 }
 
 /// The sizes of the lifecycle: its places, and those of them kept for
@@ -352,7 +375,7 @@ fn choose<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
     if !empty && (ext.route_deferred || ext.will_connect_waits) {
         return (Decision::Hold, None);
     }
-    if !ext.persist_room || !ext.control_receipts || live.fenced_full(limits) {
+    if !ext.persist_room || ext.control_receipts == 0 || live.fenced_full(limits) {
         return (Decision::Hold, None);
     }
     if !empty && (live.flights.len() >= limits.places || live.flights.iter().any(|f| f.exclusive)) {
@@ -472,7 +495,7 @@ fn choose_corrected<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
         return (Decision::Nothing, None);
     }
     let empty = live.is_empty();
-    if !ext.persist_room || !ext.control_receipts || live.fenced_full(limits) {
+    if !ext.persist_room || ext.control_receipts == 0 || live.fenced_full(limits) {
         return (Decision::Hold, None);
     }
     if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
@@ -556,7 +579,7 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
         return Planned::Nothing;
     }
     let empty = live.is_empty();
-    if !ext.persist_room || !ext.control_receipts || ext.room == 0 || live.fenced_full(limits) {
+    if ext.full() || live.fenced_full(limits) {
         return Planned::Hold;
     }
     if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
@@ -579,10 +602,9 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
     };
     if !empty {
         let (other, ops) = class_of(!turn.cohort_bg);
-        if ops
-            .iter()
-            .any(|op| live.eligible_set(op, other, interactive, unsettled))
-        {
+        if ops.iter().any(|op| {
+            ext.receipt(op.opens, 0) && live.eligible_set(op, other, interactive, unsettled)
+        }) {
             return Planned::Hold;
         }
     }
@@ -703,6 +725,7 @@ impl<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy> Live<'_, C, S, K> {
             for op in ops {
                 if picked.contains(&(class, op.key))
                     || (!bg && ends_full && !op.opens)
+                    || !ext.receipt(op.opens, picked.len())
                     || !self.eligible_set(op, class, interactive, unsettled)
                 {
                     continue;

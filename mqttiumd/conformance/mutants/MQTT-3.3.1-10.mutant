@@ -1,16 +1,16 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 89d56290a..10ee0508a 100644
+index 92e812e53..806257e56 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -934,7 +934,10 @@ pub(super) fn prepare_mutation(
-     {
-         return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
-     }
--    if let Some(old) = old {
+@@ -829,7 +829,10 @@ pub(super) fn prepare_mutation(
+     new: Option<u64>,
+ ) -> Guard<()> {
+     let base = ensure_loaded(conn, caches)?;
+-    let old = current_entry(base, group_delta, member_delta, topic).cloned();
 +    // MUTANT MQTT-3.3.1-10: an empty retained PUBLISH leaves the retained message.
-+    if new.is_some()
-+        && let Some(old) = old
-+    {
-         // The overlay records only a row the statement removed.
-         if conn
-             .prepare_cached("DELETE FROM retained WHERE topic=?1")?
++    let old = current_entry(base, group_delta, member_delta, topic)
++        .cloned()
++        .filter(|_| new.is_some());
+     if let Some(old) = &old {
+         release_content(meta, old.content())?;
+     }

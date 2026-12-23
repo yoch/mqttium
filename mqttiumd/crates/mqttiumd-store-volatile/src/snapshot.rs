@@ -1,21 +1,24 @@
 //! File-backed handle pairing `VolatileStore` with `SqliteStore`'s exclusive
-//! writer lease and atomic Schema-16 / Schema-17 snapshot writer.
+//! writer lease and atomic Schema-18 / Schema-19 snapshot writer.
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use mqttiumd_contract::command::{Command, EpochLedger, OpenEpoch};
-use mqttiumd_contract::ids::{DeliveryId, OperationId, PublicationId, SessionId, StoreIncarnation};
+use mqttiumd_contract::ids::{OperationId, SessionId, StoreIncarnation};
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{OpeningOutcome, StoreOutcome};
+use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, Limits,
-    MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, RunLimits, SessionClockAnchor, SessionClockReading, WillPage, WorkPage,
+    AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, ExpiryCursor,
+    Limits, MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, Resolved, RunLimits, SessionClockAnchor, SessionClockReading, WillPage,
+    WorkPage,
 };
 use mqttiumd_store_sqlite::{
     OpenError, StoragePolicy, StoredState, WriterLease, acquire_writer_lock, save_state_atomic,
@@ -24,7 +27,7 @@ use mqttiumd_store_sqlite::{
 use crate::VolatileStore;
 
 /// Owns a `VolatileStore` alongside an optional exclusive `<path>.writer-lock`
-/// lease for periodic or shutdown atomic Schema-16 / Schema-17 snapshots.
+/// lease for periodic or shutdown atomic Schema-18 / Schema-19 snapshots.
 ///
 /// Pure in-memory handles created via [`VolatileHandle::in_memory`] never
 /// open, load, lock, or modify any database file on disk.
@@ -52,10 +55,8 @@ impl VolatileHandle {
         limits: Limits,
         policy: Option<StoragePolicy>,
     ) -> Result<Self, OpenError> {
-        if let Some(p) = policy.as_ref()
-            && (p.owners.is_empty() || p.owners.len() > 4_096)
-        {
-            return Err(OpenError::SecurityPolicyMismatch);
+        if let Some(policy) = &policy {
+            policy.validate()?;
         }
         let store = VolatileStore::create(incarnation, limits);
         Ok(Self {
@@ -80,7 +81,7 @@ impl VolatileHandle {
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if exists {
             let (state, stored) = StoredState::read(path, policy.as_ref())?;
-            let mut store = VolatileStore::reopen(state);
+            let mut store = VolatileStore::import(state)?;
             store.adopt(&run)?;
             let lease = stored.into_lease()?;
             Ok(Self {
@@ -92,10 +93,8 @@ impl VolatileHandle {
         } else if require_existing {
             Err(OpenError::Read(ReadError::Unavailable))
         } else {
-            if let Some(p) = policy.as_ref()
-                && (p.owners.is_empty() || p.owners.len() > 4_096)
-            {
-                return Err(OpenError::SecurityPolicyMismatch);
+            if let Some(policy) = &policy {
+                policy.validate()?;
             }
             let lease = acquire_writer_lock(path)?;
             let store = VolatileStore::create(incarnation, run.limits);
@@ -109,7 +108,7 @@ impl VolatileHandle {
     }
 
     /// Atomically snapshots the current in-memory state to `self.path` as a
-    /// valid Schema-16 (or Schema-17 when secured) SQLite database.
+    /// valid Schema-18 (or Schema-19 when secured) SQLite database.
     pub fn save_snapshot(&mut self) -> Result<(), OpenError> {
         let (Some(path), Some(lease)) = (&self.path, &self.lease) else {
             return Err(OpenError::Read(ReadError::Unavailable));
@@ -162,10 +161,15 @@ impl DurableStore for VolatileHandle {
     }
 
     #[inline]
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        self.store.read_will_of(client)
+    }
+
+    #[inline]
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         self.store.expire_messages(now, after, limit)
@@ -250,7 +254,7 @@ impl DurableStore for VolatileHandle {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {

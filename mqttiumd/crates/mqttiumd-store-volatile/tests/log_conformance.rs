@@ -121,10 +121,17 @@ impl DurableStore for TempLogStore {
         self.store().read_wills(after, limit, budget)
     }
 
+    fn read_will_of(
+        &self,
+        client: &[u8],
+    ) -> Result<Option<mqttiumd_contract::will::WillIntent>, mqttiumd_store_api::ReadError> {
+        self.store().read_will_of(client)
+    }
+
     fn expire_messages(
         &mut self,
         now: mqttiumd_contract::message_expiry::MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<mqttiumd_store_api::ExpiryCursor>,
         limit: u32,
     ) -> Result<mqttiumd_store_api::MessageExpirySweep, mqttiumd_store_api::ReadError> {
         self.store_mut().expire_messages(now, after, limit)
@@ -216,7 +223,7 @@ impl DurableStore for TempLogStore {
     fn read_work_with_budget(
         &self,
         session: mqttiumd_contract::ids::SessionId,
-        after: Option<DeliveryId>,
+        after: Option<mqttiumd_contract::pubsub::WorkCursor>,
         limit: usize,
         budget: mqttiumd_store_api::ReadBudget,
     ) -> Result<mqttiumd_store_api::WorkPage, mqttiumd_store_api::ReadError> {
@@ -2507,7 +2514,7 @@ fn log_refuses_a_legacy_v2_whose_first_frame_satisfies_the_keyed_header_check() 
         let err = open_log(&path, StoreIncarnation::new(9), limits, None, true)
             .expect_err("a legacy v2 log is refused");
         assert!(
-            matches!(err, OpenError::UnsupportedLogFormat),
+            matches!(err, OpenError::UnsupportedLogFormat(2)),
             "{trailing} trailing bytes: {err:?}"
         );
         assert_eq!(
@@ -2594,7 +2601,11 @@ fn a_log_holding_every_reference_is_rotated_while_it_serves() {
         max_topic_bytes: 1_024,
         max_payload_bytes: 1_048_576,
         max_sessions: 4_096,
+        max_subscriptions: 16_384,
+        max_subscriptions_per_session: 16_384,
         max_route_targets: 1_024,
+        max_retained_topics: 4_096,
+        max_wills: 1_024,
     };
     let dir = temp_dir("full");
     let path = dir.join("store.sqlite");

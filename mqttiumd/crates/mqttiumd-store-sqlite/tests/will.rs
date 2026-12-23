@@ -516,7 +516,7 @@ fn both_stores_publish_after_restart_and_cancel_normal_disconnect() {
     startup_and_normal_cancel(World::new(&MemoryStore::create));
 }
 #[test]
-fn invalid_will_state_is_typed_before_pending_selection() {
+fn an_invalid_will_state_is_refused_by_every_whole_read() {
     let d = Directory::new();
     let db = d.db();
     let mut world = World::new(&|i, l| SqliteStore::create(&db, i, l).unwrap());
@@ -529,12 +529,9 @@ fn invalid_will_state_is_typed_before_pending_selection() {
         "ok"
     );
     assert_eq!(world.store.snapshot(), Err(ReadError::InvalidData));
+    assert_eq!(SqliteStore::inspect(&db), Err(ReadError::InvalidData));
     assert_eq!(
-        world.store.read_wills(None, 4, ReadBudget::PAGE),
-        Err(ReadError::InvalidData)
-    );
-    assert_eq!(
-        world.store.has_will_for_client(b"will-source"),
+        world.store.read_will_of(b"will-source"),
         Err(ReadError::InvalidData)
     );
 }
@@ -559,12 +556,9 @@ fn invalid_will_retain_is_typed_even_when_only_armed() {
         "ok"
     );
     assert_eq!(world.store.snapshot(), Err(ReadError::InvalidData));
+    assert_eq!(SqliteStore::inspect(&db), Err(ReadError::InvalidData));
     assert_eq!(
-        world.store.read_wills(None, 4, ReadBudget::PAGE),
-        Err(ReadError::InvalidData)
-    );
-    assert_eq!(
-        world.store.has_will_for_client(b"another"),
+        world.store.read_will_of(b"will-source"),
         Err(ReadError::InvalidData)
     );
 }
@@ -766,13 +760,11 @@ fn both_stores_refuse_zero_identity_and_armed_attachment_corruption_before_selec
             "ok"
         );
         assert_eq!(sqlite.snapshot(), Err(ReadError::InvalidData));
-        assert_eq!(
-            sqlite.read_wills(None, 4, ReadBudget::PAGE),
-            Err(ReadError::InvalidData)
-        );
-        assert_eq!(
-            sqlite.has_will_for_client(b"will-source"),
-            Err(ReadError::InvalidData)
-        );
+        let client: &[u8] = if mutation == 1 {
+            b"other-client"
+        } else {
+            b"will-source"
+        };
+        assert_eq!(sqlite.read_will_of(client), Err(ReadError::InvalidData));
     }
 }

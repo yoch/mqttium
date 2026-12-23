@@ -12,7 +12,7 @@ use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision};
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::SubscriptionChange;
+use mqttiumd_contract::pubsub::{SubscriptionChange, WorkCursor};
 use mqttiumd_lab::store::conformance::{
     TOPIC, World, accounts_match_what_is_held, altered, fixture_limits, open, operation_id,
     publication_id,
@@ -120,6 +120,7 @@ fn subscriptions_claims_and_last_reference_survive_reopen_without_resurrection()
     assert_eq!(open(&mut memory.store), epoch);
     let inventory = reopened.recover(None, 64).unwrap();
     assert_eq!(inventory, memory.store.recover(None, 64).unwrap());
+    let queued = memory.store.snapshot().unwrap();
     assert!(
         inventory
             .facts
@@ -131,7 +132,9 @@ fn subscriptions_claims_and_last_reference_survive_reopen_without_resurrection()
                 target: memory.c,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
-                claim: Some(recovered_claim)
+                claim: Some(recovered_claim),
+                cause: mqttiumd_contract::command::DeliveryCause::LiveExact,
+                order_rev: queued.obligations[&delivery(1)].order_rev,
             })
     );
     let terminal = finish(epoch, 7, memory.c, 1, 4);
@@ -288,7 +291,9 @@ fn work_validates_unclaimed_discriminants_before_selecting_qos_or_cursor() {
             "{mutation}"
         );
         assert_eq!(
-            world.store.read_work(world.b, Some(delivery), 8),
+            world
+                .store
+                .read_work(world.b, Some(WorkCursor::unordered(delivery)), 8),
             Err(ReadError::InvalidData),
             "a cursor must not hide {mutation}"
         );

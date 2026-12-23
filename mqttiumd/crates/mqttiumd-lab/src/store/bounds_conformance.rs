@@ -54,7 +54,11 @@ fn limits(saturated: Saturated, bound: u64) -> Limits {
         max_topic_bytes: 64,
         max_payload_bytes: 512,
         max_sessions: 256,
+        max_subscriptions: 16_384,
+        max_subscriptions_per_session: 16_384,
         max_route_targets: 256,
+        max_retained_topics: 4_096,
+        max_wills: 1_024,
     };
     match saturated {
         Saturated::PayloadBytes => limits.stored_bytes = budget_for(bound * (64 + MESSAGE_BYTES)),

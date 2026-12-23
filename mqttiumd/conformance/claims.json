@@ -121,15 +121,9 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the witness is unchanged; the owner configurations of its file name one more bound, the deliveries, and the key that places the topic filters."
+        "note": "Re-read at the stated commit: the witness is unchanged; the helpers of its file refuse the commands of the next storage format and give its new facts the value that means none, which this witness never reaches."
       },
-      "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP.",
-      "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "febb5bca0",
-        "witness": "0875d31c03f9e7650282505229b439992374f6f7e337259ee4b1ffbf0d8907bf",
-        "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
-      }
+      "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
     },
     {
       "version": "3.1.1",
@@ -2752,13 +2746,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "excludes": "Excludes replaying a confirmed retained message to a Retain Handling 2 subscriber before the subsequent live-delivery marker.",
-      "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "398b869950e3ec45d8c8cf26763016fb1c30982a64e27e6ec64f4c290c15fcb5",
-        "mutant": "dfe38f4bbdce39fae4439a2164d076921e87cc50551dcfc63f55fe91d83eebe6"
-      }
+      "excludes": "Excludes replaying a confirmed retained message to a Retain Handling 2 subscriber before the subsequent live-delivery marker."
     },
     {
       "version": "5.0",
@@ -2780,13 +2768,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "excludes": "Excludes suppressing live delivery of the empty publication, keeping the old retained row, or replaying it to a fresh subscriber before or after restart.",
-      "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "0a67c459e",
-        "witness": "27fd41a48f45acdf452fcd091109b0a879d5e433fb6c695aa1a51b6788702fdc",
-        "mutant": "8fdcae714f1beddf26e5e561fe72414ca9d8f79041d31630f75551d62c17aead"
-      }
+      "excludes": "Excludes suppressing live delivery of the empty publication, keeping the old retained row, or replaying it to a fresh subscriber before or after restart."
     },
     {
       "version": "3.1.1",
@@ -2808,13 +2790,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "excludes": "Excludes omitting the empty retained publication for the existing subscriber or replaying the old or empty value to the later subscriber before its marker.",
-      "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "0a67c459e",
-        "witness": "9cdb8e316bdb6536da7612ad53c5cd1f56cc3698a4bc88c18f425d20f6de14c9",
-        "mutant": "30b3181d2dba130110b47e6b804408282e3976fe6bb0e14fa8a8c0b2b83826ea"
-      }
+      "excludes": "Excludes omitting the empty retained publication for the existing subscriber or replaying the old or empty value to the later subscriber before its marker."
     },
     {
       "version": "3.1.1",
@@ -2836,13 +2812,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases.",
-      "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "277b4746b15735d72bb2e2dded5d969b133d154a4af0dac4a4886ad8081e00ec",
-        "mutant": "d3d3564ff362b86be1a3b14c0e7831b22db8c1d4894e21e6c075d984b4e95d15"
-      }
+      "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases."
     },
     {
       "version": "3.1.1",
@@ -2895,13 +2865,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held.",
-      "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "86013ab6ec56577fe19ffdf026f50937d9977db7232e6b862d00832bed4bf193",
-        "mutant": "a873f12bf47e151b9a07abf90c26ed87798e49b9dcdc07c3e8df009868f9cde0"
-      }
+      "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held."
     },
     {
       "version": "3.1.1",
@@ -2926,13 +2890,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes omitting either matching retained publication or replaying it at the old QoS 1 grant after the identical wildcard filter is replaced at QoS 0.",
-      "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "bc5a271c5799f2667fd0882b3766559136727075a9302eef393f76d643cffec0",
-        "mutant": "19761e42ad688af365bc33c3c233701ff8397d58bc06b76b626104e8480874ff"
-      }
+      "excludes": "Excludes omitting either matching retained publication or replaying it at the old QoS 1 grant after the identical wildcard filter is replaced at QoS 0."
     },
     {
       "version": "5.0",
@@ -6599,13 +6557,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes omitting the retained replay at Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held.",
-      "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "ea85c6bbd67149e52e8b2386cb42180b43236b9ebb4f4e0bd96e47c46fd20b6a",
-        "mutant": "a83924a35fb17524f4c68f626cde88a68f570b15d16934201533e1766b31a0f5"
-      }
+      "excludes": "Excludes omitting the retained replay at Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held."
     },
     {
       "version": "5.0",
@@ -6630,13 +6582,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes omitting either retained topic and payload when the identical wildcard filter is subscribed again with Retain Handling 0 and QoS 0.",
-      "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "a67b5c75174038b8e439d76066a646b07ddbe7ce1707032964476f26b3373de1",
-        "mutant": "7f1cf506eed25de8e630c86ec3cce45afdc9a6c421bbb915e72c831eac83757f"
-      }
+      "excludes": "Excludes omitting either retained topic and payload when the identical wildcard filter is subscribed again with Retain Handling 0 and QoS 0."
     },
     {
       "version": "5.0",
@@ -6938,13 +6884,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay.",
-      "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
-        "witness": "16be80fcb4241e0279f7261ba234c0660a0747f9b166007544fdfa482b4b53aa",
-        "mutant": "405563405dba29e935bac62ea7ab43fe23d2e08f484b0ad16de40d5308fefda2"
-      }
+      "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
     {
       "version": "3.1.1",
@@ -6966,13 +6906,7 @@
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
-      "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay.",
-      "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
-        "witness": "1ebc04e426cd71cd9adac8b94922f72780e98411edf072bfa9f07765cbe45198",
-        "mutant": "c92209f7f910765429b7ed98492c1a47fdfc88fcd3e98f7eeca53d77d55e0db1"
-      }
+      "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
     {
       "version": "5.0",

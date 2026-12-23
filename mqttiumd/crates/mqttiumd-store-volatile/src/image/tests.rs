@@ -8,16 +8,17 @@ use mqttiumd_contract::ids::{LogicalOwnerId, OutboundPacketId, RunEpoch, StoreIn
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{OpeningOutcome, StoreOutcome};
 use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
 use mqttiumd_contract::session::SessionDetachment;
 use mqttiumd_lab::store::{conformance, ownership_conformance, retained_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, Limits,
-    MessageExpirySweep, PolicyPurgePage, PurgeScope, QueuedCount, ReadBudget, RecoveryCursor,
-    RecoveryPage, RecoveryRefused, Resolved, SessionClockAnchor, SessionClockReading, WillPage,
-    WorkPage,
+    AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, ExpiryCursor,
+    Limits, MessageExpirySweep, PolicyPurgePage, PurgeScope, QueuedCount, ReadBudget,
+    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, SessionClockAnchor,
+    SessionClockReading, WillPage, WorkPage,
 };
 
 use super::*;
@@ -52,6 +53,7 @@ fn state(view: &StateView) -> DurableState {
         publications: BTreeMap::new(),
         payloads: BTreeMap::new(),
         obligations: BTreeMap::new(),
+        replay_streams: BTreeMap::new(),
         inbound: BTreeMap::new(),
         outbound: BTreeMap::new(),
     };
@@ -72,6 +74,13 @@ fn state(view: &StateView) -> DurableState {
         view.retained(|topic, row| note(&mut s.retained, topic.to_vec(), row.clone())),
         view.payloads(|id, row| note(&mut s.payloads, id, row.clone())),
         view.obligations(|id, row| note(&mut s.obligations, id, *row)),
+        view.replay_streams(|session, filter, row| {
+            note(
+                &mut s.replay_streams,
+                (session, filter.to_vec()),
+                row.clone(),
+            )
+        }),
         view.outbound(|id, row| note(&mut s.outbound, id, *row)),
         view.inbound(|session, packet, row| note(&mut s.inbound, (session, packet), *row)),
     ];
@@ -130,7 +139,7 @@ impl DurableStore for Imaged {
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         self.change().expire_messages(now, after, limit)
@@ -202,7 +211,7 @@ impl DurableStore for Imaged {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -217,6 +226,10 @@ impl DurableStore for Imaged {
         budget: ReadBudget,
     ) -> Result<WillPage, ReadError> {
         self.store.read_wills(after, limit, budget)
+    }
+
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        self.store.read_will_of(client)
     }
 
     fn set_access_policy(&mut self, policy: SharedAccess) {
@@ -306,6 +319,7 @@ fn furnished() -> Furnished {
         conformance::TOPIC.to_vec(),
         RetainedRecord {
             publication: retained,
+            stored_rev: Revision::new(1),
             producer_client_id: b"p".to_vec(),
             producer_owner: None,
         },

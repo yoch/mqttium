@@ -511,6 +511,18 @@ pub fn policy_revoked_erases_detached_without_will<S: DurableStore>(
     let live = open(&mut w, 102, b"a2", b"alice");
     let bob = open(&mut w, 103, b"b1", b"bob");
     end(&mut w, 104, bob);
+    // The Will of one client is the one the store holds for it, or none.
+    let held = w.store.snapshot().expect("snapshot").wills;
+    for (client, state) in [
+        (&b"a1"[..], WillState::Pending),
+        (b"a2", WillState::Armed),
+        (b"b1", WillState::Pending),
+    ] {
+        let read = w.store.read_will_of(client).expect("read").expect("a Will");
+        assert_eq!((read.client_id.as_slice(), read.state), (client, state));
+        assert_eq!(held.get(&read.id), Some(&read));
+    }
+    assert_eq!(w.store.read_will_of(b"a"), Ok(None));
     assert!(matches!(
         w.store.admin(AdminCommand::AddRoute {
             topic: super::conformance::TOPIC.to_vec(),
@@ -546,6 +558,7 @@ pub fn policy_revoked_erases_detached_without_will<S: DurableStore>(
     }
     let state = w.store.snapshot().expect("snapshot");
     assert_eq!(state.wills.len(), 1, "bob's Pending Will is not alice's");
+    assert_eq!(w.store.read_will_of(b"a1"), Ok(None));
     let kept = state.wills.values().next().expect("one");
     assert_eq!(
         (kept.session, kept.state),

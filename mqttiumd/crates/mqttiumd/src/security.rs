@@ -2,6 +2,7 @@
 
 use crate::codec;
 use mqttiumd_contract::packet::InboundPacket;
+use mqttiumd_store_api::InventoryRows;
 use mqttiumd_store_sqlite::StoragePolicy;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
@@ -31,9 +32,11 @@ pub const CHAIN_CERTS: usize = 4;
 pub const TLS_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const PEM_BYTES: usize = 48 * 1024;
 const CONFIG_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PRINCIPALS: usize = 4_096;
-const MAX_PINS: usize = 4_096;
-const MAX_CLIENT_IDS: usize = 4_096;
+/// As many ClientIDs as a store holds sessions, and a principal and a
+/// certificate for each.
+const MAX_CLIENT_IDS: usize = InventoryRows::FORMAT.sessions;
+const MAX_PRINCIPALS: usize = MAX_CLIENT_IDS;
+const MAX_PINS: usize = MAX_CLIENT_IDS;
 const MAX_RULES: usize = 16_384;
 const FIELD_BYTES: usize = 1024;
 

@@ -22,8 +22,8 @@ use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::DeadlineToken;
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeliveryId, EffectId, LogicalDuration,
-    LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId, PublicationId,
-    Revision, RunEpoch, SessionId, StoreIncarnation,
+    LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId, Revision, RunEpoch,
+    SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -41,7 +41,9 @@ use mqttiumd_contract::session::{
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{InlineClaimOracle as _, Owner, OwnerConfig, TURN_WORK};
-use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
+use mqttiumd_store_api::{
+    ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
+};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{SocketAddr, TcpListener};
@@ -1828,7 +1830,7 @@ struct Runtime<'a> {
     auth: crate::auth::gate::AuthState,
     /// The reload of the configuration asked for by SIGHUP.
     reload: reload::Reload,
-    message_expiry_request: Option<(MessageTime, Option<PublicationId>)>,
+    message_expiry_request: Option<(MessageTime, Option<ExpiryCursor>)>,
     message_expiry_retry: bool,
     message_expiry_retry_attempts: u8,
     /// The page the store deferred (`ControlResponse::MessageExpiryDeferred`)
@@ -1836,7 +1838,7 @@ struct Runtime<'a> {
     message_expiry_deferred:
         wait_bound::OwedInstant<{ wait_bound::DeadlineSource::MessageExpiry as u8 }>,
     message_expiry_observation: Option<MessageTime>,
-    message_expiry_after: Option<PublicationId>,
+    message_expiry_after: Option<ExpiryCursor>,
     message_expiry_scan: Instant,
     message_expiry_input: Option<Input>,
     /// The kept part of a wait's bound (`wait_bound::WaitBound`),
@@ -4122,12 +4124,15 @@ impl Runtime<'_> {
             will_read_startable: self.owner.will_discovery_startable(),
             route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0,
             persist_room: persist > 0,
-            control_receipts: room.control_receipts > 0,
+            // No count beyond a whole set changes a decision: it must not
+            // change the signature either.
             room: if room.control_pending {
                 0
             } else {
-                persist.min(room.control_receipts).min(outbox_ops)
+                persist.min(outbox_ops).min(LIFECYCLE_LIMITS.places)
             },
+            control_receipts: room.control_receipts.min(LIFECYCLE_LIMITS.places),
+            open_receipts: room.open_receipts.min(LIFECYCLE_LIMITS.places),
             fresh_room: room.fresh_sessions,
         }
     }
@@ -9110,7 +9115,8 @@ impl Runtime<'_> {
                         CommitFacts::InboundReleased { .. } => {
                             facts.fast_batch_step = true;
                         }
-                        CommitFacts::RetainedQos0Stored { .. } => {}
+                        CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::ReplayPageServed { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
                             if let Some(shards) = self.shards.as_mut()
@@ -10715,7 +10721,7 @@ impl Runtime<'_> {
     fn ignore_message_expiry_result(
         &self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         code: &'static str,
     ) -> Result<(), Failure> {
         let mut details = crate::writer::message_expiry_details(now, after);
@@ -10942,6 +10948,7 @@ impl Runtime<'_> {
                             session,
                             items: page.items,
                             next: page.next,
+                            frontier: page.frontier,
                         })?;
                     }
                     Response::Session { .. } => {
@@ -15241,6 +15248,7 @@ impl Runtime<'_> {
                     session,
                     items: page.items,
                     next: page.next,
+                    frontier: page.frontier,
                 })?;
             }
         }
@@ -15738,6 +15746,12 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
             }
             mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(v) => {
                 (v.publication, &v.topic)
+            }
+            mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(v) => {
+                (v.publication, &v.message.topic)
+            }
+            mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(v) => {
+                (v.publication, &v.message.topic)
             }
         };
         let mut details = json!({

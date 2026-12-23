@@ -146,7 +146,7 @@ impl Taken {
     }
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
     /// SplitMix64.
@@ -157,10 +157,10 @@ impl Random {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
-    fn below(&mut self, bound: usize) -> usize {
+    pub(super) fn below(&mut self, bound: usize) -> usize {
         (self.next() % bound as u64) as usize
     }
-    fn one_of<T: Copy>(&mut self, items: &[T]) -> Option<T> {
+    pub(super) fn one_of<T: Copy>(&mut self, items: &[T]) -> Option<T> {
         (!items.is_empty()).then(|| items[self.below(items.len())])
     }
 }
@@ -1142,6 +1142,9 @@ fn wills_never_pass<S: DurableStore>(
         let end = end_will(operation, guard, SessionExpiry::OnDisconnect, true);
         assert!(w.store.apply(&end).committed_now());
         let state = w.store.snapshot().unwrap();
+        let held = state.accounts;
+        assert!(held.stored_bytes() <= limits.stored_bytes);
+        assert!(held.references.get() + held.wills <= limits.references.get());
         let will = *state.wills.keys().next().expect("the Will waits");
         let message = will_message(&state, w.epoch, sequence + 2, will, &[w.c]);
         assert!(w.store.apply(&message).committed_now());

@@ -162,10 +162,11 @@ pub(super) fn validate_by_scan(
     target: Option<SessionId>,
 ) -> Result<(), Fault> {
     let target = target.map(|s| s.to_be_bytes());
+    // `+`: by the few deliveries of the publication, not the many of the target.
     let mut statement = conn.prepare_cached(
         "SELECT p.expiry_domain,p.expiry_tick,p.expiry_interval \
          FROM publications p WHERE ?1 IS NULL OR EXISTS(SELECT 1 \
-         FROM obligations o WHERE o.publication=p.id AND o.target=?1) \
+         FROM obligations o WHERE o.publication=p.id AND +o.target=?1) \
          LIMIT ?2",
     )?;
     let mut rows = statement.query(params![target.as_ref().map(|b| b.as_slice()), past(bound)])?;
@@ -238,14 +239,12 @@ fn candidate(
     let expiry = decode(row, 5)?;
     let mut retained_topic = None;
     let mut retained = conn.prepare_cached(
-        "SELECT topic,producer_client_id FROM retained WHERE publication=?1 LIMIT 2",
+        "SELECT producer_client_id FROM retained WHERE topic=?1 AND publication=?2",
     )?;
-    let mut entries = retained.query([id.to_be_bytes().as_slice()])?;
+    let mut entries = retained.query(params![topic, id.to_be_bytes().as_slice()])?;
     if let Some(row) = entries.next()? {
-        let name = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES)?;
-        let client = reader::borrow_blob(row, 1, MAX_CLIENT_ID_BYTES)?;
-        if name != topic
-            || !retain
+        let client = reader::borrow_blob(row, 0, MAX_CLIENT_ID_BYTES)?;
+        if !retain
             || version.is_some()
             || client.is_empty()
             || client.contains(&0)
@@ -253,10 +252,7 @@ fn candidate(
         {
             return Err(Fault::Corrupt);
         }
-        retained_topic = Some(reader::copy_blob(row, 0, STORED_TOPIC_BYTES)?);
-        if entries.next()?.is_some() {
-            return Err(Fault::Corrupt);
-        }
+        retained_topic = Some(topic.to_vec());
     }
     let orphan: bool = conn
         .prepare_cached(
@@ -362,12 +358,13 @@ pub(super) fn sweep(
     conn: &Connection,
     meta: &mut Meta,
     now: MessageTime,
-    after: Option<PublicationId>,
+    after: Option<ExpiryCursor>,
     limit: u32,
 ) -> Result<MessageExpirySweep, Fault> {
     if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
         return Err(ReadError::LimitExceeded.into());
     }
+    let after = after.map(ExpiryCursor::publication).transpose()?;
     check_observation(conn, now)?;
     let mut candidates =
         BoundedVec::with_capacity(limit as usize).map_err(|_| ReadError::AllocationFailed)?;
@@ -403,7 +400,7 @@ pub(super) fn sweep(
         removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
             .map_err(|_| ReadError::AllocationFailed)?,
         more,
-        next: if more { last } else { None },
+        next: last.filter(|_| more).map(ExpiryCursor::AfterPublication),
         ..MessageExpirySweep::default()
     };
     for (id, expiry, topic) in candidates.as_slice() {
@@ -550,8 +547,8 @@ mod target_validation_tests {
 
     fn obligation(conn: &Connection, seq: u64, idx: i64, target: u64) {
         conn.prepare_cached(
-            "INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase) \
-             VALUES (?1,?2,?3,?4,1,1,1)",
+            "INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase,order_rev) \
+             VALUES (?1,?2,?3,?4,1,1,1,zeroblob(8))",
         )
         .expect("statement")
         .execute(params![

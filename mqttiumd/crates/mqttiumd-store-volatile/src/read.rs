@@ -11,12 +11,13 @@ use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, Publicati
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
-use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
+use mqttiumd_contract::pubsub::{
+    DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
+};
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
-use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::{
-    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillState,
+    MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
 };
 use mqttiumd_store_api::{
     Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
@@ -132,9 +133,6 @@ pub(crate) fn check_delivery_metadata(
 
 pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
     store.open_receipts.within()?;
-    if store.wills.len() > MAX_WILL_INTENTS {
-        return Err(ReadError::LimitExceeded);
-    }
     for (id, intent) in store.wills.rows().iter() {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
@@ -174,9 +172,6 @@ pub(crate) fn validate_retained(
     store: &VolatileStore,
     budget: ReadBudget,
 ) -> Result<(), ReadError> {
-    if store.retained.len() > MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
-    }
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in store.retained.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
@@ -280,12 +275,14 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
         sessions: store.sessions.len(),
+        replay_streams: 0,
         inbound: store.inbound.len(),
         obligations: store.obligations.len().saturating_add(inline),
         receipts: store.operations.len().saturating_add(store.fences.len()),
         receipt_origins: store.receipt_frontiers.len(),
         claims: store.outbound.len().saturating_add(inline),
         retained: store.retained.len(),
+        wills: store.wills.len(),
     };
     if !held.within_format() {
         return Err(ReadError::LimitExceeded);
@@ -373,9 +370,6 @@ pub(crate) fn check_message_candidate(
             }
         }
     }
-    if store.retained.len() > MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
-    }
     let mut retained = false;
     if store.validated {
         if let Some(rtopic) = store.retained_by_pub.get(&id)
@@ -438,7 +432,7 @@ pub(crate) fn will_page(
     if !store.validated {
         validate_wills(store)?;
     }
-    if limit == 0 || limit > MAX_WILL_INTENTS || limit > budget.max_rows {
+    if limit == 0 || limit > budget.max_rows {
         return Err(ReadError::LimitExceeded);
     }
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
@@ -468,10 +462,21 @@ pub(crate) fn will_page(
     Ok(WillPage { items, next })
 }
 
+pub(crate) fn will_of(
+    store: &VolatileStore,
+    client: &[u8],
+) -> Result<Option<WillIntent>, ReadError> {
+    if !store.has_will_for_client(client)? {
+        return Ok(None);
+    }
+    let mut wills = store.wills.rows().values();
+    Ok(wills.find(|w| w.client_id.as_slice() == client).cloned())
+}
+
 pub(crate) fn work_page(
     store: &VolatileStore,
     session: SessionId,
-    after: Option<DeliveryId>,
+    after: Option<WorkCursor>,
     limit: usize,
     budget: ReadBudget,
 ) -> Result<WorkPage, ReadError> {
@@ -492,7 +497,11 @@ pub(crate) fn work_page(
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
     if let Some(set) = store.obligations_by_target.get(&session) {
-        for delivery in set.iter_after(after) {
+        for WorkCursor {
+            order_rev,
+            delivery,
+        } in set.iter_after(after)
+        {
             if items.len() == limit {
                 more = true;
                 break;
@@ -529,6 +538,7 @@ pub(crate) fn work_page(
             let claim = delivery_claim(store, delivery, record)?;
             items
                 .try_push(WorkItem {
+                    order_rev,
                     delivery,
                     target: record.target,
                     target_revision: record.target_revision,
@@ -546,11 +556,15 @@ pub(crate) fn work_page(
         }
     }
     let next = if more {
-        items.as_slice().last().map(|item| item.delivery)
+        items.as_slice().last().map(WorkItem::cursor)
     } else {
         None
     };
-    Ok(WorkPage { items, next })
+    Ok(WorkPage {
+        items,
+        next,
+        frontier: None,
+    })
 }
 
 enum FactRef<'a> {
@@ -662,6 +676,8 @@ impl FactRef<'_> {
                         .expiry(),
                     started: claim.is_some_and(|c| c.started),
                     claim,
+                    cause: record.cause,
+                    order_rev: record.order_rev,
                 }
             }
             Self::Fence(operation) => {
@@ -1160,6 +1176,7 @@ pub(crate) fn build_snapshot(
             .iter()
             .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
             .collect(),
+        replay_streams: BTreeMap::new(),
         operations,
         fences: store.fences.keys().copied().collect(),
         receipt_frontiers: store.receipt_frontiers.clone(),

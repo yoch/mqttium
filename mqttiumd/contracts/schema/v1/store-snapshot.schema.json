@@ -275,7 +275,8 @@
                             "DeliveryStarted",
                             "DeliveryPubrelReady",
                             "DeliveryExpired",
-                            "WillPublished"
+                            "WillPublished",
+                            "ReplayPageServed"
                           ]
                         }
                       },
@@ -358,7 +359,8 @@
                               "kind",
                               "session",
                               "route_revision",
-                              "replayed"
+                              "replayed",
+                              "replayed_qos0"
                             ],
                             "properties": {
                               "kind": {
@@ -372,6 +374,53 @@
                               },
                               "replayed": {
                                 "$ref": "primitives.schema.json#/$defs/u32"
+                              },
+                              "replayed_qos0": {
+                                "$ref": "primitives.schema.json#/$defs/u32"
+                              },
+                              "cutoff_rev": {
+                                "$ref": "primitives.schema.json#/$defs/u64",
+                                "description": "The revision of this commit, when its retained replay comes in pages. Omitted: the whole replay is in this commit, or there is none."
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "if": {
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "ReplayPageServed"
+                              }
+                            }
+                          },
+                          "then": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "session",
+                              "served",
+                              "replayed",
+                              "exhausted"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "ReplayPageServed"
+                              },
+                              "session": {
+                                "$ref": "primitives.schema.json#/$defs/u64"
+                              },
+                              "served": {
+                                "$ref": "primitives.schema.json#/$defs/u32"
+                              },
+                              "replayed": {
+                                "$ref": "primitives.schema.json#/$defs/u32"
+                              },
+                              "exhausted": {
+                                "type": "boolean"
                               }
                             }
                           }
@@ -881,6 +930,10 @@
           "retain": {
             "description": "Frozen outgoing RETAIN flag; omitted means false in legacy evidence. Never reconstructed from current subscription options.",
             "type": "boolean"
+          },
+          "order_rev": {
+            "$ref": "primitives.schema.json#/$defs/u64",
+            "description": "The place of the delivery in the work of its session: the revision that committed it, or for a page of a retained replay that of its SUBSCRIBE. Omitted in evidence that did not record it."
           }
         }
       },
@@ -1072,6 +1125,52 @@
             "$ref": "primitives.schema.json#/$defs/hex_bytes",
             "minLength": 2,
             "maxLength": 131070
+          },
+          "stored_rev": {
+            "$ref": "primitives.schema.json#/$defs/u64",
+            "description": "The revision that retained this message. Omitted in evidence that did not record it."
+          }
+        }
+      }
+    },
+    "replay_streams": {
+      "description": "Retained replays with pages left to serve, by session, then filter bytes. Omitted means none.",
+      "type": "array",
+      "maxItems": 65536,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "session",
+          "filter_hex",
+          "cutoff_rev",
+          "after_topic_hex"
+        ],
+        "properties": {
+          "session": {
+            "$ref": "primitives.schema.json#/$defs/u64"
+          },
+          "filter_hex": {
+            "$ref": "primitives.schema.json#/$defs/hex_bytes",
+            "minLength": 2,
+            "maxLength": 131070
+          },
+          "cutoff_rev": {
+            "$ref": "primitives.schema.json#/$defs/u64",
+            "description": "The revision of the SUBSCRIBE that started it."
+          },
+          "after_topic_hex": {
+            "description": "The last place of the topic tree a page has visited. Null: no page was served.",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "primitives.schema.json#/$defs/hex_bytes",
+                "minLength": 2,
+                "maxLength": 131070
+              }
+            ]
           }
         }
       }

@@ -12,11 +12,16 @@
 //! subset of an admission is ever admitted (ADM-002).
 
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "admission.rs"]
+mod admission;
+#[path = "replay.rs"]
+mod replay_memory;
 #[path = "retained.rs"]
 mod retained_memory;
 #[path = "will.rs"]
 mod will_memory;
 
+use admission::{Admission, admission};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -38,18 +43,19 @@ use mqttiumd_contract::outcome::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{
-    DeliveryClaim, MAX_SUBSCRIPTIONS, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem,
+    DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkCursor, WorkItem,
 };
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
-    RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
-    ReceiptCollection, ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
+    RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
+    ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
+use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::session::{
     SessionAction, SessionCancellations, SessionChange, SessionDetachment, SessionEndReason,
     SessionExpiry, SessionGuard, SessionLifecycle,
 };
-use mqttiumd_contract::will::WillState;
+use mqttiumd_contract::will::{WillIntent, WillState};
 
 pub use mqttiumd_store_api::*;
 
@@ -67,6 +73,8 @@ pub struct MemoryStore {
     /// Meanwhile a claim or a consumption of a copy its target may no longer
     /// read under `access` is refused as fenced (`unfenced`).
     purging: bool,
+    /// What a SUBSCRIBE serves itself of the retained messages.
+    inline_replays: InlineBounds,
     /// The number of the current recovery read, 0 before the first
     /// (`RecoveryCursor`); never part of durable state.
     recovery_read: core::cell::Cell<u64>,
@@ -83,78 +91,6 @@ impl std::fmt::Debug for ReplayAccess {
         } else {
             "ReplayAccess(allow-all)"
         })
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Admission<'a> {
-    expiry: Option<MessageExpiry>,
-    properties: Option<&'a std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
-    operation: OperationId,
-    request: Option<mqttiumd_contract::ids::RequestId>,
-    /// A Will's frozen ClientID and owner; None for a client's PUBLISH.
-    will_source: Option<(&'a [u8], Option<&'a SharedBytes>)>,
-    /// What was held before the Will it was left the account.
-    before: Option<Accounts>,
-    publication: PublicationId,
-    source_session: SessionId,
-    source_revision: Revision,
-    inbound: Option<(
-        mqttiumd_contract::ids::InboundPacketId,
-        mqttiumd_contract::ids::ExchangeId,
-    )>,
-    route_revision: Revision,
-    qos: Qos,
-    retain: bool,
-    topic: &'a SharedBytes,
-    payload: mqttiumd_contract::command::PayloadRef,
-    costs: mqttiumd_contract::command::Costs,
-    targets: &'a [mqttiumd_contract::command::Target],
-}
-impl<'a> From<&'a AdmitPublication> for Admission<'a> {
-    fn from(a: &'a AdmitPublication) -> Self {
-        Self {
-            expiry: None,
-            properties: None,
-            operation: a.operation,
-            request: Some(a.request),
-            will_source: None,
-            before: None,
-            publication: a.publication,
-            source_session: a.source.session,
-            source_revision: a.source.session_revision,
-            inbound: Some((a.source.packet_id, a.source.exchange)),
-            route_revision: a.route_revision,
-            qos: a.qos,
-            retain: a.retain,
-            topic: &a.topic,
-            payload: a.payload,
-            costs: a.costs,
-            targets: a.targets.as_slice(),
-        }
-    }
-}
-impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
-    fn from(a: &'a mqttiumd_contract::retained::RetainedQos0) -> Self {
-        Self {
-            expiry: None,
-            properties: None,
-            operation: a.operation,
-            request: Some(a.request),
-            will_source: None,
-            before: None,
-            publication: a.publication,
-            source_session: a.session,
-            source_revision: a.session_revision,
-            inbound: None,
-            route_revision: a.route_revision,
-            qos: Qos::AtMostOnce,
-            retain: true,
-            topic: &a.topic,
-            payload: a.payload,
-            costs: a.costs,
-            targets: a.targets.as_slice(),
-        }
     }
 }
 
@@ -177,6 +113,7 @@ impl MemoryStore {
                 route_revision: Revision::new(0),
                 sessions: BTreeMap::new(),
                 routes: BTreeMap::new(),
+                replay_streams: BTreeMap::new(),
                 operations: BTreeMap::new(),
                 fences: BTreeSet::new(),
                 receipt_frontiers: BTreeMap::new(),
@@ -191,6 +128,7 @@ impl MemoryStore {
             durability: Durability::Available,
             access: ReplayAccess::default(),
             purging: false,
+            inline_replays: InlineBounds::default(),
             recovery_read: core::cell::Cell::new(0),
         }
     }
@@ -204,8 +142,15 @@ impl MemoryStore {
             durability: Durability::Available,
             access: ReplayAccess::default(),
             purging: false,
+            inline_replays: InlineBounds::default(),
             recovery_read: core::cell::Cell::new(0),
         }
+    }
+
+    /// Sets what a SUBSCRIBE serves itself of the retained messages; the
+    /// others come in pages.
+    pub fn set_inline_replays(&mut self, bounds: InlineBounds) {
+        self.inline_replays = bounds;
     }
 
     /// Sets whether the medium accepts writes.
@@ -276,6 +221,7 @@ enum FactRef<'a> {
     Table,
     Route(&'a [u8], &'a RouteTarget),
     Session(SessionId, &'a SessionRecord),
+    ReplayStream(SessionId, &'a [u8], Revision),
     Inbound(mqttiumd_contract::ids::InboundPacketId, &'a InboundRecord),
     Operation(OperationId, &'a OperationRecord),
     Fence(OperationId),
@@ -321,6 +267,7 @@ impl FactRef<'_> {
         let dynamic = match self {
             Self::Route(topic, _) => topic.len(),
             Self::Session(_, record) => record.client_id.len(),
+            Self::ReplayStream(_, filter, _) => filter.len(),
             _ => 0,
         };
         meter.charge(
@@ -383,6 +330,15 @@ impl FactRef<'_> {
                         .map_err(|_| ReadError::LimitExceeded)?,
                 }
             }
+            Self::ReplayStream(session, filter, cutoff_rev) => {
+                meter.field(filter.len(), STORED_TOPIC_BYTES)?;
+                RecoveredFact::ReplayStream {
+                    session,
+                    filter: SharedBytes::copy_from(filter, STORED_TOPIC_BYTES)
+                        .map_err(|_| ReadError::LimitExceeded)?,
+                    cutoff_rev,
+                }
+            }
             Self::Inbound(packet_id, marker) => {
                 meter.field(32, 32)?;
                 RecoveredFact::InboundExchange {
@@ -417,6 +373,8 @@ impl FactRef<'_> {
                         .expiry,
                     started: claim.is_some_and(|c| c.started),
                     claim,
+                    cause: record.cause,
+                    order_rev: record.order_rev,
                 }
             }
             Self::Fence(operation) => {
@@ -525,12 +483,14 @@ fn check_inventory_bound(state: &DurableState) -> Result<(), ReadError> {
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
         sessions: state.sessions.len(),
+        replay_streams: state.replay_streams.len(),
         inbound: state.inbound.len(),
         obligations: state.obligations.len(),
         receipts: state.operations.len().saturating_add(state.fences.len()),
         receipt_origins: state.receipt_frontiers.len(),
         claims: state.outbound.len(),
         retained: state.retained.len(),
+        wills: state.wills.len(),
     };
     if !held.within_format() {
         return Err(ReadError::LimitExceeded);
@@ -547,6 +507,7 @@ fn check_inventory_bound(state: &DurableState) -> Result<(), ReadError> {
             return Err(ReadError::InvalidData);
         }
     }
+    replay_memory::validate(state)?;
     for delivery in state.outbound.keys() {
         let record = state
             .obligations
@@ -728,23 +689,10 @@ trait Staging {
     ) -> Guard<()>;
     fn charge(&mut self, costs: Accounts) -> Guard<()>;
     fn charge_after(&mut self, before: &Accounts, costs: Accounts) -> Guard<()>;
-    fn stage_admission(
-        &mut self,
-        admit: &AdmitPublication,
-        payload: Option<&SharedBytes>,
-    ) -> Guard<CommitFacts>;
     fn stage_publication(
         &mut self,
         admit: Admission<'_>,
-        retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
         payload: Option<&SharedBytes>,
-    ) -> Guard<CommitFacts>;
-    fn stage_publication_with_claim(
-        &mut self,
-        admit: Admission<'_>,
-        retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
-        payload: Option<&SharedBytes>,
-        inline_claims: &[InlineClaim],
     ) -> Guard<CommitFacts>;
     fn stage_release(&mut self, release: &ReleaseInbound) -> Guard<CommitFacts>;
     fn release_reference(&mut self, publication: PublicationId) -> Option<()>;
@@ -793,6 +741,19 @@ pub(super) fn owner_mismatch(state: &DurableState, client_id: &[u8], owner: Opti
             && record.client_id == client_id
             && record.owner.as_deref() != owner
     })
+}
+
+/// All the subscriptions, and those of `session`.
+fn subscriptions(state: &DurableState, session: SessionId) -> (usize, usize) {
+    let targets = || state.routes.values().flatten();
+    let own = targets().filter(|target| target.session == session);
+    (targets().count(), own.count())
+}
+
+/// The revision of the state once the staged command is committed: the place of
+/// what it stores in the order of the commits.
+pub(super) const fn commit_revision(state: &DurableState) -> Revision {
+    Revision::new(state.revision.saturating_add(1))
 }
 
 impl Staging for DurableState {
@@ -878,27 +839,10 @@ impl Staging for DurableState {
 
     /// Stages an admission. Every row is written in the staged copy as
     /// its guard passes; the caller drops the copy on the first failure.
-    fn stage_admission(
-        &mut self,
-        admit: &AdmitPublication,
-        payload: Option<&SharedBytes>,
-    ) -> Guard<CommitFacts> {
-        self.stage_publication(Admission::from(admit), None, payload)
-    }
     fn stage_publication(
         &mut self,
         admit: Admission<'_>,
-        retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
         payload: Option<&SharedBytes>,
-    ) -> Guard<CommitFacts> {
-        self.stage_publication_with_claim(admit, retained_mask, payload, &[])
-    }
-    fn stage_publication_with_claim(
-        &mut self,
-        admit: Admission<'_>,
-        retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
-        payload: Option<&SharedBytes>,
-        inline_claims: &[InlineClaim],
     ) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
         let before = admit.before.unwrap_or(self.accounts);
@@ -937,7 +881,7 @@ impl Staging for DurableState {
         } else {
             false
         };
-        let targets = admit.targets;
+        let (targets, inline_claims) = (admit.targets, admit.claims);
         if targets.len() > self.limits.max_targets_per_admission
             || (admit.will_source.is_none() && admit.topic.len() > self.limits.max_topic_bytes)
             || admit.route_revision != self.route_revision
@@ -964,7 +908,7 @@ impl Staging for DurableState {
         // An inbound QoS 2 exchange: a Will at QoS 2 has none.
         let exactly_once = admit.qos == Qos::ExactlyOnce && admit.will_source.is_none();
         let reference_count = u64::try_from(targets.len()).map_err(|_| failed)?
-            + u64::from(retained_mask.is_some() && length > 0);
+            + u64::from(admit.retained && length > 0);
         if admit.costs.payload_bytes != admit.payload.length
             || admit.costs.references.get() != reference_count
             || admit.costs.exchange_slots.get() != u64::from(exactly_once)
@@ -990,9 +934,10 @@ impl Staging for DurableState {
             admit.topic.as_slice(),
             admit.properties.map(std::sync::Arc::as_ref),
         );
-        if retained_mask.is_some() {
+        if admit.retained {
             retained_memory::prepare_mutation(
                 self,
+                &before,
                 admit.topic.as_slice(),
                 (length > 0 && !expired).then_some(length + own_bytes),
             )?;
@@ -1029,18 +974,19 @@ impl Staging for DurableState {
                 },
             );
         }
-        for (target_index, target) in targets.iter().enumerate() {
+        for (target, retain) in &targets {
             self.active_session(target.session, target.session_revision)?;
             if expired {
                 continue;
             }
             let obligation = ObligationRecord {
-                retain: retained_mask.is_some_and(|mask| mask.is_set(target_index)),
+                retain: *retain,
                 target: target.session,
                 target_revision: target.session_revision,
                 qos: target.effective_qos,
                 cause: target.cause,
                 phase: ObligationPhase::Pending,
+                order_rev: commit_revision(self),
             };
             if self
                 .obligations
@@ -1061,7 +1007,7 @@ impl Staging for DurableState {
                     return Err(failed);
                 }
                 prev_index = Some(claim.target_index);
-                let target = targets.get(usize::from(claim.target_index)).ok_or(failed)?;
+                let (target, _) = targets.get(usize::from(claim.target_index)).ok_or(failed)?;
                 if target.effective_qos == Qos::AtMostOnce
                     || self.outbound.contains_key(&target.delivery)
                     || self.outbound.values().any(|slot| {
@@ -1072,7 +1018,7 @@ impl Staging for DurableState {
                 }
                 if inline_claims.len() <= 16
                     && inline_claims[..pos].iter().any(|earlier| {
-                        targets[usize::from(earlier.target_index)].session == target.session
+                        targets[usize::from(earlier.target_index)].0.session == target.session
                     })
                 {
                     return Err(failed);
@@ -1092,7 +1038,7 @@ impl Staging for DurableState {
             if inline_claims.len() > 16 {
                 let mut seen = BTreeSet::new();
                 for claim in inline_claims {
-                    if !seen.insert(targets[usize::from(claim.target_index)].session) {
+                    if !seen.insert(targets[usize::from(claim.target_index)].0.session) {
                         return Err(failed);
                     }
                 }
@@ -1127,7 +1073,7 @@ impl Staging for DurableState {
             ..Accounts::message(admit.costs.payload_bytes, References::new(reference_count))
         };
         self.charge_after(&before, costs)?;
-        if retained_mask.is_some() && length > 0 && !expired {
+        if admit.retained && length > 0 && !expired {
             retained_memory::install(
                 self,
                 admit.topic.as_slice(),
@@ -1185,6 +1131,7 @@ impl Staging for DurableState {
         if route_revision != self.route_revision {
             return Err(failed);
         }
+        let before = subscriptions(self, session);
         for (topic, granted, options) in changes {
             if (granted.is_some() && topic.len() > self.limits.max_topic_bytes)
                 || !mqttiumd_contract::topic::valid_filter(topic.as_slice())
@@ -1199,9 +1146,7 @@ impl Staging for DurableState {
                     target.qos = qos;
                     target.options = options;
                 } else {
-                    if targets.len() >= self.limits.max_route_targets
-                        || targets.len() >= self.limits.max_targets_per_admission
-                    {
+                    if targets.len() >= self.limits.max_route_targets {
                         return Err(RejectReason::CapacityExceeded(Resource::References));
                     }
                     targets.push(RouteTarget {
@@ -1210,19 +1155,22 @@ impl Staging for DurableState {
                         options,
                     });
                 }
-            } else if let Some(targets) = self.routes.get_mut(topic.as_slice()) {
-                targets.retain(|target| target.session != session);
-                if targets.is_empty() {
-                    self.routes.remove(topic.as_slice());
+            } else {
+                let filter = topic.as_slice();
+                if let Some(targets) = self.routes.get_mut(filter) {
+                    targets.retain(|target| target.session != session);
+                    if targets.is_empty() {
+                        self.routes.remove(filter);
+                    }
                 }
+                self.replay_streams.remove(&(session, filter.to_vec()));
             }
         }
-        let total = self
-            .routes
-            .values()
-            .try_fold(0usize, |n, t| n.checked_add(t.len()))
-            .ok_or(failed)?;
-        if total > MAX_SUBSCRIPTIONS {
+        let after = subscriptions(self, session);
+        if after.0 > before.0
+            && (after.0 > self.limits.max_subscriptions
+                || after.1 > self.limits.max_subscriptions_per_session)
+        {
             return Err(RejectReason::CapacityExceeded(Resource::References));
         }
         self.route_revision = self.route_revision.checked_next().map_err(|_| failed)?;
@@ -1231,6 +1179,8 @@ impl Staging for DurableState {
             session,
             route_revision: self.route_revision,
             replayed: 0,
+            replayed_qos0: 0,
+            cutoff_rev: None,
         })
     }
 
@@ -1546,12 +1496,15 @@ impl Staging for DurableState {
                     Some(record) if record.state == SessionState::Active => {}
                     _ => return Err(AdminRefused::UnknownSession),
                 }
-                let total: usize = self.routes.values().map(Vec::len).sum();
+                let (total, own) = subscriptions(self, session);
                 let targets = self.routes.entry(topic).or_default();
                 if targets.iter().any(|target| target.session == session) {
                     return Err(AdminRefused::DuplicateTarget);
                 }
-                if targets.len() >= self.limits.max_route_targets || total >= MAX_SUBSCRIPTIONS {
+                if targets.len() >= self.limits.max_route_targets
+                    || total >= self.limits.max_subscriptions
+                    || own >= self.limits.max_subscriptions_per_session
+                {
                     return Err(AdminRefused::TableFull);
                 }
                 targets.push(RouteTarget {
@@ -1865,7 +1818,8 @@ impl Staging for DurableState {
     /// The recovery inventory, in the order of record 0014: the epoch,
     /// the limits, the route table, its routes sorted by the bytes of
     /// their topic with the targets of one topic in the order they were
-    /// added, the active sessions, the inbound markers, then what is
+    /// added, the active sessions, the replays under way in the order they
+    /// are served, the inbound markers, then what is
     /// established about the operations of older epochs. A fact that
     /// cannot be built within its budget is an error in its place, never
     /// the end of the inventory.
@@ -1891,6 +1845,15 @@ impl Staging for DurableState {
             .iter()
             .filter(|(_, record)| record.state == SessionState::Active)
             .map(|(session, record)| FactRef::Session(*session, record));
+        let mut replays: Vec<_> = self
+            .replay_streams
+            .iter()
+            .map(|((session, filter), stream)| (*session, stream.cutoff_rev, filter))
+            .collect();
+        replays.sort();
+        let replays = replays.into_iter().map(|(session, cutoff_rev, filter)| {
+            FactRef::ReplayStream(session, filter, cutoff_rev)
+        });
         let inbound = self
             .inbound
             .iter()
@@ -1910,6 +1873,7 @@ impl Staging for DurableState {
             .chain([FactRef::Limits, FactRef::Table])
             .chain(routes)
             .chain(sessions)
+            .chain(replays)
             .chain(inbound)
             .chain(
                 self.obligations
@@ -2008,6 +1972,7 @@ fn cancel_session(
         targets.retain(|target| target.session != session);
     }
     state.routes.retain(|_, targets| !targets.is_empty());
+    state.replay_streams.retain(|(of, _), _| *of != session);
     if routes != 0 {
         state.route_revision = state
             .route_revision
@@ -2058,9 +2023,6 @@ fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<()
         if !state.obligations.contains_key(delivery) {
             return Err(ReadError::InvalidData);
         }
-    }
-    if state.retained.len() > mqttiumd_contract::retained::MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
     }
     let mut retained = false;
     for (topic, value) in &state.retained {
@@ -2114,15 +2076,20 @@ impl DurableStore for MemoryStore {
         will_memory::page(&self.committed, after, limit, budget)
     }
 
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        will_memory::of(&self.committed, client)
+    }
+
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
             return Err(ReadError::LimitExceeded);
         }
+        let after = after.map(ExpiryCursor::publication).transpose()?;
         check_message_observation(&self.committed, now)?;
         let mut result = MessageExpirySweep {
             removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
@@ -2152,10 +2119,10 @@ impl DurableStore for MemoryStore {
                 .next()
                 .is_some()
         });
-        result.next = result
-            .more
-            .then(|| candidates.last().map(|(id, _)| *id))
-            .flatten();
+        result.next = candidates
+            .last()
+            .filter(|_| result.more)
+            .map(|(id, _)| ExpiryCursor::AfterPublication(*id));
         let mut staged = self.committed.clone();
         for (id, expiry) in candidates {
             let Some(expiry) = expiry else {
@@ -2486,11 +2453,10 @@ impl DurableStore for MemoryStore {
         ) {
             return settled(Settled::Retired);
         }
-        let mut canonical = Vec::new();
-        if recipe.encode_canonical(&mut canonical).is_err() {
-            // A frozen recipe is well formed; one that is not never ran.
-            return settled(Settled::Rejected(RejectReason::PreconditionFailed));
-        }
+        let receipt = command.recipe.receipt(|parts| {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(parts.concat()).into()
+        });
 
         // 1. Recognise an operation that was already decided.
         if let Some(record) = self.committed.operations.get(&operation) {
@@ -2514,7 +2480,7 @@ impl DurableStore for MemoryStore {
                 }
                 _ => true,
             };
-            if record.recipe != canonical || !same_payload {
+            if record.recipe != receipt || !same_payload {
                 return Applied::violation(StoreViolation::RecipeMismatch);
             }
         }
@@ -2525,7 +2491,7 @@ impl DurableStore for MemoryStore {
         if !self.receipt_capacity(operation, Some(ReceiptClass::of(recipe))) {
             return Applied::unknown(UnknownCause::NoReceiptRoom);
         }
-        match will_memory::receipt_capacity(&self.committed, &canonical) {
+        match will_memory::receipt_capacity(&self.committed, &receipt) {
             Ok(true) => {}
             Ok(false) => return Applied::unknown(UnknownCause::NoReceiptRoom),
             Err(error) => return Applied::unknown(UnknownCause::Read(error)),
@@ -2533,7 +2499,7 @@ impl DurableStore for MemoryStore {
         if phase != EpochPhase::Open {
             // Its epoch is not open yet. It must not become executable
             // when that epoch opens: the rejection is recorded.
-            return self.commit_rejection(operation, canonical, RejectReason::PreconditionFailed);
+            return self.commit_rejection(operation, receipt, RejectReason::PreconditionFailed);
         }
 
         {
@@ -2542,7 +2508,7 @@ impl DurableStore for MemoryStore {
                 Ok(true) => {
                     return self.commit_rejection(
                         operation,
-                        canonical,
+                        receipt,
                         RejectReason::PreconditionFailed,
                     );
                 }
@@ -2559,116 +2525,37 @@ impl DurableStore for MemoryStore {
             .filter(|_| self.purging)
             .map(|policy| policy as &dyn mqttiumd_contract::access::AccessCheck);
         let facts = match recipe {
-            Recipe::AnnotatedPublication(annotated) => {
-                let props = Some(&annotated.properties);
-                match annotated.inner.as_ref() {
-                    Recipe::AdmitPublication(admit) => {
-                        let mut a = Admission::from(admit);
-                        a.properties = props;
-                        staged.stage_publication(a, None, command.payload.as_ref())
-                    }
-                    Recipe::ClaimedPublication(claimed) => {
-                        let mut a = Admission::from(&claimed.admission);
-                        a.properties = props;
-                        staged.stage_publication_with_claim(
-                            a,
-                            None,
-                            command.payload.as_ref(),
-                            core::slice::from_ref(&claimed.claim),
-                        )
-                    }
-                    Recipe::MultiClaimedPublication(claimed) => {
-                        let mut a = Admission::from(&claimed.admission);
-                        a.properties = props;
-                        staged.stage_publication_with_claim(
-                            a,
-                            None,
-                            command.payload.as_ref(),
-                            claimed.claims.as_slice(),
-                        )
-                    }
-                    Recipe::RetainedPublication(value) => {
-                        let mut a = Admission::from(&value.admission);
-                        a.properties = props;
-                        staged.stage_publication(
-                            a,
-                            Some(&value.retain_targets),
-                            command.payload.as_ref(),
-                        )
-                    }
-                    Recipe::RetainedQos0(value) => {
-                        let mut a = Admission::from(value);
-                        a.properties = props;
-                        staged.stage_publication(
-                            a,
-                            Some(&value.retain_targets),
-                            command.payload.as_ref(),
-                        )
-                    }
-                    Recipe::ExpiringPublication(value) => {
-                        let (mut admit, mask) = match &value.admission {
-                            ExpiringAdmission::Qos12(v) => (
-                                Admission::from(&v.admission),
-                                v.admission.retain.then_some(&v.retain_targets),
-                            ),
-                            ExpiringAdmission::Qos0(v) => {
-                                (Admission::from(v), Some(&v.retain_targets))
-                            }
-                        };
-                        admit.expiry = Some(value.expiry);
-                        admit.properties = props;
-                        staged.stage_publication(admit, mask, command.payload.as_ref())
-                    }
-                    _ => Err(RejectReason::PreconditionFailed),
-                }
-            }
+            Recipe::AnnotatedPublication(_)
+            | Recipe::ExpiringPublication(_)
+            | Recipe::AdmitPublication(_)
+            | Recipe::ClaimedPublication(_)
+            | Recipe::MultiClaimedPublication(_)
+            | Recipe::RetainedPublication(_)
+            | Recipe::RetainedQos0(_)
+            | Recipe::WideAdmit(_)
+            | Recipe::WideRetainedQos0(_) => match admission(recipe) {
+                Some(admit) => staged.stage_publication(admit, command.payload.as_ref()),
+                None => Err(RejectReason::PreconditionFailed),
+            },
             Recipe::WillPublication(value) => {
-                will_memory::publish(&mut staged, value, command.payload.as_ref())
+                will_memory::publish(&mut staged, &value.into(), command.payload.as_ref())
             }
-            Recipe::AdmitPublication(admit) => {
-                staged.stage_admission(admit, command.payload.as_ref())
+            Recipe::WideWill(value) => {
+                will_memory::publish(&mut staged, &value.into(), command.payload.as_ref())
             }
-            Recipe::ClaimedPublication(claimed) => staged.stage_publication_with_claim(
-                Admission::from(&claimed.admission),
-                None,
-                command.payload.as_ref(),
-                core::slice::from_ref(&claimed.claim),
-            ),
-            Recipe::MultiClaimedPublication(claimed) => staged.stage_publication_with_claim(
-                Admission::from(&claimed.admission),
-                None,
-                command.payload.as_ref(),
-                claimed.claims.as_slice(),
-            ),
-            Recipe::RetainedPublication(value) => staged.stage_publication(
-                Admission::from(&value.admission),
-                Some(&value.retain_targets),
-                command.payload.as_ref(),
-            ),
-            Recipe::RetainedQos0(value) => staged.stage_publication(
-                Admission::from(value),
-                Some(&value.retain_targets),
-                command.payload.as_ref(),
-            ),
             Recipe::ReplaySubscriptions(value) => {
-                retained_memory::subscribe(&mut staged, value, None, self.access.0.as_deref())
+                let access = self.access.0.as_deref();
+                replay_memory::subscribe(&mut staged, value, None, access, self.inline_replays)
             }
-            Recipe::TimedReplaySubscriptions(value) => retained_memory::subscribe(
+            Recipe::TimedReplaySubscriptions(value) => replay_memory::subscribe(
                 &mut staged,
                 &value.replay,
                 Some(value.observed),
                 self.access.0.as_deref(),
+                self.inline_replays,
             ),
-            Recipe::ExpiringPublication(value) => {
-                let (mut admit, mask) = match &value.admission {
-                    ExpiringAdmission::Qos12(v) => (
-                        Admission::from(&v.admission),
-                        v.admission.retain.then_some(&v.retain_targets),
-                    ),
-                    ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
-                };
-                admit.expiry = Some(value.expiry);
-                staged.stage_publication(admit, mask, command.payload.as_ref())
+            Recipe::ReplayPage(value) => {
+                replay_memory::page(&mut staged, value, self.access.0.as_deref())
             }
             Recipe::MarkDeliveryStarted(command) => staged.stage_started(command),
             Recipe::ExpireDelivery(command) => staged.stage_expired(command),
@@ -2686,7 +2573,7 @@ impl DurableStore for MemoryStore {
                 staged.operations.insert(
                     operation,
                     OperationRecord {
-                        recipe: canonical,
+                        recipe: receipt,
                         decision: Decision::Committed(facts),
                     },
                 );
@@ -2697,7 +2584,7 @@ impl DurableStore for MemoryStore {
             }
             // The staged copy, with whatever rows it already held, is
             // dropped here.
-            Err(reason) => self.commit_rejection(operation, canonical, reason),
+            Err(reason) => self.commit_rejection(operation, receipt, reason),
         }
     }
 
@@ -2819,7 +2706,7 @@ impl DurableStore for MemoryStore {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -2837,10 +2724,16 @@ impl DurableStore for MemoryStore {
         let mut items =
             BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
         let mut more = false;
-        for (delivery, record) in &state.obligations {
-            if after.is_some_and(|after| *delivery <= after) || record.target != session {
-                continue;
-            }
+        let frontier = replay_memory::frontier(state, session);
+        let mut rows: Vec<_> = state
+            .obligations
+            .iter()
+            .map(|(delivery, record)| (record.place(*delivery), delivery, record))
+            .filter(|(place, _, record)| record.target == session && Some(*place) > after)
+            .filter(|(place, ..)| frontier.is_none_or(|frontier| place.order_rev <= frontier))
+            .collect();
+        rows.sort_by_key(|(place, ..)| *place);
+        for (_, delivery, record) in rows {
             if items.len() == limit {
                 more = true;
                 break;
@@ -2873,6 +2766,7 @@ impl DurableStore for MemoryStore {
             let claim = delivery_claim(state, *delivery, record)?;
             items
                 .try_push(WorkItem {
+                    order_rev: record.order_rev,
                     delivery: *delivery,
                     target: record.target,
                     target_revision: record.target_revision,
@@ -2889,11 +2783,15 @@ impl DurableStore for MemoryStore {
                 .map_err(|_| ReadError::LimitExceeded)?;
         }
         let next = if more {
-            items.as_slice().last().map(|item| item.delivery)
+            items.as_slice().last().map(WorkItem::cursor)
         } else {
             None
         };
-        Ok(WorkPage { items, next })
+        Ok(WorkPage {
+            items,
+            next,
+            frontier,
+        })
     }
 
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {
@@ -2910,16 +2808,11 @@ impl MemoryStore {
                 .sequence()
                 .get()
                 .checked_sub(closure.through.get());
-            let window = if class == Some(ReceiptClass::Business) {
-                RECEIPT_DATA_WINDOW
-            } else {
-                RECEIPT_WINDOW
-            };
-            if span.is_none_or(|span| span > window as u64) {
+            if span.is_none_or(|span| span > RECEIPT_WINDOW as u64) {
                 return false;
             }
         }
-        class != Some(ReceiptClass::Business)
+        !class.is_some_and(ReceiptClass::starts_work)
             || state.receipt_frontiers.is_empty()
             || state.accounts.receipt_slots.get()
                 < state

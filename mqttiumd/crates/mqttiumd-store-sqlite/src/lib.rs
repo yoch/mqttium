@@ -49,6 +49,7 @@
 
 #![forbid(unsafe_code)]
 
+mod admission;
 mod codec;
 #[cfg(all(test, feature = "kill-points"))]
 mod commit_error_tests;
@@ -60,6 +61,7 @@ mod policy_transition;
 mod pubsub;
 mod reader;
 mod receipts;
+mod replay;
 mod retained;
 mod schema;
 mod security;
@@ -77,35 +79,37 @@ use rusqlite::config::DbConfig;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
+use sha2::{Digest, Sha256};
 
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
 use mqttiumd_contract::command::{
-    AdmitPublication, Command, EpochLedger, EpochPhase, InlineClaim, LedgerOpening, OpenEpoch,
-    Recipe, RecipeError, ReleaseInbound,
+    Command, EpochLedger, EpochPhase, FrozenRecipe, InlineClaim, LAST_KIND, LedgerOpening,
+    OpenEpoch, Recipe, RecipeError, ReleaseInbound,
 };
 use mqttiumd_contract::effects::{InboundPhase, RecoveredFact};
 use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, OperationSeq, OutboundPacketId, PayloadId,
     PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
-use mqttiumd_contract::message_expiry::{
-    ExpiringAdmission, ExpiryState, MessageExpiry, MessageTime,
-};
+use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{
     CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::WorkCursor;
+use mqttiumd_contract::replay_page::InlineBounds;
+use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
-    MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OperationRecord,
-    OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
-    ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
-    RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
-    SessionClockAnchor, SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause,
-    WorkPage, exceeds, message_bytes, publication_bytes, will_content,
+    DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    MESSAGE_BYTES, MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts,
+    OperationRecord, OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord,
+    RECIPIENT_BYTES, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
+    ReplayStreamRecord, Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES,
+    STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord,
+    SessionState, Settled, UnknownCause, WorkPage, exceeds, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -113,10 +117,11 @@ use mqttiumd_contract::receipts::{
     ReceiptCollectionReply, ReceiptOrigin,
 };
 
+use admission::{Admission, Targets};
 use codec::{
-    Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, blob_usize, cause_code,
-    code_cause, code_inbound_phase, code_obligation_phase, code_qos, code_session_state,
-    codes_reason, exchange_blob, inbound_phase_code, obligation_phase_code, qos_code, reason_codes,
+    Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, cause_code, code_cause,
+    code_inbound_phase, code_obligation_phase, code_qos, code_session_state, codes_reason,
+    exchange_blob, inbound_phase_code, obligation_phase_code, qos_code, reason_codes,
     session_state_code, u64_blob, usize_blob,
 };
 
@@ -157,8 +162,6 @@ pub(crate) struct StoreCaches {
     /// The stored active sessions and routes, which their limits count.
     pub(crate) sessions: counts::Stored,
     pub(crate) routes: counts::Stored,
-    /// The counts of the accounts the file does not hold, when known.
-    messages: Option<counts::Messages>,
     /// The access policy the retained replay serves under (`None`: allow
     /// everything), installed by `DurableStore::set_access_policy`. Not a
     /// cache of the file: no invalidation clears it.
@@ -169,6 +172,9 @@ pub(crate) struct StoreCaches {
     /// `access` is refused (`pubsub::claim`).
     /// Not a cache: no invalidation clears it.
     pub(crate) purging: bool,
+    /// What a SUBSCRIBE serves itself of its retained replay. Not a cache: no
+    /// invalidation clears it.
+    pub(crate) inline_replays: InlineBounds,
 }
 
 impl StoreCaches {
@@ -193,7 +199,6 @@ impl StoreCaches {
         self.retained = None;
         self.sessions = counts::Stored::default();
         self.routes = counts::Stored::default();
-        self.messages = None;
     }
 
     pub(crate) fn clear_receipt_caches(&mut self) {
@@ -207,22 +212,6 @@ impl StoreCaches {
     fn settle_counts(&mut self, meta: &Meta, committed: bool) {
         self.sessions.settle(meta.sessions_staged, committed);
         self.routes.settle(meta.routes_staged, committed);
-        let left = counts::Messages::of(&meta.accounts);
-        self.messages = (committed || self.messages == Some(left)).then_some(left);
-    }
-
-    /// The metadata a write transaction starts from, its accounts complete:
-    /// the counts the file does not hold are those this connection knows, or
-    /// are counted once more.
-    fn writable_meta(&mut self, conn: &Connection) -> Result<Meta, Fault> {
-        let mut meta = read_meta(conn)?;
-        let messages = match self.messages {
-            Some(messages) => messages,
-            None => *self.messages.insert(counts::Messages::count(conn)?),
-        };
-        messages.complete(&mut meta.accounts);
-        meta.before = meta.accounts;
-        Ok(meta)
     }
 
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
@@ -344,8 +333,12 @@ impl TxDelta {
         if let Some(retained) = &mut caches.retained {
             for (topic, change) in self.retained_changes {
                 match change {
-                    retained::RetainedDelta::Set(entry) => retained.apply_set(topic, entry),
-                    retained::RetainedDelta::Remove => retained.apply_remove(&topic),
+                    retained::RetainedDelta::Set(entry) => {
+                        retained.topics.insert(&topic, entry);
+                    }
+                    retained::RetainedDelta::Remove => {
+                        retained.topics.remove(&topic);
+                    }
                 }
             }
         }
@@ -364,74 +357,6 @@ pub use snapshot::{
     PreparedImage, StateMeta, StateRows, Written, prepare_state_image, prepare_state_image_in,
     remove_state_sidecars, save_state_atomic, sync_parent_dir,
 };
-
-#[derive(Clone, Copy)]
-struct Admission<'a> {
-    expiry: Option<MessageExpiry>,
-    properties: Option<&'a std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
-    operation: OperationId,
-    request: Option<mqttiumd_contract::ids::RequestId>,
-    /// A Will's frozen ClientID and owner; None for a client's PUBLISH.
-    will_source: Option<(&'a [u8], Option<&'a SharedBytes>)>,
-    publication: PublicationId,
-    source_session: SessionId,
-    source_revision: Revision,
-    inbound: Option<(
-        mqttiumd_contract::ids::InboundPacketId,
-        mqttiumd_contract::ids::ExchangeId,
-    )>,
-    route_revision: Revision,
-    qos: Qos,
-    retain: bool,
-    topic: &'a SharedBytes,
-    payload: mqttiumd_contract::command::PayloadRef,
-    costs: mqttiumd_contract::command::Costs,
-    targets: &'a [mqttiumd_contract::command::Target],
-}
-impl<'a> From<&'a AdmitPublication> for Admission<'a> {
-    fn from(a: &'a AdmitPublication) -> Self {
-        Self {
-            expiry: None,
-            properties: None,
-            operation: a.operation,
-            request: Some(a.request),
-            will_source: None,
-            publication: a.publication,
-            source_session: a.source.session,
-            source_revision: a.source.session_revision,
-            inbound: Some((a.source.packet_id, a.source.exchange)),
-            route_revision: a.route_revision,
-            qos: a.qos,
-            retain: a.retain,
-            topic: &a.topic,
-            payload: a.payload,
-            costs: a.costs,
-            targets: a.targets.as_slice(),
-        }
-    }
-}
-impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
-    fn from(a: &'a mqttiumd_contract::retained::RetainedQos0) -> Self {
-        Self {
-            expiry: None,
-            properties: None,
-            operation: a.operation,
-            request: Some(a.request),
-            will_source: None,
-            publication: a.publication,
-            source_session: a.session,
-            source_revision: a.session_revision,
-            inbound: None,
-            route_revision: a.route_revision,
-            qos: Qos::AtMostOnce,
-            retain: true,
-            topic: &a.topic,
-            payload: a.payload,
-            costs: a.costs,
-            targets: a.targets.as_slice(),
-        }
-    }
-}
 
 /// Whether this compiled store carries test-only transaction kill points.
 /// The bench checks this before writing a campaign, including when Cargo
@@ -552,8 +477,11 @@ pub enum OpenError {
     Corrupt,
     /// The `.mlog` journal of a log store has a layout this build does not
     /// read (a v2 log written before its footers were keyed): refused from
-    /// its header, before anything is replayed or cut.
-    UnsupportedLogFormat,
+    /// its header, whose version this is, before anything is replayed or cut.
+    UnsupportedLogFormat(u16),
+    /// The data set has retained replays under way, which a store in memory
+    /// does not finish yet: refused before anything is written.
+    UnsupportedReplays,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
     /// `PRAGMA quick_check` found the file damaged; its first lines.
@@ -738,12 +666,21 @@ struct Meta {
     routes_staged: i64,
 }
 
+impl Meta {
+    /// The revision of the state once the command under way is committed: the
+    /// place of what it stores in the order of the commits. At the end of the
+    /// counter no commit follows.
+    const fn commit_revision(&self) -> Revision {
+        Revision::new(self.revision.saturating_add(1))
+    }
+}
+
 type Guard<T> = Result<T, Abort<RejectReason>>;
 
 /// Builds one recovered fact from a row; an inner error is a fact that
 /// cannot be built within its budget, in its place.
 /// The sections of a recovery inventory after its three headers, in order.
-const SECTIONS: usize = 7;
+const SECTIONS: usize = 8;
 
 /// One section of the inventory: what it selects, from where, and the key
 /// that orders it, unique in its rows. `?1` is the code of an active
@@ -801,9 +738,10 @@ const fn section_bound(bounds: InventoryRows, index: usize) -> usize {
     match index {
         0 => bounds.routes,
         1 => bounds.sessions,
-        2 => bounds.inbound,
-        3 => bounds.obligations,
-        4 => bounds.receipt_origins,
+        2 => bounds.replay_streams,
+        3 => bounds.inbound,
+        4 => bounds.obligations,
+        5 => bounds.receipt_origins,
         _ => bounds.receipts,
     }
 }
@@ -843,6 +781,12 @@ const INVENTORY: [Section; SECTIONS] = [
         key_count: 1,
     },
     Section {
+        columns: "EXISTS(SELECT 1 FROM routes r WHERE r.session=x.session AND r.topic=x.filter)",
+        from: "replay_streams x WHERE ?1=?1 AND ?2=?2",
+        keys: "x.session, x.cutoff_rev, x.filter",
+        key_count: 3,
+    },
+    Section {
         columns: "packet_id, exchange, publication, phase",
         from: "inbound WHERE ?1 = ?1 AND ?2 = ?2",
         keys: "session, packet_id",
@@ -851,7 +795,7 @@ const INVENTORY: [Section; SECTIONS] = [
     Section {
         columns: "o.publication,o.idx,o.target,o.target_revision,c.packet_id,c.claim,c.target,\
                   c.target_revision,o.qos,s.revision,s.state,p.expiry_domain,p.expiry_tick,\
-                  p.expiry_interval,c.started,o.phase",
+                  p.expiry_interval,c.started,o.phase,o.cause,o.order_rev",
         from: "obligations o LEFT JOIN publications p ON p.id=o.publication \
                LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                LEFT JOIN sessions s ON s.id=o.target \
@@ -967,74 +911,90 @@ fn blob(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
     reader::copy_blob(row, index, ReadBudget::SNAPSHOT.max_field_bytes)
 }
 
-/// The row of the metadata. The file does not hold the counts of the messages
-/// and of the Wills (`counts::Messages`): they are 0 in the accounts read
-/// here, and `StoreCaches::writable_meta` gives them to what charges.
+/// The row of the metadata.
 fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     #[cfg(test)]
     if let Some(error) = transaction_read_tests::take_if_transaction(conn) {
         return Err(Fault::Read(error));
     }
     let mut statement = conn.prepare_cached(
-        "SELECT format, incarnation, last_opened, opened_by, collected_through, revision,
+        "SELECT format, opened_by, incarnation, last_opened, collected_through, revision,
                 next_session, route_revision,
-                limit_payload_bytes, limit_references, limit_exchange_slots,
+                limit_stored_budget, limit_references, limit_exchange_slots,
                 limit_receipt_slots, max_targets_per_admission, max_topic_bytes,
-                max_payload_bytes, max_sessions, max_route_targets,
-                used_payload_bytes, used_references, used_exchange_slots, used_receipt_slots
+                max_payload_bytes, max_sessions, max_subscriptions,
+                max_subscriptions_per_session, max_route_targets, max_retained_topics,
+                max_wills, limit_retained_budget, limit_wills_budget, budget_msg_overhead,
+                budget_extra_recipient,
+                used_payloads, used_payload_bytes, used_publication_bytes, used_references,
+                used_wills, used_will_bytes, used_retained, used_retained_bytes,
+                used_exchange_slots, used_receipt_slots
            FROM meta WHERE one = 1",
     )?;
     let mut rows = statement.query([])?;
     let row = rows.next()?.ok_or(Fault::Corrupt)?;
-    let format = match row.get_ref(0)? {
-        rusqlite::types::ValueRef::Text(bytes) if bytes == FORMAT.as_bytes() => FORMAT,
-        _ => return Err(Fault::Corrupt),
-    };
-    let mut b: [&[u8]; 20] = [&[]; 20];
-    for index in 1..21 {
-        if index == 3 && matches!(row.get_ref(index)?, rusqlite::types::ValueRef::Null) {
-            continue;
-        }
-        b[index - 1] = reader::borrow_blob(row, index, if index == 3 { 24 } else { 8 })?;
-    }
-    if format != FORMAT {
+    if !matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Text(bytes) if bytes == FORMAT.as_bytes())
+    {
         return Err(Fault::Corrupt);
     }
-    let opened_by = if b[2].is_empty() {
-        None
-    } else {
-        Some(blob_attempt(b[2])?)
+    let opened_by = match row.get_ref(1)? {
+        rusqlite::types::ValueRef::Null => None,
+        _ => Some(blob_attempt(reader::borrow_blob(row, 1, 24)?)?),
     };
+    // Each number that follows, in the order of the columns.
+    let mut index = 1;
+    let mut next = || -> Result<u64, Fault> {
+        index += 1;
+        Ok(blob_u64(reader::borrow_blob(row, index, 8)?)?)
+    };
+    let size = |number: u64| usize::try_from(number).map_err(|_| Fault::Corrupt);
     let ledger = EpochLedger::from_durable(
-        StoreIncarnation::new(blob_u64(b[0])?),
-        RunEpoch::new(blob_u64(b[1])?),
+        StoreIncarnation::new(next()?),
+        RunEpoch::new(next()?),
         opened_by,
     )
     .map_err(|_| Fault::Corrupt)?;
+    let collected_through = RunEpoch::new(next()?);
+    let revision = next()?;
+    let next_session = SessionId::new(next()?);
+    let route_revision = Revision::new(next()?);
+    let limits = Limits {
+        stored_bytes: next()?,
+        references: References::new(next()?),
+        exchange_slots: ExchangeSlots::new(next()?),
+        receipt_slots: ReceiptSlots::new(next()?),
+        max_targets_per_admission: size(next()?)?,
+        max_topic_bytes: size(next()?)?,
+        max_payload_bytes: size(next()?)?,
+        max_sessions: size(next()?)?,
+        max_subscriptions: size(next()?)?,
+        max_subscriptions_per_session: size(next()?)?,
+        max_route_targets: size(next()?)?,
+        max_retained_topics: size(next()?)?,
+        max_wills: size(next()?)?,
+    };
+    if budget_rule(&limits) != [next()?, next()?, next()?, next()?] {
+        return Err(Fault::Corrupt);
+    }
     let accounts = Accounts {
-        payload_bytes: PayloadBytes::new(blob_u64(b[16])?),
-        references: References::new(blob_u64(b[17])?),
-        exchange_slots: ExchangeSlots::new(blob_u64(b[18])?),
-        receipt_slots: ReceiptSlots::new(blob_u64(b[19])?),
-        ..Accounts::NONE
+        payloads: next()?,
+        payload_bytes: PayloadBytes::new(next()?),
+        publication_bytes: next()?,
+        references: References::new(next()?),
+        wills: next()?,
+        will_bytes: next()?,
+        retained: next()?,
+        retained_bytes: next()?,
+        exchange_slots: ExchangeSlots::new(next()?),
+        receipt_slots: ReceiptSlots::new(next()?),
     };
     Ok(Meta {
         ledger,
-        collected_through: RunEpoch::new(blob_u64(b[3])?),
-        revision: blob_u64(b[4])?,
-        next_session: SessionId::new(blob_u64(b[5])?),
-        route_revision: Revision::new(blob_u64(b[6])?),
-        limits: Limits {
-            stored_bytes: blob_u64(b[7])?,
-            references: References::new(blob_u64(b[8])?),
-            exchange_slots: ExchangeSlots::new(blob_u64(b[9])?),
-            receipt_slots: ReceiptSlots::new(blob_u64(b[10])?),
-            max_targets_per_admission: blob_usize(b[11])?,
-            max_topic_bytes: blob_usize(b[12])?,
-            max_payload_bytes: blob_usize(b[13])?,
-            max_sessions: blob_usize(b[14])?,
-            max_route_targets: blob_usize(b[15])?,
-        },
+        collected_through,
+        revision,
+        next_session,
+        route_revision,
+        limits,
         accounts,
         before: accounts,
         expiring_staged: 0,
@@ -1043,30 +1003,63 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     })
 }
 
-fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
-    let limits = meta.limits;
-    let accounts = meta.accounts;
+/// What decides, with the limits, what the stored messages may take: the share
+/// of the retained ones, that of the Wills, and what a message and each other
+/// recipient take beside its content. The file records it with the limits,
+/// since what it holds was admitted under both.
+fn budget_rule(limits: &Limits) -> [u64; 4] {
+    [
+        limits.retained_bytes(),
+        limits.will_bytes(),
+        MESSAGE_BYTES,
+        RECIPIENT_BYTES,
+    ]
+}
+
+/// Writes the row of the metadata of a new file.
+fn create_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+    conn.execute(
+        "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
+             next_session, route_revision, limit_stored_budget, limit_retained_budget,
+             limit_wills_budget, limit_references, limit_exchange_slots, limit_receipt_slots,
+             max_targets_per_admission, max_topic_bytes, max_payload_bytes, max_sessions,
+             max_subscriptions, max_subscriptions_per_session, max_route_targets,
+             max_retained_topics, max_wills, budget_msg_overhead, budget_extra_recipient,
+             used_payload_bytes, used_payloads, used_publication_bytes, used_references,
+             used_exchange_slots, used_receipt_slots, used_wills, used_will_bytes,
+             used_retained, used_retained_bytes)
+         VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2,
+             ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
+        params![FORMAT, u64_blob(0).as_slice()],
+    )?;
+    write_run(conn, meta)?;
+    write_meta(conn, meta)
+}
+
+/// Writes what only the opening of an epoch changes: the ledger, and the
+/// limits of the run.
+fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+    let limits = &meta.limits;
     let opened_by = meta.ledger.opened_by().map(attempt_blob);
+    let [retained, wills, message, recipient] = budget_rule(limits);
     let changed = conn
         .prepare_cached(
             "UPDATE meta SET incarnation = ?1, last_opened = ?2, opened_by = ?3,
-                collected_through = ?4, revision = ?5, next_session = ?6, route_revision = ?7,
-                limit_payload_bytes = ?8, limit_references = ?9, limit_exchange_slots = ?10,
-                limit_receipt_slots = ?11, max_targets_per_admission = ?12,
-                max_topic_bytes = ?13, max_payload_bytes = ?14, max_sessions = ?15,
-                max_route_targets = ?16, used_payload_bytes = ?17, used_references = ?18,
-                used_exchange_slots = ?19, used_receipt_slots = ?20
+                limit_stored_budget = ?4, limit_retained_budget = ?5, limit_wills_budget = ?6,
+                limit_references = ?7, limit_exchange_slots = ?8, limit_receipt_slots = ?9,
+                max_targets_per_admission = ?10, max_topic_bytes = ?11, max_payload_bytes = ?12,
+                max_sessions = ?13, max_subscriptions = ?14, max_subscriptions_per_session = ?15,
+                max_route_targets = ?16, max_retained_topics = ?17, max_wills = ?18,
+                budget_msg_overhead = ?19, budget_extra_recipient = ?20
           WHERE one = 1",
         )?
         .execute(params![
             u64_blob(meta.ledger.incarnation().get()),
             u64_blob(meta.ledger.last_opened().get()),
             opened_by.as_ref().map(<[u8; 24]>::as_slice),
-            u64_blob(meta.collected_through.get()),
-            u64_blob(meta.revision),
-            u64_blob(meta.next_session.get()),
-            u64_blob(meta.route_revision.get()),
             u64_blob(limits.stored_bytes),
+            u64_blob(retained),
+            u64_blob(wills),
             u64_blob(limits.references.get()),
             u64_blob(limits.exchange_slots.get()),
             u64_blob(limits.receipt_slots.get()),
@@ -1074,9 +1067,46 @@ fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
             usize_blob(limits.max_topic_bytes)?,
             usize_blob(limits.max_payload_bytes)?,
             usize_blob(limits.max_sessions)?,
+            usize_blob(limits.max_subscriptions)?,
+            usize_blob(limits.max_subscriptions_per_session)?,
             usize_blob(limits.max_route_targets)?,
+            usize_blob(limits.max_retained_topics)?,
+            usize_blob(limits.max_wills)?,
+            u64_blob(message),
+            u64_blob(recipient),
+        ])?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(Fault::Corrupt)
+    }
+}
+
+/// Writes what every commit may change.
+fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+    let accounts = &meta.accounts;
+    let changed = conn
+        .prepare_cached(
+            "UPDATE meta SET collected_through = ?1, revision = ?2, next_session = ?3,
+                route_revision = ?4, used_payloads = ?5, used_payload_bytes = ?6,
+                used_publication_bytes = ?7, used_references = ?8, used_wills = ?9,
+                used_will_bytes = ?10, used_retained = ?11, used_retained_bytes = ?12,
+                used_exchange_slots = ?13, used_receipt_slots = ?14
+          WHERE one = 1",
+        )?
+        .execute(params![
+            u64_blob(meta.collected_through.get()),
+            u64_blob(meta.revision),
+            u64_blob(meta.next_session.get()),
+            u64_blob(meta.route_revision.get()),
+            u64_blob(accounts.payloads),
             u64_blob(accounts.payload_bytes.get()),
+            u64_blob(accounts.publication_bytes),
             u64_blob(accounts.references.get()),
+            u64_blob(accounts.wills),
+            u64_blob(accounts.will_bytes),
+            u64_blob(accounts.retained),
+            u64_blob(accounts.retained_bytes),
             u64_blob(accounts.exchange_slots.get()),
             u64_blob(accounts.receipt_slots.get()),
         ])?;
@@ -1161,7 +1191,7 @@ impl DecisionColumns {
                 self.reason.ok_or(Corrupt)?,
                 self.resource,
             )?)),
-            4..=13 => Ok(Decision::Committed(pubsub::decode_facts(
+            4..=14 => Ok(Decision::Committed(pubsub::decode_facts(
                 self.decision,
                 self.facts.as_deref().ok_or(Corrupt)?,
             )?)),
@@ -1485,8 +1515,9 @@ fn exists(conn: &Connection, sql: &str, key: &[u8]) -> Result<bool, Fault> {
 /// A completed publication can lose its metadata while its admission receipt
 /// remains an exact identity witness. Only this operation's scope can contain
 /// either incoming identity; collected scopes can never execute again.
-/// Metadata is live while either the inbound exchange or an obligation needs
-/// it. Payload bytes are released separately with their final obligation.
+/// Metadata is live while the inbound exchange, an obligation or the retained
+/// message of its topic needs it: each is found by its key. Payload bytes are
+/// released separately with their final obligation.
 fn discard_completed_publication(
     conn: &Connection,
     meta: &mut Meta,
@@ -1494,9 +1525,11 @@ fn discard_completed_publication(
 ) -> Result<(), Fault> {
     let mut statement = conn.prepare_cached(
         "DELETE FROM publications WHERE id = ?1
-           AND NOT EXISTS (SELECT 1 FROM inbound WHERE publication = ?1)
            AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)
-           AND NOT EXISTS (SELECT 1 FROM retained WHERE publication = ?1)
+           AND NOT EXISTS (SELECT 1 FROM inbound
+                           WHERE session = publications.source AND publication = ?1)
+           AND NOT EXISTS (SELECT 1 FROM retained
+                           WHERE topic = publications.topic AND publication = ?1)
          RETURNING expiry_interval IS NOT NULL, length(topic)+coalesce(length(properties),0)",
     )?;
     publications_left(meta, statement.query([publication])?)
@@ -1529,57 +1562,6 @@ fn publication_left(meta: &mut Meta, expiring: bool, own_bytes: i64) -> Result<(
     Ok(())
 }
 
-/// Cached variant of `discard_completed_publication`: when the retained cache
-/// is loaded, avoids scanning the unindexed `retained.publication` column and
-/// skips the `DELETE` altogether while a retained row still holds `publication`.
-fn discard_completed_publication_cached(
-    conn: &Connection,
-    meta: &mut Meta,
-    caches: &StoreCaches,
-    group_delta: &TxDelta,
-    member_delta: &TxDelta,
-    publication: PublicationId,
-) -> Result<(), Fault> {
-    match retained::holds_publication(caches, group_delta, member_delta, publication) {
-        Some(true) => Ok(()),
-        Some(false) => {
-            let bytes = publication.to_be_bytes();
-            let mut statement = conn.prepare_cached(
-                "DELETE FROM publications WHERE id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM inbound WHERE publication = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)
-                 RETURNING expiry_interval IS NOT NULL, length(topic)+coalesce(length(properties),0)",
-            )?;
-            publications_left(meta, statement.query([bytes.as_slice()])?)
-        }
-        None => discard_completed_publication(conn, meta, &publication.to_be_bytes()),
-    }
-}
-
-fn stage_admission(
-    conn: &Connection,
-    meta: &mut Meta,
-    caches: &mut StoreCaches,
-    delta: &TxDelta,
-    member_delta: &mut TxDelta,
-    admit: &AdmitPublication,
-    payload: Option<&SharedBytes>,
-) -> Guard<CommitFacts> {
-    stage_publication(
-        conn,
-        meta,
-        caches,
-        delta,
-        member_delta,
-        Admission::from(admit),
-        None,
-        payload,
-    )
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal SQLite staging helper carries transaction context and member delta"
-)]
 fn stage_publication(
     conn: &Connection,
     meta: &mut Meta,
@@ -1587,35 +1569,7 @@ fn stage_publication(
     delta: &TxDelta,
     member_delta: &mut TxDelta,
     admit: Admission<'_>,
-    retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
     payload: Option<&SharedBytes>,
-) -> Guard<CommitFacts> {
-    stage_publication_with_claim(
-        conn,
-        meta,
-        caches,
-        delta,
-        member_delta,
-        admit,
-        retained_mask,
-        payload,
-        &[],
-    )
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal SQLite staging helper carries transaction context and optional inline claims"
-)]
-fn stage_publication_with_claim(
-    conn: &Connection,
-    meta: &mut Meta,
-    caches: &mut StoreCaches,
-    delta: &TxDelta,
-    member_delta: &mut TxDelta,
-    admit: Admission<'_>,
-    retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
-    payload: Option<&SharedBytes>,
-    inline_claims: &[InlineClaim],
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     let operation = admit.operation;
@@ -1656,7 +1610,7 @@ fn stage_publication_with_claim(
     } else {
         false
     };
-    let targets = admit.targets;
+    let (targets, inline_claims) = (admit.targets, admit.claims);
     if targets.len() > meta.limits.max_targets_per_admission
         || (admit.will_source.is_none() && admit.topic.len() > meta.limits.max_topic_bytes)
         || admit.route_revision != meta.route_revision
@@ -1677,7 +1631,7 @@ fn stage_publication_with_claim(
     // An inbound QoS 2 exchange: a Will at QoS 2 has none.
     let exactly_once = admit.qos == Qos::ExactlyOnce && admit.will_source.is_none();
     let reference_count = u64::try_from(targets.len()).map_err(|_| Abort::Refused(failed))?
-        + u64::from(retained_mask.is_some() && length > 0);
+        + u64::from(admit.retained && length > 0);
     if admit.costs.payload_bytes != admit.payload.length
         || admit.costs.references.get() != reference_count
         || admit.costs.exchange_slots.get() != u64::from(exactly_once)
@@ -1695,13 +1649,13 @@ fn stage_publication_with_claim(
         )?;
     }
 
-    let will_install_retained = retained_mask.is_some() && length > 0 && !expired;
+    let will_install_retained = admit.retained && length > 0 && !expired;
     let reference_count = if expired { 0 } else { reference_count };
     // A publication is kept while an obligation, a retained value or an
     // exchange refers to it: without any there is no row to make.
     let kept = reference_count > 0 || exactly_once;
     let retained_warm = caches.retained.is_some();
-    if retained_mask.is_some()
+    if admit.retained
         && let Some(base) = caches.retained.as_ref()
         && retained::current_entry(base, delta, member_delta, admit.topic.as_slice()).is_some_and(
             |old| old.publication == admit.publication || old.payload == admit.payload.id,
@@ -1709,8 +1663,8 @@ fn stage_publication_with_claim(
     {
         return refused(failed);
     }
-    let check_pub_pk = !kept || (retained_mask.is_some() && !retained_warm);
-    let check_payload_pk = reference_count == 0 || (retained_mask.is_some() && !retained_warm);
+    let check_pub_pk = !kept || (admit.retained && !retained_warm);
+    let check_payload_pk = reference_count == 0 || (admit.retained && !retained_warm);
     if retained::single_identity_was_used(
         conn,
         meta,
@@ -1732,7 +1686,7 @@ fn stage_publication_with_claim(
         admit.topic.as_slice(),
         admit.properties.map(std::sync::Arc::as_ref),
     );
-    if retained_mask.is_some() {
+    if admit.retained {
         retained::prepare_mutation(
             conn,
             meta,
@@ -1797,7 +1751,10 @@ fn stage_publication_with_claim(
     {
         return refused(failed);
     }
-    for (target_index, target) in targets.iter().enumerate() {
+    for index in 0..targets.len() {
+        let (target, retain) = targets
+            .get(admit.publication, index)
+            .ok_or(Abort::Refused(failed))?;
         active_session_cached(conn, caches, delta, target.session, target.session_revision)?;
         if expired {
             continue;
@@ -1809,8 +1766,8 @@ fn stage_publication_with_claim(
         );
         if conn
             .prepare_cached(
-                "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, phase, retain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, phase, retain, order_rev)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(publication, idx) DO NOTHING",
             )?
             .execute(params![
@@ -1821,7 +1778,8 @@ fn stage_publication_with_claim(
                 qos_code(target.effective_qos),
                 cause_code(target.cause),
                 obligation_phase_code(mqttiumd_store_api::ObligationPhase::Pending),
-                i64::from(retained_mask.is_some_and(|mask| mask.is_set(target_index))),
+                i64::from(retain),
+                meta.commit_revision().to_be_bytes().as_slice(),
             ])?
             == 0
         {
@@ -1833,22 +1791,25 @@ fn stage_publication_with_claim(
         if expired {
             return refused(failed);
         }
+        let claimed =
+            |claim: &InlineClaim| targets.get(admit.publication, usize::from(claim.target_index));
+        let session = |claim| claimed(claim).map(|(target, _)| target.session);
         let mut prev_index: Option<u16> = None;
         for (pos, claim) in inline_claims.iter().enumerate() {
             if prev_index.is_some_and(|prev| claim.target_index <= prev) {
                 return refused(failed);
             }
             prev_index = Some(claim.target_index);
-            let Some(target) = targets.get(usize::from(claim.target_index)) else {
+            let Some((target, _)) = claimed(claim) else {
                 return refused(failed);
             };
             if target.effective_qos == Qos::AtMostOnce {
                 return refused(failed);
             }
             if inline_claims.len() <= 16
-                && inline_claims[..pos].iter().any(|earlier| {
-                    targets[usize::from(earlier.target_index)].session == target.session
-                })
+                && inline_claims[..pos]
+                    .iter()
+                    .any(|earlier| session(earlier) == Some(target.session))
             {
                 return refused(failed);
             }
@@ -1879,7 +1840,7 @@ fn stage_publication_with_claim(
         if inline_claims.len() > 16 {
             let mut seen = BTreeSet::new();
             for claim in inline_claims {
-                if !seen.insert(targets[usize::from(claim.target_index)].session) {
+                if !seen.insert(session(claim)) {
                     return refused(failed);
                 }
             }
@@ -1941,6 +1902,7 @@ fn stage_publication_with_claim(
             member_delta,
             admit.topic.as_slice(),
             admit.publication,
+            meta.commit_revision(),
             admit.source_session,
             admit.qos,
             admit.payload.id,
@@ -1964,9 +1926,6 @@ fn stage_publication_with_claim(
 fn stage_release(
     conn: &Connection,
     meta: &mut Meta,
-    caches: &StoreCaches,
-    group_delta: &TxDelta,
-    member_delta: &TxDelta,
     release: &ReleaseInbound,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
@@ -2003,18 +1962,7 @@ fn stage_release(
         .ok_or(Abort::Refused(failed))?;
     // The receipt of the release holds a slot like every receipt.
     charge(meta, Accounts::RECEIPT)?;
-    if let Ok(pub_id) = PublicationId::from_be_slice(&publication) {
-        discard_completed_publication_cached(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            pub_id,
-        )?;
-    } else {
-        discard_completed_publication(conn, meta, &publication)?;
-    }
+    discard_completed_publication(conn, meta, &publication)?;
     Ok(CommitFacts::InboundReleased {
         exchange: release.exchange,
     })
@@ -2027,7 +1975,7 @@ fn end_obligation(
     publication: &[u8],
     index: i64,
 ) -> Result<(), Abort<AdminRefused>> {
-    end_obligation_inner(conn, meta, publication, index, false, None)
+    end_obligation_inner(conn, meta, publication, index, false)
 }
 
 fn end_obligation_inner(
@@ -2036,7 +1984,6 @@ fn end_obligation_inner(
     publication: &[u8],
     index: i64,
     outbound_removed: bool,
-    retained_ctx: Option<(&StoreCaches, &TxDelta)>,
 ) -> Result<(), Abort<AdminRefused>> {
     let broken = Abort::Refused(AdminRefused::Inconsistent);
     let removed = if outbound_removed {
@@ -2110,14 +2057,7 @@ fn end_obligation_inner(
             return Ok(());
         }
     }
-    if let Some((caches, group_delta)) = retained_ctx
-        && let Ok(pub_id) = PublicationId::from_be_slice(publication)
-    {
-        let empty = TxDelta::default();
-        discard_completed_publication_cached(conn, meta, caches, group_delta, &empty, pub_id)?;
-    } else {
-        discard_completed_publication(conn, meta, publication)?;
-    }
+    discard_completed_publication(conn, meta, publication)?;
     Ok(())
 }
 
@@ -2205,8 +2145,10 @@ fn stage_admin(
                 return admin_refused(AdminRefused::DuplicateTarget);
             }
             if targets.len() >= meta.limits.max_route_targets
-                || count_within(conn, "routes", mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS)?
-                    >= mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS
+                || count_within(conn, "routes", meta.limits.max_subscriptions)?
+                    >= meta.limits.max_subscriptions
+                || counts::session_routes(conn, &meta.limits, session)?
+                    >= meta.limits.max_subscriptions_per_session
             {
                 return admin_refused(AdminRefused::TableFull);
             }
@@ -2313,11 +2255,22 @@ enum Recognised {
     Absent(EpochPhase),
 }
 
+/// What the store keeps of a command beside its decision.
+fn receipt_of(recipe: &FrozenRecipe) -> Vec<u8> {
+    recipe.receipt(|parts| {
+        let mut digest = Sha256::new();
+        for part in parts {
+            digest.update(part);
+        }
+        digest.finalize().into()
+    })
+}
+
 fn recognise_with_meta(
     conn: &Connection,
     meta: &Meta,
     command: &Command,
-    canonical: &[u8],
+    receipt: &[u8],
     caches: &mut StoreCaches,
     delta: &TxDelta,
 ) -> Recognised {
@@ -2379,7 +2332,7 @@ fn recognise_with_meta(
                 }
                 _ => true,
             };
-            if record.recipe != canonical || !same_payload {
+            if record.recipe != receipt || !same_payload {
                 return Recognised::Settled(Applied::violation(StoreViolation::RecipeMismatch));
             }
             return settled(Settled::from(record.decision));
@@ -2404,7 +2357,7 @@ fn recognise_with_meta(
         Ok(false) => return unknown(UnknownCause::NoReceiptRoom),
         Err(fault) => return unreadable(fault),
     }
-    match will::receipt_capacity_cached(conn, canonical, caches, delta) {
+    match will::receipt_capacity_cached(conn, receipt, caches, delta) {
         Ok(true) => {}
         Ok(false) => return unknown(UnknownCause::NoReceiptRoom),
         Err(fault) => return unreadable(fault),
@@ -2422,174 +2375,53 @@ fn stage_command(
     group_delta: &TxDelta,
     member_delta: &mut TxDelta,
     command: &Command,
-    canonical: &[u8],
+    receipt: &[u8],
 ) -> Guard<CommitFacts> {
     let recipe = command.recipe.get();
     let payload = command.payload.as_ref();
     let facts = match recipe {
-        Recipe::AnnotatedPublication(annotated) => {
-            let props = Some(&annotated.properties);
-            match annotated.inner.as_ref() {
-                Recipe::AdmitPublication(admit) => {
-                    let mut a = Admission::from(admit);
-                    a.properties = props;
-                    stage_publication(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        None,
-                        payload,
-                    )?
-                }
-                Recipe::ClaimedPublication(claimed) => {
-                    let mut a = Admission::from(&claimed.admission);
-                    a.properties = props;
-                    stage_publication_with_claim(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        None,
-                        payload,
-                        core::slice::from_ref(&claimed.claim),
-                    )?
-                }
-                Recipe::MultiClaimedPublication(claimed) => {
-                    let mut a = Admission::from(&claimed.admission);
-                    a.properties = props;
-                    stage_publication_with_claim(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        None,
-                        payload,
-                        claimed.claims.as_slice(),
-                    )?
-                }
-                Recipe::RetainedPublication(value) => {
-                    let mut a = Admission::from(&value.admission);
-                    a.properties = props;
-                    stage_publication(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        Some(&value.retain_targets),
-                        payload,
-                    )?
-                }
-                Recipe::RetainedQos0(value) => {
-                    let mut a = Admission::from(value);
-                    a.properties = props;
-                    stage_publication(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        a,
-                        Some(&value.retain_targets),
-                        payload,
-                    )?
-                }
-                Recipe::ExpiringPublication(value) => {
-                    let (mut admit, mask) = match &value.admission {
-                        ExpiringAdmission::Qos12(v) => (
-                            Admission::from(&v.admission),
-                            v.admission.retain.then_some(&v.retain_targets),
-                        ),
-                        ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
-                    };
-                    admit.expiry = Some(value.expiry);
-                    admit.properties = props;
-                    stage_publication(
-                        conn,
-                        meta,
-                        caches,
-                        group_delta,
-                        member_delta,
-                        admit,
-                        mask,
-                        payload,
-                    )?
-                }
-                _ => return refused(RejectReason::PreconditionFailed),
-            }
-        }
+        Recipe::AnnotatedPublication(_)
+        | Recipe::ExpiringPublication(_)
+        | Recipe::AdmitPublication(_)
+        | Recipe::ClaimedPublication(_)
+        | Recipe::MultiClaimedPublication(_)
+        | Recipe::RetainedPublication(_)
+        | Recipe::RetainedQos0(_)
+        | Recipe::WideAdmit(_)
+        | Recipe::WideRetainedQos0(_) => match Admission::of(recipe) {
+            Some(admit) => stage_publication(
+                conn,
+                meta,
+                caches,
+                group_delta,
+                member_delta,
+                admit,
+                payload,
+            )?,
+            None => return refused(RejectReason::PreconditionFailed),
+        },
         Recipe::WillPublication(value) => will::publish(
             conn,
             meta,
             caches,
             group_delta,
             member_delta,
-            value,
+            &value.into(),
             payload,
         )?,
-        Recipe::AdmitPublication(admit) => stage_admission(
+        Recipe::WideWill(value) => will::publish(
             conn,
             meta,
             caches,
             group_delta,
             member_delta,
-            admit,
-            payload,
-        )?,
-        Recipe::ClaimedPublication(claimed) => stage_publication_with_claim(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            Admission::from(&claimed.admission),
-            None,
-            payload,
-            core::slice::from_ref(&claimed.claim),
-        )?,
-        Recipe::MultiClaimedPublication(claimed) => stage_publication_with_claim(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            Admission::from(&claimed.admission),
-            None,
-            payload,
-            claimed.claims.as_slice(),
-        )?,
-        Recipe::RetainedPublication(value) => stage_publication(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            Admission::from(&value.admission),
-            Some(&value.retain_targets),
-            payload,
-        )?,
-        Recipe::RetainedQos0(value) => stage_publication(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            Admission::from(value),
-            Some(&value.retain_targets),
+            &value.into(),
             payload,
         )?,
         Recipe::ReplaySubscriptions(value) => {
-            retained::subscribe(conn, meta, caches, group_delta, value, None)?
+            replay::subscribe(conn, meta, caches, group_delta, value, None)?
         }
-        Recipe::TimedReplaySubscriptions(value) => retained::subscribe(
+        Recipe::TimedReplaySubscriptions(value) => replay::subscribe(
             conn,
             meta,
             caches,
@@ -2597,35 +2429,13 @@ fn stage_command(
             &value.replay,
             Some(value.observed),
         )?,
-        Recipe::ExpiringPublication(value) => {
-            let (mut admit, mask) = match &value.admission {
-                ExpiringAdmission::Qos12(v) => (
-                    Admission::from(&v.admission),
-                    v.admission.retain.then_some(&v.retain_targets),
-                ),
-                ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
-            };
-            admit.expiry = Some(value.expiry);
-            stage_publication(
-                conn,
-                meta,
-                caches,
-                group_delta,
-                member_delta,
-                admit,
-                mask,
-                payload,
-            )?
-        }
         Recipe::MarkDeliveryStarted(command) => {
             pubsub::mark_started(conn, meta, caches, group_delta, command)?
         }
         Recipe::ExpireDelivery(command) => {
             pubsub::expire(conn, meta, caches, group_delta, command)?
         }
-        Recipe::ReleaseInbound(release) => {
-            stage_release(conn, meta, caches, group_delta, member_delta, release)?
-        }
+        Recipe::ReleaseInbound(release) => stage_release(conn, meta, release)?,
         Recipe::ChangeSubscriptions(command) => {
             pubsub::subscriptions(conn, meta, &mut caches.routes, command)?
         }
@@ -2647,17 +2457,18 @@ fn stage_command(
             member_delta.sessions_invalidated = true;
             facts
         }
+        Recipe::ReplayPage(command) => replay::page(conn, meta, caches, group_delta, command)?,
     };
     let operation = recipe.operation();
-    insert_operation(conn, operation, canonical, Decision::Committed(facts))?;
+    insert_operation(conn, operation, receipt, Decision::Committed(facts))?;
     member_delta.record_op(ReceiptOrigin::of(operation), operation.sequence().get());
     if let Some(bounds) = retained::bounds(recipe)? {
         member_delta
             .witnesses
             .push((ReceiptOrigin::of(operation), bounds));
     }
-    if will::is_open_will_recipe(canonical) {
-        member_delta.open_receipts = member_delta.open_receipts.and(canonical.len());
+    if will::is_open_will_recipe(receipt) {
+        member_delta.open_receipts = member_delta.open_receipts.and(receipt.len());
     }
     Ok(facts)
 }
@@ -2669,22 +2480,22 @@ fn stage_rejection(
     meta: &mut Meta,
     recipe: &Recipe,
     operation: OperationId,
-    canonical: &[u8],
+    receipt: &[u8],
     reason: RejectReason,
     member_delta: &mut TxDelta,
 ) -> Result<(), Abort<()>> {
     charge(meta, Accounts::RECEIPT).map_err(|_| Abort::Refused(()))?;
-    insert_operation(conn, operation, canonical, Decision::Rejected(reason))?;
+    insert_operation(conn, operation, receipt, Decision::Rejected(reason))?;
     member_delta.record_op(ReceiptOrigin::of(operation), operation.sequence().get());
-    if recipe.replay_subscriptions().is_some()
-        && let Some(bounds) = retained::bounds(recipe).ok().flatten()
+    if let Some(bounds) = retained::bounds(recipe).ok().flatten()
+        && bounds.burned_when_refused()
     {
         member_delta
             .witnesses
             .push((ReceiptOrigin::of(operation), bounds));
     }
-    if will::is_open_will_recipe(canonical) {
-        member_delta.open_receipts = member_delta.open_receipts.and(canonical.len());
+    if will::is_open_will_recipe(receipt) {
+        member_delta.open_receipts = member_delta.open_receipts.and(receipt.len());
     }
     Ok(())
 }
@@ -3238,7 +3049,7 @@ enum ExpirySummary {
     Exact(u64),
     /// Not known. `through` is the last publication visited by a pass that
     /// started from the first one, page after page; `None` before it.
-    Owed { through: Option<PublicationId> },
+    Owed { through: Option<ExpiryCursor> },
 }
 
 impl ExpirySummary {
@@ -3263,7 +3074,7 @@ impl ExpirySummary {
     }
 
     /// Whether a page that starts `after` continues the owed pass.
-    fn continues(self, after: Option<PublicationId>) -> bool {
+    fn continues(self, after: Option<ExpiryCursor>) -> bool {
         match self {
             Self::Exact(_) => false,
             Self::Owed { through } => after.is_none() || after == through,
@@ -3274,8 +3085,8 @@ impl ExpirySummary {
     /// of a page that ends a contiguous pass counted, if it could.
     fn swept(
         &mut self,
-        after: Option<PublicationId>,
-        next: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
+        next: Option<ExpiryCursor>,
         recount: Option<u64>,
     ) {
         if !self.continues(after) {
@@ -3430,16 +3241,7 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(schema::TABLES)?;
         tx.execute_batch(schema::INDEXES)?;
-        tx.execute(
-            "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
-                 next_session, route_revision, limit_payload_bytes, limit_references,
-                 limit_exchange_slots, limit_receipt_slots, max_targets_per_admission,
-                 max_topic_bytes, max_payload_bytes, max_sessions, max_route_targets,
-                 used_payload_bytes, used_references, used_exchange_slots, used_receipt_slots)
-             VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
-            params![FORMAT, u64_blob(0).as_slice()],
-        )?;
-        write_meta(&tx, &meta).map_err(|_| OpenError::Corrupt)?;
+        create_meta(&tx, &meta).map_err(|_| OpenError::Corrupt)?;
         if let Some(policy) = policy {
             policy.install(&tx)?;
         }
@@ -3858,7 +3660,7 @@ impl SqliteStore {
                 })?;
             let mut meta = caches
                 .sync(&tx)
-                .and_then(|()| caches.writable_meta(&tx))
+                .and_then(|()| read_meta(&tx))
                 .map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta) {
                 Ok(value) => value,
@@ -3950,7 +3752,7 @@ impl SqliteStore {
                 .map_err(|_| Halt::Unwritten(UnknownCause::Begin))?;
             let mut meta = caches
                 .sync(&tx)
-                .and_then(|()| caches.writable_meta(&tx))
+                .and_then(|()| read_meta(&tx))
                 .map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta, caches, &mut delta) {
                 Ok(value) => value,
@@ -4000,11 +3802,11 @@ impl SqliteStore {
         &mut self,
         recipe: &Recipe,
         operation: OperationId,
-        canonical: &[u8],
+        receipt: &[u8],
         reason: RejectReason,
     ) -> Applied {
         let written = self.transact_cached(|conn, meta, _caches, delta| {
-            stage_rejection(conn, meta, recipe, operation, canonical, reason, delta)
+            stage_rejection(conn, meta, recipe, operation, receipt, reason, delta)
         });
         rejection_answer(&written, reason)
     }
@@ -4013,7 +3815,7 @@ impl SqliteStore {
     /// example while another connection holds SQLite's write lock). Returns
     /// `Some(applied)` when the operation is already settled or unreadable, or
     /// `None` when it is genuinely absent and requires a write transaction.
-    fn recognise_read_only(&mut self, command: &Command, canonical: &[u8]) -> Option<Applied> {
+    fn recognise_read_only(&mut self, command: &Command, receipt: &[u8]) -> Option<Applied> {
         let caches = self.caches.get_mut();
         let tx = self
             .conn
@@ -4028,7 +3830,7 @@ impl SqliteStore {
             return Some(unread(&fault));
         }
         let empty_delta = TxDelta::default();
-        match recognise_with_meta(&tx, &meta, command, canonical, caches, &empty_delta) {
+        match recognise_with_meta(&tx, &meta, command, receipt, caches, &empty_delta) {
             Recognised::Settled(applied) => Some(applied),
             Recognised::Absent(_) => None,
         }
@@ -4259,6 +4061,31 @@ impl SqliteStore {
             }))
         })?;
         section(2, scan, &mut out, &mut position, &mut |row| {
+            let filter =
+                reader::borrow_blob(row, 3, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
+            budget.check_field(filter.len())?;
+            meter.charge(
+                128usize
+                    .checked_add(filter.len())
+                    .ok_or(ReadError::LimitExceeded)?,
+            )?;
+            let session = SessionId::from_be_slice(reader::borrow_blob(row, 1, 8)?)
+                .map_err(|_| Fault::Corrupt)?;
+            let cutoff_rev = Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?);
+            // It ends with its subscription, and started with a commit.
+            if !row.get::<_, bool>(0)? || cutoff_rev.get() > meta.revision {
+                return Ok(Err(RecoveryRefused::Read(ReadError::InvalidData)));
+            }
+            let Ok(filter) = SharedBytes::copy_from(filter, STORED_TOPIC_BYTES) else {
+                return Ok(Err(RecoveryRefused::Read(ReadError::LimitExceeded)));
+            };
+            Ok(Ok(RecoveredFact::ReplayStream {
+                session,
+                filter,
+                cutoff_rev,
+            }))
+        })?;
+        section(3, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(32)?;
             meter.charge(128)?;
             let packet: i64 = row.get(0)?;
@@ -4274,7 +4101,7 @@ impl SqliteStore {
                 phase: code_inbound_phase(row.get(3)?)?,
             }))
         })?;
-        section(3, scan, &mut out, &mut position, &mut |row| {
+        section(4, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(32)?;
             meter.charge(160)?;
             let delivery = DeliveryId {
@@ -4328,16 +4155,18 @@ impl SqliteStore {
                 expiry,
                 started: claim.is_some_and(|c| c.started),
                 claim,
+                cause: code_cause(row.get(16)?)?,
+                order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 17, 8)?)?),
             }))
         })?;
-        section(4, scan, &mut out, &mut position, &mut |row| {
+        section(5, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(8)?;
             meter.charge(128)?;
             Ok(Ok(RecoveredFact::ReceiptFrontier(
                 receipts::decode_frontier(row, meta)?,
             )))
         })?;
-        section(5, scan, &mut out, &mut position, &mut |row| {
+        section(6, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(32)?;
             meter.charge(128)?;
             let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
@@ -4351,7 +4180,7 @@ impl SqliteStore {
                 knowledge,
             }))
         })?;
-        section(6, scan, &mut out, &mut position, &mut |row| {
+        section(7, scan, &mut out, &mut position, &mut |row| {
             budget.check_field(32)?;
             meter.charge(128)?;
             let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
@@ -4373,7 +4202,7 @@ impl SqliteStore {
     /// The bounds of an inventory, and the soundness of the claims and of
     /// the expiries of the stored state: checked before any of its pages.
     fn check_inventory_bounds(&self, conn: &Connection, meta: &Meta) -> Result<(), Fault> {
-        self.learn_messages(conn, check_row_counts(conn, meta)?)?;
+        check_row_counts(conn, meta)?;
         let orphan: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM outbound c \
              LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
@@ -4386,17 +4215,6 @@ impl SqliteStore {
         }
         let publications = InventoryRows::FORMAT.publications();
         message_expiry::validate(conn, publications, None)?;
-        Ok(())
-    }
-
-    /// The counts of the state `conn` reads, for the first transaction that
-    /// charges: the opening of a store counts them once, with its rows. Those
-    /// that the transactions since then moved are the same.
-    fn learn_messages(&self, conn: &Connection, messages: counts::Messages) -> Result<(), Fault> {
-        let mut caches = self.caches.borrow_mut();
-        caches.sync(conn)?;
-        debug_assert_eq!(caches.messages.unwrap_or(messages), messages);
-        caches.messages = Some(messages);
         Ok(())
     }
 
@@ -4489,17 +4307,16 @@ impl SqliteStore {
         // own connection: a state read in several snapshots is a trap.
         let read = self.conn.unchecked_transaction()?;
         let state = read_snapshot(&read, budget)?;
-        self.learn_messages(&read, counts::Messages::of(&state.accounts))?;
         read.commit()?;
         Ok(state)
     }
 }
 
 /// Counts every table before any row of it is read into memory: one that
-/// holds more rows than the format allows is refused. The messages and the
-/// Wills are weighed too, by the lengths their rows give: payloads that are
-/// not those the file counted are a damage.
-fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, Fault> {
+/// holds more rows than the format allows is refused. The messages, the
+/// retained ones and the Wills are weighed too, by the lengths their rows give:
+/// a file that counted others is damaged.
+fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     let bounds = InventoryRows::FORMAT;
     count_within(conn, "routes", bounds.routes)?;
     count_within(conn, "sessions", bounds.sessions)?;
@@ -4507,6 +4324,8 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, 
     count_within(conn, "outbound", bounds.claims)?;
     count_within(conn, "obligations", bounds.obligations)?;
     count_within(conn, "retained", bounds.retained)?;
+    count_within(conn, "wills", bounds.wills)?;
+    count_within(conn, "replay_streams", bounds.replay_streams)?;
     let receipts = count_within(conn, "operations", bounds.receipts)?;
     count_within(conn, "fences", bounds.receipts - receipts)?;
     count_within(conn, "receipt_origins", bounds.receipt_origins)?;
@@ -4526,17 +4345,23 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<counts::Messages, 
     if payloads > bounds.obligations as u64 {
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
-    if u64::try_from(bytes) != Ok(meta.accounts.payload_bytes.get()) {
-        return Err(Fault::Corrupt);
-    }
     let (wills, will_bytes) = counts::wills(conn)?;
-    Ok(counts::Messages::of(&Accounts {
+    let (retained, retained_bytes) = counts::retained(conn)?;
+    let counted = Accounts {
         payloads,
+        payload_bytes: PayloadBytes::new(u64::try_from(bytes).map_err(|_| Fault::Corrupt)?),
         publication_bytes,
         wills,
         will_bytes,
+        retained,
+        retained_bytes,
         ..meta.accounts
-    }))
+    };
+    if counted == meta.accounts {
+        Ok(())
+    } else {
+        Err(Fault::Corrupt)
+    }
 }
 
 /// What a read of the whole state takes of each payload.
@@ -4582,8 +4407,8 @@ fn read_snapshot<P: ReadPayload>(
     budget: ReadBudget,
 ) -> Result<DurableState<P>, Fault> {
     {
-        let mut meta = read_meta(conn)?;
-        check_row_counts(conn, &meta)?.complete(&mut meta.accounts);
+        let meta = read_meta(conn)?;
+        check_row_counts(conn, &meta)?;
         reader::snapshot::<P>(conn, &meta, budget)?;
         let publications = InventoryRows::FORMAT.publications();
         message_expiry::validate(conn, publications, None)?;
@@ -4744,8 +4569,8 @@ fn read_snapshot<P: ReadPayload>(
         let mut obligations = BTreeMap::new();
         {
             let mut statement = conn.prepare(
-                "SELECT publication, idx, target, target_revision, qos, cause, phase, retain \
-                 FROM obligations",
+                "SELECT publication, idx, target, target_revision, qos, cause, phase, retain, \
+                 order_rev FROM obligations",
             )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -4768,6 +4593,7 @@ fn read_snapshot<P: ReadPayload>(
                         qos: code_qos(row.get(4)?)?,
                         cause: code_cause(row.get(5)?)?,
                         phase: code_obligation_phase(row.get(6)?)?,
+                        order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 8, 8)?)?),
                     },
                 );
             }
@@ -4864,6 +4690,25 @@ fn read_snapshot<P: ReadPayload>(
                 );
             }
         }
+        let mut replay_streams = BTreeMap::new();
+        {
+            let mut statement = conn
+                .prepare("SELECT session, filter, cutoff_rev, after_topic FROM replay_streams")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let session = SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?)
+                    .map_err(|_| Fault::Corrupt)?;
+                let filter = reader::copy_blob(row, 1, STORED_TOPIC_BYTES)?;
+                pubsub::route_filter(&filter)?;
+                replay_streams.insert(
+                    (session, filter),
+                    ReplayStreamRecord {
+                        cutoff_rev: Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?),
+                        after_topic: reader::optional_blob(row, 3, STORED_TOPIC_BYTES)?,
+                    },
+                );
+            }
+        }
         let session_clock = sessions::clock(conn)?;
         if session_clock.is_none()
             && sessions.values().any(|row| {
@@ -4886,10 +4731,11 @@ fn read_snapshot<P: ReadPayload>(
             route_revision: meta.route_revision,
             sessions,
             routes,
+            replay_streams,
             operations,
             fences,
             receipt_frontiers: receipts::all_frontiers(conn, &meta, budget)?,
-            retained: retained::snapshot(conn, budget)?,
+            retained: retained::snapshot(conn)?,
             wills: will::snapshot(conn, &meta, budget)?,
             publications,
             payloads,
@@ -4909,6 +4755,12 @@ impl SqliteStore {
     #[must_use]
     pub fn policy_purging(&self) -> bool {
         self.caches.borrow().purging
+    }
+
+    /// What a SUBSCRIBE serves itself of its retained replay, from now on, in
+    /// place of [`InlineBounds::default`].
+    pub fn set_inline_replays(&mut self, bounds: InlineBounds) {
+        self.caches.get_mut().inline_replays = bounds;
     }
 
     /// Whether a message-expiry sweep can find anything: a stored
@@ -4945,8 +4797,7 @@ impl SqliteStore {
 
     /// Bounded attachment barrier, independent of mutable ClientID caches.
     pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
-        let meta = read_meta(&self.conn).map_err(|e| e.read_error())?;
-        will::has_client(&self.conn, &meta, client).map_err(|e| e.read_error())
+        will::has_client(&self.conn, client).map_err(|e| e.read_error())
     }
 }
 
@@ -4961,10 +4812,15 @@ impl DurableStore for SqliteStore {
         will::page(&self.conn, &meta, after, limit, budget).map_err(|e| e.read_error())
     }
 
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        let meta = read_meta(&self.conn).map_err(|e| e.read_error())?;
+        will::of(&self.conn, &meta, client).map_err(|e| e.read_error())
+    }
+
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         let ends_pass = self.expiry.continues(after);
@@ -5112,6 +4968,7 @@ impl DurableStore for SqliteStore {
                 meta.ledger = ledger;
                 // They admit what the file holds (`open_under`).
                 meta.limits = next_limits.unwrap_or(meta.limits);
+                write_run(conn, meta)?;
                 will::recover(conn, meta)?;
                 sessions::expire(conn, meta)?;
                 Ok::<(), Abort<()>>(())
@@ -5140,12 +4997,12 @@ impl DurableStore for SqliteStore {
         }
         let recipe = command.recipe.get();
         let operation = recipe.operation();
-        let canonical_buf = command.recipe.to_canonical_bytes();
-        let canonical = canonical_buf.as_slice();
+        let receipt = receipt_of(&command.recipe);
+        let receipt = receipt.as_slice();
         let empty_delta = TxDelta::default();
         let written = self.transact_cached(|conn, meta, caches, delta| {
             let phase =
-                match recognise_with_meta(conn, meta, command, canonical, caches, &empty_delta) {
+                match recognise_with_meta(conn, meta, command, receipt, caches, &empty_delta) {
                     Recognised::Settled(applied) => {
                         return Err(Abort::Refused(ApplyStop::Settled(applied)));
                     }
@@ -5156,7 +5013,7 @@ impl DurableStore for SqliteStore {
                     RejectReason::PreconditionFailed,
                 )));
             }
-            stage_command(conn, meta, caches, &empty_delta, delta, command, canonical).map_err(
+            stage_command(conn, meta, caches, &empty_delta, delta, command, receipt).map_err(
                 |abort| match abort {
                     Abort::Refused(reason) => Abort::Refused(ApplyStop::Refused(reason)),
                     Abort::Read(error) => Abort::Read(error),
@@ -5168,14 +5025,14 @@ impl DurableStore for SqliteStore {
             Txn::Committed(facts) => Applied::committed(facts),
             Txn::Refused(ApplyStop::Settled(applied)) => applied,
             Txn::Refused(ApplyStop::Refused(reason)) => {
-                self.commit_rejection(recipe, operation, canonical, reason)
+                self.commit_rejection(recipe, operation, receipt, reason)
             }
             Txn::ReadFailed(error) => Applied::unknown(UnknownCause::Read(error)),
             Txn::NotWritten(UnknownCause::Begin) => {
                 // WAL permits read-only recognition while another connection
                 // holds the write lock; only genuinely absent operations need
                 // `BEGIN IMMEDIATE`.
-                self.recognise_read_only(command, canonical)
+                self.recognise_read_only(command, receipt)
                     .unwrap_or_else(|| Applied::unknown(UnknownCause::Begin))
             }
             Txn::NotWritten(cause) => Applied::unknown(cause),
@@ -5278,7 +5135,7 @@ impl DurableStore for SqliteStore {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -5317,7 +5174,11 @@ mod writer_lease_tests {
                 max_topic_bytes: 256,
                 max_payload_bytes: 1024,
                 max_sessions: 8,
+                max_subscriptions: 16_384,
+                max_subscriptions_per_session: 16_384,
                 max_route_targets: 4,
+                max_retained_topics: 4_096,
+                max_wills: 1_024,
             },
         )
         .expect("healthy store");
@@ -5435,7 +5296,11 @@ mod transaction_read_tests {
                 max_topic_bytes: 256,
                 max_payload_bytes: 1024,
                 max_sessions: 8,
+                max_subscriptions: 16_384,
+                max_subscriptions_per_session: 16_384,
                 max_route_targets: 4,
+                max_retained_topics: 4_096,
+                max_wills: 1_024,
             },
         )
         .expect("healthy store");
@@ -5541,8 +5406,8 @@ mod retained_cache_tests;
 #[cfg(test)]
 mod review_tests {
     use super::*;
-    use mqttiumd_contract::command::FrozenRecipe;
     use mqttiumd_contract::ids::LogicalOwnerId;
+    use mqttiumd_contract::message_expiry::ExpiringAdmission;
     use mqttiumd_contract::outcome::StoreReply;
     use mqttiumd_lab::store::conformance::{
         INCARNATION, World, fixture_limits, operation_id, publication_id,
@@ -6445,6 +6310,33 @@ mod recovery_scan_tests {
         assert_eq!(last, Err(RecoveryRefused::Read(ReadError::InvalidData)));
     }
 
+    /// A replay belongs to a subscription and starts with a commit: one of no
+    /// subscription, or of a commit to come, is damage.
+    #[test]
+    fn a_replay_without_its_subscription_or_its_commit_is_damage() {
+        for (filter, cutoff, sound) in [
+            ("topic", "(SELECT revision FROM meta)", true),
+            ("x'ff'", "(SELECT revision FROM meta)", false),
+            ("topic", "x'ffffffffffffffff'", false),
+        ] {
+            let (_scratch, path) = fixture("replay-damage");
+            change(
+                &path,
+                &format!(
+                    "INSERT INTO replay_streams(session,filter,cutoff_rev) \
+                     SELECT session, {filter}, {cutoff} FROM routes LIMIT 1"
+                ),
+            );
+            let store = SqliteStore::open(&path).expect("store");
+            let page = store.recover(None, 997);
+            if sound {
+                assert!(page.is_ok(), "{page:?}");
+            } else {
+                assert_eq!(page, Err(RecoveryRefused::Read(ReadError::InvalidData)));
+            }
+        }
+    }
+
     /// A commit after the read of a page fixed its snapshot is not that
     /// page's: the next page sees a moved state and checks it again.
     #[test]
@@ -6951,15 +6843,20 @@ mod recovery_scan_tests {
         INSERT INTO routes(topic,position,session,qos,options)
           SELECT CAST('bulk/' || (i % 50) AS BLOB), unhex(printf('%016x', 100000 + i)),
                  unhex(printf('%016x', 1000 + i)), 1, 0 FROM n;
+        INSERT INTO replay_streams(session,filter,cutoff_rev)
+          SELECT unhex(printf('%016x', 1000 + i)), CAST('bulk/' || (i % 50) AS BLOB),
+                 (SELECT revision FROM meta) FROM n;
         INSERT INTO publications(id,operation,source,qos,retain,payload,topic)
           SELECT CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
                  CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
                  zeroblob(8), 1, 0, zeroblob(32), x'61' FROM n WHERE i <= 1500;
-        INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase)
+        UPDATE meta SET used_publication_bytes = unhex(printf('%016x', 1500));
+        INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase,order_rev)
           SELECT p.id, k.i - 1, unhex(printf('%016x', 1000 + ((2 * n.i + k.i) % 3000) + 1)),
-                 (SELECT revision FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)), 1, 1, 1
+                 (SELECT revision FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)), 1, 1, 1,
+                 (SELECT revision FROM meta)
             FROM n JOIN publications p
               ON p.id = CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', n.i)) AS BLOB),
@@ -7075,6 +6972,19 @@ mod recovery_scan_tests {
         assert_eq!(store.recover(past, 64), refused);
     }
 
+    /// The steps of the plan of `sql`.
+    fn plan(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("plan");
+        let unbound = vec![rusqlite::types::Value::Null; statement.parameter_count()];
+        statement
+            .query_map(rusqlite::params_from_iter(unbound), |row| row.get(3))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("details")
+    }
+
     /// A page after a key seeks the key in the ordering index of its
     /// section: it reads no row before it.
     #[test]
@@ -7082,17 +6992,7 @@ mod recovery_scan_tests {
         let (_scratch, path) = fixture("plans");
         let conn = Connection::open(&path).expect("raw reader");
         for section in &INVENTORY {
-            let mut statement = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {}", section.after_sql()))
-                .expect("plan");
-            let unbound = vec![rusqlite::types::Value::Null; statement.parameter_count()];
-            let details: Vec<String> = statement
-                .query_map(rusqlite::params_from_iter(unbound), |row| {
-                    row.get::<_, String>(3)
-                })
-                .expect("rows")
-                .collect::<Result<_, _>>()
-                .expect("details");
+            let details = plan(&conn, &section.after_sql());
             assert!(
                 details
                     .first()
@@ -7102,6 +7002,20 @@ mod recovery_scan_tests {
                 section.keys
             );
         }
+    }
+
+    /// The count of the queued messages reads every delivery, in the order of
+    /// their table and not through an index.
+    #[test]
+    fn the_queued_messages_are_counted_in_the_order_of_their_table() {
+        let (_scratch, path) = fixture("queued-plan");
+        let conn = Connection::open(&path).expect("raw reader");
+        let details = plan(&conn, policy_purge::QUEUED);
+        assert_eq!(details[0], "SCAN o", "{details:?}");
+        assert!(
+            details[1..].iter().all(|d| d.starts_with("SEARCH")),
+            "{details:?}"
+        );
     }
 
     /// The statements of the inventory and of the expiry sweep, each run with

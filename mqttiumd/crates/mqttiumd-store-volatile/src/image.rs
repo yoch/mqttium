@@ -13,10 +13,11 @@ use mqttiumd_contract::ids::{
     DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
 };
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
-use mqttiumd_contract::will::{MAX_WILL_INTENTS, WillIntent, WillState};
+use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::{
     InboundRecord, InventoryRows, ObligationRecord, OperationRecord, OutboundRecord, PayloadRecord,
-    PublicationRecord, ReadError, RetainedRecord, RouteTarget, SessionRecord, SessionState,
+    PublicationRecord, ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget, SessionRecord,
+    SessionState,
 };
 use mqttiumd_store_sqlite::{StateMeta, StateRows, Written};
 
@@ -96,14 +97,16 @@ impl StateView {
         let held = InventoryRows {
             routes: self.routes.values().map(RouteTargets::len).sum(),
             sessions: self.sessions.len,
+            replay_streams: 0,
             inbound: self.inbound.len(),
             obligations: self.obligations.len() + inline,
             receipts: self.operations.len + self.fences.len(),
             receipt_origins: self.receipt_frontiers.len(),
             claims: self.outbound.len() + inline,
             retained: self.retained.len(),
+            wills: self.wills.len(),
         };
-        if !held.within_format() || self.wills.len() > MAX_WILL_INTENTS {
+        if !held.within_format() {
             return Err(ReadError::LimitExceeded);
         }
         let mut sessions: FlatMap<SessionId, &VSession> = FlatMap::new();
@@ -241,6 +244,14 @@ impl StateRows for StateView {
             Row::Stored(row) => write(id, row),
             Row::Inline(row) => write(id, &row.obligation()),
         })
+    }
+
+    /// This store does not open a state that has any.
+    fn replay_streams(
+        &self,
+        _: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+    ) -> Written {
+        Ok(())
     }
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {

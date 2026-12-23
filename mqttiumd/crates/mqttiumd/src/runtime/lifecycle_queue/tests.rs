@@ -242,8 +242,9 @@ impl St {
             will_read_startable: self.will_startable,
             route_retry_ready: self.retry,
             persist_room: self.persist,
-            control_receipts: self.control,
             room: P,
+            control_receipts: if self.control { P } else { 0 },
+            open_receipts: if self.control { P } else { 0 },
             fresh_room: usize::from(self.fresh_room),
         }
     }
@@ -2206,8 +2207,9 @@ fn f7_a_scan_reads_the_whole_class() {
         will_read_startable: false,
         route_retry_ready: false,
         persist_room: true,
-        control_receipts: true,
         room: 16,
+        control_receipts: 16,
+        open_receipts: 16,
         fresh_room: 1,
     };
     let turn = Turn {

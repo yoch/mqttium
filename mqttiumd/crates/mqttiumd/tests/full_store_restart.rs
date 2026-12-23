@@ -50,7 +50,11 @@ const STORED: Limits = Limits {
     max_topic_bytes: 1_024,
     max_payload_bytes: 1_048_576,
     max_sessions: 4_096,
+    max_subscriptions: 16_384,
+    max_subscriptions_per_session: 16_384,
     max_route_targets: 1_024,
+    max_retained_topics: 4_096,
+    max_wills: 1_024,
 };
 
 const INCARNATION: StoreIncarnation = StoreIncarnation::new(7);

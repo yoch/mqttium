@@ -8,7 +8,7 @@ anonymous plain TCP listener (`--listen`, 127.0.0.1:1883 by default). The
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
 ClientID ownership and static topic grants; for setup, see the [secure preview guide](../preview/SECURE.md)
 and [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
-schema 17 and a database separate from the schema 16 of the other listeners.
+schema 19 and a database separate from the schema 18 of the other listeners.
 The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
 effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
@@ -67,7 +67,7 @@ not matching filters. Exactly 1,024 is allowed. One more refuses the complete
 durable admission or explicitly drops the whole volatile occurrence before any
 output. The per-literal route limit, 1,024, and the total subscription limit,
 16,384, remain in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
-the decision and versioned canonical options; current schema 16 and schema 17 (pinned certificates) refuse older formats
+the decision and versioned canonical options; current schema 18 and schema 19 (pinned certificates) refuse older formats
 without modification or implicit migration.
 
 ## Launch and external clients
@@ -153,12 +153,14 @@ shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
 
 **A store under other limits.** The limits belong to the run, not to the store.
-Higher ones never refuse a start. An amount the store holds more of does,
+The same or higher ones never refuse a start. An amount lower than at the last
+one does when the store holds more of it,
 `mqttiumd_stored_messages_limit` written as a size among them: the start is
 refused with `store_over_limit`, whose record names the `limit`
-(`max_sessions`, `max_route_targets`, `references`, `exchange_slots`,
-`receipt_slots`, `stored_bytes`, `retained_bytes` or `will_bytes`), what the
-store holds (`held`) and what is `allowed`. That is decided before the run
+(`max_sessions`, `max_subscriptions`, `max_subscriptions_per_session`,
+`max_route_targets`, `max_retained_topics`, `max_wills`, `references`,
+`exchange_slots`, `receipt_slots`, `stored_bytes`, `retained_bytes` or
+`will_bytes`), what the store holds (`held`) and what is `allowed`. That is decided before the run
 writes anything: a refused start changes nothing of what the store holds, a log
 whose end is torn or a checkpoint in progress included, and it opens again
 under limits that have room. Only a change of the file that a power cut
@@ -580,7 +582,10 @@ raises the soft limit to the hard limit, and nothing has to be set. A hard
 limit below the need does not refuse the start: the broker serves the
 connections there is room for, refuses the next ones as above, and says so
 on standard error and in the journal (`startup_warning`, with both numbers;
-`max_connections` of the `ready` event is the number served). Raise the hard
+`max_connections` of the `ready` event is the number served). The start also
+gives the kernel's table of the process's descriptors the size of the run, so
+that it does not grow while the clients come: 8,192 places and 66 KiB for
+4,096 connections, 131,072 places and 1 MiB for 100,000. Raise the hard
 limit of the service then, for example with systemd:
 
 ```ini
@@ -589,6 +594,12 @@ LimitNOFILE=8192
 ```
 
 (["Stopping the broker"](#stopping-the-broker) has the whole unit.)
+
+The kernel setting `net.core.somaxconn` bounds the clients that may arrive at
+the same instant on a listening socket, 4,096 by default on current kernels:
+they wait there to be accepted. The kernel drops the connections past it, their
+clients try again a second later or more, and `nstat -az TcpExtListenDrops`
+counts the drops.
 
 If descriptors or memory run out all the same (another program took the
 system's, or the limit was lowered while the broker runs), the connections
@@ -1121,7 +1132,10 @@ or an incoming QoS 2 marker can outlast the full admission/claim receipt.
 
 Each origin has at most 4,096 issued but not durably confirmed positions. New
 business stops at span 3,584, leaving 512 positions for inbound, outgoing and
-session-termination continuations. Ordinary
+session-termination continuations. Of the 3,584, 64 are for session opens
+alone and 512 for the other new work alone: neither the other kind nor the
+continuations take what a kind has not taken of its own, so a client connects,
+publishes and subscribes while deliveries and other clients fill the rest. Ordinary
 business cannot spend the final 512 of the 65,536 physical receipt
 slots. Resolution uses its original operation identity. Maintenance itself
 creates neither an OperationId nor another receipt. Its reserved paths can
@@ -1564,7 +1578,7 @@ is unlimited, zero expires at reception and every positive value including
 The original domain/tick/interval is frozen at TCP frame completion before the
 reader channel, pending CONNECT or core input deferral and copied
 unchanged through retained replay and old owed versions. Tags13..16 preserve
-all historical tags1..12. Current SQLite schema 16/17 refuses older formats before modification.
+all historical tags1..12. Current SQLite schema 18/19 refuses older formats before modification.
 
 Known same-origin time can establish expiry across process restarts. Unknown
 continuity quarantines expiring state, with bounded references and no fresh

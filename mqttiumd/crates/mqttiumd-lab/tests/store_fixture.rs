@@ -40,7 +40,11 @@ fn the_plan_holds_what_the_fixture_declares() {
             max_payload_bytes: 1024,
             // Not declared by a fixture: exactly what it sets up.
             max_sessions: 3,
+            max_subscriptions: 16_384,
+            max_subscriptions_per_session: 16_384,
             max_route_targets: 4,
+            max_retained_topics: 4_096,
+            max_wills: 1_024,
         }
     );
     assert_eq!(plan.operations_in_flight, 2);

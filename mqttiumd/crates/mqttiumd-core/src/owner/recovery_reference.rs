@@ -9,7 +9,7 @@ use crate::contract::effects::{InboundPhase, OwnerAuthority};
 use crate::contract::outcome::{
     EpochOpened, EpochOpening, Knowledge, OpeningOutcome, OpeningReply,
 };
-use crate::contract::pubsub::{DeliveryClaim, SubscriptionOptions};
+use crate::contract::pubsub::{DeliveryClaim, NO_ORDER_REV, SubscriptionOptions};
 use crate::contract::receipts::{ReceiptClosure, ReceiptOrigin};
 use crate::contract::session::SessionExpiry;
 use alloc::vec::Vec;
@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 /// the first of them was seen and end where a later kind starts.
 pub(super) fn run<'a>(
     facts: &'a [RecoveredFact],
-    starts: &[Option<usize>; 9],
+    starts: &[Option<usize>; 10],
     rank: FactRank,
     upto: usize,
 ) -> &'a [RecoveredFact] {
@@ -45,7 +45,7 @@ impl Owner {
         let mut epoch_recovered = self.epoch_recovered;
         let mut limits = self.limits.is_some();
         let mut route_table = self.route_revision.is_some();
-        let mut starts = [None; 9];
+        let mut starts = [None; 10];
         let session_named = |sessions: &[RecoveredFact], id: SessionId| {
             self.sessions.as_slice().iter().any(|held| held.id == id)
                 || sessions.iter().any(
@@ -74,6 +74,7 @@ impl Owner {
                     claim,
                     expiry,
                     started,
+                    ..
                 } => self.valid_outbound_fact_linear(
                     *delivery,
                     *target,
@@ -125,6 +126,7 @@ impl Owner {
                         matches!(other, RecoveredFact::Session { session: id, client_id: name, .. }
                                 if id == session || name == client_id)
                     }),
+                RecoveredFact::ReplayStream { .. } => false,
                 RecoveredFact::InboundExchange {
                     exchange,
                     packet_id,
@@ -374,6 +376,11 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
                 owner: None,
             }
         }
+        FactRank::ReplayStream => RecoveredFact::ReplayStream {
+            session: session(choice),
+            filter: bytes(TOPICS[choice.next(6) as usize]),
+            cutoff_rev: Revision::new(1 + choice.next(3)),
+        },
         FactRank::InboundExchange => {
             let epoch = if choice.one_in(15) { EPOCH } else { EPOCH - 1 };
             let sequence = 1 + choice.next(4);
@@ -426,6 +433,8 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
                 claim,
                 expiry: None,
                 started,
+                cause: DeliveryCause::LiveExact,
+                order_rev: NO_ORDER_REV,
             }
         }
         FactRank::ReceiptFrontier => {
@@ -463,6 +472,7 @@ fn inventory(choice: &mut Choice) -> Vec<RecoveredFact> {
     facts.extend(routes);
     for (rank, most) in [
         (FactRank::Session, 7),
+        (FactRank::ReplayStream, 2),
         (FactRank::InboundExchange, 6),
         (FactRank::OutboundDelivery, 9),
         (FactRank::ReceiptFrontier, 2),
@@ -514,7 +524,7 @@ fn the_indexed_checks_of_a_recovery_page_decide_as_the_linear_ones() {
     };
     let (mut accepted, mut refused, mut closed) = (0usize, 0usize, 0usize);
     // The kinds of fact the refused pages hold.
-    let mut refused_with = [0usize; 9];
+    let mut refused_with = [0usize; 10];
     for _ in 0..20_000 {
         let mut owner = owner(&mut choice);
         let facts = inventory(&mut choice);
@@ -574,6 +584,7 @@ fn the_indexed_checks_of_a_recovery_page_decide_as_the_linear_ones() {
     for rank in [
         FactRank::Route,
         FactRank::Session,
+        FactRank::ReplayStream,
         FactRank::InboundExchange,
         FactRank::OutboundDelivery,
         FactRank::ReceiptFrontier,
@@ -627,6 +638,8 @@ fn a_refused_page_leaves_no_key_and_an_applied_one_is_met_by_the_next() {
             }),
             expiry: None,
             started: false,
+            cause: DeliveryCause::LiveExact,
+            order_rev: NO_ORDER_REV,
         }
     };
     let decide = |owner: &Owner, facts: &[RecoveredFact], last: bool| {

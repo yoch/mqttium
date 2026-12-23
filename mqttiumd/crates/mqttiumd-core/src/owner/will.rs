@@ -649,6 +649,10 @@ impl Owner {
                 if let Some(queue) = flight.queue.take() {
                     self.apply_queue(flight.in_flight.operation, *queue, oracle);
                 }
+                self.pubsub.open_stored(
+                    flight.publication,
+                    flight.targets.iter().map(|&(session, _)| session),
+                );
                 self.wills.flight = Some(flight);
                 self.wills.deferred = None;
             }
@@ -670,6 +674,10 @@ impl Owner {
             } => {
                 let flight = self.wills.flight.take().ok_or(CoreFault::StalePlan)?;
                 self.settle_queue(flight.in_flight.operation, !deferred);
+                self.pubsub.close_stored(
+                    flight.publication,
+                    flight.targets.iter().map(|&(session, _)| session),
+                );
                 match waits {
                     Some(Waits::Receipts) => self.wills.receipts = true,
                     Some(Waits::Stored) => self.wills.stored = true,
@@ -682,6 +690,15 @@ impl Owner {
                 self.wills.deferred =
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
                 if !deferred {
+                    // From this step on, a receiver is read from the store
+                    // before anything of it is claimed.
+                    if self.delegated_deliveries
+                        && let Some(oracle) = oracle.as_deref_mut()
+                    {
+                        for &(session, _) in &flight.targets {
+                            oracle.mark_ineligible(session);
+                        }
+                    }
                     self.stored_targets_committed(flight.publication, &flight.targets);
                     // A retained Will cleared or replaced a retained value.
                     if flight.retain {

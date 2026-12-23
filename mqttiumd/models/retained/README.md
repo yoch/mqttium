@@ -120,11 +120,33 @@ providing a product history table.
 | `mut-reexecute-retired` | `NoReexecution` fails when replay of a collected operation materializes its previously unused reserved identities. |
 | `mut-producer-ownership` | `RetainedIndependentOfProducer` fails when destroying the producer clears the retained reference. |
 | `reach-ownership` | `NoOwnershipWitness` is intentionally violated after receipt collection, replacement and producer destruction while B and both admitted V1 replays still own V1, and the topic independently retains V2. |
+| `repaired-inline-clears-stream` | Starting with a stale paged `replay_streams` row and one crash, inline `RH=0` replay clears the stale stream atomically while keeping `CountersMatchTables` (`used_retained`, `used_retained_bytes`, `used_publication_bytes`) exact. |
+| `mut-stale-paged-on-inline-restart` | `NoStaleStreamDuplicate` fails when inline `RH=0` replay leaves an existing `replay_streams` row behind, allowing duplicate replay. |
 
 Each negative configuration must fail its exact declared invariant. Parsing,
 compilation, timeouts, other invariants and incomplete exploration are not
 successful detections. These are specification mutations, separate from
 compiled product mutations and system-client reception.
+
+## Paged replay: configurations
+
+`MPagedRetainedReplay` models the paged replay. Its deliveries have one order,
+`(order_rev, publication, idx)`; nothing in the owner says when it applies.
+
+| Configuration | Expected result |
+| - | - |
+| `repaired-inline-disconnect` | An inline claim made before the SUBSCRIBE, its answer known at any later point or resolved from a receipt, with a disconnect and a crash: every invariant passes. |
+| `comparison-inline-read-again` | The same, the claim resolved from a receipt being read again from the store: the order holds, and [`../delivery-order`](../delivery-order/README.md) shows that the claim can wait for ever. |
+| `repaired-safety-overlap`, `repaired-safety-restart` | Two overlapping filters, a restarted replay and UNSUBSCRIBE: every invariant passes. |
+| `repaired-full-reboot`, `repaired-excess-ops`, `repaired-liveness-full`, `repaired-liveness-quarantine`, `repaired-liveness-hidden` | The held live message is delivered on a full store, after a reboot, and past a hidden topic. |
+| `repaired-qos0-quarantine` | A parked live QoS 0 message leaves although a copy stays quarantined. |
+| `mut-inline-claim-without-revision` | `GhostMonotoneOrder` fails: a claim without a place in the order is sent again before the message sent ahead of it. |
+| `mut-resend-by-publication` | `GhostMonotoneOrder` fails: a replay copy, of a greater publication, follows a newer live message. |
+| `mut-hold-counts-quarantined` | `LiveQos0Delivered` fails: the replay hold counts a quarantined copy, which never leaves. |
+| `mut-refused-page-on-full-store`, `mut-gate-counts-quarantined`, `mut-compare-uncharged-accounts` | `HeldLiveDelivered` fails. |
+| `reach-inline-resent` | A claim made before the SUBSCRIBE and sent before the disconnect is sent again, and a retained value of the replay follows it. |
+| `reach-late-receipt` | A replay copy is loaded while the claim made before the SUBSCRIBE has no answer. |
+| other `reach-*` | The situations of the liveness properties occur. |
 
 ## Correspondence
 
@@ -135,7 +157,8 @@ obligations rather than claiming this model-only lot executed them.
 | Model action | Implementation predicate | Replay |
 | - | - | - |
 | `SubmitReplay` | Freeze one canonical subscription request and reserved causal range before persistence; uncertainty keeps that request identity. | Canonical replay recipe and operation-correlation tests. |
-| `CommitReplay` | In one store cut, evaluate ordered eligible filter occurrences against the retained inventory and create distinct immutable replay publications/deliveries. | Both-store ordered RH/overlap/frozen-version tests and commit barriers. |
+| `CommitReplay` | In one store cut, evaluate ordered eligible filter occurrences against the retained inventory, delete any stale `replay_streams` row for the filter, and create distinct immutable replay publications/deliveries. | Both-store ordered RH/overlap/frozen-version tests and commit barriers; stream-clear test to be written with paged retained replay. |
+| `ServeStaleStreamPage` | A pre-existing paged `replay_streams` row may complete before an inline restart, but must not survive after inline `CommitReplay` to emit a duplicate copy. | to be written with paged retained replay |
 | `ResolveSameOperation` | Return the original committed replay result without reading the latest slot as a new selection. | Authentic held/lost subscription-result reception. |
 | `ConsumeResult` | Known correlated result is applied before confirmation/retirement. | Owner projection/SUBACK and receipt-hole tests. |
 | `CollectReceipt` | Detailed receipt collection preserves independent retained/delivery state and closes the entire reserved identity range. | Both-store collection/range non-reexecution tests; detailed frontier mechanics remain in the receipt model. |
@@ -148,3 +171,25 @@ obligations rather than claiming this model-only lot executed them.
 | `Crash` | Committed retained/replay/receipt facts survive a real process loss. | Separate product/store SIGKILL witnesses; the model assumes atomic storage. |
 | `Recover` | Reconstruct the same current value, frozen work and ownership accounts. | Typed recovery/inventory and same-file restart tests. |
 | `Idle` | No assumed fairness, bounded scheduling or permanent availability. | Every configuration; finite system evidence retains its own scope. |
+| `SubscribeF1` | Paged SUBSCRIBE spills filter 1 to `replay_streams` with `cutoff_rev`; the rows of before it, an inline claim without its answer included, keep their place in the one order `(order_rev, publication, idx)`. | to be written with the paged replay |
+| `AdmitPreInline` | A caught-up session claims a live message inline: the owner holds its row, bytes included, before the answer of its commit, placed after every row it holds (the greatest `order_rev` in memory, its own publication), without advancing `known_through`. | to be written with the paged replay |
+| `AnswerInline` | The answer of the commit reaches the owner, possibly after the SUBSCRIBE and its pages: the claim is sent from memory, in its place. | to be written with the paged replay |
+| `ResolveInline` | The answer was lost and a receipt, which carries no revision, resolves the outcome: the claim is sent from memory, in its place. | to be written with the paged replay |
+| `AdmitPreFallback` | Non-inline live fallback committed after an inline claim and before SUBSCRIBE, awaiting `read_work`. | to be written with the paged replay |
+| `LoadWorkPage` | Store `read_work` scans `obligations_by_target_order` up to the active frontier, loading visible obligations with their durable `order_rev`. | to be written with the paged replay |
+| `SubscribeF2` | Overlapping filter 2 creates a second durable stream in frontier order. | to be written with the paged replay |
+| `SecondSubscribeF1` | Repeated RH=0 SUBSCRIBE restarts `(session, filter)` at the new `cutoff_rev` from the first topic. | to be written with the paged replay |
+| `UnsubscribeF1` | UNSUBSCRIBE deletes `replay_streams(session, filter)` atomically with `routes` (MQTT-3.10.4-2). | to be written with the paged replay |
+| `ReplaceRetained` | Retained replacement writes `stored_rev = R_commit` and deduplicated live delivery. | to be written with the paged replay |
+| `AdmitLive` | Live admission writes `order_rev = R_commit`, waiting behind active stream frontiers. | to be written with the paged replay |
+| `PlanReplayPage` | Owner plans at most one page per session gated on sendable replay copies, retrying a single-copy page after capacity refusal. | to be written with the paged replay |
+| `CommitReplayPage` | Store checks `expected_cutoff_rev` and route, walks bounded trie nodes, allows a single-copy page on a full store when no sendable replay copy is held, and advances `after_topic`. | to be written with the paged replay |
+| `SendNext` | Owner claims (without comparing an uncharged references account) and sends sendable obligations in the order `(order_rev, pub)`, always; a claim without its answer holds the rows after it. | to be written with the paged replay |
+| `WriteReceiptUnderExcess` | Store writes a receipt (0 references, +1 receipt slot) while over budget without comparing the uncharged references account. | to be written with the paged replay |
+| `WriteFenceUnderExcess` | Store writes a fence (0 references, +1 receipt slot) while over budget without comparing the uncharged references account. | to be written with the paged replay |
+| `AdmitLiveQos0` | Live non-retained QoS 0 parks in the session queue only while a stream, in-flight page, or unsent sendable replay copy exists, else sends directly (record 0063). | to be written with the paged replay |
+| `DrainParkedQos0` | Clearing the QoS 0 hold condition marks the outbound lane ready and drains parked live QoS 0 messages even with a copy quarantined by a reboot. | to be written with the paged replay |
+| `AckDelivery` | Finished delivery frees its reference. | to be written with the paged replay |
+| `Disconnect` | Transport loss returns unacknowledged sent copies to queued for resend on reconnect. | to be written with the paged replay |
+| `Reconnect` | Session resumes on a fresh connection without losing durable streams or replay order. | to be written with the paged replay |
+| `Reboot` | Restart in a new monotonic clock domain quarantines expiring copies from the prior boot (record 0033). | to be written with the paged replay |

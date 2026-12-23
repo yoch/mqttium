@@ -1,11 +1,11 @@
-//! The schema of version 16. Every table is `STRICT`; identities and 64-bit
+//! The schema of version 18. Every table is `STRICT`; identities and 64-bit
 //! values are 8-byte big-endian BLOBs (32 bytes for an operation-scoped
 //! identity, 16 for an exchange, 24 for an opening attempt); large BLOBs
 //! come last in their row.
 
 /// `PRAGMA user_version` of the schema below. Any other version is
 /// refused before anything is written.
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
@@ -22,7 +22,9 @@ CREATE TABLE meta (
     revision BLOB NOT NULL CHECK (length(revision) = 8),
     next_session BLOB NOT NULL CHECK (length(next_session) = 8),
     route_revision BLOB NOT NULL CHECK (length(route_revision) = 8),
-    limit_payload_bytes BLOB NOT NULL CHECK (length(limit_payload_bytes) = 8),
+    limit_stored_budget BLOB NOT NULL CHECK (length(limit_stored_budget) = 8),
+    limit_retained_budget BLOB NOT NULL CHECK (length(limit_retained_budget) = 8),
+    limit_wills_budget BLOB NOT NULL CHECK (length(limit_wills_budget) = 8),
     limit_references BLOB NOT NULL CHECK (length(limit_references) = 8),
     limit_exchange_slots BLOB NOT NULL CHECK (length(limit_exchange_slots) = 8),
     limit_receipt_slots BLOB NOT NULL CHECK (length(limit_receipt_slots) = 8),
@@ -30,11 +32,24 @@ CREATE TABLE meta (
     max_topic_bytes BLOB NOT NULL CHECK (length(max_topic_bytes) = 8),
     max_payload_bytes BLOB NOT NULL CHECK (length(max_payload_bytes) = 8),
     max_sessions BLOB NOT NULL CHECK (length(max_sessions) = 8),
+    max_subscriptions BLOB NOT NULL CHECK (length(max_subscriptions) = 8),
+    max_subscriptions_per_session BLOB NOT NULL
+        CHECK (length(max_subscriptions_per_session) = 8),
     max_route_targets BLOB NOT NULL CHECK (length(max_route_targets) = 8),
+    max_retained_topics BLOB NOT NULL CHECK (length(max_retained_topics) = 8),
+    max_wills BLOB NOT NULL CHECK (length(max_wills) = 8),
+    budget_msg_overhead BLOB NOT NULL CHECK (length(budget_msg_overhead) = 8),
+    budget_extra_recipient BLOB NOT NULL CHECK (length(budget_extra_recipient) = 8),
     used_payload_bytes BLOB NOT NULL CHECK (length(used_payload_bytes) = 8),
+    used_payloads BLOB NOT NULL CHECK (length(used_payloads) = 8),
+    used_publication_bytes BLOB NOT NULL CHECK (length(used_publication_bytes) = 8),
     used_references BLOB NOT NULL CHECK (length(used_references) = 8),
     used_exchange_slots BLOB NOT NULL CHECK (length(used_exchange_slots) = 8),
-    used_receipt_slots BLOB NOT NULL CHECK (length(used_receipt_slots) = 8)
+    used_receipt_slots BLOB NOT NULL CHECK (length(used_receipt_slots) = 8),
+    used_wills BLOB NOT NULL CHECK (length(used_wills) = 8),
+    used_will_bytes BLOB NOT NULL CHECK (length(used_will_bytes) = 8),
+    used_retained BLOB NOT NULL CHECK (length(used_retained) = 8),
+    used_retained_bytes BLOB NOT NULL CHECK (length(used_retained_bytes) = 8)
 ) STRICT;
 
 CREATE TABLE sessions (
@@ -123,6 +138,7 @@ CREATE TABLE publications (
 CREATE TABLE retained (
     topic BLOB PRIMARY KEY,
     publication BLOB NOT NULL CHECK(length(publication)=32),
+    stored_rev BLOB NOT NULL CHECK (length(stored_rev) = 8),
     producer_client_id BLOB NOT NULL,
     producer_owner BLOB CHECK (producer_owner IS NULL OR length(producer_owner) <= 1024)
 ) STRICT, WITHOUT ROWID;
@@ -143,6 +159,7 @@ CREATE TABLE obligations (
     cause INTEGER NOT NULL,
     retain INTEGER NOT NULL DEFAULT 0,
     phase INTEGER NOT NULL,
+    order_rev BLOB NOT NULL CHECK (length(order_rev) = 8),
     PRIMARY KEY (publication, idx)
 ) STRICT, WITHOUT ROWID;
 
@@ -166,11 +183,24 @@ CREATE TABLE inbound (
     phase INTEGER NOT NULL,
     PRIMARY KEY (session, packet_id)
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE replay_streams (
+    session BLOB NOT NULL CHECK (length(session) = 8),
+    filter BLOB NOT NULL CHECK (length(filter) BETWEEN 1 AND 65535),
+    cutoff_rev BLOB NOT NULL CHECK (length(cutoff_rev) = 8),
+    after_topic BLOB CHECK (after_topic IS NULL OR length(after_topic) BETWEEN 1 AND 65535),
+    PRIMARY KEY (session, filter)
+) STRICT, WITHOUT ROWID;
 ";
 
 /// The secondary indexes. An image creates them after its rows.
 pub const INDEXES: &str = "
+CREATE INDEX sessions_by_client ON sessions (client_id);
+CREATE INDEX wills_by_client ON wills (client_id);
+CREATE INDEX wills_by_session ON wills (session);
+CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
+CREATE INDEX routes_by_session ON routes (session);
 CREATE INDEX publications_by_payload ON publications (payload);
-CREATE INDEX obligations_by_target ON obligations (target, qos, publication, idx);
-CREATE INDEX obligations_by_target_order ON obligations (target, publication, idx);
+CREATE INDEX obligations_by_target_order ON obligations (target, order_rev, publication, idx);
+CREATE INDEX replay_streams_by_cutoff ON replay_streams (session, cutoff_rev);
 ";

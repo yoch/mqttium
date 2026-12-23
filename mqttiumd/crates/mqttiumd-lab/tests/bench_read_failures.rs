@@ -173,7 +173,7 @@ fn tables(path: &Path) -> Vec<(String, Vec<Vec<SqlValue>>)> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     ["meta", "sessions", "routes", "operations", "fences", "publications", "payloads", "obligations", "inbound"].into_iter().map(|table| {
         let columns = if table == "meta" {
-            "one,format,incarnation,collected_through,next_session,route_revision,limit_payload_bytes,limit_references,limit_exchange_slots,limit_receipt_slots,max_targets_per_admission,max_topic_bytes,max_payload_bytes,max_sessions,max_route_targets,used_payload_bytes,used_references,used_exchange_slots,used_receipt_slots"
+            "one,format,incarnation,collected_through,next_session,route_revision,limit_stored_budget,limit_references,limit_exchange_slots,limit_receipt_slots,max_targets_per_admission,max_topic_bytes,max_payload_bytes,max_sessions,max_subscriptions,max_subscriptions_per_session,max_route_targets,max_retained_topics,max_wills,used_payloads,used_payload_bytes,used_publication_bytes,used_wills,used_will_bytes,used_retained,used_retained_bytes,used_references,used_exchange_slots,used_receipt_slots"
         } else { "*" };
         let mut statement = connection.prepare(&format!("SELECT {columns} FROM {table} ORDER BY 1")).unwrap();
         let count = statement.column_count();

@@ -157,6 +157,20 @@ pub enum SessionAction {
     },
 }
 
+impl SessionAction {
+    /// A session open, in any of its forms.
+    #[must_use]
+    pub const fn opens(&self) -> bool {
+        match self {
+            Self::Open { .. } | Self::OpenAt { .. } | Self::OpenWillAt { .. } => true,
+            Self::Close { .. }
+            | Self::Detach { .. }
+            | Self::Expire { .. }
+            | Self::EndWill { .. } => false,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SessionLifecycle {
     pub operation: OperationId,
@@ -858,7 +872,7 @@ mod tests {
                 expiry: SessionExpiry::Never,
             },
         });
-        assert_eq!(ReceiptClass::of(&open), ReceiptClass::Business);
+        assert_eq!(ReceiptClass::of(&open), ReceiptClass::Open);
         assert_eq!(RECEIPT_WINDOW - RECEIPT_DATA_WINDOW, 128 + 128 + 256);
     }
 

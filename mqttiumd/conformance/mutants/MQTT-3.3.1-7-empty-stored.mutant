@@ -1,27 +1,27 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
-index 0db0222f9..e632dfffa 100644
+index 5917376ea..114be2cf8 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
-@@ -1695,8 +1695,12 @@ fn stage_publication_with_claim(
+@@ -1649,8 +1649,12 @@ fn stage_publication(
          )?;
      }
  
--    let will_install_retained = retained_mask.is_some() && length > 0 && !expired;
+-    let will_install_retained = admit.retained && length > 0 && !expired;
 -    let reference_count = if expired { 0 } else { reference_count };
 +    // MUTANT MQTT-3.3.1-7: a zero-byte retained publication is stored as a
 +    // retained row instead of being left unstored.
-+    let store_empty_retained = retained_mask.is_some() && length == 0 && !expired;
-+    let will_install_retained = retained_mask.is_some() && !expired;
++    let store_empty_retained = admit.retained && length == 0 && !expired;
++    let will_install_retained = admit.retained && !expired;
 +    let reference_count =
 +        if expired { 0 } else { reference_count } + u64::from(store_empty_retained);
      // A publication is kept while an obligation, a retained value or an
      // exchange refers to it: without any there is no row to make.
      let kept = reference_count > 0 || exactly_once;
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
-index 24fb49470..3a7583f82 100644
+index 4a5b5f1ba..03cc5d901 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
-@@ -344,7 +344,6 @@ fn candidate(
+@@ -340,7 +340,6 @@ fn candidate(
          if refs < count as u64 + u64::from(retained_topic.is_some())
              || length > STORED_PAYLOAD_BYTES as u64
              || u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)? != length
@@ -30,10 +30,10 @@ index 24fb49470..3a7583f82 100644
              return Err(Fault::Corrupt);
          }
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 89d56290a..5a144ca08 100644
+index 0af1a94d9..80518851e 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -606,8 +606,9 @@ impl RetainedCache {
+@@ -581,8 +581,9 @@ impl RetainedCache {
              let qos = code_qos(row.get(4)?)?;
              let expiry = message_expiry::decode(row, 10)?;
              let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;

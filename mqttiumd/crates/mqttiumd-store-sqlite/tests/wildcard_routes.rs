@@ -46,7 +46,11 @@ fn limits() -> Limits {
         max_topic_bytes: 256,
         max_payload_bytes: 1024,
         max_sessions: 8,
+        max_subscriptions: 16_384,
+        max_subscriptions_per_session: 16_384,
         max_route_targets: 16,
+        max_retained_topics: 4_096,
+        max_wills: 1_024,
     }
 }
 fn setup(path: &Path) -> (SqliteStore, SessionId) {

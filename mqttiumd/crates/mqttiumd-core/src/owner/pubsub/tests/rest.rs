@@ -45,6 +45,7 @@ fn empty_page(effect: EffectId) -> Input {
         session: TARGET,
         items: BoundedVec::with_capacity(0).unwrap(),
         next: None,
+        frontier: None,
     }
 }
 
@@ -343,6 +344,8 @@ fn an_inline_claim_held_behind_an_earlier_one_rests() {
                     session: TARGET,
                     route_revision: Revision::new(1),
                     replayed: 0,
+                    replayed_qos0: 0,
+                    cutoff_rev: None,
                 },
             )),
         },

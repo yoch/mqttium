@@ -89,7 +89,7 @@ fn of_every_share<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S)
 
 /// The lowest limits under which a store that holds `held` opens.
 fn tight(limits: Limits, held: &Held) -> Limits {
-    let retained = 2 * message_bytes(held.retained, held.retained_bytes);
+    let retained = 2 * held.accounts.retained_share();
     let wills = 8 * held.accounts.will_share();
     Limits {
         stored_bytes: held.accounts.stored_bytes().max(retained).max(wills),
@@ -97,7 +97,11 @@ fn tight(limits: Limits, held: &Held) -> Limits {
         exchange_slots: held.accounts.exchange_slots,
         receipt_slots: held.accounts.receipt_slots,
         max_sessions: held.sessions as usize,
+        max_subscriptions: held.subscriptions as usize,
+        max_subscriptions_per_session: held.session_subscriptions as usize,
         max_route_targets: held.route_targets as usize,
+        max_retained_topics: held.accounts.retained as usize,
+        max_wills: held.accounts.wills as usize,
         ..limits
     }
 }
@@ -117,7 +121,7 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
         ..tight
     };
     let stored = held.accounts.stored_bytes();
-    let retained = message_bytes(held.retained, held.retained_bytes);
+    let retained = held.accounts.retained_share();
     let wills = held.accounts.will_share();
     let bounded = [
         (
@@ -129,10 +133,42 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
             },
         ),
         (
+            "max_subscriptions",
+            held.subscriptions,
+            Limits {
+                max_subscriptions: tight.max_subscriptions - 1,
+                ..tight
+            },
+        ),
+        (
+            "max_subscriptions_per_session",
+            held.session_subscriptions,
+            Limits {
+                max_subscriptions_per_session: tight.max_subscriptions_per_session - 1,
+                ..tight
+            },
+        ),
+        (
             "max_route_targets",
             held.route_targets,
             Limits {
                 max_route_targets: tight.max_route_targets - 1,
+                ..tight
+            },
+        ),
+        (
+            "max_retained_topics",
+            held.accounts.retained,
+            Limits {
+                max_retained_topics: tight.max_retained_topics - 1,
+                ..tight
+            },
+        ),
+        (
+            "max_wills",
+            held.accounts.wills,
+            Limits {
+                max_wills: tight.max_wills - 1,
                 ..tight
             },
         ),

@@ -1685,6 +1685,11 @@ pub fn representative_fact(kind: &str, topic_hex: &str) -> Option<RecoveredFact>
             detached: None,
             owner: None,
         },
+        "ReplayStream" => RecoveredFact::ReplayStream {
+            session: SessionId::new(0),
+            filter: SharedBytes::copy_from(&[], 0).ok()?,
+            cutoff_rev: Revision::new(0),
+        },
         "InboundExchange" => RecoveredFact::InboundExchange {
             exchange: ExchangeId {
                 session: SessionId::new(0),
@@ -1705,6 +1710,8 @@ pub fn representative_fact(kind: &str, topic_hex: &str) -> Option<RecoveredFact>
             claim: None,
             expiry: None,
             started: false,
+            cause: mqttiumd_contract::command::DeliveryCause::LiveExact,
+            order_rev: mqttiumd_contract::pubsub::NO_ORDER_REV,
         },
         "Operation" => RecoveredFact::Operation {
             operation: zero,
@@ -1808,7 +1815,7 @@ fn store_snapshot(document: &Value, out: &mut Vec<Diagnostic>) {
         &'static [(&'static str, KeyKind)],
         &'static str,
     );
-    const TABLES: [Table; 12] = [
+    const TABLES: [Table; 13] = [
         (
             "/receipt_frontiers",
             &[
@@ -1851,6 +1858,14 @@ fn store_snapshot(document: &Value, out: &mut Vec<Diagnostic>) {
             &[
                 ("/publication_id", KeyKind::Scoped),
                 ("/index", KeyKind::Integer),
+            ],
+            "",
+        ),
+        (
+            "/replay_streams",
+            &[
+                ("/session", KeyKind::Decimal),
+                ("/filter_hex", KeyKind::Bytes),
             ],
             "",
         ),
@@ -1951,7 +1966,7 @@ fn message_expiries(value: Option<&Value>, pointer: &str, out: &mut Vec<Diagnost
 /// Names of the members that hold a 64-bit decimal string, in a trace
 /// payload or a snapshot. A test walks the schemas and fails when one of
 /// their 64-bit members is missing here.
-const COMPONENTS: [&str; 51] = [
+const COMPONENTS: [&str; 54] = [
     "deadline",
     "tick",
     "logical",
@@ -2003,18 +2018,27 @@ const COMPONENTS: [&str; 51] = [
     "max_payload_bytes",
     "max_sessions",
     "max_route_targets",
+    "order_rev",
+    "stored_rev",
+    "cutoff_rev",
 ];
 
 /// Names of the members that hold a 32-bit quantity as a decimal string.
 /// The schema-walk test holds this list to the members that refer to the
 /// `u32` primitive.
-const U32_COMPONENTS: [&str; 3] = ["max_targets_per_admission", "max_topic_bytes", "replayed"];
+const U32_COMPONENTS: [&str; 5] = [
+    "max_targets_per_admission",
+    "max_topic_bytes",
+    "served",
+    "replayed",
+    "replayed_qos0",
+];
 
 /// The bound of a 32-bit member: `u32::MAX`, or the member's own tighter
-/// bound. `replayed` counts the copies one retained replay queued, and a
-/// replay holds at most `MAX_REPLAYS` copies.
+/// bound. `replayed` and `replayed_qos0` count the copies one retained replay
+/// queued, and a replay holds at most `MAX_REPLAYS` copies.
 fn u32_bound(key: &str) -> u64 {
-    if key == "replayed" {
+    if matches!(key, "replayed" | "replayed_qos0") {
         MAX_REPLAYS as u64
     } else {
         u64::from(u32::MAX)

@@ -12,7 +12,8 @@ use crate::contract::ids::{ContinuationId, OutboundPacketId};
 use crate::contract::packet::Qos2Ack;
 use crate::contract::pubsub::{
     DeliveryClaim, DeliveryDiscardReason, FilterResults, GrantedSubscriptionChange, MAX_FILTERS,
-    PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkItem,
+    PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkCursor,
+    WorkItem,
 };
 use alloc::collections::{BTreeSet, VecDeque};
 
@@ -401,6 +402,9 @@ impl VolatileQueue {
 pub(super) struct State {
     pub(super) connections: Connections,
     pub(super) deliveries: Deliveries,
+    /// The sessions a publication submitted without a claim for them stores
+    /// a delivery for (`open_stored`), with their number of such
+    /// publications: none is claimed for them meanwhile.
     pub(super) non_inline_by_session: SegmentedMap<SessionId, u32>,
     /// Sessions owed a scan of their stored work that no connection's
     /// settings hold: an obligation committed or recovered for them while
@@ -411,6 +415,7 @@ pub(super) struct State {
     /// ends before a clean terminal page: the debt is the session's. At
     /// most one entry per session.
     pub(super) discovery_owed: BTreeSet<SessionId>,
+    /// These publications (`open_stored`).
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
     pub(super) retained: Option<RetainedFlight>,
@@ -513,7 +518,7 @@ pub(super) enum Change {
     Page {
         connection: usize,
         discard: bool,
-        next: Option<DeliveryId>,
+        next: Option<WorkCursor>,
     },
     Claim {
         slot: usize,
@@ -619,6 +624,37 @@ pub(super) enum Change {
 }
 
 impl State {
+    /// The publication `publication`, a Will's included, is submitted: it
+    /// stores a delivery without a claim for each of `targets`. Until
+    /// `close_stored`, no publication is claimed for them.
+    pub(super) fn open_stored(
+        &mut self,
+        publication: PublicationId,
+        targets: impl IntoIterator<Item = SessionId>,
+    ) {
+        for target in targets {
+            *self.non_inline_by_session.get_or_insert_default(target) += 1;
+        }
+        self.pending_non_inline_pubs.insert(publication);
+    }
+
+    /// The outcome of a publication `open_stored` counted is known.
+    pub(super) fn close_stored(
+        &mut self,
+        publication: PublicationId,
+        targets: impl IntoIterator<Item = SessionId>,
+    ) {
+        self.pending_non_inline_pubs.remove(&publication);
+        for target in targets {
+            if let Some(count) = self.non_inline_by_session.get_mut(&target) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.non_inline_by_session.remove(&target);
+                }
+            }
+        }
+    }
+
     pub(super) fn new(config: OwnerConfig) -> Result<Self, AllocationFailed> {
         let max_sessions = super::entries(config.max_sessions);
         Ok(Self {
@@ -2766,7 +2802,7 @@ impl Owner {
             && matches!(d.phase, Phase::AwaitPuback)
             && d.ready_to_send(generation, room)
         {
-            match self.plan_delivery_emit(d, draft)? {
+            match self.plan_delivery_emit(d, true, draft)? {
                 Emission::Frame(effect, connection) => {
                     return Ok(changed(Change::Emit {
                         slot,
@@ -2898,7 +2934,8 @@ impl Owner {
         effect: EffectId,
         session: SessionId,
         items: &[WorkItem],
-        next: Option<DeliveryId>,
+        next: Option<WorkCursor>,
+        frontier: Option<Revision>,
     ) -> Result<super::Change, Stop> {
         let Some(connection) = self.pubsub.connections.reading(effect, session) else {
             return Ok(super::Change::Nothing);
@@ -2916,12 +2953,14 @@ impl Owner {
                 next: None,
             }));
         }
-        if items.len() > WORK_PAGE_LIMIT as usize
-            || items.windows(2).any(|w| w[0].delivery >= w[1].delivery)
+        // No replay goes page by page yet, so no page has a frontier.
+        if frontier.is_some()
+            || items.len() > WORK_PAGE_LIMIT as usize
+            || items.windows(2).any(|w| w[0].cursor() >= w[1].cursor())
             || read
                 .after
-                .is_some_and(|after| items.first().is_some_and(|first| first.delivery <= after))
-            || next.is_some_and(|id| items.last().is_none_or(|last| last.delivery != id))
+                .is_some_and(|after| items.first().is_some_and(|first| first.cursor() <= after))
+            || next.is_some_and(|next| items.last().is_none_or(|last| last.cursor() != next))
         {
             return Err(IMPOSSIBLE);
         }
@@ -3067,12 +3106,14 @@ impl Owner {
         if sent + busy + inline_len == sd.all.len() {
             sd.inline_pending.iter().any(|idx| {
                 let earlier = self.pubsub.deliveries.row(idx);
-                earlier.id < delivery.id && earlier.waiting_to_send(generation, self.message_now)
+                earlier.cursor() < delivery.cursor()
+                    && earlier.waiting_to_send(generation, self.message_now)
             })
         } else {
             sd.waiting_candidates(generation).iter().any(|idx| {
                 let earlier = self.pubsub.deliveries.row(idx);
-                earlier.id < delivery.id && earlier.waiting_to_send(generation, self.message_now)
+                earlier.cursor() < delivery.cursor()
+                    && earlier.waiting_to_send(generation, self.message_now)
             })
         }
     }
@@ -3143,9 +3184,13 @@ impl Owner {
     /// Every gate that holds a delivery stands ahead of the size test, so a
     /// delivery is found too large exactly where its PUBLISH would have been
     /// emitted, in delivery order and on the connection of that moment.
+    ///
+    /// `listed`: whether `delivery` is a row of the table already. It is not
+    /// when a shard plans a committed claim before it inserts it.
     pub(super) fn plan_delivery_emit(
         &self,
         delivery: &Delivery,
+        listed: bool,
         draft: &mut Draft,
     ) -> Result<Emission, Stop> {
         if !delivery.expiry_allows_send(self.message_now) {
@@ -3189,7 +3234,8 @@ impl Owner {
         {
             let sent = sd.sent_on(generation, self.pubsub.deliveries.slab());
             let busy = usize::from(sd.busy);
-            let self_uncounted = !Deliveries::is_busy_delivery(delivery)
+            let self_uncounted = listed
+                && !Deliveries::is_busy_delivery(delivery)
                 && Deliveries::sent_gen(delivery) != Some((delivery.target, generation));
             let only_self_waiting = self_uncounted && sent + busy + 1 == sd.all.len();
             if !only_self_waiting {
@@ -3197,14 +3243,14 @@ impl Owner {
                 if sent + busy + inline_len == sd.all.len() {
                     if sd.inline_pending.iter().any(|idx| {
                         let earlier = self.pubsub.deliveries.row(idx);
-                        earlier.id < delivery.id
+                        earlier.cursor() < delivery.cursor()
                             && earlier.waiting_to_send(generation, self.message_now)
                     }) {
                         return Ok(Emission::Held);
                     }
                 } else if sd.waiting_candidates(generation).iter().any(|idx| {
                     let earlier = self.pubsub.deliveries.row(idx);
-                    earlier.id < delivery.id
+                    earlier.cursor() < delivery.cursor()
                         && earlier.waiting_to_send(generation, self.message_now)
                 }) {
                     // This also protects a claim result delivered after takeover:
@@ -3312,6 +3358,7 @@ impl Owner {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
+                            cutoff_rev: None,
                             ..
                         } if session == c.session && route_revision == revision
                     ) {
@@ -3505,7 +3552,7 @@ impl Owner {
                     // A delivery found too large is not decided here: it
                     // keeps its claim and its window, and the work turn
                     // that follows this commit submits its discard.
-                    let emission = match self.plan_delivery_emit(d, draft)? {
+                    let emission = match self.plan_delivery_emit(d, true, draft)? {
                         Emission::Frame(effect, connection) => Some((effect, connection)),
                         Emission::Held | Emission::TooLarge => None,
                     };
@@ -3927,7 +3974,7 @@ impl Owner {
 
     pub(super) fn add_outbound_fact(
         &mut self,
-        id: DeliveryId,
+        place: WorkCursor,
         target: SessionId,
         revision: Revision,
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
@@ -3945,7 +3992,7 @@ impl Owner {
         if !quarantined && !claim.is_some_and(|claim| claim.await_pubcomp) {
             self.pubsub.discovery_owed.insert(target);
         }
-        let mut delivery = Delivery::metadata(id, target, revision, qos, claim);
+        let mut delivery = Delivery::metadata(place, target, revision, qos, claim);
         delivery.expiry = expiry.map(alloc::boxed::Box::new);
         self.pubsub.deliveries.push(delivery)
     }
@@ -4128,10 +4175,17 @@ impl Owner {
     }
 
     pub(super) fn inline_claims_globally_allowed(&self) -> bool {
-        self.inline_claim_enabled
-            && self.pubsub.control.is_none()
-            && self.pubsub.retained.is_none()
-            && !self.will_status().admission_pending
+        self.inline_claim_enabled && self.pubsub.control.is_none() && self.pubsub.retained.is_none()
+    }
+
+    /// Whether no other publication of `session` forbids to claim one with
+    /// its admission. One stored without a claim is open: it is read from
+    /// the store after its commit, and the claim would pass it. An earlier
+    /// claim has an unknown outcome: it may still commit, and a claim that
+    /// commits after it is sent only once it is known.
+    pub(super) fn session_claimable(&self, session: SessionId) -> bool {
+        !self.pubsub.non_inline_by_session.contains_key(&session)
+            && !self.delegated_inline_unknown(session)
     }
 
     pub(super) fn plan_inline_claim(
@@ -4157,12 +4211,7 @@ impl Owner {
         &self,
         selected: routing::Selected,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
-        if selected.qos == Qos::AtMostOnce
-            || self
-                .pubsub
-                .non_inline_by_session
-                .contains_key(&selected.session)
-        {
+        if selected.qos == Qos::AtMostOnce || !self.session_claimable(selected.session) {
             return None;
         }
         let generation = self.connection_of(selected.session)?;
@@ -4251,7 +4300,7 @@ impl Owner {
                 )));
             }
             let emission = if draft.effects.count + 1 < super::MAX_TRANSITION_EFFECTS {
-                match self.plan_delivery_emit(d, draft)? {
+                match self.plan_delivery_emit(d, true, draft)? {
                     Emission::Frame(effect, connection) => Some((effect, connection)),
                     Emission::Held | Emission::TooLarge => None,
                 }
@@ -4273,7 +4322,7 @@ impl Owner {
                 continue;
             }
             let emission = if draft.effects.count + 1 < super::MAX_TRANSITION_EFFECTS {
-                match self.plan_delivery_emit(d, draft)? {
+                match self.plan_delivery_emit(d, true, draft)? {
                     Emission::Frame(effect, connection) => Some((effect, connection)),
                     Emission::Held | Emission::TooLarge => None,
                 }
@@ -4309,7 +4358,7 @@ impl Owner {
             index: u32::from(plan.target_index),
         };
         let mut d = Delivery::metadata(
-            delivery_id,
+            self.pubsub.deliveries.claim_place(plan.target, delivery_id),
             plan.target,
             plan.target_revision,
             plan.qos,
@@ -4339,18 +4388,7 @@ impl Owner {
         d.topic = Some(topic);
         d.payload = Some(payload);
         d.properties = properties;
-        self.pubsub.deliveries.push(d)?;
-        if self.inline_claim_enabled
-            && self
-                .pubsub
-                .connection(plan.generation)
-                .is_some_and(|i| self.pubsub.connections.as_slice()[i].caught_up)
-        {
-            self.pubsub
-                .connections
-                .advance_known_through(plan.generation, delivery_id);
-        }
-        Ok(())
+        self.pubsub.deliveries.push(d)
     }
 
     /// Fast O(1) check whether `session` definitely has no ready outbound work
@@ -4586,9 +4624,9 @@ impl Owner {
                 emission,
                 held_for,
             } => {
-                let (target, delivery_id) = {
+                let (target, place) = {
                     let d = self.pubsub.deliveries.get(slot).ok_or(stale)?;
-                    (d.target, d.id)
+                    (d.target, d.cursor())
                 };
                 if let Some(connection) = held_for {
                     self.pubsub.deliveries.mutate(slot, |d| {
@@ -4607,9 +4645,7 @@ impl Owner {
                         d.frame = emission;
                     });
                 }
-                self.pubsub
-                    .connections
-                    .invalidate_reads_for(target, delivery_id);
+                self.pubsub.connections.invalidate_reads_for(target, place);
             }
             Change::Settings { index, value } => {
                 match index {
@@ -4685,8 +4721,7 @@ impl Owner {
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()
-                    && self.pubsub.retained.is_none()
-                    && !self.will_status().admission_pending;
+                    && self.pubsub.retained.is_none();
                 let page_items = match input {
                     Input::WorkPage { items, .. } => items.as_slice(),
                     _ => &[],
@@ -4702,7 +4737,7 @@ impl Owner {
                     let Input::WorkPage { items, .. } = input else {
                         return Err(stale);
                     };
-                    let last = items.as_slice().last().map(|item| item.delivery);
+                    let last = items.as_slice().last().map(WorkItem::cursor);
                     // The page is consumed, in its order: its bytes move
                     // into the delivery rows.
                     items.as_mut_slice().reverse();
@@ -4723,7 +4758,7 @@ impl Owner {
                             }
                         } else if !self.expired_unclaimed_item(&item) {
                             let mut d = Delivery::metadata(
-                                item.delivery,
+                                item.cursor(),
                                 item.target,
                                 item.target_revision,
                                 item.qos,
@@ -4745,13 +4780,12 @@ impl Owner {
                         && self.inline_claim_enabled
                         && self.pubsub.control.is_none()
                         && self.pubsub.retained.is_none()
-                        && !self.will_status().admission_pending
                         && let Some(high) = next.or(last)
                         && self
                             .pubsub
                             .pending_non_inline_pubs
                             .first()
-                            .is_none_or(|&min_p| min_p > high.publication)
+                            .is_none_or(|&min_p| min_p > high.delivery.publication)
                     {
                         self.pubsub
                             .connections
@@ -4885,9 +4919,9 @@ impl Owner {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
-                let (target, delivery_id, finished_pi) = {
+                let (target, place, finished_pi) = {
                     let row = self.pubsub.deliveries.row(slot);
-                    (row.target, row.id, row.claim.map(|c| c.packet_id))
+                    (row.target, row.cursor(), row.claim.map(|c| c.packet_id))
                 };
                 let claim_result = self.pubsub.deliveries.row(slot).claim_result.clone();
                 if let Some(known) = claim_result
@@ -4898,9 +4932,7 @@ impl Owner {
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);
                 self.last_finished_delivery = Some((target, finished_pi));
-                self.pubsub
-                    .connections
-                    .invalidate_reads_for(target, delivery_id);
+                self.pubsub.connections.invalidate_reads_for(target, place);
                 if self.session_provably_idle_work(target) {
                     self.last_step_may_unblock_work = false;
                 } else {

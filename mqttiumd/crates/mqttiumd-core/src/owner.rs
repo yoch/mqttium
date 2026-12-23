@@ -3357,6 +3357,7 @@ impl Owner {
                 FactRank::Epoch
                 | FactRank::Limits
                 | FactRank::RouteTable
+                | FactRank::ReplayStream
                 | FactRank::ReceiptFrontier
                 | FactRank::Operation => 0,
             };
@@ -3504,7 +3505,8 @@ impl Owner {
                 session,
                 items,
                 next,
-            } => self.plan_work_page(*effect, *session, items.as_slice(), *next),
+                frontier,
+            } => self.plan_work_page(*effect, *session, items.as_slice(), *next, *frontier),
             Input::SessionEstablished {
                 connection,
                 session,
@@ -4373,9 +4375,9 @@ impl Owner {
     }
 
     /// The inline claims the shards reserve for an admission: one for
-    /// each QoS 1 or 2 target that no unresolved non-inline admission
-    /// names and whose shard grants the reservation. The other targets
-    /// are read from the store after the commit.
+    /// each QoS 1 or 2 target that may be claimed (`session_claimable`)
+    /// and whose shard grants the reservation. The other targets are read
+    /// from the store after the commit.
     fn delegated_claims(
         &self,
         selected: &routing::Selection,
@@ -4386,10 +4388,7 @@ impl Owner {
         let mut unclaimed = alloc::vec::Vec::new();
         for (idx, target) in selected.iter().enumerate() {
             if target.qos != Qos::AtMostOnce
-                && !self
-                    .pubsub
-                    .non_inline_by_session
-                    .contains_key(&target.session)
+                && self.session_claimable(target.session)
                 && let Ok(target_index) = u16::try_from(idx)
                 && let Some((target_gen, out_packet_id)) =
                     oracle.try_reserve(target.session, target.qos, length)
@@ -5393,6 +5392,7 @@ impl Owner {
                     claim,
                     expiry,
                     started,
+                    ..
                 } => self.valid_outbound_fact(
                     *delivery,
                     *target,
@@ -5435,6 +5435,8 @@ impl Owner {
                         && !page.session_ids.contains(session)
                         && !page.client_ids.contains(client_id.as_slice())
                 }
+                // The owner asks for no page yet: it would never end this one.
+                RecoveredFact::ReplayStream { .. } => false,
                 RecoveredFact::InboundExchange {
                     exchange,
                     packet_id,
@@ -5626,14 +5628,9 @@ impl Owner {
         if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
-            self.pubsub.pending_non_inline_pubs.remove(&publication);
+            self.pubsub
+                .close_stored(publication, targets.iter().copied());
             for target in targets {
-                if let Some(count) = self.pubsub.non_inline_by_session.get_mut(&target) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.pubsub.non_inline_by_session.remove(&target);
-                    }
-                }
                 if committed {
                     if self.delegated_deliveries
                         && let Some(oracle_ref) = oracle.as_deref_mut()
@@ -5874,13 +5871,10 @@ impl Owner {
                         {
                             oracle_ref.mark_ineligible(target);
                         }
-                        *self
-                            .pubsub
-                            .non_inline_by_session
-                            .get_or_insert_default(target) += 1;
                         self.mark_session_dirty(target, false);
                     }
-                    self.pubsub.pending_non_inline_pubs.insert(publication);
+                    self.pubsub
+                        .open_stored(publication, dirty_targets.iter().copied());
                     self.non_inline_targets_by_op
                         .insert(op, (publication, dirty_targets));
                 }
@@ -6259,8 +6253,13 @@ impl Owner {
                 claim,
                 expiry,
                 started,
+                cause: _,
+                order_rev,
             } => self.add_outbound_fact(
-                *delivery,
+                crate::contract::pubsub::WorkCursor {
+                    order_rev: *order_rev,
+                    delivery: *delivery,
+                },
                 *target,
                 *target_revision,
                 (*qos, *claim, *expiry, *started),
@@ -6320,6 +6319,7 @@ impl Owner {
                 };
                 self.push_session(session)?;
             }
+            RecoveredFact::ReplayStream { .. } => return Err(STALE),
             RecoveredFact::InboundExchange {
                 exchange,
                 packet_id,

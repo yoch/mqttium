@@ -5,7 +5,8 @@ use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::command::{Recipe, StartupNonce};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::{
-    ConnectionGeneration, EffectId, OperationId, Revision, SessionId, StoreIncarnation,
+    ConnectionGeneration, EffectId, OperationId, PublicationId, Revision, SessionId,
+    StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{
@@ -16,12 +17,13 @@ use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
 use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry};
+use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, DurableState, DurableStore, Held, Limits, OverLimit,
+    AdminCommand, AdminDone, DurableState, DurableStore, ExpiryCursor, Held, Limits, OverLimit,
     POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
     RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
-    SessionClockReading, SessionState, StoredPayload, WillPage, WorkPage,
+    SessionClockReading, SessionState, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -427,10 +429,18 @@ impl DurableStore for StoreBackend {
         }
     }
 
+    fn read_will_of(&self, client: &[u8]) -> Result<Option<WillIntent>, ReadError> {
+        match self {
+            Self::Durable(s) => s.read_will_of(client),
+            Self::Log(s) => s.read_will_of(client),
+            Self::Volatile { handle, .. } => handle.read_will_of(client),
+        }
+    }
+
     fn expire_messages(
         &mut self,
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<mqttiumd_store_api::MessageExpirySweep, ReadError> {
         match self {
@@ -610,7 +620,7 @@ impl DurableStore for StoreBackend {
     fn read_work_with_budget(
         &self,
         session: SessionId,
-        after: Option<mqttiumd_contract::ids::DeliveryId>,
+        after: Option<mqttiumd_contract::pubsub::WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -718,20 +728,36 @@ pub const SESSIONS: usize = mqttiumd_core::owner::MAX_SESSIONS;
 pub const MAX_CLIENT: usize = 1024;
 pub const MAX_TOPIC: usize = 1024;
 pub const MAX_PAYLOAD: usize = 1_048_576;
+const _: () = assert!(
+    MAX_PAYLOAD <= mqttiumd_store_api::STORED_PAYLOAD_BYTES,
+    "a store reads back every message it admits"
+);
 /// The memory of the stored messages of a writer nobody sized: one of a test
 /// or of a tool. A run sizes its own (`stored_memory`).
 pub const STORED_BYTES: u64 = 256 * 1024 * 1024;
 fn hex_domain(domain: [u8; 32]) -> String {
     domain.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-pub fn message_expiry_details(
-    now: MessageTime,
-    after: Option<mqttiumd_contract::ids::PublicationId>,
-) -> serde_json::Value {
+pub fn message_expiry_details(now: MessageTime, after: Option<ExpiryCursor>) -> serde_json::Value {
+    let publication = |id: PublicationId| {
+        format!(
+            "{}/{}/{}/{}",
+            id.incarnation().get(),
+            id.epoch().get(),
+            id.owner().get(),
+            id.sequence().get()
+        )
+    };
     json!({
         "domain": hex_domain(now.domain),
         "tick": now.tick.to_string(),
-        "after": after.map(|id|format!("{}/{}/{}/{}",id.incarnation().get(),id.epoch().get(),id.owner().get(),id.sequence().get())).unwrap_or_default(),
+        "after": match after {
+            None => String::new(),
+            Some(ExpiryCursor::AfterPublication(id)) => publication(id),
+            Some(ExpiryCursor::WithinPublication(id)) => {
+                format!("{}/{}", publication(id.publication), id.index)
+            }
+        },
     })
 }
 /// The most deliveries and retained values of a store, the most receipts, and
@@ -751,7 +777,11 @@ pub const fn limits(stored_bytes: u64) -> Limits {
         max_topic_bytes: MAX_TOPIC,
         max_payload_bytes: MAX_PAYLOAD,
         max_sessions: SESSIONS,
+        max_subscriptions: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
+        max_subscriptions_per_session: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
         max_route_targets: 1_024,
+        max_retained_topics: mqttiumd_contract::retained::MAX_RETAINED_TOPICS,
+        max_wills: mqttiumd_contract::will::MAX_WILL_INTENTS,
     }
 }
 /// The kind of a command, as the event records name it: a finite set.
@@ -783,7 +813,7 @@ impl CommandKind {
     pub fn of(recipe: &Recipe) -> Self {
         match recipe {
             Recipe::AnnotatedPublication(value) => Self::of(value.inner.as_ref()),
-            Recipe::WillPublication(_) => Self::WillAdmission,
+            Recipe::WillPublication(_) | Recipe::WideWill(_) => Self::WillAdmission,
             Recipe::SessionLifecycle(change) => match change.action {
                 SessionAction::Open { .. }
                 | SessionAction::OpenAt { .. }
@@ -794,8 +824,14 @@ impl CommandKind {
                 SessionAction::Close { .. } => Self::SessionClose,
             },
             Recipe::ExpiringPublication(value) => match value.admission {
-                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => Self::Admission,
-                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_) => Self::RetainedQos0,
+                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_)
+                | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(_) => {
+                    Self::Admission
+                }
+                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_)
+                | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(_) => {
+                    Self::RetainedQos0
+                }
             },
             Recipe::TimedReplaySubscriptions(_) => Self::Subscriptions,
             Recipe::MarkDeliveryStarted(_) => Self::DeliveryStarted,
@@ -804,9 +840,10 @@ impl CommandKind {
             Recipe::RetainedPublication(_)
             | Recipe::AdmitPublication(_)
             | Recipe::ClaimedPublication(_)
-            | Recipe::MultiClaimedPublication(_) => Self::Admission,
-            Recipe::RetainedQos0(_) => Self::RetainedQos0,
-            Recipe::ReplaySubscriptions(_) => Self::Subscriptions,
+            | Recipe::MultiClaimedPublication(_)
+            | Recipe::WideAdmit(_) => Self::Admission,
+            Recipe::RetainedQos0(_) | Recipe::WideRetainedQos0(_) => Self::RetainedQos0,
+            Recipe::ReplaySubscriptions(_) | Recipe::ReplayPage(_) => Self::Subscriptions,
             Recipe::ReleaseInbound(_) => Self::Release,
             Recipe::ChangeSubscriptions(_) => Self::Subscriptions,
             Recipe::ClaimDelivery(_) => Self::Claim,
@@ -971,7 +1008,7 @@ pub enum ControlRequest {
     },
     MessageExpiry {
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     },
     ClockCheckpoint {
@@ -1000,7 +1037,7 @@ pub enum ControlResponse {
     },
     MessageExpiryUnknown {
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
     },
     /// The store refused the page for now (`ReadError::Unavailable`): a
     /// `log` store at the cap of its second segment while its checkpoint
@@ -1008,7 +1045,7 @@ pub enum ControlResponse {
     /// of the page is left; it is sent again later.
     MessageExpiryDeferred {
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
     },
     /// The same for a clock checkpoint.
     ClockCheckpointDeferred {
@@ -1017,7 +1054,7 @@ pub enum ControlResponse {
     },
     MessageExpiry {
         now: MessageTime,
-        after: Option<mqttiumd_contract::ids::PublicationId>,
+        after: Option<ExpiryCursor>,
         result: Result<Arc<mqttiumd_store_api::MessageExpirySweep>, Failure>,
     },
     ClockCheckpoint {
@@ -4015,8 +4052,10 @@ thread_local! {
 pub(crate) fn store_fault_label(recipe: &Recipe) -> &'static str {
     match recipe.inner_publication() {
         Recipe::ExpiringPublication(value) => match value.admission {
-            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => "admission",
-            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_) => "retained0",
+            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_)
+            | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos12(_) => "admission",
+            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_)
+            | mqttiumd_contract::message_expiry::ExpiringAdmission::WideQos0(_) => "retained0",
         },
         other => store_fault_label_plain(other),
     }
@@ -4029,7 +4068,7 @@ fn store_fault_retained0(recipe: &Recipe) -> Option<(Vec<u8>, u64)> {
         Recipe::RetainedQos0(value) => value,
         Recipe::ExpiringPublication(expiring) => match &expiring.admission {
             mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(value) => value,
-            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => return None,
+            _ => return None,
         },
         _ => return None,
     };
@@ -6071,7 +6110,8 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
         ) => Failure::plain("security_policy_mismatch"),
         OpenError::OverLimit(over) => Failure::over_limit(&over),
         OpenError::SchemaVersion(version) => Failure::other_format(format!("schema {version}")),
-        OpenError::UnsupportedLogFormat => Failure::other_format("log".to_owned()),
+        OpenError::UnsupportedLogFormat(version) => Failure::other_format(format!("log {version}")),
+        OpenError::UnsupportedReplays => Failure::other_format("retained replays".to_owned()),
         error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }
@@ -6332,7 +6372,7 @@ struct Opened {
 }
 
 impl Opened {
-    fn of<P: StoredPayload>(state: &DurableState<P>, run: &RunLimits) -> Result<Self, Failure> {
+    fn of<P>(state: &DurableState<P>, run: &RunLimits) -> Result<Self, Failure> {
         let mut sessions = BTreeMap::new();
         for (id, s) in &state.sessions {
             if s.state != SessionState::Active {

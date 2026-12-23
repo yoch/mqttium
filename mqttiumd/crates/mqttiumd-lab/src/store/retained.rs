@@ -1,7 +1,8 @@
-//! Bounded retained ownership and transactional replay for the deterministic store.
+//! Bounded retained ownership for the deterministic store.
 use super::*;
-use mqttiumd_contract::command::DeliveryCause;
-use mqttiumd_contract::retained::{MAX_REPLAYS, MAX_RETAINED_TOPICS, ReplaySubscriptions};
+use mqttiumd_contract::command::LAST_KIND;
+use mqttiumd_contract::retained::MAX_REPLAYS;
+use mqttiumd_contract::wide_receipt::{WideReceipt, WideSource};
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -17,6 +18,9 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, ReadErro
             payload: Some(payload),
         })
     };
+    if let Some(wide) = recipe.wide() {
+        return Ok(one(wide.publication(), wide.message().payload.id));
+    }
     if let Recipe::WillPublication(a) = recipe {
         return Ok(one(a.publication, a.payload.id));
     }
@@ -26,56 +30,85 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, ReadErro
     if let Some(a) = recipe.retained_qos0() {
         return Ok(one(a.publication, a.payload.id));
     }
-    Ok(if let Some(a) = recipe.replay_subscriptions() {
-        let first = a.first_publication;
-        Some(IdentityBounds {
-            first,
-            last: PublicationId::new(
-                first.incarnation(),
-                first.epoch(),
-                first.owner(),
-                PublicationSeq::new(
-                    first
-                        .sequence()
-                        .get()
-                        .checked_add(MAX_REPLAYS as u64 - 1)
-                        .ok_or(ReadError::InvalidData)?,
-                ),
-            ),
-            payload: None,
-        })
+    // The identities a replay reserves for the copies it may make.
+    let (first, count) = if let Some(a) = recipe.replay_subscriptions() {
+        (a.first_publication, MAX_REPLAYS as u64)
+    } else if let Recipe::ReplayPage(a) = recipe {
+        (a.first_publication, u64::from(a.limit))
     } else {
-        None
-    })
+        return Ok(None);
+    };
+    let last = first.sequence().get().checked_add(count - 1);
+    Ok(Some(IdentityBounds {
+        first,
+        last: PublicationId::new(
+            first.incarnation(),
+            first.epoch(),
+            first.owner(),
+            PublicationSeq::new(last.ok_or(ReadError::InvalidData)?),
+        ),
+        payload: None,
+    }))
 }
 pub(super) fn receipt_bounds(
     operation: OperationId,
     record: &OperationRecord,
 ) -> Result<Option<IdentityBounds>, ReadError> {
-    // A subscription burns its entire reserved causal range even when the
+    // A replay burns its entire reserved causal range even when the
     // business decision is refused. Its receipt is the witness until the
     // compact publication frontier covers the range before physical deletion.
     if matches!(record.decision, Decision::Rejected(_))
-        && !matches!(record.recipe.get(6), Some(12 | 14))
+        && !matches!(record.recipe.get(6), Some(12 | 14 | 29))
     {
         return Ok(None);
     }
-    let recipe = Recipe::decode_canonical(&record.recipe, STORED_TARGETS, STORED_TOPIC_BYTES)
-        .map_err(|error| match error {
-            RecipeError::AllocationFailed => ReadError::AllocationFailed,
-            RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
-                ReadError::LimitExceeded
+    let unread = |error| match error {
+        RecipeError::AllocationFailed => ReadError::AllocationFailed,
+        RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
+            ReadError::LimitExceeded
+        }
+        _ => ReadError::InvalidData,
+    };
+    if WideReceipt::begins(&record.recipe) {
+        let receipt = WideReceipt::decode(&record.recipe, STORED_TOPIC_BYTES).map_err(unread)?;
+        let (publication, source) = match record.decision {
+            Decision::Committed(CommitFacts::PublicationAdmitted {
+                publication,
+                exchange,
+            }) => (publication, WideSource::Exchange(exchange)),
+            Decision::Committed(CommitFacts::RetainedQos0Stored { publication }) => {
+                (publication, WideSource::RetainedQos0)
             }
-            _ => ReadError::InvalidData,
-        })?;
-    if recipe.operation() != operation {
+            Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
+                (publication, WideSource::Will(will))
+            }
+            _ => return Err(ReadError::InvalidData),
+        };
+        let bounds = IdentityBounds {
+            first: receipt.publication,
+            last: receipt.publication,
+            payload: Some(receipt.payload),
+        };
+        let valid = (receipt.operation, receipt.publication, receipt.source)
+            == (operation, publication, source);
+        return in_the_scope_of(operation, bounds, valid);
+    }
+    let recipe = Recipe::decode_up_to(
+        LAST_KIND,
+        &record.recipe,
+        STORED_TARGETS,
+        STORED_TOPIC_BYTES,
+    )
+    .map_err(unread)?;
+    // The recipe of a wide publication is not kept.
+    if recipe.operation() != operation || recipe.is_wide() {
         return Err(ReadError::InvalidData);
     }
     let Some(bounds) = bounds(&recipe)? else {
         return Ok(None);
     };
     let valid = match record.decision {
-        Decision::Rejected(_) => recipe.replay_subscriptions().is_some(),
+        Decision::Rejected(_) => bounds.payload.is_none(),
         Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
             matches!(&recipe,Recipe::WillPublication(a) if a.will==will && a.publication==publication)
         }
@@ -91,8 +124,20 @@ pub(super) fn receipt_bounds(
         Decision::Committed(CommitFacts::SubscriptionsChanged { session, .. }) => recipe
             .replay_subscriptions()
             .is_some_and(|a| a.update.session == session),
+        Decision::Committed(CommitFacts::ReplayPageServed { session, .. }) => {
+            matches!(&recipe, Recipe::ReplayPage(a) if a.session == session)
+        }
         _ => false,
     };
+    in_the_scope_of(operation, bounds, valid)
+}
+
+/// The identities a receipt speaks of belong to the origin of its operation.
+fn in_the_scope_of(
+    operation: OperationId,
+    bounds: IdentityBounds,
+    valid: bool,
+) -> Result<Option<IdentityBounds>, ReadError> {
     let scope = |p: PublicationId| {
         (p.incarnation(), p.epoch(), p.owner())
             == (
@@ -172,9 +217,6 @@ pub(super) fn identity_was_used(state: &DurableState, recipe: &Recipe) -> Result
 }
 
 pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), ReadError> {
-    if state.retained.len() > MAX_RETAINED_TOPICS {
-        return Err(ReadError::LimitExceeded);
-    }
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in &state.retained {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
@@ -226,47 +268,17 @@ pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), R
 /// bytes, or for none.
 pub(super) fn prepare_mutation(
     state: &mut DurableState,
+    before: &Accounts,
     topic: &[u8],
     new: Option<u64>,
 ) -> Guard<()> {
     validate(state, ReadBudget::complete()).map_err(|_| RejectReason::PreconditionFailed)?;
-    if new.is_some()
-        && !state.retained.contains_key(topic)
-        && state.retained.len() >= MAX_RETAINED_TOPICS
-    {
-        return Err(RejectReason::CapacityExceeded(Resource::References));
-    }
-    let (mut others, mut old) = (0, 0);
-    for (name, record) in &state.retained {
-        let publication = state
-            .publications
-            .get(&record.publication)
-            .ok_or(RejectReason::PreconditionFailed)?;
-        let payload = state
-            .payloads
-            .get(&publication.payload)
-            .ok_or(RejectReason::PreconditionFailed)?;
-        let held = message_bytes(1, payload.bytes.len() as u64 + publication.own_bytes());
-        if name.as_slice() == topic {
-            old = held;
-        } else {
-            others += held;
-        }
-    }
-    if let Some(new) = new
-        && exceeds(
-            state.limits.retained_bytes(),
-            others + old,
-            others + message_bytes(1, new),
-        )
-    {
-        return Err(RejectReason::CapacityExceeded(Resource::PayloadBytes));
-    }
     if let Some(old) = state.retained.get(topic) {
         release(state, topic, old.publication)?;
     }
-
-    Ok(())
+    new.map_or(Ok(()), |new| {
+        state.charge_after(before, Accounts::retained(new))
+    })
 }
 pub(super) fn install(
     state: &mut DurableState,
@@ -295,157 +307,12 @@ pub(super) fn install(
         topic.to_vec(),
         RetainedRecord {
             publication,
+            stored_rev: commit_revision(state),
             producer_client_id: client,
             producer_owner: owner,
         },
     );
     Ok(())
-}
-
-pub(super) fn subscribe(
-    state: &mut DurableState,
-    command: &ReplaySubscriptions,
-    observed: Option<MessageTime>,
-    access: Option<&(dyn mqttiumd_contract::access::AccessCheck + Send + Sync)>,
-) -> Guard<CommitFacts> {
-    let update = &command.update;
-    if let Some(now) = observed {
-        check_message_observation(state, now).map_err(|_| RejectReason::PreconditionFailed)?;
-    }
-    state.active_session(update.session, update.session_revision)?;
-    validate(state, ReadBudget::complete()).map_err(|_| RejectReason::PreconditionFailed)?;
-    let subscriber = state
-        .sessions
-        .get(&update.session)
-        .ok_or(RejectReason::PreconditionFailed)?;
-    let client = subscriber.client_id.clone();
-    let reader = subscriber.owner.clone();
-    // Served only if the subscriber may read it and its producer may still
-    // write it (`check_retain_source`, answered through `can_write`).
-    let served = |topic: &[u8], value: &RetainedRecord| {
-        access.is_none_or(|policy| {
-            policy.can_read(reader.as_deref(), &client, topic)
-                && policy.can_write(
-                    value.producer_owner.as_deref(),
-                    &value.producer_client_id,
-                    topic,
-                )
-        })
-    };
-    let mut plans = Vec::new();
-    // Each replay has a publication of its own, on the payload it shares.
-    let mut copied = 0u64;
-    let reserve = state
-        .retained
-        .len()
-        .saturating_mul(update.changes.len())
-        .min(MAX_REPLAYS);
-    plans
-        .try_reserve_exact(reserve)
-        .map_err(|_| RejectReason::CapacityExceeded(Resource::References))?;
-    for (step, change) in update.changes.as_slice().iter().enumerate() {
-        let existed = update.changes.as_slice()[..step]
-            .iter()
-            .rfind(|c| c.topic == change.topic)
-            .map_or_else(
-                || {
-                    state
-                        .routes
-                        .get(change.topic.as_slice())
-                        .is_some_and(|targets| targets.iter().any(|t| t.session == update.session))
-                },
-                |c| c.granted.is_some(),
-            );
-        if let Some(granted) = change.granted
-            && (change.options.retain_handling() == 0
-                || change.options.retain_handling() == 1 && !existed)
-        {
-            for (topic, value) in &state.retained {
-                if mqttiumd_contract::topic::matches(change.topic.as_slice(), topic)
-                    && !(change.options.no_local() && value.producer_client_id == client)
-                    && served(topic, value)
-                {
-                    let publication = state
-                        .publications
-                        .get(&value.publication)
-                        .ok_or(RejectReason::PreconditionFailed)?;
-                    let eligible = match (publication.expiry, observed) {
-                        (None, _) => true,
-                        (Some(expiry), Some(now)) => matches!(
-                            expiry
-                                .state(now)
-                                .map_err(|_| RejectReason::PreconditionFailed)?,
-                            ExpiryState::Fresh { .. }
-                        ),
-                        (Some(_), None) => false,
-                    };
-                    if eligible {
-                        plans.push((value.publication, granted));
-                        copied += publication.own_bytes();
-                    }
-                }
-            }
-        }
-    }
-    let mut facts = state.stage_updates(update)?;
-    state.charge(Accounts {
-        publication_bytes: copied,
-        references: References::new(plans.len() as u64),
-        ..Accounts::default()
-    })?;
-    let first = command.first_publication;
-    for (index, (version, granted)) in plans.into_iter().enumerate() {
-        let failed = RejectReason::PreconditionFailed;
-        let publication = PublicationId::new(
-            first.incarnation(),
-            first.epoch(),
-            first.owner(),
-            PublicationSeq::new(
-                first
-                    .sequence()
-                    .get()
-                    .checked_add(index as u64)
-                    .ok_or(failed)?,
-            ),
-        );
-        let mut source = state.publications.get(&version).ok_or(failed)?.clone();
-        let qos = source.qos.min(granted);
-        source.operation = update.operation;
-        source.retained_version = Some(version);
-        source.retain = true;
-        let payload = state.payloads.get_mut(&source.payload).ok_or(failed)?;
-        payload.references = payload.references.checked_add(1).ok_or(failed)?;
-        if state.publications.insert(publication, source).is_some() {
-            return Err(failed);
-        }
-        // The QoS 1/2 copies the replay queues (the per-session queue bound).
-        if qos != Qos::AtMostOnce
-            && let CommitFacts::SubscriptionsChanged { replayed, .. } = &mut facts
-        {
-            *replayed = replayed.checked_add(1).ok_or(failed)?;
-        }
-        if state
-            .obligations
-            .insert(
-                DeliveryId {
-                    publication,
-                    index: 0,
-                },
-                ObligationRecord {
-                    retain: true,
-                    target: update.session,
-                    target_revision: update.session_revision,
-                    qos,
-                    cause: DeliveryCause::RetainedReplay,
-                    phase: ObligationPhase::Pending,
-                },
-            )
-            .is_some()
-        {
-            return Err(failed);
-        }
-    }
-    Ok(facts)
 }
 
 pub(super) fn release(
@@ -462,6 +329,13 @@ pub(super) fn release(
         return Err(failed);
     }
     if let Some(old) = state.retained.remove(topic) {
+        let row = state.publications.get(&old.publication).ok_or(failed)?;
+        let payload = state.payloads.get(&row.payload).ok_or(failed)?;
+        let content = payload.bytes.len() as u64 + row.own_bytes();
+        state.accounts = state
+            .accounts
+            .released(Accounts::retained(content))
+            .ok_or(failed)?;
         state.release_reference(old.publication).ok_or(failed)?;
         state.discard_completed_publication(old.publication);
     }

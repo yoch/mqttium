@@ -43,7 +43,7 @@ use mqttiumd_contract::outcome::{
     CommitFacts, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::pubsub::SubscriptionChange;
+use mqttiumd_contract::pubsub::{SubscriptionChange, WorkCursor, WorkItem};
 use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
@@ -54,8 +54,9 @@ use mqttiumd_lab::store::conformance::{
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::retained_conformance::expiry::at;
 use mqttiumd_store_api::{
-    Applied, Durability, DurableState, DurableStore, Limits, MessageExpirySweep, ReadBudget,
-    ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, SessionClockReading, WorkPage,
+    Applied, Durability, DurableState, DurableStore, ExpiryCursor, Limits, MessageExpirySweep,
+    ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, SessionClockReading,
+    WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use mqttiumd_store_volatile::{AdmissionPaths, LogStore, VolatileHandle, VolatileStore};
@@ -315,7 +316,7 @@ impl Trio {
     fn work(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
         budget: ReadBudget,
     ) -> Result<WorkPage, ReadError> {
@@ -390,7 +391,7 @@ impl Trio {
     fn expire(
         &mut self,
         now: MessageTime,
-        after: Option<PublicationId>,
+        after: Option<ExpiryCursor>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
         let vol = self.vol.store.expire_messages(now, after, limit);
@@ -402,7 +403,7 @@ impl Trio {
 
     /// Pages the work of `session` at `limit`, comparing each page, and
     /// returns every item's delivery in page order.
-    fn page_all_work(&self, session: SessionId, limit: usize) -> Vec<DeliveryId> {
+    fn page_all_work(&self, session: SessionId, limit: usize) -> Vec<WorkCursor> {
         let mut seen = Vec::new();
         let mut after = None;
         loop {
@@ -410,12 +411,18 @@ impl Trio {
                 .work(session, after, limit, ReadBudget::PAGE)
                 .expect("work page");
             assert!(page.items.len() <= limit);
-            seen.extend(page.items.as_slice().iter().map(|item| item.delivery));
+            seen.extend(page.items.as_slice().iter().map(WorkItem::cursor));
             match page.next {
                 Some(next) => after = Some(next),
                 None => return seen,
             }
         }
+    }
+
+    /// The deliveries of [`Self::page_all_work`].
+    fn deliveries(&self, session: SessionId) -> Vec<DeliveryId> {
+        let work = self.page_all_work(session, 1);
+        work.iter().map(|cursor| cursor.delivery).collect()
     }
 
     /// Scans byte and row budgets around the edge of the first work page
@@ -424,7 +431,7 @@ impl Trio {
     fn work_budget_edge(
         &self,
         session: SessionId,
-        after: Option<DeliveryId>,
+        after: Option<WorkCursor>,
         limit: usize,
     ) -> bool {
         let base = ReadBudget::PAGE;
@@ -948,7 +955,7 @@ fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_sqlite() {
     for command in &commands {
         t.refuse(command, RejectReason::PreconditionFailed);
     }
-    assert_eq!(t.page_all_work(b, 1), vec![d]);
+    assert_eq!(t.deliveries(b), vec![d]);
     t.commit(&frozen(Recipe::FinishDelivery(fin), None));
 }
 
@@ -1316,7 +1323,7 @@ fn each_other_delivery_command_meets_a_compact_row_and_is_refused_like_sqlite() 
             "command {index}: no compact row to refuse on"
         );
         t.refuse(&command, RejectReason::PreconditionFailed);
-        assert_eq!(t.page_all_work(b, 1), vec![d], "command {index}");
+        assert_eq!(t.deliveries(b), vec![d], "command {index}");
         t.commit(&frozen(Recipe::FinishDelivery(fin), None));
         assert!(t.page_all_work(b, 1).is_empty());
     }

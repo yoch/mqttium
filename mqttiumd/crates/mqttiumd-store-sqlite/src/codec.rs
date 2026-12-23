@@ -31,10 +31,6 @@ pub fn usize_blob(value: usize) -> Result<[u8; 8], Corrupt> {
     Ok(u64_blob(u64::try_from(value).map_err(|_| Corrupt)?))
 }
 
-pub fn blob_usize(bytes: &[u8]) -> Result<usize, Corrupt> {
-    usize::try_from(blob_u64(bytes)?).map_err(|_| Corrupt)
-}
-
 pub fn exchange_blob(exchange: ExchangeId) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&exchange.session.to_be_bytes());

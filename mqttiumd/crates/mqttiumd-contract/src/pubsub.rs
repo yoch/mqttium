@@ -183,10 +183,41 @@ pub struct PubackTarget {
     pub frame: EffectId,
 }
 
+/// The `order_rev` of a delivery whose commit is not known. It is the lowest
+/// one, and that of no commit.
+pub const NO_ORDER_REV: Revision = Revision::new(0);
+
+/// The place of a delivery in the work of its session. A session is served in
+/// this order: that of the commits, and that of the identities within one.
+///
+/// A publication does not always commit in the order of its identity: that of
+/// a Will is chosen when the Will is armed, long before it is published.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct WorkCursor {
+    /// The revision at which the store committed the delivery; for a page of
+    /// a retained replay, that of the subscription it answers.
+    pub order_rev: Revision,
+    pub delivery: DeliveryId,
+}
+
+impl WorkCursor {
+    /// The place of a delivery whose commit is not known: before every one
+    /// whose commit is.
+    #[must_use]
+    pub const fn unordered(delivery: DeliveryId) -> Self {
+        Self {
+            order_rev: NO_ORDER_REV,
+            delivery,
+        }
+    }
+}
+
 /// A coherent bounded work read; payload is loaded only for online work,
 /// never repeated in the startup metadata inventory.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct WorkItem {
+    /// With `delivery`, the place of this item (`cursor`).
+    pub order_rev: Revision,
     pub delivery: DeliveryId,
     pub target: SessionId,
     pub target_revision: Revision,
@@ -198,6 +229,16 @@ pub struct WorkItem {
     pub topic: SharedBytes,
     pub payload: SharedBytes,
     pub claim: Option<DeliveryClaim>,
+}
+
+impl WorkItem {
+    #[must_use]
+    pub const fn cursor(&self) -> WorkCursor {
+        WorkCursor {
+            order_rev: self.order_rev,
+            delivery: self.delivery,
+        }
+    }
 }
 
 /// MQTT 5 subscription options excluding QoS.
@@ -228,5 +269,40 @@ impl SubscriptionOptions {
     #[must_use]
     pub const fn no_local(self) -> bool {
         self.0 & 4 != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{LogicalOwnerId, PublicationId, PublicationSeq, RunEpoch, StoreIncarnation};
+
+    /// The commit comes first, whatever the identities; those of one commit
+    /// follow their identities.
+    #[test]
+    fn work_follows_the_order_of_the_commits() {
+        let place = |order_rev, publication, index| WorkCursor {
+            order_rev: Revision::new(order_rev),
+            delivery: DeliveryId {
+                publication: PublicationId::new(
+                    StoreIncarnation::new(1),
+                    RunEpoch::new(1),
+                    LogicalOwnerId::new(0),
+                    PublicationSeq::new(publication),
+                ),
+                index,
+            },
+        };
+        let ordered = [
+            place(3, 9, 7),
+            place(4, 2, 0),
+            place(4, 2, 1),
+            place(4, 5, 0),
+            place(256, 1, 0),
+        ];
+        assert!(ordered.is_sorted_by(|a, b| a < b));
+        for known in ordered {
+            assert!(WorkCursor::unordered(ordered[0].delivery) < known);
+        }
     }
 }

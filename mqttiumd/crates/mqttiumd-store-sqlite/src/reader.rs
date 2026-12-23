@@ -220,7 +220,7 @@ pub(super) fn snapshot<P: super::ReadPayload>(
         budget.check_field(24)?;
     }
     meter.charge(256)?;
-    let tables: [(&str, &[(usize, usize)]); 13] = [
+    let tables: [(&str, &[(usize, usize)]); 14] = [
         (
             "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline, \
              owner FROM sessions",
@@ -290,19 +290,20 @@ pub(super) fn snapshot<P: super::ReadPayload>(
             ],
         ),
         (
-            "SELECT topic,publication,producer_client_id,producer_owner FROM retained",
+            "SELECT topic,publication,producer_client_id,producer_owner,stored_rev FROM retained",
             &[
                 (0, STORED_TOPIC_BYTES),
                 (1, 32),
                 (2, MAX_CLIENT_ID_BYTES),
                 (3, mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES),
+                (4, 8),
             ],
         ),
         (P::SELECT, P::BLOBS),
         (
-            "SELECT publication, idx, target, target_revision, qos, cause, phase, retain \
-             FROM obligations",
-            &[(0, 32), (2, 8), (3, 8)],
+            "SELECT publication, idx, target, target_revision, qos, cause, phase, retain, \
+             order_rev FROM obligations",
+            &[(0, 32), (2, 8), (3, 8), (8, 8)],
         ),
         (
             "SELECT publication,idx,target,target_revision,packet_id,claim FROM outbound",
@@ -311,6 +312,15 @@ pub(super) fn snapshot<P: super::ReadPayload>(
         (
             "SELECT session, packet_id, exchange, publication, phase FROM inbound",
             &[(0, 8), (2, 16), (3, 32)],
+        ),
+        (
+            "SELECT session, filter, cutoff_rev, after_topic FROM replay_streams",
+            &[
+                (0, 8),
+                (1, STORED_TOPIC_BYTES),
+                (2, 8),
+                (3, STORED_TOPIC_BYTES),
+            ],
         ),
     ];
     for (sql, fields) in tables {

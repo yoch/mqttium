@@ -1599,7 +1599,7 @@ fn older_binary_reads(path: &Path) -> Result<(), OpenError> {
     let flags = u16::from_be_bytes([header[6], header[7]]);
     if version == 2 {
         if flags != 0x0001 {
-            return Err(OpenError::UnsupportedLogFormat);
+            return Err(OpenError::UnsupportedLogFormat(version));
         }
     } else if version != 1 || flags != 0 {
         return Err(OpenError::Corrupt);
@@ -1638,7 +1638,7 @@ fn an_older_binary_refuses_every_directory_in_rotation() {
             if state.next().exists() {
                 in_rotation += 1;
                 assert!(
-                    matches!(read, Err(OpenError::UnsupportedLogFormat)),
+                    matches!(read, Err(OpenError::UnsupportedLogFormat(2))),
                     "{point:?}: {read:?}"
                 );
             }
@@ -1648,7 +1648,7 @@ fn an_older_binary_refuses_every_directory_in_rotation() {
             // was named), until the next rotation.
             match older_binary_reads(&state.wal()) {
                 Ok(()) => {}
-                Err(OpenError::UnsupportedLogFormat) => {
+                Err(OpenError::UnsupportedLogFormat(2)) => {
                     sealed_alone += 1;
                     assert_eq!(header_of(&state.wal()).0, FLAGS_SEALED);
                 }
@@ -3760,7 +3760,7 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         if case == "unknown flags" {
             assert!(
-                matches!(error, OpenError::UnsupportedLogFormat),
+                matches!(error, OpenError::UnsupportedLogFormat(2)),
                 "{case}: {error:?}"
             );
         } else {
@@ -3924,7 +3924,10 @@ fn a_single_bit_change_of_the_seal_never_lets_the_older_binary_omit_the_suffix()
         match copy.open() {
             Ok(store) => assert_eq!(store.snapshot().unwrap(), copy.expected, "bit {bit}"),
             Err(error) => assert!(
-                matches!(error, OpenError::Corrupt | OpenError::UnsupportedLogFormat),
+                matches!(
+                    error,
+                    OpenError::Corrupt | OpenError::UnsupportedLogFormat(2)
+                ),
                 "bit {bit}: {error:?}"
             ),
         }

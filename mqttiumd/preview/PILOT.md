@@ -129,10 +129,8 @@ Each process retains two event segments of at most 16 MiB each. Launches keep th
 own directories, so archive and rotate old logs under a host disk policy. Preserve
 incident evidence before removing old log directories. Logical live quotas do
 not cap physical database size, WAL, backup files or filesystem use.
-Offline policy maintenance caps the committed SQLite image at 128 MiB and its
-logical inventory at 32 MiB. Run `policy plan` on the stopped served file before
-approaching either bound. A large WAL alone does not equal a large committed
-image. Do not use VACUUM or manual SQL cleanup to manufacture a passing result.
+Offline policy maintenance accepts every file the broker opens, whatever its
+size.
 
 If clock continuity is unknown after restart, Message Expiry can quarantine
 messages. Report temporal quarantine separately from proven expiration. Keep

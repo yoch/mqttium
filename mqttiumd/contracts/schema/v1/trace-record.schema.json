@@ -1719,7 +1719,7 @@
       }
     },
     "recovered_fact": {
-      "description": "One fact of a recovery page, as the store adapter reads it from the store the broker opened. The semantic pass enforces the order of the facts of a page: Epoch, Limits, RouteTable, Route, Session, InboundExchange, OutboundDelivery, ReceiptFrontier, Operation.",
+      "description": "One fact of a recovery page, as the store adapter reads it from the store the broker opened. The semantic pass enforces the order of the facts of a page: Epoch, Limits, RouteTable, Route, Session, ReplayStream, InboundExchange, OutboundDelivery, ReceiptFrontier, Operation.",
       "type": "object",
       "required": [
         "kind"
@@ -1732,6 +1732,7 @@
             "RouteTable",
             "Route",
             "Session",
+            "ReplayStream",
             "InboundExchange",
             "OutboundDelivery",
             "ReceiptFrontier",
@@ -1934,6 +1935,42 @@
             ],
             "properties": {
               "kind": {
+                "const": "ReplayStream"
+              }
+            }
+          },
+          "then": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "session",
+              "filter_hex",
+              "cutoff_rev"
+            ],
+            "properties": {
+              "kind": {
+                "const": "ReplayStream"
+              },
+              "session": {
+                "$ref": "primitives.schema.json#/$defs/u64"
+              },
+              "filter_hex": {
+                "$ref": "primitives.schema.json#/$defs/hex_bytes"
+              },
+              "cutoff_rev": {
+                "$ref": "primitives.schema.json#/$defs/u64"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
                 "const": "InboundExchange"
               }
             }
@@ -2041,6 +2078,10 @@
               },
               "started": {
                 "type": "boolean"
+              },
+              "order_rev": {
+                "$ref": "primitives.schema.json#/$defs/u64",
+                "description": "The place of the delivery in the work of its session. Omitted in evidence that did not record it."
               }
             },
             "allOf": [

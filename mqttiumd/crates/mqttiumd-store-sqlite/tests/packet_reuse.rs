@@ -159,7 +159,8 @@ fn recovery_reserves_unloaded_claim_and_failed_finish_cannot_free_its_pi() {
     assert!(recovered.iter().any(|fact|matches!(fact,RecoveredFact::OutboundDelivery {delivery:id,claim:Some(claim),..} if *id==delivery(1)&&claim.packet_id.get()==1&&claim.operation==operation_id(old_epoch,3))));
     assert!(recovered.iter().any(|fact|matches!(fact,RecoveredFact::OutboundDelivery {delivery:id,claim:None,..} if *id==delivery(2))));
     // Load B's payload first. A's metadata alone still reserves target/PI1.
-    let b_page = sql.read_work(target, Some(delivery(1)), 1).unwrap();
+    let first = sql.snapshot().unwrap().obligations[&delivery(1)].place(delivery(1));
+    let b_page = sql.read_work(target, Some(first), 1).unwrap();
     assert_eq!(b_page.items.as_slice()[0].delivery, delivery(2));
     assert!(b_page.items.as_slice()[0].claim.is_none());
     for sequence in [1, 3] {

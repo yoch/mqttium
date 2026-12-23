@@ -2,10 +2,12 @@
 //! Insertion and cleanup run inside the existing session transactions.
 
 use super::{Connection, OpenError, SCHEMA_VERSION, params, reader};
+use mqttiumd_store_api::{InventoryRows, ReadError};
 use std::collections::BTreeMap;
 
-pub const SECURE_SCHEMA_VERSION: i64 = 17;
-const MAX_OWNERS: usize = 4_096;
+pub const SECURE_SCHEMA_VERSION: i64 = 19;
+/// A client has at most one session, and its owner lasts longer.
+const MAX_OWNERS: usize = InventoryRows::FORMAT.sessions;
 const MAX_CLIENT_BYTES: usize = 1024;
 const MAX_PRINCIPAL_BYTES: usize = 64;
 
@@ -53,7 +55,8 @@ END;
 ";
 
 impl StoragePolicy {
-    pub(crate) fn validate(&self) -> Result<(), OpenError> {
+    /// Whether a data set can hold it.
+    pub fn validate(&self) -> Result<(), OpenError> {
         if self.owners.is_empty()
             || self.owners.len() > MAX_OWNERS
             || self.owners.iter().any(|(id, principal)| {
@@ -141,7 +144,7 @@ impl StoragePolicy {
             let mut statement = conn.prepare(
                 "SELECT client_id, principal \
                  FROM security_client_owners \
-                 ORDER BY client_id LIMIT 4097",
+                 ORDER BY client_id",
             )?;
             let mut rows = statement.query([])?;
             for (badged_id, badged_owner) in &self.owners {
@@ -168,14 +171,12 @@ impl StoragePolicy {
         // one durable owner and termination reclaims that row atomically.
         for table in ["sessions", "security_session_owners"] {
             let count: i64 = conn.query_row(
-                &format!("SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT 4097)"),
-                [],
+                &format!("SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT ?1)"),
+                [MAX_OWNERS as i64 + 1],
                 |row| row.get(0),
             )?;
             if count > MAX_OWNERS as i64 {
-                return Err(OpenError::Read(
-                    mqttiumd_store_api::ReadError::LimitExceeded,
-                ));
+                return Err(OpenError::Read(ReadError::LimitExceeded));
             }
         }
         let inconsistent: bool = conn.query_row(

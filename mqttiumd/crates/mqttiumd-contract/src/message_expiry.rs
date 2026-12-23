@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use crate::command::{FinishDelivery, Reader, Recipe, RecipeError};
 use crate::ids::{DeliveryId, OperationId, OutboundPacketId, Revision, SessionId};
 use crate::retained::{ReplaySubscriptions, RetainedPublication, RetainedQos0};
+use crate::wide::{KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0, WideAdmit, WideRetainedQos0};
 
 pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
@@ -115,11 +116,14 @@ impl MessageTime {
     }
 }
 
-/// Legacy-shaped admission within tag 13. QoS0 is retained and has no exchange.
+/// Legacy-shaped or wide admission within tag 13. QoS0 is retained and has no
+/// exchange.
 #[derive(PartialEq, Eq, Debug)]
 pub enum ExpiringAdmission {
     Qos12(RetainedPublication),
     Qos0(RetainedQos0),
+    WideQos12(WideAdmit),
+    WideQos0(WideRetainedQos0),
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -187,39 +191,45 @@ impl ExpiringPublication {
                 }
             }
             ExpiringAdmission::Qos0(value) => value.check_retained(),
+            ExpiringAdmission::WideQos12(value) => value.check(),
+            ExpiringAdmission::WideQos0(value) => value.check(),
         }
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        let mut nested = Vec::new();
-        match &self.admission {
-            ExpiringAdmission::Qos12(value) if !value.admission.retain => {
-                value.admission.encode_retained(&mut nested)?;
-            }
-            ExpiringAdmission::Qos12(value) => {
-                nested.extend_from_slice(b"MQDR\0\x01");
-                value.encode_retained(&mut nested)?;
-            }
-            ExpiringAdmission::Qos0(value) => {
-                nested.extend_from_slice(b"MQDR\0\x01");
-                value.encode_retained(&mut nested)?;
-            }
-        }
         out.push(13);
-        encode_nested(&nested, out)?;
+        encode_nested(out, |out| {
+            if let ExpiringAdmission::Qos12(value) = &self.admission
+                && !value.admission.retain
+            {
+                return value.admission.encode_retained(out);
+            }
+            out.extend_from_slice(b"MQDR\0\x01");
+            match &self.admission {
+                ExpiringAdmission::Qos12(value) => value.encode_retained(out)?,
+                ExpiringAdmission::Qos0(value) => value.encode_retained(out)?,
+                ExpiringAdmission::WideQos12(value) => value.encode(out),
+                ExpiringAdmission::WideQos0(value) => value.encode(out),
+            }
+            Ok(())
+        })?;
         self.expiry.encode(out);
         Ok(())
     }
 
     pub(crate) fn decode(
+        last_kind: u8,
         reader: &mut Reader<'_>,
         max_targets: usize,
         max_topic: usize,
     ) -> Result<Self, RecipeError> {
-        let nested = read_nested(reader, &[1, 10, 11, 20, 21])?;
+        let nested = read_nested(
+            reader,
+            &[1, 10, 11, 20, 21, KIND_WIDE_ADMIT, KIND_WIDE_RETAINED_QOS0],
+        )?;
         // No temporal extension can appear within a temporal wrapper. Existing
         // tag 10 retains its single legacy tag-1 envelope.
-        let admission = match Recipe::decode_canonical(nested, max_targets, max_topic)? {
+        let admission = match Recipe::decode_up_to(last_kind, nested, max_targets, max_topic)? {
             Recipe::AdmitPublication(admission) if !admission.retain => {
                 ExpiringAdmission::Qos12(RetainedPublication {
                     admission,
@@ -228,6 +238,8 @@ impl ExpiringPublication {
             }
             Recipe::RetainedPublication(value) => ExpiringAdmission::Qos12(value),
             Recipe::RetainedQos0(value) => ExpiringAdmission::Qos0(value),
+            Recipe::WideAdmit(value) => ExpiringAdmission::WideQos12(value),
+            Recipe::WideRetainedQos0(value) => ExpiringAdmission::WideQos0(value),
             _ => return Err(RecipeError::InvalidField("message_expiry_nested_kind")),
         };
         let value = Self {
@@ -245,11 +257,11 @@ impl TimedReplaySubscriptions {
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
-        let mut nested = Vec::new();
-        nested.extend_from_slice(b"MQDR\0\x01");
-        self.replay.encode_retained(&mut nested)?;
         out.push(14);
-        encode_nested(&nested, out)?;
+        encode_nested(out, |out| {
+            out.extend_from_slice(b"MQDR\0\x01");
+            self.replay.encode_retained(out)
+        })?;
         self.observed.encode(out);
         Ok(())
     }
@@ -290,11 +302,17 @@ impl ExpireDelivery {
     }
 }
 
-fn encode_nested(nested: &[u8], out: &mut Vec<u8>) -> Result<(), RecipeError> {
-    let len = u32::try_from(nested.len())
-        .map_err(|_| RecipeError::InvalidField("message_expiry_nested_length"))?;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(nested);
+/// Appends the recipe `encode` appends, preceded by its length.
+pub(crate) fn encode_nested(
+    out: &mut Vec<u8>,
+    encode: impl FnOnce(&mut Vec<u8>) -> Result<(), RecipeError>,
+) -> Result<(), RecipeError> {
+    let at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    encode(out)?;
+    let len = u32::try_from(out.len() - at - 4)
+        .map_err(|_| RecipeError::InvalidField("nested_length"))?;
+    out[at..at + 4].copy_from_slice(&len.to_be_bytes());
     Ok(())
 }
 

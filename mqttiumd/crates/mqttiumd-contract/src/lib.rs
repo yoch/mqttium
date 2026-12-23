@@ -29,12 +29,16 @@ pub mod packet;
 pub mod properties;
 pub mod pubsub;
 pub mod receipts;
+pub mod replay_page;
 pub mod session;
 pub mod step;
+pub mod wide;
+pub mod wide_receipt;
 pub mod will;
 
 pub mod topic;
 
 pub mod flat_map;
 pub mod retained;
+pub mod retained_trie;
 pub mod scoped_map;

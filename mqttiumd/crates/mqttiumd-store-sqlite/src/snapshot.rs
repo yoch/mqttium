@@ -25,14 +25,14 @@ use mqttiumd_contract::will::{WillIntent, WillState};
 use mqttiumd_store_api::progress::{advance, watched};
 use mqttiumd_store_api::{
     Accounts, DurableState, InboundRecord, Limits, ObligationRecord, OperationRecord,
-    OutboundRecord, PayloadRecord, PublicationRecord, ReadError, RetainedRecord, RouteTarget,
-    SessionClockAnchor, SessionRecord,
+    OutboundRecord, PayloadRecord, PublicationRecord, ReadError, ReplayStreamRecord,
+    RetainedRecord, RouteTarget, SessionClockAnchor, SessionRecord,
 };
 
 use crate::{
-    FORMAT, Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code,
-    count_steps, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
-    parent_dir, qos_code, schema, security, session_state_code, sessions, u64_blob, write_meta,
+    Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code, count_steps,
+    create_meta, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
+    parent_dir, qos_code, schema, security, session_state_code, sessions, u64_blob,
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -71,6 +71,10 @@ pub trait StateRows {
     fn retained(&self, write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written;
     fn payloads(&self, write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written;
     fn obligations(&self, write: impl FnMut(DeliveryId, &ObligationRecord) -> Written) -> Written;
+    fn replay_streams(
+        &self,
+        write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+    ) -> Written;
     fn outbound(&self, write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written;
     fn inbound(
         &self,
@@ -146,6 +150,14 @@ impl StateRows for DurableState {
         (self.obligations.iter()).try_for_each(|(id, row)| write(*id, row))
     }
 
+    fn replay_streams(
+        &self,
+        mut write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+    ) -> Written {
+        (self.replay_streams.iter())
+            .try_for_each(|((session, filter), row)| write(*session, filter, row))
+    }
+
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
         (self.outbound.iter()).try_for_each(|(id, row)| write(*id, row))
     }
@@ -204,8 +216,8 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), OpenError> {
         .map_err(OpenError::WriterLock)
 }
 
-/// Atomically writes `state` as a complete SQLite database at `path`, in the
-/// schema with a security policy when `policy` is `Some`.
+/// Atomically writes `state` as a complete SQLite database at `path`, a
+/// secured one when `policy` is `Some`.
 ///
 /// The caller must hold the exclusive `WriterLease` for `path`.
 /// Preserves existing file permissions on `path` and verifies `fsync` of both
@@ -415,15 +427,6 @@ fn write_snapshot_file(
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(schema::TABLES)?;
-    tx.execute(
-        "INSERT INTO meta (one, format, incarnation, last_opened, collected_through, revision,
-             next_session, route_revision, limit_payload_bytes, limit_references,
-             limit_exchange_slots, limit_receipt_slots, max_targets_per_admission,
-             max_topic_bytes, max_payload_bytes, max_sessions, max_route_targets,
-             used_payload_bytes, used_references, used_exchange_slots, used_receipt_slots)
-         VALUES (1, ?1, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2, ?2)",
-        params![FORMAT, u64_blob(0).as_slice()],
-    )?;
     let values = state.meta();
     let meta = Meta {
         ledger: values.ledger,
@@ -438,7 +441,7 @@ fn write_snapshot_file(
         sessions_staged: 0,
         routes_staged: 0,
     };
-    write_meta(&tx, &meta).map_err(fault_to_open)?;
+    create_meta(&tx, &meta).map_err(fault_to_open)?;
 
     if let Some(policy) = policy {
         policy.install(&tx)?;
@@ -602,13 +605,14 @@ fn write_snapshot_file(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO retained (topic, publication, producer_client_id, producer_owner)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO retained (topic, publication, stored_rev, producer_client_id, producer_owner)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
         state.retained(|topic, row| {
             stmt.execute(params![
                 topic,
                 row.publication.to_be_bytes().as_slice(),
+                row.stored_rev.to_be_bytes().as_slice(),
                 row.producer_client_id.as_slice(),
                 row.producer_owner.as_deref(),
             ])?;
@@ -634,8 +638,8 @@ fn write_snapshot_file(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, retain, phase)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, retain, phase, order_rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         state.obligations(|delivery, row| {
             stmt.execute(params![
@@ -647,6 +651,23 @@ fn write_snapshot_file(
                 cause_code(row.cause),
                 i64::from(row.retain),
                 obligation_phase_code(row.phase),
+                row.order_rev.to_be_bytes().as_slice(),
+            ])?;
+            Ok(())
+        })?;
+    }
+
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO replay_streams (session, filter, cutoff_rev, after_topic)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        state.replay_streams(|session, filter, row| {
+            stmt.execute(params![
+                session.to_be_bytes().as_slice(),
+                filter,
+                row.cutoff_rev.to_be_bytes().as_slice(),
+                row.after_topic.as_deref(),
             ])?;
             Ok(())
         })?;
@@ -819,7 +840,11 @@ mod tests {
             max_topic_bytes: 128,
             max_payload_bytes: 32_768,
             max_sessions: 32,
+            max_subscriptions: 16_384,
+            max_subscriptions_per_session: 16_384,
             max_route_targets: 16,
+            max_retained_topics: 4_096,
+            max_wills: 1_024,
         }
     }
 
