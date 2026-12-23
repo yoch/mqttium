@@ -313,9 +313,7 @@ pub mod transport {
 
     use mqttiumd_contract::ids::InboundPacketId;
     use mqttiumd_contract::packet::{AckReason, InboundPacket, OutboundFrame, Qos, SharedBytes};
-    use mqttiumd_contract::properties::{
-        MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties, UserProperties,
-    };
+    use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, PublishProperties, UserProperties};
 
     use super::{Kind, no_properties, packet, split, take_string, take_u16, take_varint};
 
@@ -443,9 +441,6 @@ pub mod transport {
                                 );
                             }
                             0x26 => {
-                                if user_properties.len() >= MAX_USER_PROPERTIES {
-                                    return Err("too many User Properties");
-                                }
                                 let (k, next_k) = take_string(body, at)?;
                                 let (v, next_v) = take_string(body, next_k)?;
                                 if next_v > prop_end {

@@ -336,7 +336,7 @@ class Recipes20To23(unittest.TestCase):
             annotated_publication(props_bytes=b"\x20"),
             annotated_publication(props_bytes=b"\x10" + be(0, 4)),
             annotated_publication(props_bytes=b"\x10" + be(5, 4) + b"\x27\x00\x00\x00\x00"),
-            annotated_publication(props_bytes=encode_publish_props(user_properties=((b"n", b"v"),) * 65)),
+            annotated_publication(props_bytes=encode_publish_props(user_properties=((b"n", b"v" * 65_535),) * 18)),
             annotated_publication(props_bytes=encode_publish_props(pfi=2)),
             annotated_publication(props_bytes=encode_publish_props(response_topic=b"bad/+")),
             annotated_publication(props_bytes=encode_publish_props(content_type=b"\xff")),

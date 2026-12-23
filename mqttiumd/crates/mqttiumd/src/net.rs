@@ -48,6 +48,8 @@ const _: () = assert!(mqttiumd_core::owner::QOS0_WINDOW + QOS0_OUTPUT_RESERVE ==
 /// around them.
 pub const MAX_PACKET_BYTES: usize = 1_048_576 + 65_536 + 1_024;
 const _: () = assert!(crate::writer::MAX_PAYLOAD + crate::writer::MAX_TOPIC < MAX_PACKET_BYTES);
+// The properties of a PUBLISH have no bound but that of their packet.
+const _: () = assert!(MAX_PACKET_BYTES <= mqttiumd_contract::properties::MAX_PROPERTY_BYTES);
 // A correlated frame can publish Started and one terminal result. This is a
 // receipt bound; it grants no additional outgoing-frame admission capacity.
 pub const WRITTEN_SLOTS: usize = 2 * (OUTPUT_SLOTS + 1) + 8;

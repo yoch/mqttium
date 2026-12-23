@@ -45,8 +45,7 @@ MAX_SESSION_OWNER_BYTES = 1024
 MAX_WILL_TOPIC_BYTES = 65_535
 MAX_WILL_PAYLOAD_BYTES = 65_535
 MAX_WILL_TARGETS = 1_024
-MAX_USER_PROPERTIES = 64
-MAX_PROPERTY_BYTES = 16_384
+MAX_PROPERTY_BYTES = 1_115_136
 _USER_PROPERTY = 0x26
 _FLAG_PAYLOAD_FORMAT = 0x01
 _FLAG_CONTENT_TYPE = 0x02
@@ -561,24 +560,18 @@ def _decode_publish_properties(raw: bytes) -> PublishProperties:
     content_type = None
     if flags & _FLAG_CONTENT_TYPE:
         length = reader.number(2)
-        if length > MAX_PROPERTY_BYTES:
-            raise RecipeError("publish properties too large")
         content_type = reader.take(length)
         if not _valid_mqtt_utf8(content_type):
             raise RecipeError("invalid content type")
     response_topic = None
     if flags & _FLAG_RESPONSE_TOPIC:
         length = reader.number(2)
-        if length > MAX_PROPERTY_BYTES:
-            raise RecipeError("publish properties too large")
         response_topic = reader.take(length)
         if not _valid_response_topic(response_topic):
             raise RecipeError("invalid response topic")
     correlation_data = None
     if flags & _FLAG_CORRELATION_DATA:
         length = reader.number(2)
-        if length > MAX_PROPERTY_BYTES:
-            raise RecipeError("publish properties too large")
         correlation_data = reader.take(length)
     user_properties = []
     if flags & _FLAG_USER_PROPERTIES:
@@ -592,18 +585,19 @@ def _decode_publish_properties(raw: bytes) -> PublishProperties:
             if not _valid_mqtt_utf8(key) or not _valid_mqtt_utf8(val):
                 raise RecipeError("invalid user property")
             user_properties.append((key, val))
-        if not 1 <= len(user_properties) <= MAX_USER_PROPERTIES:
+        if not user_properties:
             raise RecipeError("invalid user properties count")
     if reader.at != len(reader.data):
         raise RecipeError("trailing bytes in publish properties")
-    logical_bytes = (
-        (1 if pfi is not None else 0)
-        + (len(content_type) if content_type is not None else 0)
-        + (len(response_topic) if response_topic is not None else 0)
-        + (len(correlation_data) if correlation_data is not None else 0)
-        + sum(len(k) + len(v) for k, v in user_properties)
+    # As in the packet: an identifier before each, and the lengths of the texts.
+    packet_bytes = (
+        (2 if pfi is not None else 0)
+        + (3 + len(content_type) if content_type is not None else 0)
+        + (3 + len(response_topic) if response_topic is not None else 0)
+        + (3 + len(correlation_data) if correlation_data is not None else 0)
+        + sum(5 + len(k) + len(v) for k, v in user_properties)
     )
-    if logical_bytes > MAX_PROPERTY_BYTES:
+    if packet_bytes > MAX_PROPERTY_BYTES:
         raise RecipeError("publish properties too large")
     return PublishProperties(
         payload_format_indicator=pfi,

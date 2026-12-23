@@ -527,9 +527,9 @@ An MQTT 5 publication carries its application properties end to end
 Indicator, Content Type, Response Topic, Correlation Data and its User
 Properties, in their order. They are stored with the publication, sent
 unaltered to MQTT 5 subscribers, live and in retained replay, and left out
-of the PUBLISH an MQTT 3.1.1 subscriber receives. A publication may carry up
-to 64 User Properties and 16,384 bytes of these properties in all; one more
-property, or one byte more, is refused with 0x95. A Payload Format
+of the PUBLISH an MQTT 3.1.1 subscriber receives. Only the length of the
+packet, 1,115,136 bytes, bounds them and the number of User Properties; a
+longer packet is refused with 0x95. A Payload Format
 Indicator of 1 over a payload that is not UTF-8 is refused with 0x99. A
 Will that carries any property other than a zero Will Delay Interval, a
 User Property included, is refused at CONNECT.

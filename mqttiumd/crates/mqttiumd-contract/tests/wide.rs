@@ -14,9 +14,7 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_contract::properties::{
-    MAX_PROPERTY_BYTES, MAX_USER_PROPERTIES, PublishProperties, UserProperties,
-};
+use mqttiumd_contract::properties::{MAX_PROPERTY_BYTES, PublishProperties, UserProperties};
 use mqttiumd_contract::receipts::ReceiptClass;
 use mqttiumd_contract::wide::{
     FORMAT_MAX_PAYLOAD_BYTES, FORMAT_MAX_TARGETS, MIN_WIDE_TARGETS, WideAdmit, WideMessage,
@@ -641,12 +639,14 @@ fn a_will_has_neither_expiry_nor_properties() {
 fn the_longest_recipe_is_within_the_canonical_length() {
     let mut value = admit();
     value.message.topic = text(&[b'a'; MAX_TOPIC]);
-    let pair = MAX_PROPERTY_BYTES / MAX_USER_PROPERTIES;
+    const PAIRS: usize = 64;
+    // Its identifier and its two lengths, its name, its value.
+    let pair = MAX_PROPERTY_BYTES / PAIRS;
     let recipe = Recipe::AnnotatedPublication(AnnotatedPublication {
         inner: Box::new(expiring(ExpiringAdmission::WideQos12(value))),
         properties: Arc::new(PublishProperties {
             user_properties: UserProperties::from_pairs(
-                (0..MAX_USER_PROPERTIES).map(|_| (text(b"n"), text(&vec![b'v'; pair - 1]))),
+                (0..PAIRS).map(|_| (text(b"n"), text(&vec![b'v'; pair - 6]))),
             )
             .unwrap(),
             ..PublishProperties::default()

@@ -2499,11 +2499,12 @@ mod tests {
         };
         admit.retain = true;
         admit.topic = text(TOPIC);
-        // Sixty-four pairs that hold the whole property account.
-        let pair = crate::properties::MAX_PROPERTY_BYTES / crate::properties::MAX_USER_PROPERTIES;
+        // Pairs that take all the bytes the properties may.
+        const PAIRS: usize = 64;
+        let pair = crate::properties::MAX_PROPERTY_BYTES / PAIRS;
         let properties = Arc::new(crate::properties::PublishProperties {
             user_properties: crate::properties::UserProperties::from_pairs(
-                (0..crate::properties::MAX_USER_PROPERTIES).map(|_| (text(1), text(pair - 1))),
+                (0..PAIRS).map(|_| (text(1), text(pair - 6))),
             )
             .unwrap(),
             ..Default::default()
