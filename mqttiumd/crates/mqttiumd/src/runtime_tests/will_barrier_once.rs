@@ -43,7 +43,9 @@ fn returned_after_a_loss(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, Tc
     let (lost, _client) = with_a_will(runtime, SessionExpiry::Never);
     runtime.owner.set_will_gated(true);
     runtime.close(lost, "test_close").unwrap();
-    until(runtime, |r| r.owner.will_discovery_owed());
+    until(runtime, |r| {
+        r.closing_facts() == 0 && r.lifecycle_inflight.is_empty() && r.owner.will_discovery_owed()
+    });
     returned(runtime)
 }
 
