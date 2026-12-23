@@ -25,6 +25,7 @@ use crate::sync::{
     AtomicU64 as SyncAtomicU64, Ordering as SyncOrdering,
 };
 
+use mqttiumd_contract::access::SharedAccess;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes, WorkUnits};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::{
@@ -44,7 +45,7 @@ use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, Owner, OwnerConfig, QueuedMessage, ShardAckProgress, ShardLimits,
+    InlineClaimOracle, Owner, OwnerConfig, QueuedMessage, Reader, ShardAckProgress, ShardLimits,
     ShardStepOutcome, TURN_WORK,
 };
 use mqttiumd_store_api::ReadPhase;
@@ -283,6 +284,7 @@ thread_local! {
 pub(crate) enum CoordToShard {
     Attach {
         session: SessionId,
+        reader: Reader,
         revision: Revision,
         generation: ConnectionGeneration,
         receive_maximum: u16,
@@ -301,6 +303,12 @@ pub(crate) enum CoordToShard {
     },
     Retire {
         session: SessionId,
+    },
+    /// The coordinator replaced the access policy (`Owner::shard_set_access`):
+    /// sent before any message whose receivers are chosen under it.
+    Access {
+        policy: SharedAccess,
+        revision: u64,
     },
     /// `Owner::raise_qos0_hold`: the session may have no connection.
     Qos0Hold {
@@ -905,6 +913,7 @@ impl ShardPool {
         outboxes: Vec<Outbox>,
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
+        access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
         clock: Arc<dyn SessionClock>,
@@ -915,6 +924,7 @@ impl ShardPool {
             outboxes,
             store_handles,
             shard_limits,
+            access,
             limits,
             events,
             clock,
@@ -939,6 +949,7 @@ impl ShardPool {
         outboxes: Vec<Outbox>,
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
+        access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
         clock: Arc<dyn SessionClock>,
@@ -950,6 +961,7 @@ impl ShardPool {
             outboxes,
             store_handles,
             shard_limits,
+            access,
             limits,
             events,
             clock,
@@ -966,13 +978,15 @@ impl ShardPool {
         }
     }
 
-    /// Builds every shard and has `launch` start it; waits for the
-    /// registration of the shards whose readiness `launch` hands back.
+    /// Builds every shard, with the `access` policy in force and its
+    /// revision, and has `launch` start it; waits for the registration of the
+    /// shards whose readiness `launch` hands back.
     #[allow(clippy::too_many_arguments)]
     fn start(
         outboxes: Vec<Outbox>,
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
+        access: (SharedAccess, u64),
         limits: Limits,
         events: Events,
         clock: Arc<dyn SessionClock>,
@@ -1059,6 +1073,7 @@ impl ShardPool {
                 else {
                     break 'start Err(Failure::plain("shard_owner_creation"));
                 };
+                owner.shard_set_access(access.0.clone(), access.1);
                 // The coordinator reads a shard's completions only under a
                 // queue bound (`Owner::plan_queue`): without one they are
                 // not kept.
@@ -1276,6 +1291,7 @@ impl ShardPool {
     pub(crate) fn attach_session(
         &mut self,
         session: SessionId,
+        reader: Reader,
         revision: Revision,
         generation: ConnectionGeneration,
         receive_maximum: u16,
@@ -1302,6 +1318,7 @@ impl ShardPool {
             idx,
             CoordToShard::Attach {
                 session,
+                reader,
                 revision,
                 generation,
                 receive_maximum,
@@ -1556,6 +1573,15 @@ impl ShardPool {
                     CoordToShard::Qos0Deliver(DelegatedQos0Batch { message, targets }),
                 );
             }
+        }
+    }
+
+    /// The coordinator installed `policy` as `revision`: every shard judges
+    /// by it the messages that wait in it.
+    pub(crate) fn set_access(&mut self, policy: &SharedAccess, revision: u64) {
+        for idx in 0..self.shards.len() {
+            let policy = policy.clone();
+            self.send_to(idx, CoordToShard::Access { policy, revision });
         }
     }
 
@@ -3186,6 +3212,7 @@ impl DeliveryShardWorker {
         match msg {
             CoordToShard::Attach {
                 session,
+                reader,
                 revision,
                 generation,
                 receive_maximum,
@@ -3219,6 +3246,7 @@ impl DeliveryShardWorker {
                 self.owner
                     .shard_attach_session(
                         session,
+                        reader,
                         revision,
                         generation,
                         receive_maximum,
@@ -3305,6 +3333,9 @@ impl DeliveryShardWorker {
                     .map_err(|_| Failure::plain("shard_retire_fault"))?;
                 self.inline_fenced.remove(&session);
             }
+            CoordToShard::Access { policy, revision } => {
+                self.owner.shard_set_access(policy, revision);
+            }
             CoordToShard::Qos0Hold {
                 session,
                 last,
@@ -3389,6 +3420,7 @@ impl DeliveryShardWorker {
                     self.force_qos0_need_capacity = true;
                     self.pending_qos0.push_back(PendingQos0Item {
                         shared: Arc::new(QueuedMessage::from(mqttiumd_core::owner::LiveMessage {
+                            access_revision: self.owner.access_revision(),
                             origin,
                             topic: SharedBytes::copy_from(b"r5/qos0", 64).unwrap(),
                             payload: SharedBytes::copy_from(b"parked", 64).unwrap(),

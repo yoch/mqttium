@@ -2939,7 +2939,10 @@ impl Runtime<'_> {
             if peer.closing().is_some() {
                 continue;
             }
-            let Some(revision) = self.session_revisions.get(&connection.session).copied() else {
+            let (Some(revision), Some(reader)) = (
+                self.session_revisions.get(&connection.session).copied(),
+                self.owner.session_reader(connection.session),
+            ) else {
                 self.close_decided(connection.generation, "shard_attach_without_revision")?;
                 continue;
             };
@@ -2955,6 +2958,7 @@ impl Runtime<'_> {
                 }
                 shards.attach_session(
                     connection.session,
+                    reader,
                     revision,
                     connection.generation,
                     receive_maximum,
@@ -11871,9 +11875,13 @@ impl Runtime<'_> {
     /// Replaces the coordinator's access policy: its one swap entry point.
     /// The core owner's receiver selection reads the same snapshot, and
     /// every route's coverage is computed again under it before the next
-    /// selection.
+    /// selection. The delivery shards are given it at once, before any
+    /// message selected under it.
     fn swap_access(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         self.owner.set_access(policy.clone());
+        if let Some(shards) = self.shards.as_mut() {
+            shards.set_access(&policy, self.owner.access_revision());
+        }
         self.access = policy;
     }
 

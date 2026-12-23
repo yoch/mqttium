@@ -466,6 +466,7 @@ impl Owner {
         }
         let live = (!receivers.is_empty()).then(|| {
             let message = LiveMessage {
+                access_revision: self.access_revision(),
                 origin: Qos0Origin::Will { will: intent.id },
                 topic: intent.spec.topic.clone(),
                 payload: intent.spec.payload.clone(),

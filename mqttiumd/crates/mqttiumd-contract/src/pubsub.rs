@@ -120,6 +120,9 @@ pub enum Qos0DropReason {
     PacketTooLarge,
     ConnectionClosed,
     OutputSaturated,
+    /// A reload of the access rules took the right to read its topic while
+    /// it waited.
+    AccessRevoked,
     WriteFailed,
 }
 impl Qos0DropReason {
@@ -133,6 +136,7 @@ impl Qos0DropReason {
             Self::PacketTooLarge => "packet_too_large",
             Self::ConnectionClosed => "connection_closed",
             Self::OutputSaturated => "output_saturated",
+            Self::AccessRevoked => "access_revoked",
             Self::WriteFailed => "write_failed",
         }
     }

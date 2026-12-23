@@ -839,6 +839,18 @@ impl Owner {
             .and_then(|&idx| self.sessions.as_slice().get(idx))
             .map(|held| &held.client_id)
     }
+    /// Whose session `session` is, if it is held: what its delivery shard
+    /// is told.
+    #[must_use]
+    pub fn session_reader(&self, session: SessionId) -> Option<super::Reader> {
+        self.session_by_id
+            .get(&session)
+            .and_then(|&idx| self.sessions.as_slice().get(idx))
+            .map(|held| super::Reader {
+                owner: held.owner.clone(),
+                client_id: held.client_id.clone(),
+            })
+    }
     /// Whether a session of `client_id` is held, live or detached.
     #[must_use]
     pub fn holds_client(&self, client_id: &[u8]) -> bool {

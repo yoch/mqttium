@@ -2712,6 +2712,7 @@ pub(super) fn run_inner_with(
                 outboxes,
                 store_handles,
                 shard_limits,
+                (runtime.access.clone(), runtime.owner.access_revision()),
                 limits,
                 events.clone(),
                 runtime.clock.clone(),

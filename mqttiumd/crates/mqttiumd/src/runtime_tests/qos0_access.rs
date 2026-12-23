@@ -284,3 +284,37 @@ fn a_retained_message_issued_again_skips_who_may_no_longer_read_it() {
     wrong.retain(|(_, read)| read != "c");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// The shards are built with the rules of the start: a message chosen under
+/// the rules in force is not judged again as it leaves.
+#[test]
+fn a_qos0_message_is_judged_once_while_the_rules_stay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counted(AtomicUsize);
+    impl mqttiumd_contract::access::AccessCheck for Counted {
+        fn can_read(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+            true
+        }
+        fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+    }
+    let rules = Arc::new(Counted(AtomicUsize::new(0)));
+    START_ACCESS.set(Some(rules.clone()));
+    both_modes(|mode, runtime, _| {
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        subscribe(runtime, subscriber, TOPIC, 0);
+        settle(runtime);
+        assert_eq!(read_frame(&mut subscribed).0, 0x90);
+        let before = rules.0.load(Ordering::SeqCst);
+        publish(runtime, publisher, PLAIN, TOPIC, b'a');
+        assert_eq!(payloads(runtime, &mut subscribed, 1, true), "a", "{mode}");
+        assert_eq!(rules.0.load(Ordering::SeqCst) - before, 1, "{mode}");
+    });
+    START_ACCESS.set(None);
+}

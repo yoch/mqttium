@@ -82,7 +82,7 @@ pub use sessions::{
 };
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, ShardAckProgress, ShardLimits, ShardStepOutcome,
+    InlineClaimOracle, Reader, ShardAckProgress, ShardLimits, ShardStepOutcome,
 };
 pub use will::{WillDeferredReason, WillStatus};
 

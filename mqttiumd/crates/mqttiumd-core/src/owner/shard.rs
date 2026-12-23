@@ -129,6 +129,27 @@ pub struct DelegatedInlineBatch {
     pub claims: Vec<DelegatedClaim>,
 }
 
+/// Whose session a delivery shard serves: the client the access policy judges
+/// for a message that waited. Shared with the coordinator's session.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Reader {
+    /// The user the session belongs to; None is the shared anonymous
+    /// principal.
+    pub owner: Option<SharedBytes>,
+    pub client_id: SharedBytes,
+}
+
+/// Used by the tests only.
+#[cfg(test)]
+impl Reader {
+    pub(super) fn anonymous(client_id: &[u8]) -> Self {
+        Self {
+            owner: None,
+            client_id: SharedBytes::copy_from(client_id, 128).unwrap(),
+        }
+    }
+}
+
 /// One target selected by the Coordinator for a live volatile QoS 0 publish.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DelegatedQos0Target {
@@ -413,12 +434,14 @@ impl Owner {
         Ok(())
     }
 
-    /// Installs or rebinds `session` on a `DeliveryShard` owner with its
-    /// active connection settings and marks it needing a store scan before
-    /// inline eligibility can be advertised.
+    /// Installs or rebinds `session` of `reader` on a `DeliveryShard` owner
+    /// with its active connection settings and marks it needing a store scan
+    /// before inline eligibility can be advertised. Such an owner finds no
+    /// session by its ClientID.
     pub fn shard_attach_session(
         &mut self,
         session: SessionId,
+        reader: Reader,
         revision: Revision,
         connection: ConnectionGeneration,
         receive_maximum: u16,
@@ -439,16 +462,14 @@ impl Owner {
                 {
                     self.close_shard_generation(old_gen)?;
                 }
-                let client_id = SharedBytes::copy_from(&session.get().to_be_bytes(), 8)
-                    .map_err(|_| CoreFault::AllocationFailed)?;
                 self.replace_session(
                     idx,
                     super::Session {
-                        owner: None,
+                        owner: reader.owner,
                         queued_messages: 0,
                         queued_bytes: 0,
                         id: session,
-                        client_id,
+                        client_id: reader.client_id,
                         revision,
                         connection: Some(connection),
                         expiry: SessionExpiry::Never,
@@ -468,14 +489,12 @@ impl Owner {
                 self.set_session_connection(idx, Some(connection))?;
             }
         } else {
-            let client_id = SharedBytes::copy_from(&session.get().to_be_bytes(), 8)
-                .map_err(|_| CoreFault::AllocationFailed)?;
             self.push_session(super::Session {
-                owner: None,
+                owner: reader.owner,
                 queued_messages: 0,
                 queued_bytes: 0,
                 id: session,
-                client_id,
+                client_id: reader.client_id,
                 revision,
                 connection: Some(connection),
                 expiry: SessionExpiry::Never,
@@ -1309,6 +1328,7 @@ mod tests {
         shard1
             .shard_attach_session(
                 SessionId::new(2),
+                Reader::anonymous(b"sub2"),
                 Revision::new(1),
                 ConnectionGeneration::new(20),
                 2,
@@ -1318,6 +1338,7 @@ mod tests {
         shard2
             .shard_attach_session(
                 SessionId::new(3),
+                Reader::anonymous(b"sub3"),
                 Revision::new(1),
                 ConnectionGeneration::new(30),
                 2,
@@ -1973,6 +1994,7 @@ mod tests {
         shard2
             .shard_attach_session(
                 SessionId::new(3),
+                Reader::anonymous(b"sub3"),
                 Revision::new(1),
                 ConnectionGeneration::new(31),
                 2,
@@ -2025,6 +2047,97 @@ mod tests {
         coord.pubsub.assert_indices_kept();
         shard1.pubsub.assert_indices_kept();
         shard2.pubsub.assert_indices_kept();
+    }
+
+    /// A shard judges a message that waits in it by the user of its receiver,
+    /// once the coordinator gave it a policy later than the one the message
+    /// was selected under.
+    #[test]
+    fn a_shard_judges_a_waiting_qos0_message_by_the_user_of_its_receiver() {
+        struct AliceReads;
+        impl crate::contract::access::AccessCheck for AliceReads {
+            fn can_read(&self, principal: Option<&[u8]>, _: &[u8], topic: &[u8]) -> bool {
+                principal == Some(b"alice") && topic == b"t/a"
+            }
+            fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+            fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                false
+            }
+        }
+        let (mut coord, shard1, shard2) = build_cluster();
+        let mut sink = Taking(Vec::new());
+        let (out, _) = coord.step_and_dispatch_with_oracle(
+            Input::Packet {
+                connection: ConnectionGeneration::new(10),
+                ingress_order: 2,
+                packet: InboundPacket::Publish {
+                    qos: Qos::AtMostOnce,
+                    dup: false,
+                    retain: false,
+                    packet_id: None,
+                    topic: bytes(b"t/a"),
+                    payload: bytes(b"waits"),
+                    expiry: None,
+                    properties: None,
+                },
+            },
+            TURN,
+            &mut sink,
+            &mut TestOracle::new(),
+        );
+        assert!(matches!(out, StepOutcome::Applied { .. }));
+        let batch = coord.take_last_delegated_qos0().unwrap();
+        let shared = Arc::new(QueuedMessage::from(batch.message));
+        let policy = || Arc::new(AliceReads);
+        coord.set_access(policy());
+        for (mut shard, session, user, sent) in [
+            (shard1, 2, b"alice".as_slice(), true),
+            (shard2, 3, b"bob", false),
+        ] {
+            let reader = Reader {
+                owner: Some(bytes(user)),
+                ..Reader::anonymous(b"reader")
+            };
+            let session = SessionId::new(session);
+            let target = (batch.targets.iter())
+                .find(|target| target.target == session)
+                .copied()
+                .unwrap();
+            let generation = target.connection.unwrap().generation;
+            shard
+                .shard_attach_session(session, reader, Revision::new(2), generation, 2, 4096)
+                .unwrap();
+            let mut queued = Taking(Vec::new());
+            shard.step_shard_qos0(&shared, target, Some(&mut queued));
+            shard.shard_set_access(policy(), coord.access_revision());
+            let continuation = (queued.0.iter())
+                .find_map(|e| match e.effect() {
+                    Effect::Continue { continuation } => Some(*continuation),
+                    _ => None,
+                })
+                .unwrap();
+            let mut left = Taking(Vec::new());
+            let budget = WorkUnits::new(100);
+            let input = Input::Continue {
+                continuation,
+                budget,
+            };
+            let _ = shard.step_and_dispatch(input, TURN, &mut left);
+            let emitted = |e: &OwnedEffect| matches!(e.effect(), Effect::EmitQos0 { .. });
+            let revoked = |e: &OwnedEffect| {
+                matches!(
+                    e.effect(),
+                    Effect::Qos0Dropped {
+                        reason: Qos0DropReason::AccessRevoked,
+                        ..
+                    }
+                )
+            };
+            assert_eq!(left.0.iter().any(emitted), sent, "{user:?}");
+            assert_eq!(left.0.iter().any(revoked), !sent, "{user:?}");
+        }
     }
 
     /// The absorption hint describes the last step only: a QoS 0 delivery

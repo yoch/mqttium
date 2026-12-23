@@ -27,6 +27,14 @@ pub(super) struct Harness {
     ),
 }
 
+/// Whose sessions the tests attach: the access policy lets them read all.
+pub(super) fn reader() -> Reader {
+    Reader {
+        owner: None,
+        client_id: SharedBytes::copy_from(b"reader", 6).unwrap(),
+    }
+}
+
 pub(super) fn harness(name: &str) -> Harness {
     harness_with(name, PayloadBytes::new(4096))
 }
@@ -149,6 +157,7 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
     };
     let attach = |session, generation| CoordToShard::Attach {
         session,
+        reader: reader(),
         revision: Revision::new(1),
         generation,
         receive_maximum: 2,
@@ -293,6 +302,7 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
     commands
         .send(CoordToShard::Qos0Deliver(DelegatedQos0Batch {
             message: mqttiumd_core::owner::LiveMessage {
+                access_revision: 0,
                 origin: Qos0Origin::Volatile {
                     publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                         source,
@@ -394,6 +404,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -495,6 +506,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -665,6 +677,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -787,6 +800,7 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -875,6 +889,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -999,6 +1014,7 @@ fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -1118,6 +1134,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -1217,6 +1234,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -1294,6 +1312,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
     commands
         .send(CoordToShard::Attach {
             session: session2,
+            reader: reader(),
             revision: Revision::new(1),
             generation: gen2,
             receive_maximum: 8,
@@ -1400,6 +1419,7 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -1456,6 +1476,7 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
     commands
         .send(CoordToShard::Attach {
             session: session2,
+            reader: reader(),
             revision: Revision::new(1),
             generation: gen2,
             receive_maximum: 8,
@@ -1556,6 +1577,7 @@ fn finish_detaches_tracks_terminal_inputs_per_connection_and_finishes_in_order()
         commands
             .send(CoordToShard::Attach {
                 session: s,
+                reader: reader(),
                 revision: Revision::new(1),
                 generation: g,
                 receive_maximum: 8,
@@ -1840,6 +1862,7 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -1985,6 +2008,7 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
     commands
         .send(CoordToShard::Attach {
             session,
+            reader: reader(),
             revision: Revision::new(1),
             generation,
             receive_maximum: 8,
@@ -2103,6 +2127,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
         commands
             .send(CoordToShard::Attach {
                 session,
+                reader: reader(),
                 revision: Revision::new(1),
                 generation,
                 receive_maximum: 4,
@@ -2295,6 +2320,7 @@ fn attach_all(
             commands
                 .send(CoordToShard::Attach {
                     session,
+                    reader: reader(),
                     revision: Revision::new(1),
                     generation: ConnectionGeneration::new(10 + session.get()),
                     receive_maximum: 4,
@@ -3279,6 +3305,7 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
     commands
         .send(CoordToShard::Attach {
             session: a,
+            reader: reader(),
             revision: Revision::new(1),
             generation: ConnectionGeneration::new(21),
             receive_maximum: 4,

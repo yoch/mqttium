@@ -2834,6 +2834,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         assert_eq!(
             owner.shard_attach_session(
                 TARGET,
+                crate::owner::Reader::anonymous(b"reader"),
                 Revision::new(1),
                 ConnectionGeneration::new(99),
                 8,
@@ -2850,6 +2851,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         owner
             .shard_attach_session(
                 TARGET,
+                crate::owner::Reader::anonymous(b"reader"),
                 Revision::new(1),
                 ConnectionGeneration::new(99),
                 8,
@@ -3411,7 +3413,14 @@ fn closing_shard_with_early_puback_requires_a_reported_first_byte() {
     };
     let revision = owner.pubsub.deliveries.row(0).revision;
     owner
-        .shard_attach_session(TARGET, revision, current.generation, 8, 65536)
+        .shard_attach_session(
+            TARGET,
+            crate::owner::Reader::anonymous(b"reader"),
+            revision,
+            current.generation,
+            8,
+            65536,
+        )
         .unwrap();
     let replay = apply(&mut owner, Input::WorkAvailable { session: TARGET });
     let replay = replay
