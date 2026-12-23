@@ -81,7 +81,7 @@ pub use sessions::{
 };
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, ShardAckProgress, ShardLimits, ShardStepOutcome,
+    InlineClaimOracle, Reader, ShardAckProgress, ShardLimits, ShardStepOutcome,
 };
 pub use will::{WillDeferredReason, WillStatus};
 
@@ -2254,6 +2254,13 @@ impl Owner {
         }
     }
 
+    /// Whether the answer to an open subscription change or session command
+    /// may move the route revision: a publication names it, and waits, when
+    /// it is submitted and when it is issued again.
+    fn routes_may_move(&self) -> bool {
+        self.pubsub.control_pending() || !self.lifecycle.is_empty()
+    }
+
     /// Whether any pending admission or subscription update depends on the
     /// current `route_revision` and target session set.
     fn has_pending_route_admissions(&self) -> bool {
@@ -3733,14 +3740,8 @@ impl Owner {
         if self.control_collision(connection, packet) {
             return protocol_error(draft);
         }
-        if matches!(packet, InboundPacket::Publish { .. })
-            && (self.pubsub.control_pending() || !self.lifecycle.is_empty())
-        {
-            return Err(Stop::Need(CapacityNeed {
-                resource: Resource::ResultSlots,
-                amount: 1,
-                wake: WakeCondition::ResultDelivered,
-            }));
+        if matches!(packet, InboundPacket::Publish { .. }) && self.routes_may_move() {
+            return Err(pubsub::blocked());
         }
         match packet {
             InboundPacket::Subscribe { .. }

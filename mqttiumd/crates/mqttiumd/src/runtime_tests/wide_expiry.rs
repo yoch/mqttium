@@ -40,7 +40,7 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
             snapshot_interval: None,
         },
         limits.into(),
-        Duration::ZERO,
+        crate::session_time::ClockStart::DEFAULT,
     );
     TEST_CLOCK_READING.with(|c| c.set(None));
     let clock = TEST_CLOCK

@@ -38,6 +38,10 @@
 (*                                                                         *)
 (* Without shards the owner does all this itself, and what it is told asks *)
 (* for the read in its own step.                                           *)
+(*                                                                         *)
+(* The bounds: four items, or three with Wills, fenced commands, a stream, *)
+(* a lost connection or a restart. Each rule left out fails with three     *)
+(* items, one SUBSCRIBE and a lane of one.                                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 

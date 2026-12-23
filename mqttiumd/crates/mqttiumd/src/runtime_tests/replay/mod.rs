@@ -1559,6 +1559,7 @@ impl World {
             outboxes,
             handles,
             shard_limits,
+            (runtime.access.clone(), runtime.owner.access_revision()),
             self.limits,
             runtime.events.clone(),
             runtime.clock.clone(),

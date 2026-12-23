@@ -71,7 +71,7 @@
         "Closed": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Refuse": "tested in repaired-stored",
-        "Fence": "tested in repaired-stored",
+        "Fence": "tested in repaired-fenced",
         "Connect": "tested in repaired-stored",
         "Attach": "tested in repaired-stored",
         "Page": "tested in repaired-stream"
@@ -79,6 +79,25 @@
     },
     {
       "config": "MShardQos0Hold-repaired-stored.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Page": "tested in repaired-stream",
+        "Fence": "tested in repaired-fenced"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-fenced.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -111,8 +130,7 @@
         "Closed": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Refuse": "tested in repaired-stored",
-        "Fence": "tested in repaired-stored",
-        "Suback": "tested in repaired-subscribe",
+        "Fence": "tested in repaired-fenced",
         "Page": "tested in repaired-stream"
       }
     },
@@ -132,7 +150,7 @@
         "Closed": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Refuse": "tested in repaired-stored",
-        "Fence": "tested in repaired-stored",
+        "Fence": "tested in repaired-fenced",
         "Page": "tested in repaired-stream"
       }
     },
@@ -152,7 +170,7 @@
         "Closed": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Refuse": "tested in repaired-stored",
-        "Fence": "tested in repaired-stored"
+        "Fence": "tested in repaired-fenced"
       }
     },
     {
@@ -171,7 +189,7 @@
         "Closed": "tested in repaired-cut",
         "Restart": "tested in repaired-restart",
         "Refuse": "tested in repaired-stored",
-        "Fence": "tested in repaired-stored"
+        "Fence": "tested in repaired-fenced"
       }
     },
     {
@@ -187,7 +205,7 @@
       ],
       "disabled_actions": {
         "Refuse": "tested in repaired-stored",
-        "Fence": "tested in repaired-stored",
+        "Fence": "tested in repaired-fenced",
         "Restart": "tested in repaired-restart",
         "Page": "tested in repaired-stream"
       }
@@ -205,7 +223,7 @@
       ],
       "disabled_actions": {
         "Refuse": "tested in repaired-stored",
-        "Fence": "tested in repaired-stored",
+        "Fence": "tested in repaired-fenced",
         "Disconnect": "tested in repaired-cut",
         "Closed": "tested in repaired-cut",
         "Page": "tested in repaired-stream"

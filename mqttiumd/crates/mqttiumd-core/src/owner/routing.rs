@@ -262,8 +262,8 @@ impl ExactBucket {
 }
 
 /// The access policy the selection reads: allow-all until the coordinator
-/// sets one (`Owner::set_access`). A delivery shard's owner keeps the default.
-/// With it, whether it lets every client write every topic
+/// sets one (`Owner::set_access`), which it gives to the delivery shards
+/// (`Owner::shard_set_access`). With it, whether it lets every client write every topic
 /// (`AccessCheck::writes_everything`), read once from the immutable
 /// snapshot by `Access::new`, through which every policy is installed.
 pub(super) struct Access(crate::contract::access::SharedAccess, bool);
@@ -327,6 +327,10 @@ pub(super) struct RouteIndex {
     /// are not fully covered, and how many indexed routes are not.
     access: Access,
     uncovered: usize,
+    /// How many times the policy was replaced: a live message that waits
+    /// keeps the one its receivers were chosen under
+    /// (`LiveMessage::access_revision`).
+    access_revision: u64,
     /// `message_size_limit`: the largest payload a PUBLISH may carry; a
     /// larger one is refused before admission (`Owner::publish_refusal`).
     payload_limit: Option<u32>,
@@ -347,6 +351,7 @@ impl RouteIndex {
             places: Vec::new(),
             access: Access::default(),
             uncovered: 0,
+            access_revision: 0,
             payload_limit: None,
         }
     }
@@ -876,7 +881,52 @@ impl Owner {
     /// under it before the next selection.
     pub fn set_access(&mut self, policy: crate::contract::access::SharedAccess) {
         self.route_index.access = Access::new(policy);
+        self.route_index.access_revision += 1;
         self.recompute_coverage();
+    }
+
+    /// The revision of the policy in force.
+    #[must_use]
+    pub fn access_revision(&self) -> u64 {
+        self.route_index.access_revision
+    }
+
+    /// Installs on a delivery shard's owner, which routes nothing, the
+    /// policy the coordinator installed as `revision`.
+    pub fn shard_set_access(
+        &mut self,
+        policy: crate::contract::access::SharedAccess,
+        revision: u64,
+    ) {
+        self.route_index.access = Access::new(policy);
+        self.route_index.access_revision = revision;
+    }
+
+    /// Whether `session` is held and may read `topic` under the policy in
+    /// force.
+    pub(super) fn may_read(&self, session: SessionId, topic: &[u8]) -> bool {
+        self.session_by_id
+            .get(&session)
+            .and_then(|&index| self.sessions.as_slice().get(index))
+            .is_some_and(|session| {
+                self.route_index.access.0.can_read(
+                    session.owner.as_ref().map(SharedBytes::as_slice),
+                    session.client_id.as_slice(),
+                    topic,
+                )
+            })
+    }
+
+    /// How `session` subscribes to `topic` now: `None`, no filter it holds
+    /// matches it; otherwise whether one of them asks for RETAIN as published.
+    pub(super) fn subscribed(&self, session: SessionId, topic: &[u8]) -> Option<bool> {
+        let least = (session, SharedBytes::copy_from(&[], 0).expect("empty"));
+        self.route_by_key
+            .range(&least..)
+            .take_while(|((target, _), _)| *target == session)
+            .filter(|((_, filter), _)| crate::contract::topic::matches(filter.as_slice(), topic))
+            .map(|(_, &index)| self.routes.as_slice()[index].options.retain_as_published())
+            .reduce(|one, other| one || other)
     }
 
     /// Adds a route its target does not hold yet.

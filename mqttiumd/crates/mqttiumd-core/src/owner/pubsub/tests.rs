@@ -2861,6 +2861,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         assert_eq!(
             owner.shard_attach_session(
                 TARGET,
+                crate::owner::Reader::anonymous(b"reader"),
                 Revision::new(1),
                 ConnectionGeneration::new(99),
                 8,
@@ -2877,6 +2878,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         owner
             .shard_attach_session(
                 TARGET,
+                crate::owner::Reader::anonymous(b"reader"),
                 Revision::new(1),
                 ConnectionGeneration::new(99),
                 8,

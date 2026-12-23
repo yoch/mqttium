@@ -872,8 +872,8 @@ Absent subscribers get no retained volatile work. A later connection or restart
 cannot replay it. The owner records `qos0_dropped` with origin, target when
 applicable, and one of `message_expired`,
 `no_subscribers`, `destination_absent`, `capacity_exceeded`,
-`packet_too_large`, `connection_closed`, `output_saturated` or
-`write_failed`. An unavailable fanout budget drops the new batch; a closed,
+`packet_too_large`, `connection_closed`, `output_saturated`,
+`access_revoked` or `write_failed`. An unavailable fanout budget drops the new batch; a closed,
 absent, slow/saturated or undersized destination can lose its own delivery while
 independent destinations and controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
@@ -893,6 +893,11 @@ a session that is slow to acknowledge QoS 1 or 2 messages stored before them
 waits longer. The queue keeps the oldest 1,024 and drops the newest, as above:
 while many retained values are sent to a slow client, the live messages beyond
 that number are dropped and counted.
+
+A live message that waits is judged again as it leaves if a reload replaced
+the access rules meanwhile. By the rules then in force, a client that may not
+read its topic does not receive it, and the drop is recorded with
+`access_revoked`.
 
 At QoS 0, a message may be lost, and in four rare cases a client may miss a
 retained value or read an older one after it:
@@ -1364,8 +1369,9 @@ not decode, a commit whose outcome is not known, and in
 that failed, a directory sync owed or a stall.
 
 While the purge of a reload waits, the new rules stay in force. No stored
-message they revoke starts to be sent, whatever its QoS: only those a
-subscriber was already being sent when the reload began finish. A CONNECT
+message they revoke starts to be sent, whatever its QoS, and no live one:
+only those a subscriber was already being sent when they came into force
+finish. A CONNECT
 the reload holds stays held up to its deadline. `policy_reload_deferred` is
 recorded once per stall, not at each attempt, and `policy_reload_completed`
 once the purge has ended by itself. A clock checkpoint deferred long enough

@@ -165,10 +165,12 @@ The queue only adds delays to what it does.
 | Configuration | Workload | Expected |
 | - | - | - |
 | `repaired-subscribe` | A connected session, four live messages or SUBSCRIBEs, at most two of them, a lane of two | every invariant and no deadlock |
-| `repaired-stored` | A session absent first, then the same with one SUBSCRIBE; commands refused, or fenced and issued again | the same |
-| `repaired-wills` | A session absent first; four messages, some with RETAIN and some Wills, which commit in any order, no SUBSCRIBE, a lane of one | the same |
+| `repaired-stored` | A session absent first, four messages, one SUBSCRIBE, a lane of one; commands refused | the same |
+| `repaired-fenced` | Three of the same, a lane of two; commands refused, or fenced and issued again | the same |
+| `repaired-wills` | A session absent first; three messages or SUBSCRIBEs, some with RETAIN and some Wills, which commit in any order, a lane of one | the same |
 | `repaired-one-owner` | A session absent first, four messages, one SUBSCRIBE, a lane of one, without shards | the same |
-| `repaired-stream`, `repaired-stream-one-owner` | The same, with shards and without; the SUBSCRIBE may open a replay stream that brings one copy or none | the same |
+| `repaired-stream` | Three of the same, a lane of two; the SUBSCRIBE may open a replay stream that brings one copy or none | the same |
+| `repaired-stream-one-owner` | The same, without shards | the same |
 | `repaired-cut` | Three of the same, one connection lost and a return | the same |
 | `repaired-restart` | Three of the same, one restart | the same |
 | `mut-close-with-the-suback` | The hold leaves with the SUBACK, behind a live message | `InOrder` violated |

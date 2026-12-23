@@ -2,7 +2,7 @@
 //! page: the store serves them a page at a time, as the client reads.
 use super::*;
 use crate::writer::INLINE_REPLAYS;
-use mqttiumd_contract::replay_page::InlineBounds;
+use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE};
 
 /// Two full pages and a third.
 const MESSAGES: usize = 150;
@@ -72,18 +72,15 @@ fn subscribe(runtime: &mut Runtime<'_>, from: ConnectionGeneration, id: u8, filt
     runtime.packet(from, 0x82, body).unwrap();
 }
 
-/// The first byte and the topic of the next `count` PUBLISH packets, those at
-/// QoS 1 acknowledged.
+/// The next PUBLISH packet, which is not acknowledged.
 #[track_caller]
-fn read(runtime: &mut Runtime<'_>, socket: &mut TcpStream, count: usize) -> Vec<(u8, Vec<u8>)> {
+fn next_body(runtime: &mut Runtime<'_>, socket: &mut TcpStream) -> (u8, Vec<u8>) {
     let deadline = Instant::now() + PATIENCE;
-    let mut read = Vec::new();
     let mut first = [0u8; 1];
-    while read.len() < count {
+    loop {
         assert!(
             Instant::now() < deadline,
-            "{} messages of {count}, then none; ready work without a turn: {:?}",
-            read.len(),
+            "no message comes; ready work without a turn: {:?}",
             runtime.stranded_work(),
         );
         runtime.turn_at(Instant::now()).unwrap();
@@ -95,9 +92,26 @@ fn read(runtime: &mut Runtime<'_>, socket: &mut TcpStream, count: usize) -> Vec<
         }
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
         let (kind, body) = read_frame(socket);
-        if kind & 0xf0 != 0x30 {
-            continue;
+        if kind & 0xf0 == 0x30 {
+            return (kind, body);
         }
+    }
+}
+
+/// Its first byte and its topic.
+#[track_caller]
+fn next(runtime: &mut Runtime<'_>, socket: &mut TcpStream) -> (u8, Vec<u8>) {
+    let (kind, body) = next_body(runtime, socket);
+    (kind, body[2..2 + usize::from(body[1])].to_vec())
+}
+
+/// The first byte and the topic of the next `count` PUBLISH packets, those at
+/// QoS 1 acknowledged.
+#[track_caller]
+fn read(runtime: &mut Runtime<'_>, socket: &mut TcpStream, count: usize) -> Vec<(u8, Vec<u8>)> {
+    let mut read = Vec::new();
+    while read.len() < count {
+        let (kind, body) = next_body(runtime, socket);
         let end = 2 + usize::from(body[1]);
         if kind & 0x06 != 0 {
             socket
@@ -150,31 +164,45 @@ fn a_long_replay_comes_whole_before_the_live_messages() {
     }
 }
 
-/// An UNSUBSCRIBE ends a replay after its first page, whose 64 copies are
-/// stored. The messages that the replay hid come behind them.
+/// An UNSUBSCRIBE ends a replay while its client has a whole page that it has
+/// not acknowledged, and room for more. The messages that the replay hid come
+/// at once: whoever delivers had read all it could see, and nothing else tells
+/// it to read again.
 #[test]
 fn a_long_replay_that_is_ended_hides_no_message() {
     let _pages = Pages::on();
     for shards in 0..=2 {
         let directory = Directory::new();
         at(&directory.0, shards, |runtime, _| {
-            let (publisher, _publishing) = fill(runtime, false);
-            let (reader, mut socket) = connected(runtime, b"reader");
+            let (publisher, mut publishing) = fill(runtime, false);
+            let (reader, mut socket) = peer(runtime);
+            let connect = codec::Connect {
+                receive_maximum: 2 * PAGE_SIZE,
+                ..connect_packet(b"reader")
+            };
+            runtime.connect(reader, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
             subscribe(runtime, reader, 1, b"live");
             subscribe(runtime, reader, 2, REPLAYED);
-            // Too few to ask for the next page.
-            read(runtime, &mut socket, 10);
+            for _ in 0..PAGE_SIZE {
+                let (_, topic) = next(runtime, &mut socket);
+                assert!(topic.starts_with(b"r/"), "{shards} shards");
+            }
             publish(runtime, publisher, 0x32, b"live");
             publish(runtime, publisher, 0x30, b"live");
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+            // The time to look for them, and find them hidden.
+            let looked = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < looked {
+                runtime.turn_at(Instant::now()).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let body = [&[0, 3, 0][..], &text(REPLAYED)].concat();
             runtime.packet(reader, 0xa2, body).unwrap();
-            until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
-            let mut rest = read(runtime, &mut socket, 54 + 2);
-            let at_qos0 = rest.iter().position(|(kind, _)| kind & 0x06 == 0);
-            assert_eq!(rest.remove(at_qos0.unwrap()).1, b"live");
-            // Those at QoS 1 come in their order.
-            assert_eq!(rest.pop().unwrap().1, b"live", "{shards} shards");
-            assert!(rest.iter().all(|(_, topic)| topic.starts_with(b"r/")));
+            let mut live = [(); 2].map(|()| next(runtime, &mut socket));
+            live.sort();
+            let expected = [0x30, 0x32].map(|kind| (kind, b"live".to_vec()));
+            assert_eq!(live, expected, "{shards} shards");
         });
     }
 }

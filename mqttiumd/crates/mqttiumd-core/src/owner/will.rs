@@ -466,6 +466,7 @@ impl Owner {
         }
         let live = (!receivers.is_empty()).then(|| {
             let message = LiveMessage {
+                access_revision: self.access_revision(),
                 origin: Qos0Origin::Will { will: intent.id },
                 topic: intent.spec.topic.clone(),
                 payload: intent.spec.payload.clone(),
@@ -1084,6 +1085,85 @@ mod tests {
                 panic!("wrong recipe");
             };
             assert_eq!(publication.targets.is_empty(), !published, "{owner_name:?}");
+        }
+    }
+
+    /// A Will at QoS 0 whose connected receiver was chosen before a reload,
+    /// and whose commit is known after it: it is judged by the new rules.
+    #[test]
+    fn a_qos0_will_chosen_before_a_reload_is_judged_again() {
+        struct Nobody;
+        impl crate::contract::access::AccessCheck for Nobody {
+            fn can_read(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                false
+            }
+            fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                true
+            }
+            fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+                false
+            }
+        }
+        for revoked in [false, true] {
+            let mut owner = world();
+            let connection = ConnectionGeneration::new(20);
+            apply(
+                &mut owner,
+                Input::ConnectionSettings {
+                    connection,
+                    receive_maximum: 8,
+                    maximum_packet_size: 4096,
+                },
+            );
+            apply(
+                &mut owner,
+                Input::Packet {
+                    connection,
+                    ingress_order: 1,
+                    packet: InboundPacket::ConnectResume {
+                        client_id: bytes(b"dashboard"),
+                    },
+                },
+            );
+            let mut value = intent(9);
+            value.spec.qos = Qos::AtMostOnce;
+            let (effect, operation, facts) = submitted(&page(&mut owner, &value));
+            if revoked {
+                owner.set_access(alloc::sync::Arc::new(Nobody));
+            }
+            let mut effects = apply(
+                &mut owner,
+                Input::StoreResult {
+                    effect,
+                    operation,
+                    reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+                },
+            );
+            let mut sent = 0;
+            let mut drops = Vec::new();
+            while let Some((_, effect)) = effects.pop() {
+                match effect {
+                    Effect::Continue { continuation } => {
+                        let next = Input::Continue {
+                            continuation,
+                            budget: WorkUnits::new(100),
+                        };
+                        effects.extend(apply(&mut owner, next));
+                    }
+                    Effect::EmitQos0 { .. } => sent += 1,
+                    Effect::Qos0Dropped { reason, target, .. } => {
+                        drops.push((reason.code(), target));
+                    }
+                    _ => {}
+                }
+            }
+            let target = Some(SessionId::new(1));
+            let expected = if revoked {
+                (0, alloc::vec![("access_revoked", target)])
+            } else {
+                (1, Vec::new())
+            };
+            assert_eq!((sent, drops), expected, "revoked: {revoked}");
         }
     }
 
