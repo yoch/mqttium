@@ -492,8 +492,9 @@ pub fn quota_full_replacement_and_no_local_client_identity<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut l = limits();
-    // The retained values, and their topics, may take half of it.
-    l.budget = Budget::of(2 * message_bytes(32, 32 * (3 + 4)));
+    // The retained values, their topics and their client may take half of it.
+    let client = b"p1-producer".len() as u64;
+    l.budget = Budget::of(2 * message_bytes(32, 32 * (3 + 4 + client)));
     let mut w = World::with_limits(make, l);
     for n in 1..=32 {
         let c = admitted(
@@ -1197,7 +1198,8 @@ pub fn a_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(
     group: &dyn Fn(&mut S, &[&Command]) -> Vec<Applied>,
 ) {
     // Seven eighths are 14,336 bytes. A message takes 1,024 besides its
-    // topic and its payload, and 256 for each receiver after the first.
+    // topic and its payload, and 256 for each receiver after the first; a
+    // retained one, the 11 bytes of its producer's ClientID too.
     let limits = Limits {
         budget: Budget::of(16 * 1_024),
         ..limits()
@@ -1214,7 +1216,7 @@ pub fn a_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(
     let commands = [
         zero(1, b"a", &[b]),
         // No room is left.
-        model.admission(2, 2, &[b'x'; 14_336 - 1_282 - 1_034], &[b]),
+        model.admission(2, 2, &[b'x'; 14_336 - 1_293 - 1_034], &[b]),
         // As long as the value before it, which `b` is still owed.
         zero(3, b"b", &[]),
         frozen(
@@ -1584,7 +1586,8 @@ pub mod expiry {
     ) {
         let mut l = limits();
         l.references = Shares::of(1);
-        l.budget = Budget::of(2 * message_bytes(1, 3 + 12));
+        let client = b"p1-producer".len() as u64;
+        l.budget = Budget::of(2 * message_bytes(1, 3 + 12 + client));
         let mut w = World::with_limits(make, l);
         clock(&mut w.store, at(0));
         let old = admitted(&w, 1, b"expiry/value", b"old", Qos::AtLeastOnce, &[]);

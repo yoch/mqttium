@@ -1,14 +1,13 @@
 //! Storage authority for a static, authenticated product data set.
 //! Insertion and cleanup run inside the existing session transactions.
 
-use super::{Connection, OpenError, SCHEMA_VERSION, params, reader};
+use super::{Connection, MAX_CLIENT_ID_BYTES, OpenError, SCHEMA_VERSION, params, reader};
 use mqttiumd_store_api::{InventoryRows, ReadError};
 use std::collections::BTreeMap;
 
 pub const SECURE_SCHEMA_VERSION: i64 = 19;
 /// A client has at most one session, and its owner lasts longer.
 const MAX_OWNERS: usize = InventoryRows::FORMAT.sessions;
-const MAX_CLIENT_BYTES: usize = 1024;
 const MAX_PRINCIPAL_BYTES: usize = 64;
 
 #[derive(Clone)]
@@ -32,7 +31,7 @@ CREATE TABLE security_policy (
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32)
 ) STRICT;
 CREATE TABLE security_client_owners (
-    client_id BLOB PRIMARY KEY CHECK (length(client_id) BETWEEN 1 AND 1024),
+    client_id BLOB PRIMARY KEY CHECK (length(client_id) BETWEEN 1 AND 65535),
     principal TEXT NOT NULL CHECK (length(principal) BETWEEN 1 AND 64)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE security_session_owners (
@@ -61,7 +60,7 @@ impl StoragePolicy {
             || self.owners.len() > MAX_OWNERS
             || self.owners.iter().any(|(id, principal)| {
                 id.is_empty()
-                    || id.len() > MAX_CLIENT_BYTES
+                    || id.len() > MAX_CLIENT_ID_BYTES
                     || principal.is_empty()
                     || principal.len() > MAX_PRINCIPAL_BYTES
             })
@@ -149,7 +148,7 @@ impl StoragePolicy {
             let mut rows = statement.query([])?;
             for (badged_id, badged_owner) in &self.owners {
                 let row = rows.next()?.ok_or(OpenError::Corrupt)?;
-                let id = reader::borrow_blob(row, 0, MAX_CLIENT_BYTES)
+                let id = reader::borrow_blob(row, 0, MAX_CLIENT_ID_BYTES)
                     .map_err(|e| OpenError::Read(e.read_error()))?;
                 let owner = match row.get_ref(1)? {
                     rusqlite::types::ValueRef::Text(owner)

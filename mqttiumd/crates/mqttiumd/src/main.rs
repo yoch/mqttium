@@ -1,5 +1,6 @@
 //! Experimental durable hierarchical MQTT TCP broker.
 use mqttiumd::{
+    capacities::Capacities,
     config,
     runtime::{Config, Limits, run},
     security::{Security, TlsFiles},
@@ -250,14 +251,9 @@ fn from_arguments(
             mqttiumd::events::Level::Ops
         }
     });
-    let mut limits = loaded.as_ref().map(|c| c.limits).unwrap_or_else(|| {
-        // The instrumented build keeps the bounded profile its receptions state.
-        if cfg!(feature = "test-hooks") {
-            Limits::BOUNDED
-        } else {
-            Limits::DEFAULT
-        }
-    });
+    let mut limits = loaded
+        .as_ref()
+        .map_or_else(|| Limits::unset(&Capacities::DEFAULT), |c| c.limits);
     let mut io_threads = loaded.as_ref().and_then(|c| c.io_threads);
     let mut delivery_shards = loaded.as_ref().and_then(|c| c.delivery_shards).unwrap_or(0);
     // A configuration file's listener offers credentials; the command
@@ -987,7 +983,7 @@ mod tests {
                 .as_ref()
                 .map(Refusal::message),
             Some(
-                "mqttiumd_tls_handshake_timeout 5 s must be shorter than mqttiumd_connect_timeout 3 s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included"
+                "mqttiumd_tls_handshake_timeout 5 s must be shorter than mqttiumd_connect_timeout 3 s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake"
             )
         );
         let _ = std::fs::remove_dir_all(&dir);

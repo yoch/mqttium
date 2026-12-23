@@ -20,6 +20,7 @@ use crate::codec::ANNOUNCED_PACKET_BYTES;
 
 /// The largest payload this version carries (a fixed limit).
 const MAX_PAYLOAD_BYTES: u32 = crate::writer::MAX_PAYLOAD as u32;
+use crate::capacities::Capacities;
 use crate::events::Level;
 use crate::events::sink::{FACILITY_DAEMON, FACILITY_LOCAL0, Target};
 use crate::runtime::{Config, Limits};
@@ -1202,16 +1203,13 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     match directive {
         "max_connections" => match rest.parse::<i64>() {
             Ok(-1) => {
-                acc.listener().max_connections = Some(Limits::MAX_CONNECTIONS);
+                acc.listener().max_connections = None;
                 acc.record(
                     path,
                     line_no,
                     directive,
                     DirectiveStatus::Translated,
-                    format!(
-                        "unbounded Mosquitto `-1` mapped to bounded profile ceiling ({})",
-                        Limits::MAX_CONNECTIONS
-                    ),
+                    "`-1`: as many connections as the broker may hold sessions (`global_max_clients`)",
                 );
             }
             Ok(n) if (1..=Limits::MAX_CONNECTIONS as i64).contains(&n) => {
@@ -1235,6 +1233,21 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             ),
         },
+        // Mosquitto has no limit then, and this broker sizes its tables from
+        // one: the value is as if it were not written.
+        "global_max_clients" if rest == "-1" => {
+            acc.settings.capacities.sessions = None;
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Translated,
+                format!(
+                    "`-1` (no limit in Mosquitto): the default of this broker, {} sessions",
+                    Capacities::DEFAULT.sessions
+                ),
+            );
+        }
         "mqttiumd_stored_messages_limit" => {
             use crate::stored_memory::StoredMessagesLimit;
             match StoredMessagesLimit::parse(rest) {
@@ -2501,21 +2514,20 @@ fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]
             );
         }
     }
-    let default_limits = if cfg!(feature = "test-hooks") {
-        Limits::BOUNDED
-    } else {
-        Limits::DEFAULT
-    };
+    acc.errors.extend(acc.settings.capacities.refusals());
     // The broker's bound: the sum of the listeners' own, when every one
-    // sets one; otherwise the profile's.
+    // sets one; otherwise as many as it may hold sessions.
     let per_listener: Option<usize> = listeners
         .iter()
         .map(|listener| listener.max_connections)
         .sum();
-    per_listener
-        .filter(|_| !listeners.is_empty())
-        .map(|n| Limits::new(n.min(Limits::MAX_CONNECTIONS)))
-        .unwrap_or(default_limits)
+    let capacities = acc.settings.capacities.capacities();
+    let Some(bound) = per_listener.filter(|_| !listeners.is_empty()) else {
+        return Limits::unset(&capacities);
+    };
+    let (limits, fewer) = Limits::new(bound).within_sessions(&capacities);
+    acc.warnings.extend(fewer);
+    limits
 }
 
 /// The start-up report's warnings about the security scopes: a scope where
@@ -3173,6 +3185,56 @@ log_dest file ./events.jsonl
             "listener 1883 127.0.0.1\nallow_anonymous true\n",
         );
         assert_eq!(parsed.unwrap().listeners[0].max_connections, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `global_max_clients` bounds the connections: as many as the sessions
+    /// where `max_connections` is not set (or `-1`), and never more, with a
+    /// warning that names both. Its `-1` is the broker's default.
+    #[test]
+    fn global_max_clients_bounds_the_connections() {
+        let dir = temp_dir("global-max-clients");
+        let limits = |lines: &str| {
+            let (report, parsed) = check(
+                &dir,
+                "g.conf",
+                &format!("listener 1883 127.0.0.1\nallow_anonymous true\n{lines}"),
+            );
+            assert!(report.ok, "{lines}: {:?}", report.errors);
+            let parsed = parsed.unwrap();
+            (
+                parsed.settings.applied().capacities.sessions,
+                parsed.limits.connections,
+                report.warnings,
+            )
+        };
+        let unset = Limits::unset(&Capacities::DEFAULT).connections;
+        let default = Capacities::DEFAULT.sessions;
+        assert_eq!(limits(""), (default, unset, vec![]));
+        assert_eq!(limits("global_max_clients -1\n"), (default, unset, vec![]));
+        assert_eq!(limits("max_connections -1\n"), (default, unset, vec![]));
+        assert_eq!(limits("global_max_clients 5\n"), (5, 5, vec![]));
+        assert_eq!(
+            limits("global_max_clients 5\nmax_connections 3\n"),
+            (5, 3, vec![])
+        );
+        let (sessions, connections, warnings) = limits("global_max_clients 5\nmax_connections 9\n");
+        assert_eq!((sessions, connections), (5, 5));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        for directive in ["global_max_clients", "max_connections"] {
+            assert!(warnings[0].contains(directive), "{warnings:?}");
+        }
+        assert_eq!(
+            limits("global_max_clients 9000\nmax_connections 9000\n"),
+            (9_000, 9_000, vec![])
+        );
+        let (report, parsed) = check(
+            &dir,
+            "g.conf",
+            "listener 1883 127.0.0.1\nallow_anonymous true\nmqttiumd_max_stored_messages 80\nmqttiumd_max_wills 11\n",
+        );
+        assert!(!report.ok && parsed.is_none());
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4006,9 +4068,8 @@ log_dest file ./events.jsonl
 
     /// A TLS handshake timeout not shorter than the CONNECT timeout refuses
     /// the configuration when a TLS listener exists, naming both settings
-    /// and their values: the CONNECT deadline counts from the accept, the
-    /// handshake included. Without a TLS listener, or shorter, it is
-    /// accepted.
+    /// and their values: the CONNECT deadline counts from the start of the
+    /// handshake. Without a TLS listener, or shorter, it is accepted.
     #[test]
     fn a_tls_handshake_timeout_not_shorter_than_the_connect_timeout_is_refused_with_tls() {
         let tls = "listener 8883\ncertfile s.pem\nkeyfile k.pem\nallow_anonymous true\n";
@@ -4019,7 +4080,7 @@ log_dest file ./events.jsonl
                 &format!("{}{tls}", handshake_and_connect(handshake, connect)),
             );
             let message = format!(
-                "mqttiumd_tls_handshake_timeout {handshake} s must be shorter than mqttiumd_connect_timeout {connect} s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included"
+                "mqttiumd_tls_handshake_timeout {handshake} s must be shorter than mqttiumd_connect_timeout {connect} s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake"
             );
             assert!(report.errors.contains(&message), "{:?}", report.errors);
             accepted(

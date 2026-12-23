@@ -525,6 +525,32 @@ fn live_qos0_waits_for_the_copies() {
     assert!(dropped.is_empty());
 }
 
+/// The store may have committed the SUBSCRIBE of a replay before the owner
+/// learns it. A read that stops at the frontier of this replay has not passed
+/// a row stored at QoS 0 behind it: the live messages wait for the next read.
+#[test]
+fn a_read_that_a_replay_stops_opens_no_lane() {
+    let mut owner = claimable(world());
+    let settings = Input::ConnectionSettings {
+        connection: PUBLISHER,
+        receive_maximum: 8,
+        maximum_packet_size: 65_536,
+    };
+    assert!(apply(&mut owner, settings).is_empty());
+    message_clock(&mut owner, 10);
+    owner.hold_qos0(TARGET, true);
+    let effects = apply(&mut owner, live(1));
+    assert_eq!(sent_and_dropped(&mut owner, effects), (vec![], vec![]));
+    for (frontier, opens) in [(Some(5), false), (None, true)] {
+        owner.mark_session_dirty(TARGET, true);
+        let (read, _) = scan(&mut owner);
+        page(&mut owner, read, &[], frontier);
+        assert_eq!(owner.has_ready_work(TARGET), opens, "{frontier:?}");
+    }
+    let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    assert_eq!(sent_and_dropped(&mut owner, effects), (vec![1], vec![]));
+}
+
 /// A page answered after its replay has ended, or has started again, says
 /// nothing of the one under way: only the cut-off tells them apart.
 #[test]

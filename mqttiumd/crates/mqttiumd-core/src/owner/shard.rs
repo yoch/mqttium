@@ -12,7 +12,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU32, NonZeroUsize};
 
 use super::connections::Connection;
 use super::deliveries::{Delivery, Phase};
@@ -184,7 +184,10 @@ pub enum ShardStepOutcome {
 
 impl Owner {
     /// Constructs a resident `DeliveryShard` owner that already considers
-    /// recovery closed and uses `limits` discovered by the Coordinator. It
+    /// recovery closed and uses `limits` discovered by the Coordinator. No
+    /// publication comes to it from a client but volatile ones: it has the
+    /// place of one exchange, and `OwnerConfig::max_exchanges` bounds its
+    /// queue of volatile deliveries. It
     /// reports its completions for the queue bound only once
     /// `Owner::report_queue_completions` is called.
     #[expect(
@@ -196,7 +199,7 @@ impl Owner {
         outbox: Outbox,
         limits: ShardLimits,
     ) -> Result<Self, OwnerRefused> {
-        let mut owner = Self::new(config, outbox)?;
+        let mut owner = Self::with_exchanges(config, NonZeroU32::MIN, outbox)?;
         owner.recovery = None;
         owner.epoch_recovered = true;
         owner.limits = Some(limits);
@@ -509,6 +512,7 @@ impl Owner {
             rescan_needed: true,
             caught_up: false,
             dirty_during_load: false,
+            leased: false,
         };
         if let Some(cidx) = self.pubsub.connection(connection) {
             self.pubsub.connections.replace(cidx, settings)?;
@@ -605,8 +609,11 @@ impl Owner {
     /// when a subscription/retained replay may have created a delivery with an
     /// older `PublicationId`.
     pub fn shard_notify_dirty(&mut self, session: SessionId, clear_known_through: bool) {
-        if clear_known_through && let Some(generation) = self.connection_of(session) {
-            self.pubsub.connections.clear_known_through(generation);
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.set_leased(generation, false);
+            if clear_known_through {
+                self.pubsub.connections.clear_known_through(generation);
+            }
         }
         // A shard rescans every session it attaches: it keeps no
         // discovery for a detached one.
@@ -626,6 +633,19 @@ impl Owner {
             self.scan_fences.insert(session);
         } else if !self.scan_fences.is_empty() {
             self.scan_fences.remove(&session);
+        }
+    }
+
+    /// The lease of `session` is published: until `shard_notify_dirty`, or
+    /// another attachment, the coordinator may commit claims for it, each
+    /// told by a message that comes after the commit. No read of the session
+    /// starts meanwhile: it would find such a claim before its message, which
+    /// would then deliver it again, or name an identifier given to another
+    /// since. None is needed: a session is caught up when its lease is
+    /// published, and a stored message for it comes with a notification.
+    pub fn shard_lease_published(&mut self, session: SessionId) {
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.set_leased(generation, true);
         }
     }
 

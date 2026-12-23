@@ -1304,26 +1304,27 @@ class Checker(unittest.TestCase):
         self.assertIn("clean_env()", certify_src)
         self.assertIn("check=True", certify_src)
 
-        # 2. Inserting a statement right before `if assertion.check == "fits-within":`
-        #    changes the digest of a `fits-within` wire claim.
-        fits_claim = next(
+        # 2. Inserting a statement right before
+        #    `if assertion.check == "within-maximum-packet-size":` changes the
+        #    digest of the wire claim that this branch checks.
+        within_claim = next(
             c for c in self.claims
             if c["witness"]["kind"] == "wire"
-            and c["witness"]["file"].endswith("properties-diagnostics-within-maximum-packet-size-v5.toml")
+            and c["assertion"] == "closed-without-oversized-connack"
             and "reviewed" in c
         )
         ww_path = self.root / "mqttiumd/conformance/wire_witness.py"
         saved_ww = ww_path.read_text(encoding="utf-8")
-        fd0 = review_hashes.DigestIndex(self.root).witness_digest(fits_claim)
+        fd0 = review_hashes.DigestIndex(self.root).witness_digest(within_claim)
         self.assertIsNotNone(fd0)
-        marker_if = '    if assertion.check == "fits-within":'
+        marker_if = '    if assertion.check == "within-maximum-packet-size":'
         self.assertIn(marker_if, saved_ww)
         ww_path.write_text(
             saved_ww.replace(marker_if, '    records = dict(records)\n' + marker_if, 1),
             encoding="utf-8",
         )
         try:
-            self.assertNotEqual(review_hashes.DigestIndex(self.root).witness_digest(fits_claim), fd0)
+            self.assertNotEqual(review_hashes.DigestIndex(self.root).witness_digest(within_claim), fd0)
         finally:
             ww_path.write_text(saved_ww, encoding="utf-8")
 

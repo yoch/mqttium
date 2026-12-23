@@ -212,6 +212,8 @@ and `Owner::shard_fence_scans` with
 | `StoreRead` | Store executes `read_work`, computing the frontier of the active stream in the same read (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor` |
 | `ReceivePage` | The worker receives the page and moves its scan counter (`DeliveryShardWorker::drain_store_replies`); the core has not seen it (`MShardReplayHold`). | `pages_set_aside_keep_their_read_credit` |
 | `ApplyPage` | The core applies the page, or sets it aside (`Connections::complete_page`) (`MShardReplayHold`). | `a_page_under_a_frontier_moves_no_cursor`, `the_end_of_a_stream_reads_from_the_start` |
+| `TurnOfKeptPlace` | `DeliveryShardWorker::wake_page_waiters`, then `Owner::plan_work` (`MLeaseOwnRead`) | `a_kept_place_reads_no_session_whose_lease_is_published` |
+| `OwnPage` | the page of that read, `Connections::complete_page` (`MLeaseOwnRead`) | none: the repair makes no such read under a published lease |
 
 ## MShardReplayHold: one order beside a replay
 
@@ -410,8 +412,9 @@ an event of another kind, which may never come.
 | `reach-live-behind-a-page-that-waits`, `reach-live-behind-a-refused-page` | A live message waits in the lane behind a page that waits for the copies before it; behind a page of one copy that waits for the last of them | reached |
 
 Tests of the paged replay replay these counterexamples in the core, with one
-owner for both roles or with each of the two owners alone. The sidecar marks as
-`pending` those whose test was not seen to fail with the defect yet.
+owner for both roles or with each of the two owners alone. Those that need the
+messages between the two threads are replayed in the runtime, with one shard or
+two.
 
 | Counterexample | Replayed by |
 | - | - |
@@ -427,6 +430,11 @@ owner for both roles or with each of the two owners alone. The sidecar marks as
 | `mut-refused-copy-asks-at-once`, `mut-removal-ends-no-wait`, `mut-removal-in-flight-is-lost` | `a_page_waits_until_an_expired_copy_is_removed`, with the removal after the refusal and before it |
 | `mut-inline-under-a-stream`, `mut-inline-under-a-stream-counted` | `a_small_subscription_during_a_replay_comes_after_it`, of the stores |
 | `mut-parked-keeps-the-room` | `live_qos0_waits_for_the_copies`: the next page is asked while the lane is full |
+| `mut-start-lends-a-room-away` | `a_replay_that_starts_asks_for_no_second_room` |
+| `mut-sent-asks-no-turn`, `mut-expired-asks-no-turn`, `mut-clock-asks-no-turn`, `mut-refused-claim-asks-no-turn` | `a_shard_gives_the_room_however_the_last_copy_leaves` |
+| `mut-room-plans-nothing`, `mut-scan-asks-no-turn` | `a_long_replay_comes_whole_before_the_live_messages`, of the runtime |
+| `mut-attach-plans-nothing` | `a_page_due_while_the_client_is_away_is_asked_when_it_returns`, of the runtime |
+| `mut-news-wait-for-a-dead-suback` | `a_long_replay_goes_on_after_a_restart`, of the runtime |
 
 Two answers of the store are not here: a page of one copy refused for want of a
 receipt in the store, and a page that stores no copy without ending its stream.
@@ -443,6 +451,34 @@ wait for a removal relies on it. Were a SUBSCRIBE applied before the answer to a
 earlier UNSUBSCRIBE, the count of the replay that this one ended would pass to the
 next: a page of one copy would be asked, and refused, beside copies that have not
 expired, and the coordinator would wait for a removal that is not to come.
+
+## MLeaseOwnRead: a read the shard decides by itself
+
+A session that finds all the reads of its shard in use takes a place in a
+line. If a message of the coordinator has it read before its turn comes,
+the place stays, and gave it one more read later. By then its lease may be
+published, and nothing tells the coordinator, which goes on reserving
+identifiers on it. The read then finds a row whose committed claim is on
+its way to the shard: the subscriber acknowledges the delivery, the claim
+comes, and the row is inserted and sent again.
+
+`MLeaseOwnRead` takes the steps of `MInlineLease` as they are and adds two:
+the turn of a kept place, and its page. With `ReadsLeased` the place reads
+the session whatever its lease, as before the repair. Without it, no read
+starts while the lease is published (`Owner::shard_lease_published`). None
+is needed: the shard is caught up when it publishes the lease, and a stored
+row comes with a message, which withdraws it.
+
+| Configuration | Behaviour | Expected |
+| - | - | - |
+| `repaired-unknown` | the repair, unknown answers | every invariant holds |
+| `repaired-replay` | the repair, a replay, N = 1 | every invariant holds |
+| `released-duplicate` | before the repair | `NoDuplicate` violated |
+| `released-ids` | before the repair | `UniqueIds` violated: the claim found by the read is acknowledged, its identifier goes to the next claim, and the first claim comes |
+
+N = 2 elsewhere, enough for both counterexamples. One place is kept in a run. Under the repair the model lets the place wait
+until the lease is withdrawn, where the code drops it: the model has more
+behaviours than the code.
 
 ## Trace check
 

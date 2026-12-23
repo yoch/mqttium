@@ -470,16 +470,17 @@ pub(super) fn sweep(
         }
         // The retained value goes with the last copies.
         if message.retained {
-            let removed = conn
+            let client: i64 = conn
                 .prepare_cached(
                     "DELETE FROM retained WHERE publication=?1 \
-                     AND topic=(SELECT topic FROM publications WHERE id=?1)",
+                     AND topic=(SELECT topic FROM publications WHERE id=?1) \
+                     RETURNING length(producer_client_id)+coalesce(length(producer_owner),0)",
                 )?
-                .execute([id.to_be_bytes().as_slice()])?;
-            if removed != 1 {
-                return Err(Fault::Corrupt);
-            }
-            retained::release(conn, meta, id).map_err(guard_failure)?;
+                .query_row([id.to_be_bytes().as_slice()], |row| row.get(0))
+                .optional()?
+                .ok_or(Fault::Corrupt)?;
+            let client = u64::try_from(client).map_err(|_| Fault::Corrupt)?;
+            retained::release(conn, meta, id, client).map_err(guard_failure)?;
             result.retained_removed += 1;
         }
         if room == 0 {

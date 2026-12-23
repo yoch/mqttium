@@ -29,6 +29,7 @@ use crate::wake::Wake;
 
 #[cfg(all(loom, test))]
 mod activity_loom_tests;
+mod arrival;
 #[cfg(test)]
 mod half_close_tests;
 #[cfg(all(loom, test))]
@@ -36,13 +37,17 @@ mod loom_tests;
 pub(crate) mod reactor;
 mod tls;
 
+pub(crate) use arrival::{Listener as SecureListener, Places};
 use reactor::{Driven, Link, Reactors, Turn};
 
 pub const INPUT_SLOTS: usize = 32;
 pub const OUTPUT_SLOTS: usize = 256;
 pub const QOS0_OUTPUT_RESERVE: usize = 32;
 const _: () = assert!(mqttiumd_core::owner::QOS0_WINDOW + QOS0_OUTPUT_RESERVE == OUTPUT_SLOTS);
-pub const MAX_PACKET_BYTES: usize = 1_048_576 + 65_536;
+/// A PUBLISH with the longest payload and the longest topic, and what stands
+/// around them.
+pub const MAX_PACKET_BYTES: usize = 1_048_576 + 65_536 + 1_024;
+const _: () = assert!(crate::writer::MAX_PAYLOAD + crate::writer::MAX_TOPIC < MAX_PACKET_BYTES);
 // A correlated frame publishes one receipt, its end: queued writes, one active
 // write and eight more. This is a receipt bound; it grants no additional
 // outgoing-frame admission capacity.
@@ -73,6 +78,9 @@ const SEGMENTED_PAYLOAD_THRESHOLD: usize = 1_024;
 #[derive(Debug)]
 pub enum Incoming {
     Authenticated {
+        /// The instant the handshake began, from which the CONNECT is
+        /// waited for too.
+        since: Instant,
         elapsed: Duration,
     },
     Packet {
@@ -138,7 +146,8 @@ pub enum FrameBytes {
 
 impl FrameBytes {
     /// Lengthens the content to `len` with zeros, in the room reserved by
-    /// [`Self::try_with_capacity`]; a shorter or equal `len` changes nothing.
+    /// [`Self::try_with_capacity`] or [`Self::try_grow`]; a shorter or equal
+    /// `len` changes nothing.
     #[inline]
     pub fn zero_to(&mut self, len: usize) {
         match self {
@@ -189,6 +198,32 @@ impl FrameBytes {
             let mut vec = Vec::new();
             vec.try_reserve_exact(cap)?;
             Ok(Self::Heap(vec))
+        }
+    }
+
+    /// The bytes of content it holds without another allocation.
+    #[inline]
+    fn room(&self) -> usize {
+        match self {
+            Self::Inline { .. } => INLINE_FRAME_CAP,
+            Self::Heap(vec) => vec.capacity(),
+        }
+    }
+
+    /// Reserves room for `cap` bytes of content in all, no more, unless
+    /// there is as much already.
+    #[inline]
+    fn try_grow(&mut self, cap: usize) -> Result<(), std::collections::TryReserveError> {
+        match self {
+            Self::Inline { .. } if cap <= INLINE_FRAME_CAP => Ok(()),
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::new();
+                vec.try_reserve_exact(cap)?;
+                vec.extend_from_slice(&buf[..usize::from(*len)]);
+                *self = Self::Heap(vec);
+                Ok(())
+            }
+            Self::Heap(vec) => vec.try_reserve_exact(cap.saturating_sub(vec.len())),
         }
     }
 
@@ -1072,9 +1107,8 @@ pub(super) struct ConnCore {
     /// Boxed: a connection without shards pays a pointer, not the route.
     shard_route: OnceLock<Box<ShardIoRoute>>,
     pub(super) principal: Option<Box<OnceLock<Principal>>>,
-    /// A TLS transport whose handshake has not ended, whatever its
-    /// listener asks of the client's certificate.
-    pub(super) handshaking: AtomicBool,
+    /// How far a TLS transport has come towards its handshake.
+    stage: arrival::Stage,
     to_core: Mutex<ToCoreState>,
     outgoing: Mutex<OutgoingState>,
     #[cfg(test)]
@@ -1590,7 +1624,7 @@ impl ConnCore {
             shard_route_active: AtomicBool::new(false),
             shard_route: OnceLock::new(),
             principal: is_tls.then(|| Box::new(OnceLock::new())),
-            handshaking: AtomicBool::new(is_tls),
+            stage: arrival::Stage::new(is_tls),
             to_core: Mutex::new(ToCoreState {
                 incoming: VecDeque::new(),
                 written: VecDeque::new(),
@@ -3770,20 +3804,6 @@ struct Terminal {
     observed_ns: Option<u64>,
 }
 
-/// Whether a transport is still in its TLS handshake, whoever holds the
-/// transport and after it is gone.
-pub(crate) struct HandshakeWatch(Weak<ConnCore>);
-
-impl HandshakeWatch {
-    /// The handshake has neither succeeded nor ended with its transport's
-    /// task.
-    pub(crate) fn is_pending(&self) -> bool {
-        self.0.upgrade().is_some_and(|core| {
-            core.handshaking.load(Ordering::Acquire) && !core.link.is_finished()
-        })
-    }
-}
-
 /// The owner's handle on a connection's bounded lanes and transport lifecycle.
 /// In release builds this is a single 8-byte `Arc<ConnCore>`.
 pub struct Connection {
@@ -3940,6 +3960,7 @@ pub fn spawn_with_clock(stream: TcpStream, clock: Arc<BrokerClock>) -> io::Resul
 }
 
 /// The shared core of one connection and the socket settings both transports share.
+#[cfg(test)]
 fn open(
     stream: TcpStream,
     wake: Wake,
@@ -4101,75 +4122,28 @@ fn spawn_plain_on_pool(
     Ok(connection)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A connection a TLS listener accepted: it waits for its client, then for
+/// one of the places of `listener`, before it has a TLS state (`arrival`).
 pub(crate) fn spawn_tls(
     stream: TcpStream,
-    config: Arc<rustls::ServerConfig>,
-    policy: Option<Arc<Policy>>,
-    min_version: rustls::ProtocolVersion,
-    handshake_timeout: Duration,
-    partial_timeout: Duration,
-    clock: Arc<BrokerClock>,
+    listener: SecureListener,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
-    #[cfg(feature = "test-hooks")] trace: (crate::writer::Hooks, crate::events::Events),
 ) -> io::Result<Connection> {
-    let (core, connection) = open(stream, wake, ready, true)?;
-    let state = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
-    let mut task = tls::Task {
-        core: core.clone(),
-        state,
-        clock,
-        policy,
-        min_version,
-        stalled: None,
-        machine: tls::Machine::new()
-            .with_handshake_timeout(handshake_timeout)
-            .with_partial_timeout(partial_timeout),
-        #[cfg(feature = "test-hooks")]
-        trace,
-    };
-    task.state
-        .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
-    Reactors::shared()?.register(&core.link, Box::new(task));
-    Ok(connection)
+    spawn_tls_on(Reactors::shared()?, stream, listener, wake, ready)
 }
 
-/// `spawn_tls` on `pool` (tests): a test that stops the task in a hook
-/// stops a thread of a pool of its own, not one another test's
-/// connections share.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+/// `spawn_tls` on `pool`: a test that stops the task in a hook stops a thread
+/// of a pool of its own, not one another test's connections share.
 pub(crate) fn spawn_tls_on(
     pool: &Reactors,
     stream: TcpStream,
-    config: Arc<rustls::ServerConfig>,
-    policy: Option<Arc<Policy>>,
-    min_version: rustls::ProtocolVersion,
-    handshake_timeout: Duration,
-    partial_timeout: Duration,
-    clock: Arc<BrokerClock>,
+    listener: SecureListener,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
-    #[cfg(feature = "test-hooks")] trace: (crate::writer::Hooks, crate::events::Events),
 ) -> io::Result<Connection> {
     let (core, connection) = open_on(pool, stream, wake, ready, true)?;
-    let state = rustls::ServerConnection::new(config).map_err(io::Error::other)?;
-    let mut task = tls::Task {
-        core: core.clone(),
-        state,
-        clock,
-        policy,
-        min_version,
-        stalled: None,
-        machine: tls::Machine::new()
-            .with_handshake_timeout(handshake_timeout)
-            .with_partial_timeout(partial_timeout),
-        #[cfg(feature = "test-hooks")]
-        trace,
-    };
-    task.state
-        .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+    let task = arrival::Secure::Arriving(arrival::Arrival::new(core.clone(), listener));
     pool.register(&core.link, Box::new(task));
     Ok(connection)
 }
@@ -4374,16 +4348,6 @@ impl Connection {
     #[inline]
     pub fn is_tls(&self) -> bool {
         self.core.principal.is_some()
-    }
-
-    #[inline]
-    pub fn is_authenticating(&self) -> bool {
-        self.core.handshaking.load(Ordering::Acquire)
-    }
-
-    /// Its handshake, to be looked at without the connection.
-    pub(crate) fn handshake_watch(&self) -> HandshakeWatch {
-        HandshakeWatch(Arc::downgrade(&self.core))
     }
 
     #[inline]
@@ -5112,10 +5076,10 @@ fn is_shard_ack(item: &Incoming) -> bool {
 trait Source {
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str>;
 
-    /// Pulls bytes of a packet body that has `filled` of its `total` bytes,
-    /// reserved at `total`. `body.len()` is `filled` while no byte past it
-    /// has been zeroed, or `total`. This default zeroes the rest once and
-    /// reads into it.
+    /// Pulls bytes of a packet body that has `filled` of its `total` bytes.
+    /// `body.len()` is `filled`, or more when room was zeroed for a read
+    /// straight into the body, which is then used first. This default always
+    /// reads so.
     fn pull_body(
         &mut self,
         body: &mut FrameBytes,
@@ -5123,9 +5087,32 @@ trait Source {
         total: usize,
         partial: bool,
     ) -> Result<usize, &'static str> {
-        body.zero_to(total);
-        self.pull(&mut body[filled..total], partial)
+        if body.len() <= filled {
+            grow_body(body, filled, total)?;
+            body.zero_to(body.room().min(total));
+        }
+        self.pull(&mut body[filled..], partial)
     }
+}
+
+/// The room for a packet body of `total` bytes of which `arrived` have: as
+/// much again, never more than the packet. What a peer only announces takes
+/// no memory.
+#[inline]
+fn body_room(arrived: usize, total: usize) -> usize {
+    total.min((2 * arrived).max(64))
+}
+
+/// Gives `body` room for `arrived` bytes, and for more until they are its
+/// `total`: that of `body_room`, when what it has is full.
+#[inline]
+fn grow_body(body: &mut FrameBytes, arrived: usize, total: usize) -> Result<(), &'static str> {
+    let room = body.room();
+    if arrived < room || room >= total {
+        return Ok(());
+    }
+    body.try_grow(body_room(arrived, total))
+        .map_err(|_| "allocation_failed")
 }
 
 /// Unread partial-packet tail bytes stashed between reactor turns.
@@ -5326,7 +5313,9 @@ impl Source for ScratchSource<'_> {
     }
 
     /// Bytes already in the leftover or the scratch buffer are appended to
-    /// the body: only a read straight into the packet needs it zeroed.
+    /// the body: only a read straight into the packet needs room zeroed, and
+    /// there is one only once the packet has as many bytes as the scratch
+    /// buffer holds.
     fn pull_body(
         &mut self,
         body: &mut FrameBytes,
@@ -5335,43 +5324,53 @@ impl Source for ScratchSource<'_> {
         partial: bool,
     ) -> Result<usize, &'static str> {
         if body.len() == filled {
-            let want = total - filled;
-            let count = self.append_buffered(body, want);
+            let count = self.append_buffered(body, total)?;
             if count > 0 {
                 return Ok(count);
             }
-            // `pull` would read into the scratch buffer, not into the body.
-            if want < self.scratch.len() {
+            if filled.min(total - filled) < self.scratch.len() {
                 if self.refill_scratch(partial)? == 0 {
                     return Ok(0);
                 }
-                return Ok(self.append_buffered(body, want));
+                return self.append_buffered(body, total);
             }
         }
-        body.zero_to(total);
-        self.pull(&mut body[filled..total], partial)
+        if body.len() <= filled {
+            grow_body(body, filled, total)?;
+            body.zero_to(body.room().min(total));
+        }
+        self.pull(&mut body[filled..], partial)
     }
 }
 
 impl ScratchSource<'_> {
-    /// Appends up to `want` bytes of the leftover, or else of the scratch
-    /// buffer, to `body`; zero when neither holds any.
-    fn append_buffered(&mut self, body: &mut FrameBytes, want: usize) -> usize {
+    /// Appends to `body`, up to its `total` bytes, those of the leftover, or
+    /// else of the scratch buffer; zero when neither holds any.
+    fn append_buffered(
+        &mut self,
+        body: &mut FrameBytes,
+        total: usize,
+    ) -> Result<usize, &'static str> {
+        let want = total - body.len();
         if let Some(left) = self.leftover.as_mut()
             && left.start < left.bytes.len()
         {
             let count = want.min(left.bytes.len() - left.start);
+            let arrived = body.len() + count;
+            grow_body(body, arrived, total)?;
             body.extend_from_slice(&left.bytes[left.start..left.start + count]);
             left.start += count;
             if left.start == left.bytes.len() {
                 *self.leftover = None;
             }
-            return count;
+            return Ok(count);
         }
         let count = want.min(self.scratch_end - self.scratch_start);
+        let arrived = body.len() + count;
+        grow_body(body, arrived, total)?;
         body.extend_from_slice(&self.scratch[self.scratch_start..self.scratch_start + count]);
         self.scratch_start += count;
-        count
+        Ok(count)
     }
 }
 
@@ -5379,8 +5378,9 @@ struct PartialParse {
     prefix: [u8; 5],
     prefix_len: u8,
     header: Option<codec::Header>,
-    /// Reserved at the body's length once the header is read.
-    body: Option<FrameBytes>,
+    /// What has arrived of the body, with room for as much again at most
+    /// (`body_room`).
+    body: FrameBytes,
     offset: usize,
     since: Option<Instant>,
 }
@@ -5620,7 +5620,7 @@ impl Parser {
                         prefix,
                         prefix_len: 1,
                         header,
-                        body: None,
+                        body: FrameBytes::empty(),
                         offset: 0,
                         since: None,
                     }));
@@ -5659,12 +5659,7 @@ impl Parser {
             }
         }
         let header = state.header.expect("header checked");
-        let body = match &mut state.body {
-            Some(body) => body,
-            None => state.body.insert(
-                FrameBytes::try_with_capacity(header.remaining).map_err(|_| "allocation_failed")?,
-            ),
-        };
+        let body = &mut state.body;
         while state.offset < header.remaining {
             let count = source.pull_body(body, state.offset, header.remaining, true)?;
             if count == 0 {
@@ -5684,7 +5679,7 @@ impl Parser {
         let observed = *observed.get_or_insert_with(|| clock.now());
         Ok(Some(Incoming::Packet {
             first: header.first,
-            body: finished.body.unwrap_or_default(),
+            body: finished.body,
             observed,
         }))
     }
@@ -7054,6 +7049,7 @@ mod tests {
         let (effect, key) = correlation(1).unwrap();
         let mut stalled = Some(Box::new(StalledState {
             held: VecDeque::from([Incoming::Authenticated {
+                since: Instant::now(),
                 elapsed: Duration::ZERO,
             }]),
             ..StalledState::default()
@@ -7158,6 +7154,7 @@ mod tests {
         let core = &connection.core;
         let mut initial: Vec<_> = (0..INPUT_SLOTS)
             .map(|_| Incoming::Authenticated {
+                since: Instant::now(),
                 elapsed: Duration::ZERO,
             })
             .collect();
@@ -10219,6 +10216,102 @@ mod tests {
         }
     }
 
+    /// A packet that arrives one byte at a time does not move at each of
+    /// them: its room grows when it is full, to twice what has arrived.
+    #[test]
+    fn the_room_of_a_packet_grows_only_when_it_is_full() {
+        const TOTAL: usize = 100_000;
+        let mut body = FrameBytes::empty();
+        let mut growths = 0;
+        for arrived in 1..=TOTAL {
+            let before = body.room();
+            grow_body(&mut body, arrived, TOTAL).unwrap();
+            growths += usize::from(body.room() != before);
+            body.extend_from_slice(&[7]);
+            assert!((arrived..=(2 * arrived).max(64)).contains(&body.room()));
+        }
+        // 64 bytes, 128, and so on to 65,536, then its own length.
+        assert_eq!((growths, body.room()), (12, TOTAL));
+    }
+
+    /// The bytes of a PUBLISH whose body has `total` bytes, each its
+    /// position, and the lengths of the pieces it is sent in: a header and
+    /// ten bytes, one byte, a few, more than the scratch buffer, the rest.
+    pub(super) fn in_pieces(total: usize) -> (Vec<u8>, Vec<usize>) {
+        let mut bytes = vec![0x30];
+        let mut rest = total;
+        while rest > 0 {
+            let low = (rest % 128) as u8;
+            rest /= 128;
+            bytes.push(if rest > 0 { low | 0x80 } else { low });
+        }
+        let mut pieces = vec![bytes.len() + 10, 1, 700, 40_000, 1, 100_000];
+        bytes.extend((0..total).map(|at| (at % 251) as u8));
+        pieces.push(bytes.len() - pieces.iter().sum::<usize>());
+        (bytes, pieces)
+    }
+
+    /// Whether the `sent` bytes of a body in progress in `parser` have
+    /// arrived, whose room is then twice what has arrived at most.
+    pub(super) fn arrived(parser: &Parser, sent: usize) -> bool {
+        let Some(partial) = &parser.partial else {
+            return false;
+        };
+        let room = match &partial.body {
+            FrameBytes::Inline { .. } => 0,
+            FrameBytes::Heap(bytes) => bytes.capacity(),
+        };
+        assert!(
+            room <= (2 * partial.offset).max(64),
+            "{room} bytes held, {} arrived",
+            partial.offset
+        );
+        partial.offset == sent
+    }
+
+    /// The only packet of `connection` has the body `expected`, in as much
+    /// room.
+    pub(super) fn whole(connection: &Connection, expected: &[u8]) {
+        match connection.incoming.recv_timeout(Duration::ZERO).unwrap() {
+            Incoming::Packet {
+                body: FrameBytes::Heap(body),
+                ..
+            } => {
+                assert!(body == expected, "the body differs");
+                assert_eq!(body.capacity(), expected.len());
+            }
+            other => panic!("no long packet: {other:?}"),
+        }
+    }
+
+    /// A packet announced long takes the memory of what has arrived of it,
+    /// twice at most, not of what its header announces; whole, it has the
+    /// room of its bytes and no more.
+    #[test]
+    fn a_packet_announced_long_holds_what_has_arrived() {
+        const TOTAL: usize = 1 << 20;
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        let (bytes, pieces) = in_pieces(TOTAL);
+        let header = bytes.len() - TOTAL;
+        let mut sent = 0;
+        for piece in pieces {
+            let part = &bytes[sent..sent + piece];
+            sent += piece;
+            thread::scope(|scope| {
+                scope.spawn(|| peer.write_all(part).unwrap());
+                let end = Instant::now() + Duration::from_secs(20);
+                while !arrived(&task.parser, sent - header) && connection.queued_incoming() == 0 {
+                    assert!(Instant::now() < end, "{sent} bytes sent, not read");
+                    task.readable(false);
+                    task.turn(&mut scratch).unwrap();
+                }
+            });
+        }
+        whole(&connection, &bytes[header..]);
+    }
+
     /// Defect D7: draining a saturated outgoing socket must wake the routed
     /// delivery shard directly so held effects do not wait for a 1 ms timer.
     #[test]
@@ -11034,7 +11127,7 @@ mod tests {
 
             wait_task_rests(&conn1, "subtest A conn1 initial");
             wait_task_rests(&conn2, "subtest A conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
@@ -11055,7 +11148,7 @@ mod tests {
                 .unwrap();
             drop(peer2);
             wait_gate_deferred(&gate, 2, "subtest A conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -11148,7 +11241,7 @@ mod tests {
 
             wait_task_rests(&conn1, "subtest B conn1 initial");
             wait_task_rests(&conn2, "subtest B conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
@@ -11166,7 +11259,7 @@ mod tests {
             armed.store(true, Ordering::SeqCst);
             conn2.core.link.notify();
             wait_gate_deferred(&gate, 2, "subtest B conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -11700,7 +11793,7 @@ mod tests {
 
         wait_task_rests(&conn1, "slow-turn conn1 initial");
         wait_task_rests(&conn2, "slow-turn conn2 initial");
-        assert_eq!(pool.blocked_bound_for_test(0), None);
+        assert_eq!(pool.settled_bound_for_test(0), None);
         let mut drained = Vec::new();
         ready.drain_into(&mut drained);
         let _ = conn1.take_activity();
@@ -11712,7 +11805,7 @@ mod tests {
         armed.store(true, Ordering::SeqCst);
         core2.link.notify();
         wait_gate_deferred(&gate, 2, "slow-turn conn2 deferred second");
-        assert_eq!(pool.blocked_bound_for_test(0), None);
+        assert_eq!(pool.settled_bound_for_test(0), None);
 
         {
             let _hold = pool.hold();
@@ -11803,7 +11896,7 @@ mod tests {
             reactor::ungate_new_links_for_test(&gate);
             wait_task_rests(&conn1, "interrupted conn1 initial");
             wait_task_rests(&conn2, "interrupted conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
             let _ = conn1.take_activity();
@@ -11820,7 +11913,7 @@ mod tests {
             wait_gate_deferred(&gate, 1, "interrupted conn1 deferred");
             peer2.write_all(&[0xc0, 0]).unwrap();
             wait_gate_deferred(&gate, 2, "interrupted conn2 deferred");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();
@@ -12111,7 +12204,7 @@ mod tests {
 
             wait_task_rests(&conn1, "custom-clock conn1 initial");
             wait_task_rests(&conn2, "custom-clock conn2 initial");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
             let mut drained = Vec::new();
             ready.drain_into(&mut drained);
             let _ = conn1.take_activity();
@@ -12124,7 +12217,7 @@ mod tests {
             armed.store(true, Ordering::SeqCst);
             peer2.write_all(&[0xc0, 0]).unwrap();
             wait_gate_deferred(&gate, 2, "custom-clock conn2 deferred second");
-            assert_eq!(pool.blocked_bound_for_test(0), None);
+            assert_eq!(pool.settled_bound_for_test(0), None);
 
             {
                 let _hold = pool.hold();

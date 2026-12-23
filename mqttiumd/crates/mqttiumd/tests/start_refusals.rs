@@ -232,7 +232,8 @@ impl Drop for Broker {
 /// limit that has room for it.
 #[test]
 fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
-    const HELD: usize = 2 * (900_000 + 1 + 1_024);
+    // Each has its payload, its topic, the ClientID of its publisher and 1,024.
+    const HELD: usize = 2 * (900_000 + 1 + 1 + 1_024);
     for mode in ["durable", "log", "volatile"] {
         let dir = temp_dir(&format!("limit-{mode}"));
         let db = dir.join("store.sqlite");
@@ -257,6 +258,7 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
                 "limit": "stored_bytes",
                 "held": HELD.to_string(),
                 "allowed": "1048576",
+                "setting": "mqttiumd_stored_messages_limit",
             }),
             "{mode}"
         );
@@ -265,6 +267,101 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
         let mut broker = Broker::start(&limited(&db, mode, "3700K"));
         assert_eq!(broker.retained(2), [900_000, 900_000], "{mode}");
         broker.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A count of a later run below what a store holds: the refusal names the
+/// directive to raise, the store as it was opens again, and a limit it is
+/// within lets it open too.
+#[test]
+fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
+    for mode in ["durable", "log", "volatile"] {
+        let dir = temp_dir(&format!("count-{mode}"));
+        let db = dir.join("store.sqlite");
+        let conf = dir.join("mosquitto.conf");
+        let under = |line: &str| {
+            std::fs::write(&conf, format!("allow_anonymous true\n{line}\n")).unwrap();
+            let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
+            args.extend(limited(&db, mode, "4M"));
+            args
+        };
+        let mut broker = Broker::start(&under(""));
+        for topic in b'a'..=b'c' {
+            broker.retain(topic, 1);
+        }
+        broker.stop();
+
+        let args = under("mqttiumd_max_retained_messages 2");
+        let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(code, 2, "{mode}: {stderr}");
+        assert!(
+            stderr.contains("mqttiumd_max_retained_messages"),
+            "{mode}: {stderr}"
+        );
+        assert_eq!(
+            details(&db, "startup_or_runtime_refused"),
+            serde_json::json!({
+                "code": "store_over_limit",
+                "limit": "max_retained_topics",
+                "held": "3",
+                "allowed": "2",
+                "setting": "mqttiumd_max_retained_messages",
+            }),
+            "{mode}"
+        );
+
+        for line in ["mqttiumd_max_retained_messages 3", ""] {
+            let mut broker = Broker::start(&under(line));
+            assert_eq!(broker.retained(3), [1, 1, 1], "{mode}: {line}");
+            broker.stop();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Places the system does not give refuse the start: the record names the
+/// limit, how many places it has, their size and the setting to lower, for the
+/// coordinator as for a delivery shard, whose own come after.
+#[test]
+#[cfg(target_os = "linux")]
+fn places_that_cannot_be_reserved_are_named() {
+    for (messages, shards, code) in [
+        ("100000000", "0", "owner_creation"),
+        ("10000000", "2", "shard_owner_creation"),
+    ] {
+        let dir = temp_dir(&format!("places-{shards}"));
+        let db = dir.join("store.sqlite");
+        let conf = dir.join("mosquitto.conf");
+        std::fs::write(
+            &conf,
+            format!("allow_anonymous true\nmqttiumd_max_stored_messages {messages}\n"),
+        )
+        .unwrap();
+        // 5 GiB of address space: the places of 10,000,000 messages take more
+        // than half of it.
+        let output = Command::new("sh")
+            .args(["-c", "ulimit -v 5242880 && exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["-c", conf.to_str().unwrap(), "--delivery-shards", shards])
+            .args(limited(&db, "volatile", "64M"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        let refused = details(&db, "startup_or_runtime_refused");
+        assert_eq!(refused["code"], code, "{refused}");
+        assert_eq!(refused["limit"], "max_deliveries", "{refused}");
+        assert_eq!(refused["places"], messages, "{refused}");
+        assert_eq!(
+            refused["setting"], "mqttiumd_max_stored_messages",
+            "{refused}"
+        );
+        let bytes: u64 = refused["bytes"].as_str().unwrap().parse().unwrap();
+        assert!(
+            bytes / messages.parse::<u64>().unwrap() > 270,
+            "the size of the places: {refused}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

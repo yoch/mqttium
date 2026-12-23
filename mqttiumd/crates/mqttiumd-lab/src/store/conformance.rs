@@ -39,7 +39,7 @@ use mqttiumd_contract::wide::{
 use super::durable::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, Decision, DurableState,
     DurableStore, Limits, MAX_CLIENT_ID_BYTES, MESSAGE_BYTES, ObligationPhase, ReadBudget,
-    ReadError, ReceiptLimit, RecoveryRefused, Resolved, Shares, UnknownCause,
+    ReadError, ReceiptLimit, RecoveryRefused, Resolved, RetainedRecord, Shares, UnknownCause,
 };
 
 /// The incarnation every check creates its data set with.
@@ -1067,17 +1067,26 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
 /// Every account equals what the state holds: a receipt slot per receipt
 /// and per fence, an exchange slot per inbound marker or outgoing claim, a
 /// reference per obligation and retained value, the payloads kept and their
-/// bytes, the Wills and the retained messages and theirs. Returns the first
+/// bytes, the Wills and the retained messages and theirs, with the ClientID
+/// and the user that each of the last two keeps. Returns the first
 /// account that differs.
 pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static str> {
     let count = |n: usize| u64::try_from(n).expect("a count fits u64");
+    let producer = |retained: &RetainedRecord| {
+        let owner = retained.producer_owner.as_ref().map_or(0, Vec::len);
+        count(retained.producer_client_id.len() + owner)
+    };
     let held = Accounts {
         payloads: count(state.payloads.len()),
         wills: count(state.wills.len()),
         will_bytes: state
             .wills
             .values()
-            .map(|will| count(will.spec.payload.len() + will.spec.topic.len()))
+            .map(|will| {
+                let owner = will.owner.as_ref().map_or(0, SharedBytes::len);
+                let client = will.client_id.len() + owner;
+                count(will.spec.payload.len() + will.spec.topic.len() + client)
+            })
             .sum(),
         retained: count(state.retained.len()),
         retained_bytes: state
@@ -1090,7 +1099,8 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
                     some.encode_canonical(&mut properties).expect("well formed");
                 }
                 let payload = &state.payloads[&publication.payload];
-                count(payload.bytes.len() + publication.topic.len() + properties.len())
+                let content = payload.bytes.len() + publication.topic.len() + properties.len();
+                count(content) + producer(retained)
             })
             .sum(),
         payload_bytes: PayloadBytes::new(
@@ -1110,6 +1120,7 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
                 }
                 count(publication.topic.len() + properties.len())
             })
+            .chain(state.retained.values().map(producer))
             .chain(
                 state
                     .replay_streams
@@ -4171,6 +4182,37 @@ pub fn collection_at_full_quota_preserves_business_and_startup_collapses_origins
     assert!(world.store.apply(&world.release(515, 7, 1)).committed_now());
     world.epoch = open(&mut world.store);
     let before = world.store.snapshot().unwrap();
+    // A page of the present run reads and removes nothing an earlier run
+    // left: the bytes it reads are those of one run.
+    let present = ReceiptOrigin::of(operation_id(world.epoch, 1));
+    assert!(
+        world
+            .store
+            .resolve_and_fence(operation_id(world.epoch, 1))
+            .fenced_now
+    );
+    for (through, removed) in [(0, 0), (1, 1)] {
+        let closure = ReceiptClosure {
+            through: OperationSeq::new(through),
+            ..ReceiptClosure::empty(present)
+        };
+        assert_eq!(
+            world.store.collect_receipts(ReceiptCollection {
+                closure,
+                limit: 128
+            }),
+            Ok(ReceiptCollectionReply::Applied {
+                closure,
+                removed,
+                retained: before.accounts.receipt_slots.get() + 1 - u64::from(removed),
+                more: false
+            })
+        );
+    }
+    assert_eq!(
+        world.store.snapshot().unwrap().operations,
+        before.operations
+    );
     let mut passes = 0;
     loop {
         passes += 1;
@@ -4203,14 +4245,14 @@ pub fn collection_at_full_quota_preserves_business_and_startup_collapses_origins
         assert!(passes < 40, "bounded physical progress");
     }
     let collected = world.store.snapshot().unwrap();
-    assert!(collected.receipt_frontiers.is_empty());
+    assert!(collected.receipt_frontiers.keys().eq([&present]));
     assert_eq!(collected.accounts.receipt_slots.get(), 0);
     assert_eq!(collected.collected_through, old_epoch);
     assert_eq!(
         world.store.established(operation_id(old_epoch, 514)),
         Ok(Some(StoreOutcome::RetiredOutcomeUnavailable))
     );
-    assert!(world.store.apply(&world.release(1, 8, 2)).committed_now());
+    assert!(world.store.apply(&world.release(2, 8, 2)).committed_now());
 }
 
 /// The largest legal product subscription recipes still fit a full 128-step

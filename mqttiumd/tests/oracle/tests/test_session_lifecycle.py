@@ -68,13 +68,15 @@ class SessionRecipes(unittest.TestCase):
     def test_policy_booleans_client_bytes_and_reason_are_closed_and_bounded(self):
         prefix = b"MQDR\x00\x01\x08" + scoped(8)
         invalid = [opened(expiry=2), opened(client=b""), opened(client=b"a\x00b"),
-                   opened(client=b"\xff"), opened(client=b"x" * 1025),
+                   opened(client=b"\xff"),
                    prefix + b"\x00\x02\x00\x00\x00\x01x",
                    prefix + b"\x00\x00\x00\x02\x00\x01x",
                    prefix + b"\x01" + guard() + b"\x05"]
         for value in invalid:
             with self.subTest(data=value[:48].hex()), self.assertRaises(recipe.RecipeError):
                 recipe.decode(value)
+        longest = b"x" * 65535
+        self.assertEqual(recipe.decode(opened(client=longest)).client_id, longest)
 
 
 class SessionFormats(unittest.TestCase):
@@ -262,7 +264,7 @@ class SessionShutdownObservations(unittest.TestCase):
         valid = self.event("session_shutdown_completed", persistent_sessions=128, owner_bindings=0)
         self.assertEqual(self.contracts.check_value(valid), [])
         for invalid in (self.event("session_shutdown_completed", persistent_sessions=128),
-                        self.event("session_shutdown_completed", persistent_sessions=129, owner_bindings=0),
+                        self.event("session_shutdown_completed", persistent_sessions=2**32, owner_bindings=0),
                         self.event("session_shutdown_completed", persistent_sessions=0, owner_bindings=1),
                         self.event("session_shutdown_completed", persistent_sessions=0, owner_bindings=0,
                                    client_id="historical-client")):
@@ -278,8 +280,8 @@ class SessionShutdownObservations(unittest.TestCase):
     def test_uncertain_shutdown_keeps_exact_phase_operation_and_finite_counts(self):
         valid = self.incomplete()
         self.assertEqual(self.contracts.check_value(valid), [])
-        for key, changed in (("phase", "Recovery"), ("retired_flights", 257),
-                             ("in_flight", 18), ("closing_inputs", 8193)):
+        for key, changed in (("phase", "Recovery"), ("retired_flights", 2**32),
+                             ("in_flight", 2**32), ("closing_inputs", 2**32)):
             invalid = copy.deepcopy(valid)
             invalid["details"][key] = changed
             with self.subTest(key=key):

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use mqttiumd_contract::session::SessionExpiry;
 
+use crate::capacities::{Capacities, Written};
 use crate::stored_memory::StoredMessagesLimit;
 
 /// Mosquitto's default `max_queued_messages`.
@@ -12,12 +13,18 @@ pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
 /// Mosquitto's default `max_inflight_messages`: the outgoing window of an
 /// MQTT 3.1.1 client.
 pub const DEFAULT_INFLIGHT_311: u16 = 20;
+/// The longest ClientID without `mqttiumd_max_client_id_bytes`.
+pub const DEFAULT_CLIENT_ID_BYTES: u16 = 1_024;
+/// The longest topic name and filter without `mqttiumd_max_topic_bytes`.
+pub const DEFAULT_TOPIC_BYTES: u16 = 1_024;
 /// The outgoing window the broker allows any connection (a v5 client's
 /// Receive Maximum above it is reduced to it).
 pub const MAX_OUTGOING_WINDOW: u16 = mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    /// What the run holds at most, as far as the configuration writes it.
+    pub capacities: Written,
     /// `max_inflight_messages`: the outgoing window of an MQTT 3.1.1
     /// client (`0` in the file: the broker's own maximum). A v5 client's
     /// own Receive Maximum is its outgoing window, as in Mosquitto.
@@ -57,8 +64,8 @@ pub struct Settings {
     pub stored_messages_limit: Option<StoredMessagesLimit>,
     /// The time bounds of the run (`mqttiumd_*_timeout`).
     pub bounds: Bounds,
-    /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once;
-    /// the next transports wait in the listener's backlog.
+    /// `mqttiumd_tls_max_handshakes`: TLS handshakes in progress at once on
+    /// each TLS listener; the next clients wait, accepted, for a place.
     pub tls_max_handshakes: usize,
     /// `mqttiumd_tls_chain_certificates` and
     /// `mqttiumd_tls_certificate_bytes`: the bounds of a client's chain.
@@ -66,6 +73,13 @@ pub struct Settings {
     /// `mqttiumd_auth_per_source`: password checks one source address has
     /// in the pool at once; its next CONNECTs wait.
     pub auth_per_source: u8,
+    /// `mqttiumd_max_client_id_bytes`: the longest ClientID of a CONNECT. A
+    /// session stored under a longer one stays as it is.
+    pub max_client_id_bytes: u16,
+    /// `mqttiumd_max_topic_bytes`: the longest topic name of a PUBLISH and of
+    /// a Will, and the longest filter of a SUBSCRIBE. What is stored with a
+    /// longer one stays as it is.
+    pub max_topic_bytes: u16,
     /// `persistent_client_expiration`: the longest a session outlives its
     /// connection, in seconds; `None`: as the client asked.
     pub persistent_client_expiration: Option<u32>,
@@ -97,6 +111,7 @@ impl Eq for StartupWarnings {}
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            capacities: Written::default(),
             inflight_311: DEFAULT_INFLIGHT_311,
             max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
             message_size_limit: None,
@@ -113,6 +128,8 @@ impl Default for Settings {
             tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
             client_chain: crate::security::ClientChain::DEFAULT,
             auth_per_source: crate::auth::pool::PER_SOURCE,
+            max_client_id_bytes: DEFAULT_CLIENT_ID_BYTES,
+            max_topic_bytes: DEFAULT_TOPIC_BYTES,
             persistent_client_expiration: None,
             max_keepalive: 0,
             log_dest_none: false,
@@ -140,7 +157,8 @@ pub struct Bounds {
     /// How long a packet may wait for a credit while the broker returns
     /// none before its connection is closed with `input_capacity`.
     pub credit: Duration,
-    /// The time a TLS handshake may take.
+    /// The time a TLS client may take to send its first record, then its
+    /// handshake to end.
     pub tls_handshake: Duration,
     /// The time a peer may take to finish a packet it started, once no
     /// more of its bytes are there to read.
@@ -170,14 +188,14 @@ impl Default for Bounds {
 impl Bounds {
     /// The refusal of a TLS handshake timeout not shorter than the CONNECT
     /// timeout on a broker with a TLS listener (`any_tls`), or `None`: the
-    /// CONNECT deadline counts from the accept, the TLS handshake included,
-    /// so it would close a handshake before the handshake's own timeout.
+    /// CONNECT deadline counts from the start of the handshake too, so it
+    /// would close a handshake before the handshake's own timeout.
     /// `check-config` and the start call it.
     #[must_use]
     pub fn tls_handshake_refusal(&self, any_tls: bool) -> Option<String> {
         (any_tls && self.tls_handshake >= self.connect).then(|| {
             format!(
-                "mqttiumd_tls_handshake_timeout {} s must be shorter than mqttiumd_connect_timeout {} s on a broker with a TLS listener: the CONNECT deadline counts from the accept, the TLS handshake included",
+                "mqttiumd_tls_handshake_timeout {} s must be shorter than mqttiumd_connect_timeout {} s on a broker with a TLS listener: the CONNECT deadline counts from the start of the TLS handshake",
                 self.tls_handshake.as_secs(),
                 self.connect.as_secs()
             )
@@ -185,9 +203,9 @@ impl Bounds {
     }
 }
 
-/// A native setting (`mqttiumd_*`) that opens a value this version fixed
-/// before: its default is that value, and a value outside its bounds
-/// refuses the configuration.
+/// A setting that opens a value this version fixed before (`mqttiumd_*`, or
+/// the directive of Mosquitto that means it): its default is that value, and
+/// a value outside its bounds refuses the configuration.
 pub struct Native {
     pub directive: &'static str,
     pub min: u64,
@@ -278,7 +296,7 @@ pub const NATIVE: &[Native] = &[
         min: 1,
         max: 30,
         unit: "seconds",
-        bounds: "time a TLS handshake may take before `tls_handshake_deadline` closes it",
+        bounds: "time a TLS client may take to send its first record, then its handshake to end, before `tls_handshake_deadline` closes it",
         set: |settings, value| settings.bounds.tls_handshake = Duration::from_secs(value),
         get: |settings| settings.bounds.tls_handshake.as_secs(),
     },
@@ -287,7 +305,7 @@ pub const NATIVE: &[Native] = &[
         min: 8,
         max: 1_024,
         unit: "handshakes",
-        bounds: "TLS handshakes in progress at once (the next connections wait in the listener's backlog)",
+        bounds: "TLS handshakes in progress at once (the next clients wait for a place)",
         set: |settings, value| {
             settings.tls_max_handshakes = usize::try_from(value).unwrap_or(usize::MAX);
         },
@@ -326,7 +344,124 @@ pub const NATIVE: &[Native] = &[
         },
         get: |settings| settings.auth_per_source.into(),
     },
+    Native {
+        directive: "mqttiumd_max_client_id_bytes",
+        // Every server accepts 23 (MQTT-3.1.3-5).
+        min: 23,
+        max: mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES as u64,
+        unit: "bytes",
+        bounds: "length of the ClientID of a CONNECT (a longer one is refused, its stored session kept)",
+        set: |settings, value| {
+            settings.max_client_id_bytes = u16::try_from(value).unwrap_or(u16::MAX);
+        },
+        get: |settings| settings.max_client_id_bytes.into(),
+    },
+    Native {
+        directive: "mqttiumd_max_topic_bytes",
+        min: 1,
+        max: mqttiumd_contract::topic::MAX_TOPIC_BYTES as u64,
+        unit: "bytes",
+        bounds: "length of the topic of a PUBLISH and of a Will, and of a filter of a SUBSCRIBE (a longer one is refused, a stored one kept)",
+        set: |settings, value| {
+            settings.max_topic_bytes = u16::try_from(value).unwrap_or(u16::MAX);
+        },
+        get: |settings| settings.max_topic_bytes.into(),
+    },
+    Native {
+        directive: "global_max_clients",
+        min: 1,
+        max: Capacities::MOST_SESSIONS as u64,
+        unit: "sessions",
+        bounds: "sessions, connected or stored (the next CONNECT that needs one is refused)",
+        set: |settings, value| settings.capacities.sessions = Some(count(value)),
+        get: |settings| written(settings.capacities.sessions, Capacities::DEFAULT.sessions),
+    },
+    Native {
+        directive: "mqttiumd_max_subscriptions",
+        min: 1,
+        max: Capacities::MOST_SUBSCRIPTIONS as u64,
+        unit: "subscriptions",
+        bounds: "subscriptions of all the clients (the next SUBSCRIBE is refused)",
+        set: |settings, value| settings.capacities.subscriptions = Some(count(value)),
+        get: |settings| {
+            written(
+                settings.capacities.subscriptions,
+                Capacities::DEFAULT.subscriptions,
+            )
+        },
+    },
+    Native {
+        directive: "mqttiumd_max_subscriptions_per_client",
+        min: 1,
+        max: Capacities::MOST_SUBSCRIPTIONS as u64,
+        unit: "subscriptions",
+        bounds: "subscriptions of one client (its next SUBSCRIBE is refused)",
+        set: |settings, value| settings.capacities.subscriptions_per_client = Some(count(value)),
+        get: |settings| {
+            written(
+                settings.capacities.subscriptions_per_client,
+                Capacities::DEFAULT.subscriptions_per_client,
+            )
+        },
+    },
+    Native {
+        directive: "mqttiumd_max_stored_messages",
+        min: 8,
+        max: Capacities::MOST_STORED_MESSAGES as u64,
+        unit: "messages",
+        bounds: "stored messages, one for each receiver of a message, for each retained message and for each Will; an eighth is for the Wills",
+        set: |settings, value| settings.capacities.stored_messages = Some(count(value)),
+        get: |settings| {
+            written(
+                settings.capacities.stored_messages,
+                Capacities::DEFAULT.stored_messages,
+            )
+        },
+    },
+    Native {
+        directive: "mqttiumd_max_retained_messages",
+        min: 1,
+        max: Capacities::MOST_RETAINED_MESSAGES as u64,
+        unit: "messages",
+        bounds: "retained messages",
+        set: |settings, value| settings.capacities.retained_messages = Some(count(value)),
+        get: |settings| {
+            written(
+                settings.capacities.retained_messages,
+                Capacities::DEFAULT.retained_messages,
+            )
+        },
+    },
+    Native {
+        directive: "mqttiumd_max_wills",
+        min: 1,
+        max: Capacities::MOST_WILLS as u64,
+        unit: "Wills",
+        bounds: "Wills, those of connected clients included (the next CONNECT with a Will is refused)",
+        set: |settings, value| settings.capacities.wills = Some(count(value)),
+        get: |settings| written(settings.capacities.wills, Capacities::DEFAULT.wills),
+    },
+    Native {
+        directive: "mqttiumd_max_receivers",
+        min: 1,
+        max: Capacities::MOST_RECEIVERS as u64,
+        unit: "receivers",
+        bounds: "receivers of one message, and subscribers of one filter",
+        set: |settings, value| settings.capacities.receivers = Some(count(value)),
+        get: |settings| written(settings.capacities.receivers, Capacities::DEFAULT.receivers),
+    },
 ];
+
+/// What a configuration writes of a capacity, or its default: a reload names
+/// the directive that changed, not the defaults that follow it.
+fn written(value: Option<u32>, default: u32) -> u64 {
+    value.unwrap_or(default).into()
+}
+
+/// A capacity read within its bounds, all below 2^32.
+fn count(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
 
 /// The native setting named `directive`, if any.
 #[must_use]
@@ -339,6 +474,7 @@ impl Settings {
     #[must_use]
     pub fn applied(&self) -> Applied {
         Applied {
+            capacities: self.capacities.capacities(),
             inflight_311: self.inflight_311,
             max_queued_messages: self.max_queued_messages,
             message_size_limit: self.message_size_limit,
@@ -348,6 +484,8 @@ impl Settings {
             tls_max_handshakes: self.tls_max_handshakes,
             client_chain: self.client_chain,
             auth_per_source: self.auth_per_source,
+            max_client_id_bytes: self.max_client_id_bytes,
+            max_topic_bytes: self.max_topic_bytes,
             persistent_client_expiration: self.persistent_client_expiration,
             max_keepalive: self.max_keepalive,
         }
@@ -477,6 +615,8 @@ pub enum KeepAlive {
 /// `Limits`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Applied {
+    /// What the run holds at most.
+    pub capacities: Capacities,
     pub inflight_311: u16,
     pub max_queued_messages: u32,
     pub message_size_limit: Option<u32>,
@@ -488,6 +628,8 @@ pub struct Applied {
     pub tls_max_handshakes: usize,
     pub client_chain: crate::security::ClientChain,
     pub auth_per_source: u8,
+    pub max_client_id_bytes: u16,
+    pub max_topic_bytes: u16,
     pub persistent_client_expiration: Option<u32>,
     pub max_keepalive: u16,
 }
@@ -495,6 +637,7 @@ pub struct Applied {
 impl Applied {
     /// Mosquitto's defaults.
     pub const DEFAULT: Self = Self {
+        capacities: Capacities::DEFAULT,
         inflight_311: DEFAULT_INFLIGHT_311,
         max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
         message_size_limit: None,
@@ -504,6 +647,8 @@ impl Applied {
         tls_max_handshakes: crate::security::MAX_UNAUTHENTICATED,
         client_chain: crate::security::ClientChain::DEFAULT,
         auth_per_source: crate::auth::pool::PER_SOURCE,
+        max_client_id_bytes: DEFAULT_CLIENT_ID_BYTES,
+        max_topic_bytes: DEFAULT_TOPIC_BYTES,
         persistent_client_expiration: None,
         max_keepalive: 0,
     };
@@ -592,6 +737,11 @@ mod tests {
         (report, parsed.map(|parsed| parsed.settings))
     }
 
+    /// The largest values of the settings that bound others: each of those
+    /// may then have its own largest value.
+    const ROOM: &str =
+        "mqttiumd_max_subscriptions 10000000\nmqttiumd_max_stored_messages 100000000\n";
+
     /// Every native setting defaults within its bounds, and a value outside
     /// them refuses the configuration with a reason naming the setting and
     /// the bounds.
@@ -608,7 +758,7 @@ mod tests {
             );
             for value in [native.min, native.max] {
                 let (report, settings) =
-                    configured(&dir, &format!("{} {value}\n", native.directive));
+                    configured(&dir, &format!("{ROOM}{} {value}\n", native.directive));
                 assert!(report.ok, "{}: {:?}", native.directive, report.errors);
                 assert_eq!((native.get)(&settings.unwrap()), value);
             }
@@ -743,14 +893,14 @@ mod tests {
             .unwrap();
             crate::config::check_file(&conf).unwrap().1.unwrap()
         };
-        let old = parsed("");
+        let old = parsed(ROOM);
         for native in NATIVE {
-            let value = if (native.get)(&Settings::default()) == native.max {
+            let value = if (native.get)(&old.settings) == native.max {
                 native.min
             } else {
                 native.max
             };
-            let new = parsed(&format!("{} {value}\n", native.directive));
+            let new = parsed(&format!("{ROOM}{} {value}\n", native.directive));
             assert_eq!(
                 crate::runtime::reload::restart_required(&old, &new),
                 vec![native.directive]

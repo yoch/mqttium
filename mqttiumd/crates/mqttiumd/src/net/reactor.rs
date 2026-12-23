@@ -126,6 +126,8 @@ pub(crate) trait Driven: Send {
     /// already queued with no later edge, so `must_drain` disables short-read
     /// rest for the rest of that connection.
     fn readable(&mut self, _must_drain: bool) {}
+    /// Called after `readable` when the peer ended its side.
+    fn read_closed(&mut self) {}
     /// Whether one turn of this task is a short, bounded plain-socket step
     /// with a non-blocking system clock that may run under the reactor pass's
     /// coordinator-wake hold. Tasks whose turns can perform heavier work (such
@@ -448,6 +450,9 @@ struct Shared {
     /// no wake-up): the timed wake-ups of the thread.
     #[cfg(test)]
     timed_out: AtomicUsize,
+    /// Tests: how many blocking waits ended.
+    #[cfg(test)]
+    ended_waits: AtomicUsize,
     /// Tests: one-shot barrier pausing `Loop::run_ready` immediately before
     /// `CoreWakeHold` drops, to discriminate rest-flag vs batch-flush order.
     #[cfg(test)]
@@ -471,6 +476,8 @@ impl Shared {
             waits: Mutex::new(Vec::new()),
             #[cfg(test)]
             timed_out: AtomicUsize::new(0),
+            #[cfg(test)]
+            ended_waits: AtomicUsize::new(0),
             #[cfg(test)]
             pre_core_flush: Arc::new(Mutex::new(None)),
         }
@@ -610,6 +617,7 @@ impl Shared {
             return;
         };
         *self.blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.ended_waits.fetch_add(1, Ordering::SeqCst);
         if events.is_empty() {
             self.timed_out.fetch_add(1, Ordering::SeqCst);
         }
@@ -1703,6 +1711,9 @@ impl Loop {
                     entry.task.readable(
                         event.is_read_closed() || event.is_error() || event.is_priority(),
                     );
+                    if event.is_read_closed() {
+                        entry.task.read_closed();
+                    }
                 }
                 #[cfg(test)]
                 entry.link.mark_busy();
@@ -2058,6 +2069,24 @@ impl Reactors {
             assert!(Instant::now() < deadline, "the reactor never blocked");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// The same once the thread has read what its sockets had to say before
+    /// this call, and run the tasks they asked for. A task at rest may still
+    /// have an event unread, that of its registration on a loaded machine: it
+    /// asks for one more run. Nothing says in which order two tasks run then,
+    /// and a test that needs one starts from here.
+    pub(super) fn settled_bound_for_test(&self, index: usize) -> Option<Duration> {
+        let shared = &self.threads[index].0;
+        let _ = self.blocked_bound_for_test(index);
+        let ended = shared.ended_waits.load(Ordering::SeqCst);
+        let _ = shared.waker.wake();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.ended_waits.load(Ordering::SeqCst) == ended {
+            assert!(Instant::now() < deadline, "the reactor never woke");
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.blocked_bound_for_test(index)
     }
 
     /// Injects an unrecoverable poll failure on reactor thread `index`.

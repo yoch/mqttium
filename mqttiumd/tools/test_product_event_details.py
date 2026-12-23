@@ -361,6 +361,7 @@ MODES = {
     "single-owner": ["--storage-mode", "volatile", "--io-threads", "0"],
     "threaded": ["--storage-mode", "volatile", "--io-threads", "2"],
     "delivery-shards": ["--storage-mode", "volatile", "--delivery-shards", "1"],
+    "many-connections": ["--storage-mode", "volatile", "--max-connections", "5000"],
 }
 
 # Without a setting of the I/O threads, plain TCP without delivery shards is

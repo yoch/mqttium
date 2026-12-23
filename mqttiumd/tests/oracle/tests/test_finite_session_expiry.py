@@ -130,7 +130,7 @@ class FiniteSessionFormats(unittest.TestCase):
         for value in values:
             self.assertEqual(self.contracts.check_value(value), [], value)
         invalid = copy.deepcopy(values[-1])
-        invalid["details"]["finite_timers"] = 129
+        invalid["details"]["finite_timers"] = 2**32
         self.assertTrue(self.contracts.check_value(invalid))
 
     def test_new_corpus_recipes_are_read_independently_with_the_same_detachment(self):

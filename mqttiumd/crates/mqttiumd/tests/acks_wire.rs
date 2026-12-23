@@ -2,7 +2,8 @@
 //! 13), at level 5 and at level 4: the Packet Identifier of a SUBACK and an
 //! UNSUBACK, the order of UNSUBACK Reason Codes, the Reason Code of a
 //! PUBREL, and the diagnostic properties of a PUBREL, a PUBCOMP and an
-//! UNSUBACK under the client's Maximum Packet Size.
+//! UNSUBACK under the client's Maximum Packet Size, and those of the
+//! packets that open, grant and end: CONNACK, SUBACK and DISCONNECT.
 //!
 //! A real executable over loopback TCP with a minimal client written here,
 //! whose decoder is independent of the product codec. Native witnesses of
@@ -590,6 +591,133 @@ fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
         );
         subscriber.send(&[0xe0, 0]);
         publisher.send(&[0xe0, 0]);
+    }
+}
+
+#[test]
+fn connack_suback_and_disconnect_stay_within_the_maximum_packet_size() {
+    /// `beyond_with` for a CONNACK, whose list may open with properties of a
+    /// fixed length: they are taken off the packet and off the limit.
+    fn connack_beyond(read: &Read1, id: u8, cap: u32) -> bool {
+        let Read1::Packet(first, body) = read else {
+            return false;
+        };
+        let mut at = 3;
+        while let Some(length) = body.get(at).and_then(|property| match property {
+            0x24 | 0x25 | 0x28 | 0x29 | 0x2a => Some(2),
+            0x13 | 0x21 | 0x22 => Some(3),
+            0x11 | 0x27 => Some(5),
+            _ => None,
+        }) {
+            at += length;
+        }
+        let taken = u8::try_from(at - 3).unwrap();
+        let mut rest = vec![body[0], body[1], body[2] - taken];
+        rest.extend_from_slice(&body[at..]);
+        beyond_with(&Read1::Packet(*first, rest), 2, id, cap - u32::from(taken))
+    }
+
+    /// A CONNECT of a client whose Maximum Packet Size is `cap`, followed by
+    /// `more` properties.
+    fn connect(client_id: &str, cap: u32, more: &[u8]) -> Vec<u8> {
+        let mut body = b"\0\x04MQTT\x05\x02\0\x3c".to_vec();
+        body.push(5 + u8::try_from(more.len()).unwrap());
+        body.push(0x27);
+        body.extend_from_slice(&cap.to_be_bytes());
+        body.extend_from_slice(more);
+        bytes_field(client_id.as_bytes(), &mut body);
+        packet(0x10, &body)
+    }
+
+    let broker = Broker::start();
+    let many: Vec<_> = (0..19).map(|i| format!("n/{i:02}")).collect();
+    let many: Vec<_> = many.iter().map(|f| (f.as_bytes(), Some(0))).collect();
+    // The smallest limit that admits this broker's CONNACK (24), and both
+    // sides of the size at which a User Property of 31 bytes, then a Reason
+    // String of 33, fits: beside a DISCONNECT of 4 bytes (35, 37), a refusing
+    // CONNACK of 5 (36, 38), a SUBACK of one filter (37, 39), a CONNACK that
+    // accepts and a SUBACK of nineteen filters, of 24 (55, 57).
+    for cap in [CAP, 34, 35, 36, 37, 38, 39, 54, 55, 56, 57] {
+        let mut client = Client::open(&broker);
+        client.send(&connect(&format!("open-{cap}"), cap, &[]));
+        let accepted = client.read();
+        assert!(
+            matches!(&accepted, Read1::Packet(0x20, body) if body.len() > 2
+                && body[1] == 0
+                && usize::from(body[2]) == body.len() - 3),
+            "conformance-guard: connack-accepted (cap {cap}: {accepted:02x?})"
+        );
+        // Where a broker would explain itself: an Authentication Method that
+        // is not supported (0x8c).
+        let mut refused = Client::open(&broker);
+        refused.send(&connect(&format!("refused-{cap}"), cap, b"\x15\0\x04none"));
+        let refusal = refused.read();
+        assert!(
+            matches!(&refusal, Read1::Packet(0x20, body) if body.len() > 2
+                && body[1] == 0x8c
+                && usize::from(body[2]) == body.len() - 3),
+            "conformance-guard: connack-refused-0x8c (cap {cap}: {refusal:02x?})"
+        );
+        assert!(
+            !connack_beyond(&accepted, 0x1f, cap) && !connack_beyond(&refusal, 0x1f, cap),
+            "conformance-assert: connack-reason-string-within-limit (cap {cap}: {accepted:02x?}, {refusal:02x?})"
+        );
+        assert!(
+            !connack_beyond(&accepted, 0x26, cap) && !connack_beyond(&refusal, 0x26, cap),
+            "conformance-assert: connack-user-property-within-limit (cap {cap}: {accepted:02x?}, {refusal:02x?})"
+        );
+        // One filter, nineteen, and one that is longer than the broker takes.
+        let long = [b'f'; 1025];
+        let mut granted = Vec::new();
+        for (packet_id, filters, codes) in [
+            (5u16, &[(&b"d/one"[..], Some(1))][..], vec![1]),
+            (6, &many[..], vec![0; 19]),
+            (9, &[(&long[..], Some(0))][..], vec![0x97]),
+        ] {
+            client.send(&packet(0x82, &list_body(V5, packet_id, filters)));
+            let suback = client.read();
+            assert!(
+                matches!(&suback, Read1::Packet(0x90, body) if body.len() >= 2
+                    && body[..2] == packet_id.to_be_bytes()
+                    && diagnostics(body, 2).is_some_and(|(_, end)| body[end..] == codes)),
+                "conformance-guard: suback-codes (cap {cap}: {suback:02x?})"
+            );
+            granted.push(suback);
+        }
+        assert!(
+            !granted
+                .iter()
+                .any(|suback| beyond_with(suback, 2, 0x1f, cap)),
+            "conformance-assert: suback-reason-string-within-limit (cap {cap}: {granted:02x?})"
+        );
+        assert!(
+            !granted
+                .iter()
+                .any(|suback| beyond_with(suback, 2, 0x26, cap)),
+            "conformance-assert: suback-user-property-within-limit (cap {cap}: {granted:02x?})"
+        );
+        // The two that refuse a packet: a PINGREQ with reserved flags (0x81,
+        // by the framing), and reserved option bits in a SUBSCRIBE (0x82 or
+        // 0x81, by the decoder).
+        let mut other = connected(&broker, V5, format!("other-{cap}").as_bytes(), Some(cap));
+        client.send(&[0xc1, 0]);
+        other.send(b"\x82\x07\0\x09\0\0\x01t\xc0");
+        let ended = [client.read(), other.read()];
+        for disconnect in &ended {
+            assert!(
+                matches!(disconnect, Read1::Packet(0xe0, body)
+                    if matches!(body.first(), Some(0x81 | 0x82))),
+                "conformance-guard: disconnect-refuses (cap {cap}: {disconnect:02x?})"
+            );
+        }
+        assert!(
+            !ended.iter().any(|end| beyond_with(end, 1, 0x1f, cap)),
+            "conformance-assert: disconnect-reason-string-within-limit (cap {cap}: {ended:02x?})"
+        );
+        assert!(
+            !ended.iter().any(|end| beyond_with(end, 1, 0x26, cap)),
+            "conformance-assert: disconnect-user-property-within-limit (cap {cap}: {ended:02x?})"
+        );
     }
 }
 

@@ -1100,7 +1100,8 @@ fn a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once() {
             .map(|(guard, _, _)| guard)
             .unwrap();
         // Other expiries take every place of the lifecycle's room.
-        let fillers: Vec<mqttiumd_contract::ids::SessionId> = (0..crate::writer::SESSIONS as u64)
+        let fillers: Vec<mqttiumd_contract::ids::SessionId> = (0..Capacities::DEFAULT.sessions()
+            as u64)
             .map(|n| mqttiumd_contract::ids::SessionId::new(2_000_000 + n))
             .collect();
         for session in &fillers {
@@ -1120,7 +1121,7 @@ fn a_revocation_waits_for_room_in_the_lifecycle_and_is_queued_once() {
         }
         assert_eq!(
             runtime.lifecycle.expiries_waiting(),
-            crate::writer::SESSIONS
+            Capacities::DEFAULT.sessions()
         );
         // SIGHUP removes alice; the event's steps, by hand, no drain.
         runtime.reload.test_deferrals = u32::MAX;

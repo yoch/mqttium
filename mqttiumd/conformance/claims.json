@@ -21,10 +21,10 @@
       },
       "excludes": "Excludes returning Response Information in a successful CONNACK when the client explicitly requested zero.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "59a348183c51309e2b5c5e34cec02237b7c4ffd931a32e52abdc565b5050f94c",
-        "mutant": "75447e8f97782a54dda8779501cc57888c10f4452ca6b6df9d01dd5f30a86972"
+        "mutant": "a5defae6fb876ec8320df663a04393ce73863e56829993a1d7a692c05370f028"
       }
     },
     {
@@ -175,10 +175,10 @@
       },
       "excludes": "Excludes emitting a reserved code for either the refused filter or the overlength filter in a mixed 3.1.1 SUBACK.",
       "reviewed": {
-        "by": "independent review, full pass",
-        "at": "ff3547fe",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "ae75d8f18cc4821fecccd9e9e421c8a7423051b284a2fa1716c08d7e3ee64071",
-        "mutant": "514c28739d39799d605cf9e654dec9ec4b765310954ea5b580bb2b340bc98c17"
+        "mutant": "5b93e9c2aeaf4047b46dab62309d876214bcd1f835b6c1a3524923037752bb09"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -191,50 +191,56 @@
       "version": "5.0",
       "statement": "MQTT-3.2.2-19",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "connack-reason-string-within-limit",
       "mutant": {
         "runtime": "connack-reason-string"
       },
-      "mutant_does": "Every CONNACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every CONNACK that accepts carries a 33-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a Reason String that pushes either the successful or the refusing CONNACK past the client\u2019s 24-byte limit.",
+      "excludes": "Excludes a CONNACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (38 and 57).",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "5718cc1d0dc4b9d1708e302dcd4bd262b7c1d8e675e1249679d5c4d794ac6162",
-        "mutant": "edb842827c09ce024eadbca430a892ffa6c0239c971bbaabae87bc63fed79bb3"
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "fb448f5288b912b78db2cd40b9ed78b7254c0e36bfb7f206cd295daaeca859e0",
+        "mutant": "2f325c40cc6892f77e7d88b309e831ed2caeb7e463917a35ecbeade724746cec"
       }
     },
     {
       "version": "5.0",
       "statement": "MQTT-3.2.2-20",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "connack-user-property-within-limit",
       "mutant": {
         "runtime": "connack-user-property"
       },
-      "mutant_does": "Every CONNACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every CONNACK that accepts carries a 31-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a User Property that pushes either the successful or the refusing CONNACK past the client\u2019s 24-byte limit.",
+      "excludes": "Excludes a CONNACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (36 and 55).",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "c7f5428a61b76e26e36034c7eeb4f4becf84f5aad482a9d40d1fd64bf6300671",
-        "mutant": "f640fc58f1106939417d7c02981a2fbbcdf134c86395338202d06f9bdc16cd78"
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "18822c46ade3bb30d087ce469c6ac1b7b1e8d0fcc7d58a458be3d047bd056f97",
+        "mutant": "f773331b09cc6da1029a1a8bf6267137d0d180d1c9c390a10e77cde04f47400d"
       }
     },
     {
@@ -258,10 +264,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "9284cfcd22a52e6be92bfb587f84c25e0c586034c60243f0a81223a668232b2b",
-        "mutant": "42ad211ed2b2a828e42049f56d6790acd0d0e7af2fa6f81804125528b18028c6"
+        "mutant": "66d1e09f61c96d0248a6a504c0950b179d4379fc20c2d6daa9f150e0f5f152a6"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -286,10 +292,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "af50236e492695d6762618e22421391747e9bb27a8ba90da0aab26f647df43a1",
-        "mutant": "b178b65747121bc72d86b5f7f708d1efbf085d05a8315e089b322b278216034b"
+        "mutant": "769bb482dc85af1e634354380cb81c6520491f2efdbfe380f836d923e0cd01c3"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -314,10 +320,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "9120b7bf7dcdb8efa7393e4a1816a0a76fc39920c3c0eeae0f0f6b66f771e698",
-        "mutant": "40bc963ba35bafbe4c1fb76aaea07b1d93d8e6d84224bbce23c75d53949996c6"
+        "mutant": "696ab148e2cf8ab812df9a42872faf2d3caa997b422f976b301e34b975cd3d77"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -342,10 +348,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "2d238d3a8515816b443df2bc04be48551839663193fdabbcbe3c9298123844db",
-        "mutant": "91ba34a4c5c701b85a864f9c425f4c4ac5cf7353a83a534d7f5df2c6e1ecd71e"
+        "mutant": "3d4659ba04ce97f3246820cda392ea3a7f037947402c9d0498f31600cdb04d09"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -353,100 +359,112 @@
       "version": "5.0",
       "statement": "MQTT-3.9.2-1",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "suback-reason-string-within-limit",
       "mutant": {
         "runtime": "suback-reason-string"
       },
-      "mutant_does": "Every SUBACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every SUBACK carries a 33-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a Reason String that exceeds the cap on the one-filter, exact-fit 19-filter, or refused-filter SUBACK.",
+      "excludes": "Excludes a SUBACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (39 and 57).",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "011a93f0d035c3ac8031bf4cc36520e0b775af73485e66eddf70a1c35f759405",
-        "mutant": "59e9254bbb21550c884b92a90468edea1886d1be767bea893566e2e55bf6e58d"
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "6eab167c8df4d7d6ce62ea60f8b4a84f88b3126ef8f6fd40e70351b19a8fda8e",
+        "mutant": "941d37c74fe139e10b42074f4ff1407ee7d0a0a651f5ac128e05afa5eb405388"
       }
     },
     {
       "version": "5.0",
       "statement": "MQTT-3.9.2-2",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "suback-user-property-within-limit",
       "mutant": {
         "runtime": "suback-user-property"
       },
-      "mutant_does": "Every SUBACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every SUBACK carries a 31-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes a User Property that exceeds the cap on the one-filter, exact-fit 19-filter, or refused-filter SUBACK.",
+      "excludes": "Excludes a SUBACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37 and 55).",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "dc0b02d1d38ffdbc8412c8f218f8f3802fbe1dd89daf9ab75b15b5087507382b",
-        "mutant": "2179714991046c117a266b73babb6ec6045c278f88f3447b0c9f4e658e34a953"
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "87f6fed0bd5ae98b81131746ebc5b1395e23f964074d3276203f4a285fedb296",
+        "mutant": "dbf78001e920bfc88d91bb96aac478ef31377345dfcbc9f1fca43b69303778b6"
       }
     },
     {
       "version": "5.0",
       "statement": "MQTT-3.14.2-3",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "disconnect-reason-string-within-limit",
       "mutant": {
         "runtime": "disconnect-reason-string"
       },
-      "mutant_does": "Every DISCONNECT carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every DISCONNECT carries a 33-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes an oversized DISCONNECT caused by a Reason String on either the malformed PINGREQ or invalid SUBSCRIBE path.",
+      "excludes": "Excludes a DISCONNECT that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37).",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "ac0b839527a214fc1e1d40ec87aaa9bf2c17d12c6eb779731e418997fdd75d19",
-        "mutant": "3e61d396c059158ca7a23df70483cc86b19e0c06ef1365518e499144010e4959"
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "c812c2b51782db6731230f29e5b5192360006c8a692a652f3f390d0dfbfda537",
+        "mutant": "f4b3346fa77d565b1f57c2c914aab0b7b279e2cbe82f78030a94c35e27de8b66"
       }
     },
     {
       "version": "5.0",
       "statement": "MQTT-3.14.2-4",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size"
       },
       "assertion": "disconnect-user-property-within-limit",
       "mutant": {
         "runtime": "disconnect-user-property"
       },
-      "mutant_does": "Every DISCONNECT carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "mutant_does": "Every DISCONNECT carries a 31-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes an oversized DISCONNECT caused by a User Property on either the malformed PINGREQ or invalid SUBSCRIBE path.",
+      "excludes": "Excludes a DISCONNECT that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (35).",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "d5bf20dc5f6f367090b6024a7aea23f1aedccbe2a20a2c03953774bf641d814b",
-        "mutant": "42275b389c0209cb390fd35de85084555031f5efe3da4ab4d08a70759c6287ac"
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "e0c201edf7ce5c9b42ba95c85481f02d7420e561fa175d7d3c3d696dce1c4523",
+        "mutant": "10228b1fa1a306c16d3f9d96714d931801411952db8d003252214fcaa82ba052"
       }
     },
     {
@@ -1536,12 +1554,12 @@
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes leaving the connection open after refusing a level-6 CONNECT in either the MQTT 5 or the 3.1.1 layout.",
+      "excludes": "Excludes leaving the connection open after refusing a CONNECT of level 3 or of level 6, in either the MQTT 5 or the 3.1.1 layout.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "476dee9d9b51be7ea73660dc8e3c3d49a127cc00a9677e4fc8688f4c1326c7c8",
-        "mutant": "c09d031ed51e8dfc9980631d009f24baeb215e736bc4448e67fcf70dc656d5cc"
+        "by": "independent review, limits as settings",
+        "at": "eaa24fc0b",
+        "witness": "a756bc51ffe7b3cf5aae010764abd152b2f4b0a457ec0aaf1ee0433792a1e63a",
+        "mutant": "3b08795ac1a7cbccb356594cc222b8e78d9992110b6f731bc048b4237fe41a4a"
       },
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
       "reference": {
@@ -1685,10 +1703,10 @@
       },
       "excludes": "Excludes a broker that, on a listener serving zero-byte ClientIds with CleanSession 1, answers a zero-byte ClientId with CleanSession 0 otherwise than by return code 2 followed by closing the connection.",
       "reviewed": {
-        "by": "independent review, L17-CLAIMS",
-        "at": "98ea27ac",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "38371451d3c6c2a75126dd6406ef7bc32ae89437631633f3eeb5507cf8a2b7a2",
-        "mutant": "6a55bd4196fecd66bf8d0a1a901176e0cac28830ac3a9f2094e58de20dd5ddc6"
+        "mutant": "3a4f4d088da92655d7543f06fd6209246b54a6c3f564412af0f926768729100c"
       }
     },
     {
@@ -1771,10 +1789,10 @@
       },
       "excludes": "Excludes rejecting a 1,025-byte ClientId without sending CONNACK 0x02 followed by connection closure.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "74ff1377736fd8fb109c1ac389a6380a011e0c17391b2aa00d6f4a1fda72f35c",
-        "mutant": "e2eb7fb9e4853b7586e3b2e07bee22d901daeda5238ed89d16caa4d7eb460e42"
+        "mutant": "fc75a6dd57e10cd57bbe02c629d7a111a1be664c4b0af677de9dc31d88237d84"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -1806,10 +1824,10 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK with return code 0x01 or 0x02.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "7c3e1a50e371dd4a5687825bc12b7d490380683e04bc89b565f5e010199e552b",
-        "mutant": "1d235159f83e992ab5f71bbd318e04b45584be828efc92e251f27431f45f30f0"
+        "mutant": "50e25e65e470ffe2e8341d03b8f478d4758b263d26373cdaebb543aa9d7bcaed"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -1980,10 +1998,10 @@
       },
       "excludes": "Excludes sending CONNACK or keeping the connection open after a CONNECT with the reserved flag set, a truncated User Name field, or trailing payload bytes.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "2e52d1a66006545399a5d145c8f019bbef7437db03457765528475037c29118e",
-        "mutant": "71cfb8a02d9bad9501dc568f9ccdb3fe2059bbac55d937ce1aef7103dd7fb708"
+        "mutant": "e170de710ca56234a2881e58d9096b94ae2cf0258738c80f25c09bf1b339159e"
       }
     },
     {
@@ -3283,10 +3301,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "86c27f1fec5a6816442e2e28ca0b93083ec415b70d9887626ae9023ecccbdbad",
-        "mutant": "1943f8d41500e00a8b560bc90be8bc14e8a1879510d301632b438d669141d613"
+        "mutant": "ac59caae1e5f57f02278e8557a90565bb20f9c47aab0d0fd5be8615fa1a1fde4"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3317,10 +3335,10 @@
       },
       "excludes": "Excludes sending CONNACK 0x85 for the rejected empty ClientID and leaving the connection open.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "0361a7673c5b665b4ccebf9f86fa399aa9e1ed0ba74b66b917de191fd2480474",
-        "mutant": "cd2ac25c244416c990d7811a6db51d346eb34f18f6bb474c43aa127df1bcdb23"
+        "mutant": "c8ad5489d42260496943e4b6cd1827239b266e0253fa6f89defb47837b39c371"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3547,10 +3565,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "ed9e43a4194d27fbaf70bad40d3e8c2405b585b35ce60a168184444727b6557a",
-        "mutant": "bdbc12f6d66bb4d3a52e241f5adae64d5a6938afb237a31c2b2195ce16c46b27"
+        "mutant": "a8cebf8842744afee3911f6dc9737897d41c1ead444a7305ff053ace6466f31e"
       }
     },
     {
@@ -4046,10 +4064,10 @@
         "note": "Mosquitto 2.1.4 refuses the filter with DISCONNECT 0x81 (Malformed Packet); the witness also pins the reason to 0x82 (Protocol Error) or a bare close. The statement names no reason code; the 0x81/0x82 boundary for a misplaced wildcard is a reading (MQTT 5.0 1.2), which this witness fixes."
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "648067393199e3b78fe4a803c20564238b233464ec882b13fe07a60b0f0ef491",
-        "mutant": "6b8892c3d91049dcc03b899c74a8d68c145c6d5876f1ecb4db629133cc69bf65"
+        "mutant": "36ce81ffa2867997bd2c584e4123d8611f91226f070fb5157893f83881fa31cf"
       },
       "excludes": "Excludes accepting # attached to preceding text, followed by text in the same level, or followed by another level, while granting # and a/#."
     },
@@ -4075,10 +4093,10 @@
       },
       "excludes": "Excludes granting an MQTT 5 Topic Filter in which + shares its first, middle, or last level with another character.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "3648d333eb8887d4b852444cf6ece4c7f1daaab46bfb58fd08cf2d9f29dd1372",
-        "mutant": "baeb1c99ebe43b284611950d22062902e4e5ad8f1f5ed4dca9c2db8c15448b61"
+        "mutant": "5f6fe88605a307a74d2dc2e9f6a225bf5c2b88b032e826a3d65c351774521c1c"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -4108,10 +4126,10 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "e35a4757ada0ca1da86f373e4ec2d8fb3dc391f6a210a894fea0374478ad573b",
-        "mutant": "9cf259e9d8d8479dbf92f39772c3d6c8062fabdd718eb575b176176a006f718b"
+        "mutant": "a78d9f2783ff3d572d141a9ae26f4581bebedf68a9ff2b12a7ab02242ace7a51"
       },
       "excludes": "Excludes returning SUBACK or keeping the connection open for the six misplaced # filters, including #x and a/#x, while granting # and a/#."
     },
@@ -4137,10 +4155,10 @@
       },
       "excludes": "Excludes granting an MQTT 3.1.1 Topic Filter in which + shares its first, middle, or last level with another character.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "37087d195b08c451c179aa28337e8989263dd683da1d85e269c0de2d6e1ab1cf",
-        "mutant": "142549efc5ab562802b8367f500acf211f888e12b17332ba2f348c3091f8aa47"
+        "mutant": "6835ba431008be2523a2b885ffa9b8ebc848c0575cf6d25e799697c04c6ffd34"
       }
     },
     {
@@ -4170,10 +4188,10 @@
         "note": "The guard reads this profile's refusal of shared subscriptions (0x9E); Mosquitto 2.1.4 supports them and grants `$share/g/t`, so the wildcard share names are not compared."
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "cfaed5d80042e4c4714f6a16fbba47286a59bb5831295c717ce7db076d3f10a5",
-        "mutant": "b284563cc5ee823642f5d59eb6a60e8872fd523c6b8938519c6cf67f82589ba4"
+        "mutant": "2820945dcfc54e08c44a980a2691181388442036630e25f0189a1eb6c5201abb"
       },
       "excludes": "Excludes classifying a wildcard ShareName, missing separator, empty suffix, or malformed a/#/b suffix as a well-formed shared subscription."
     },
@@ -4204,10 +4222,10 @@
         "note": "Mosquitto 2.1.4 grants `$share//t` (SUBACK 0x01): an empty ShareName, which the statement forbids."
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "194eaf0fb4f3ef5c9d415412bf75b6055dcb312281605614cd60520e58a8d971",
-        "mutant": "db8dd553792d91d503d35bd43607eedf4b39259cf8b76402a4e606f0825d204b"
+        "mutant": "57155da85359591cdd60eb5413f86601cd3e3af37e3067eb9b9a0915f6929482"
       },
       "excludes": "Excludes accepting an empty ShareName, treating the one-character g as malformed, or interpreting $Share/ as the shared-subscription prefix."
     },
@@ -4232,10 +4250,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "0f0b343ceffe9cb84fa0c3fc6a8ebbb26579842e1f95a7763d9fab58dd9944bd",
-        "mutant": "52de953a5665186546feb39ef035b91d98167f5091a13fadce49f93210ffcbfb"
+        "mutant": "b8543934d565347e96d4a7f53544894e878c791875a669a96b9d62e18382aac1"
       },
       "excludes": "Excludes accepting a SUBSCRIBE User Property containing either 0xFF or embedded U+0000 in its name or value, with the other string valid."
     },
@@ -4428,10 +4446,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "ce5c839fb172bd65995d8555137c93581db6c53e850b4514e4d1e26a494af046",
-        "mutant": "b05c60191124aac1fa1dc588a402f8a9a7bdd041fb581a6076bb07dec4737e7c"
+        "mutant": "49c540d1430b9335f0763d437a4859d1a111fabdc5c9655f16a7ae2cb5a2d10a"
       },
       "excludes": "Excludes a Reason String that takes PUBREL over the negotiated cap, including a 39-byte PUBREL at cap 38, while permitting it at 39."
     },
@@ -4456,10 +4474,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "995033a0cd592bb8cf37cabb5acbf27014712a11785038ea7f7d3a2b1ed8f1a3",
-        "mutant": "6493ed7f4052e4c69d5800154a0ee2a803e6897519779f6a760d451b06a283af"
+        "mutant": "2dcbd04ccb205800b481abff62d16bd98aba41bb5aeb1fc39c7af74590ec9518"
       },
       "excludes": "Excludes a User Property that takes PUBREL over the negotiated cap, including a 37-byte PUBREL at cap 36, while permitting it at 37."
     },
@@ -4484,10 +4502,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "8d4d5f04224db2cb10c83c77c4f3cd5089ba879dcfc945b62f4507ad6967bc06",
-        "mutant": "d9558bec64b2394727d9980e96082f49ebbaec50ecac094ef82a32ed8d119787"
+        "mutant": "e7d78e7b9f174cc4f1b552132ba400f45f668d25d1115a990ade3a13b233c752"
       },
       "excludes": "Excludes an oversized Reason String on either successful or 0x92 PUBCOMP, including the 38/39-byte boundary."
     },
@@ -4512,10 +4530,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "ac7919be887b361612c4d4ab4fa4f61eea3ae1d22a0155c365c98721eed918f1",
-        "mutant": "e1176931cbd06a523706d752fc8fd81efa226834b8a760b45e9c55db52441deb"
+        "mutant": "110839815b84eb86c5fe97862894597eea8716836ab9dad1818a24a0a4e8a67c"
       },
       "excludes": "Excludes an oversized User Property on either successful or 0x92 PUBCOMP, including the 36/37-byte boundary."
     },
@@ -4540,10 +4558,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "e18b4919fbb25b996e43c777a7baee13d0553feb0752a81bfd32ba9b8d559982",
-        "mutant": "0863a0bec2004a68bba853c4a818a399d01d055808c1a3c23528394a3fd97c3e"
+        "mutant": "8a9880e6af8fb7dff3daedde71589bce7f33bc5e5963fb227e6f23a0af1081e7"
       },
       "excludes": "Excludes a Reason String that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 38/39-byte boundary check."
     },
@@ -4568,10 +4586,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "4b9ef426d8ce9d07af0e562286c334ec1a54ae824218058599764df74c15d3c3",
-        "mutant": "12e9f5236538bf4b8fa3cbc6f39e198c6a448b0e824be278826b9b4a450d0583"
+        "mutant": "81460aca1781eb94d81fff2ae4070384cba42989867e696222892d86d5156d43"
       },
       "excludes": "Excludes a User Property that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 36/37-byte boundary check."
     },
@@ -4765,10 +4783,10 @@
       },
       "excludes": "Excludes leaving the connection open after refusing the unsupported SCRAM-SHA-1 authentication method.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "f19f5ed2919e637e426d43c3944057ef5ad71c5846163c3a60b90231d4ef6f89",
-        "mutant": "7ab4d6d62029043c52bdc7f3f3a0fa15137742fdd02f31245669c4ce0acd4405"
+        "mutant": "36f4126c4b53623befa6e85b800d2e5da5122652d84758729b52744749406f43"
       }
     },
     {
@@ -5062,10 +5080,10 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "8e909bb9645f40c1035ce336e9f5a1acceb5b691cf600038da5291f8957175dc",
-        "mutant": "058ef065a5e46f82417d4c8fb5b4b6e8e055c597827366530f2b4232f8f633f6"
+        "mutant": "461c5bea52ea0e568b5033fa1de8592eff9abdcccd493188f7007e7fd9bcb059"
       },
       "excludes": "Excludes accepting a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000, with passive closure required for each and a valid topic accepted."
     },
@@ -5090,10 +5108,10 @@
         "source": "audit:L15-DRIFT5"
       },
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "3c5a265534df3a7cb6e299c1ef33092c96b0ad1647204b289471fbcf83c9f064",
-        "mutant": "b47ddb92fd1e2ed43f6faa48e980f8f9dd2dbac235e32690f01643f49bacef2b"
+        "mutant": "49e552fd2c74726a837166dad0805b3a0bf219831ad289055c1cc7e1e54093ee"
       },
       "excludes": "Excludes accepting or sending CONNACK for a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000."
     },
@@ -5377,10 +5395,10 @@
       },
       "excludes": "Excludes dropping or changing the Response Topic on live delivery, retained replay, or delivery from an offline queue.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "63d05de7864e29c9fec1e337580fe3fa0ea9339533d56936004a7c0b4288cf8f",
-        "mutant": "e215472d6dff9adc79920abd348db8a1d216f9e0a0936a61e7c522f088231980"
+        "mutant": "3ce1ccbccacbafe278e8d8069115fcb503d6c31da0fad3e457a8c60bfd33403c"
       }
     },
     {
@@ -5404,10 +5422,10 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "9011166530252ccf89a189a734a78c127c01a0b7452a3d32e1b01851166f98a1",
-        "mutant": "54d342f88684c950b39f02bbfda33b35b545617fc325134055d02bba78c9b08f"
+        "mutant": "5f704fe4cb9c4b6bc08fabea1504bcb4c0cff931644ed517a9c6c34b86fb4fdc"
       },
       "excludes": "Excludes dropping, duplicating, or changing either present zero-length Correlation Data or the bytes 41 00 FF 42 on live delivery, retained replay, or offline delivery after resume."
     },
@@ -5433,10 +5451,10 @@
       },
       "excludes": "Excludes dropping or changing a User Property name/value pair, including one of two pairs sharing a name, on live delivery, retained replay, or delivery from an offline queue.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "4fbc0eadf0661bac55360583bce83de21c155c774ec77f4c6bb905b6db365ed0",
-        "mutant": "c79d51fc6f2c1715d46e118e7cae11a60c0b547b5fdacac7322824c597d60c62"
+        "mutant": "1f8c8f90298715fcf0c81c01e56af3ebb021e65edc2c2063f376cebdf6e65b23"
       }
     },
     {
@@ -5461,10 +5479,10 @@
       },
       "excludes": "Excludes reordering the three User Properties, including two with the same name, on live delivery, retained replay or offline delivery.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "690630ef8437b6d27c65093249d18e8a22a37daea3f8a94770a4a2801b0e248b",
-        "mutant": "854861743b95b91b8362c7959c6d8b0a7ee008c3eb9f8a6363769c85160a7492"
+        "mutant": "c6c6005942914b3c61dd4859141f5724ef30d30d4b0dceb59f056a0af0429515"
       }
     },
     {
@@ -5494,10 +5512,10 @@
         "note": "Mosquitto 2.1.4 refuses the empty filter with DISCONNECT 0x81; the witness pins 0x82 or a close. The statement names no reason code."
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "bf16cf5054f66ca65a20e2bfedc2710cc72ae71c3dcf9d1fe3dfd954bbc9afc9",
-        "mutant": "d5a7b6f60af6e0115ded6d0b64f7d9b0df2c106a05c09ebfd234226bc305934e"
+        "mutant": "73107d59579c0fa58a2929f4fa48b31351ca3e2e73ee69fe2559955cbac130de"
       },
       "excludes": "Excludes accepting an empty alias-free PUBLISH Topic Name or an empty SUBSCRIBE or UNSUBSCRIBE filter, while verifying subscription, delivery, and unsubscription on the one-character topic a."
     },
@@ -5522,10 +5540,10 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, wave16",
-        "at": "f5aeefca",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "7fe4b96539d789d66161a197c6f6234f1bc0598eb63e34c474867e8ec27f9e8c",
-        "mutant": "f8f768e9fa97371c6e9207c9385a460d1629fec0cc241863557bf531bd25f6e4"
+        "mutant": "b5c3142831cc0c470f359016b2e94722c97df155a61e8208c2b5d480acffbce7"
       },
       "excludes": "Excludes accepting an empty PUBLISH Topic Name or an empty SUBSCRIBE or UNSUBSCRIBE filter, while verifying subscription, delivery, and unsubscription on a."
     },
@@ -5642,9 +5660,9 @@
       },
       "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session or on the 0x97 session-quota refusal.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "cbe76f5e45e7c42da6ec171013bcc45a25c2001febfde2c6c3ee35e6dd787d01",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
+        "witness": "e9f1a7398ead4c8ac2b3bd99afa5d0d8a644b8bae29a8d5bf5cc042409465ef3",
         "mutant": "e37b4cce10510bc5a1b2325d70be9efdc0b516877cbf8d261f374e4a317a0505"
       }
     },
@@ -5666,14 +5684,13 @@
       "mutant_does": "A session-open refusal CONNACK of Reason Code 0x80 has Session Present 1",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5",
-        "note": "With a 60 s budget a final Will-table probe delayed past 3 s can still read 0x80 with Session Present 0 where the default budget could answer busy or close; the claim checks the flag only."
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes setting Session Present on the 0x80 CONNACK returned when session open encounters a full Will table.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "89f75261e2a690305ef17c0025f4b533e2914f36316061444d69be20347cb970",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
+        "witness": "61cde9b1be8757cf8bdd10ec6a35bf63026e3ee6a8dc7eeb827d49af46ec4cca",
         "mutant": "cdfaf7e30d94fb0cebcdda4b44dbf5c05c48053199e182844c56517b88693d85"
       }
     },
@@ -6937,10 +6954,10 @@
       },
       "excludes": "Excludes leaving the Will in the surviving session after DISCONNECT 0x00 or publishing it when that session later resumes without a Will and loses its connection.",
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "5d3657a03f58e2f6d95fa39e17ecc2badb84bbe8fad59ddeb283ff3f57a37385",
-        "mutant": "7128237c387ae0bf72c60858fa0bde76c49b109221e83737553bd746c342a9a8"
+        "mutant": "842d5a9050aaadd85493066c6bf8d973e5ffaef97dbfef36484c8011522dac1c"
       }
     },
     {
@@ -6965,10 +6982,10 @@
       },
       "excludes": "Excludes retaining the published Will in session state before resumption or publishing it a second time across resumption and loss.",
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "a6054f649231ef9e75e0239af0303cb598a5d71a9af90076df73252914cf6f8b",
-        "mutant": "f0389c47dc3cc5e7a77ec727acf4eee8ef08079f22cff44c4054b4ebe2be59ec"
+        "mutant": "46f7c8a128a5a973ab811bd886c370594d51db04db90b278a703b0dbe96a5260"
       }
     },
     {
@@ -7188,10 +7205,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "1b28596e16773c1bccf000602724cde2acb1d027f0eb3433e93b3c08d6c5cfcc",
-        "mutant": "129f470e8b3ade266eb42205e0f728c2d5ec47928abbc1ce8e3931a5fde8f4ae"
+        "mutant": "b54acd4cea266a6b9f314a38a573601664bf43679b07cabb04a62b148f29772d"
       },
       "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Response Topic contains 0xFF, U+0000, or the encoded surrogate U+D800."
     },
@@ -7216,10 +7233,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "461f26941010d5ae17b69f6e94570091448ad0617e27ab731808688ea2973d3f",
-        "mutant": "4950bea71f91f40cc6fb4cf5baaad3996c14217019108629c73486e4026a3a02"
+        "mutant": "6bb821044deead7dce7a039734542164b2489423330ee5a21aa48eff33d484b9"
       },
       "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Response Topic contains # or +, either as a whole level or embedded in a level."
     },
@@ -7272,10 +7289,10 @@
         "source": "audit:certify-wave20 (af27be70)"
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "afad8cb546160111f8a8ef72571156aed0598c38d13bd2fe597d2beaf9e24a8f",
-        "mutant": "d6ce2a57a72d8d27116da89b68f42b4bbb658643f9a17dd59f89f460852e09b4"
+        "mutant": "dafe1545de22f384f8e76050db0a29c07c3f024130a7c995ae19343ea6a479be"
       },
       "excludes": "Excludes sending the expected DISCONNECT for a malformed header, malformed body or protocol error and leaving the connection open past the deadline measured from the offending write."
     },
@@ -7307,10 +7324,10 @@
       },
       "excludes": "Excludes sending DISCONNECT 0x82 for invalid subscription options and leaving the connection open until Keep Alive expires.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "d7169462cdc57d9a34a7a5b7d79ab76aa8b14fa756372c1e3c0d3fb1be067db9",
-        "mutant": "b4aa9d29337a021487f9b9252e13034e109a7ee499530c468febcf81ba3d516e"
+        "mutant": "5429d2ee5f6617e4879e0de827a53234c27b40d1fca9405df7658a4c46ad8f42"
       }
     },
     {
@@ -7335,10 +7352,10 @@
       },
       "excludes": "Excludes including Session Expiry Interval in the broker\u2019s DISCONNECT for malformed SUBSCRIBE options.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "cc30f5396797053e4e18cc3ea903c9e6e02759186b7cbea04902307901547bbd",
-        "mutant": "1ef2ec6366766b4d652fcd3eb72119295ba60f1fe36e7dc60a6e6627f2cf09b2"
+        "mutant": "1243deffab53fd8598832367424d5195c5e934b0cbd2f78490385cedddc23da2"
       }
     },
     {
@@ -7565,10 +7582,10 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK 0x83 refusing a Will Delay Interval, written or suppressed by Maximum Packet Size 4.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "eb1445857e566513e0e8451d8377f2891dc81ac03a26d8e6095623590a5e1cc9",
-        "mutant": "2e10435480433c015eea00a26805958abe70528c823723eb91653bc055ae296f"
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
+        "witness": "458ea28805b5ddc589fc03fce5704b109031a1e3698af3fe4ca206800e38ceba",
+        "mutant": "23e47ff3cfe16c00cc5089cfc98a13c5c67b0a0d4d98d8976080270171461a04"
       }
     },
     {
@@ -7593,9 +7610,9 @@
       },
       "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "96d8d1df14906a2fa1d7fbebf7e4b11970e4fa7aabb41bfd028a24f80e578230",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
+        "witness": "bfd5956f731a27022114580397cbfbbc03f996b8ebdb4d16cec2ce968cd6853a",
         "mutant": "fc95302e7db015c1aea635504f165ddf6888c1fdd33089757ab55bb28752397e"
       }
     },
@@ -7650,10 +7667,10 @@
       },
       "excludes": "A broker that sends a PINGRESP after its DISCONNECT for malformed subscription options would fail this.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "4004b68b2d44024998ae8aecec367de9dc246ea046ee129949188cca54aa314f",
-        "mutant": "7bd60f394cac3c368824a47f9664fb971f4a5762bf46c8143bb9449c34defcef"
+        "mutant": "d6cc63defd430675ffc9778f9b57410d1d4e0ff777afa1b05e3400e6c9fed0a3"
       }
     },
     {
@@ -8025,9 +8042,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "8f978ebe49d2ca740cd071bac097e1f73185fb70f6af6cb0df77e6cc5230e776",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
+        "witness": "354d0d431bea1d6a67f3356ed7df771831cc92ff9887d137dae983d6c0209891",
         "mutant": "f571f57657b467a655015c73097a9b4f6f6a31211ac41da6e41fdd8a02dd603a"
       },
       "excludes": "Excludes reporting a successful SUBACK code different from the observed delivery grant at QoS 0, 1 or 2, or reporting success for the refused filter."
@@ -8166,10 +8183,10 @@
       },
       "excludes": "A broker that accepts and acknowledges a SUBSCRIBE whose UTF-8 User Property value contains U+0000 would fail this.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "cf74f4c81ea8120eee6df37a0c11f96bb4a42270bd404feaacd5c625e22cf30f",
-        "mutant": "4a7985f1db784dc1af4f18a51ce82cc92ab28a7b4912cec6f71150566079ba3d"
+        "mutant": "9f237935ddb87e57fafc03f388ecc95136c2fe7763a518381be01a4ca18d42b8"
       }
     },
     {
@@ -8450,10 +8467,10 @@
       },
       "excludes": "Excludes leaving the Will stored in the persistent session after DISCONNECT, even if a later reconnect would clear it before publication.",
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "6452389afb657839ebdfd8a7ab2ec5e44bc9451143089569d993b00dc7e1f8ce",
-        "mutant": "b29b5878367c1f309c93c5793d1275c65b79ef6399ab71ca374c97dd21975e0c"
+        "mutant": "4b4d07e6d8e1adb9c10b3addf92ca573a84f4d2c8899109b4fdc43ec74670e0f"
       }
     },
     {
@@ -8478,10 +8495,10 @@
       },
       "excludes": "Excludes retaining the published Will in the persistent 3.1.1 session before resumption or publishing it again after resumption and loss.",
       "reviewed": {
-        "by": "independent review, stored-message budget",
-        "at": "d46c8ea0e",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
         "witness": "632736896b4cfdc0f023d6ef4fe6d0f0e848c562392a5e0ada207f46e5af034b",
-        "mutant": "32a514416f58f6a0d340b575c3dbd174504dcb51b2cb147a6a4c5e66894466ab"
+        "mutant": "79563ded499d6af4501c79ef18d16f5c5337e5a1a96510e07d5e80ce3f735b48"
       }
     },
     {
@@ -8674,10 +8691,10 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83 (a User Name outside the profile, or a Will Delay Interval), 0x85 or 0x8C.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "3c0ef6ee07e5a1de53253f6cfb9e6ad889f6e57c95ce1044ea1eed803c61c9ba",
-        "mutant": "364312082d6e04cb2cc5889be40495b2ec74b6d74fba4fa9e74ca9bdad6390e0"
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
+        "witness": "0d0734fb079f4b574d226a6ffca2470d582b47cc7d5df0740fb27198e37c8a81",
+        "mutant": "9d4607e8a4c6d46727fc7a67bb4ef422a7e9467093c03acb78ae4ece226603f6"
       }
     },
     {
@@ -8702,9 +8719,9 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
-        "witness": "b7233fd947a0bd5f96ffdc472f8816855287a3ba9b902bddd1183fe99b59fed0",
+        "by": "independent review, limits as settings",
+        "at": "177dff533",
+        "witness": "b859d704e37409d0c835abcddb04c00197e57c4b7217c53365fde152961aa417",
         "mutant": "dd1181bdcd710d61901c5b0aae7af33d0dc1b2acb8c1def47b3cb3005130a807"
       }
     },

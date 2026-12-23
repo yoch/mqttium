@@ -11,7 +11,7 @@ const PUBLISHER: ConnectionGeneration = ConnectionGeneration::new(11);
 fn subscribed(qos: Qos) -> Owner {
     let mut owner = world_with_exchanges(64);
     owner.enable_inline_claims();
-    owner.pubsub.volatile = VolatileQueue::new(nonzero(512), 8).unwrap();
+    owner.pubsub.volatile = VolatileQueue::new(512, 8);
     owner.pubsub.payload_limit = PayloadBytes::new(1_048_576);
     let _ = apply(
         &mut owner,

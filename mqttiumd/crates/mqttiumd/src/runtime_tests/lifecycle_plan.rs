@@ -218,29 +218,34 @@ fn room_below_the_set_size_admits_what_fits() {
 
 /// QoS 1 publications, then clients that come and go, take every receipt
 /// that a session open may take, while the test holds the collections back:
-/// ends still find a receipt, opens find none. Two connections: one to end,
-/// and the publisher.
+/// ends still find a receipt, opens and publications find none. `leaving`
+/// connections to end, and the publisher.
 fn no_receipt_for_an_open(
     runtime: &mut Runtime<'_>,
-) -> (ConnectionGeneration, TcpStream, TcpStream) {
+    leaving: usize,
+) -> (Vec<(ConnectionGeneration, TcpStream)>, TcpStream) {
     let used = |r: &Runtime<'_>| r.owner.receipt_status().expect("receipts are kept").1;
     // Receipts are kept from the store's first operation or not at all.
     runtime.queue(Input::MaintainReceipts).unwrap();
     until(runtime, |r| r.owner.collection_ready());
     runtime.hold_receipts_collected = true;
-    let (leaving, left) = connected(runtime, b"leaving");
+    let connections: Vec<_> = (0..leaving)
+        .map(|n| connected(runtime, format!("leaving-{n}").as_bytes()))
+        .collect();
     let (publisher, client) = connected(runtime, b"receipts");
     let deadline = Instant::now() + PATIENCE;
     let mut id = 0;
-    // The two opens are of the part kept for them.
+    // The opens so far are of the part kept for them.
     let published = mqttiumd_contract::receipts::RECEIPT_DATA_WINDOW
         - mqttiumd_contract::receipts::RECEIPT_OPEN_PART
-        + 2;
+        + leaving
+        + 1;
     while used(runtime) < published {
         let before = used(runtime);
         id += 1;
         runtime.packet(publisher, 0x32, publish_body(id)).unwrap();
-        while used(runtime) == before {
+        // One at a time: a client may have eight unanswered.
+        while used(runtime) == before || !runtime.inflight.is_empty() {
             assert!(
                 Instant::now() < deadline,
                 "publication {id} took no receipt"
@@ -257,7 +262,39 @@ fn no_receipt_for_an_open(
             r.owner.session_status().bindings == sessions && r.lifecycle_inflight.is_empty()
         });
     }
-    (leaving, left, client)
+    (connections, client)
+}
+
+/// Property: a PUBLISH that waits for a receipt is tried again when a
+/// collection brings receipts back, not after every answer of the store.
+/// Eight ends are answered while no receipt is left for a publication.
+#[test]
+fn a_publication_that_waits_for_a_receipt_is_tried_when_one_comes_back() {
+    let mode = crate::writer::StorageMode::Volatile {
+        snapshot_interval: None,
+    };
+    super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
+        let (mut connections, _publisher) = no_receipt_for_an_open(runtime, 9);
+        let (waiting, mut client) = connections.pop().expect("nine");
+        runtime.packet(waiting, 0x32, publish_body(1)).unwrap();
+        until(runtime, |r| r.deferred_inputs.len() == 1);
+        DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
+        for (leaving, _left) in &connections {
+            let sessions = runtime.owner.session_status().bindings;
+            runtime.close(*leaving, "test_lost").unwrap();
+            until(runtime, |r| {
+                r.owner.session_status().bindings == sessions - 1 && r.lifecycle_inflight.is_empty()
+            });
+        }
+        assert_eq!(runtime.deferred_inputs.len(), 1, "the PUBLISH still waits");
+        runtime.hold_receipts_collected = false;
+        for held in std::mem::take(&mut runtime.held_results) {
+            runtime.queue(held).unwrap();
+        }
+        until(runtime, |r| r.deferred_inputs.is_empty());
+        assert_eq!(DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get), 0);
+        assert_eq!(served_frame(runtime, &mut client).0, 0x40, "PUBACK");
+    });
 }
 
 /// Property: the choice never offers the owner an open that it will refuse
@@ -271,7 +308,8 @@ fn opens_wait_for_a_receipt_without_being_tried_while_an_end_goes() {
         snapshot_interval: None,
     };
     super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
-        let (leaving, _left, _publisher) = no_receipt_for_an_open(runtime);
+        let (mut leaving, _publisher) = no_receipt_for_an_open(runtime, 1);
+        let (leaving, _left) = leaving.pop().expect("one");
         runtime.lifecycle_plans.clear();
         let mut clients: Vec<TcpStream> = (0..12)
             .map(|n| {
@@ -534,11 +572,11 @@ fn will_checks_read(runtime: &mut Runtime<'_>) {
     }
 }
 
-/// The store full: `crate::writer::SESSIONS` sessions named `full-n`, of
+/// The store full: `Capacities::DEFAULT.sessions()` sessions named `full-n`, of
 /// no expiry, each detached by a DISCONNECT (nothing is ever due), opened
 /// sixteen at a time.
 fn full_of_detached(runtime: &mut Runtime<'_>) {
-    let capacity = crate::writer::SESSIONS;
+    let capacity = Capacities::DEFAULT.sessions();
     let mut filled = 0usize;
     while filled < capacity {
         let wave = (capacity - filled).min(16);
@@ -575,7 +613,7 @@ fn full_of_detached(runtime: &mut Runtime<'_>) {
 /// 0x97 (Quota exceeded); no session is created.
 #[test]
 fn a_fresh_connect_on_a_full_store_with_an_idle_lifecycle_is_refused_at_once_with_quota_exceeded() {
-    let capacity = crate::writer::SESSIONS;
+    let capacity = Capacities::DEFAULT.sessions();
     with_runtime_sessions(
         128,
         u32::try_from(capacity).unwrap(),
@@ -638,7 +676,7 @@ fn a_fresh_connect_on_a_full_store_with_an_idle_lifecycle_is_refused_at_once_wit
 #[test]
 fn a_fresh_connect_on_a_full_store_holds_the_choice_until_the_live_operations_drain() {
     use lifecycle_queue::waiting::{Decision, Place};
-    let capacity = crate::writer::SESSIONS;
+    let capacity = Capacities::DEFAULT.sessions();
     with_runtime_sessions(
         128,
         u32::try_from(capacity).unwrap(),

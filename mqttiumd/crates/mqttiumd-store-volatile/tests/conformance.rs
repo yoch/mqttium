@@ -185,6 +185,11 @@ fn wills_never_pass_a_limit() {
 }
 
 #[test]
+fn the_client_of_a_will_and_of_a_retained_message_counts() {
+    under_other_limits(account_conformance::the_client_of_a_will_and_of_a_retained_message_counts);
+}
+
+#[test]
 fn an_image_over_a_limit_is_refused_by_its_name() {
     under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
 }
@@ -559,6 +564,49 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
     );
     assert_eq!(sqlite.snapshot().expect("secured snapshot"), expected);
     drop(sqlite);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A secured store has as many owners and sessions as the limits of the run
+/// let it: more than 4,096 here, saved, then opened by each store.
+#[test]
+fn a_secured_store_holds_more_than_4096_sessions() {
+    const OWNERS: usize = 4_200;
+    let dir = temp_dir("many-owners");
+    let path = dir.join("secured.sqlite");
+    let mut limits = fixture_limits();
+    limits.max_sessions = OWNERS;
+    let id = |index: usize| format!("client-{index}").into_bytes();
+    let policy = StoragePolicy {
+        fingerprint: [0x5a; 32],
+        owners: (0..OWNERS)
+            .map(|index| (id(index), "alice".to_owned()))
+            .collect(),
+    };
+    let incarnation = StoreIncarnation::new(1);
+    let secured = || Some(policy.clone());
+    let mut store =
+        VolatileHandle::open_or_create(&path, incarnation, limits, secured(), false).unwrap();
+    for index in 0..OWNERS {
+        store
+            .admin(AdminCommand::CreateSession {
+                client_id: id(index),
+            })
+            .expect("a session of an owner");
+    }
+    store.save_snapshot().expect("the image is saved");
+    drop(store);
+    let sessions = |state: DurableState| state.sessions.len();
+    let sqlite = SqliteStore::open_secured(&path, &policy).expect("SQLite opens it");
+    assert_eq!(sessions(sqlite.snapshot().unwrap()), OWNERS);
+    drop(sqlite);
+    let store = VolatileHandle::open_or_create(&path, incarnation, limits, secured(), true)
+        .expect("the volatile store opens it");
+    assert_eq!(sessions(store.snapshot().unwrap()), OWNERS);
+    drop(store);
+    let log = dir.join("log.sqlite");
+    LogStore::open_or_create(&log, incarnation, limits, secured(), false)
+        .expect("a log is created for as many");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

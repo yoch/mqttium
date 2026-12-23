@@ -1145,7 +1145,7 @@
           "topic_hex": {
             "$ref": "primitives.schema.json#/$defs/hex_bytes",
             "minLength": 2,
-            "maxLength": 2048
+            "maxLength": 131070
           },
           "publication_id": {
             "$ref": "primitives.schema.json#/$defs/publication_id"
@@ -1232,7 +1232,7 @@
                 "$ref": "primitives.schema.json#/$defs/hex_bytes"
               }
             ],
-            "maxLength": 2048
+            "maxLength": 131070
           },
           "state": {
             "enum": [
@@ -1250,7 +1250,7 @@
                 "$ref": "primitives.schema.json#/$defs/hex_bytes"
               }
             ],
-            "maxLength": 2048
+            "maxLength": 131070
           },
           "payload_hex": {
             "allOf": [
@@ -1258,7 +1258,7 @@
                 "$ref": "primitives.schema.json#/$defs/hex_bytes"
               }
             ],
-            "maxLength": 65536
+            "maxLength": 131070
           }
         }
       }

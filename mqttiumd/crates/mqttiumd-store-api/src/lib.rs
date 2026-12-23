@@ -39,10 +39,9 @@ use mqttiumd_contract::receipts::{
 };
 use mqttiumd_contract::will::{WillIntent, WillSpec};
 
-/// The longest ClientID MQTT can carry: a UTF-8 string with a two-byte
-/// length. A session never holds a longer one, and a recovered session
-/// fact is built within this budget.
-pub const MAX_CLIENT_ID_BYTES: usize = 65_535;
+/// The longest ClientID. A session never holds a longer one, and a recovered
+/// session fact is built within this budget.
+pub const MAX_CLIENT_ID_BYTES: usize = mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES;
 
 /// The rows of a data set, by the section of the recovery inventory they
 /// fill: what a store holds, or the most its format allows (`FORMAT`).
@@ -297,9 +296,9 @@ impl ReadBudget {
         max_field_bytes: 2 * 1024 * 1024,
     };
 
-    /// A closure can validate MAX_COLLECTION_ROWS canonical subscription
-    /// recipes or wide-fanout admissions. Keep a separate finite budget rather
-    /// than widening every page reader.
+    /// A closure reads the receipts of one run, which its owner keeps within
+    /// `RECEIPT_WINDOW_MOST`: a page is never above it. Keep a separate
+    /// finite budget rather than widening every page reader.
     pub const COLLECTION: Self = Self {
         max_rows: mqttiumd_contract::receipts::MAX_COLLECTION_ROWS as usize,
         max_bytes: 24 * 1024 * 1024,
@@ -340,6 +339,12 @@ impl ReadBudget {
         }
     }
 }
+
+// Each row of a page counts 128 bytes beside its recipe.
+const _: () = assert!(
+    mqttiumd_contract::receipts::RECEIPT_WINDOW_MOST + 128 * ReadBudget::COLLECTION.max_rows
+        <= ReadBudget::COLLECTION.max_bytes
+);
 
 /// The clocks of the machine, read together, in nanoseconds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -791,10 +796,19 @@ pub fn publication_bytes(topic: &[u8], properties: Option<&PublishProperties>) -
     (topic.len() + properties.map_or(0, PublishProperties::canonical_len)) as u64
 }
 
-/// The content of a Will: what its message will hold of payload and topic.
+/// What a Will and a retained message keep of the client they come from: its
+/// ClientID and its user.
 #[must_use]
-pub fn will_content(spec: &WillSpec) -> u64 {
+pub fn client_bytes(client_id: &[u8], owner: Option<&[u8]>) -> u64 {
+    (client_id.len() + owner.map_or(0, <[u8]>::len)) as u64
+}
+
+/// The content of a Will: its payload, its topic, and what it keeps of its
+/// client. A retained message without receivers has the same.
+#[must_use]
+pub fn will_content(spec: &WillSpec, client_id: &SharedBytes, owner: Option<&SharedBytes>) -> u64 {
     (spec.payload.len() + spec.topic.len()) as u64
+        + client_bytes(client_id.as_slice(), owner.map(SharedBytes::as_slice))
 }
 
 /// The one rule of all limits: one refuses an operation when the total it
@@ -809,8 +823,10 @@ pub const fn exceeds(limit: u64, before: u64, after: u64) -> bool {
 
 /// The receipts of the openings that may install a Will. Each holds the Will
 /// it installed, so they are bounded apart from the other receipts, by number
-/// and by the bytes of their recipes. Every store admits one with
-/// [`has_room`](Self::has_room) and reads its own back with
+/// and by the bytes of their recipes. The owner keeps those of its run lower,
+/// and a start sweeps what earlier runs left when it takes more than
+/// [`LEFT_BYTES`](Self::LEFT_BYTES): no open meets this bound. Every store
+/// admits one with [`has_room`](Self::has_room) and reads its own back with
 /// [`within`](Self::within): what one admits, none refuses to read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct OpenReceipts {
@@ -820,7 +836,10 @@ pub struct OpenReceipts {
 
 impl OpenReceipts {
     pub const MAX_ROWS: usize = 8_192;
-    pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    /// The most that earlier runs may leave beside the receipts of a run.
+    pub const LEFT_BYTES: u64 =
+        Self::MAX_BYTES - mqttiumd_contract::receipts::RECEIPT_OPEN_MOST as u64;
 
     /// With one more receipt, whose recipe takes `bytes`.
     #[must_use]
@@ -871,9 +890,11 @@ pub struct Accounts {
     /// the retained value of its topic holds it.
     pub payloads: u64,
     pub payload_bytes: PayloadBytes,
-    /// The topics and the encoded properties of the publications kept
-    /// (`publication_bytes`). A retained message sent again to a new
-    /// subscriber has a publication of its own, on the payload it shares.
+    /// What the messages hold beside their payloads: the topics and the
+    /// encoded properties of the publications kept (`publication_bytes`), and
+    /// what each retained message keeps of its client (`client_bytes`). A
+    /// retained message sent again to a new subscriber has a publication of
+    /// its own, on the payload it shares.
     /// With them, how far each replay has come
     /// (`ReplayStreamRecord::own_bytes`).
     pub publication_bytes: u64,
@@ -884,7 +905,7 @@ pub struct Accounts {
     pub wills: u64,
     pub will_bytes: u64,
     /// The retained messages, counted above with the others, and the bytes of
-    /// their contents: payload, topic and properties.
+    /// their contents: payload, topic, properties and `client_bytes`.
     pub retained: u64,
     pub retained_bytes: u64,
     pub exchange_slots: ExchangeSlots,
@@ -937,13 +958,15 @@ impl Accounts {
         }
     }
 
-    /// One message that becomes the retained value of its topic, and whose
-    /// content takes `content` bytes. The message itself is charged apart.
+    /// One message that becomes the retained value of its topic, whose
+    /// payload, topic and properties take `message` bytes, and that keeps
+    /// `client` bytes (`client_bytes`). The message itself is charged apart.
     #[must_use]
-    pub const fn retained(content: u64) -> Self {
+    pub const fn retained(message: u64, client: u64) -> Self {
         Self {
             retained: 1,
-            retained_bytes: content,
+            retained_bytes: message + client,
+            publication_bytes: client,
             ..Self::NONE
         }
     }
@@ -971,9 +994,9 @@ impl Accounts {
         }
     }
 
-    /// What the messages take of it: for each one its payload, its topic and
-    /// its properties, `Budget::message`, and `Budget::recipient` for each
-    /// one that holds it after the first.
+    /// What the messages take of it: for each one its payload, its topic, its
+    /// properties and the client a retained one keeps, `Budget::message`, and
+    /// `Budget::recipient` for each one that holds it after the first.
     #[inline]
     #[must_use]
     pub const fn message_share(&self, budget: &Budget) -> u64 {
@@ -1266,6 +1289,16 @@ pub struct RetainedRecord {
     /// The user of the session (or of the Will) that produced it; None is
     /// the shared anonymous principal.
     pub producer_owner: Option<Vec<u8>>,
+}
+
+impl RetainedRecord {
+    /// What it adds to its message, whose payload, topic and properties take
+    /// `message` bytes (`Accounts::retained`).
+    #[must_use]
+    pub fn accounts(&self, message: u64) -> Accounts {
+        let client = client_bytes(&self.producer_client_id, self.producer_owner.as_deref());
+        Accounts::retained(message, client)
+    }
 }
 
 /// How far the retained replay of one filter of a session has come.
@@ -2255,7 +2288,7 @@ mod tests {
             budget: Budget::of(8 * MESSAGE_BYTES),
             ..limits()
         };
-        let one = Accounts::retained(MESSAGE_BYTES);
+        let one = Accounts::retained(MESSAGE_BYTES, 0);
         let full = one.charged(one, &one, &limits).expect("a half is for two");
         assert_eq!(full.retained_share(&OURS), limits.budget.retained);
         assert_eq!(full.stored_bytes(&OURS), 0, "the message is charged apart");
@@ -2266,7 +2299,7 @@ mod tests {
         let left = full.released(one).unwrap();
         assert_eq!(left.charged(one, &full, &limits), Ok(full));
         assert_eq!(
-            left.charged(Accounts::retained(MESSAGE_BYTES + 1), &full, &limits),
+            left.charged(Accounts::retained(MESSAGE_BYTES, 1), &full, &limits),
             Err(Resource::PayloadBytes)
         );
         let lower = Limits {

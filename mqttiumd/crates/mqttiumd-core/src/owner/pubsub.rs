@@ -282,9 +282,8 @@ pub(super) struct VolatileQueue {
 }
 
 impl VolatileQueue {
-    fn new(bound: NonZeroU32, max_sessions: usize) -> Result<Self, AllocationFailed> {
-        let capacity = usize::try_from(bound.get()).map_err(|_| AllocationFailed)?;
-        Ok(Self {
+    fn new(capacity: usize, max_sessions: usize) -> Self {
+        Self {
             capacity,
             pending: VecDeque::new(),
             inflight: ScopedSeqMap::with_limit(capacity),
@@ -294,7 +293,7 @@ impl VolatileQueue {
             parked_bytes: 0,
             payload_bytes: 0,
             expiring_count: 0,
-        })
+        }
     }
 
     pub(super) fn len(&self) -> usize {
@@ -812,11 +811,21 @@ impl State {
         }
     }
 
-    pub(super) fn new(config: OwnerConfig) -> Result<Self, AllocationFailed> {
+    pub(super) fn new(config: OwnerConfig) -> Result<Self, super::OwnerRefusal> {
         let max_sessions = super::entries(config.max_sessions);
         Ok(Self {
-            connections: Connections::new(config.max_sessions)?,
-            deliveries: Deliveries::new(config.max_deliveries, max_sessions)?,
+            connections: super::reserved(
+                "max_sessions",
+                config.max_sessions,
+                Connections::ROW,
+                Connections::new(config.max_sessions),
+            )?,
+            deliveries: super::reserved(
+                "max_deliveries",
+                config.max_deliveries,
+                Deliveries::ROW,
+                Deliveries::new(config.max_deliveries, max_sessions),
+            )?,
             non_inline_by_session: SegmentedMap::with_limit(max_sessions),
             discovery_owed: BTreeSet::new(),
             qos0_holds: BTreeMap::new(),
@@ -825,7 +834,7 @@ impl State {
             control: None,
             retained: None,
             payload_limit: config.payload_bytes,
-            volatile: VolatileQueue::new(config.max_exchanges, max_sessions)?,
+            volatile: VolatileQueue::new(super::entries(config.max_exchanges), max_sessions),
             continuation: None,
             continuations_started: false,
             next_pubrec_rank: 1,
@@ -899,12 +908,11 @@ impl State {
         self.deliveries.active(generation)
     }
 
-    fn qos0_consumed_in_flight(
-        &self,
-        session: SessionId,
-        generation: ConnectionGeneration,
-    ) -> usize {
-        self.deliveries.qos0_consumed_in_flight(session, generation)
+    /// Whether one more QoS 0 delivery of `session` may be consumed for
+    /// `generation` (record 0063).
+    fn qos0_consume_room(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
+        self.deliveries
+            .qos0_consumed_below(session, generation, QOS0_CONSUMED_WINDOW)
     }
 
     fn next_send(
@@ -1185,8 +1193,7 @@ impl Owner {
                 self.pubsub
                     .next_send(session, generation, self.message_now, room)
             {
-                let qos0_room =
-                    self.pubsub.qos0_consumed_in_flight(session, generation) < QOS0_CONSUMED_WINDOW;
+                let qos0_room = self.pubsub.qos0_consume_room(session, generation);
                 if matches!(delivery.phase, Phase::Queued)
                     && delivery.qos == Qos::AtMostOnce
                     && !qos0_room
@@ -1234,11 +1241,13 @@ impl Owner {
     }
 
     /// Whether no read of `session`'s work may start now: one is in flight,
-    /// or the delivery shard that owns the session fences it
+    /// its lease is published (`Owner::shard_lease_published`), or the
+    /// delivery shard that owns the session fences it
     /// (`Owner::shard_fence_scans`). A held session waits as during a read,
     /// and is not ready work.
     fn read_held(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         self.pubsub.connections.is_loading(generation)
+            || self.pubsub.connections.is_leased(generation)
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
@@ -2321,6 +2330,7 @@ impl Owner {
             rescan_needed: false,
             caught_up: false,
             dirty_during_load: false,
+            leased: false,
         };
         if let Some(index) = index {
             let current = self.pubsub.connections.as_slice()[index];
@@ -3068,8 +3078,7 @@ impl Owner {
             if !has_queued && (!needs_scan || loading) {
                 return Ok(super::Change::Nothing);
             }
-            let qos0_room =
-                self.pubsub.qos0_consumed_in_flight(session, generation) < QOS0_CONSUMED_WINDOW;
+            let qos0_room = self.pubsub.qos0_consume_room(session, generation);
             // A lost (Indeterminate) claim/consume result must be reconciled
             // before later deliveries proceed. Healthy Submitted claims
             // pipeline QoS 1/2 claims within Receive Maximum; healthy
@@ -3160,7 +3169,7 @@ impl Owner {
             // are consumed (in flight or being written) than the connection
             // window allows (record 0063); the end of a write brings this
             // work back.
-            if self.pubsub.qos0_consumed_in_flight(session, generation) >= QOS0_CONSUMED_WINDOW {
+            if !self.pubsub.qos0_consume_room(session, generation) {
                 return Ok(super::Change::Nothing);
             }
             let operation = self.operation(draft)?;
@@ -4229,10 +4238,11 @@ impl Owner {
             .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision)
             || page.session_revisions.contains(&(target, revision));
         let deliveries = &self.pubsub.deliveries;
+        let read = &self.recovered.deliveries;
         // The same delivery; a claim of the target under the same Packet
         // Identifier; or a claim of the same operation for the same target
         // or for another publication.
-        let conflict = deliveries.slot_of(delivery).is_some()
+        let conflict = read.contains(&delivery)
             || page.delivery_ids.contains(&delivery)
             || claim.is_some_and(|claim| {
                 deliveries
@@ -4249,7 +4259,7 @@ impl Owner {
             });
         claim.is_none_or(|claim| claim.valid_for(qos))
             && session_ok
-            && deliveries.len() + page.deliveries < deliveries.capacity()
+            && read.len() + page.deliveries < deliveries.capacity()
             && claim.is_none_or(|c| {
                 c.operation.incarnation() == self.incarnation && c.operation.epoch() < self.epoch
             })
@@ -4265,16 +4275,16 @@ impl Owner {
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>),
     ) -> Result<(), CoreFault> {
         let (qos, claim, expiry) = kind;
-        // A recovered row holds its metadata only: its session's next
-        // connection reads its bytes, unless it is already expired and
-        // unclaimed, or awaits its PUBCOMP, whose PUBREL needs no bytes.
-        let expired = claim.is_none()
-            && expiry.is_some_and(|expiry| {
-                self.message_now
-                    .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
-            });
-        if !expired && !claim.is_some_and(|claim| claim.await_pubcomp) {
+        // The session's next connection reads what the store holds for it:
+        // a message no connection has taken, which stays there until then as
+        // one committed while the session is away does, and the bytes of a
+        // claimed one, whose row holds its metadata only. One that awaits
+        // its PUBCOMP needs no bytes for its PUBREL.
+        if !claim.is_some_and(|claim| claim.await_pubcomp) {
             self.pubsub.discovery_owed.insert(target);
+        }
+        if claim.is_none() {
+            return Ok(());
         }
         let mut delivery = Delivery::metadata(place, target, revision, qos, claim);
         delivery.cause = cause;

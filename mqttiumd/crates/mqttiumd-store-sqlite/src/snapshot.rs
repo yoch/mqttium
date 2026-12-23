@@ -791,9 +791,9 @@ mod tests {
         }
         assert!(opening.steps() >= 2);
 
-        // The Wills count as the payloads do: 520 of them, 16.25 MiB.
+        // The Wills count as the payloads do: 260 of them, 16.25 MiB.
         let bytes = |bytes: &[u8]| SharedBytes::copy_from(bytes, bytes.len()).unwrap();
-        for sequence in 1..=520 {
+        for sequence in 1..=260 {
             let sequence = OperationSeq::new(sequence);
             let id = OperationId::new(incarnation, RunEpoch::new(1), owner, sequence);
             let intent = WillIntent {

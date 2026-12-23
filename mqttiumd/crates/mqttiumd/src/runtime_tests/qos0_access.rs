@@ -41,17 +41,34 @@ enum Message {
 const MESSAGES: [Message; 3] = [Message::Plain, Message::Retained, Message::Will];
 
 /// `b` on the topic, as far as the queue of its receivers.
-fn send(runtime: &mut Runtime<'_>, publisher: ConnectionGeneration, message: Message) {
+fn send(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    publisher: ConnectionGeneration,
+    message: Message,
+) {
     match message {
         Message::Plain => publish(runtime, publisher, PLAIN, TOPIC, b'b'),
         Message::Retained => publish(runtime, publisher, KEPT, TOPIC, b'b'),
         Message::Will => {
             let (dying, _socket) = client_with_will(runtime, b'b');
             runtime.close(dying, "test_close").unwrap();
+            // Its receivers are chosen once the store has decided it.
+            until(runtime, |r| {
+                !r.owner.will_status().admission_pending && decided(directory)
+            });
         }
     }
     settle(runtime);
     quiet(runtime);
+}
+
+/// Whether the store holds no Will still to be published.
+fn decided(directory: &Path) -> bool {
+    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
+        .unwrap()
+        .wills
+        .is_empty()
 }
 
 /// The records of a message dropped because its receiver lost the right.
@@ -66,6 +83,7 @@ fn revoked_drops(directory: &Path) -> usize {
 /// the other one, and `message` behind them.
 fn behind_a_full_window(
     runtime: &mut Runtime<'_>,
+    directory: &Path,
     publisher: ConnectionGeneration,
     message: Message,
 ) -> (ConnectionGeneration, TcpStream) {
@@ -81,7 +99,7 @@ fn behind_a_full_window(
         settle(runtime);
     }
     quiet(runtime);
-    send(runtime, publisher, message);
+    send(runtime, directory, publisher, message);
     (subscriber, subscribed)
 }
 
@@ -107,7 +125,7 @@ fn a_waiting_qos0_message_is_not_sent_once_its_topic_is_revoked() {
         both_modes(|mode, runtime, directory| {
             let (publisher, _publishing) = client(runtime, b"publisher", 100);
             let mut subscribed = back_to_a_stored_message(runtime, publisher, 8);
-            send(runtime, publisher, message);
+            send(runtime, directory, publisher, message);
             reload(runtime, REVOKED);
             acknowledge(&mut subscribed, 8);
             publish(runtime, publisher, PLAIN, OTHER, b'c');
@@ -118,7 +136,7 @@ fn a_waiting_qos0_message_is_not_sent_once_its_topic_is_revoked() {
         });
         both_modes_with(ROOM, |mode, runtime, directory| {
             let (publisher, _publishing) = client(runtime, b"publisher", 8);
-            let mut waiting = behind_a_full_window(runtime, publisher, message);
+            let mut waiting = behind_a_full_window(runtime, directory, publisher, message);
             reload(runtime, REVOKED);
             let read = read_behind_the_window(runtime, publisher, &mut waiting, 1);
             let case = format!("{mode}, {message:?}, behind a full window");
@@ -139,7 +157,7 @@ fn a_waiting_qos0_message_is_sent_when_its_topic_is_given_back() {
     for message in MESSAGES {
         both_modes_with(ROOM, |mode, runtime, directory| {
             let (publisher, _publishing) = client(runtime, b"publisher", 8);
-            let mut waiting = behind_a_full_window(runtime, publisher, message);
+            let mut waiting = behind_a_full_window(runtime, directory, publisher, message);
             reload(runtime, REVOKED);
             quiet(runtime);
             reload(runtime, GIVEN);
@@ -184,7 +202,7 @@ fn each_receiver_of_a_waiting_qos0_message_is_judged_for_itself() {
                 publish(runtime, publisher, PLAIN, OTHER, b'y');
                 settle(runtime);
             }
-            send(runtime, publisher, Message::Plain);
+            send(runtime, directory, publisher, Message::Plain);
             let rules = format!(
                 "topic write t\ntopic readwrite u\nuser t\ntopic read u\nuser z\ntopic read u\n\
                  pattern read {own}\n"

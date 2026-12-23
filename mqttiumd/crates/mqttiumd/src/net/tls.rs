@@ -1,8 +1,10 @@
 //! One rustls connection and one bounded non-blocking task per secure transport.
 
+use super::arrival::Place;
 use super::*;
 use crate::security::{HANDSHAKE_BYTES, HANDSHAKE_TIMEOUT};
 use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
+use std::io::BufRead as _;
 
 const READ_CHUNK: usize = 16 * 1024;
 // In the pinned ring TLS 1.3 provider, a record is a five byte header,
@@ -59,6 +61,8 @@ pub(super) struct Machine {
     short_rests: bool,
     /// The time the handshake may take (`mqttiumd_tls_handshake_timeout`).
     handshake_timeout: Duration,
+    /// Its place among the handshakes of its listener, until it ends.
+    place: Option<Place>,
 }
 
 impl Machine {
@@ -80,7 +84,17 @@ impl Machine {
             tls_failed: false,
             eof_reported: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            place: None,
         }
+    }
+
+    /// This machine in `place`, after a wait whose edges asked for reads up
+    /// to EAGAIN or not (`Driven::readable`).
+    #[must_use]
+    pub fn with_place(mut self, place: Place, must_drain: bool) -> Self {
+        self.place = Some(place);
+        self.short_rests &= !must_drain;
+        self
     }
 
     /// This machine, its started packets given `timeout`.
@@ -105,6 +119,27 @@ impl Source for Plaintext<'_> {
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
         read_plain(self.0, into, partial)
     }
+
+    /// The bytes that rustls holds are appended to the body: no room is
+    /// zeroed for them.
+    fn pull_body(
+        &mut self,
+        body: &mut FrameBytes,
+        filled: usize,
+        total: usize,
+        partial: bool,
+    ) -> Result<usize, &'static str> {
+        let mut reader = self.0.reader();
+        let held = match reader.fill_buf() {
+            Ok(held) => held,
+            Err(error) => return plain_ended(Err(error), partial),
+        };
+        let count = held.len().min(total - filled);
+        grow_body(body, filled + count, total)?;
+        body.extend_from_slice(&held[..count]);
+        reader.consume(count);
+        plain_ended(Ok(count), partial)
+    }
 }
 
 fn read_plain(
@@ -112,7 +147,13 @@ fn read_plain(
     into: &mut [u8],
     partial: bool,
 ) -> Result<usize, &'static str> {
-    match tls.reader().read(into) {
+    plain_ended(tls.reader().read(into), partial)
+}
+
+/// What a read of plaintext gave the parser: bytes, none now, or the end of
+/// the peer's input.
+fn plain_ended(read: io::Result<usize>, partial: bool) -> Result<usize, &'static str> {
+    match read {
         Ok(0) => Err(if partial {
             "truncated_packet"
         } else {
@@ -727,10 +768,13 @@ impl Task {
                 .set(principal)
                 .map_err(|_| "tls_duplicate_authentication")?;
         }
-        self.core.handshaking.store(false, Ordering::Release);
+        self.machine.place = None;
         if self
             .core
-            .push_incoming_one(Incoming::Authenticated { elapsed })
+            .push_incoming_one(Incoming::Authenticated {
+                since: start,
+                elapsed,
+            })
             .map_err(|_| "tls_authentication_receipt")?
             .is_some()
         {
@@ -1399,7 +1443,7 @@ impl Driven for Task {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::security::{HANDSHAKE_TIMEOUT, Security, TlsFiles};
     use crate::session_time::testing::{system, ticks_of};
@@ -1407,7 +1451,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// Demo credentials made for one test, removed with it.
-    struct Pki(PathBuf);
+    pub(in crate::net) struct Pki(pub(in crate::net) PathBuf);
 
     impl Drop for Pki {
         fn drop(&mut self) {
@@ -1415,7 +1459,7 @@ mod tests {
         }
     }
 
-    fn pki() -> Pki {
+    pub(in crate::net) fn pki() -> Pki {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "mqttiumd-tls-deadline-{}-{}",
@@ -1435,7 +1479,7 @@ mod tests {
         Pki(path)
     }
 
-    fn socket_pair() -> (TcpStream, TcpStream) {
+    pub(in crate::net) fn socket_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
@@ -1443,7 +1487,7 @@ mod tests {
     }
 
     /// The time of every transport of these tests.
-    fn shared_clock() -> Arc<BrokerClock> {
+    pub(in crate::net) fn shared_clock() -> Arc<BrokerClock> {
         static CLOCK: std::sync::OnceLock<Arc<BrokerClock>> = std::sync::OnceLock::new();
         Arc::clone(CLOCK.get_or_init(system))
     }
@@ -1567,7 +1611,7 @@ mod tests {
     }
 
     /// A client of the demo credentials, before its handshake.
-    fn client(pki: &Pki) -> rustls::ClientConnection {
+    pub(in crate::net) fn client(pki: &Pki) -> rustls::ClientConnection {
         let certs = |name: &str| {
             rustls_pemfile::certs(&mut std::io::Cursor::new(
                 std::fs::read(pki.0.join(name)).unwrap(),
@@ -1710,7 +1754,7 @@ mod tests {
         total
     }
 
-    fn within(what: &str, done: impl Fn() -> bool) {
+    pub(in crate::net) fn within(what: &str, done: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(5);
         while !done() {
             assert!(Instant::now() < end, "{what}");
@@ -1720,7 +1764,7 @@ mod tests {
 
     /// Waits for the end of `connection` and returns its reason, the time
     /// since `started` and the timed wake-ups of `pool` since `before`.
-    fn ended(
+    pub(in crate::net) fn ended(
         pool: &Reactors,
         connection: &Connection,
         started: Instant,
@@ -2828,6 +2872,35 @@ mod tests {
         );
         assert!(!task.state.wants_write() && task.machine.control_pending.is_none());
         (task, connection, client, scratch)
+    }
+
+    /// A packet announced long takes the memory of what has arrived of it on
+    /// TLS too (`a_packet_announced_long_holds_what_has_arrived`).
+    #[test]
+    fn an_encrypted_packet_announced_long_holds_what_has_arrived() {
+        use crate::net::tests::{arrived, in_pieces, whole};
+        const TOTAL: usize = 1 << 20;
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        let (bytes, pieces) = in_pieces(TOTAL);
+        let header = bytes.len() - TOTAL;
+        let mut sent = 0;
+        for piece in pieces {
+            let part = &bytes[sent..sent + piece];
+            sent += piece;
+            std::thread::scope(|scope| {
+                scope.spawn(|| client.write_all(part).unwrap());
+                let end = Instant::now() + SET_UP;
+                while !arrived(&task.machine.parser, sent - header)
+                    && connection.queued_incoming() == 0
+                {
+                    assert!(Instant::now() < end, "{sent} bytes sent, not read");
+                    task.readable(false);
+                    task.turn(&mut scratch).unwrap();
+                }
+            });
+        }
+        whole(&connection, &bytes[header..]);
     }
 
     /// A frame with an hour of message expiry left, correlated `sequence`:

@@ -1,6 +1,7 @@
 //! The retained replay of a SUBSCRIBE that matches more messages than one
 //! page: the store serves them a page at a time, as the client reads.
 use super::*;
+use crate::delivery_shard::ShardToCoord;
 use crate::writer::INLINE_REPLAYS;
 use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE};
 
@@ -207,6 +208,17 @@ fn a_long_replay_that_is_ended_hides_no_message() {
     }
 }
 
+/// The connection of `reader` is lost, and its session goes on without one.
+fn leave(runtime: &mut Runtime<'_>, reader: ConnectionGeneration, socket: &TcpStream) {
+    socket.shutdown(std::net::Shutdown::Both).unwrap();
+    until(runtime, |r| {
+        !r.peers.contains_key(&reader)
+            && r.closing_facts() == 0
+            && r.lifecycle_inflight.is_empty()
+            && !r.owner.session_status().lifecycle_pending
+    });
+}
+
 /// The rest of a replay comes to the next connection of its session: only what
 /// was in flight when the last one ended is sent again.
 fn rest(before: Vec<(u8, Vec<u8>)>, runtime: &mut Runtime<'_>, shards: usize) {
@@ -234,16 +246,41 @@ fn a_long_replay_goes_on_with_the_next_connection() {
             let (reader, mut socket) = connected(runtime, b"reader");
             subscribe(runtime, reader, 1, REPLAYED);
             let before = read(runtime, &mut socket, 10);
-            socket.shutdown(std::net::Shutdown::Both).unwrap();
-            until(runtime, |r| {
-                !r.peers.contains_key(&reader)
-                    && r.closing_facts() == 0
-                    && r.lifecycle_inflight.is_empty()
-                    && !r.owner.session_status().lifecycle_pending
-            });
+            leave(runtime, reader, &socket);
             rest(before, runtime, shards);
         });
     }
+}
+
+/// The client leaves before the coordinator has read that its shard has room
+/// for the next page. None is asked for a client that is away: it is once its
+/// next connection is there, and nothing else would ask for it.
+#[test]
+fn a_page_due_while_the_client_is_away_is_asked_when_it_returns() {
+    let _pages = Pages::on();
+    let directory = Directory::new();
+    at(&directory.0, 1, |runtime, _| {
+        let (_, _publishing) = fill(runtime, false);
+        let (reader, mut socket) = connected(runtime, b"reader");
+        subscribe(runtime, reader, 1, REPLAYED);
+        assert_eq!(served_frame(runtime, &mut socket).0, 0x90);
+        let mut notices = Vec::new();
+        let deadline = Instant::now() + PATIENCE;
+        while notices.is_empty() {
+            assert!(Instant::now() < deadline, "the shard gives no room");
+            pump(runtime);
+            let shards = runtime.shards.as_mut().expect("a shard");
+            shards.drain_notices(&mut notices).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let Some(ShardToCoord::ReplayRoom { session }) = notices.pop() else {
+            panic!("the shard says something else");
+        };
+        leave(runtime, reader, &socket);
+        runtime.owner.replay_room_given(session);
+        assert!(!runtime.owner.has_ready_work(session));
+        rest(Vec::new(), runtime, 1);
+    });
 }
 
 #[test]

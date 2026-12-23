@@ -331,7 +331,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_protocol_level_is_refused_then_closed`): a CONNECT with Protocol Version 6 gets a refusal CONNACK (the broker answers a level other than 5 in the 3.1.1 format, return code 1, the MAY of the statement) and the connection is then closed: a second, valid CONNECT sent on the same socket is answered by EOF or a reset, never a CONNACK (`unsupported-level-closed`). Runtime mutant `unsupported-level-kept-open`: the refusal is written and the connection stays open. Previous note: Level 4 is served as MQTT 3.1.1. Any other level gets a 3.1.1-format CONNACK with return code 1 (asserted on the encoder) and the connection is closed; the closing path is asserted with another refusal cause."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_protocol_level_is_refused_then_closed`): a CONNECT with Protocol Version 3 or 6 gets a refusal CONNACK (the broker answers a level other than 5 in the 3.1.1 format, return code 1, the MAY of the statement) and the connection is then closed: a second, valid CONNECT sent on the same socket is answered by EOF or a reset, never a CONNACK (`unsupported-level-closed`). Runtime mutant `unsupported-level-kept-open`: the refusal is written and the connection stays open. Previous note: Level 4 is served as MQTT 3.1.1. Any other level gets a 3.1.1-format CONNACK with return code 1 (asserted on the encoder) and the connection is closed; the closing path is asserted with another refusal cause."
       },
       {
         "id": "MQTT-3.1.2-3",
@@ -1576,11 +1576,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "connack-reason-string-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#connack-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the success CONNACK (24 bytes, an exact fit: any property, even the shortest, would overflow), and no CONNACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `connack-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the accepting and a refusing (0x8C) CONNACK; none with a Reason String takes more than the size announced (none carries one). The runtime mutant `connack-reason-string` inserts a Reason String of 33 bytes past the size check, in the CONNACK that accepts, and fails that assertion; it fits from 57 bytes on. The refusal, which this mutant does not change, would admit one from 38.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -1591,11 +1592,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "connack-user-property-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#connack-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the success CONNACK (24 bytes, an exact fit: any property, even the shortest, would overflow), and no CONNACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `connack-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the accepting and a refusing (0x8C) CONNACK; none with a User Property takes more than the size announced (none carries one). The runtime mutant `connack-user-property` inserts a User Property of 31 bytes past the size check, in the CONNACK that accepts, and fails that assertion; it fits from 55 bytes on. The refusal, which this mutant does not change, would admit one from 36.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -3091,11 +3093,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "suback-reason-string-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#suback-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives a one-filter SUBACK (6 bytes) and the SUBACK of 19 filters assembled from its parts (24 bytes, an exact fit), and no SUBACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `suback-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the SUBACK of one filter, of nineteen, and of one that is refused (0x97); none with a Reason String takes more than the size announced (none carries one). The runtime mutant `suback-reason-string` inserts a Reason String of 33 bytes past the size check and fails that assertion; it fits from 39 and 57 bytes on.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -3106,11 +3109,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "suback-user-property-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#suback-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives a one-filter SUBACK (6 bytes) and the SUBACK of 19 filters assembled from its parts (24 bytes, an exact fit), and no SUBACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `suback-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the SUBACK of one filter, of nineteen, and of one that is refused (0x97); none with a User Property takes more than the size announced (none carries one). The runtime mutant `suback-user-property` inserts a User Property of 31 bytes past the size check and fails that assertion; it fits from 37 and 55 bytes on.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -3566,11 +3570,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "disconnect-reason-string-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#disconnect-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the DISCONNECT 0x81 (4 bytes) of both server encoders: a PINGREQ with reserved flags refused by the framing (`codec::disconnect_reason`) and a SUBSCRIBE with reserved option bits refused by the decoder (`codec::refusal`), each followed by the close, and no DISCONNECT carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `disconnect-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the DISCONNECT that refuses a PINGREQ with reserved flags and one that refuses a SUBSCRIBE with reserved option bits; none with a Reason String takes more than the size announced (none carries one). The runtime mutant `disconnect-reason-string` inserts a Reason String of 33 bytes past the size check and fails that assertion; it fits from 37 bytes on.",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -3581,11 +3586,12 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "connack_suback_and_disconnect_stay_within_the_maximum_packet_size",
             "assertion": "disconnect-user-property-within-limit"
           }
         ],
-        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#disconnect-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the DISCONNECT 0x81 (4 bytes) of both server encoders: a PINGREQ with reserved flags refused by the framing (`codec::disconnect_reason`) and a SUBSCRIBE with reserved option bits refused by the decoder (`codec::refusal`), each followed by the close, and no DISCONNECT carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `disconnect-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::connack_suback_and_disconnect_stay_within_the_maximum_packet_size`): clients announce a Maximum Packet Size of 24, the smallest that admits this broker's CONNACK, and of 34 to 39 and 54 to 57. Each reads the DISCONNECT that refuses a PINGREQ with reserved flags and one that refuses a SUBSCRIBE with reserved option bits; none with a User Property takes more than the size announced (none carries one). The runtime mutant `disconnect-user-property` inserts a User Property of 31 bytes past the size check and fails that assertion; it fits from 35 bytes on.",
         "evidence_kind": "direct",
         "certification": "certified"
       },

@@ -13,6 +13,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::borrow::Borrow;
 
 use crate::command::{Reader, RecipeError};
 use crate::packet::SharedBytes;
@@ -38,6 +39,9 @@ const ALL_FLAGS: u8 = FLAG_PAYLOAD_FORMAT
     | FLAG_RESPONSE_TOPIC
     | FLAG_CORRELATION_DATA
     | FLAG_USER_PROPERTIES;
+
+/// The identifier of a User Property in a packet.
+const USER_PROPERTY: u8 = 0x26;
 
 /// Exact MQTT Variable Byte Integer length (1..=4 bytes).
 #[must_use]
@@ -80,6 +84,77 @@ pub fn valid_response_topic(bytes: &[u8]) -> bool {
     !bytes.is_empty() && valid_mqtt_utf8(bytes) && !bytes.iter().any(|b| matches!(*b, b'+' | b'#'))
 }
 
+/// The User Properties of a message, in the order and as many times as they
+/// were given: one block, encoded as in the packet. The block is always made
+/// of whole pairs, whose text [`PublishProperties::check`] validates.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct UserProperties(Arc<[u8]>);
+
+/// Takes the first pair of a block, or nothing where the block has no whole
+/// pair first.
+fn take_pair<'a>(block: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    fn text(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (length, bytes) = bytes.split_first_chunk::<2>()?;
+        bytes.split_at_checked(usize::from(u16::from_be_bytes(*length)))
+    }
+    let (name, rest) = text(block.strip_prefix(&[USER_PROPERTY])?)?;
+    let (value, rest) = text(rest)?;
+    *block = rest;
+    Some((name, value))
+}
+
+impl UserProperties {
+    /// Copies the pairs of `block`, encoded as in the packet.
+    pub fn from_block(block: &[u8]) -> Result<Self, RecipeError> {
+        let mut rest = block;
+        while take_pair(&mut rest).is_some() {}
+        if !rest.is_empty() {
+            return Err(RecipeError::InvalidField("user_properties"));
+        }
+        Ok(Self(Arc::from(block)))
+    }
+
+    /// Encodes `pairs`, each name and each value of at most 65,535 bytes.
+    pub fn from_pairs<N: Borrow<[u8]>, V: Borrow<[u8]>>(
+        pairs: impl IntoIterator<Item = (N, V)>,
+    ) -> Result<Self, RecipeError> {
+        let mut block = Vec::new();
+        for (name, value) in pairs {
+            block.push(USER_PROPERTY);
+            for text in [name.borrow(), value.borrow()] {
+                let length = u16::try_from(text.len())
+                    .map_err(|_| RecipeError::InvalidField("user_property"))?;
+                block.extend_from_slice(&length.to_be_bytes());
+                block.extend_from_slice(text);
+            }
+        }
+        Ok(Self(Arc::from(block)))
+    }
+
+    /// The pairs encoded as in the packet.
+    #[must_use]
+    pub fn as_block(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The names and the values, in order.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let mut rest = self.as_block();
+        core::iter::from_fn(move || take_pair(&mut rest))
+    }
+
+    /// How many pairs there are: it reads them all.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.iter().count()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Immutable MQTT 5 PUBLISH application properties forwarded end-to-end.
 ///
 /// All User Properties are forwarded unaltered (MQTT-3.3.2-17) and their order
@@ -90,7 +165,7 @@ pub struct PublishProperties {
     pub content_type: Option<SharedBytes>,
     pub response_topic: Option<SharedBytes>,
     pub correlation_data: Option<SharedBytes>,
-    pub user_properties: Arc<[(SharedBytes, SharedBytes)]>,
+    pub user_properties: UserProperties,
 }
 
 impl PublishProperties {
@@ -141,10 +216,7 @@ impl PublishProperties {
         if let Some(value) = &self.correlation_data {
             total += 1 + 2 + value.len(); // 0x09 + u16 + bytes
         }
-        for (name, value) in self.user_properties.iter() {
-            total += 1 + 2 + name.len() + 2 + value.len(); // 0x26 + u16 + k + u16 + v
-        }
-        total
+        total + self.user_properties.as_block().len()
     }
 
     /// The length of what [`encode_canonical`](Self::encode_canonical) writes.
@@ -157,10 +229,7 @@ impl PublishProperties {
             + text(&self.response_topic)
             + text(&self.correlation_data);
         if !self.user_properties.is_empty() {
-            total += 2;
-            for (name, value) in self.user_properties.iter() {
-                total += 2 + name.len() + 2 + value.len();
-            }
+            total += 4 + self.user_properties.as_block().len();
         }
         total
     }
@@ -189,7 +258,7 @@ impl PublishProperties {
             return Err(RecipeError::InvalidField("user_properties_count"));
         }
         for (name, value) in self.user_properties.iter() {
-            if !valid_mqtt_utf8(name.as_slice()) || !valid_mqtt_utf8(value.as_slice()) {
+            if !valid_mqtt_utf8(name) || !valid_mqtt_utf8(value) {
                 return Err(RecipeError::InvalidField("user_property"));
             }
         }
@@ -244,13 +313,9 @@ impl PublishProperties {
             out.extend_from_slice(value.as_slice());
         }
         if !self.user_properties.is_empty() {
-            out.extend_from_slice(&(self.user_properties.len() as u16).to_be_bytes());
-            for (name, value) in self.user_properties.iter() {
-                out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-                out.extend_from_slice(name.as_slice());
-                out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-                out.extend_from_slice(value.as_slice());
-            }
+            let block = self.user_properties.as_block();
+            out.extend_from_slice(&(block.len() as u32).to_be_bytes());
+            out.extend_from_slice(block);
         }
         Ok(())
     }
@@ -311,35 +376,15 @@ impl PublishProperties {
         } else {
             None
         };
-        let user_properties: Arc<[(SharedBytes, SharedBytes)]> =
-            if flags & FLAG_USER_PROPERTIES != 0 {
-                let count = usize::from(reader.u16()?);
-                if count == 0 || count > MAX_USER_PROPERTIES {
-                    return Err(RecipeError::InvalidField("user_properties_count"));
-                }
-                let mut pairs = Vec::new();
-                pairs
-                    .try_reserve_exact(count)
-                    .map_err(|_| RecipeError::AllocationFailed)?;
-                for _ in 0..count {
-                    let klen = usize::from(reader.u16()?);
-                    if klen > MAX_PROPERTY_BYTES {
-                        return Err(RecipeError::InvalidField("publish_properties_size"));
-                    }
-                    let k = SharedBytes::copy_from(reader.take(klen)?, MAX_PROPERTY_BYTES)
-                        .map_err(|_| RecipeError::InvalidField("publish_properties_size"))?;
-                    let vlen = usize::from(reader.u16()?);
-                    if vlen > MAX_PROPERTY_BYTES {
-                        return Err(RecipeError::InvalidField("publish_properties_size"));
-                    }
-                    let v = SharedBytes::copy_from(reader.take(vlen)?, MAX_PROPERTY_BYTES)
-                        .map_err(|_| RecipeError::InvalidField("publish_properties_size"))?;
-                    pairs.push((k, v));
-                }
-                Arc::from(pairs)
-            } else {
-                Arc::from([])
-            };
+        let user_properties = if flags & FLAG_USER_PROPERTIES != 0 {
+            let len = reader.u32()? as usize;
+            if len == 0 || len > MAX_CANONICAL_PROPERTY_BYTES {
+                return Err(RecipeError::InvalidField("publish_properties_size"));
+            }
+            UserProperties::from_block(reader.take(len)?)?
+        } else {
+            UserProperties::default()
+        };
         if !reader.bytes.is_empty() {
             return Err(RecipeError::TrailingBytes);
         }
@@ -370,11 +415,12 @@ mod tests {
             content_type: Some(sb(b"application/json")),
             response_topic: Some(sb(b"replies/client-1")),
             correlation_data: Some(sb(&[0x00, 0xfe, 0x01, 0xff])),
-            user_properties: Arc::from([
+            user_properties: UserProperties::from_pairs([
                 (sb(b"trace"), sb(b"first")),
                 (sb(b"trace"), sb(b"second")),
                 (sb(b"env"), sb(b"arm64")),
-            ]),
+            ])
+            .unwrap(),
         };
         let mut encoded = Vec::new();
         props.encode_canonical(&mut encoded).unwrap();
@@ -397,12 +443,42 @@ mod tests {
         );
     }
 
+    /// The pairs keep their order and their duplicates, empty names and
+    /// values among them, in one block encoded as in the packet.
+    #[test]
+    fn user_properties_are_one_block_of_the_packet() {
+        let pairs: [(&[u8], &[u8]); 4] = [(b"a", b"1"), (b"", b""), (b"a", b"1"), (b"b", b"22")];
+        let properties = UserProperties::from_pairs(pairs).unwrap();
+        let block = b"\x26\0\x01a\0\x011\x26\0\0\0\0\x26\0\x01a\0\x011\x26\0\x01b\0\x0222";
+        assert_eq!(properties.as_block(), block);
+        assert_eq!(UserProperties::from_block(block).unwrap(), properties);
+        assert!(properties.iter().eq(pairs));
+        assert_eq!((properties.len(), properties.is_empty()), (4, false));
+        assert!(UserProperties::default().is_empty());
+        // Only whole pairs: a cut block is refused, but between two pairs.
+        for cut in 0..block.len() {
+            let whole = [0, 7, 12, 19].contains(&cut);
+            assert_eq!(UserProperties::from_block(&block[..cut]).is_ok(), whole);
+        }
+        assert!(UserProperties::from_block(b"\x27\0\0\0\0").is_err());
+        let long = [(vec![b'n'; 65_536], vec![])];
+        assert!(UserProperties::from_pairs(long).is_err());
+        // The text is checked where the properties are.
+        for pair in [(&b"\0"[..], &b"v"[..]), (b"n", b"\xff")] {
+            let wrong = PublishProperties {
+                user_properties: UserProperties::from_pairs([pair]).unwrap(),
+                ..PublishProperties::default()
+            };
+            assert!(wrong.check().is_err());
+        }
+    }
+
     #[test]
     fn noncanonical_and_out_of_domain_properties_are_rejected() {
         // Unknown flag bit.
         assert!(PublishProperties::decode_canonical(&[0x20]).is_err());
         // User-properties flag set with zero pairs.
-        assert!(PublishProperties::decode_canonical(&[FLAG_USER_PROPERTIES, 0, 0]).is_err());
+        assert!(PublishProperties::decode_canonical(&[FLAG_USER_PROPERTIES, 0, 0, 0, 0]).is_err());
         // Wildcard in response topic.
         let bad_rt = PublishProperties {
             response_topic: Some(sb(b"replies/+")),

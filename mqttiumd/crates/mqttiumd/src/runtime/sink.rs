@@ -105,7 +105,11 @@ impl Sink<'_, '_> {
             _ => json!({"action":"Resolve"}),
         });
         #[cfg(feature = "model-trace")]
-        let traced = trace_lifecycle_submission(effect.effect(), self.sessions);
+        let traced = trace_lifecycle_submission(
+            effect.effect(),
+            self.sessions,
+            self.limits.capacities().sessions(),
+        );
         match self
             .writer
             .try_send_control_quiet(ControlRequest::Lifecycle(effect, permit))
@@ -166,6 +170,7 @@ impl Sink<'_, '_> {
 fn trace_lifecycle_submission(
     effect: &Effect,
     sessions: &Sessions,
+    capacity: usize,
 ) -> Option<crate::model_trace::Record> {
     use mqttiumd_contract::session::{SessionAction, SessionExpiry};
     let coord = crate::model_trace::Actor::Coord;
@@ -212,7 +217,7 @@ fn trace_lifecycle_submission(
         "creates": expected.is_none(),
         "member": sessions.contains_key(client.as_slice()),
         "sessions": sessions.len(),
-        "capacity": crate::writer::SESSIONS,
+        "capacity": capacity,
         "close_followup": !will && *expiry == SessionExpiry::OnDisconnect,
     });
     Some(crate::model_trace::Record::new(coord, "SubmitOpen", obs))
@@ -934,7 +939,7 @@ impl EffectSink for Sink<'_, '_> {
                                 self.limits.ordinary_inputs,
                             ) == 0
                             {
-                                if self.pending_work.len() < crate::writer::SESSIONS {
+                                if self.pending_work.len() < self.limits.capacities().sessions() {
                                     self.pending_work.push_back(session);
                                 }
                             } else if self.queued_work_sessions.insert(session) {
@@ -1612,7 +1617,7 @@ impl Sink<'_, '_> {
             Effect::Continue { continuation } => {
                 self.inputs.push_front(Input::Continue {
                     continuation: *continuation,
-                    budget: TURN_WORK,
+                    budget: self.limits.turn_work,
                 });
                 let _ = effect.into_parts();
                 SubmitResult::Accepted

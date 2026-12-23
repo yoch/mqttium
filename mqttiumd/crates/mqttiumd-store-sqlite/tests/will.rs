@@ -23,7 +23,8 @@ use mqttiumd_lab::store::conformance::{
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, Budget, DurableStore, ReadBudget, ReadError, ReceiptLimit,
+    AdminCommand, AdminDone, Budget, DurableStore, OpenReceipts, ReadBudget, ReadError,
+    ReceiptLimit,
 };
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
@@ -595,10 +596,10 @@ fn will_page_checks_byte_budget_before_copy() {
 fn canonical_pressure(mut store: impl DurableStore) {
     let epoch = open(&mut store);
     let payload = bytes(&vec![b'x'; 32768]);
-    let mut expected_bytes = 0usize;
+    let mut expected_bytes = 0u64;
     let mut accepted = 0u64;
     let mut blocked = None;
-    for n in 0..300u64 {
+    for n in 0..600u64 {
         let op = operation_id(epoch, 2 * n + 1);
         let request = command(
             op,
@@ -623,11 +624,11 @@ fn canonical_pressure(mut store: impl DurableStore) {
             .get()
             .encode_canonical(&mut canonical)
             .unwrap();
-        let size = canonical.len();
+        let size = canonical.len() as u64;
         let result = store.apply(&request);
         if expected_bytes
             .checked_add(size)
-            .is_none_or(|n| n > 8 * 1024 * 1024)
+            .is_none_or(|n| n > OpenReceipts::MAX_BYTES)
         {
             assert_eq!(
                 result.reply(),
@@ -668,7 +669,7 @@ fn canonical_pressure(mut store: impl DurableStore) {
         );
     }
     let blocked = blocked.expect("real large recipe ceiling reached");
-    assert!((200..300).contains(&accepted));
+    assert!((500..512).contains(&accepted));
     assert!(
         matches!(
             store.resolve_and_fence(blocked).outcome,

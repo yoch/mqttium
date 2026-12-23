@@ -134,7 +134,7 @@ fn actions(mlog: PathBuf, frames: &Rc<RefCell<Vec<Vec<u16>>>>) -> Actions {
             ["fill-sessions"] => {
                 let writer = world.writer_loop.as_mut()?;
                 let mut created = 0usize;
-                for index in 1..crate::writer::SESSIONS {
+                for index in 1..Capacities::DEFAULT.sessions() {
                     let created_now =
                         writer.admin_for_test(mqttiumd_store_api::AdminCommand::CreateSession {
                             client_id: format!("r7-fill-{index}").into_bytes(),
@@ -249,7 +249,7 @@ fn a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_recor
     )
     .unwrap();
     let state = mqttiumd_store_api::DurableStore::snapshot(store.store()).unwrap();
-    assert_eq!(state.sessions.len(), crate::writer::SESSIONS);
+    assert_eq!(state.sessions.len(), Capacities::DEFAULT.sessions());
     assert!(
         !state
             .sessions

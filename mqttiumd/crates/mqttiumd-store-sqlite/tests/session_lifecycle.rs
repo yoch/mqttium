@@ -141,7 +141,7 @@ fn opening(
     lifecycle(
         operation,
         SessionAction::Open {
-            client_id: SharedBytes::copy_from(name, 1024).unwrap(),
+            client_id: SharedBytes::copy_from(name, name.len()).unwrap(),
             expected,
             clean_start,
             expiry,
@@ -1530,7 +1530,9 @@ fn a_secured_open_of_an_unowned_client_id_is_rejected_with_certainty() {
     limits.max_sessions = 8;
     let policy = mqttiumd_store_sqlite::StoragePolicy {
         fingerprint: [7; 32],
-        owners: [(b"owned".to_vec(), "sensor".to_owned())].into(),
+        owners: [&b"owned"[..], &[b'c'; 65_535]]
+            .map(|id| (id.to_vec(), "sensor".to_owned()))
+            .into(),
     };
     let mut store = SqliteStore::create_secured(
         &directory.database(),
@@ -1555,12 +1557,14 @@ fn a_secured_open_of_an_unowned_client_id_is_rejected_with_certainty() {
         )),
         "the rejection is durable: a replay gets the same answer"
     );
-    let (_, present) = expect_open(store.apply(&opening(
-        operation_id(epoch, 2),
-        b"owned",
-        None,
-        true,
-        SessionExpiry::OnDisconnect,
-    )));
-    assert!(!present, "the owned ClientID still opens");
+    for (sequence, owned) in (2..).zip(policy.owners.keys()) {
+        let (_, present) = expect_open(store.apply(&opening(
+            operation_id(epoch, sequence),
+            owned,
+            None,
+            true,
+            SessionExpiry::OnDisconnect,
+        )));
+        assert!(!present, "an owned ClientID, the longest too, still opens");
+    }
 }
