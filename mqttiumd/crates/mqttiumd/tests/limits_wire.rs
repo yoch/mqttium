@@ -36,6 +36,8 @@ const RETAINED_TOPICS: usize = 4_096;
 const TARGETS: usize = 1_024;
 const OUTPUT_SLOTS: usize = 256;
 const TLS_HANDSHAKES: usize = 64;
+/// `mqttiumd_tls_handshake_timeout`, the default.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTIONS: usize = 4_096;
 
 /// Quota exceeded.
@@ -2410,16 +2412,33 @@ fn the_tls_handshake_limit() {
         let events = broker.events_after(mark);
         events.iter().filter(|e| kind(e) == name).count()
     };
-    let mut stalled: Vec<TcpStream> = (0..TLS_HANDSHAKES)
-        .map(|_| tls::stalled(addr, &pki))
+    let leaving = tls::stalled(addr, &pki);
+    let (placed, places) = std::sync::mpsc::channel();
+    let staying: Vec<_> = (1..TLS_HANDSHAKES)
+        .map(|_| {
+            let (mut client, placed) = (tls::stalled(addr, &pki), placed.clone());
+            std::thread::spawn(move || {
+                tls::placed(&client);
+                let since = Instant::now();
+                placed.send(()).unwrap();
+                assert!(tls::ended_within(&mut client, Duration::from_secs(30)));
+                since.elapsed()
+            })
+        })
         .collect();
+    drop(placed);
     // One that comes right behind them may be seen before the last of them.
-    stalled.iter().for_each(tls::placed);
+    tls::placed(&leaving);
+    for _ in &staying {
+        places.recv().expect("a stalled client got no place");
+    }
     std::thread::scope(|scope| {
         let over = scope.spawn(|| {
             let mut over = tls::TlsClient::open(addr, &pki).expect("the 65th handshake");
+            let since = Instant::now();
             assert_eq!(over.connect("t0002"), 0);
             over.ping();
+            since
         });
         control.ping();
         last.ping();
@@ -2429,27 +2448,27 @@ fn the_tls_handshake_limit() {
             std::thread::sleep(Duration::from_millis(10));
         }
         std::thread::sleep(Duration::from_millis(300));
-        // While none of the 64 has left nor reached its deadline.
-        let authenticated = since_mark("tls_authenticated");
+        // A place frees when this one leaves, or, on a slow machine, when the
+        // first of the 64 reaches its deadline, two seconds at least from
+        // `started`.
+        let frees = Instant::now().min(started + HANDSHAKE_TIMEOUT);
+        drop(leaving);
         assert!(
-            authenticated == 0 || started.elapsed() > Duration::from_secs(2),
+            over.join().unwrap() >= frees,
             "a 65th handshake took a place while 64 were in progress"
         );
-        // One of them leaves: its place frees.
-        drop(stalled.remove(0));
-        over.join().unwrap();
     });
     assert_eq!(since_mark("tls_authenticated"), 1);
     assert_eq!(since_mark("connection_refused"), 0);
-    // The deadline ends the stalled ones; a handshake succeeds again.
-    let start = Instant::now();
-    for stream in &mut stalled {
+    // Each of the others is closed at its deadline, from its own place; a
+    // handshake succeeds again.
+    for client in staying {
+        let held = client.join().unwrap();
         assert!(
-            tls::ended_within(stream, Duration::from_secs(5)),
-            "a stalled handshake outlived its deadline"
+            held > HANDSHAKE_TIMEOUT / 2 && held < HANDSHAKE_TIMEOUT * 3 / 2,
+            "closed {held:?} after it got its place"
         );
     }
-    assert!(start.elapsed() < Duration::from_secs(5));
     let mut again = tls::TlsClient::open(addr, &pki).expect("a handshake after the reaping");
     assert_eq!(again.connect("t0003"), 0);
     again.ping();
