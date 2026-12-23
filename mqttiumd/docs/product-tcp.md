@@ -519,7 +519,10 @@ An end does not wait for ever. When nothing of the client was taken for the
 time of `mqttiumd_credit_timeout`, 5 s by default, the PUBLISH, SUBSCRIBE and
 UNSUBSCRIBE packets still waiting are given up, and those behind them as well:
 none is taken after an earlier one was given up. A DISCONNECT behind them is
-read all the same, with its own expiry and Will decision. At QoS 2 the broker
+read all the same, with its own expiry and Will decision. The broker reads
+only some tens of packets behind one that waits, though: a DISCONNECT behind
+more than that is still in the socket when the connection closes, is not read,
+and the Will is published. At QoS 2 the broker
 takes at most eight publications without a PUBREL, whether the client stays or
 not: after the end of the input no PUBREL can come, so the ninth and every
 publication at QoS 1 or 2 behind it are given up at once. A client that sends

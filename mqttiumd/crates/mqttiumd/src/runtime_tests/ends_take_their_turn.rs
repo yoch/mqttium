@@ -522,6 +522,9 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
             input: None,
             in_line: true,
         });
+        // The answers to the PINGREQ are written, and no report of it asks for
+        // a visit.
+        peer.io.pause_wire_progress(true);
         let pings = [0xc0, 0].repeat(net::INPUT_SLOTS);
         ends_with(world.runtime, generation, &world.publisher.1, &pings);
         until(world.runtime, |r| {
