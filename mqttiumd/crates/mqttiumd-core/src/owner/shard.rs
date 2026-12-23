@@ -754,7 +754,7 @@ impl Owner {
 
         let mut draft = self.new_draft();
         let outcome = (|| {
-            let emission = match self.plan_delivery_emit(&delivery, &mut draft) {
+            let emission = match self.plan_delivery_emit(&delivery, false, &mut draft) {
                 Ok(Emission::Frame(effect, connection)) => Some((effect, connection)),
                 Ok(Emission::Held | Emission::TooLarge) => None,
                 Err(Stop::Need(need)) => return ShardStepOutcome::NeedCapacity(need),
@@ -2121,5 +2121,93 @@ mod tests {
             crate::owner::StepResult::Fatal(CoreFault::ImpossibleInput)
         ));
         assert!(!shard1.last_step_absorbed());
+    }
+
+    /// A committed claim a shard receives takes its place after every row
+    /// the session holds: it waits behind one that is not sent yet.
+    #[test]
+    fn a_shard_claim_goes_after_every_row_held() {
+        let (_, mut shard, _) = build_cluster();
+        let target = SessionId::new(2);
+        let publication = |epoch, owner, seq| {
+            crate::contract::ids::PublicationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(epoch),
+                LogicalOwnerId::new(owner),
+                crate::contract::ids::PublicationSeq::new(seq),
+            )
+        };
+        shard.shard_notify_dirty(target, true);
+        let mut sink = Taking(Vec::new());
+        let _ = shard.step_and_dispatch(Input::WorkAvailable { session: target }, TURN, &mut sink);
+        let read = sink
+            .0
+            .iter()
+            .find_map(|e| matches!(e.effect(), Effect::LoadWork { .. }).then_some(e.id()))
+            .unwrap();
+        let mut items = crate::contract::capacity::BoundedVec::with_capacity(1).unwrap();
+        items
+            .try_push(WorkItem {
+                delivery: DeliveryId {
+                    publication: publication(1, 0, 9),
+                    index: 0,
+                },
+                target,
+                target_revision: Revision::new(1),
+                qos: Qos::AtLeastOnce,
+                cause: crate::contract::command::DeliveryCause::LiveExact,
+                retain: false,
+                expiry: None,
+                properties: None,
+                topic: bytes(b"t/a"),
+                payload: bytes(b"stored"),
+                claim: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            shard.step_and_dispatch(
+                Input::WorkPage {
+                    effect: read,
+                    session: target,
+                    items,
+                    next: None,
+                },
+                TURN,
+                &mut sink,
+            ),
+            (StepOutcome::Applied { .. }, _)
+        ));
+        let claim = DelegatedClaim {
+            delivery: DeliveryId {
+                publication: publication(2, 0, 1),
+                index: 0,
+            },
+            target,
+            target_revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            claim_operation: OperationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(2),
+                LogicalOwnerId::new(0),
+                crate::contract::ids::OperationSeq::new(1),
+            ),
+            packet_id: OutboundPacketId::new(1).unwrap(),
+            generation: ConnectionGeneration::new(20),
+        };
+        assert_eq!(
+            shard.step_shard_inline_committed(
+                &claim,
+                bytes(b"t/a"),
+                bytes(b"claimed"),
+                None,
+                Some(&mut Taking(Vec::new())),
+            ),
+            ShardStepOutcome::Applied {
+                accepted: 0,
+                emitted: false,
+            },
+            "the stored row goes first"
+        );
+        shard.pubsub.assert_indices_kept();
     }
 }
