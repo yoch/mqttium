@@ -69,8 +69,8 @@ pub(super) struct State {
     /// inventory's start: a stored delivery that ends, or a retained value
     /// cleared or replaced, owes that read.
     stored: bool,
-    /// A policy reload is under way: no Will publication is planned until
-    /// it is done (`Owner::set_will_gated`).
+    /// A policy reload is under way, or the broker stops: no Will
+    /// publication is planned meanwhile (`Owner::set_will_gated`).
     gated: bool,
 }
 impl State {
@@ -188,11 +188,17 @@ impl Owner {
     /// Holds (`true`) or releases the planning of Will publications while
     /// a policy reload is under way: a Will is judged under the policy in
     /// force when it fires, never published by a user the reload removed.
-    /// While held no read of the inventory starts and a page read before
-    /// is answered "again"; the Wills stay owed, so the discovery the
-    /// caller asks for after releasing loses none.
+    /// A stop holds it too, for good. While held no read of the inventory
+    /// starts and a page read before is answered "again"; the Wills stay
+    /// owed, so the discovery the caller asks for after releasing, or the
+    /// next start, loses none.
     pub fn set_will_gated(&mut self, gated: bool) {
         self.wills.gated = gated;
+    }
+    /// The deadline at which the Wills refused or deferred are read again.
+    #[must_use]
+    pub fn will_retry(&self) -> Option<DeadlineToken> {
+        self.wills.retry
     }
     /// Whether `token` is a deadline of the Wills.
     #[must_use]

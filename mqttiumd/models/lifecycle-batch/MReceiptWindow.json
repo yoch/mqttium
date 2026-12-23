@@ -1,17 +1,50 @@
 {
   "module": "MReceiptWindow.tla",
-  "status": "specification",
+  "status": "refinement",
   "acceptance": 2,
-  "applies_to": "proposed",
-  "summary": "Owner receipt window and per-kind open reserve (records 0027 and 0069): reserving 64 of the 3,584 data-window receipts by kind for session opens only while collection continues whenever consumed receipts remain ensures every waiting open passes under unstoppable delivery continuations, no continuation ever lacks a receipt from its 512 reserve, and the 4,096 window is never passed.",
+  "applies_to": "head",
+  "summary": "The owner's receipt window and the parts of the two kinds of new work (records 0027 and 0069): of the 3,584 positions of new work, a part is held for session opens alone and one for publications and subscriptions alone. While collection continues whenever consumed receipts remain, every waiting open and every waiting publication passes, though neither deliveries, nor opens, nor publications ever stop; no continuation lacks a receipt of its 512, and the window of 4,096 is never passed.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+    "mqttiumd/crates/mqttiumd-contract/src/receipts.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_plan.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+      "test": "a_session_open_finds_its_part_whatever_the_rest_takes"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+      "test": "a_publication_finds_a_receipt_whatever_opens_and_continuations_take"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+      "test": "business_cannot_spend_the_continuation_window"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+      "test": "pressure_can_close_a_short_known_prefix_without_crossing_its_next_hole"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-contract/src/receipts.rs",
+      "test": "the_window_is_shared_so_that_every_kind_keeps_its_part"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_plan.rs",
+      "test": "a_client_connects_while_the_deliveries_hold_every_receipt"
+    }
+  ],
   "mutant_actions": {},
   "witnesses": {
     "EveryOpenPasses": [
       "MReceiptWindow-reach-full-open-wait.cfg"
+    ],
+    "EveryPublicationPasses": [
+      "MReceiptWindow-reach-full-publication-wait.cfg"
     ]
   },
   "configs": [
@@ -23,9 +56,21 @@
         "TypeOK",
         "WindowNotPassed",
         "ContinuationHasReceipt",
-        "OpenReserveHeld"
+        "PartsHeld"
       ],
       "property": "EveryOpenPasses"
+    },
+    {
+      "config": "MReceiptWindow-repaired-publications.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WindowNotPassed",
+        "ContinuationHasReceipt",
+        "PartsHeld"
+      ],
+      "property": "EveryPublicationPasses"
     },
     {
       "config": "MReceiptWindow-reach-full-open-wait.cfg",
@@ -34,15 +79,40 @@
       "invariant": "NoFullOpenWaitWitness"
     },
     {
+      "config": "MReceiptWindow-reach-full-publication-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullPublicationWaitWitness"
+    },
+    {
       "config": "MReceiptWindow-mut-no-open-reserve.cfg",
       "kind": "guard",
       "expect": "liveness",
       "property": "EveryOpenPasses",
       "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Receipt-window open reserve is being built on branch many-clients-findings; replay tests will land with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "a_session_open_finds_its_part_whatever_the_rest_takes"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_plan.rs",
+          "test": "a_client_connects_while_the_deliveries_hold_every_receipt"
+        }
+      ]
+    },
+    {
+      "config": "MReceiptWindow-mut-no-business-reserve.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryPublicationPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "a_publication_finds_a_receipt_whatever_opens_and_continuations_take"
+        }
+      ]
     },
     {
       "config": "MReceiptWindow-mut-reserve-on-total.cfg",
@@ -50,20 +120,28 @@
       "expect": "liveness",
       "property": "EveryOpenPasses",
       "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Receipt-window open reserve is being built on branch many-clients-findings; replay tests will land with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "a_session_open_finds_its_part_whatever_the_rest_takes"
+        }
+      ]
     },
     {
       "config": "MReceiptWindow-mut-reserve-from-continuations.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ContinuationHasReceipt",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Receipt-window open reserve is being built on branch many-clients-findings; replay tests will land with it."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "a_session_open_finds_its_part_whatever_the_rest_takes"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+          "test": "business_cannot_spend_the_continuation_window"
+        }
+      ]
     },
     {
       "config": "MReceiptWindow-comp-faster-collection-no-reserve.cfg",

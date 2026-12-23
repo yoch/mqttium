@@ -53,6 +53,7 @@ use mqttiumd_contract::receipts::{
 };
 use mqttiumd_contract::retained::MAX_REPLAYS;
 use mqttiumd_contract::will::WillIntent;
+use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore,
     ExpiryCursor, Limits, MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
@@ -1223,10 +1224,36 @@ enum Checkpoint {
         /// The worker's result, sent before its thread ends; disconnected
         /// without a result if it panicked. The writer reads the result
         /// here and never joins the thread on the request path.
-        done: std::sync::mpsc::Receiver<ImageResult>,
+        done: ImageDone,
     },
     /// `<path>` names the checkpoint at `R1`.
     Installed,
+}
+
+/// The end of the worker's image, and what the image completed so far.
+struct ImageDone {
+    result: std::sync::mpsc::Receiver<ImageResult>,
+    steps: Progress,
+}
+
+impl ImageDone {
+    /// The worker's result, however long its image takes. Whoever watches
+    /// this thread (the end of the broker) sees the image advance.
+    fn wait(&self) -> Result<ImageResult, std::sync::mpsc::RecvError> {
+        use std::sync::mpsc::{RecvError, RecvTimeoutError};
+        let mut steps = self.steps.steps();
+        loop {
+            match self.result.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return Ok(result),
+                Err(RecvTimeoutError::Disconnected) => return Err(RecvError),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.steps.steps() != steps {
+                steps = self.steps.steps();
+                let _ = mqttiumd_store_api::progress::advance();
+            }
+        }
+    }
 }
 
 /// The repair of a log whose name no longer refers to the file appended to:
@@ -1238,8 +1265,8 @@ enum Repair {
     Log,
 }
 
-/// A started image worker, and the channel its end disconnects.
-type ImageWorker = (JoinHandle<()>, std::sync::mpsc::Receiver<ImageResult>);
+/// A started image worker, and what its end is known by.
+type ImageWorker = (JoinHandle<()>, ImageDone);
 
 /// What the worker publishes once its image is written, or failed.
 type ImageResult = Result<PreparedImage, OpenError>;
@@ -2289,16 +2316,22 @@ impl LogStore {
         // The result is sent before the thread ends; a panic drops the
         // sender (declared first, dropped last) with no result.
         let (result, done) = std::sync::mpsc::channel::<ImageResult>();
+        let steps = Progress::default();
+        let done = ImageDone {
+            result: done,
+            steps: steps.clone(),
+        };
         std::thread::Builder::new()
             .name("mqttiumd-log-checkpoint".to_owned())
             .spawn(move || {
                 let result = result;
-                #[cfg(feature = "log-write-points")]
-                if let Some(gate) = gate {
-                    gate();
-                }
-                let image =
-                    prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease);
+                let image = steps.watch(|| {
+                    #[cfg(feature = "log-write-points")]
+                    if let Some(gate) = gate {
+                        gate();
+                    }
+                    prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease)
+                });
                 // The share of the lease ends with the image: the thread's
                 // teardown holds nothing of the store.
                 drop(lease);
@@ -2410,7 +2443,7 @@ impl LogStore {
                     // be tearing down after its result was sent.
                     use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
                     let published = match mode {
-                        Advance::Background => match done.try_recv() {
+                        Advance::Background => match done.result.try_recv() {
                             Ok(result) => Some(Ok(result)),
                             Err(TryRecvError::Empty) => None,
                             Err(TryRecvError::Disconnected) => Some(Err(())),
@@ -2421,13 +2454,13 @@ impl LogStore {
                             {
                                 self.cap_wait_asked = Some(wait);
                             }
-                            match done.recv_timeout(wait) {
+                            match done.result.recv_timeout(wait) {
                                 Ok(result) => Some(Ok(result)),
                                 Err(RecvTimeoutError::Timeout) => None,
                                 Err(RecvTimeoutError::Disconnected) => Some(Err(())),
                             }
                         }
-                        Advance::Join => Some(done.recv().map_err(|_| ())),
+                        Advance::Join => Some(done.wait().map_err(|_| ())),
                     };
                     let Some(published) = published else {
                         return Ok(false);
@@ -2643,7 +2676,7 @@ impl LogStore {
         else {
             unreachable!("matched above");
         };
-        match done.recv() {
+        match done.wait() {
             Ok(Ok(image)) => {
                 let _ = remove_file(&image.path);
             }

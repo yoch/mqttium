@@ -37,7 +37,7 @@ fn harness_with(name: &str, payload_bytes: PayloadBytes) -> Harness {
 }
 
 /// `harness_with` for `max_sessions` sessions, under `limits`.
-fn harness_sized(
+pub(super) fn harness_sized(
     name: &str,
     payload_bytes: PayloadBytes,
     max_sessions: u32,
@@ -257,6 +257,8 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
         ),
         StepOutcome::Applied { .. }
     ));
+    // The worker notes the session of each answer it steps.
+    worker.note_detach_of(Some(session));
     worker.drain_coord_messages().unwrap();
     assert_eq!(worker.owner.connection_of(session), None);
     assert!(completed.load(Ordering::Acquire));

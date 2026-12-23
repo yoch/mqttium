@@ -117,7 +117,7 @@ fn will_open_end_and_publication_have_distinct_strict_roundtrips() {
         assert_eq!(
             ReceiptClass::of(recipe),
             if i == 0 {
-                ReceiptClass::Business
+                ReceiptClass::Open
             } else {
                 ReceiptClass::Control
             }

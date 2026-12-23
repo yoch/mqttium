@@ -5,7 +5,7 @@
 use super::*;
 use crate::session_time::testing::FakeClock;
 
-fn sample(tick: u64) -> SessionClockReading {
+pub(super) fn sample(tick: u64) -> SessionClockReading {
     SessionClockReading {
         domain: [53; 32],
         tick,
@@ -21,7 +21,7 @@ fn queue_due_expiries(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize
 
 /// `count` sessions of one second's expiry, each detached by its
 /// transport's loss, not yet due.
-fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) {
+pub(super) fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) {
     for n in 0..count {
         let (generation, mut client) = peer(runtime);
         let mut connect = connect_packet(format!("due-{n}").as_bytes());
@@ -42,7 +42,7 @@ fn detach_expiring_sessions(runtime: &mut Runtime<'_>, count: usize) {
 
 /// The session clock passes the deadline of the `count` sessions detached
 /// by `detach_expiring_sessions`: their expiries are queued.
-fn make_due(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
+pub(super) fn make_due(runtime: &mut Runtime<'_>, clock: &FakeClock, count: usize) {
     clock.set(sample(1_000_000_000));
     while runtime.lifecycle.expiries_waiting() < count {
         runtime.expire_sessions().unwrap();

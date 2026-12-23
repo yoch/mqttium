@@ -103,8 +103,8 @@ in its `restart_required` record.
 | - | - | - | - | - |
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the next segment may reach twice the value) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
-| `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 10 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
-| `mqttiumd_stop_timeout` | Wait for the store to stop (in `log` mode, a final checkpoint) before the stop is reported incomplete (`shutdown_incomplete`, `writer_deadline`) | 5 s | 5 to 600 s | Raising lets a large final checkpoint end cleanly; it also delays the exit of a broker whose store does not answer |
+| `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
+| `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`) | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept |
 | `mqttiumd_partial_packet_timeout` | Time a peer may take to finish a packet it started, counted from the first moment no more of its bytes are there to read; past it the connection ends (`partial_packet_timeout`) | 5 s | 1 to 120 s | Raising serves peers on slow or lossy links that send large packets in pieces, at the cost of holding a started packet's memory (up to the packet bound) longer for a peer that never finishes; lowering frees it sooner. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
@@ -213,7 +213,7 @@ recipient queue. An epoch belongs to the broker lifetime, not each connection.
 
 The coordinator waits for the writer's start-up (the store opened and the
 broker epoch written) as long as it advances: once it has completed no step
-for 10 seconds, neither pages checked, a row read, a record of the log
+for 60 seconds, neither pages checked, a row read, a record of the log
 replayed nor a part of a new image synced, the start is refused with `startup_deadline`. The time a store
 takes to open grows with what it holds, up to its limits, and is not bounded.
 A stop asked for meanwhile is heard at the next step: the start ends with
@@ -227,7 +227,7 @@ start, or from its last progress for the two whose work grows with the store
 `startup_collection_deadline`, `receipt_registration_deadline`,
 `startup_reconcile_deadline`, `shard_startup_deadline` or
 `shard_receipt_registration_deadline`).
-`mqttiumd_startup_timeout` sets the bound (10 s by default, settable from 10
+`mqttiumd_startup_timeout` sets the bound (60 s by default, settable from 10
 to 600 s).
 With an available journal, every refusal, at start-up or while serving,
 is journalled as `startup_or_runtime_refused` with its code; a failure
@@ -239,17 +239,14 @@ before it exits with status 2. One exception: a delivery shard left
 running at the stop (`shard_shutdown_deadline`, journalled as
 `shutdown_incomplete`) is the run's result, and an earlier failure is
 journalled before it as a refusal.
-The writer is then given `mqttiumd_stop_timeout` to stop (5 s by default,
-settable from 5 to 600 s). A writer that has not ended by
-then is journalled after the refusal as `shutdown_incomplete`
-(`writer_deadline`, outcome unknown), and no `stopped` record follows; it
-does not replace the refusal's code. Only a run with no failure of its own
-returns `writer_shutdown_deadline`. The process exits without waiting for
-that writer: the store's lease, a lock on a file beside the database, ends
-with the process, and the store is left as after a loss of the process. In
-`--storage-mode log` the writer's stop writes a checkpoint image, so a
-start-up or stop on a slow medium reaches these bounds sooner than in
-`durable` mode.
+The writer is then waited for as in any stop (below, "Stopping the
+broker"). One given up is journalled after the refusal as
+`shutdown_incomplete` (`writer_deadline`, outcome unknown), and no `stopped`
+record follows; it does not replace the refusal's code. Only a run with no
+failure of its own returns `writer_shutdown_deadline`. The process exits
+without waiting for that writer: the store's lease, a lock on a file beside
+the database, ends with the process, and the store is left as after a loss
+of the process.
 
 For initially QoS 0, keep the subscribers online. In two separate terminals,
 run these commands and wait for `subscription_ready` in their new event files:
@@ -584,13 +581,24 @@ raises the soft limit to the hard limit, and nothing has to be set. A hard
 limit below the need does not refuse the start: the broker serves the
 connections there is room for, refuses the next ones as above, and says so
 on standard error and in the journal (`startup_warning`, with both numbers;
-`max_connections` of the `ready` event is the number served). Raise the hard
+`max_connections` of the `ready` event is the number served). The start also
+gives the kernel's table of the process's descriptors the size of the run, so
+that it does not grow while the clients come: 8,192 places and 66 KiB for
+4,096 connections, 131,072 places and 1 MiB for 100,000. Raise the hard
 limit of the service then, for example with systemd:
 
 ```ini
 [Service]
 LimitNOFILE=8192
 ```
+
+(["Stopping the broker"](#stopping-the-broker) has the whole unit.)
+
+The kernel setting `net.core.somaxconn` bounds the clients that may arrive at
+the same instant on a listening socket, 4,096 by default on current kernels:
+they wait there to be accepted. The kernel drops the connections past it, their
+clients try again a second later or more, and `nstat -az TcpExtListenDrops`
+counts the drops.
 
 If descriptors or memory run out all the same (another program took the
 system's, or the limit was lowered while the broker runs), the connections
@@ -1025,6 +1033,8 @@ removes the cumulative receipt ceiling described below. Outgoing QoS 1 numbers
 are recycled after known durable Finish application; session capacity, active
 claims, checked causal identities and storage budgets remain finite.
 
+### Stopping the broker
+
 SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
 the writer; SIGHUP reloads the configuration (see the migration guide). At the
 stop, before the first connection is closed, every taken CONNECT not yet
@@ -1046,12 +1056,69 @@ when the calling thread has not blocked them, the run installs a process-wide
 handler instead, and any of the three signals, SIGHUP included, stops the run
 cleanly.
 
-Accepted commands are not called certainly rejected. Shutdown has
-a finite deadline; a stuck storage operation reports incomplete shutdown with
-unknown outcome. SIGKILL has no graceful drain and depends on SQLite recovery.
-Normal shutdown gives zero-policy session ends two seconds to complete while
-preserving persistent state. An unresolved end is reported as incomplete;
-the next actual epoch opening still finalizes previous zero-policy sessions.
+The stop lasts as long as it advances. The listeners end first. Then its
+phases follow one another: the clients (their connections closed, the ends of
+their sessions and the commands already accepted committed), the transports,
+the delivery shards, and the store with its last image (`log` and `volatile`
+modes); the journal has a `shutdown_step` for each one complete. A phase
+is given up once it has completed no step for `mqttiumd_stop_timeout`
+(60 s by default, settable from 5 to 600 s); one that waits for a store
+already found stuck is given one second, unless the store completes something
+again. A step is something that
+cannot happen twice in one stop, so the stop always ends: a store that
+refuses every write completes none. Every five seconds, and at once when
+SIGINT or SIGTERM is received again, the journal says where the stop is:
+`shutdown_progress`, with the `phase`, what is `left`, the `steps` completed
+and the time `since_last_step_ms`. A signal received again shortens nothing.
+
+The stop commits only what the next start could not find out by itself. A
+session whose expiry is zero is left as it is: the next start erases it, with
+its subscriptions and its queue, before the broker serves. A Will is left too:
+the next start publishes it, as soon as it serves, and the stop publishes
+none. What is committed is the instant from which a finite Session Expiry
+Interval is counted, the interval a DISCONNECT changed, and the Will a normal
+DISCONNECT discarded. So is the end of a session whose interval had passed.
+
+A phase given up is reported by `shutdown_incomplete`, whose `code` names it
+(`pending_or_unknown` for the clients, `socket_deadline`,
+`boot_timer_deadline`, `shard_deadline`, `writer_deadline`); the next ones
+follow all the same, no `stopped` record is written and the exit status is 2.
+Nor is one written when the broker stops because it failed while it served: it
+then commits no end at all.
+Accepted commands are not called certainly rejected: their outcome is unknown.
+The next start finds the store as after a loss of the process: it erases the
+sessions of zero expiry, counts a finite interval from that start, and
+publishes the Will of each client whose end was not committed.
+
+Under systemd, the broker says when it is ready, when it stops, and that it
+still advances, so the two timeouts of the unit only bound a broker that says
+nothing:
+
+```ini
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/mqttiumd --config /etc/mqttiumd/mqttiumd.conf
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStartSec=90
+TimeoutStopSec=90
+LimitNOFILE=8192
+```
+
+Keep both above `mqttiumd_startup_timeout` and `mqttiumd_stop_timeout`. A
+container runtime hears nothing of this and kills the broker a fixed time
+after its signal, 10 s for Docker and 30 s for Kubernetes: raise it
+(`--stop-timeout`, `terminationGracePeriodSeconds`) above the time a stop
+takes with your clients and your store. In `volatile` mode that time must
+cover one whole image of the store, and in `log` mode two: the one under way
+at the signal is finished, and another follows if anything was committed
+since. The journal of a stop shows how
+long it took: from the `shutdown_step` before the image's record
+(`log_checkpoint_saved` or `volatile_snapshot_saved`, with `forced` true) to
+that record. A broker killed before its end is found in `durable` and `log`
+modes as after any loss of the process; in `volatile` mode everything since
+the last whole snapshot is lost. A periodic snapshot under way at the signal
+is given up and none starts after it, since the last one holds all of it: a
+broker killed during the last one goes back to the snapshot before both.
 
 ## Live receipt retirement
 
@@ -1064,7 +1131,10 @@ or an incoming QoS 2 marker can outlast the full admission/claim receipt.
 
 Each origin has at most 4,096 issued but not durably confirmed positions. New
 business stops at span 3,584, leaving 512 positions for inbound, outgoing and
-session-termination continuations. Ordinary
+session-termination continuations. Of the 3,584, 64 are for session opens
+alone and 512 for the other new work alone: neither the other kind nor the
+continuations take what a kind has not taken of its own, so a client connects,
+publishes and subscribes while deliveries and other clients fill the rest. Ordinary
 business cannot spend the final 512 of the 65,536 physical receipt
 slots. Resolution uses its original operation identity. Maintenance itself
 creates neither an OperationId nor another receipt. Its reserved paths can

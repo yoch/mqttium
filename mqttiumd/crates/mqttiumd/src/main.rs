@@ -579,6 +579,7 @@ fn from_arguments(
         auth,
         access,
         reload,
+        service_manager: mqttiumd::service_manager::ServiceManager::of_this_process(),
     })
 }
 

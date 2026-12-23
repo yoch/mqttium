@@ -46,8 +46,8 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{SubscriptionOptions, WorkCursor};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, MAX_COLLECTION_ROWS, MAX_RECEIPT_ORIGINS,
-    RECEIPT_CONTROL_RESERVE, RECEIPT_DATA_WINDOW, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure,
-    ReceiptCollection, ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
+    RECEIPT_CONTROL_RESERVE, RECEIPT_WINDOW, ReceiptClass, ReceiptClosure, ReceiptCollection,
+    ReceiptCollectionRefusal, ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::retained::RetainMask;
 use mqttiumd_contract::scoped_map::ScopedKey;
@@ -1372,16 +1372,11 @@ impl VolatileStore {
                 .sequence()
                 .get()
                 .checked_sub(closure.through.get());
-            let window = if class == Some(ReceiptClass::Business) {
-                RECEIPT_DATA_WINDOW
-            } else {
-                RECEIPT_WINDOW
-            };
-            if span.is_none_or(|span| span > window as u64) {
+            if span.is_none_or(|span| span > RECEIPT_WINDOW as u64) {
                 return false;
             }
         }
-        class != Some(ReceiptClass::Business)
+        !class.is_some_and(ReceiptClass::starts_work)
             || self.receipt_frontiers.is_empty()
             || self.accounts.receipt_slots.get()
                 < self
@@ -4541,6 +4536,8 @@ impl DurableStore for VolatileStore {
             // Preflight all session cancellations before mutating.
             let mut cancel_plans = Vec::with_capacity(expired.len());
             for session in expired {
+                // Counted only: a stop is heard at the step that follows.
+                let _ = mqttiumd_store_api::progress::advance();
                 let plan = self
                     .preflight_cancel_session(session)
                     .map_err(|_| ReadError::InvalidData)?;
@@ -4567,6 +4564,7 @@ impl DurableStore for VolatileStore {
                     }
                 }
                 for (session, plan) in cancel_plans {
+                    let _ = mqttiumd_store_api::progress::advance();
                     self.cancel_session_in_place(session, plan);
                 }
                 self.revision = next_rev;

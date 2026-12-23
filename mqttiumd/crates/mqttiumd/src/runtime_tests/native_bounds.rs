@@ -87,6 +87,7 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
     use super::super::start::opened_store;
     use mqttiumd_store_api::progress::{Progress, advance};
     let bound = Duration::from_secs(2);
+    let nobody = crate::service_manager::ServiceManager::default();
     let cancel = AtomicBool::new(false);
     let opening = Progress::default();
     let (boot, waited) = std::sync::mpsc::channel();
@@ -101,12 +102,18 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
             });
             boot.send(()).unwrap();
         });
-        opened_store(&waited, &opening, &cancel, bound)
+        opened_store(&waited, &opening, &cancel, bound, &nobody)
     });
     assert!(opened.is_ok(), "{opened:?}");
     assert!(started.elapsed() > bound);
     let started = Instant::now();
-    let refused = opened_store(&waited, &opening, &cancel, Duration::from_millis(50));
+    let refused = opened_store(
+        &waited,
+        &opening,
+        &cancel,
+        Duration::from_millis(50),
+        &nobody,
+    );
     assert_eq!(refused.unwrap_err().code, "startup_deadline");
     assert!(started.elapsed() >= Duration::from_millis(50));
     cancel.store(true, Ordering::Relaxed);
@@ -120,7 +127,13 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
                 }
             });
         });
-        let stopped = opened_store(&waited, &opening, &cancel, Duration::from_millis(300));
+        let stopped = opened_store(
+            &waited,
+            &opening,
+            &cancel,
+            Duration::from_millis(300),
+            &nobody,
+        );
         ended.store(true, Ordering::Relaxed);
         stopped
     });
@@ -128,8 +141,8 @@ fn a_store_that_advances_is_waited_for_past_the_start_up_bound() {
 }
 
 /// `mqttiumd_stop_timeout`: a writer that does not answer its Stop is
-/// reported incomplete at the configured budget (6 s), not at the default
-/// (5 s).
+/// reported incomplete at the configured bound (2 s), not at the default
+/// (60 s).
 #[test]
 fn the_stop_timeout_bounds_the_wait_for_the_writer_to_stop() {
     let directory = Directory::new();
@@ -145,10 +158,16 @@ fn the_stop_timeout_bounds_the_wait_for_the_writer_to_stop() {
         let _ = gate.recv_timeout(PATIENCE);
         drop(writer_loop);
     });
-    let budget = Duration::from_secs(6);
+    let budget = Duration::from_secs(2);
+    let mut stop = StopWait::for_test(&events, budget);
     let started = Instant::now();
-    let run =
-        super::super::start::finish_threaded_within(&mut writer, &events, &cancel, Ok(()), budget);
+    let run = super::super::start::finish_threaded_within(
+        &mut writer,
+        &events,
+        &cancel,
+        Ok(()),
+        &mut stop,
+    );
     let took = started.elapsed();
     drop(open);
     held.join().unwrap();
@@ -354,6 +373,7 @@ fn the_tls_max_handshakes_holds_back_the_next_handshake() {
                 (runtime.hooks.clone(), runtime.events.clone()),
             )
             .unwrap();
+            runtime.accepted.watch(first, &io);
             let previous =
                 std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
             previous.close();
@@ -395,10 +415,10 @@ fn silent_handshake(runtime: &Runtime<'_>, security: &Security) -> (net::Connect
 }
 
 /// `mqttiumd_tls_max_handshakes`: a retiring transport still in its
-/// handshake counts against its own listener only. With the budget minus
-/// one handshakes in progress on one listener and a retired handshake of
-/// another, the first still admits one, and the retired one still counts
-/// against its listener.
+/// handshake counts against its own listener only, until its task ends. With
+/// the budget minus one handshakes in progress on one listener and a retired
+/// handshake of another, the first still admits one, and the retired one
+/// still counts against its listener.
 #[test]
 fn a_retiring_handshake_counts_against_its_own_listener_only() {
     with_runtime(128, |runtime, directory| {
@@ -435,6 +455,8 @@ fn a_retiring_handshake_counts_against_its_own_listener_only() {
             drop(previous_client);
             let (io, client) = silent_handshake(runtime, &security);
             let peer = runtime.peers.get_mut(&generation).unwrap();
+            runtime.accepted.left(peer.listener);
+            runtime.accepted.opened(other, &io);
             peer.listener = other;
             let previous = std::mem::replace(&mut peer.io, io);
             previous.close();
@@ -444,9 +466,11 @@ fn a_retiring_handshake_counts_against_its_own_listener_only() {
         // A handshake of the first listener, retired while in progress.
         let (io, client) = silent_handshake(runtime, &security);
         clients.push(client);
+        let (ended, end) = io.wire_pause().hold_finish();
         io.close();
         assert!(io.is_authenticating());
-        runtime.retiring.retire(first, io);
+        runtime.accepted.watch(first, &io);
+        runtime.retiring.push(io);
         assert!(
             runtime.admits_handshake(other),
             "a retiring handshake of one listener held another"
@@ -457,5 +481,12 @@ fn a_retiring_handshake_counts_against_its_own_listener_only() {
             "the retiring handshake no longer counts against its listener"
         );
         assert_eq!(runtime.handshakes(other), 7);
+        ended.recv_timeout(PATIENCE).unwrap();
+        drop(end);
+        let until = Instant::now() + PATIENCE;
+        while runtime.handshakes(first) != 0 {
+            assert!(Instant::now() < until, "an ended handshake still counts");
+            thread::sleep(Duration::from_millis(1));
+        }
     });
 }

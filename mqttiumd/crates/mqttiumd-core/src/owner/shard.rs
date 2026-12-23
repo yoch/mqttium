@@ -46,8 +46,19 @@ pub struct ShardLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShardAckProgress {
     Settled,
+    /// For the result of a delivery of its session.
     Waiting,
+    /// For a place all the sessions share: a control receipt, or room in
+    /// the effect box. Its return names no session.
+    WaitingForRoom,
     WorkReady,
+}
+
+impl ShardAckProgress {
+    #[must_use]
+    pub const fn is_waiting(self) -> bool {
+        matches!(self, Self::Waiting | Self::WaitingForRoom)
+    }
 }
 
 /// External lease oracle consulted by a Coordinator owner when outgoing
@@ -479,7 +490,8 @@ impl Owner {
         let Some(session) = self.pubsub.deliveries.session(connection.session) else {
             return ShardAckProgress::Settled;
         };
-        let mut progress = ShardAckProgress::Settled;
+        let mut waiting = false;
+        let mut no_receipt = false;
         let mut held_qos0 = 0usize;
         for index in session.all.iter() {
             let d = self.pubsub.deliveries.row(index);
@@ -491,31 +503,32 @@ impl Owner {
                 Phase::Qos0Ready(_, key) if key.generation == connection.generation => {
                     held_qos0 += 1;
                 }
-                Phase::FinishPending(_) | Phase::PubrelPending(_) => {
-                    progress = ShardAckProgress::Waiting;
-                }
-                Phase::StartPending(_) if early => progress = ShardAckProgress::Waiting,
+                Phase::FinishPending(_) | Phase::PubrelPending(_) => waiting = true,
+                Phase::StartPending(_) if early => waiting = true,
                 Phase::StartRetry | Phase::AwaitPuback
                     if early && d.control_ready(self.message_now) =>
                 {
                     if self.receipts.control_available() {
                         return ShardAckProgress::WorkReady;
                     }
-                    progress = ShardAckProgress::Waiting;
+                    no_receipt = true;
                 }
                 _ => {}
             }
         }
+        if no_receipt {
+            return ShardAckProgress::WaitingForRoom;
+        }
+        if waiting {
+            return ShardAckProgress::Waiting;
+        }
         // The detach drops each held QoS 0 delivery of the generation with
         // a `Qos0Dropped`: it waits until the box has room for all of them
         // (reserve before mutating), and a freed place re-drives the fence.
-        if progress == ShardAckProgress::Settled
-            && held_qos0 != 0
-            && self.outbox.free_slots() < held_qos0
-        {
-            progress = ShardAckProgress::Waiting;
+        if held_qos0 != 0 && self.outbox.free_slots() < held_qos0 {
+            return ShardAckProgress::WaitingForRoom;
         }
-        progress
+        ShardAckProgress::Settled
     }
 
     /// Detaches `connection` from `session` on a `DeliveryShard` owner while

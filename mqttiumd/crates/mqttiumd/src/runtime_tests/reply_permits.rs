@@ -292,7 +292,7 @@ fn threaded_a_lost_persist_is_recovered_by_resolution() {
 fn a_late_answer_crossing_shutdown_is_disposed_of(mode: Mode) {
     with_mode(mode, |runtime| {
         let _clients = released_by_a_real_collection(runtime, mode);
-        let stopped = runtime.shutdown_sessions(Duration::from_secs(10));
+        let stopped = runtime.shutdown_within(Duration::from_secs(10));
         assert!(stopped.is_ok(), "{mode:?}: shutdown {stopped:?}");
         assert_eq!(runtime.control_answers(), 0, "{mode:?}: answers left");
         assert!(

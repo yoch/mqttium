@@ -938,7 +938,7 @@ impl Runtime<'_> {
         if self.reload.event.is_some() {
             return Ok(());
         }
-        self.owner.set_will_gated(false);
+        self.owner.set_will_gated(self.stopping);
         self.continue_will_discovery()?;
         for (generation, connect) in held {
             if !self
