@@ -242,6 +242,11 @@ fn a_recovery_brings_the_replays_back() {
     let (mut owner, facts) = with_replays(&[b"a", b"b"], &[(3, b"b"), (5, b"a")]);
     assert!(apply(&mut owner, facts).is_empty());
     assert_eq!(replays(&owner), [(3, bytes(b"b")), (5, bytes(b"a"))]);
+    for (_, filter) in replays(&owner) {
+        let mut routes = owner.routes.as_slice().iter();
+        let shared = |route: &Route| core::ptr::eq(route.topic.as_slice(), filter.as_slice());
+        assert!(routes.any(shared), "one text for the route and its replay");
+    }
 
     let refused: [&[(u64, &[u8])]; 2] = [&[(3, b"b")], &[(3, b"a"), (5, b"a")]];
     for replays in refused {

@@ -190,6 +190,10 @@ impl Owner {
         filter: SharedBytes,
         cutoff: Revision,
     ) {
+        // The facts give the filter twice: the replay shares that of its route.
+        let route = (session, filter);
+        let held = self.route_by_key.get_key_value(&route);
+        let filter = held.map_or(&route.1, |((_, filter), _)| filter).clone();
         self.open_replay(session, filter, cutoff);
         self.lend_replay_room(session);
     }
