@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index fadce19..f895046 100644
+index 5758ff2b3..019f73804 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -3045,12 +3045,18 @@ impl Owner {
+@@ -4061,6 +4061,12 @@ impl Owner {
          if size > settings.maximum_packet_size as usize {
              return Ok(Emission::TooLarge);
          }
@@ -12,8 +12,10 @@ index fadce19..f895046 100644
 +        } else {
 +            claim.packet_id
 +        };
-         let effect = draft.emit(|| Effect::EmitPublish {
-             connection,
+         // Without the report, the content goes with the acknowledgement. The
+         // clients that never send one keep half of the room at most so, which
+         // `State::has_room` allows for.
+@@ -4075,7 +4081,7 @@ impl Owner {
              delivery: delivery.id,
              cause: delivery.cause,
              qos: delivery.qos,
