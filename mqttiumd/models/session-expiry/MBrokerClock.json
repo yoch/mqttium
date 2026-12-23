@@ -2,7 +2,7 @@
   "module": "MBrokerClock.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "The broker's one time across its stops: a stop is counted by the same monotonic clock or between two civil times that are both known, and nothing expires early.",
   "issues": [
     648
@@ -79,10 +79,10 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "NeverAhead",
-      "fixed_by": null,
+      "fixed_by": "71b662aee",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -90,10 +90,10 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "NothingExpiresEarly",
-      "fixed_by": null,
+      "fixed_by": "71b662aee",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -103,7 +103,7 @@
       "invariant": "NothingExpiresEarly",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -113,7 +113,7 @@
       "invariant": "NothingExpiresEarly",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -123,7 +123,7 @@
       "invariant": "NothingExpiresEarly",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -133,7 +133,7 @@
       "invariant": "NothingExpiresEarly",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -143,7 +143,7 @@
       "invariant": "NothingExpiresEarly",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -153,7 +153,7 @@
       "invariant": "LateAsTheTableSays",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -163,7 +163,7 @@
       "invariant": "NeverBackwards",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -173,7 +173,7 @@
       "invariant": "NothingKnownIsLost",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -183,7 +183,7 @@
       "invariant": "NothingKnownIsLost",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
@@ -193,7 +193,7 @@
       "invariant": "NothingExpiresEarly",
       "pending": {
         "date": "2026-12-23",
-        "reason": "The rule is not in this tree yet; the README names its tests."
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
       }
     },
     {
