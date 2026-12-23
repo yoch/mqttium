@@ -789,7 +789,7 @@ impl Owner {
             if room
                 && self.connection_of(claim.target).is_some_and(|connection| {
                     let row = self.pubsub.deliveries.row(existing_slot);
-                    row.wants_content(connection)
+                    row.wants_content(connection, self.message_now)
                 })
             {
                 self.pubsub.deliveries.rewrite(existing_slot, |d| {

@@ -5830,13 +5830,17 @@ impl Owner {
             }
             Change::MessageClock(now) => {
                 let before = self.message_now.replace(now);
+                let ages_change = before.is_none_or(|before| before.domain != now.domain);
                 // In another domain a copy that expires has an unknown age: a
                 // replay does not wait for it any more.
-                if before.is_none_or(|before| before.domain != now.domain) {
+                if ages_change {
                     self.wake_replays();
                 }
                 let mut evicted = alloc::vec::Vec::new();
                 self.pubsub.evict_expired_cache(now, &mut evicted);
+                if ages_change {
+                    self.ages_changed();
+                }
                 // A copy evicted in front of a sendable one leaves its
                 // session work: it is named, as every removal names it.
                 for target in evicted {

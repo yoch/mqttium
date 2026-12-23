@@ -4654,7 +4654,10 @@ impl Owner {
     pub(super) fn hand_discovery_owed(&mut self, session: SessionId) {
         if let Some(generation) = self.settled_connection(session)
             && (self.pubsub.discovery_owed.remove(&session)
-                || self.pubsub.deliveries.lacks_content(session))
+                || self
+                    .pubsub
+                    .deliveries
+                    .lacks_content(session, self.message_now))
         {
             self.pubsub.connections.mark_dirty(generation, true);
         }
@@ -4751,12 +4754,26 @@ impl Owner {
                 session,
             )
         {
-            let (bytes, before) = self
-                .pubsub
-                .deliveries
-                .evict_session(session, connection, window);
-            if let Some(connection) = connection.filter(|_| bytes > 0) {
-                self.pubsub.connections.read_again(connection, before);
+            let back =
+                self.pubsub
+                    .deliveries
+                    .evict_session(session, connection, window, self.message_now);
+            if let Some(connection) = connection.filter(|_| back.again) {
+                self.pubsub.connections.read_again(connection, back.before);
+            }
+        }
+    }
+
+    /// The time is known, or it is told by another clock: the messages whose
+    /// age it tells are read as the others.
+    pub(super) fn ages_changed(&mut self) {
+        for session in self.pubsub.deliveries.expiring_sessions() {
+            self.give_back_unsendable(session);
+            if let Some(generation) = self.settled_connection(session)
+                && (self.pubsub.deliveries).wants_content(session, generation, self.message_now)
+            {
+                self.pubsub.connections.read_again(generation, None);
+                self.push_ready_target_once(session);
             }
         }
     }
@@ -4802,10 +4819,10 @@ impl Owner {
         let connections = &self.pubsub.connections;
         let binding = |session| Self::window_of(sessions, session_by_id, connections, session);
         let mut again = alloc::vec::Vec::new();
-        let freed = self
-            .pubsub
-            .deliveries
-            .evict_unsendable(need, binding, &mut again);
+        let freed =
+            self.pubsub
+                .deliveries
+                .evict_unsendable(need, self.message_now, binding, &mut again);
         for (generation, before) in again {
             self.pubsub.connections.read_again(generation, before);
         }
@@ -5546,7 +5563,8 @@ impl Owner {
                         if let Some(i) = self.pubsub.delivery(item.delivery) {
                             // As `plan_work_page` charged it: an expired,
                             // unclaimed item stays quarantined, without bytes.
-                            if self.pubsub.deliveries.row(i).wants_content(generation)
+                            if (self.pubsub.deliveries.row(i))
+                                .wants_content(generation, self.message_now)
                                 && !self.expired_unclaimed_item(&item)
                             {
                                 self.pubsub.deliveries.rewrite(i, |d| {
@@ -5568,7 +5586,7 @@ impl Owner {
                             d.expiry = item.expiry.map(alloc::boxed::Box::new);
                             d.cause = item.cause;
                             d.retain = item.retain;
-                            if d.wants_content(generation) {
+                            if d.wants_content(generation, self.message_now) {
                                 d.properties = item.properties;
                                 d.topic = Some(item.topic);
                                 d.payload = Some(item.payload);
@@ -5598,7 +5616,12 @@ impl Owner {
                     }
                     if let Some(session) = page_session {
                         self.give_back_unsendable(session);
-                        if known_only && !self.pubsub.deliveries.wants_content(session, generation)
+                        if known_only
+                            && !self.pubsub.deliveries.wants_content(
+                                session,
+                                generation,
+                                self.message_now,
+                            )
                         {
                             self.pubsub.connections.leave_rest(generation);
                         }

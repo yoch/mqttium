@@ -814,6 +814,68 @@ fn a_claim_of_a_shard_does_not_wait_for_room() {
     }
 }
 
+/// A shard whose session is read to its end and has its lease published.
+fn leased() -> Owner {
+    let mut owner = world();
+    owner.enable_inline_claims();
+    owner.mark_session_dirty(TARGET, true);
+    let read = run(&mut owner, Vec::new()).1.unwrap().0;
+    page(&mut owner, read, &[]);
+    owner.shard_lease_published(TARGET);
+    assert!(!owner.has_ready_work(TARGET));
+    owner
+}
+
+/// A message that its coordinator claimed as the store holds it: its payload
+/// is its number.
+fn claimed(index: u8) -> WorkItem {
+    let claim = DeliveryClaim {
+        operation: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(70 + u64::from(index)),
+        ),
+        packet_id: OutboundPacketId::new(1 + u16::from(index)).unwrap(),
+        started: false,
+        await_pubcomp: false,
+    };
+    recovered(u32::from(index), Qos::AtLeastOnce, Some(claim), &[index]).1
+}
+
+/// The message of the coordinator that tells the claim of `item`.
+fn claim_arrives(owner: &mut Owner, item: &WorkItem) -> Vec<(EffectId, Effect)> {
+    let claim = item.claim.unwrap();
+    let claim = super::super::super::shard::DelegatedClaim {
+        delivery: item.delivery,
+        target: TARGET,
+        target_revision: item.target_revision,
+        qos: item.qos,
+        claim_operation: claim.operation,
+        packet_id: claim.packet_id,
+        generation: CONNECTION,
+    };
+    let (topic, payload) = (item.topic.clone(), item.payload.clone());
+    let outcome = owner.step_shard_inline_committed(&claim, topic, payload, None, None);
+    assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
+    drain(owner)
+}
+
+/// The client acknowledges `item`, in its `order`th packet.
+fn acknowledged(owner: &mut Owner, order: u64, item: &WorkItem) -> Vec<(EffectId, Effect)> {
+    apply(
+        owner,
+        Input::Packet {
+            connection: CONNECTION,
+            ingress_order: order,
+            packet: InboundPacket::Puback {
+                packet_id: item.claim.unwrap().packet_id,
+                reason: 0,
+            },
+        },
+    )
+}
+
 /// While the lease of a session is published, its coordinator commits claims
 /// that the shard learns after. A message that lost its content, or came when
 /// there was no room for it, is read then, and the read does not bring a claim
@@ -821,74 +883,19 @@ fn a_claim_of_a_shard_does_not_wait_for_room() {
 /// time, once the first is acknowledged.
 #[test]
 fn a_read_under_a_lease_only_gives_contents_back() {
+    let store: Vec<_> = (0..4).map(claimed).collect();
     for came_without_room in [true, false] {
-        let mut owner = world();
-        owner.enable_inline_claims();
+        let mut owner = leased();
         owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
-        owner.mark_session_dirty(TARGET, true);
-        let read = run(&mut owner, Vec::new()).1.unwrap().0;
-        page(&mut owner, read, &[]);
-        owner.shard_lease_published(TARGET);
-        assert!(!owner.has_ready_work(TARGET));
-
-        // Four claims, committed one after the other. The payload of each is
-        // its number.
-        let store: Vec<_> = (0..4u8)
-            .map(|index| {
-                let claim = DeliveryClaim {
-                    operation: OperationId::new(
-                        StoreIncarnation::new(1),
-                        RunEpoch::new(1),
-                        LogicalOwnerId::new(4),
-                        OperationSeq::new(70 + u64::from(index)),
-                    ),
-                    packet_id: OutboundPacketId::new(1 + u16::from(index)).unwrap(),
-                    started: false,
-                    await_pubcomp: false,
-                };
-                recovered(u32::from(index), Qos::AtLeastOnce, Some(claim), &[index]).1
-            })
-            .collect();
-        let arrives = |owner: &mut Owner, item: &WorkItem| {
-            let claim = item.claim.unwrap();
-            let claim = super::super::super::shard::DelegatedClaim {
-                delivery: item.delivery,
-                target: TARGET,
-                target_revision: item.target_revision,
-                qos: item.qos,
-                claim_operation: claim.operation,
-                packet_id: claim.packet_id,
-                generation: CONNECTION,
-            };
-            let (topic, payload) = (item.topic.clone(), item.payload.clone());
-            let outcome = owner.step_shard_inline_committed(&claim, topic, payload, None, None);
-            assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
-            drain(owner)
-        };
-        let puback = |owner: &mut Owner, order: u64, item: &WorkItem| {
-            let packet_id = item.claim.unwrap().packet_id;
-            apply(
-                owner,
-                Input::Packet {
-                    connection: CONNECTION,
-                    ingress_order: order,
-                    packet: InboundPacket::Puback {
-                        packet_id,
-                        reason: 0,
-                    },
-                },
-            )
-        };
-
         let mut arrived = Vec::new();
         for item in &store[..2] {
-            let effects = arrives(&mut owner, item);
+            let effects = claim_arrives(&mut owner, item);
             deliver(&mut owner, effects, &store, &mut arrived);
         }
         assert_eq!(arrived, [0, 1]);
         // The third has no content, for want of room or for want of a place.
         owner.set_page_reads_wait(came_without_room);
-        let effects = arrives(&mut owner, &store[2]);
+        let effects = claim_arrives(&mut owner, &store[2]);
         deliver(&mut owner, effects, &store, &mut arrived);
         owner.set_page_reads_wait(false);
         if !came_without_room {
@@ -899,15 +906,112 @@ fn a_read_under_a_lease_only_gives_contents_back() {
 
         // Two places: the third message is read and sent, the last is not.
         for (order, item) in (1..).zip(&store[..2]) {
-            let effects = puback(&mut owner, order, item);
+            let effects = acknowledged(&mut owner, order, item);
             deliver(&mut owner, effects, &store[2..], &mut arrived);
         }
         assert_eq!(arrived, [0, 1, 2], "came without room: {came_without_room}");
         assert!(!owner.has_ready_work(TARGET));
-        let effects = arrives(&mut owner, &store[3]);
+        let effects = claim_arrives(&mut owner, &store[3]);
         deliver(&mut owner, effects, &store[3..], &mut arrived);
         assert_eq!(arrived, [0, 1, 2, 3]);
     }
+}
+
+/// The lease is withdrawn after such a read was asked for, and before its page
+/// comes: the claim that the page holds and that the shard does not know is
+/// still told by its own message.
+#[test]
+fn a_read_asked_for_under_a_lease_stays_one_when_the_lease_ends() {
+    let store = [claimed(0), claimed(1)];
+    let mut owner = leased();
+    let mut arrived = Vec::new();
+    owner.set_page_reads_wait(true);
+    let effects = claim_arrives(&mut owner, &store[0]);
+    owner.set_page_reads_wait(false);
+    let read = run(&mut owner, effects).1.expect("it came without room").0;
+
+    // The claims already told are applied before another read.
+    owner.shard_notify_dirty(TARGET, false);
+    owner.shard_fence_scans(TARGET, true);
+    let effects = page(&mut owner, read, &store);
+    deliver(&mut owner, effects, &[], &mut arrived);
+    assert_eq!(arrived, [0]);
+    let effects = claim_arrives(&mut owner, &store[1]);
+    owner.shard_fence_scans(TARGET, false);
+    deliver(&mut owner, effects, &store, &mut arrived);
+    for (order, item) in (1..).zip(&store) {
+        let effects = acknowledged(&mut owner, order, item);
+        deliver(&mut owner, effects, &[], &mut arrived);
+    }
+    assert_eq!(arrived, [0, 1]);
+}
+
+/// A message stored before the machine restarted, whose age nothing tells: at
+/// `message_time` it is neither sent nor expired.
+fn of_another_clock(index: u32) -> WorkItem {
+    let mut observed = message_time(10);
+    observed.domain = [7; 32];
+    WorkItem {
+        expiry: Some(MessageExpiry {
+            observed,
+            interval: 60,
+        }),
+        ..recovered(index, Qos::AtLeastOnce, None, &[index as u8]).1
+    }
+}
+
+/// A message whose age is unknown holds no room, and nothing waits for it. Its
+/// content is not read; if it was before the time was known, it goes when
+/// another read needs the room, and that causes no read.
+#[test]
+fn a_message_of_unknown_age_holds_no_room() {
+    let store = [
+        of_another_clock(0),
+        recovered(1, Qos::AtLeastOnce, None, &[1]).1,
+        of_another_clock(2),
+    ];
+    for read_first in [false, true] {
+        let mut owner = world();
+        if !read_first {
+            message_clock(&mut owner, 10);
+        }
+        owner.mark_session_dirty(TARGET, true);
+        let mut arrived = Vec::new();
+        deliver(&mut owner, Vec::new(), &store, &mut arrived);
+        assert_eq!(arrived, [1]);
+        if read_first {
+            message_clock(&mut owner, 10);
+            owner.pubsub.outgoing_limit = 1;
+            assert!(owner.evict_unsendable_payloads(1) > 0);
+        }
+        assert_eq!(owner.pubsub.loaded_bytes(), 0, "read first: {read_first}");
+        assert!(!owner.has_ready_work(TARGET), "read first: {read_first}");
+
+        // While a read waits for room, a page brings none of it either.
+        owner.mark_session_dirty(TARGET, true);
+        let read = run(&mut owner, Vec::new()).1.expect("a rescan").0;
+        owner.set_page_reads_wait(true);
+        page(&mut owner, read, &[store[0].clone(), store[2].clone()]);
+        assert_eq!(owner.pubsub.loaded_bytes(), 0, "read first: {read_first}");
+    }
+}
+
+/// Once the time tells its age, such a message is read and sent as the others,
+/// and it is reported: nothing else wakes its session.
+#[test]
+fn a_message_whose_age_is_known_at_last_is_read_and_sent() {
+    let store = [of_another_clock(0), of_another_clock(1)];
+    let mut owner = world();
+    message_clock(&mut owner, 10);
+    owner.mark_session_dirty(TARGET, true);
+    let mut arrived = Vec::new();
+    deliver(&mut owner, Vec::new(), &store, &mut arrived);
+    assert!(arrived.is_empty());
+    let now = store[0].expiry.unwrap().observed;
+    let effects = apply(&mut owner, Input::MessageClock { now });
+    assert!(reported_ready(&owner, TARGET));
+    deliver(&mut owner, effects, &store, &mut arrived);
+    assert_eq!(arrived, [0, 1]);
 }
 
 /// TARGET's turns until it has nothing to do: `store` answers its reads, each
