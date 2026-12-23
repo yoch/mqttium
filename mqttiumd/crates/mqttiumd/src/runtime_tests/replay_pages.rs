@@ -222,7 +222,7 @@ fn a_fenced_message_that_a_long_replay_crosses_is_read_last() {
 
 /// An UNSUBSCRIBE ends a replay while its client has a whole page that it has
 /// not acknowledged, and room for more. The messages that the replay hid come
-/// at once: whoever delivers had read all it could see, and nothing else tells
+/// at once: a delivery shard had read all it could see, and nothing else tells
 /// it to read again.
 #[test]
 fn a_long_replay_that_is_ended_hides_no_message() {

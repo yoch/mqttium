@@ -543,6 +543,10 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+          "test": "a_long_replay_begins_without_the_suback_of_a_lost_connection"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
           "test": "a_long_replay_goes_on_after_a_restart"
         }
       ]
