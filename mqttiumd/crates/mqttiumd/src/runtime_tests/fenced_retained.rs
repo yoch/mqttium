@@ -82,16 +82,17 @@ pub(super) fn fence_pending_retained(runtime: &mut Runtime<'_>) {
 /// The same, and the owner is told `reason`.
 pub(super) fn refuse_pending_retained(runtime: &mut Runtime<'_>, reason: RejectReason) {
     let (effect, operation) = pending_retained(runtime);
-    runtime
-        .writer
-        .threaded_mut()
-        .control_sender
-        .send(ControlRequest::Lifecycle(
-            OwnedEffect::new(effect, Effect::ResolveAndFence { operation }),
-            crate::writer::ReplyPermit::none(),
-        ))
-        .unwrap();
-    let ControlResponse::Lifecycle { reply, .. } = next_control_reply(runtime) else {
+    let resolution = ControlRequest::Lifecycle(
+        OwnedEffect::new(effect, Effect::ResolveAndFence { operation }),
+        crate::writer::ReplyPermit::none(),
+    );
+    assert!(runtime.writer.try_send_control(resolution).is_ok());
+    let answer = if runtime.writer.is_direct() {
+        runtime.writer.try_recv_control().unwrap()
+    } else {
+        next_control_reply(runtime)
+    };
+    let ControlResponse::Lifecycle { reply, .. } = answer else {
         panic!("actual writer fence result")
     };
     assert_eq!(
@@ -382,6 +383,62 @@ fn a_fenced_retained_message_an_ending_session_and_an_unsubscribe_are_all_served
             the_newer_value_is_kept(runtime, &label);
         });
     }
+}
+
+/// A fenced retained message whose delay ends while no receipt is left for a
+/// publication waits for one ahead of the packets that wait already. No other
+/// answer of the store has it tried again: a collection of receipts does.
+#[test]
+fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
+    let mode = crate::writer::StorageMode::Volatile {
+        snapshot_interval: None,
+    };
+    super::settled_wait::with_settling_store(Limits::BOUNDED, mode, |runtime, _| {
+        // Receipts are kept from the store's first operation or not at all.
+        runtime.queue(Input::MaintainReceipts).unwrap();
+        until(runtime, |r| r.owner.collection_ready());
+        let (leaving, _left) = client(runtime, b"leaving", 8);
+        let (busy, _answers) = client(runtime, b"busy", 8);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        publish(runtime, publisher, 0x31, b'r', b'a');
+        super::qos0_order::settle(runtime);
+        step_retained(runtime, publisher, b"r", b"b");
+        fence_pending_retained(runtime);
+        runtime.hold_receipts_collected = true;
+        let deadline = Instant::now() + PATIENCE;
+        let mut id = 0;
+        while runtime.deferred_inputs.is_empty() {
+            id += 1;
+            runtime.packet(busy, 0x32, publish_body(id)).unwrap();
+            // One at a time: a client may have eight unanswered.
+            while runtime.deferred_inputs.is_empty()
+                && !(runtime.inflight.is_empty() && runtime.inputs.is_empty())
+            {
+                assert!(Instant::now() < deadline, "publication {id}");
+                pump(runtime);
+            }
+        }
+        runtime
+            .due_deadlines_at(Instant::now() + Duration::from_secs(3600))
+            .unwrap();
+        until(runtime, |r| r.deferred_inputs.len() == 2);
+        let first = |r: &Runtime<'_>| {
+            matches!(r.deferred_inputs.front(), Some(Input::Deadline { token, .. })
+                if r.owner.retained_kept_until(*token))
+        };
+        assert!(first(runtime), "the retained message goes first");
+        DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
+        runtime.close(leaving, "test_lost").unwrap();
+        settle(runtime);
+        assert!(first(runtime) && runtime.deferred_inputs.len() == 2);
+        assert_eq!(DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get), 0);
+        runtime.hold_receipts_collected = false;
+        for held in std::mem::take(&mut runtime.held_results) {
+            runtime.queue(held).unwrap();
+        }
+        until(runtime, |r| r.deferred_inputs.is_empty());
+        the_newer_value_is_kept(runtime, "volatile");
+    });
 }
 
 /// Clients that connect and leave without a pause keep session commands
