@@ -3898,10 +3898,11 @@ impl Owner {
             .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision)
             || page.session_revisions.contains(&(target, revision));
         let deliveries = &self.pubsub.deliveries;
+        let read = &self.recovered.deliveries;
         // The same delivery; a claim of the target under the same Packet
         // Identifier; or a claim of the same operation for the same target
         // or for another publication.
-        let conflict = deliveries.slot_of(delivery).is_some()
+        let conflict = read.contains(&delivery)
             || page.delivery_ids.contains(&delivery)
             || claim.is_some_and(|claim| {
                 deliveries
@@ -3918,7 +3919,7 @@ impl Owner {
             });
         claim.is_none_or(|claim| claim.valid_for(qos, expiry.is_some()))
             && session_ok
-            && deliveries.len() + page.deliveries < deliveries.capacity()
+            && read.len() + page.deliveries < deliveries.capacity()
             && claim.is_none_or(|c| {
                 c.operation.incarnation() == self.incarnation && c.operation.epoch() < self.epoch
             })
@@ -3933,17 +3934,16 @@ impl Owner {
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
     ) -> Result<(), CoreFault> {
         let (qos, claim, expiry, _) = kind;
-        // A recovered row holds its metadata only: its session's next
-        // connection reads its bytes, unless it is already expired and
-        // unclaimed, quarantined, or awaits its PUBCOMP, whose PUBREL
-        // needs no bytes.
-        let quarantined = claim.is_none()
-            && expiry.is_some_and(|expiry| {
-                self.message_now
-                    .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
-            });
-        if !quarantined && !claim.is_some_and(|claim| claim.await_pubcomp) {
+        // The session's next connection reads what the store holds for it:
+        // a message no connection has taken, which stays there until then as
+        // one committed while the session is away does, and the bytes of a
+        // claimed one, whose row holds its metadata only. One that awaits
+        // its PUBCOMP needs no bytes for its PUBREL.
+        if !claim.is_some_and(|claim| claim.await_pubcomp) {
             self.pubsub.discovery_owed.insert(target);
+        }
+        if claim.is_none() {
+            return Ok(());
         }
         let mut delivery = Delivery::metadata(id, target, revision, qos, claim);
         delivery.expiry = expiry.map(alloc::boxed::Box::new);

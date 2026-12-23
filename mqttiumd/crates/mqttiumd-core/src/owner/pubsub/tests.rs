@@ -252,8 +252,9 @@ fn recovery_page(facts: &[RecoveredFact], last: bool) -> Input {
 /// The stored deliveries of absent sessions are recovered up to the bound
 /// of the delivery table, whatever the exchange slots: a store holds more
 /// queued deliveries than there can be exchanges. One more is refused.
+/// They stay in the store: their session's next connection reads them.
 #[test]
-fn a_recovery_fills_the_delivery_table_past_the_exchange_slots() {
+fn a_recovery_reads_as_many_deliveries_as_the_table_has_rows_and_holds_none() {
     const DELIVERIES: u32 = 40;
     let queued = |index| RecoveredFact::OutboundDelivery {
         delivery: delivery(index),
@@ -271,7 +272,7 @@ fn a_recovery_fills_the_delivery_table_past_the_exchange_slots() {
             let last = !over && index == DELIVERIES - 1;
             assert!(apply(&mut owner, recovery_page(&[queued(index)], last)).is_empty());
         }
-        assert_eq!(owner.pubsub.deliveries.len(), DELIVERIES as usize);
+        assert!(owner.pubsub.deliveries.is_empty());
         if over {
             let result = owner.step_checked(recovery_page(&[queued(DELIVERIES)], true), TURN);
             assert!(

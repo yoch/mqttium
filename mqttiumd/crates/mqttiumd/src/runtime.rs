@@ -118,8 +118,8 @@ const ORDINARY_INPUTS: usize = 92;
 /// (record 0061).
 pub(crate) const OWNER_EXCHANGE_SLOTS: usize = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
 /// The rows of an owner's delivery table (`start.rs`, `delivery_shard.rs`):
-/// every reference the store admits, since a recovery hands the owner every
-/// stored delivery, those of absent sessions included. It is also the bound
+/// every reference the store admits, since a recovery reads every stored
+/// delivery, those of absent sessions included. It is also the bound
 /// of the outgoing bindings (`Limits::outgoing_bindings`).
 pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::MAX_REFERENCES;
 /// Maximum concurrent distinct non-destructive session openings in flight on

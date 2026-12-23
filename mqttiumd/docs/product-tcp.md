@@ -658,8 +658,9 @@ There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
 outgoing delivery table of 65,536 entries with 64 MiB of loaded payload: one
-entry for every reference the durable account admits, since a restart hands
-that table every stored delivery, those queued for absent sessions included.
+entry for every reference the durable account admits. A restart gives an entry
+to each stored delivery already claimed for its client; those still queued stay
+in the store until their session has room to send them.
 The outgoing identifier bindings (a PUBREL's packet identifier bound to its
 delivery until PUBCOMP) are bounded by that table: 65,536 per owner, the
 coordinator and each delivery shard alike, whatever `--max-connections`, since

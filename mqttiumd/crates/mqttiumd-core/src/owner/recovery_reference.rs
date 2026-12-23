@@ -216,10 +216,11 @@ impl Owner {
         };
         claim.is_none_or(|claim| claim.valid_for(qos, expiry.is_some()))
             && session_ok
-            && self.pubsub.deliveries.len() + same.len() < self.pubsub.deliveries.capacity()
+            && self.recovered.deliveries.len() + same.len() < self.pubsub.deliveries.capacity()
             && claim.is_none_or(|c| {
                 c.operation.incarnation() == self.incarnation && c.operation.epoch() < self.epoch
             })
+            && !self.recovered.deliveries.contains(&delivery)
             && !self
                 .pubsub
                 .deliveries
@@ -486,10 +487,16 @@ fn inventory(choice: &mut Choice) -> Vec<RecoveredFact> {
     facts
 }
 
-/// The recovery index the held tables call for: the exchanges of the
-/// slots and the claims of the deliveries.
-fn held_index(owner: &Owner) -> recovery_index::RecoveryIndex {
+/// The recovery index the facts applied call for: the deliveries `read`,
+/// the exchanges of the slots and the claims of the deliveries held.
+fn held_index(owner: &Owner, read: &[RecoveredFact]) -> recovery_index::RecoveryIndex {
     let mut index = recovery_index::RecoveryIndex::default();
+    index
+        .deliveries
+        .extend(read.iter().filter_map(|fact| match fact {
+            RecoveredFact::OutboundDelivery { delivery, .. } => Some(*delivery),
+            _ => None,
+        }));
     for (_, slot) in owner.slots.iter() {
         index.exchanges.insert(slot.exchange);
     }
@@ -519,6 +526,7 @@ fn the_indexed_checks_of_a_recovery_page_decide_as_the_linear_ones() {
         let mut owner = owner(&mut choice);
         let facts = inventory(&mut choice);
         let mut rest = facts.as_slice();
+        let mut read = Vec::new();
         while !rest.is_empty() || owner.recovery.is_some() {
             let size = (1 + choice.next(5) as usize).min(rest.len());
             let (page, after) = rest.split_at(size);
@@ -551,10 +559,11 @@ fn the_indexed_checks_of_a_recovery_page_decide_as_the_linear_ones() {
                 matches!(owner.step(input, grant), StepOutcome::Applied { .. }),
                 "an accepted page applies"
             );
+            read.extend_from_slice(page);
             if !last {
                 assert_eq!(
                     owner.recovered,
-                    held_index(&owner),
+                    held_index(&owner, &read),
                     "the index follows the tables"
                 );
             }
@@ -634,7 +643,8 @@ fn a_refused_page_leaves_no_key_and_an_applied_one_is_met_by_the_next() {
         assert_eq!(indexed, owner.plan_recovery_linear(facts, last).is_ok());
         indexed
     };
-    let apply = |owner: &mut Owner, facts: &[RecoveredFact], last: bool| {
+    let mut read = Vec::new();
+    let mut apply = |owner: &mut Owner, facts: &[RecoveredFact], last: bool| {
         assert!(decide(owner, facts, last), "{facts:?}");
         let input = Input::Recovery {
             facts: BoundedVec::from_slice(facts, facts.len()).expect("fits"),
@@ -644,8 +654,9 @@ fn a_refused_page_leaves_no_key_and_an_applied_one_is_met_by_the_next() {
             owner.step(input, grant),
             StepOutcome::Applied { .. }
         ));
+        read.extend_from_slice(facts);
         if !last {
-            assert_eq!(owner.recovered, held_index(owner));
+            assert_eq!(owner.recovered, held_index(owner, &read));
         }
     };
     let header = [
