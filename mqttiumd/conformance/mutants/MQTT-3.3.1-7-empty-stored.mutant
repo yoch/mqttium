@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
-index 5917376ea..114be2cf8 100644
+index 28cb7a2f9..95ab43e2e 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
-@@ -1649,8 +1649,12 @@ fn stage_publication(
+@@ -1647,8 +1647,12 @@ fn stage_publication(
          )?;
      }
  
@@ -18,22 +18,22 @@ index 5917376ea..114be2cf8 100644
      // exchange refers to it: without any there is no row to make.
      let kept = reference_count > 0 || exactly_once;
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
-index 4a5b5f1ba..03cc5d901 100644
+index 1edc65b37..7b4748b6e 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
-@@ -340,7 +340,6 @@ fn candidate(
-         if refs < count as u64 + u64::from(retained_topic.is_some())
-             || length > STORED_PAYLOAD_BYTES as u64
-             || u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)? != length
--            || (retained_topic.is_some() && length == 0)
-         {
-             return Err(Fault::Corrupt);
-         }
+@@ -371,7 +371,6 @@ fn check_payload(conn: &Connection, message: &Message, copies: usize) -> Result<
+     if refs < holders
+         || length > STORED_PAYLOAD_BYTES as u64
+         || u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)? != length
+-        || (message.retained && length == 0)
+     {
+         return Err(Fault::Corrupt);
+     }
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 0af1a94d9..80518851e 100644
+index 381c7fdf1..6fecb57cc 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -581,8 +581,9 @@ impl RetainedCache {
+@@ -588,8 +588,9 @@ impl RetainedCache {
              let qos = code_qos(row.get(4)?)?;
              let expiry = message_expiry::decode(row, 10)?;
              let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;

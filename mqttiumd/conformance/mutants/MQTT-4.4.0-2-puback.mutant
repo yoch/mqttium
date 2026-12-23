@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 011a7e91..1445afbd 100644
+index 3abee0c14..baadca81f 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -2097,6 +2097,11 @@ impl Owner {
+@@ -2633,6 +2633,11 @@ impl Owner {
          if matched != target {
              return Ok(super::Change::Nothing);
          }
@@ -12,5 +12,5 @@ index 011a7e91..1445afbd 100644
 +            return Ok(super::Change::Nothing);
 +        }
          let delivery = self.pubsub.deliveries.row(slot);
-         if delivery.expiry.is_some() && !delivery.claim.is_some_and(|claim| claim.started) {
-             return Ok(changed(Change::PubackObserved { slot }));
+         let operation = self.operation(draft)?;
+         let recipe = Recipe::FinishDelivery(FinishDelivery {

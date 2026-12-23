@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 011a7e91..efa679ff 100644
+index 3abee0c14..5bdd61b8f 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -2008,6 +2008,17 @@ impl Owner {
+@@ -2560,6 +2560,17 @@ impl Owner {
          }
          let slot = self.pubsub.delivery(target.delivery).ok_or(IMPOSSIBLE)?;
          let delivery = self.pubsub.deliveries.row(slot);
@@ -20,7 +20,7 @@ index 011a7e91..efa679ff 100644
          if kind == Qos2Ack::Pubrec {
              if delivery.claim.is_some_and(|c| c.await_pubcomp) {
                  if reason < 0x80 && delivery.frame.is_some_and(|(_, sent)| sent == connection) {
-@@ -2098,6 +2109,17 @@ impl Owner {
+@@ -2634,6 +2645,17 @@ impl Owner {
              return Ok(super::Change::Nothing);
          }
          let delivery = self.pubsub.deliveries.row(slot);
@@ -35,6 +35,6 @@ index 011a7e91..efa679ff 100644
 +        }) {
 +            return Ok(super::Change::Nothing);
 +        }
-         if delivery.expiry.is_some() && !delivery.claim.is_some_and(|claim| claim.started) {
-             return Ok(changed(Change::PubackObserved { slot }));
-         }
+         let operation = self.operation(draft)?;
+         let recipe = Recipe::FinishDelivery(FinishDelivery {
+             operation,

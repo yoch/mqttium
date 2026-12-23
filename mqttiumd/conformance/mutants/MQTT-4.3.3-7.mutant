@@ -1,15 +1,14 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs b/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
-index 83ffea7b..8e45b4ac 100644
+index 7b4058a42..4f4972eb2 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
-@@ -124,8 +124,9 @@ impl Delivery {
-     }
- 
+@@ -131,7 +131,8 @@ impl Delivery {
+     /// The lifetime bounds the start of an exchange, not its end: one that
+     /// may have started is sent again after it, with an interval of 0.
      pub(super) fn expiry_allows_send(&self, now: Option<MessageTime>) -> bool {
+-        self.may_have_started
 +        // MUTANT MQTT-4.3.3-7: a started delivery not yet awaiting PUBCOMP is subject to Message Expiry.
-         self.claim
--            .is_some_and(|claim| claim.started || claim.await_pubcomp)
-+            .is_some_and(|claim| claim.await_pubcomp)
++        self.claim.is_some_and(|claim| claim.await_pubcomp)
              || self.expiry().is_none_or(|expiry| {
-                 now.is_some_and(|now| matches!(expiry.state(now), Ok(ExpiryState::Fresh { .. })))
+                 now.is_some_and(|now| expiry.state(now) != ExpiryState::Expired)
              })
