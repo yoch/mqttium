@@ -176,8 +176,13 @@ pub struct OwnerConfig {
 pub enum OwnerRefusal {
     /// The box cannot hold the largest reservation of a transition.
     BoxTooSmall { capacity: usize, needed: usize },
-    /// The tables could not be allocated.
-    AllocationFailed,
+    /// The places of `bound`, a field of the configuration, could not be
+    /// reserved: `bytes` for `places` rows of one of its tables.
+    AllocationFailed {
+        bound: &'static str,
+        places: u32,
+        bytes: u64,
+    },
 }
 
 /// An owner that was not constructed, and the box it was given back.
@@ -1604,6 +1609,21 @@ fn ring<T>(bound: NonZeroU32) -> Result<BoundedQueue<T>, AllocationFailed> {
     BoundedQueue::with_capacity(usize::try_from(bound.get()).map_err(|_| AllocationFailed)?)
 }
 
+/// What `made` reserved for the `places` of `bound`, `row` bytes for each, or
+/// the refusal that names them.
+fn reserved<T>(
+    bound: &'static str,
+    places: NonZeroU32,
+    row: usize,
+    made: Result<T, AllocationFailed>,
+) -> Result<T, OwnerRefusal> {
+    made.map_err(|AllocationFailed| OwnerRefusal::AllocationFailed {
+        bound,
+        places: places.get(),
+        bytes: u64::from(places.get()).saturating_mul(capacity_of(row)),
+    })
+}
+
 /// A bound of the configuration as a number of entries.
 fn entries(bound: NonZeroU32) -> usize {
     usize::try_from(bound.get()).unwrap_or(usize::MAX)
@@ -1698,6 +1718,20 @@ impl Owner {
         reason = "a refusal hands the box back by value, as the retirement of a box does"
     )]
     pub fn new(config: OwnerConfig, outbox: Outbox) -> Result<Self, OwnerRefused> {
+        Self::with_exchanges(config, config.max_exchanges, outbox)
+    }
+
+    /// `Self::new`, with the places of `exchanges` exchanges:
+    /// `max_exchanges` then bounds the volatile QoS 0 deliveries alone.
+    #[expect(
+        clippy::result_large_err,
+        reason = "a refusal hands the box back by value, matching Owner::new"
+    )]
+    fn with_exchanges(
+        config: OwnerConfig,
+        exchanges: NonZeroU32,
+        outbox: Outbox,
+    ) -> Result<Self, OwnerRefused> {
         if outbox.capacity() < MAX_TRANSITION_SLOTS {
             let reason = OwnerRefusal::BoxTooSmall {
                 capacity: outbox.capacity(),
@@ -1708,31 +1742,66 @@ impl Owner {
         let id = outbox.id();
         let credit = Credits::new(
             config.payload_bytes,
-            ExchangeSlots::new(u64::from(config.max_exchanges.get())),
+            ExchangeSlots::new(u64::from(exchanges.get())),
         );
+        let (operations, connections) = (config.retained_operations, config.remembered_connections);
         let tables = (|| {
-            Ok::<_, AllocationFailed>((
-                table(config.max_routes)?,
-                table(config.max_sessions)?,
-                slab(config.max_exchanges)?,
-                LeaseTable::new(config.account, credit, config.max_exchanges)?,
-                ring(config.retained_operations)?,
-                ring(config.remembered_connections)?,
+            Ok::<_, OwnerRefusal>((
+                reserved(
+                    "max_routes",
+                    config.max_routes,
+                    size_of::<Route>(),
+                    table(config.max_routes),
+                )?,
+                reserved(
+                    "max_sessions",
+                    config.max_sessions,
+                    size_of::<Session>(),
+                    table(config.max_sessions),
+                )?,
+                reserved(
+                    "max_exchanges",
+                    exchanges,
+                    BoundedSlab::<Slot>::ROW,
+                    slab(exchanges),
+                )?,
+                reserved(
+                    "max_exchanges",
+                    exchanges,
+                    LeaseTable::ROW,
+                    LeaseTable::new(config.account, credit, exchanges),
+                )?,
+                reserved(
+                    "retained_operations",
+                    operations,
+                    size_of::<Finished>(),
+                    ring(operations),
+                )?,
+                reserved(
+                    "remembered_connections",
+                    connections,
+                    size_of::<ConnectionGeneration>(),
+                    ring(connections),
+                )?,
                 pubsub::State::new(config)?,
-                receipts::State::new(crate::contract::receipts::ReceiptOrigin {
-                    incarnation: id.incarnation(),
-                    epoch: id.epoch(),
-                    owner: id.owner(),
-                })?,
+                reserved(
+                    "receipts",
+                    NonZeroU32::MIN,
+                    size_of::<receipts::State>(),
+                    receipts::State::new(crate::contract::receipts::ReceiptOrigin {
+                        incarnation: id.incarnation(),
+                        epoch: id.epoch(),
+                        owner: id.owner(),
+                    }),
+                )?,
             ))
         })();
-        let Ok((routes, sessions, slots, leases, finished, closed, pubsub, receipts)) = tables
-        else {
-            let reason = OwnerRefusal::AllocationFailed;
-            return Err(OwnerRefused { outbox, reason });
+        let (routes, sessions, slots, leases, finished, closed, pubsub, receipts) = match tables {
+            Ok(tables) => tables,
+            Err(reason) => return Err(OwnerRefused { outbox, reason }),
         };
         let max_sessions = entries(config.max_sessions);
-        let max_exchanges = entries(config.max_exchanges);
+        let max_exchanges = entries(exchanges);
         let operations = (id.incarnation(), id.epoch(), id.owner());
         Ok(Self {
             id: id.owner(),

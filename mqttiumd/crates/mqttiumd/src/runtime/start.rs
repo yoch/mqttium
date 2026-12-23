@@ -3190,7 +3190,7 @@ pub(super) fn runtime_on_boot<'a>(
         },
         outbox,
     )
-    .map_err(|_| Failure::plain("owner_creation"))?;
+    .map_err(|refused| Failure::unmade_owner("owner_creation", &refused.reason))?;
     owner.watch_bindings();
     owner.set_open_resolution_delay(super::open_resolution_delay_for(
         limits.settings.bounds.connect,

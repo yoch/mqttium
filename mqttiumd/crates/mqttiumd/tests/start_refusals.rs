@@ -319,6 +319,52 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
     }
 }
 
+/// Places the system does not give refuse the start: the record names the
+/// limit, how many places it has, their size and the setting to lower, for the
+/// coordinator as for a delivery shard, whose own come after.
+#[test]
+#[cfg(target_os = "linux")]
+fn places_that_cannot_be_reserved_are_named() {
+    for (messages, shards, code) in [
+        ("100000000", "0", "owner_creation"),
+        ("10000000", "2", "shard_owner_creation"),
+    ] {
+        let dir = temp_dir(&format!("places-{shards}"));
+        let db = dir.join("store.sqlite");
+        let conf = dir.join("mosquitto.conf");
+        std::fs::write(
+            &conf,
+            format!("allow_anonymous true\nmqttiumd_max_stored_messages {messages}\n"),
+        )
+        .unwrap();
+        // 5 GiB of address space: the places of 10,000,000 messages take more
+        // than half of it.
+        let output = Command::new("sh")
+            .args(["-c", "ulimit -v 5242880 && exec \"$0\" \"$@\""])
+            .arg(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(["-c", conf.to_str().unwrap(), "--delivery-shards", shards])
+            .args(limited(&db, "volatile", "64M"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        let refused = details(&db, "startup_or_runtime_refused");
+        assert_eq!(refused["code"], code, "{refused}");
+        assert_eq!(refused["limit"], "max_deliveries", "{refused}");
+        assert_eq!(refused["places"], messages, "{refused}");
+        assert_eq!(
+            refused["setting"], "mqttiumd_max_stored_messages",
+            "{refused}"
+        );
+        let bytes: u64 = refused["bytes"].as_str().unwrap().parse().unwrap();
+        assert!(
+            bytes / messages.parse::<u64>().unwrap() > 270,
+            "the size of the places: {refused}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A `durable` store may hold more than the memory of the machine: the start
 /// needs what its rows take, not its payloads. An empty store starts in 64 MiB
 /// of data.

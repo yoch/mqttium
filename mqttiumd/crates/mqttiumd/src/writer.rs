@@ -924,6 +924,33 @@ impl Failure {
             ..Self::plain("store_over_limit")
         }
     }
+    /// An owner of the run that was not made: the places the system did not
+    /// give, and the setting to lower.
+    pub(crate) fn unmade_owner(
+        code: &'static str,
+        refusal: &mqttiumd_core::owner::OwnerRefusal,
+    ) -> Self {
+        let mut names = Vec::new();
+        if let mqttiumd_core::owner::OwnerRefusal::AllocationFailed {
+            bound,
+            places,
+            bytes,
+        } = refusal
+        {
+            names.extend([
+                ("limit", (*bound).to_owned()),
+                ("places", places.to_string()),
+                ("bytes", bytes.to_string()),
+            ]);
+            if let Some(directive) = crate::capacities::directive(bound) {
+                names.push(("setting", directive.to_owned()));
+            }
+        }
+        Self {
+            names,
+            ..Self::plain(code)
+        }
+    }
     pub fn read(error: ReadError, phase: ReadPhase) -> Self {
         Self {
             read: Some((error, phase)),

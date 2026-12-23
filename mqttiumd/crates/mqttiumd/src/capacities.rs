@@ -185,19 +185,20 @@ impl Written {
     }
 }
 
-/// The directive that raises `limit`, a limit of a store as its refusal names
-/// it (`OverLimit`); none for the receipts, which no directive sizes.
+/// The directive that sizes `limit`, a limit of a store as its refusal names it
+/// (`OverLimit`), or a bound of an owner (`OwnerRefusal`); none for those no
+/// directive sizes, as the receipts.
 #[must_use]
 pub fn directive(limit: &str) -> Option<&'static str> {
     Some(match limit {
         // Every session has its window of exchanges.
-        "max_sessions" | "exchange_slots" => "global_max_clients",
-        "max_subscriptions" => "mqttiumd_max_subscriptions",
+        "max_sessions" | "exchange_slots" | "max_exchanges" => "global_max_clients",
+        "max_subscriptions" | "max_routes" => "mqttiumd_max_subscriptions",
         "max_subscriptions_per_session" => "mqttiumd_max_subscriptions_per_client",
         "max_route_targets" => "mqttiumd_max_receivers",
         "max_retained_topics" => "mqttiumd_max_retained_messages",
         "max_wills" => "mqttiumd_max_wills",
-        "references" => "mqttiumd_max_stored_messages",
+        "references" | "max_deliveries" => "mqttiumd_max_stored_messages",
         "stored_bytes" | "retained_bytes" | "will_bytes" => "mqttiumd_stored_messages_limit",
         _ => return None,
     })

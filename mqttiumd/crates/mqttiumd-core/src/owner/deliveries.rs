@@ -504,6 +504,9 @@ pub(super) struct Deliveries {
 }
 
 impl Deliveries {
+    /// The bytes reserved for each delivery.
+    pub(super) const ROW: usize = BoundedSlab::<Delivery>::ROW;
+
     pub(super) fn new(bound: NonZeroU32, max_sessions: usize) -> Result<Self, AllocationFailed> {
         let limit = super::entries(bound);
         Ok(Self {

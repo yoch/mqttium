@@ -145,9 +145,8 @@ pub(super) struct VolatileQueue {
 }
 
 impl VolatileQueue {
-    fn new(bound: NonZeroU32, max_sessions: usize) -> Result<Self, AllocationFailed> {
-        let capacity = usize::try_from(bound.get()).map_err(|_| AllocationFailed)?;
-        Ok(Self {
+    fn new(capacity: usize, max_sessions: usize) -> Self {
+        Self {
             capacity,
             pending: VecDeque::new(),
             inflight: ScopedSeqMap::with_limit(capacity),
@@ -157,7 +156,7 @@ impl VolatileQueue {
             parked_bytes: 0,
             payload_bytes: 0,
             expiring_count: 0,
-        })
+        }
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -655,18 +654,28 @@ impl State {
         }
     }
 
-    pub(super) fn new(config: OwnerConfig) -> Result<Self, AllocationFailed> {
+    pub(super) fn new(config: OwnerConfig) -> Result<Self, super::OwnerRefusal> {
         let max_sessions = super::entries(config.max_sessions);
         Ok(Self {
-            connections: Connections::new(config.max_sessions)?,
-            deliveries: Deliveries::new(config.max_deliveries, max_sessions)?,
+            connections: super::reserved(
+                "max_sessions",
+                config.max_sessions,
+                Connections::ROW,
+                Connections::new(config.max_sessions),
+            )?,
+            deliveries: super::reserved(
+                "max_deliveries",
+                config.max_deliveries,
+                Deliveries::ROW,
+                Deliveries::new(config.max_deliveries, max_sessions),
+            )?,
             non_inline_by_session: SegmentedMap::with_limit(max_sessions),
             discovery_owed: BTreeSet::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,
             retained: None,
             payload_limit: config.payload_bytes,
-            volatile: VolatileQueue::new(config.max_exchanges, max_sessions)?,
+            volatile: VolatileQueue::new(super::entries(config.max_exchanges), max_sessions),
             continuation: None,
             continuations_started: false,
             next_pubrec_rank: 1,

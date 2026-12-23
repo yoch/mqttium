@@ -21,6 +21,9 @@ pub(crate) struct BoundedSlab<T> {
 }
 
 impl<T> BoundedSlab<T> {
+    /// The bytes reserved for each entry.
+    pub(crate) const ROW: usize = size_of::<Option<T>>() + size_of::<u32>();
+
     /// Reserves storage for up to `capacity` entries up front.
     pub(crate) fn with_capacity(capacity: usize) -> Result<Self, AllocationFailed> {
         if u32::try_from(capacity).is_err() {
