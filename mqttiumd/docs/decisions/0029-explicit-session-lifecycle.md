@@ -8,6 +8,9 @@ unsupported. It does not accept historical proposals or change the immutable
 chapters.
 
 Amendment of acceptance (21 November 2026).
+Amended 23 December 2026, by the project owner (the stop lasts as long as it
+advances, commits only what the next start could not find out by itself, and
+publishes no Will).
 Amended by 0058 (accepted): a DISCONNECT of any reason code a client may
 send carries its Session Expiry Interval, not only reasons 0x00 and 0x04.
 Amended by 0033. At sixteen connections reserve 544 terminal inputs for 208
@@ -136,10 +139,19 @@ Each accepted transport reserves both of its possible future closing facts
 against the same32 slots already queued. Each accepted frame likewise reserves
 its future terminal fact against the combined frame/fact budget; independent
 per-container limits alone would overcommit under repeated healthy traffic.
-Orderly shutdown closes transports and gives accepted work and zero-policy
-ends at most two seconds. Unresolved outcomes report incomplete shutdown;
-they are not converted into certain rejection. Typed startup/read failure
-retains its original cause and does not start additional cleanup writes.
+Orderly shutdown closes transports, then waits for accepted work and for the
+ends it commits as long as they advance: it gives them up once no step was
+completed for `mqttiumd_stop_timeout` (60 seconds by default). A step is
+something that cannot happen twice in one stop, so the stop ends. A stop
+commits only what the next start could not find out by itself: the instant
+from which a finite expiry is counted, an expiry a DISCONNECT changed, and the
+Will a DISCONNECT discarded. It also commits an expiry already due. The end of
+a zero-expiry session is left to the next epoch, which erases it before the
+broker serves, as after a crash. A stop publishes no Will: the next epoch
+turns each one that was not discarded into a pending Will and publishes it
+once the broker serves. Unresolved outcomes report incomplete shutdown; they
+are not converted into certain rejection. Typed startup/read failure retains
+its original cause and does not start additional cleanup writes.
 
 The instrumented writer exposes session.open/close.prepared inside the real
 transaction and session.open/close.committed after COMMIT before result return.

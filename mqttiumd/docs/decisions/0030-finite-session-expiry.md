@@ -6,6 +6,8 @@ section 3): lifecycle operations are serialised per session and client
 identifier, not by a singleton owner flight; expired sessions are discarded in
 bounded batches. Amended on 19 December 2026 by the project owner: three
 sentences aligned with the lifecycle choice of decision 0069, section 3.
+Amended 23 December 2026, by the project owner (where the evidence of the
+clock's origin is read).
 Message Expiry, Will, finite-session eviction and general migration are separate.
 
 ## Profile and authority
@@ -83,12 +85,15 @@ u64 nanoseconds. Negative/backward readings, mismatched domains, arithmetic
 overflow and invalid durable metadata refuse safely; they never become an
 immediate expiration or an empty inventory.
 
-One durable clock row stores `(domain, boot_tick, logical_progress)`. A recognized
-domain encodes boot UUID and effective BOOTTIME namespace offset. The provider
-requires the current and child time namespaces to match before and after the
-bounded offset read, because Linux exposes the children's offsets in
-`timens_offsets`. Equal boot/origin establishes continuity; boot UUID alone does
-not. Missing/unverifiable evidence uses a random process domain and reports why.
+One durable clock row stores `(domain, boot_tick, logical_progress)`. A
+recognized domain encodes boot UUID and effective BOOTTIME namespace offset.
+Linux exposes `timens_offsets` for a process only, not for a thread, and it
+holds the offsets of the namespace that the process's first thread gives its
+children. The provider therefore requires three time namespaces to be the
+same, before and after the bounded offset read: that of the calling thread,
+the one it gives its children, and the one the first thread gives its
+children. Equal boot/origin establishes continuity; boot UUID alone does not.
+Missing/unverifiable evidence uses a random process domain and reports why.
 
 Within one domain, logical time is committed progress plus checked boot-tick
 difference. Startup commits its new anchor before temporal cleanup/readiness.
@@ -110,9 +115,12 @@ The ordinary target is30s plus actual scheduling/commit delay. At an observed
 age over31s without covered confirmation, the product emits checkpoint_late;
 storage unavailability suspends any fixed-delay claim. The provider's domain
 recognition and storage availability remain assumptions, not a universal clock
-or power-failure proof. This managed environment cannot inspect time namespace
-origin; its normal runs explicitly use conservative reanchoring. Injected
-provider tests separately establish continuous-domain and changed-domain cases.
+or power-failure proof. Until 22 December 2026 the provider read the offsets
+at a path that Linux does not have, so that no run on any machine recognized
+its origin and every start reanchored; the injected provider tests could not
+show it. The executable is now stopped and started again on the clock of the
+machine, in each storage mode, and must find the origin wherever the kernel
+has time namespaces.
 
 ## Bounds, format and reception
 

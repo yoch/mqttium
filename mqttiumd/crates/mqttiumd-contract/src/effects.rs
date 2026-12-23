@@ -337,6 +337,7 @@ pub enum Input {
         items: BoundedVec<WorkItem>,
         next: Option<WorkCursor>,
         frontier: Option<Revision>,
+        read_rev: Revision,
     },
     /// A session fact confirmed by the exclusive durable writer, outside
     /// recovery. The adapter correlates its request before constructing it.

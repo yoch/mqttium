@@ -333,6 +333,7 @@ fn a_work_notification_during_a_read_survives_the_old_empty_page() {
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         };
         assert!(apply(&mut owner, page(*old_read)).is_empty());
         assert_eq!(owner.has_ready_work(TARGET), during == Some(true));
@@ -2094,6 +2095,7 @@ fn loaded_retained_delivery_flags_survive_claim_and_consume_knowledge() {
                     items: BoundedVec::from_slice(core::slice::from_ref(&item), 1).unwrap(),
                     next: None,
                     frontier: None,
+                    read_rev: Revision::new(99),
                 },
             );
             assert!(owner.pubsub.deliveries.row(0).retain);
@@ -2178,6 +2180,7 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
                 items: BoundedVec::from_slice(&[stale], 1).unwrap(),
                 next,
                 frontier: None,
+                read_rev: Revision::new(99),
             },
         );
 
@@ -2201,6 +2204,7 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
                     items: BoundedVec::with_capacity(1).unwrap(),
                     next: None,
                     frontier: None,
+                    read_rev: Revision::new(99),
                 },
             );
         }
@@ -2276,6 +2280,7 @@ fn higher_publication_commit_during_load_preserves_page_cursor_and_known_through
             items: page_items,
             next: Some(WorkCursor::unordered(id(12))),
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
 
@@ -2369,6 +2374,7 @@ fn lower_publication_commit_during_load_rewinds_page_cursor() {
             items: BoundedVec::from_slice(&[item(60)], 1).unwrap(),
             next: Some(WorkCursor::unordered(id(60))),
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     assert_eq!(owner.pubsub.connections.after_of(CONNECTION), None);
@@ -2395,6 +2401,7 @@ fn lower_publication_commit_during_load_rewinds_page_cursor() {
             items: BoundedVec::from_slice(&[item(20)], 1).unwrap(),
             next: Some(WorkCursor::unordered(id(20))),
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     assert_eq!(
@@ -2464,6 +2471,7 @@ fn higher_publication_commit_during_terminal_page_still_rescans_above_known_thro
             items: BoundedVec::from_slice(&[item(10)], 1).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     assert_eq!(
@@ -2531,6 +2539,7 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
             items: BoundedVec::from_slice(&page1_items, 8).unwrap(),
             next: Some(WorkCursor::unordered(id(8))),
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
 
@@ -2575,6 +2584,7 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
             items: BoundedVec::from_slice(&page2_items, 8).unwrap(),
             next: Some(WorkCursor::unordered(id(16))),
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     for expected in 9..=16 {
@@ -3148,6 +3158,7 @@ fn consume_pipeline_stops_at_indeterminate_and_does_not_cross_qos1() {
             .unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     let first = apply(&mut owner, Input::WorkAvailable { session: TARGET });
@@ -3178,6 +3189,7 @@ fn consume_pipeline_stops_at_indeterminate_and_does_not_cross_qos1() {
                 .unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     let first2 = apply(&mut owner2, Input::WorkAvailable { session: TARGET });
@@ -3238,6 +3250,7 @@ fn a_later_work_page_cannot_rewrite_an_already_loaded_retain_flag() {
             items: BoundedVec::from_slice(&[changed], 1).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
         TURN,
     );
@@ -4046,6 +4059,7 @@ fn message_expiry_lost_sweep_reply_cannot_pin_cached_expired_unclaimed_work_or_r
             items: BoundedVec::from_slice(&[stale], 1).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     assert!(
@@ -4413,6 +4427,7 @@ fn a_loaded_message_later_than_the_clock_has_age_zero() {
             items: BoundedVec::from_slice(&[item], 1).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
     assert_eq!(owner.pubsub.deliveries.len(), 1);
@@ -5876,6 +5891,7 @@ fn inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire() {
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
 
@@ -6213,6 +6229,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
                 items: BoundedVec::with_capacity(0).unwrap(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             },
         );
     };
@@ -6436,6 +6453,7 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
     );
 
@@ -6833,6 +6851,7 @@ fn run_resumed(
                             items: BoundedVec::from_slice(&items, items.len().max(1)).unwrap(),
                             next: None,
                             frontier: None,
+                            read_rev: Revision::new(99),
                         },
                     ));
                 }
@@ -7064,6 +7083,7 @@ fn reads_until_idle(owner: &mut Owner, store: &[WorkItem]) -> usize {
                             items: BoundedVec::from_slice(&items, items.len().max(1)).unwrap(),
                             next: None,
                             frontier: None,
+                            read_rev: Revision::new(99),
                         },
                     ));
                 }
@@ -7400,7 +7420,10 @@ fn a_completion_for_every_session_reaches_an_offline_session() {
             connection: CONNECTION,
         },
     );
-    owner.stored_targets_committed(store[1].delivery.publication, &[(TARGET, Revision::new(1))]);
+    owner.stored_targets_committed(
+        store[1].delivery.publication,
+        [(TARGET, Revision::new(1))].into_iter(),
+    );
     let fresh = ConnectionGeneration::new(11);
     resume(&mut owner, fresh);
     let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
@@ -7660,13 +7683,18 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
             publication: flight.publication,
         })),
     };
-    owner.pubsub.retained.as_mut().unwrap().targets =
-        alloc::boxed::Box::new([(TARGET, Revision::new(1))]);
+    let selected = |session| routing::Selected {
+        session,
+        revision: Revision::new(1),
+        qos: Qos::AtMostOnce,
+        rap: false,
+    };
+    owner.pubsub.retained.as_mut().unwrap().targets = alloc::boxed::Box::new([selected(TARGET)]);
     let grant = TurnGrant {
         work_limit: owner.cost(&input()),
     };
     owner.pubsub.retained.as_mut().unwrap().targets = (1..=1024)
-        .map(|n| (SessionId::new(1000 + n), Revision::new(1)))
+        .map(|n| selected(SessionId::new(1000 + n)))
         .collect();
     owner.pubsub.rebuild_indices();
     match owner.step_checked(input(), grant) {

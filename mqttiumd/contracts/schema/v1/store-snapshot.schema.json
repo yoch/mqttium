@@ -272,6 +272,7 @@
                             "DeliveryConsumed",
                             "SessionLifecycle",
                             "RetainedQos0Stored",
+                            "RetainedQos0Short",
                             "DeliveryStarted",
                             "DeliveryPubrelReady",
                             "DeliveryExpired",
@@ -589,6 +590,38 @@
                               },
                               "publication_id": {
                                 "$ref": "primitives.schema.json#/$defs/publication_id"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "if": {
+                            "required": [
+                              "kind"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "RetainedQos0Short"
+                              }
+                            }
+                          },
+                          "then": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "kind",
+                              "publication_id",
+                              "value_kept"
+                            ],
+                            "properties": {
+                              "kind": {
+                                "const": "RetainedQos0Short"
+                              },
+                              "publication_id": {
+                                "$ref": "primitives.schema.json#/$defs/publication_id"
+                              },
+                              "value_kept": {
+                                "type": "boolean"
                               }
                             }
                           }

@@ -52,6 +52,15 @@ fn volatile_passes_full_retained_conformance_suite() {
 }
 
 #[test]
+fn a_qos0_message_loses_its_copies_then_its_value() {
+    retained_conformance::a_qos0_message_loses_its_copies_then_its_value(
+        &VolatileStore::create,
+        &|store| VolatileStore::reopen(store.snapshot().expect("the state is read")),
+        &|store, commands| store.apply_group(commands).expect("a group"),
+    );
+}
+
+#[test]
 fn volatile_passes_full_message_expiry_conformance_suite() {
     retained_conformance::expiry::all(&VolatileStore::create);
 }
@@ -88,6 +97,7 @@ fn wide_publications_are_those_of_the_reference() {
     from_an_image(|open| wide_conformance::a_damaged_receipt_of_a_wide_publication_is_seen(open));
     let open = |state: &DurableState| VolatileStore::reopen(state.clone());
     wide_conformance::a_refused_wide_publication_reaches_nobody(&open);
+    wide_conformance::a_wide_qos0_message_loses_its_copies_then_its_value(&open);
 }
 
 /// A store that serves large replays in pages.

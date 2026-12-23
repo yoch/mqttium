@@ -1,0 +1,427 @@
+{
+  "module": "MShardQos0Hold.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The rule of MQos0Hold when the deliveries of a session belong to a shard: the coordinator tells the shard, in one queue, that a row was stored at QoS 0 and whether a command that may store one is open, in the step that applies the answer and without waiting for the SUBACK; the attach carries that question only; the shard ends the hold from what it has read and sent. Nobody tells the revision of a row: the reads have to pass that of the store at the first page of a read begun after the row was told. A copy read before its hold arrives, a session without connection, a lost connection, a restart, a refused command, a command fenced and issued again, a Will that commits after a row given later, a page that has the row before its answer is known, a row told between two pages, a replay stream that stops the reads.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+    "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+      "test": "a_qos0_message_waits_for_the_second_issue_of_a_fenced_one"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+      "test": "a_qos0_message_does_not_pass_the_one_stored_before_a_restart"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_read_begun_before_the_row_opens_no_lane"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_row_said_after_the_reads_keeps_the_lane_closed"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_row_said_between_two_pages_keeps_the_lane_closed"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_page_that_brings_the_row_opens_the_lane"
+    }
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MShardQos0Hold-repaired-subscribe.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Connect": "tested in repaired-stored",
+        "Attach": "tested in repaired-stored",
+        "Page": "tested in repaired-stream"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-stored.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Page": "tested in repaired-stream"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-wills.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Suback": "tested in repaired-subscribe",
+        "Page": "tested in repaired-stream"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-one-owner.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Page": "tested in repaired-stream"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-stream.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-stream-one-owner.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Restart": "tested in repaired-restart",
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-cut.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Restart": "tested in repaired-restart",
+        "Page": "tested in repaired-stream"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-repaired-restart.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EveryRowIsRead",
+        "HeldByAHold",
+        "BoundIsAfterTheRows"
+      ],
+      "disabled_actions": {
+        "Refuse": "tested in repaired-stored",
+        "Fence": "tested in repaired-stored",
+        "Disconnect": "tested in repaired-cut",
+        "Closed": "tested in repaired-cut",
+        "Page": "tested in repaired-stream"
+      }
+    },
+    {
+      "config": "MShardQos0Hold-reach-copy-before-its-hold.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyBeforeItsHoldWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-hold-for-an-absent-session.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHoldForAnAbsentSessionWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-held-by-a-command.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHeldByACommandWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-old-message.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOldMessageWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-row-behind-a-read.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowBehindAReadWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-page-with-the-row.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageWithTheRowWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-row-below-the-cursor.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowBelowTheCursorWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-gap-without-an-earlier-hold.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGapWithoutAnEarlierHoldWitness"
+    },
+    {
+      "config": "MShardQos0Hold-reach-held-by-a-stream.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHeldByAStreamWitness"
+    },
+    {
+      "config": "MShardQos0Hold-mut-close-with-the-suback.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-coordinator-ends-the-hold.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-close-needs-a-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-detach-forgets-the-hold.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-attach-says-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_waits_for_the_second_issue_of_a_fenced_one"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-refusal-is-not-told.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_qos0_message_waits_for_the_second_issue_of_a_fenced_one"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-recovery-tells-no-shard.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+          "test": "a_qos0_message_does_not_pass_the_one_stored_before_a_restart"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-read-in-flight-counts.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_read_begun_before_the_row_opens_no_lane"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-raise-keeps-the-read.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_row_said_after_the_reads_keeps_the_lane_closed"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-raise-asks-for-no-read.cfg",
+      "kind": "guard",
+      "expect": "deadlock",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_page_that_brings_the_row_opens_the_lane"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-stopped-read-passes.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "live_qos0_waits_for_the_copies"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-end-of-stream-is-not-told.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryRowIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "a_shard_is_told_when_a_replay_starts_and_ends"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-end-of-stream-asks-for-no-read.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryRowIsRead",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "an_unsubscribe_that_ends_a_replay_names_the_session"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+          "test": "a_long_replay_that_is_ended_hides_no_message"
+        }
+      ]
+    }
+  ]
+}

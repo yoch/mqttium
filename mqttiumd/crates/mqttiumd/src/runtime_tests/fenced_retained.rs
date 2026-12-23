@@ -29,10 +29,55 @@ fn pending_retained(runtime: &Runtime<'_>) -> (EffectId, OperationId) {
         .expect("a retained QoS 0 command waits in the box")
 }
 
+/// A retained QoS 0 PUBLISH from `publisher`, stepped on the owner, so that
+/// its command waits in the box.
+pub(super) fn step_retained(
+    runtime: &mut Runtime<'_>,
+    publisher: ConnectionGeneration,
+    topic: &[u8],
+    payload: &[u8],
+) {
+    let source = runtime.peers.get_mut(&publisher).unwrap();
+    source.ingress += 1;
+    let ingress_order = source.ingress;
+    let mut input = Input::Packet {
+        connection: publisher,
+        ingress_order,
+        packet: InboundPacket::Publish {
+            expiry: None,
+            properties: None,
+            qos: mqttiumd_contract::packet::Qos::AtMostOnce,
+            retain: true,
+            dup: false,
+            packet_id: None,
+            topic: SharedBytes::copy_from(topic, topic.len()).unwrap(),
+            payload: SharedBytes::copy_from(payload, payload.len()).unwrap(),
+        },
+    };
+    // It waits while the owner still holds the answer of an earlier one.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match runtime.owner.step(input, TURN) {
+            StepOutcome::Applied { .. } => break,
+            StepOutcome::NeedCapacity { input: back, .. } if Instant::now() < deadline => {
+                input = back;
+                pump(runtime);
+                thread::sleep(Duration::from_millis(1));
+            }
+            outcome => panic!("{outcome:?}"),
+        }
+    }
+}
+
 /// A real resolution reaches the writer before the command's `Persist`:
 /// its durable fence proves that the command never executed. Its answer
 /// is applied to the owner.
-fn fence_pending_retained(runtime: &mut Runtime<'_>) {
+pub(super) fn fence_pending_retained(runtime: &mut Runtime<'_>) {
+    refuse_pending_retained(runtime, RejectReason::Fenced);
+}
+
+/// The same, and the owner is told `reason`.
+pub(super) fn refuse_pending_retained(runtime: &mut Runtime<'_>, reason: RejectReason) {
     let (effect, operation) = pending_retained(runtime);
     runtime
         .writer
@@ -54,14 +99,14 @@ fn fence_pending_retained(runtime: &mut Runtime<'_>) {
         .queue(Input::StoreResult {
             effect,
             operation,
-            reply,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)),
         })
         .unwrap();
     runtime.drain_inputs().unwrap();
 }
 
 /// Every deadline the runtime has armed, brought forward and stepped.
-fn deadlines_now(runtime: &mut Runtime<'_>) {
+pub(super) fn deadlines_now(runtime: &mut Runtime<'_>) {
     let tokens: Vec<_> = runtime.timers.keys().collect();
     for token in tokens {
         let outcome = runtime.owner.step(
@@ -134,37 +179,7 @@ fn a_fenced_retained_qos0_clear_still_removes_the_retained_value() {
             .unwrap();
         until(runtime, |_| retained_topics(directory) == [b"r".to_vec()]);
         // Retained QoS 0, empty: the clear of `r`, fenced.
-        // Stepped on the owner, so that its command waits in the box.
-        let source = runtime.peers.get_mut(&publisher).unwrap();
-        source.ingress += 1;
-        let ingress_order = source.ingress;
-        let mut input = Input::Packet {
-            connection: publisher,
-            ingress_order,
-            packet: InboundPacket::Publish {
-                expiry: None,
-                properties: None,
-                qos: mqttiumd_contract::packet::Qos::AtMostOnce,
-                retain: true,
-                dup: false,
-                packet_id: None,
-                topic: SharedBytes::copy_from(b"r", 1).unwrap(),
-                payload: SharedBytes::copy_from(b"", 0).unwrap(),
-            },
-        };
-        // It waits while the owner still holds the answer of the seed.
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            match runtime.owner.step(input, TURN) {
-                StepOutcome::Applied { .. } => break,
-                StepOutcome::NeedCapacity { input: back, .. } if Instant::now() < deadline => {
-                    input = back;
-                    pump(runtime);
-                    thread::sleep(Duration::from_millis(1));
-                }
-                outcome => panic!("{outcome:?}"),
-            }
-        }
+        step_retained(runtime, publisher, b"r", b"");
         fence_pending_retained(runtime);
         for _ in 0..3 {
             deadlines_now(runtime);
@@ -193,5 +208,47 @@ fn a_fenced_retained_qos0_clear_still_removes_the_retained_value() {
             retained_topics(directory).is_empty(),
             "the store keeps the retained value a clear removed"
         );
+    });
+}
+
+/// The publisher of a fenced retained message ends its session: the message
+/// is dropped when its delay ends. That step alone lets go the retained
+/// message of another client, which waited behind it: no answer and no
+/// other packet comes to wake it.
+#[test]
+fn a_fenced_retained_message_that_is_dropped_wakes_the_next_one() {
+    with_runtime(128, |runtime, directory| {
+        let (gone, mut leaving) = peer(runtime);
+        let connect = codec::Connect {
+            expiry: SessionExpiry::OnDisconnect,
+            ..connect_packet(b"fenced-retained-gone")
+        };
+        runtime.connect(gone, connect).unwrap();
+        let (publisher, mut sender) = peer(runtime);
+        runtime
+            .connect(publisher, connect_packet(b"fenced-retained-next"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(served_frame(runtime, &mut leaving).0, 0x20);
+        assert_eq!(served_frame(runtime, &mut sender).0, 0x20);
+        step_retained(runtime, gone, b"r", b"a");
+        fence_pending_retained(runtime);
+        runtime
+            .packet(publisher, 0x31, vec![0, 1, b's', 0, b'b'])
+            .unwrap();
+        runtime.packet(gone, 0xe0, vec![]).unwrap();
+        until(runtime, |r| {
+            r.sessions.len() == 1 && r.lifecycle_inflight.is_empty()
+        });
+        for _ in 0..50 {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.deferred_inputs.len(), 1, "it waits");
+        runtime
+            .due_deadlines_at(Instant::now() + Duration::from_secs(3600))
+            .unwrap();
+        until(runtime, |r| r.deferred_inputs.is_empty());
+        until(runtime, |_| retained_topics(directory) == [b"s".to_vec()]);
     });
 }

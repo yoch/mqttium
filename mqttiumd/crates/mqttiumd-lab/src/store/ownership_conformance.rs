@@ -852,9 +852,9 @@ pub fn reconcile_purge_skips_started_and_is_idempotent<S: DurableStore>(
     assert_eq!(
         counts
             .iter()
-            .map(|c| (c.target, c.messages, c.payload_bytes))
+            .map(|c| (c.target, c.messages))
             .collect::<Vec<_>>(),
-        [(w.b, 3, 13), (w.c, 3, 13)]
+        [(w.b, 3), (w.c, 3)]
     );
     let before = w.store.snapshot().expect("snapshot");
     // Nothing to do: allowed, or out of scope.
@@ -902,9 +902,9 @@ pub fn reconcile_purge_skips_started_and_is_idempotent<S: DurableStore>(
             .queued_counts()
             .expect("counts")
             .iter()
-            .map(|c| (c.target, c.messages, c.payload_bytes))
+            .map(|c| (c.target, c.messages))
             .collect::<Vec<_>>(),
-        [(w.b, 1, 5)]
+        [(w.b, 1)]
     );
     // Idempotent: the same pass again ends nothing and writes nothing.
     assert!(purge_all(&mut w.store, &spare, &PurgeScope::All, 2).is_empty());

@@ -1303,6 +1303,18 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// What a SUBSCRIBE serves itself of its retained replay in the SQLite
+    /// stores opened by the writers this thread makes.
+    pub(crate) static INLINE_REPLAYS: std::cell::Cell<mqttiumd_contract::replay_page::InlineBounds> =
+        const {
+            std::cell::Cell::new(
+                mqttiumd_contract::replay_page::InlineBounds::UNTIL_THE_CORE_ASKS_FOR_PAGES,
+            )
+        };
+}
+
+#[cfg(test)]
+thread_local! {
     /// The per-session queued counts the coordinator of this thread asked
     /// the store for (`StoreHandle::exec_queued_counts`).
     pub(crate) static QUEUED_COUNTS_REQUESTS: std::cell::Cell<u32> =
@@ -1763,6 +1775,8 @@ impl Writer {
                 log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
                 clock_timeout: Duration::ZERO,
                 limits: limits(STORED_BYTES).into(),
+                #[cfg(test)]
+                inline_replays: INLINE_REPLAYS.get(),
             },
         ))
     }
@@ -1832,6 +1846,9 @@ pub(crate) struct WriterStart {
     /// Until when the start waits for the civil clock to be set
     /// (`mqttiumd_clock_timeout`).
     clock_timeout: Duration,
+    /// `INLINE_REPLAYS`.
+    #[cfg(test)]
+    inline_replays: mqttiumd_contract::replay_page::InlineBounds,
 }
 
 impl WriterStart {
@@ -1894,6 +1911,8 @@ impl WriterStart {
             log_checkpoint_bytes,
             limits,
             clock_timeout,
+            #[cfg(test)]
+            inline_replays,
         } = self;
         let opened = bootstrap_bound(
             &opening,
@@ -1924,6 +1943,10 @@ impl WriterStart {
             && let StoreBackend::Log(log) = &mut store
         {
             log.set_checkpoint_bytes(log_checkpoint_bytes);
+        }
+        #[cfg(test)]
+        if let StoreBackend::Durable(sqlite) = &mut store {
+            sqlite.set_inline_replays(inline_replays);
         }
         #[cfg(feature = "test-hooks")]
         log_test_controls(&mut store, &hooks);

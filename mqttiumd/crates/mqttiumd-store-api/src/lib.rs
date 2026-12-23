@@ -1237,6 +1237,9 @@ pub struct WorkPage {
     /// page then holds no delivery of a later commit, and `next` leads to
     /// none. `None` when nothing is held back.
     pub frontier: Option<Revision>,
+    /// The revision of the store that the page was read on. Every row
+    /// committed at this revision or an earlier one was visible to the read.
+    pub read_rev: Revision,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -1278,13 +1281,15 @@ impl ReplayStreamRecord {
     }
 }
 
-/// The durable QoS 1/2 obligations towards one session, read at recovery
-/// for the per-session queue bound: how many, and their payload bytes.
+/// The obligations towards one session, read at recovery: how many are at
+/// QoS 1 or 2, for the per-session queue bound, and whether some are at
+/// QoS 0, which a live message waits for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct QueuedCount {
     pub target: SessionId,
     pub messages: u64,
-    pub payload_bytes: u64,
+    /// Whether it has some at QoS 0.
+    pub qos0: bool,
 }
 
 /// Everything that survives a crash. It is also the snapshot of a store:
@@ -1896,8 +1901,8 @@ pub trait DurableStore {
         limit: usize,
     ) -> Result<PolicyPurgePage, ReadError>;
 
-    /// Per target, the durable QoS 1/2 obligations and their payload bytes
-    /// (one grouped read), ordered by target. Targets with none are absent.
+    /// Per target, a summary of its obligations (one grouped read),
+    /// ordered by target. Targets with none are absent.
     /// At most one entry per stored session.
     fn queued_counts(&self) -> Result<Vec<QueuedCount>, ReadError>;
 

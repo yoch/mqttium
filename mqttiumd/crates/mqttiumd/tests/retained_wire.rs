@@ -1462,3 +1462,266 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
     }
     command
 }
+
+/// A message stored at QoS 0 keeps its place across a restart: a live one
+/// published once its session is back waits for it, though the store is not
+/// read that far before the messages at QoS 1 ahead of it are acknowledged:
+/// as many as one read brings.
+#[test]
+fn a_qos0_message_does_not_pass_the_one_stored_before_a_restart() {
+    // Its session lasts 300 s, with a Receive Maximum of 1.
+    let back = |broker: &Broker| {
+        let mut body = Vec::new();
+        bytes_field(b"MQTT", &mut body);
+        body.extend_from_slice(&[V5, 0x00, 0, 60, 8, 0x11, 0, 0, 0x01, 0x2c, 0x21, 0, 1]);
+        bytes_field(b"subscriber", &mut body);
+        let mut client = Client::open(broker);
+        client.send(&packet(0x10, &body));
+        let read = client.read();
+        assert!(is_success(&read), "{read:02x?}");
+        client
+    };
+    for (storage, shards) in [("durable", "2"), ("log", "0")] {
+        let extra = ["--storage-mode", storage, "--delivery-shards", shards];
+        let broker = Broker::start_with(&extra);
+        let mut subscriber = back(&broker);
+        subscribe(&mut subscriber, V5, 1, b"r/u", 1, 1);
+        subscribe(&mut subscriber, V5, 2, b"r/t", 0, 0);
+        subscriber.send(&packet(0xe0, &[]));
+        assert_eq!(subscriber.read(), Read1::Closed);
+        let mut publisher = connected(&broker, V5, b"publisher");
+        for packet_id in 1..=8 {
+            publish(&mut publisher, V5, packet_id, b"r/u", 1, false, b"x");
+        }
+        publisher.send(&packet(0x31, b"\0\x03r/t\0a"));
+        // Its answer says that the store holds what came before it.
+        publish(&mut publisher, V5, 9, b"r/nobody", 1, false, b"");
+        let broker = Broker::start_at(broker.stop(), &extra, true);
+
+        let mut subscriber = back(&broker);
+        let first = unacknowledged(&mut subscriber, V5);
+        assert_eq!(first.payload, b"x", "{storage}");
+        let mut publisher = connected(&broker, V5, b"publisher");
+        publisher.send(&packet(0x30, b"\0\x03r/t\0b"));
+        publish(&mut publisher, V5, 1, b"r/nobody", 1, false, b"");
+        subscriber.send(&packet(0x40, &first.packet_id.unwrap().to_be_bytes()));
+        let read = [0; 9].map(|_| forwarded(&mut subscriber, V5).payload);
+        assert_eq!(read.concat(), b"xxxxxxxab", "{storage}");
+    }
+}
+
+/// The store has no room for a retained message at QoS 0 that a connected
+/// client has read: whoever subscribes afterwards gets no older value of the
+/// topic ([MQTT-3.3.1-7] of MQTT 3.1.1, [MQTT-3.3.1-5] of MQTT 5). Its
+/// publisher stays, or leaves at once and its session with it.
+#[test]
+fn a_qos0_message_the_store_has_no_room_for_leaves_no_older_value() {
+    let mut large = b"\0\x03r/t\0".to_vec();
+    large.resize(large.len() + 600_000, b'b');
+    for (storage, shards) in [("durable", "2"), ("durable", "0"), ("log", "0")] {
+        for leaves in [false, true] {
+            // Half of it is for the retained messages.
+            let broker = Broker::start_with(&[
+                "--storage-mode",
+                storage,
+                "--delivery-shards",
+                shards,
+                "--stored-messages-limit",
+                "1M",
+            ]);
+            let [mut reader, mut publisher, mut other, mut later] =
+                [&b"reader"[..], b"publisher", b"other", b"later"]
+                    .map(|id| connected(&broker, V5, id));
+            subscribe(&mut reader, V5, 1, b"r/t", 1, 1);
+            publish(&mut other, V5, 1, b"r/t", 1, true, b"a");
+            assert_eq!(forwarded(&mut reader, V5).payload, b"a");
+            publisher.send(&packet(0x31, &large));
+            if leaves {
+                publisher.send(&packet(0xe0, &[]));
+                assert_eq!(publisher.read(), Read1::Closed);
+            }
+            assert_eq!(forwarded(&mut reader, V5).payload.len(), 600_000);
+            subscribe(&mut later, V5, 1, b"r/t", 1, 1);
+            publish(&mut other, V5, 2, b"r/t", 1, false, b"c");
+            let read = forwarded(&mut later, V5);
+            assert_eq!(
+                (read.first & 1, &read.payload[..]),
+                (0, &b"c"[..]),
+                "{storage}, {shards} shards, leaves: {leaves}"
+            );
+        }
+    }
+}
+
+/// The store has room for the value of a retained message at QoS 0, not for
+/// the copy of an absent session: the value replaces the one before it, and
+/// the absent session misses the message, as QoS 0 allows.
+#[test]
+fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
+    for (storage, shards) in [("durable", "2"), ("durable", "0"), ("log", "0")] {
+        let broker = Broker::start_with(&[
+            "--storage-mode",
+            storage,
+            "--delivery-shards",
+            shards,
+            "--stored-messages-limit",
+            "1M",
+        ]);
+        let [mut reader, mut publisher, mut later] =
+            [&b"reader"[..], b"publisher", b"later"].map(|id| connected(&broker, V5, id));
+        subscribe(&mut reader, V5, 1, b"r/t", 1, 1);
+        publish(&mut publisher, V5, 1, b"r/t", 1, true, b"a");
+        assert_eq!(forwarded(&mut reader, V5).payload, b"a");
+        // It asks for no retained message (Retain Handling 2).
+        let (mut absent, _) = persistent(&broker, V5, b"absent");
+        subscribe(&mut absent, V5, 1, b"r/#", 0x21, 1);
+        absent.send(&packet(0xe0, &[]));
+        assert_eq!(absent.read(), Read1::Closed);
+        // Its message takes what "a" leaves of the seven eighths, 1,024
+        // bytes a message besides its topic and its payload.
+        let rest = vec![b'x'; 917_504 - 2 * (1_024 + 3) - 1];
+        publish(&mut publisher, V5, 2, b"r/f", 1, false, &rest);
+        publisher.send(&packet(0x32, b"\0\x03r/f\0\x03\0"));
+        let refused = publisher.read();
+        assert!(
+            matches!(&refused, Read1::Packet(0x40, body) if body[2] == 0x97),
+            "conformance-guard: the store is full ({refused:02x?})"
+        );
+        publisher.send(&packet(0x31, b"\0\x03r/t\0b"));
+        assert_eq!(forwarded(&mut reader, V5).payload, b"b");
+
+        let (mut absent, present) = persistent(&broker, V5, b"absent");
+        assert!(present, "{storage}, {shards} shards");
+        assert_eq!(forwarded(&mut absent, V5).payload.len(), rest.len());
+        // There is room again once its acknowledgement is stored.
+        let granted = (1..=200).any(|packet_id| {
+            std::thread::sleep(Duration::from_millis(10));
+            later.send(&subscribe_request(V5, packet_id, b"r/t", 1));
+            matches!(later.read(), Read1::Packet(0x90, body) if body[3] == 1)
+        });
+        assert!(granted, "{storage}, {shards} shards");
+        let read = forwarded(&mut later, V5);
+        assert_eq!(
+            (read.first & 1, &read.payload[..]),
+            (1, &b"b"[..]),
+            "{storage}, {shards} shards"
+        );
+        publish(&mut publisher, V5, 4, b"r/t", 1, false, b"c");
+        assert_eq!(
+            forwarded(&mut absent, V5).payload,
+            b"c",
+            "{storage}, {shards} shards"
+        );
+    }
+}
+
+/// A Will at QoS 0 with RETAIN that the store has no room for prevents no
+/// session from ending: it is published, once, when there is room.
+#[test]
+fn a_will_at_qos0_waits_for_the_room_to_be_retained() {
+    for (storage, shards) in [("durable", "2"), ("durable", "0"), ("log", "0")] {
+        let broker = Broker::start_with(&[
+            "--storage-mode",
+            storage,
+            "--delivery-shards",
+            shards,
+            "--stored-messages-limit",
+            "1M",
+        ]);
+        let [mut reader, mut publisher, mut later] =
+            [&b"reader"[..], b"publisher", b"later"].map(|id| connected(&broker, V5, id));
+        subscribe(&mut reader, V5, 1, b"r/t", 1, 1);
+        // Less than the half of the limit, and more with the Will.
+        publish(&mut publisher, V5, 1, b"r/f", 1, true, &vec![b'x'; 500_000]);
+        let mut will = vec![0];
+        bytes_field(b"r/t", &mut will);
+        bytes_field(&vec![b'w'; 30_000], &mut will);
+        let mut lost = Client::open(&broker);
+        lost.send(&packet(0x10, &connect_body(V5, 0x26, b"lost", &will)));
+        let read = lost.read();
+        assert!(is_success(&read), "{read:02x?}");
+        drop(lost);
+        let deferred = || {
+            std::fs::read_to_string(broker.dir.join("events.jsonl"))
+                .is_ok_and(|events| events.contains("will_deferred"))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !deferred() {
+            assert!(Instant::now() < deadline, "{storage}, {shards} shards");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        publish(&mut publisher, V5, 2, b"r/f", 1, true, b"");
+        let read = forwarded(&mut reader, V5);
+        assert_eq!((read.first, read.payload.len()), (0x30, 30_000));
+        subscribe(&mut later, V5, 1, b"r/t", 1, 1);
+        let read = forwarded(&mut later, V5);
+        assert_eq!((read.first, read.payload.len()), (0x31, 30_000));
+        publish(&mut publisher, V5, 3, b"r/t", 1, false, b"c");
+        assert_eq!(
+            forwarded(&mut reader, V5).payload,
+            b"c",
+            "{storage}, {shards} shards"
+        );
+    }
+}
+
+/// The broker is killed before the store commits a retained message at QoS
+/// 0 that a connected session has read, with RETAIN 0. That session does
+/// not read it again, the absent one misses it, as QoS 0 allows, and the
+/// value retained before it is still there.
+// Holds the command at a test barrier: built with `test-hooks`.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_kill_before_the_commit_of_a_retained_qos0_message_repeats_nothing() {
+    const POINT: &str = "retained.prepared";
+    let control = std::env::temp_dir().join(format!(
+        "mqttiumd-retained-control-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&control).expect("control dir");
+    let mut broker = Broker::start_with(&[
+        "--test-control",
+        control.to_str().unwrap(),
+        "--test-pause",
+        POINT,
+    ]);
+    let mut publisher = connected(&broker, V311, b"publisher");
+    publish(&mut publisher, V311, 1, b"r/t", 1, true, b"old");
+    let mut sessions = [&b"present"[..], b"absent"].map(|id| {
+        let (mut client, _) = persistent(&broker, V311, id);
+        subscribe(&mut client, V311, 1, b"r/t", 0, 0);
+        assert_eq!(forwarded(&mut client, V311).payload, b"old");
+        client
+    });
+    sessions[1].send(&packet(0xe0, &[]));
+    assert_eq!(sessions[1].read(), Read1::Closed);
+    publisher.send(&packet(0x31, b"\0\x03r/ta"));
+    let read = forwarded(&mut sessions[0], V311);
+    assert_eq!((read.first, &read.payload[..]), (0x30, &b"a"[..]));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while barrier_hits(&broker, POINT) == 0 {
+        assert!(Instant::now() < deadline, "never held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    broker.remove_on_drop = false;
+    let dir = broker.dir.clone();
+    drop(broker);
+
+    let broker = Broker::start_at(dir, &[], true);
+    let mut sessions = [&b"present"[..], b"absent"].map(|id| {
+        let (client, present) = persistent(&broker, V311, id);
+        assert!(present);
+        client
+    });
+    let mut new = connected(&broker, V311, b"new");
+    subscribe(&mut new, V311, 1, b"r/t", 0, 0);
+    let read = forwarded(&mut new, V311);
+    assert_eq!((read.first, &read.payload[..]), (0x31, &b"old"[..]));
+    let mut publisher = connected(&broker, V311, b"publisher");
+    publisher.send(&packet(0x30, b"\0\x03r/tb"));
+    for client in &mut sessions {
+        assert_eq!(forwarded(client, V311).payload, b"b");
+    }
+    let _ = std::fs::remove_dir_all(&control);
+}

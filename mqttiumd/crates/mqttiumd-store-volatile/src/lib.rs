@@ -24,7 +24,7 @@ mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mqttiumd_contract::admission::{Admission, WillMessage};
+use mqttiumd_contract::admission::{Admission, Kept, WillMessage};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -1810,6 +1810,26 @@ impl VolatileStore {
         }
     }
 
+    /// Keeps less of a retained message at QoS 0 that `reason` refuses.
+    fn exec_less(
+        &mut self,
+        recipe: &Recipe,
+        payload: &mut Option<SharedBytes>,
+        mut reason: RejectReason,
+    ) -> Step<CommitFacts> {
+        let mut kept = Kept::Whole;
+        while let Some(less) = kept.less(recipe, reason)
+            && let Some(admit) = Admission::of(recipe)
+        {
+            kept = less;
+            match self.exec_publication(admit.keeping(kept), payload, None) {
+                Err(CommitErr::Refused(again)) => reason = again,
+                done => return done,
+            }
+        }
+        Err(CommitErr::Refused(reason))
+    }
+
     /// Executes a publication, which takes the place of the Will `remove_will`
     /// if it is the message of one.
     fn exec_publication(
@@ -1844,6 +1864,8 @@ impl VolatileStore {
         } else {
             false
         };
+        // Nothing is kept either of a message there is no room for.
+        let expired = expired || admit.kept == Kept::Nothing;
         let (targets, inline_claims) = (admit.targets, admit.claims);
         // Those a claim may come with, and that name their delivery.
         let listed = targets.listed();
@@ -2255,9 +2277,7 @@ impl VolatileStore {
                 publication: admit.publication,
                 exchange,
             },
-            (None, None) => CommitFacts::RetainedQos0Stored {
-                publication: admit.publication,
-            },
+            (None, None) => admit.kept.facts(admit.publication),
         })
     }
 
@@ -3457,6 +3477,10 @@ impl VolatileStore {
                 Recipe::ConsumeDelivery(cmd) => self.exec_consume(cmd),
                 Recipe::SessionLifecycle(cmd) => self.exec_session(cmd),
             };
+            let res = match res {
+                Err(CommitErr::Refused(reason)) => self.exec_less(recipe, &mut payload, reason),
+                res => res,
+            };
             let wb = if res.is_ok() {
                 witness::bounds(recipe).ok().flatten()
             } else {
@@ -3470,6 +3494,7 @@ impl VolatileStore {
                     facts,
                     CommitFacts::PublicationAdmitted { .. }
                         | CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::RetainedQos0Short { value: true, .. }
                 ) {
                     self.paths.admitted += 1;
                 }
@@ -3610,7 +3635,7 @@ impl DurableStore for VolatileStore {
     }
 
     fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
-        self.queued_by_target()
+        Ok(self.queued_by_target())
     }
 
     fn checkpoint_session_clock(

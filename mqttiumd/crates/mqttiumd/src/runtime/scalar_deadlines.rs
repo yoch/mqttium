@@ -214,7 +214,8 @@ impl Runtime<'_> {
             return None;
         }
         // A CONNECT waiting for its Will has the read asked for at once
-        // after a lifecycle answer (`discover_work_at`).
+        // after a lifecycle answer (`discover_work_at`), and a retained
+        // Will once the command it waited for is done.
         if self.will_read_prompt() {
             return Some(self.last_will_scan);
         }

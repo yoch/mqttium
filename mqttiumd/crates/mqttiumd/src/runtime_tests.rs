@@ -12710,6 +12710,8 @@ mod wait_bound_registry;
 mod will_barrier_quiet;
 #[path = "runtime_tests/will_barrier_wake.rs"]
 mod will_barrier_wake;
+#[path = "runtime_tests/will_behind_retained.rs"]
+mod will_behind_retained;
 #[path = "runtime_tests/will_discovery_room.rs"]
 mod will_discovery_room;
 #[path = "runtime_tests/will_fanout_reconnect.rs"]
@@ -12793,8 +12795,12 @@ mod connect_take_budget;
 #[path = "runtime_tests/read_deferral_wait.rs"]
 mod read_deferral_wait;
 
+#[path = "runtime_tests/qos0_order.rs"]
+mod qos0_order;
 #[path = "runtime_tests/read_record_gap.rs"]
 mod read_record_gap;
+#[path = "runtime_tests/replay_pages.rs"]
+mod replay_pages;
 
 #[path = "runtime_tests/connect_tls_handshake.rs"]
 mod connect_tls_handshake;

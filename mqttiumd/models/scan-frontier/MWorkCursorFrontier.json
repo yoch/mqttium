@@ -3,13 +3,15 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Commit-order work-page pagination using WorkCursor = (order_rev, publication, idx) (records 0032, 0051, and 0079): read_work scanning in commit order with store-computed replay frontier F, plan_work_page strict-order and cursor-progress validation by WorkCursor for every session (covering control-lane will vs ordinary-lane publish inversions and paged replay with higher publication id at lower order_rev), the four publication-id comparisons that stay by id alongside unconditional invalidation on will, replay, and frontier transitions, finish invalidation by WorkCursor and by publication, and disconnect/rebind discovery debt. Inline claims, in the owner's memory before their commit, finish during a read of their rows.",
+  "summary": "Commit-order work-page pagination using WorkCursor = (order_rev, publication, idx) (records 0032, 0051, and 0079): read_work scanning in commit order with store-computed replay frontier F, plan_work_page strict-order and cursor-progress validation by WorkCursor for every session (covering control-lane will vs ordinary-lane publish inversions and paged replay with higher publication id at lower order_rev), the four publication-id comparisons that stay by id, for ordinary publishes and for a Will alike, alongside unconditional invalidation on replay and frontier transitions, finish invalidation by WorkCursor and by publication, and disconnect/rebind discovery debt. Inline claims, in the owner's memory before their commit, finish during a read of their rows.",
   "issues": [
     648
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs"
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -111,10 +113,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "RespectsFrontier",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The replay by pages (replay_streams, kind 29) is not built: no store gives a frontier yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+          "test": "a_large_replay_comes_in_pages"
+        }
+      ]
     },
     {
       "config": "MWorkCursorFrontier-mut-finish-by-delivery-id.cfg",
@@ -145,10 +149,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoInvisibleObligation",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The replay by pages (replay_streams, kind 29) is not built: no store gives a frontier yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
+          "test": "the_end_of_a_stream_reads_from_the_start"
+        }
+      ]
     },
     {
       "config": "MWorkCursorFrontier-mut-advance-under-pending.cfg",
@@ -161,6 +167,38 @@
           "test": "lower_publication_commit_during_load_rewinds_page_cursor"
         }
       ]
+    },
+    {
+      "config": "MWorkCursorFrontier-mut-will-commit-marks-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoInvisibleObligation",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names is still to be written."
+      }
+    },
+    {
+      "config": "MWorkCursorFrontier-mut-will-not-pending.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "KnownThroughSound",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names is still to be written."
+      }
+    },
+    {
+      "config": "MWorkCursorFrontier-reach-will-above-cursor.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillAboveCursorWitness"
+    },
+    {
+      "config": "MWorkCursorFrontier-reach-crossed-will.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCrossedWillWitness"
     }
   ]
 }

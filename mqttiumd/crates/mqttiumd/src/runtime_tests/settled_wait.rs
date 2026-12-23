@@ -535,6 +535,7 @@ fn a_parked_page_is_a_remainder() {
             items: BoundedVec::with_capacity(0).unwrap(),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         });
         let now = Instant::now();
         let end = runtime.after_pass(true, true, now);

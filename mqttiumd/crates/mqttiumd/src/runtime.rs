@@ -2908,6 +2908,10 @@ impl Runtime<'_> {
                     } => {
                         self.shard_close(generation, code, disconnect_reason, transport_ended)?;
                     }
+                    crate::delivery_shard::ShardToCoord::ReplayRoom { session } => {
+                        self.owner.replay_room_given(session);
+                        self.ask_replay_page(session);
+                    }
                     crate::delivery_shard::ShardToCoord::Fatal(err) => return Err(err),
                 }
             }
@@ -2957,8 +2961,13 @@ impl Runtime<'_> {
                     version,
                     outgoing,
                     pending_inline,
+                    self.owner.stored_qos0_open(connection.session),
                 );
+                if let Some(most_left) = self.owner.take_replay_room_request(connection.session) {
+                    shards.request_replay_room(connection.session, most_left);
+                }
             }
+            self.ask_replay_page(connection.session);
         }
         Ok(())
     }
@@ -7106,7 +7115,7 @@ impl Runtime<'_> {
         self.leave_waiting_ends();
         // The next start publishes the Wills, armed and pending: a page
         // already asked for is the last one read.
-        self.owner.set_will_gated(true);
+        self.hold_wills();
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
         // Before the first close, which may drain the inputs: every
@@ -9005,7 +9014,8 @@ impl Runtime<'_> {
                 && self.lifecycle.cohort_closed(&self.owner);
             self.owner
                 .set_lifecycle_barrier(self.route_admission_deferred() || will_connect || closed);
-            self.owner.set_will_read_first(will_connect);
+            self.owner
+                .set_will_read_first(will_connect || self.owner.retained_will_read_due());
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its
@@ -9110,6 +9120,7 @@ impl Runtime<'_> {
                             facts.fast_batch_step = true;
                         }
                         CommitFacts::RetainedQos0Stored { .. }
+                        | CommitFacts::RetainedQos0Short { .. }
                         | CommitFacts::ReplayPageServed { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
@@ -9181,6 +9192,8 @@ impl Runtime<'_> {
             }
             Input::WillPage { next, .. } => {
                 facts.will_progress = next.is_some();
+                // The retained messages behind it go on if the Will is gone.
+                facts.wakes_business = self.owner.retained_will_first();
             }
             Input::MaintainReceipts => {
                 facts.may_change_timers = has_timers;
@@ -9274,8 +9287,10 @@ impl Runtime<'_> {
                     facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
-            Input::Deadline { .. } => {
+            Input::Deadline { token, .. } => {
                 facts.may_raise_lifecycle = true;
+                // The packets that wait for the retained ones may go.
+                facts.returns_credit = self.owner.retained_kept_until(*token);
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
                     facts.outgoing_binding_prune = OutgoingPrune::Unbound;
@@ -10916,6 +10931,7 @@ impl Runtime<'_> {
                             items: page.items,
                             next: page.next,
                             frontier: page.frontier,
+                            read_rev: page.read_rev,
                         })?;
                     }
                     Response::Session { .. } => {
@@ -10986,8 +11002,9 @@ impl Runtime<'_> {
     /// connected session whose work is ready has a work turn queued or a
     /// wake pending (a turn deferred for room, a read of its work in
     /// flight, a page waiting). The first session that breaks it, with its
-    /// connection and its first queued row. With delivery shards the
-    /// shards own the work turns (`DeliveryShard::stranded_work`). Tests.
+    /// connection and its first queued row. With delivery shards, the only
+    /// ready work is a page of a retained replay to ask for: the shards have
+    /// the rest (`DeliveryShard::stranded_work`). Tests.
     ///
     /// A turn is read where it waits (a lane, `pending_work`), never from
     /// the once-only flag `queued_work_sessions`: a flag left set with no
@@ -10995,9 +11012,6 @@ impl Runtime<'_> {
     /// `TurnForReadyWork`).
     #[cfg(test)]
     pub(crate) fn stranded_work(&self) -> Option<String> {
-        if self.shards.is_some() {
-            return None;
-        }
         for session in self.sessions.values().map(|s| s.id) {
             let Some(generation) = self.owner.connection_of(session) else {
                 continue;
@@ -11041,13 +11055,6 @@ impl Runtime<'_> {
     }
 
     fn queue_work_front(&mut self, session: SessionId) {
-        if self.shards.is_some() {
-            let pending = self.owner.pending_delegated_inline_count(session);
-            if let Some(shards) = self.shards.as_mut() {
-                shards.notify_dirty(session, true, pending);
-            }
-            return;
-        }
         if self.ordinary_room() != 0 {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_front(Input::WorkAvailable { session });
@@ -11057,13 +11064,28 @@ impl Runtime<'_> {
         }
     }
     fn queue_work(&mut self, session: SessionId) {
-        if self.shards.is_some() {
+        if let Some(shards) = self.shards.as_mut() {
             let pending = self.owner.pending_delegated_inline_count(session);
-            if let Some(shards) = self.shards.as_mut() {
-                shards.notify_dirty(session, true, pending);
+            shards.notify_dirty(session, true, pending);
+            if let Some(most_left) = self.owner.take_replay_room_request(session) {
+                shards.request_replay_room(session, most_left);
             }
-            return;
+            self.ask_replay_page(session);
+        } else {
+            self.queue_work_turn(session);
         }
+    }
+
+    /// With delivery shards, all that the coordinator does itself of the work
+    /// of `session`: it asks for the next page of its retained replay, if it
+    /// is time.
+    fn ask_replay_page(&mut self, session: SessionId) {
+        if self.owner.has_ready_work(session) {
+            self.queue_work_turn(session);
+        }
+    }
+
+    fn queue_work_turn(&mut self, session: SessionId) {
         if self.ordinary_room() != 0 {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });
@@ -11152,12 +11174,19 @@ impl Runtime<'_> {
     }
     /// Whether the read of the Will inventory is asked for without the
     /// discovery's throttle: a CONNECT waits for its Will and a lifecycle
-    /// answer was applied since the last read was asked. A read whose page
-    /// asked to be read again (a retained Will behind a retained QoS 0
-    /// command the owner holds) is asked again at the throttle, not at
-    /// every pass.
+    /// answer was applied since the last read was asked, or a retained Will
+    /// waited for a retained QoS 0 command that is done, the next ones
+    /// waiting for it. While that command is held, the Will is read again
+    /// at the throttle, not at every pass.
     fn will_read_prompt(&self) -> bool {
-        self.lifecycle_answered_since_scan && self.will_connect_waits()
+        (self.lifecycle_answered_since_scan && self.will_connect_waits())
+            || self.owner.retained_will_read_due()
+    }
+    /// Holds the Wills (`Owner::set_will_gated`): the retained messages that
+    /// waited for one are tried again.
+    fn hold_wills(&mut self) {
+        self.owner.set_will_gated(true);
+        self.retry_deferred();
     }
     /// Whether a CONNECT waits for its own Will, still stored: the store
     /// refuses its open until the Will is published, which needs a read of
@@ -11202,8 +11231,8 @@ impl Runtime<'_> {
         // (`will_discovery_owed`): an idle broker reads none.
         // While a CONNECT waits for its Will, the read is asked for as soon
         // as the owner would start it after a lifecycle answer that may
-        // have emptied the lifecycle (record 0069): not after the throttle
-        // (`will_read_prompt`).
+        // have emptied the lifecycle (record 0069): not after the throttle.
+        // Nor a retained Will whose turn has come (`will_read_prompt`).
         if (now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
             || self.will_read_prompt())
             && self.will_discovery_startable()
@@ -15198,6 +15227,7 @@ impl Runtime<'_> {
                     items: page.items,
                     next: page.next,
                     frontier: page.frontier,
+                    read_rev: page.read_rev,
                 })?;
             }
         }
@@ -15827,6 +15857,7 @@ pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
             publication.source.generation.get(),
             publication.ingress_order
         ),
+        Qos0Origin::Will { will } => format!("will/{}", operation_text(will)),
         Qos0Origin::Consumed {
             delivery,
             operation: id,

@@ -1583,6 +1583,22 @@ impl Deliveries {
             .is_some()
     }
 
+    /// Whether a row of `session` to be sent at QoS 0 waits to be sent on
+    /// `generation`.
+    pub(super) fn has_unsent_qos0(
+        &self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+        now: Option<MessageTime>,
+    ) -> bool {
+        self.by_session.get(&session).is_some_and(|sd| {
+            sd.waiting_candidates(generation).iter().any(|index| {
+                let d = &self.rows[index];
+                d.qos == Qos::AtMostOnce && d.waiting_to_send(generation, now)
+            })
+        })
+    }
+
     pub(super) fn next_send(
         &self,
         session: SessionId,

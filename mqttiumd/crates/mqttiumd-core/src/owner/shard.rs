@@ -10,14 +10,13 @@
 //! All types in this module remain `no_std + alloc` and pure deterministic:
 //! no threads, atomics, sockets, or clocks live in `mqttiumd-core`.
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use super::connections::Connection;
 use super::deliveries::{Delivery, Phase};
-use super::pubsub::{Emission, Volatile};
+use super::pubsub::{Emission, LiveMessage, QueuedMessage, Volatile};
 use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop, draw};
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
 use crate::contract::effects::{Effect, EffectReservation, EffectSink, Input, Outbox};
@@ -25,7 +24,6 @@ use crate::contract::ids::{
     ConnectionGeneration, ConnectionKey, ContinuationId, DeliveryId, OperationId, OutboundPacketId,
     Revision, SessionId,
 };
-use crate::contract::message_expiry::MessageExpiry;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
@@ -101,6 +99,10 @@ pub trait InlineClaimOracle {
     fn consume_completed(&mut self, session: SessionId, count: u32) {
         let _ = (session, count);
     }
+
+    /// `Owner::raise_qos0_hold`, for the shard of `session`: it is told
+    /// before anything that comes after.
+    fn hold_qos0(&mut self, session: SessionId, stored: bool, awaits: bool);
 }
 
 /// One inline-claimed delivery handed from the Coordinator owner to the
@@ -132,17 +134,15 @@ pub struct DelegatedInlineBatch {
 pub struct DelegatedQos0Target {
     pub target: SessionId,
     pub connection: Option<ConnectionKey>,
+    /// The RETAIN bit of its frame.
+    pub retain: bool,
 }
 
 /// Routed volatile QoS 0 publication handed from the Coordinator to delivery
 /// shards for per-connection windowing and emission.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DelegatedQos0Batch {
-    pub origin: Qos0Origin,
-    pub topic: SharedBytes,
-    pub payload: SharedBytes,
-    pub expiry: Option<MessageExpiry>,
-    pub properties: Option<Arc<PublishProperties>>,
+    pub message: LiveMessage,
     pub targets: Vec<DelegatedQos0Target>,
 }
 
@@ -317,16 +317,51 @@ impl Owner {
         session: Option<SessionId>,
         generation: Option<ConnectionGeneration>,
     ) -> Result<(), CoreFault> {
-        match NonZeroUsize::new(self.pubsub.deliveries.qos0_ready_drops(
-            session,
-            generation,
-            &*self.work,
-        )) {
+        let drops = self
+            .pubsub
+            .deliveries
+            .qos0_ready_drops(session, generation, &*self.work);
+        let wakes = generation.is_some_and(|generation| self.close_wakes(generation));
+        match NonZeroUsize::new(drops + usize::from(wakes)) {
             Some(drops) if self.outbox.check_reserve(drops).is_err() => {
                 Err(CoreFault::ReservationOverrun)
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether the end of `generation` starts the continuation that drops
+    /// the live messages that waited in its closed lane.
+    fn close_wakes(&self, generation: ConnectionGeneration) -> bool {
+        self.pubsub.continuation.is_none() && self.pubsub.volatile.release_wakes(generation)
+    }
+
+    /// Ends `generation`; `check_shard_drop_room` made room for the effects.
+    fn close_shard_generation(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<(), CoreFault> {
+        if self.close_wakes(generation) {
+            let mut draft = self.new_draft();
+            let planned = self.plan_qos0_release(generation, &mut draft);
+            let published = draft.effects.items[0].take().and_then(|effect| {
+                let key = self.outbox.reserve(NonZeroUsize::MIN).ok()?;
+                self.outbox.publish(key, effect).ok()
+            });
+            let counters = draft.counters;
+            self.return_scratch_effects(draft.effects);
+            let (Ok(continuation), Some(_)) = (planned, published) else {
+                return Err(CoreFault::ReservationOverrun);
+            };
+            self.counters = counters;
+            self.pubsub.start_continuation(continuation);
+        }
+        let dropped = self.pubsub.close(generation, &*self.work);
+        self.finish_shard_dropped_qos0(dropped)?;
+        if !self.is_closed(generation) {
+            self.remember_closed(generation)?;
+        }
+        Ok(())
     }
 
     fn finish_shard_dropped_qos0(
@@ -402,11 +437,7 @@ impl Owner {
                 if let Some(old_gen) = old_conn
                     && old_gen != connection
                 {
-                    let dropped = self.pubsub.close(old_gen, &*self.work);
-                    self.finish_shard_dropped_qos0(dropped)?;
-                    if !self.is_closed(old_gen) {
-                        self.remember_closed(old_gen)?;
-                    }
+                    self.close_shard_generation(old_gen)?;
                 }
                 let client_id = SharedBytes::copy_from(&session.get().to_be_bytes(), 8)
                     .map_err(|_| CoreFault::AllocationFailed)?;
@@ -415,7 +446,6 @@ impl Owner {
                     super::Session {
                         owner: None,
                         queued_messages: 0,
-                        queued_bytes: 0,
                         id: session,
                         client_id,
                         revision,
@@ -432,11 +462,7 @@ impl Owner {
                     && old_gen != connection
                 {
                     self.check_shard_drop_room(None, Some(old_gen))?;
-                    let dropped = self.pubsub.close(old_gen, &*self.work);
-                    self.finish_shard_dropped_qos0(dropped)?;
-                    if !self.is_closed(old_gen) {
-                        self.remember_closed(old_gen)?;
-                    }
+                    self.close_shard_generation(old_gen)?;
                 }
                 self.set_session_connection(idx, Some(connection))?;
             }
@@ -446,7 +472,6 @@ impl Owner {
             self.push_session(super::Session {
                 owner: None,
                 queued_messages: 0,
-                queued_bytes: 0,
                 id: session,
                 client_id,
                 revision,
@@ -473,6 +498,7 @@ impl Owner {
         } else {
             self.pubsub.connections.push(settings)?;
         }
+        self.connect_qos0_hold(session, false);
         Ok(())
     }
 
@@ -523,9 +549,11 @@ impl Owner {
             return ShardAckProgress::Waiting;
         }
         // The detach drops each held QoS 0 delivery of the generation with
-        // a `Qos0Dropped`: it waits until the box has room for all of them
-        // (reserve before mutating), and a freed place re-drives the fence.
-        if held_qos0 != 0 && self.outbox.free_slots() < held_qos0 {
+        // a `Qos0Dropped`, and may start a continuation: it waits until the
+        // box has room for all of them (reserve before mutating), and a
+        // freed place re-drives the fence.
+        let needed = held_qos0 + usize::from(self.close_wakes(connection.generation));
+        if needed != 0 && self.outbox.free_slots() < needed {
             return ShardAckProgress::WaitingForRoom;
         }
         ShardAckProgress::Settled
@@ -562,15 +590,11 @@ impl Owner {
                     .mutate(index, |d| d.early_puback = false);
             }
         }
-        let dropped = self.pubsub.close(connection, &*self.work);
-        self.finish_shard_dropped_qos0(dropped)?;
+        self.close_shard_generation(connection)?;
         if let Some(&idx) = self.session_by_id.get(&session)
             && self.sessions.as_slice()[idx].connection == Some(connection)
         {
             self.set_session_connection(idx, None)?;
-        }
-        if !self.is_closed(connection) {
-            self.remember_closed(connection)?;
         }
         Ok(())
     }
@@ -585,15 +609,13 @@ impl Owner {
         self.check_shard_drop_room(Some(session), live)?;
         self.scan_fences.remove(&session);
         self.pubsub.discovery_owed.remove(&session);
+        self.pubsub.qos0_holds.remove(&session);
+        self.replays.forget(session);
         let dropped = self.pubsub.retire_session(session);
         self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session) {
             if let Some(conn) = self.sessions.as_slice()[idx].connection {
-                let dropped = self.pubsub.close(conn, &*self.work);
-                self.finish_shard_dropped_qos0(dropped)?;
-                if !self.is_closed(conn) {
-                    self.remember_closed(conn)?;
-                }
+                self.close_shard_generation(conn)?;
             }
             let _ = self.remove_session_at(idx)?;
         }
@@ -812,19 +834,10 @@ impl Owner {
 
     /// Enqueues one delegated volatile QoS 0 target into this `DeliveryShard`
     /// owner's `VolatileQueue` with full ADR 0063 windowing and drop semantics.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the fields of one routed volatile QoS 0 delivery without extra boxing"
-    )]
     pub fn step_shard_qos0(
         &mut self,
-        origin: Qos0Origin,
-        target: SessionId,
-        connection: Option<ConnectionKey>,
-        topic: SharedBytes,
-        payload: SharedBytes,
-        expiry: Option<MessageExpiry>,
-        properties: Option<Arc<PublishProperties>>,
+        shared: &Arc<QueuedMessage>,
+        target: DelegatedQos0Target,
         sink: Option<&mut dyn EffectSink>,
     ) -> ShardStepOutcome {
         self.last_observed_puback_ignored = false;
@@ -841,16 +854,15 @@ impl Owner {
         };
         let mut draft = self.new_draft();
         let outcome = (|| {
-            let used = self.pubsub.volatile.payload_bytes();
-            let fits = self.pubsub.volatile.len() < self.pubsub.volatile.capacity()
-                && used
-                    .checked_add(payload.len() as u64)
-                    .is_some_and(|total| total <= self.pubsub.payload_limit());
+            let fits = self
+                .pubsub
+                .volatile
+                .holds(1, shared.charge(), self.pubsub.payload_limit());
             let mut schedule_continuation = None;
             if !fits {
                 if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
-                    origin,
-                    target: Some(target),
+                    origin: shared.message.origin,
+                    target: Some(target.target),
                     reason: Qos0DropReason::CapacityExceeded,
                 }) {
                     return Self::shard_stop(stop);
@@ -874,14 +886,10 @@ impl Owner {
             };
             if fits {
                 let item = Volatile {
-                    origin,
-                    target,
-                    connection,
-                    topic,
-                    payload,
-                    expiry: expiry.map(Box::new),
-                    properties,
-                    frame: None,
+                    shared: shared.clone(),
+                    target: target.target,
+                    connection: target.connection,
+                    retain: target.retain,
                 };
                 if let Err(fault) = self.pubsub.volatile.push_pending(item) {
                     if let Some(key) = reservation {
@@ -1022,14 +1030,17 @@ mod tests {
         EffectSink, OwnedEffect, OwnerAuthority, RecoveredFact, SubmitResult,
     };
     use crate::contract::ids::{
-        AccountId, InboundPacketId, LogicalDuration, LogicalOwnerId, RunEpoch, StoreIncarnation,
+        AccountId, EffectId, InboundPacketId, LogicalDuration, LogicalOwnerId, RunEpoch,
+        StoreIncarnation,
     };
     use crate::contract::outcome::{
         CommitFacts, EpochOpened, EpochOpening, OpeningOutcome, OpeningReply, RejectReason,
         StoreOutcome, StoreReply,
     };
     use crate::contract::packet::{InboundPacket, Qos2Ack};
-    use crate::contract::pubsub::{NO_ORDER_REV, SubscriptionOptions, WorkItem};
+    use crate::contract::pubsub::{
+        FilterList, NO_ORDER_REV, SubscriptionFilter, SubscriptionOptions, WorkItem,
+    };
     use crate::filter_hash::FilterKey;
     use alloc::collections::BTreeMap;
 
@@ -1062,6 +1073,7 @@ mod tests {
         leases: BTreeMap<SessionId, TestLease>,
         rollbacks: usize,
         ineligible_marks: usize,
+        qos0_holds: Vec<(SessionId, bool, bool)>,
     }
 
     impl TestOracle {
@@ -1070,6 +1082,7 @@ mod tests {
                 leases: BTreeMap::new(),
                 rollbacks: 0,
                 ineligible_marks: 0,
+                qos0_holds: Vec::new(),
             }
         }
 
@@ -1141,6 +1154,10 @@ mod tests {
         fn rollback(&mut self, session: SessionId, packet_id: OutboundPacketId) {
             self.rollbacks += 1;
             self.release_pi(session, packet_id);
+        }
+
+        fn hold_qos0(&mut self, session: SessionId, stored: bool, awaits: bool) {
+            self.qos0_holds.push((session, stored, awaits));
         }
     }
 
@@ -1325,6 +1342,7 @@ mod tests {
                         items: empty,
                         next: None,
                         frontier: None,
+                        read_rev: Revision::new(99),
                     },
                     TURN,
                     &mut s,
@@ -1877,6 +1895,7 @@ mod tests {
                     items: page,
                     next: None,
                     frontier: None,
+                    read_rev: Revision::new(99),
                 },
                 TURN,
                 &mut s2_sink,
@@ -1917,16 +1936,7 @@ mod tests {
         let t0 = q0_batch.targets[0];
         let mut sh_q0 = Taking(Vec::new());
         assert_eq!(
-            shard1.step_shard_qos0(
-                q0_batch.origin,
-                t0.target,
-                t0.connection,
-                q0_batch.topic.clone(),
-                q0_batch.payload.clone(),
-                q0_batch.expiry,
-                q0_batch.properties.clone(),
-                Some(&mut sh_q0),
-            ),
+            shard1.step_shard_qos0(&Arc::new(q0_batch.message.into()), t0, Some(&mut sh_q0),),
             ShardStepOutcome::Applied {
                 accepted: 1,
                 emitted: false,
@@ -2017,11 +2027,10 @@ mod tests {
         shard2.pubsub.assert_indices_kept();
     }
 
-    /// A claim whose outcome is unknown may still commit: until it is known,
-    /// a later publication to its sessions is stored without a claim.
-    #[test]
-    fn no_delegated_claim_after_an_unknown_one() {
-        let (mut coord, _, _) = build_cluster();
+    /// The coordinator of `build_cluster`, both subscribers of which have a
+    /// lease.
+    fn leased_cluster() -> (Owner, TestOracle) {
+        let (coord, _, _) = build_cluster();
         let mut oracle = TestOracle::new();
         for (session, generation) in [(2, 20), (3, 30)] {
             oracle.set_eligible(
@@ -2032,47 +2041,95 @@ mod tests {
                 [0; 8],
             );
         }
-        let publish = |coord: &mut Owner, oracle: &mut TestOracle, seq: u16| {
-            let mut sink = Taking(Vec::new());
-            let (out, _) = coord.step_and_dispatch_with_oracle(
-                Input::Packet {
-                    connection: ConnectionGeneration::new(10),
-                    ingress_order: u64::from(seq) + 1,
-                    packet: InboundPacket::Publish {
-                        qos: Qos::AtLeastOnce,
-                        dup: false,
-                        retain: false,
-                        packet_id: Some(InboundPacketId::new(seq).unwrap()),
-                        topic: bytes(b"t/a"),
-                        payload: bytes(b"value"),
-                        expiry: None,
-                        properties: None,
+        (coord, oracle)
+    }
+
+    /// The publication `seq` to both subscribers, at QoS 1.
+    fn publication(seq: u16) -> Input {
+        Input::Packet {
+            connection: ConnectionGeneration::new(10),
+            ingress_order: u64::from(seq) + 1,
+            packet: InboundPacket::Publish {
+                qos: Qos::AtLeastOnce,
+                dup: false,
+                retain: false,
+                packet_id: Some(InboundPacketId::new(seq).unwrap()),
+                topic: bytes(b"t/a"),
+                payload: bytes(b"value"),
+                expiry: None,
+                properties: None,
+            },
+        }
+    }
+
+    /// Admits `publication(seq)`: the command, and how many deliveries it
+    /// claims.
+    fn publish_to_both(
+        coord: &mut Owner,
+        oracle: &mut TestOracle,
+        seq: u16,
+    ) -> (EffectId, OperationId, usize) {
+        let mut sink = Taking(Vec::new());
+        let (out, _) =
+            coord.step_and_dispatch_with_oracle(publication(seq), TURN, &mut sink, oracle);
+        assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+        sink.0
+            .iter()
+            .find_map(|e| match e.effect() {
+                Effect::Persist { command } => Some((
+                    e.id(),
+                    command.recipe.operation(),
+                    match command.recipe.get() {
+                        Recipe::MultiClaimedPublication(claimed) => claimed.claims.len(),
+                        Recipe::AdmitPublication(_) => 0,
+                        other => panic!("an admission: {other:?}"),
                     },
-                },
-                TURN,
-                &mut sink,
-                oracle,
-            );
-            assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
-            sink.0
-                .iter()
-                .find_map(|e| match e.effect() {
-                    Effect::Persist { command } => Some((
-                        e.id(),
-                        command.recipe.operation(),
-                        match command.recipe.get() {
-                            Recipe::MultiClaimedPublication(claimed) => claimed.claims.len(),
-                            Recipe::AdmitPublication(_) => 0,
-                            other => panic!("an admission: {other:?}"),
-                        },
-                    )),
-                    _ => None,
-                })
-                .unwrap()
+                )),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// A SUBSCRIBE without its answer may have stored retained messages: a
+    /// publication claimed meanwhile would be sent before them. Like every
+    /// other, it waits for the answer.
+    #[test]
+    fn no_delegated_claim_while_a_subscribe_is_open() {
+        let (mut coord, mut oracle) = leased_cluster();
+        let filter = SubscriptionFilter {
+            filter: bytes(b"t/b"),
+            qos: Qos::AtLeastOnce,
+            options: SubscriptionOptions::DEFAULT,
         };
-        let (effect, operation, claims) = publish(&mut coord, &mut oracle, 1);
+        let subscribe = Input::Packet {
+            connection: ConnectionGeneration::new(20),
+            ingress_order: 2,
+            packet: InboundPacket::Subscribe {
+                packet_id: InboundPacketId::new(1).unwrap(),
+                filters: FilterList::copy_from(&[filter]).unwrap(),
+                denied: 0,
+            },
+        };
+        for (input, waits) in [(subscribe, false), (publication(1), true)] {
+            let mut sink = Taking(Vec::new());
+            let (out, _) = coord.step_and_dispatch_with_oracle(input, TURN, &mut sink, &mut oracle);
+            assert_eq!(
+                matches!(out, StepOutcome::NeedCapacity { .. }),
+                waits,
+                "{out:?}"
+            );
+            assert_eq!(sink.0.is_empty(), waits);
+        }
+    }
+
+    /// A claim whose outcome is unknown may still commit: until it is known,
+    /// a later publication to its sessions is stored without a claim.
+    #[test]
+    fn no_delegated_claim_after_an_unknown_one() {
+        let (mut coord, mut oracle) = leased_cluster();
+        let (effect, operation, claims) = publish_to_both(&mut coord, &mut oracle, 1);
         assert_eq!(claims, 2);
-        let (_, _, claims) = publish(&mut coord, &mut oracle, 2);
+        let (_, _, claims) = publish_to_both(&mut coord, &mut oracle, 2);
         assert_eq!(claims, 2, "an answer not come yet is not unknown");
         let (out, _) = coord.step_and_dispatch_with_oracle(
             Input::StoreResult {
@@ -2086,7 +2143,7 @@ mod tests {
         );
         assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
         assert!(coord.delegated_inline_unknown(SessionId::new(2)));
-        let (_, _, claims) = publish(&mut coord, &mut oracle, 3);
+        let (_, _, claims) = publish_to_both(&mut coord, &mut oracle, 3);
         assert_eq!(claims, 0, "the first may still commit");
     }
 
@@ -2229,16 +2286,7 @@ mod tests {
 
         let mut enqueued = Taking(Vec::new());
         assert_eq!(
-            shard1.step_shard_qos0(
-                batch.origin,
-                target.target,
-                target.connection,
-                batch.topic.clone(),
-                batch.payload.clone(),
-                batch.expiry,
-                batch.properties.clone(),
-                Some(&mut enqueued),
-            ),
+            shard1.step_shard_qos0(&Arc::new(batch.message.into()), target, Some(&mut enqueued),),
             ShardStepOutcome::Applied {
                 accepted: 1,
                 emitted: false,
@@ -2336,6 +2384,7 @@ mod tests {
                     items,
                     next: None,
                     frontier: None,
+                    read_rev: Revision::new(99),
                 },
                 TURN,
                 &mut sink,

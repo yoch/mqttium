@@ -80,7 +80,7 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 
-use mqttiumd_contract::admission::Admission;
+use mqttiumd_contract::admission::{Admission, Kept};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -1190,7 +1190,7 @@ impl DecisionColumns {
                 self.reason.ok_or(Corrupt)?,
                 self.resource,
             )?)),
-            4..=14 => Ok(Decision::Committed(pubsub::decode_facts(
+            4..=15 => Ok(Decision::Committed(pubsub::decode_facts(
                 self.decision,
                 self.facts.as_deref().ok_or(Corrupt)?,
             )?)),
@@ -1601,6 +1601,8 @@ fn stage_publication(
     } else {
         false
     };
+    // Nothing is kept either of a message there is no room for.
+    let expired = expired || admit.kept == Kept::Nothing;
     let (targets, inline_claims) = (admit.targets, admit.claims);
     if targets.len() > meta.limits.max_targets_per_admission
         || (admit.will_source.is_none() && admit.topic.len() > meta.limits.max_topic_bytes)
@@ -1907,9 +1909,7 @@ fn stage_publication(
             publication: admit.publication,
             exchange,
         },
-        None => CommitFacts::RetainedQos0Stored {
-            publication: admit.publication,
-        },
+        None => admit.kept.facts(admit.publication),
     })
 }
 
@@ -2357,7 +2357,12 @@ fn recognise_with_meta(
 
 /// Stages a command of an open epoch: its guards, its capacities, every
 /// row and its receipt. The caller owns the transaction or the savepoint
-/// around it and undoes all of it on a refusal.
+/// around it and undoes all of it on a refusal; it asks then for less of a
+/// retained message at QoS 0 (`Kept::less`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal SQLite staging helper carries transaction context and member delta"
+)]
 fn stage_command(
     conn: &Connection,
     meta: &mut Meta,
@@ -2366,6 +2371,7 @@ fn stage_command(
     member_delta: &mut TxDelta,
     command: &Command,
     receipt: &[u8],
+    kept: Kept,
 ) -> Guard<CommitFacts> {
     let recipe = command.recipe.get();
     let payload = command.payload.as_ref();
@@ -2385,7 +2391,7 @@ fn stage_command(
                 caches,
                 group_delta,
                 member_delta,
-                admit,
+                admit.keeping(kept),
                 payload,
             )?,
             None => return refused(RejectReason::PreconditionFailed),
@@ -4981,27 +4987,37 @@ impl DurableStore for SqliteStore {
         let receipt = receipt_of(&command.recipe);
         let receipt = receipt.as_slice();
         let empty_delta = TxDelta::default();
-        let written = self.transact_cached(|conn, meta, caches, delta| {
-            let phase =
-                match recognise_with_meta(conn, meta, command, receipt, caches, &empty_delta) {
+        let mut attempt = |kept| {
+            self.transact_cached(|conn, meta, caches, delta| {
+                let empty = &empty_delta;
+                let phase = match recognise_with_meta(conn, meta, command, receipt, caches, empty) {
                     Recognised::Settled(applied) => {
                         return Err(Abort::Refused(ApplyStop::Settled(applied)));
                     }
                     Recognised::Absent(phase) => phase,
                 };
-            if phase != EpochPhase::Open {
-                return Err(Abort::Refused(ApplyStop::Refused(
-                    RejectReason::PreconditionFailed,
-                )));
-            }
-            stage_command(conn, meta, caches, &empty_delta, delta, command, receipt).map_err(
-                |abort| match abort {
-                    Abort::Refused(reason) => Abort::Refused(ApplyStop::Refused(reason)),
-                    Abort::Read(error) => Abort::Read(error),
-                    Abort::Fault => Abort::Fault,
-                },
-            )
-        });
+                if phase != EpochPhase::Open {
+                    return Err(Abort::Refused(ApplyStop::Refused(
+                        RejectReason::PreconditionFailed,
+                    )));
+                }
+                stage_command(conn, meta, caches, empty, delta, command, receipt, kept).map_err(
+                    |abort| match abort {
+                        Abort::Refused(reason) => Abort::Refused(ApplyStop::Refused(reason)),
+                        Abort::Read(error) => Abort::Read(error),
+                        Abort::Fault => Abort::Fault,
+                    },
+                )
+            })
+        };
+        let mut kept = Kept::Whole;
+        let mut written = attempt(kept);
+        while let Txn::Refused(ApplyStop::Refused(reason)) = &written
+            && let Some(less) = kept.less(recipe, *reason)
+        {
+            kept = less;
+            written = attempt(kept);
+        }
         match written {
             Txn::Committed(facts) => Applied::committed(facts),
             Txn::Refused(ApplyStop::Settled(applied)) => applied,
@@ -6974,18 +6990,13 @@ mod recovery_scan_tests {
         }
     }
 
-    /// The count of the queued messages reads every delivery, in the order of
-    /// their table and not through an index.
+    /// The count of the queued messages reads the table of the deliveries
+    /// once, and not through an index.
     #[test]
-    fn the_queued_messages_are_counted_in_the_order_of_their_table() {
+    fn the_queued_messages_are_counted_from_one_read_of_their_table() {
         let (_scratch, path) = fixture("queued-plan");
         let conn = Connection::open(&path).expect("raw reader");
-        let details = plan(&conn, policy_purge::QUEUED);
-        assert_eq!(details[0], "SCAN o", "{details:?}");
-        assert!(
-            details[1..].iter().all(|d| d.starts_with("SEARCH")),
-            "{details:?}"
-        );
+        assert_eq!(plan(&conn, policy_purge::QUEUED), ["SCAN obligations"]);
     }
 
     /// The statements of the inventory and of the expiry sweep, each run with

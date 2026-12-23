@@ -542,6 +542,7 @@ pub(crate) fn work_page(
         items,
         next,
         frontier,
+        read_rev: Revision::new(store.revision),
     })
 }
 

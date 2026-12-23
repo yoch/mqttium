@@ -2,6 +2,7 @@
 //! store that executes them.
 use alloc::sync::Arc;
 
+use crate::capacity::References;
 use crate::command::{
     AdmitPublication, Costs, DeliveryCause, ExpiringAdmission, InlineClaim, PayloadRef, Recipe,
     Target,
@@ -11,10 +12,11 @@ use crate::ids::{
     SessionId,
 };
 use crate::message_expiry::MessageExpiry;
+use crate::outcome::{CommitFacts, RejectReason};
 use crate::packet::{Qos, SharedBytes};
 use crate::properties::PublishProperties;
 use crate::retained::{RetainMask, RetainedQos0};
-use crate::wide::{WideAdmit, WideRetainedQos0, WideTargets, WideWill};
+use crate::wide::{Wide, WideAdmit, WideRetainedQos0, WideTargets, WideWill};
 use crate::will::{WillIntent, WillPublication, WillState};
 
 /// What a publication admits, whatever the kind of its recipe.
@@ -40,6 +42,7 @@ pub struct Admission<'a> {
     pub costs: Costs,
     pub targets: Targets<'a>,
     pub claims: &'a [InlineClaim],
+    pub kept: Kept,
 }
 
 /// The targets of an admission.
@@ -147,6 +150,23 @@ impl<'a> Admission<'a> {
         })
     }
 
+    /// The same message, of which `kept` is kept: no copy unless it is whole.
+    pub fn keeping(self, kept: Kept) -> Self {
+        if kept == Kept::Whole {
+            return self;
+        }
+        let value = self.payload.length.get() > 0;
+        Self {
+            targets: Targets::Listed(&[], None),
+            costs: Costs {
+                references: References::new(value.into()),
+                ..self.costs
+            },
+            kept,
+            ..self
+        }
+    }
+
     fn qos12(value: &'a AdmitPublication, retained: Option<&'a RetainMask>) -> Self {
         Self {
             expiry: None,
@@ -167,6 +187,7 @@ impl<'a> Admission<'a> {
             costs: value.costs,
             targets: Targets::Listed(value.targets.as_slice(), retained),
             claims: &[],
+            kept: Kept::Whole,
         }
     }
 
@@ -190,6 +211,7 @@ impl<'a> Admission<'a> {
             costs: value.costs,
             targets: Targets::Listed(value.targets.as_slice(), Some(&value.retain_targets)),
             claims: &[],
+            kept: Kept::Whole,
         }
     }
 
@@ -213,6 +235,7 @@ impl<'a> Admission<'a> {
             costs: value.message.costs,
             targets: Targets::Packed(&value.message.targets),
             claims: &[],
+            kept: Kept::Whole,
         }
     }
 
@@ -236,6 +259,7 @@ impl<'a> Admission<'a> {
             costs: value.message.costs,
             targets: Targets::Packed(&value.message.targets),
             claims: &[],
+            kept: Kept::Whole,
         }
     }
 }
@@ -324,6 +348,53 @@ impl<'a> WillMessage<'a> {
             costs: self.costs,
             targets,
             claims: &[],
+            kept: Kept::Whole,
         })
+    }
+}
+
+/// What a store keeps of a retained message at QoS 0. Its clients may have
+/// read it already, so a lack of room refuses less and less of it, and never
+/// leaves the value before it ([MQTT-3.3.1-7] of MQTT 3.1.1, [MQTT-3.3.1-5]
+/// of MQTT 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kept {
+    /// Its value and its copies.
+    Whole,
+    /// Its value.
+    Value,
+    /// Nothing: its topic has no retained value.
+    Nothing,
+}
+
+impl Kept {
+    /// What to try next when `reason` refuses to keep this of the message of
+    /// `recipe`. `None`: the refusal stands.
+    #[must_use]
+    pub fn less(self, recipe: &Recipe, reason: RejectReason) -> Option<Self> {
+        let RejectReason::CapacityExceeded(_) = reason else {
+            return None;
+        };
+        let payload = match recipe.wide() {
+            Some(Wide::RetainedQos0(value)) => value.message.payload,
+            _ => recipe.retained_qos0()?.payload,
+        };
+        match self {
+            Self::Whole if payload.length.get() > 0 => Some(Self::Value),
+            Self::Whole | Self::Value => Some(Self::Nothing),
+            Self::Nothing => None,
+        }
+    }
+
+    /// The facts of a message at QoS 0 of which this is kept.
+    #[must_use]
+    pub const fn facts(self, publication: PublicationId) -> CommitFacts {
+        match self {
+            Self::Whole => CommitFacts::RetainedQos0Stored { publication },
+            Self::Value | Self::Nothing => CommitFacts::RetainedQos0Short {
+                publication,
+                value: matches!(self, Self::Value),
+            },
+        }
     }
 }

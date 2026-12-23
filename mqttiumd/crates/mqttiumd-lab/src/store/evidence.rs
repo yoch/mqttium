@@ -197,6 +197,9 @@ fn facts(facts: CommitFacts) -> Value {
         CommitFacts::RetainedQos0Stored { publication } => {
             json!({"kind":"RetainedQos0Stored","publication_id":publication_id(publication)})
         }
+        CommitFacts::RetainedQos0Short { publication, value } => {
+            json!({"kind":"RetainedQos0Short","publication_id":publication_id(publication),"value_kept":value})
+        }
         CommitFacts::DeliveryConsumed { delivery, target } => json!({
             "kind": "DeliveryConsumed", "delivery_id": delivery_id(delivery),
             "target_session": session(target),

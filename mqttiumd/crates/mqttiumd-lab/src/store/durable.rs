@@ -22,6 +22,7 @@ mod retained_memory;
 mod will_memory;
 
 use admission::{Admission, admission};
+use mqttiumd_contract::admission::Kept;
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -864,6 +865,8 @@ impl Staging for DurableState {
         } else {
             false
         };
+        // Nothing is kept either of a message there is no room for.
+        let expired = expired || admit.kept == Kept::Nothing;
         let (targets, inline_claims) = (admit.targets, admit.claims);
         if targets.len() > self.limits.max_targets_per_admission
             || (admit.will_source.is_none() && admit.topic.len() > self.limits.max_topic_bytes)
@@ -1070,9 +1073,7 @@ impl Staging for DurableState {
                 publication: admit.publication,
                 exchange,
             },
-            None => CommitFacts::RetainedQos0Stored {
-                publication: admit.publication,
-            },
+            None => admit.kept.facts(admit.publication),
         })
     }
 
@@ -2259,37 +2260,22 @@ impl DurableStore for MemoryStore {
     }
 
     fn queued_counts(&self) -> Result<Vec<mqttiumd_store_api::QueuedCount>, ReadError> {
-        let state = &self.committed;
-        let mut out: Vec<mqttiumd_store_api::QueuedCount> = Vec::new();
-        let mut counts: BTreeMap<SessionId, (u64, u64)> = BTreeMap::new();
-        for (delivery, record) in &state.obligations {
+        let mut counts: BTreeMap<SessionId, mqttiumd_store_api::QueuedCount> = BTreeMap::new();
+        for record in self.committed.obligations.values() {
+            let entry = counts
+                .entry(record.target)
+                .or_insert(mqttiumd_store_api::QueuedCount {
+                    target: record.target,
+                    messages: 0,
+                    qos0: false,
+                });
             if record.qos == Qos::AtMostOnce {
-                continue;
+                entry.qos0 = true;
+            } else {
+                entry.messages += 1;
             }
-            let publication = state
-                .publications
-                .get(&delivery.publication)
-                .ok_or(ReadError::InvalidData)?;
-            let payload = state
-                .payloads
-                .get(&publication.payload)
-                .ok_or(ReadError::InvalidData)?;
-            let entry = counts.entry(record.target).or_insert((0, 0));
-            entry.0 += 1;
-            entry.1 += payload.bytes.len() as u64;
         }
-        out.extend(
-            counts
-                .into_iter()
-                .map(
-                    |(target, (messages, payload_bytes))| mqttiumd_store_api::QueuedCount {
-                        target,
-                        messages,
-                        payload_bytes,
-                    },
-                ),
-        );
-        Ok(out)
+        Ok(counts.into_values().collect())
     }
 
     fn checkpoint_session_clock(
@@ -2475,7 +2461,7 @@ impl DurableStore for MemoryStore {
             .as_deref()
             .filter(|_| self.purging)
             .map(|policy| policy as &dyn mqttiumd_contract::access::AccessCheck);
-        let facts = match recipe {
+        let mut facts = match recipe {
             Recipe::AnnotatedPublication(_)
             | Recipe::ExpiringPublication(_)
             | Recipe::AdmitPublication(_)
@@ -2519,6 +2505,16 @@ impl DurableStore for MemoryStore {
             Recipe::UpdateSubscriptions(command) => staged.stage_updates(command),
             Recipe::SessionLifecycle(command) => staged.stage_session(command),
         };
+        // Less of a retained message at QoS 0, each time on another copy.
+        let mut kept = Kept::Whole;
+        while let Err(reason) = facts
+            && let Some(less) = kept.less(recipe, reason)
+            && let Some(admit) = admission(recipe)
+        {
+            kept = less;
+            staged = self.committed.clone();
+            facts = staged.stage_publication(admit.keeping(kept), command.payload.as_ref());
+        }
         match facts {
             Ok(facts) => {
                 staged.operations.insert(
@@ -2742,6 +2738,7 @@ impl DurableStore for MemoryStore {
             items,
             next,
             frontier,
+            read_rev: Revision::new(state.revision),
         })
     }
 

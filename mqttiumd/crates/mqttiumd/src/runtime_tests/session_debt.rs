@@ -4,6 +4,7 @@
 //! MQTT-3.3.1-6, MQTT-3.8.4-4). Each case runs without delivery shards and
 //! with two.
 #![cfg(feature = "test-hooks")]
+use super::fenced_retained::{fence_pending_retained, step_retained};
 use super::*;
 
 /// A layout: its name, and the writer that builds it.
@@ -115,16 +116,23 @@ fn idle_subscriber(
 }
 
 /// A retained QoS 0 publication whose commit the runtime learns from the
-/// resolution of an unknown answer is delivered to the subscriber that
-/// was connected and idle all along: the resolution names no target.
+/// resolution of an unknown answer is delivered to the subscriber that was
+/// absent when it was published and came back, idle, before its command,
+/// fenced, was issued again: the resolution names no target.
 #[test]
 fn a_retained_qos0_publication_committed_by_a_resolution_reaches_an_idle_subscriber() {
     each_layout(|case, runtime, directory, controls| {
-        let (_, mut subscribed, publisher, _publishing) = idle_subscriber(runtime, case);
+        let (subscriber, _, publisher, _publishing) = idle_subscriber(runtime, case);
+        runtime.packet(subscriber, 0xe0, Vec::new()).unwrap();
+        until(runtime, |r| {
+            !r.peers.contains_key(&subscriber)
+                && r.owner.session_for_connection(subscriber).is_none()
+        });
+        step_retained(runtime, publisher, b"t", b"R");
+        fence_pending_retained(runtime);
+        let (_, mut subscribed) = silent(runtime, b"debt-subscriber");
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         std::fs::write(controls.join("drop-next-retainedqos0-result"), []).unwrap();
-        runtime
-            .packet(publisher, 0x31, vec![0, 1, b't', 0, b'R'])
-            .unwrap();
         let read = frames_turning(runtime, &mut subscribed, PATIENCE, |read| !read.is_empty());
         assert!(
             resolved(directory),

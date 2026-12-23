@@ -2167,16 +2167,15 @@ impl Owner {
                             SessionAction::OpenWillAt { owner, .. } => owner.clone(),
                             _ => None,
                         };
-                        // A resumed session keeps its per-session counts.
-                        let (queued_messages, queued_bytes) = self
+                        // A resumed session keeps its count.
+                        let queued_messages = self
                             .session_by_id
                             .get(&session)
                             .and_then(|&index| self.sessions.as_slice().get(index))
-                            .map_or((0, 0), |held| (held.queued_messages, held.queued_bytes));
+                            .map_or(0, |held| held.queued_messages);
                         let value = Session {
                             owner,
                             queued_messages,
-                            queued_bytes,
                             id: session,
                             client_id: flight.client_id,
                             revision,

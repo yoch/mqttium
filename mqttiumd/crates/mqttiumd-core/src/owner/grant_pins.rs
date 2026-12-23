@@ -486,6 +486,7 @@ fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
                 items: items(),
                 next: None,
                 frontier: None,
+                read_rev: Revision::new(99),
             },
             B + 16 * 8,
         ),
@@ -839,6 +840,7 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
             items: BoundedVec::from_slice(&items, items.len()).expect("a page"),
             next: None,
             frontier: None,
+            read_rev: Revision::new(99),
         },
         packet(
             2,

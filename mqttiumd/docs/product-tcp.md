@@ -28,7 +28,7 @@ The product receives QoS 0/1/2 publications on both protocol levels, including
 durable retained values and zero-delay QoS 1 Wills with optional Retain.
 MQTT 5 supports Message Expiry. The broker delivers
 at QoS 0, 1 or 2 to persistent exact and hierarchical subscriptions. Sessions and filters
-are durable. Initially non-retained QoS 0 publications use a bounded volatile path;
+are durable. A connected session receives QoS 0 publications by a bounded volatile path;
 QoS 1/2 admissions atomically create durable recipient obligations. This is
 an experimental subset, not complete MQTT conformance or reception of all
 P1/P2 behavior; the [migration guide](migration-from-mosquitto.md) lists what differs from Mosquitto.
@@ -65,7 +65,8 @@ at admission; later replacement or removal never reroutes an old obligation.
 The destination limit, 1,024, applies to distinct sessions after aggregation,
 not matching filters. Exactly 1,024 is allowed. One more refuses the complete
 durable admission or explicitly drops the whole volatile occurrence before any
-output. The per-literal route limit, 1,024, and the total subscription limit,
+output. The limit is on the receivers: a retained message at QoS 0 dropped for
+all of them still replaces the retained value of its topic. The per-literal route limit, 1,024, and the total subscription limit,
 16,384, remain in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
 the decision and versioned canonical options; current schema 18 and schema 19 (pinned certificates) refuse older formats
 without modification or implicit migration.
@@ -135,23 +136,26 @@ payload, its topic and 1,024 bytes.
 
 The messages may take seven eighths of the limit, the retained ones, which are
 among them, half of it: a new message past that is refused, those accepted are
-kept. The last eighth is for the Wills of the clients that are connected or
-left without a DISCONNECT, and for the messages they become: that of a Will
-takes the place its Will had. So the client whose queue fills the store and
-whose connection is cut has its Will published at once, comes back, and
-empties its queue. The whole limit is never passed: as long as the store stays
-full, the messages of the Wills that no receiver has acknowledged take from
-the last eighth. Once they fill it, a CONNECT with a Will is refused (0x80, or
-return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
-to wait, each of them after the first counting 256 bytes more. The number of
-the stored messages is limited in the same way: of 65,536, a message counting
-for one with each of its receivers and a Will for one, seven eighths (57,344)
-are for the messages. The journal's
-`stored_messages_limit` record gives what the run obtained: `setting`, `of`
-(what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
-is free, or taken by the store already), `stored_bytes`, the whole, and its
-shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
-`available_bytes` draws a start-up warning.
+kept. A retained message at QoS 0 is not refused, since its clients may have
+read it already: without room for all of it, its value is kept and the absent
+sessions miss it; without room for its value, the topic has no retained value
+any more. Either is one `qos0_dropped` record, with `capacity_exceeded`. The
+last eighth is for the Wills of the clients that are connected or left without
+a DISCONNECT, and for the messages they become: that of a Will takes the place
+its Will had. So the client whose queue fills the store and whose connection
+is cut has its Will published at once, comes back, and empties its queue. The
+whole limit is never passed: as long as the store stays full, the messages of
+the Wills that no receiver has acknowledged take from the last eighth. Once
+they fill it, a CONNECT with a Will is refused (0x80, or return code 3 in MQTT
+3.1.1), and a Will for several absent receivers may have to wait, each of them
+after the first counting 256 bytes more. The number of the stored messages is
+limited in the same way: of 65,536, a message counting for one with each of
+its receivers and a Will for one, seven eighths (57,344) are for the messages.
+The journal's `stored_messages_limit` record gives what the run obtained:
+`setting`, `of` (what it is a part of), `total_bytes`, `available_bytes`
+(`durable` only: what is free, or taken by the store already), `stored_bytes`,
+the whole, and its shares `message_bytes`, `retained_bytes` and `will_bytes`.
+A limit above `available_bytes` draws a start-up warning.
 
 **A store under other limits.** The limits belong to the run, not to the store.
 The same or higher ones never refuse a start. An amount lower than at the last
@@ -670,9 +674,8 @@ each binding names a distinct live delivery row. They are not the PUBLISH
 window: PUBRELs a resumed session is sent again take no place of the new
 connection's window, so one connection may hold more bindings than its window.
 QoS 0 fanout has
-a volatile queue of 32,768 entries whose payload is charged per recipient
-reference, although immutable payload bytes are shared, against a limit of
-64 MiB. A new fanout that does not fit is dropped as a batch with
+a volatile queue of 32,768 entries, one for each recipient, whose payload bytes
+are shared and charged once for each message, against a limit of 64 MiB. A new fanout that does not fit is dropped as a batch with
 `capacity_exceeded`. The frozen profile had 128 entries and 4 MiB for each. The durable
 account has 65,536 references and 32,768 exchange slots, and the memory
 `mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
@@ -866,6 +869,41 @@ applicable, and one of `message_expired`,
 absent, slow/saturated or undersized destination can lose its own delivery while
 independent destinations and controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
+
+A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path, at
+once. Its command stores the value, and one copy for each absent session. A
+Will at QoS 0 does the same once its command is committed: a crash cannot send
+it twice.
+
+### The order of QoS 0 messages, and what may be lost
+
+A session receives the messages published at QoS 0 in the order the broker
+received them. When the store holds some for it, published while it was absent
+or copied by its SUBSCRIBE, the live ones wait in the queue of its connection
+until those are sent. They are read in the order of all the stored messages, so
+a session that is slow to acknowledge QoS 1 or 2 messages stored before them
+waits longer. The queue keeps the oldest 1,024 and drops the newest, as above:
+while many retained values are sent to a slow client, the live messages beyond
+that number are dropped and counted.
+
+At QoS 0, a message may be lost, and in four rare cases a client may miss a
+retained value or read an older one after it:
+
+- A session that ends its connection before a message was sent on it does not
+  receive it later, with RETAIN or not.
+- A retained message is sent to the connected sessions before the store commits
+  it. These clients have read a value that the broker does not hold, and the
+  next SUBSCRIBE brings the value before it, if there was one, when the broker
+  stops or loses power between the two, or when the store gives no answer, never
+  ran the command, and the session of the publisher has ended meanwhile.
+- A SUBSCRIBE is received while a retained message waits for its commit. If that
+  command gets no answer and never ran, it is submitted again after the
+  SUBSCRIBE, whose client misses that value until the next one.
+- The queue of a connection is full and drops a retained message. A SUBSCRIBE
+  then brings its value before the older messages that still wait.
+- A client sends a SUBSCRIBE again while QoS 0 messages are on their way to it.
+  It may get the retained value, with RETAIN 1, before those that had not left
+  yet. The last value it gets is still the right one, unless its queue was full.
 
 ## Durable obligations delivered at QoS 0
 
@@ -1555,7 +1593,8 @@ operation without a Packet Identifier, acknowledgement, inbound slot or Receive
 Maximum credit. At most one such owner flight retains its payload and its
 target descriptors, within the payload and destination limits, while uncertain;
 further retained QoS0 inputs wait. Ordinary QoS0 remains volatile. Client QoS0 completion alone is
-not evidence of broker commit; observe the value at another client or after
+not evidence of broker commit, nor is the message at a client that was already
+connected; observe the value at a client that subscribes afterwards, or after a
 restart. Unknown commands keep their exact operation and recipe; historical
 lookup precedes execution and collection preserves non-execution frontiers.
 

@@ -80,6 +80,10 @@ fn a_page_serves_the_replay_it_was_asked_for() {
     replay_conformance::a_page_serves_the_replay_it_was_asked_for(&paged);
 }
 #[test]
+fn the_identities_of_a_page_are_closed_with_its_receipt() {
+    replay_conformance::the_identities_of_a_page_are_closed_with_its_receipt(&paged);
+}
+#[test]
 fn a_page_is_for_the_first_replay_of_its_session() {
     replay_conformance::a_page_is_for_the_first_replay_of_its_session(&paged);
 }
