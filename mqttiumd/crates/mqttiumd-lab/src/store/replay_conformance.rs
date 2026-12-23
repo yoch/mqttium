@@ -15,7 +15,7 @@ use mqttiumd_contract::ids::{OutboundPacketId, Revision, SessionId, StoreIncarna
 use mqttiumd_contract::message_expiry::{MarkDeliveryStarted, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
-use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
+use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions, WORK_PAGE_LIMIT};
 use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE, ReplayPage};
 
 type Make<'a, S> = &'a dyn Fn(StoreIncarnation, Limits) -> S;
@@ -199,14 +199,25 @@ impl<S: DurableStore> Replays<S> {
             .min_by_key(|(filter, cutoff)| (*cutoff, filter.clone()))
     }
 
+    /// Everything that `session` has to send, in the pages that are read.
+    fn work(&self, session: SessionId) -> Vec<WorkPage> {
+        let read = |after| {
+            let page = self
+                .w
+                .store
+                .read_work(session, after, WORK_PAGE_LIMIT as usize);
+            page.expect("work")
+        };
+        let next = |page: &WorkPage| page.next.map(|next| read(Some(next)));
+        std::iter::successors(Some(read(None)), next).collect()
+    }
+
     /// The topics that `session` has to send, in order, each with whether it
     /// is a replay. Those replayed at QoS 0 are sent.
     fn send(&mut self, session: SessionId) -> Vec<(Vec<u8>, bool)> {
         let frontier = self.next_replay(session).map(|(_, cutoff)| cutoff);
         let mut sent = Vec::new();
-        let mut after = None;
-        loop {
-            let page = self.w.store.read_work(session, after, 16).expect("work");
+        for page in self.work(session) {
             assert_eq!(page.frontier, frontier);
             for item in page.items.as_slice() {
                 assert!(frontier.is_none_or(|frontier| item.order_rev <= frontier));
@@ -218,11 +229,8 @@ impl<S: DurableStore> Replays<S> {
                     consume(&mut self.w, seq, item.delivery, session);
                 }
             }
-            after = page.next;
-            if after.is_none() {
-                return sent;
-            }
         }
+        sent
     }
 
     /// Serves and sends every replay of `session`, a page at a time, as their
@@ -646,8 +654,9 @@ impl<S: DurableStore> Replays<S> {
         acknowledged: bool,
     ) -> Vec<StoreReply> {
         let mut answers = Vec::new();
-        let page = self.w.store.read_work(session, None, count).expect("work");
-        for item in page.items.as_slice() {
+        let work = self.work(session);
+        let items = work.iter().flat_map(|page| page.items.as_slice());
+        for item in items.take(count) {
             let (delivery, target_revision) = (item.delivery, item.target_revision);
             if item.qos == Qos::AtMostOnce {
                 let seq = self.next();
@@ -731,9 +740,8 @@ impl<S: DurableStore> Compared<'_, S> {
         assert_eq!(self.store.take(step), answers, "{step:?}");
         assert_eq!(self.store.state(), self.reference.state(), "{step:?}");
         for session in self.sessions() {
-            let reference = self.reference.w.store.read_work(session, None, 16);
-            let work = self.store.w.store.read_work(session, None, 16);
-            assert_eq!(work, reference, "{step:?}");
+            let work = self.store.work(session);
+            assert_eq!(work, self.reference.work(session), "{step:?}");
         }
         answers
     }
