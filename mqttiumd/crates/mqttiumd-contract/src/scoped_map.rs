@@ -20,8 +20,8 @@ use crate::ids::{
 /// A composite identifier made of a low-cardinality scope prefix and a compact
 /// local key whose `Ord` matches the full key's `Ord` within a fixed scope.
 pub trait ScopedKey: Ord + Copy {
-    type Scope: Ord + Copy;
-    type Local: Ord + Copy;
+    type Scope: Ord + Copy + core::fmt::Debug;
+    type Local: Ord + Copy + core::fmt::Debug;
 
     fn scope(self) -> Self::Scope;
     fn local(self) -> Self::Local;

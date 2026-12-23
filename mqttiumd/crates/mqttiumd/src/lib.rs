@@ -20,6 +20,8 @@ pub mod privileges;
 pub mod runtime;
 pub mod session_time;
 pub mod settings;
+#[cfg(all(loom, test))]
+mod shared_parts_loom_tests;
 pub mod signals;
 pub mod stored_memory;
 pub mod wake;
