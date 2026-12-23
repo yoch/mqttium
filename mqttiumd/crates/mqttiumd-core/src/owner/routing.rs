@@ -17,13 +17,15 @@ const WILDCARD_TARGET_WORK: u64 = 16;
 const WILDCARD_WORK: u64 = 2;
 const READ_CHECK_WORK: u64 = 4;
 const TABLE_WORK: u64 = 16;
-/// The most a selection is charged: every subscription the broker can hold
-/// is a wildcard filter the access rules do not cover, and every session it
-/// can hold has one.
-pub(super) const MAX_SELECTION_WORK: u64 = MAX_TARGETS as u64 * WILDCARD_TARGET_WORK
-    + crate::contract::pubsub::MAX_SUBSCRIPTIONS as u64 * WILDCARD_WORK
-    + MAX_SESSIONS as u64 * READ_CHECK_WORK
-    + TABLE_WORK;
+/// The most a selection is charged by an owner that holds `sessions` and
+/// `routes` at most: every subscription is a wildcard filter the access rules
+/// do not cover, and every session has one.
+pub(super) const fn max_selection_work(sessions: u32, routes: u32) -> u64 {
+    MAX_TARGETS as u64 * WILDCARD_TARGET_WORK
+        + routes as u64 * WILDCARD_WORK
+        + sessions as u64 * READ_CHECK_WORK
+        + TABLE_WORK
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Selected {
@@ -470,9 +472,6 @@ impl RouteIndex {
         maximum: u32,
         selected: &mut Selection,
     ) -> Result<(), Refusal> {
-        if routes.len() > crate::contract::pubsub::MAX_SUBSCRIPTIONS {
-            return Err(Refusal::Capacity);
-        }
         let limit = usize::try_from(maximum)
             .unwrap_or(usize::MAX)
             .min(MAX_TARGETS);
@@ -632,9 +631,6 @@ mod reference {
     ) -> Result<Selection, Refusal> {
         let mut selected = Selection::empty();
         let mut wide_positions: Option<BTreeMap<SessionId, usize>> = None;
-        if routes.len() > crate::contract::pubsub::MAX_SUBSCRIPTIONS {
-            return Err(Refusal::Capacity);
-        }
         let limit = usize::try_from(maximum)
             .unwrap_or(usize::MAX)
             .min(MAX_TARGETS);
@@ -2239,6 +2235,7 @@ mod tests {
     fn a_publication_at_the_largest_bounds_fits_the_runtime_turn_grant() {
         use core::fmt::Write;
         let subscriptions = crate::contract::pubsub::MAX_SUBSCRIPTIONS;
+        let turn = turn_work(4_096, subscriptions as u32);
         for (last_level, per_filter, per_target) in [("x", 0, 8), ("+", 2, 16)] {
             let routes: Vec<Route> = (0..subscriptions)
                 .map(|n| {
@@ -2264,15 +2261,10 @@ mod tests {
             );
             let charged = owner.cost(&publish()).get();
             assert!(
-                charged <= TURN_WORK.get(),
+                charged <= turn.get(),
                 "w/N/{last_level}: {charged} units for a PUBLISH exceed the turn grant"
             );
-            let outcome = owner.step(
-                publish(),
-                TurnGrant {
-                    work_limit: TURN_WORK,
-                },
-            );
+            let outcome = owner.step(publish(), TurnGrant { work_limit: turn });
             assert!(
                 matches!(outcome, StepOutcome::Applied { .. }),
                 "w/N/{last_level}: {outcome:?}"

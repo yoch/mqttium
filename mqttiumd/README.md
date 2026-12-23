@@ -36,7 +36,7 @@ waiting in its lane as one transaction
 ([0044](docs/decisions/0044-reactor-runtime-and-evidence-tiers.md),
 [0045](docs/decisions/0045-group-commit.md),
 [0046](docs/decisions/0046-input-backpressure.md)). The connection limit
-is an option (`--max-connections`, up to 4,096), and input pressure slows a
+is an option (`--max-connections`), and input pressure slows a
 peer instead of disconnecting it. The first measurements on that runtime
 are in [report 0027](docs/reports/0027-reactor-runtime-load.md): they
 replace the figures of report 0024 for the current executable, which

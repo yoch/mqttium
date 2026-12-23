@@ -45,7 +45,6 @@ use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, Owner, OwnerConfig, ShardAckProgress, ShardLimits, ShardStepOutcome,
-    TURN_WORK,
 };
 use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
@@ -1001,13 +1000,13 @@ impl ShardPool {
         let mut shards = Vec::with_capacity(outboxes.len());
         let mut ready_rxs = Vec::with_capacity(outboxes.len());
 
-        let max_exchanges = crate::runtime::OWNER_EXCHANGE_SLOTS;
-        let max_deliveries = crate::runtime::OWNER_DELIVERY_ROWS;
+        let capacities = *limits.capacities();
+        let sessions = capacities.sessions();
         let shard_owner_config = OwnerConfig {
-            max_sessions: NonZeroU32::new(crate::writer::SESSIONS as u32).expect("nonzero"),
+            max_sessions: NonZeroU32::new(capacities.sessions).expect("nonzero"),
             max_routes: NonZeroU32::new(1).expect("nonzero"),
-            max_exchanges: NonZeroU32::new(max_exchanges as u32).expect("nonzero"),
-            max_deliveries: NonZeroU32::new(max_deliveries as u32).expect("nonzero"),
+            max_exchanges: NonZeroU32::new(capacities.exchange_slots()).expect("nonzero"),
+            max_deliveries: NonZeroU32::new(capacities.stored_messages).expect("nonzero"),
             session_qos2_exchanges: NonZeroU32::new(1).expect("nonzero"),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
@@ -1053,11 +1052,16 @@ impl ShardPool {
                 #[cfg(test)]
                 let exit: SteppedExit = Arc::default();
 
-                let Ok(mut owner) =
-                    Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits)
-                else {
-                    break 'start Err(Failure::plain("shard_owner_creation"));
-                };
+                let mut owner =
+                    match Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits) {
+                        Ok(owner) => owner,
+                        Err(refused) => {
+                            break 'start Err(Failure::unmade_owner(
+                                "shard_owner_creation",
+                                &refused.reason,
+                            ));
+                        }
+                    };
                 // The coordinator reads a shard's completions only under a
                 // queue bound (`Owner::plan_queue`): without one they are
                 // not kept.
@@ -1129,9 +1133,9 @@ impl ShardPool {
         let pool = Self {
             shards,
             notices,
-            leases: SegmentedMap::with_limit(crate::writer::SESSIONS),
-            pending_dirty_barriers: SegmentedMap::with_limit(crate::writer::SESSIONS),
-            held_claims: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            leases: SegmentedMap::with_limit(sessions),
+            pending_dirty_barriers: SegmentedMap::with_limit(sessions),
+            held_claims: SegmentedMap::with_limit(sessions),
             last_fatal: None,
             #[cfg(feature = "model-trace")]
             lease_trace,
@@ -2109,6 +2113,8 @@ impl DeliveryShardWorker {
         stop: SyncArc<SyncAtomicBool>,
     ) -> Self {
         let now = crate::mono::now();
+        let sessions = limits.capacities().sessions();
+        let rows = limits.capacities().delivery_rows();
         Self {
             stop,
             #[cfg(test)]
@@ -2126,12 +2132,12 @@ impl DeliveryShardWorker {
             progress: 0,
             stopping: false,
             fewest_at_stop: usize::MAX,
-            sessions: SegmentedMap::with_limit(crate::writer::SESSIONS),
+            sessions: SegmentedMap::with_limit(sessions),
             pending_detaches: BTreeMap::new(),
             detach_looks: DetachLooks::default(),
-            outgoing_bindings: SegmentedMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
+            outgoing_bindings: SegmentedMap::with_limit(rows),
             retained_output: Default::default(),
-            frames: ScopedFlatMap::with_limit(crate::runtime::OWNER_DELIVERY_ROWS),
+            frames: ScopedFlatMap::with_limit(rows),
             inflight: ScopedFlatMap::new(),
             work_reads: ScopedFlatMap::new(),
             timers: Timers::default(),
@@ -2141,13 +2147,13 @@ impl DeliveryShardWorker {
             parked_at: 0,
             pages_held: 0,
             planned_reads: 0,
-            page_waiters: Turns::default(),
+            page_waiters: Turns::new(sessions),
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
-            terminal_by_conn: SegmentedMap::with_limit(crate::writer::SESSIONS),
-            queued_work_sessions: SegmentedSet::with_limit(crate::writer::SESSIONS),
-            inline_fenced: SegmentedSet::with_limit(crate::writer::SESSIONS),
+            terminal_by_conn: SegmentedMap::with_limit(sessions),
+            queued_work_sessions: SegmentedSet::with_limit(sessions),
+            inline_fenced: SegmentedSet::with_limit(sessions),
             pending_inline: VecDeque::new(),
             pending_qos0: VecDeque::new(),
             io_scratch: VecDeque::new(),
@@ -3762,7 +3768,7 @@ impl DeliveryShardWorker {
                     self.owner.step(
                         Input::MessageClock { now },
                         TurnGrant {
-                            work_limit: TURN_WORK,
+                            work_limit: self.limits.turn_work,
                         }
                     ),
                     StepOutcome::Applied { .. }
@@ -3957,7 +3963,7 @@ impl DeliveryShardWorker {
             let work_limit = if matches!(input, Input::MessagesExpired { .. }) {
                 WorkUnits::new(u64::MAX)
             } else {
-                TURN_WORK
+                self.limits.turn_work
             };
             let (outcome, _accepted) = self.owner.step_and_dispatch(
                 input,
@@ -4524,7 +4530,7 @@ impl EffectSink for ShardSink<'_> {
             Effect::Continue { continuation } => {
                 self.inputs.push_front(Input::Continue {
                     continuation: *continuation,
-                    budget: TURN_WORK,
+                    budget: self.limits.turn_work,
                 });
                 let _ = effect.into_parts();
                 SubmitResult::Accepted

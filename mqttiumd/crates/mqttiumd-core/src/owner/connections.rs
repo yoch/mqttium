@@ -135,6 +135,9 @@ pub(super) struct Connections {
 }
 
 impl Connections {
+    /// The bytes reserved for each connection.
+    pub(super) const ROW: usize = size_of::<Connection>();
+
     pub(super) fn new(bound: NonZeroU32) -> Result<Self, AllocationFailed> {
         let limit = super::entries(bound);
         Ok(Self {

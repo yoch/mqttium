@@ -152,6 +152,9 @@ pub struct LeaseTable {
 }
 
 impl LeaseTable {
+    /// The bytes reserved for each slot.
+    pub(crate) const ROW: usize = size_of::<LeaseSlot>();
+
     /// An empty table of exactly `max_leases` slots over an empty account
     /// with the given limits.
     pub fn new(

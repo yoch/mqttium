@@ -62,11 +62,12 @@ QoS. No Local is applied separately to each contribution.
 UNSUBSCRIBE removes a literal stored filter only. The destination set is frozen
 at admission; later replacement or removal never reroutes an old obligation.
 
-The destination limit, 1,024, applies to distinct sessions after aggregation,
-not matching filters. Exactly 1,024 is allowed. One more refuses the complete
+The destination limit (`mqttiumd_max_receivers`, 1,024 by default) applies to
+distinct sessions after aggregation, not matching filters. Exactly that many
+are allowed. One more refuses the complete
 durable admission or explicitly drops the whole volatile occurrence before any
-output. The per-literal route limit, 1,024, and the total subscription limit,
-16,384, remain in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
+output. It is the limit of the subscribers of one filter too, and the total
+subscription limit (`mqttiumd_max_subscriptions`) remains in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
 the decision and versioned canonical options; current schema 18 and schema 19 (pinned certificates) refuse older formats
 without modification or implicit migration.
 
@@ -88,7 +89,7 @@ and 0066):
 | - | - | - |
 | `--io-threads N` | 0 to 32. `0` is the single-owner mode: the coordinator thread also does the network I/O, with no reactor thread; it serves plain TCP with `--delivery-shards 0` only, and is refused at start-up with TLS or delivery shards. `N >= 1` runs `N` reactor threads beside the coordinator (the threaded mode). The configuration file sets the same with `mqttiumd_io_threads N`; the command line wins | Single-owner for a plain TCP listener without delivery shards; otherwise the threaded mode, with as many reactor threads as the CPUs available, within 2 to 4 |
 | `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
-| `--max-connections N` | 1 to 4,096, the number of durable sessions; another value is refused | 4,096; 16 in a build with `test-hooks`, the profile of the earlier receptions |
+| `--max-connections N` | 1 to 1,000,000; another value is refused. Each connection needs a session: a value above `global_max_clients` serves as many connections as that, with a start-up warning | As many as `global_max_clients`, 4,096; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 25% |
 | `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record. A journal file that refuses its lines ends the run at `audit`, not at `ops` | `ops`; `audit` in a build with `test-hooks` |
 
@@ -113,6 +114,19 @@ in its `restart_required` record.
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
+| `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 3.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
+| `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 16,384 | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
+| `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | All of them | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
+| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each of its receivers, a retained one and a Will once. An eighth of them is for the Wills. Past it a publication is refused (0x97) | 65,536 | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
+| `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused (0x97). At most seven eighths of `mqttiumd_max_stored_messages` | 4,096 | 1 to 4,096 | Lowering bounds what one subscription may be sent at once |
+| `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x80, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1,024 | 1 to 1,000,000 | Raising lets more clients have a Will |
+| `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none and its publisher is told (0x97); a SUBSCRIBE of one more client to the same filter is refused | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
+
+These seven, and `max_connections`, say what the broker holds at most. A
+setting left out whose default would pass one that is written is lowered to
+it: `mqttiumd_max_stored_messages 800` leaves 100 places for the Wills. Two
+settings written that contradict each other refuse the configuration, and the
+refusal names both.
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
 line, which wins) bounds what the stored messages may take, retained messages
@@ -143,9 +157,10 @@ full, the messages of the Wills that no receiver has acknowledged take from
 the last eighth. Once they fill it, a CONNECT with a Will is refused (0x80, or
 return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
 to wait, each of them after the first counting 256 bytes more. The number of
-the stored messages is limited in the same way: of 65,536, a message counting
-for one with each of its receivers and a Will for one, seven eighths (57,344)
-are for the messages. The journal's
+the stored messages is limited in the same way
+(`mqttiumd_max_stored_messages`): of 65,536, a message counting for one with
+each of its receivers and a Will for one, seven eighths (57,344) are for the
+messages. The journal's
 `stored_messages_limit` record gives what the run obtained: `setting`, `of`
 (what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
 is free, or taken by the store already), `stored_bytes`, the whole, and its
@@ -159,7 +174,8 @@ refused with `store_over_limit`, whose record names the `limit`
 (`max_sessions`, `max_subscriptions`, `max_subscriptions_per_session`,
 `max_route_targets`, `max_retained_topics`, `max_wills`, `references`,
 `exchange_slots`, `receipt_slots`, `stored_bytes`, `retained_bytes` or
-`will_bytes`), what the store holds (`held`) and what is `allowed`. That is decided before the run
+`will_bytes`), what the store holds (`held`), what is `allowed` and the
+`setting` to raise, where one sizes it. That is decided before the run
 writes anything: a refused start changes nothing of what the store holds, a log
 whose end is torn or a checkpoint in progress included, and it opens again
 under limits that have room. Only a change of the file that a power cut
@@ -421,8 +437,8 @@ Cancelled obligations are not counted as successful deliveries. No terminal
 session row is retained per historical ClientID; SessionIds never repeat.
 Actual broker-epoch opening ends previous zero-retention sessions before owner
 recovery/readiness. Persistent sessions remain until explicitly ended or until the bound of
-`persistent_client_expiration`; there is no other eviction and the active quota
-remains 4,096.
+`persistent_client_expiration`; there is no other eviction, and
+`global_max_clients` bounds the sessions.
 
 For a short lifecycle demonstration against the running broker:
 
@@ -528,11 +544,11 @@ with it, at sixteen connections.
 
 | Limit | Frozen reception profile | Executable today |
 | - | -: | -: |
-| Connections (`--max-connections`) | 16 | 1 to 4,096, default 4,096 |
-| Durable sessions | 128 | 4,096 |
-| Subscriptions | 128 | 16,384 |
+| Connections (`--max-connections`) | 16 | As many as sessions |
+| Sessions (`global_max_clients`) | 128 | 4,096 by default |
+| Subscriptions (`mqttiumd_max_subscriptions`) | 128 | 16,384 by default |
 | Filters per core request | 8 | 8; a larger SUBSCRIBE is split |
-| Targets per publication | 16 | 1,024 |
+| Receivers of a publication (`mqttiumd_max_receivers`) | 16 | 1,024 by default |
 | Packet read from the transport, bytes | 65,536 | 1,114,112 |
 | Maximum Packet Size announced, bytes | 32,776 | 1,048,584 |
 | ClientID, topic and filter, bytes | 1,024 | 1,024 |
@@ -542,7 +558,7 @@ with it, at sixteen connections.
 | Writer queue | 32 | 1,024 |
 | Commands in flight | 16 | 16 per sixteen connections, at most 512 |
 | Timers | 512 | 512 per sixteen connections |
-| Stored messages, one for each receiver (`references`) | - | 65,536: seven eighths, 57,344, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 8,192: more than the 1,024 a store keeps |
+| Stored messages, one for each receiver (`mqttiumd_max_stored_messages`, `references` in the journal) | - | 65,536 by default: seven eighths, 57,344, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 8,192: more than the 1,024 a store keeps by default (`mqttiumd_max_wills`) |
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
 | TLS handshakes in progress at once | 8 | 64 per TLS listener (`mqttiumd_tls_max_handshakes`) |
@@ -655,8 +671,9 @@ reads or leaves. Reserving each answer's place in the connection's own
 output when its packet is taken, deliveries seeing the room less those
 reservations, would close it without slowing anyone.
 
-There are 32,768 incoming exchange entries, eight for each session the
-broker can hold whatever `--max-connections`
+With the default capacities there are 32,768 incoming exchange entries, eight
+for each session the broker can hold (`global_max_clients`) whatever
+`--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
 outgoing delivery table of 65,536 entries with 64 MiB of loaded payload: one
 entry for every reference the durable account admits, since a restart hands
@@ -1426,7 +1443,7 @@ See [report 0012](reports/0012-outgoing-pi-reuse.md). This is system reception,
 not an extension of the fixture oracle's qualifying scope. The existing
 receipt, QoS 0/1/2 and pub/sub receptions remain separate regression gates.
 
-The simultaneous session limit remains 4,096. Explicit termination and finite
+The simultaneous session limit is `global_max_clients`. Explicit termination and finite
 expiry recover eligible capacity; valid offline infinite sessions are preserved.
 No automatic eviction or unlimited-service claim follows from these mechanisms.
 
@@ -1480,7 +1497,7 @@ or the reading that converts the deadline failed), the wait is bounded by a
 with its `cause` (`timer_unavailable`, `arm_failed`, `timer_ended`,
 `not_armed`), then `left` when a timer is armed again or nothing is owed. Each
 detached session with a finite deadline has one entry in the session expiry
-timer map, bounded by the 4,096 live sessions. Each reactor turn queues at
+timer map, bounded by the live sessions (`global_max_clients`). Each reactor turn queues at
 most sixteen due sessions, as many as the lifecycle has places (record 0069), and marks them queued to avoid duplicate expiry
 inputs; the rest wait for the next turn. A queued expiry is admitted from
 the one queue of waiting lifecycle operations, not by a budget of its own:
@@ -1509,9 +1526,10 @@ Will variants outside the received profile and general migration remain separate
 
 ## Durable retained values (record 0032)
 
-The normal preview stores up to 4,096 exact retained topics, which may take
-half of `mqttiumd_stored_messages_limit` (32 topics and 1 MiB in the frozen
-profile). Each topic owns one reference independently of subscribers
+The normal preview stores up to 4,096 exact retained topics
+(`mqttiumd_max_retained_messages`), which may take half of
+`mqttiumd_stored_messages_limit` (32 topics and 1 MiB in the frozen profile).
+Each topic owns one reference independently of subscribers
 and producer session lifetime. It records the original producer ClientID for
 No Local. The durable payload and reference quotas also apply; old
 versions still owed to recipients remain charged. Replacing or clearing a value
@@ -1642,7 +1660,7 @@ the saved producer ClientID; normal output QoS0/1 and durable Finish apply to it
 targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
-There are at most 1,024 intentions, of 32,768 payload bytes and 1,024 topic
+There are at most 1,024 intentions by default (`mqttiumd_max_wills`), of 32,768 payload bytes and 1,024 topic
 bytes each. They and the messages they become have the last eighth of
 `mqttiumd_stored_messages_limit`, and of the number of stored messages, that no
 other message takes. Large canonical Open receipts have a separate 8 MiB ceiling;
@@ -1695,8 +1713,8 @@ Same-ClientID CONNECT waits on the durable Will barrier, so that nothing the
 client publishes once back comes before its Will. Messages that fill the store
 do not make it wait, the Will having its place; two causes may, until its
 deadline: a retained inventory with no room for a retained Will (another topic,
-or more bytes than the value it replaces), and a Will for more than 1,024
-receivers. The event `will_connect_deferred`
+or more bytes than the value it replaces), and a Will for more receivers than
+`mqttiumd_max_receivers`. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
 Existing and unrelated connections keep progressing. SQLite schemas 16 and
 17 reject older formats before modification. The [decision](decisions/0037-retained-will.md)
