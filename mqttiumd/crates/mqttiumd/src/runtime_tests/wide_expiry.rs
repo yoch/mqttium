@@ -15,39 +15,11 @@ use mqttiumd_contract::message_expiry::{ExpiringAdmission, ExpiringPublication};
 use mqttiumd_contract::wide::{WideAdmit, WideMessage, WideTarget, WideTargets};
 use mqttiumd_store_api::{AdminCommand, AdminDone, MESSAGE_EXPIRY_SWEEP_DELIVERIES};
 
-/// It expires in two pages, the second for the last copy, and the broker goes
-/// on: a page that the store refused would end its run.
-#[test]
-fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
-    const RECEIVERS: usize = MESSAGE_EXPIRY_SWEEP_DELIVERIES + 1;
-    let directory = Directory::new();
-    let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
-    let limits = mqttiumd_store_api::Limits {
-        max_sessions: RECEIVERS,
-        max_targets_per_admission: RECEIVERS,
-        ..crate::writer::limits(crate::writer::STORED_BYTES)
-    };
-    TEST_CLOCK_READING.with(|c| c.set(Some(START)));
-    let opened = DirectWriter::open(
-        &mqttiumd_store_api::progress::Progress::default(),
-        directory.0.join("store.sqlite"),
-        events.clone(),
-        Hooks::default(),
-        Arc::new(AtomicBool::new(false)),
-        None,
-        false,
-        crate::writer::StorageMode::Volatile {
-            snapshot_interval: None,
-        },
-        limits.into(),
-        crate::session_time::ClockStart::DEFAULT,
-    );
-    TEST_CLOCK_READING.with(|c| c.set(None));
-    let clock = TEST_CLOCK
-        .with(|c| c.borrow_mut().take())
-        .expect("fixed clock");
-    let (mut direct, boot) = opened.unwrap();
+const RECEIVERS: usize = MESSAGE_EXPIRY_SWEEP_DELIVERIES + 1;
 
+/// Stores a message that waits for `RECEIVERS` sessions, all new, and expires
+/// a second later.
+fn admit(direct: &mut DirectWriter, boot: &crate::writer::Boot) -> PublicationId {
     let receivers: Vec<WideTarget> = (0..RECEIVERS)
         .map(|n| {
             let client_id = format!("receiver-{n}").into_bytes();
@@ -64,17 +36,16 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
         })
         .collect();
     let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
-    // Not a number that the owner of the runtime gives.
-    let (owner, number) = (LogicalOwnerId::new(0), 1 << 40);
-    let operation = OperationId::new(incarnation, epoch, owner, OperationSeq::new(number));
-    let publication = PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(number));
+    let owner = LogicalOwnerId::new(0);
+    let operation = OperationId::new(incarnation, epoch, owner, OperationSeq::new(1));
+    let publication = PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(1));
     let producer = receivers[0];
     let payload = SharedBytes::copy_from(b"wide", 4).unwrap();
     let length = PayloadBytes::new(payload.len() as u64);
     let recipe = Recipe::ExpiringPublication(ExpiringPublication {
         admission: ExpiringAdmission::WideQos12(WideAdmit {
             operation,
-            request: RequestId::new(incarnation, epoch, owner, RequestSeq::new(number)),
+            request: RequestId::new(incarnation, epoch, owner, RequestSeq::new(1)),
             publication,
             source: Source {
                 session: producer.session,
@@ -82,7 +53,7 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
                 packet_id: InboundPacketId::new(1).unwrap(),
                 exchange: ExchangeId {
                     session: producer.session,
-                    generation: ExchangeGeneration::new(number),
+                    generation: ExchangeGeneration::new(1),
                 },
             },
             route_revision: Revision::new(0),
@@ -91,7 +62,7 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
             message: WideMessage {
                 topic: SharedBytes::copy_from(b"wide", 4).unwrap(),
                 payload: PayloadRef {
-                    id: PayloadId::new(incarnation, epoch, owner, PayloadSeq::new(number)),
+                    id: PayloadId::new(incarnation, epoch, owner, PayloadSeq::new(1)),
                     length,
                 },
                 costs: Costs {
@@ -117,9 +88,54 @@ fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
         matches!(admitted, StoreReply::Outcome(StoreOutcome::Committed(_))),
         "{admitted:?}"
     );
+    publication
+}
 
-    DIRECT_SESSIONS.with(|sessions| sessions.set(RECEIVERS as u32));
-    let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);
+/// It expires in two pages, the second for the last copy, and the broker goes
+/// on: a page that the store refused would end its run.
+#[test]
+fn a_message_to_more_sessions_than_a_page_visits_expires_in_two_pages() {
+    let directory = Directory::new();
+    let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
+    let limits = mqttiumd_store_api::Limits {
+        max_sessions: RECEIVERS,
+        max_targets_per_admission: RECEIVERS,
+        ..crate::writer::limits(crate::writer::STORED_BYTES)
+    };
+    let open = || {
+        TEST_CLOCK_READING.with(|c| c.set(Some(START)));
+        let opened = DirectWriter::open(
+            &mqttiumd_store_api::progress::Progress::default(),
+            directory.0.join("store.sqlite"),
+            events.clone(),
+            Hooks::default(),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            false,
+            crate::writer::StorageMode::Volatile {
+                snapshot_interval: Some(Duration::from_secs(3_600)),
+            },
+            limits.into(),
+            crate::session_time::ClockStart::DEFAULT,
+        );
+        TEST_CLOCK_READING.with(|c| c.set(None));
+        opened.unwrap()
+    };
+    // The core takes back what an earlier run stored, and nothing of its own.
+    let (mut direct, boot) = open();
+    let publication = admit(&mut direct, &boot);
+    drop(boot);
+    direct
+        .finish(&mqttiumd_store_api::progress::Progress::default())
+        .unwrap();
+
+    let (mut direct, boot) = open();
+    let clock = TEST_CLOCK
+        .with(|c| c.borrow_mut().take())
+        .expect("fixed clock");
+    let receivers = RECEIVERS as u32;
+    DIRECT_SESSIONS.with(|sessions| sessions.set(receivers));
+    let mut runtime = direct_runtime(&mut direct, boot, events, 128, receivers, Limits::BOUNDED);
     DIRECT_SESSIONS.with(|sessions| sessions.set(128));
     clock.set(SessionClockReading {
         tick: START.tick + 2_000_000_000,
