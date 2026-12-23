@@ -11,6 +11,7 @@ use mqttiumd_contract::properties::{
 };
 use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, SubscriptionOptions};
 use mqttiumd_contract::session::SessionExpiry;
+use mqttiumd_contract::topic::MAX_SEPARATORS;
 use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
 
 use crate::net::FrameBytes;
@@ -403,10 +404,11 @@ pub(crate) fn topic(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Validates a topic filter and says whether it is a shared subscription.
+/// Validates a topic filter, says whether it is a shared subscription and
+/// counts its `/`.
 /// The `$share/` form belongs to MQTT 5: in 3.1.1 such a filter is an
 /// ordinary one.
-fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
+fn filter(version: Version, bytes: &[u8]) -> Result<(bool, usize), Error> {
     #[cfg(feature = "mutants")]
     let empty_accepted = bytes.is_empty() && crate::mutant::empty_filter_accepted(version);
     #[cfg(not(feature = "mutants"))]
@@ -437,7 +439,9 @@ fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
     } else {
         (false, bytes)
     };
+    let mut separators = 0;
     for (index, b) in bytes.iter().enumerate() {
+        separators += usize::from(*b == b'/');
         let boundary = index == 0 || bytes[index - 1] == b'/';
         let hash_misplaced = *b == b'#' && (!boundary || index + 1 != bytes.len());
         let plus_misplaced =
@@ -449,7 +453,7 @@ fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
             return Err(protocol("InvalidTopicFilter"));
         }
     }
-    Ok(shared)
+    Ok((shared, separators))
 }
 
 #[derive(Clone, Copy)]
@@ -1721,8 +1725,8 @@ fn subscribe(
     }
     let mut parsed = Vec::with_capacity(MAX_FILTERS);
     let outside = props.unsupported;
-    // What a filter longer than the profile stores is answered: it holds
-    // no subscription and can hold none.
+    // What a filter longer than the profile stores, or of more levels, is
+    // answered: it holds no subscription and can hold none.
     let unstorable = match (unsubscribe, version) {
         (false, Version::V5) => 0x97,
         (false, Version::V311) => 0x80,
@@ -1739,7 +1743,7 @@ fn subscribe(
         };
         #[cfg(not(feature = "mutants"))]
         let text = input.string()?;
-        let shared = filter(version, text)?;
+        let (shared, separators) = filter(version, text)?;
         let mut qos = Qos::AtLeastOnce;
         let mut subscription_options = SubscriptionOptions::DEFAULT;
         if !unsubscribe {
@@ -1793,8 +1797,9 @@ fn subscribe(
                 .ok_or_else(|| protocol("InvalidSubscriptionOptions"))?;
         }
         count += 1;
+        let storable = text.len() <= bounds.max_topic && separators <= MAX_SEPARATORS;
         #[cfg(feature = "mutants")]
-        if text.len() > bounds.max_topic
+        if !storable
             && !unsubscribe
             && version == Version::V311
             && crate::mutant::active(crate::mutant::Mutant::SubackV311UnstorableCode)
@@ -1802,11 +1807,11 @@ fn subscribe(
             answers.push(Some(0x97));
             continue;
         }
-        if text.len() > bounds.max_topic {
-            answers.push(Some(unstorable));
-        } else {
+        if storable {
             answers.push(None);
             parsed.push((text, qos, subscription_options));
+        } else {
+            answers.push(Some(unstorable));
         }
     }
     if outside {
@@ -3413,6 +3418,21 @@ mod tests {
             split(super::decode(0xa2, &gone, BOUNDS).unwrap()),
             (true, vec![], vec![Some(0x11)])
         );
+        // One of more levels than the broker serves is answered the same.
+        for (first, options, code) in [(0x82, &[1u8][..], 0x97), (0xa2, &[], 0x11)] {
+            let request = |separators: usize| {
+                let size = u16::try_from(separators).unwrap().to_be_bytes();
+                let filter = vec![b'/'; separators];
+                let body = [&[0u8, 1, 0][..], &size, &filter, options].concat();
+                super::decode(first, &body, BOUNDS).unwrap()
+            };
+            let whole = request(MAX_SEPARATORS);
+            assert!(!matches!(whole, Packet::Requests { .. }), "{whole:?}");
+            assert_eq!(
+                split(request(MAX_SEPARATORS + 1)),
+                (first == 0xa2, vec![], vec![Some(code)])
+            );
+        }
         // The size of the packet is the only bound: sixty-five filters are
         // nine unit requests.
         let many = [&[0u8, 1, 0][..], &[0, 1, b't', 1].repeat(65)].concat();

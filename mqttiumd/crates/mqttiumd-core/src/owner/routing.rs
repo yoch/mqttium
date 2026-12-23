@@ -1028,6 +1028,7 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::topic::MAX_SEPARATORS;
 
     impl Default for RouteIndex {
         fn default() -> Self {
@@ -2271,6 +2272,32 @@ mod tests {
             );
             assert_eq!(admitted_targets(&drain(&mut owner)), 1);
         }
+    }
+
+    /// The filters with a wildcard are walked, pruned and freed by recursion,
+    /// one call for each level: the deepest filter takes little of the 2 MiB
+    /// a thread has.
+    #[test]
+    fn the_deepest_filter_takes_little_of_the_stack() {
+        let walked = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let deepest = |level| alloc::vec![level; MAX_SEPARATORS + 1].join("/");
+                for level in ["a", "+"] {
+                    let filter = ["+", &deepest(level)[2..]].join("/");
+                    let topic = deepest("a");
+                    let levels: Vec<&[u8]> = topic.as_bytes().split(|&b| b == b'/').collect();
+                    let mut trie = TrieNode::default();
+                    trie.bucket(filter.as_bytes()).push(1);
+                    let mut met: Vec<usize> = Vec::new();
+                    trie.visit(&levels, 0, false, &mut |routes| met.extend(routes));
+                    assert_eq!(met, [1]);
+                    trie.bucket(filter.as_bytes()).clear();
+                    assert!(trie.prune(&mut filter.as_bytes().split(|&b| b == b'/')));
+                    trie.bucket(filter.as_bytes()).push(1);
+                }
+            });
+        walked.unwrap().join().unwrap();
     }
 
     #[test]

@@ -2361,16 +2361,16 @@ fn deliveries_within_markers(
 }
 
 /// One SUBSCRIBE requests each QoS, and a filter the broker cannot store:
-/// 513 levels of `+`, 1025 bytes, one over the profile's topic bound, which
-/// the topic of 512 slashes, within the bound, would match. Each SUBACK code
+/// 201 levels of `+` then `#`, one more than the broker serves, which the
+/// topic of 200 slashes would match. Each SUBACK code
 /// is compared with what a QoS 2 publication on its topic then gives: a
 /// delivery at the QoS granted, or none for a failed subscription.
 #[test]
 fn a_suback_code_is_the_qos_granted() {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, V5, b"granted");
-    let unstorable = vec![&b"+"[..]; 513].join(&b'/');
-    let unstorable_topic = vec![b'/'; 512];
+    let unstorable = [&b"+/".repeat(201)[..], b"#"].concat();
+    let unstorable_topic = vec![b'/'; 200];
     let requests: [(&[u8], u8, &[u8]); 4] = [
         (b"gq/2", 2, b"gq/2"),
         (b"gq/1", 1, b"gq/1"),

@@ -238,7 +238,7 @@ fn the_deepest_topic_is_walked_and_left() {
     assert_eq!(trie.walk(filter, None).count(), 65_535);
     let half = &deepest[..30_000];
     assert_eq!(trie.walk(filter, Some(half)).count(), 35_535);
-    let wildcards = vec![b"+".as_slice(); 32_768].join(&b'/');
+    let wildcards = vec![b"+".as_slice(); 90].join(&b'/');
     let last = trie.walk(&wildcards, Some(half)).last().unwrap();
     assert_eq!((last.path, last.value), (b"b".as_slice(), None));
     assert_eq!(trie.remove(&deepest), Some(1));

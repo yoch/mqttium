@@ -1,5 +1,9 @@
 //! MQTT 5 topic filters, byte-exact UTF-8 levels, no normalization (ADR 0031).
 
+/// The most `/` of a filter, as in Mosquitto. The filters with a wildcard are
+/// a tree of one node for each level, that the core walks by recursion.
+pub const MAX_SEPARATORS: usize = 200;
+
 /// Shared subscriptions belong to a separate unsupported profile.
 #[must_use]
 pub fn valid_filter(filter: &[u8]) -> bool {
@@ -11,15 +15,17 @@ pub fn valid_filter(filter: &[u8]) -> bool {
     {
         return false;
     }
+    let mut separators = 0;
     for (i, b) in filter.iter().enumerate() {
         let start = i == 0 || filter[i - 1] == b'/';
+        separators += usize::from(*b == b'/');
         if (*b == b'#' && (!start || i + 1 != filter.len()))
             || (*b == b'+' && (!start || (i + 1 != filter.len() && filter[i + 1] != b'/')))
         {
             return false;
         }
     }
-    true
+    separators <= MAX_SEPARATORS
 }
 
 /// A topic name a PUBLISH may carry: not empty, at most 65,535 bytes, UTF-8
@@ -85,6 +91,15 @@ mod tests {
         }
         for f in ["#", "+", "a/+/#", "/", "a//+", "$SYS/#", "温度/+"] {
             assert!(valid_filter(f.as_bytes()), "{f}");
+        }
+    }
+    #[test]
+    fn a_filter_has_a_most_of_levels() {
+        for level in ["", "a", "+"] {
+            let most = alloc::vec![level; MAX_SEPARATORS + 1].join("/");
+            let more = alloc::vec![level; MAX_SEPARATORS + 2].join("/");
+            assert!(valid_filter(most.as_bytes()));
+            assert!(!valid_filter(more.as_bytes()));
         }
     }
 }
