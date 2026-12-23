@@ -236,7 +236,8 @@ impl Client {
 }
 
 /// Clients that take a byte per second, each with messages of 1 MiB, hold more
-/// than the room: one that reads waits for it once, and not for each message.
+/// than the room: one that reads waits until they are closed, eight at a time,
+/// and not for each message.
 #[test]
 fn a_client_that_reads_is_served_beside_those_that_do_not() {
     for run in RUNS {
@@ -251,6 +252,8 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
         }
         let mut reader = Client::connect(&broker, "reader");
         reader.subscribe("fast");
+        let patient = Some(Duration::from_secs(30));
+        reader.0.set_read_timeout(patient).unwrap();
         std::thread::spawn(move || {
             loop {
                 for client in &mut slow {
@@ -271,7 +274,7 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
         }
         // The write limit alone would take 60 s, 2 s for each more than that.
         let took = sent.elapsed();
-        assert!(took < Duration::from_secs(20), "{run:?}: {took:?}");
+        assert!(took < Duration::from_secs(30), "{run:?}: {took:?}");
         assert!(broker.closes_for_room(1) > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
     }
@@ -436,8 +439,9 @@ fn a_client_that_takes_nothing_costs_nothing_to_a_hundred_that_read() {
     }
 }
 
-/// Clients that take a byte per second have more being written at QoS 0 than
-/// the room: some are closed, and the messages of one that reads have it again.
+/// Clients that take a byte per second have being written at QoS 0 all that
+/// the room takes of messages of 1 MiB: some are closed, and those of one that
+/// reads, as long, have it again.
 #[test]
 fn what_is_written_to_clients_that_take_nothing_gives_the_room_of_qos0_back() {
     for run in QOS0_RUNS {
@@ -470,24 +474,27 @@ fn what_is_written_to_clients_that_take_nothing_gives_the_room_of_qos0_back() {
             }
         }
         publisher.publish(1, "nobody", b"");
-        let brief = Some(Duration::from_millis(50));
-        reader.0.set_read_timeout(brief).unwrap();
+        let (tell, read) = std::sync::mpsc::channel();
+        reader.0.set_read_timeout(None).unwrap();
+        std::thread::spawn(move || {
+            while let Ok((_, payload)) = reader.next_qos0() {
+                let _ = tell.send(number_of(&payload));
+            }
+        });
         let begun = Instant::now();
         let mut number = 0;
         loop {
-            publisher.publish_qos0("fast", &numbered(number, 4));
-            if reader.next_qos0().is_ok() {
+            publisher.publish_qos0("fast", &numbered(number, LONG));
+            if read.recv_timeout(Duration::from_millis(100)).is_ok() {
                 break;
             }
             number += 1;
             // The write limit alone would take 60 s.
             assert!(begun.elapsed() < Duration::from_secs(20), "{run:?}");
         }
-        let long = Some(Duration::from_secs(10));
-        reader.0.set_read_timeout(long).unwrap();
         for next in number + 1..number + 20 {
-            publisher.publish_qos0("fast", &numbered(next, 4));
-            while number_of(&reader.next_qos0().unwrap().1) != next {}
+            publisher.publish_qos0("fast", &numbered(next, LONG));
+            while read.recv_timeout(Duration::from_secs(10)).unwrap() != next {}
         }
         assert!(broker.closes_for_room(1) > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");

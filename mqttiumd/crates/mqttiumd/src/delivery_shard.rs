@@ -3746,18 +3746,20 @@ impl DeliveryShardWorker {
 
     /// Puts `batch` behind those the core has not taken yet. They count
     /// what they will in its queue, and with it, within one limit. Beyond it
-    /// what waits there at the slowest clients gives way, or the newest is
-    /// lost. The first of the line is for the queue to judge.
+    /// what waits there at the slowest clients gives way, then the oldest of
+    /// the line are lost: like the queue, it keeps the newest. The first of
+    /// the line is for the queue to judge.
     fn wait_qos0(&mut self, batch: DelegatedQos0Batch) -> Result<(), Failure> {
-        let bytes = self.pending_qos0_bytes + batch.message.bytes(batch.targets.len());
-        if !self.pending_qos0.is_empty()
-            && !(self.owner.make_live_room(bytes))
-                .map_err(|_| Failure::plain("shard_core_fault"))?
-        {
-            return self.shed_qos0(&batch);
-        }
-        self.pending_qos0_bytes = bytes;
+        self.pending_qos0_bytes += batch.message.bytes(batch.targets.len());
         self.pending_qos0.push_back(batch);
+        while self.pending_qos0.len() > 1
+            && !(self.owner.make_live_room(self.pending_qos0_bytes))
+                .map_err(|_| Failure::plain("shard_core_fault"))?
+            && let Some(oldest) = self.pending_qos0.pop_front()
+        {
+            self.pending_qos0_bytes -= oldest.message.bytes(oldest.targets.len());
+            self.shed_qos0(&oldest)?;
+        }
         Ok(())
     }
 
