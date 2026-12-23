@@ -257,6 +257,7 @@ impl<S: DurableStore> Replays<S> {
 fn roomy() -> Limits {
     Limits {
         references: References::new(4_096),
+        max_payload_bytes: 128 * 1024,
         ..limits()
     }
 }
@@ -415,9 +416,11 @@ pub fn a_replay_asked_for_again_without_a_topic_ends<S: DurableStore>(make: Make
 /// copy. A copy that has expired is not one to send.
 pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_, S>) {
     for resource in [Resource::References, Resource::PayloadBytes] {
+        // The 71 retained messages take less than half of the memory, the most
+        // they may.
         let most = match resource {
             Resource::References => 80,
-            _ => 40_000,
+            _ => 150_000,
         };
         let mut limits = roomy();
         match resource {
