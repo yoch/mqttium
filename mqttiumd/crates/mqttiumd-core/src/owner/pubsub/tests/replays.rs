@@ -600,29 +600,6 @@ fn a_page_waits_until_few_copies_are_left() {
     assert_eq!(owner.replay_page_due(TARGET), Some(PAGE_SIZE));
 }
 
-/// A copy of an unknown age is kept and not sent: the replay goes on without
-/// it, as soon as the clock says so.
-#[test]
-fn quarantined_copies_do_not_close_the_gate() {
-    let expiry = MessageExpiry {
-        observed: message_time(10),
-        interval: 60,
-    };
-    let mut owner = with_copies(40, Some(expiry));
-    assert_eq!(owner.replay_page_due(TARGET), None);
-    let elsewhere = MessageTime {
-        domain: [8; 32],
-        tick: 0,
-    };
-    assert!(apply(&mut owner, Input::MessageClock { now: elsewhere }).is_empty());
-    assert_eq!(owner.pubsub.deliveries.len(), 40);
-    assert!(reported_ready(&owner, TARGET));
-    let asked = asks(&mut owner, Some(5)).expect("a page");
-    assert_eq!(asked.page().observed, elsewhere);
-    asked.answered(&mut owner, refused(FULL));
-    assert_eq!(owner.replay_page_due(TARGET), Some(1), "no copy is left");
-}
-
 const FULL: RejectReason = RejectReason::CapacityExceeded(Resource::References);
 
 /// The store has no room for a page. It takes one copy, whoever fills it, once
@@ -698,15 +675,19 @@ fn a_claimed_copy_that_expires_is_still_a_copy() {
         TARGET,
         Revision::new(1),
         Qos::AtLeastOnce,
-        None,
+        Some(DeliveryClaim {
+            operation: operation(100),
+            packet_id: OutboundPacketId::new(1).unwrap(),
+            started: false,
+            await_pubcomp: false,
+        }),
     );
     row.cause = DeliveryCause::RetainedReplay;
     row.expiry = Some(alloc::boxed::Box::new(expiry));
     let mut owner = with_copies(0, None);
     owner.pubsub.deliveries.push(row).unwrap();
-    let copies = |now| (owner.pubsub.deliveries).has_more_copies_than(0, TARGET, now);
-    assert!(copies(Some(message_time(20))) && copies(Some(message_time(80))));
-    assert!(!copies(None), "of an unknown age");
+    message_clock(&mut owner, 80);
+    assert!((owner.pubsub.deliveries).has_more_copies_than(0, TARGET));
 }
 
 /// In a store that stays full, one page in 65 is refused: the owner tries a

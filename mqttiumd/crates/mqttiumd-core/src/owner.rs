@@ -57,9 +57,7 @@ use crate::credits::{Credits, ReleaseOutcome};
 use crate::filter_hash::FilterKey;
 use crate::leases::{LeaseRefused, LeaseTable};
 
-use crate::contract::message_expiry::{
-    ExpiryState, MessageExpiry, MessageExpiryBlock, MessageTime,
-};
+use crate::contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 
 mod connections;
@@ -3399,13 +3397,7 @@ impl Owner {
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<Change, Stop> {
         if let Input::MessageClock { now } = input {
-            if self
-                .message_now
-                .is_some_and(|old| old.domain == now.domain && old.tick > now.tick)
-            {
-                return Err(IMPOSSIBLE);
-            }
-            if !self.pubsub.accepts_message_time(*now) {
+            if self.message_now.is_some_and(|before| before > *now) {
                 return Err(IMPOSSIBLE);
             }
             return Ok(Change::MessageClock(*now));
@@ -4089,18 +4081,6 @@ impl Owner {
 
     /// A new PUBLISH: identities, hierarchical routing from the recovered
     /// routes, a frozen recipe, `Persist`.
-    fn check_message_expiry(&self, expiry: Option<MessageExpiry>) -> Result<(), Stop> {
-        if expiry.is_some_and(|expiry| {
-            expiry.deadline().is_err()
-                || self
-                    .message_now
-                    .is_some_and(|now| expiry.state(now).is_err())
-        }) {
-            return Err(IMPOSSIBLE);
-        }
-        Ok(())
-    }
-
     fn plan_admission<'o>(
         &self,
         session: usize,
@@ -4129,7 +4109,6 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
-        self.check_message_expiry(*expiry)?;
         let (qos, packet_id) = (*qos, *packet_id);
         let (connection, _) = publish_origin;
         let (Some(limits), Some(route_revision)) = (self.limits, self.route_revision) else {
@@ -5741,10 +5720,8 @@ impl Owner {
                 self.last_step_absorbed = true;
             }
             Change::MessageClock(now) => {
-                let before = self.message_now.replace(now);
-                // In another domain a copy that expires has an unknown age: a
-                // replay does not wait for it any more.
-                if before.is_none_or(|before| before.domain != now.domain) {
+                // A page is asked for at an instant, so none was before this one.
+                if self.message_now.replace(now).is_none() {
                     self.wake_replays();
                 }
                 let mut evicted = alloc::vec::Vec::new();

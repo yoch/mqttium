@@ -65,7 +65,7 @@ pub(super) struct Delivery {
     pub(super) local_write_completed: bool,
     pub(super) may_have_started: bool,
     /// Only a fresh claim in this process, with no earlier uncertain attempt,
-    /// can turn an exact first-frame NotStarted observation into deletion.
+    /// can turn an exact first-frame Expired observation into deletion.
     pub(super) certain_never_started: bool,
     pub(super) early_puback: bool,
     pub(super) early_pubrec: Option<u8>,
@@ -139,17 +139,8 @@ impl Delivery {
         self.claim
             .is_some_and(|claim| claim.started || claim.await_pubcomp)
             || self.expiry().is_none_or(|expiry| {
-                now.is_some_and(|now| matches!(expiry.state(now), Ok(ExpiryState::Fresh { .. })))
+                now.is_some_and(|now| expiry.state(now) != ExpiryState::Expired)
             })
-    }
-
-    /// Whether it leaves before its session ends: it is sent, or it expires.
-    /// One of an unknown age that is not started does neither.
-    fn will_leave(&self, now: Option<MessageTime>) -> bool {
-        let expired = |expiry: &MessageExpiry| {
-            now.is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
-        };
-        self.expiry_allows_send(now) || self.expiry().as_ref().is_some_and(expired)
     }
 
     pub(super) fn control_ready(&self, now: Option<MessageTime>) -> bool {
@@ -168,7 +159,7 @@ impl Delivery {
                         && !self.early_puback
                         && self.early_pubrec.is_none()
                         && self.expiry().is_some_and(|expiry| {
-                            now.is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+                            now.is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
                         })
                 }
                 _ => false,
@@ -736,15 +727,6 @@ impl Deliveries {
                 }
             })
             .count()
-    }
-
-    pub(super) fn accepts_message_time(&self, now: MessageTime) -> bool {
-        self.expiring.is_empty()
-            || self
-                .expiring
-                .iter()
-                .filter_map(|&idx| self.rows[idx].expiry())
-                .all(|expiry| expiry.state(now).is_ok())
     }
 
     pub(super) fn has_control_work(&self, now: Option<MessageTime>) -> bool {
@@ -1501,7 +1483,7 @@ impl Deliveries {
                 d.claim.is_none()
                     && matches!(d.phase, Phase::Queued)
                     && d.expiry()
-                        .is_some_and(|expiry| expiry.state(now) == Ok(ExpiryState::Expired))
+                        .is_some_and(|expiry| expiry.state(now) == ExpiryState::Expired)
             })
             .collect();
         for index in expired {
@@ -1592,17 +1574,11 @@ impl Deliveries {
     /// Whether `session` has more than `most` copies of retained messages that
     /// have not left. The store counts the same ones for a page of one copy, and
     /// those that have expired and that the owner has let go.
-    pub(super) fn has_more_copies_than(
-        &self,
-        most: usize,
-        session: SessionId,
-        now: Option<MessageTime>,
-    ) -> bool {
+    pub(super) fn has_more_copies_than(&self, most: usize, session: SessionId) -> bool {
         let rows = self.by_session.get(&session).into_iter();
         rows.flat_map(|sd| &sd.all)
             .map(|index| &self.rows[index])
             .filter(|d| d.cause == DeliveryCause::RetainedReplay && !d.retired)
-            .filter(|d| d.will_leave(now))
             .nth(most)
             .is_some()
     }

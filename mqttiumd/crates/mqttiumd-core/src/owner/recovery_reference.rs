@@ -209,10 +209,7 @@ impl Owner {
         sessions: &[RecoveredFact],
     ) -> bool {
         let (qos, claim, expiry, started) = kind;
-        if self.check_message_expiry(expiry).is_err()
-            || started != claim.is_some_and(|claim| claim.started)
-            || (started && expiry.is_none())
-        {
+        if started != claim.is_some_and(|claim| claim.started) || (started && expiry.is_none()) {
             return false;
         }
         let session_ok = self

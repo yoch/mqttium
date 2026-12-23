@@ -380,22 +380,6 @@ impl VolatileQueue {
         self.lane_done(generation);
         Ok(())
     }
-
-    fn accepts_message_time(&self, now: MessageTime) -> bool {
-        if self.expiring_count == 0 {
-            return true;
-        }
-        self.pending
-            .iter()
-            .filter_map(Volatile::expiry)
-            .chain(self.inflight.values().filter_map(InFlightVolatile::expiry))
-            .chain(
-                self.lanes
-                    .values()
-                    .flat_map(|lane| lane.parked.iter().filter_map(Volatile::expiry)),
-            )
-            .all(|expiry| expiry.state(now).is_ok())
-    }
 }
 
 #[derive(Debug)]
@@ -791,10 +775,6 @@ impl State {
         self.deliveries.loaded_bytes()
     }
 
-    pub(super) fn accepts_message_time(&self, now: MessageTime) -> bool {
-        self.deliveries.accepts_message_time(now) && self.volatile.accepts_message_time(now)
-    }
-
     /// Evicts the cached copies expired at `now`, unclaimed and queued;
     /// the sessions they belonged to, each once, in `evicted`.
     pub(super) fn evict_expired_cache(
@@ -1126,7 +1106,6 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
-        self.check_message_expiry(*expiry)?;
         if ingress_order <= self.pubsub.connections.as_slice()[connection].last_qos0_ingress {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
@@ -1447,7 +1426,6 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
-        self.check_message_expiry(*expiry)?;
         if ingress_order <= self.pubsub.connections.as_slice()[connection].last_qos0_ingress {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
@@ -1563,7 +1541,7 @@ impl Owner {
             && self.pubsub.volatile.window(target_gen) < QOS0_WINDOW
             && expiry.is_none_or(|exp| {
                 self.message_now
-                    .is_some_and(|now| matches!(exp.state(now), Ok(ExpiryState::Fresh { .. })))
+                    .is_some_and(|now| exp.state(now) != ExpiryState::Expired)
             })
         {
             let target_conn = ConnectionKey {
@@ -1741,17 +1719,13 @@ impl Owner {
     /// Why a volatile delivery cannot be sent now, if it cannot.
     fn qos0_drop_reason(&self, v: &Volatile) -> Result<Option<Qos0DropReason>, Stop> {
         let expiry = v.expiry();
-        let reason = if let Some(expiry) = expiry {
-            match self.message_now.map(|now| expiry.state(now)) {
-                Some(Ok(ExpiryState::Fresh { .. })) => None,
-                Some(Ok(ExpiryState::Expired)) => Some(Qos0DropReason::MessageExpired),
-                Some(Err(_)) => return Err(IMPOSSIBLE),
-                _ => Some(Qos0DropReason::TemporalUncertain),
+        if let Some(expiry) = expiry {
+            let now = self.message_now.ok_or(IMPOSSIBLE)?;
+            if expiry.state(now) == ExpiryState::Expired {
+                return Ok(Some(Qos0DropReason::MessageExpired));
             }
-        } else {
-            None
-        };
-        Ok(reason.or(match v.connection {
+        }
+        Ok(match v.connection {
             None => Some(Qos0DropReason::DestinationAbsent),
             Some(key) if self.connection_of(v.target) != Some(key.generation) => {
                 Some(Qos0DropReason::ConnectionClosed)
@@ -1762,7 +1736,7 @@ impl Owner {
                 Some(Qos0DropReason::PacketTooLarge)
             }
             _ => None,
-        }))
+        })
     }
 
     fn emit_volatile(&self, v: &Volatile, draft: &mut Draft) -> Result<EffectId, Stop> {
@@ -1857,10 +1831,7 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
         let qos0_terminal = match progress {
-            FrameProgress::NotStarted { reason } => Some(Some(match reason {
-                MessageExpiryBlock::Expired => Qos0DropReason::MessageExpired,
-                MessageExpiryBlock::TemporalUncertain => Qos0DropReason::TemporalUncertain,
-            })),
+            FrameProgress::Expired => Some(Some(Qos0DropReason::MessageExpired)),
             FrameProgress::Failed => Some(Some(Qos0DropReason::WriteFailed)),
             FrameProgress::Written { confirmed, total } if total > 0 && confirmed == total => {
                 Some(None)
@@ -1949,22 +1920,21 @@ impl Owner {
                     in_flight: self.submit_start(d, draft)?,
                 }
             }
-            FrameProgress::NotStarted {
-                reason: MessageExpiryBlock::Expired,
-            } if matches!(d.phase, Phase::AwaitPuback)
-                && d.certain_never_started
-                && !d.early_puback
-                && d.expiry().is_some_and(|expiry| {
-                    self.message_now
-                        .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
-                }) =>
+            FrameProgress::Expired
+                if matches!(d.phase, Phase::AwaitPuback)
+                    && d.certain_never_started
+                    && !d.early_puback
+                    && d.expiry().is_some_and(|expiry| {
+                        self.message_now
+                            .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
+                    }) =>
             {
                 Change::Expire {
                     slot,
                     in_flight: self.submit_expiry(d, draft)?,
                 }
             }
-            FrameProgress::NotStarted { .. } if matches!(d.phase, Phase::AwaitPuback) => {
+            FrameProgress::Expired if matches!(d.phase, Phase::AwaitPuback) => {
                 Change::NotStarted { slot }
             }
             FrameProgress::Written { confirmed, total } if confirmed > 0 && confirmed <= total => {
@@ -3007,7 +2977,6 @@ impl Owner {
             if item.target != session
                 || item.target_revision != target.revision
                 || (item.cause == DeliveryCause::RetainedReplay && !item.retain)
-                || self.check_message_expiry(item.expiry).is_err()
                 || item
                     .claim
                     .is_some_and(|claim| !claim.valid_for(item.qos, item.expiry.is_some()))
@@ -3116,7 +3085,7 @@ impl Owner {
         item.claim.is_none()
             && item.expiry.is_some_and(|expiry| {
                 self.message_now
-                    .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+                    .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
             })
     }
 
@@ -3165,17 +3134,8 @@ impl Owner {
             delivery: d.id,
             operation,
         };
-        let reason = if d.expiry.is_some() && !d.expiry_allows_send(self.message_now) {
-            Some(
-                if d.expiry().is_some_and(|expiry| {
-                    self.message_now
-                        .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
-                }) {
-                    Qos0DropReason::MessageExpired
-                } else {
-                    Qos0DropReason::TemporalUncertain
-                },
-            )
+        let reason = if !d.expiry_allows_send(self.message_now) {
+            Some(Qos0DropReason::MessageExpired)
         } else if self.connection_of(d.target) != Some(connection.generation) {
             Some(Qos0DropReason::ConnectionClosed)
         } else if !self.qos0_fits(
@@ -3682,7 +3642,7 @@ impl Owner {
                     )
                     && d.expiry().is_some_and(|expiry| {
                         self.message_now
-                            .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+                            .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
                     })
                 {
                     return Ok(Some(changed(Change::Finished {
@@ -3947,7 +3907,7 @@ impl Owner {
     fn submit_expiry(&self, delivery: &Delivery, draft: &mut Draft) -> Result<InFlight, Stop> {
         let expiry = delivery.expiry().ok_or(IMPOSSIBLE)?;
         let observed = self.message_now.ok_or(IMPOSSIBLE)?;
-        if expiry.state(observed) != Ok(ExpiryState::Expired) || !delivery.certain_never_started {
+        if expiry.state(observed) != ExpiryState::Expired || !delivery.certain_never_started {
             return Err(IMPOSSIBLE);
         }
         let operation = self.operation(draft)?;
@@ -3991,10 +3951,7 @@ impl Owner {
         page: &super::recovery_index::PageIndex<'_>,
     ) -> bool {
         let (qos, claim, expiry, started) = kind;
-        if self.check_message_expiry(expiry).is_err()
-            || started != claim.is_some_and(|claim| claim.started)
-            || (started && expiry.is_none())
-        {
+        if started != claim.is_some_and(|claim| claim.started) || (started && expiry.is_none()) {
             return false;
         }
         let session_ok = self
@@ -4041,14 +3998,13 @@ impl Owner {
         let (qos, claim, expiry, _) = kind;
         // A recovered row holds its metadata only: its session's next
         // connection reads its bytes, unless it is already expired and
-        // unclaimed, quarantined, or awaits its PUBCOMP, whose PUBREL
-        // needs no bytes.
-        let quarantined = claim.is_none()
+        // unclaimed, or awaits its PUBCOMP, whose PUBREL needs no bytes.
+        let expired = claim.is_none()
             && expiry.is_some_and(|expiry| {
                 self.message_now
-                    .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+                    .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
             });
-        if !quarantined && !claim.is_some_and(|claim| claim.await_pubcomp) {
+        if !expired && !claim.is_some_and(|claim| claim.await_pubcomp) {
             self.pubsub.discovery_owed.insert(target);
         }
         let mut delivery = Delivery::metadata(place, target, revision, qos, claim);
@@ -4826,7 +4782,7 @@ impl Owner {
                     while let Some(item) = items.pop() {
                         if let Some(i) = self.pubsub.delivery(item.delivery) {
                             // As `plan_work_page` charged it: an expired,
-                            // unclaimed item stays quarantined, without bytes.
+                            // unclaimed item stays without bytes.
                             if self.pubsub.deliveries.row(i).topic.is_none()
                                 && !self.expired_unclaimed_item(&item)
                             {
