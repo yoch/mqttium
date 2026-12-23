@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod image;
 pub mod log;
 mod order;
 mod ordered;

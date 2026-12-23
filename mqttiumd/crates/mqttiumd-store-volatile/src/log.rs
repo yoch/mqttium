@@ -31,9 +31,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::JoinHandle;
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mqttiumd_contract::command::{
@@ -65,7 +65,10 @@ use mqttiumd_store_sqlite::{
 
 use sha2::{Digest, Sha256};
 
+use crate::image::StateView;
 use crate::{Ruling, VolatileStore};
+
+mod handover;
 
 /// Exact I/O boundaries of one prepared journal frame in instrumented builds.
 #[cfg(feature = "log-write-points")]
@@ -866,17 +869,30 @@ fn remove_leftover_temps(temp_dir: &Path) {
     }
 }
 
+/// The image of `state`, written in the temporary directory of the store. A
+/// state that no opening would accept is not written.
+fn prepare_image(
+    temp_dir: &Path,
+    path: &Path,
+    state: &StateView,
+    policy: Option<&StoragePolicy>,
+    lease: &WriterLease,
+) -> Result<PreparedImage, OpenError> {
+    state.check().map_err(OpenError::Read)?;
+    prepare_state_image_in(temp_dir, path, state, policy, lease)
+}
+
 /// Saves `state` at `path` as `save_state_atomic` does, its image written
 /// in the temporary directory of the store.
 fn save_state_in(
     points: &mut Points,
     temp_dir: &Path,
     path: &Path,
-    state: &DurableState,
+    state: &StateView,
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<(), OpenError> {
-    let image = prepare_state_image_in(temp_dir, path, state, policy, lease)?;
+    let image = prepare_image(temp_dir, path, state, policy, lease)?;
     if let Err(error) = remove_state_sidecars(path, lease) {
         let _ = remove_file(&image.path);
         return Err(error);
@@ -1208,13 +1224,13 @@ enum Checkpoint {
     /// The state at `R1`, not yet installed at `<path>`: attempted once
     /// the log reaches `retry_at` bytes in all (at once the first time).
     Pending {
-        state: Arc<DurableState>,
+        state: Arc<StateView>,
         retry_at: u64,
     },
     /// The image of the state at `R1` is being written by the worker under
     /// a temporary name. Its result is the path of the synced image.
     Writing {
-        state: Arc<DurableState>,
+        state: Arc<StateView>,
         worker: JoinHandle<()>,
         /// The worker's result, sent before its thread ends; disconnected
         /// without a result if it panicked. The writer reads the result
@@ -1227,15 +1243,15 @@ enum Checkpoint {
 
 /// The end of the worker's image, and what the image completed so far.
 struct ImageDone {
-    result: std::sync::mpsc::Receiver<ImageResult>,
+    result: mpsc::Receiver<ImageResult>,
     steps: Progress,
 }
 
 impl ImageDone {
     /// The worker's result, however long its image takes. Whoever watches
     /// this thread (the end of the broker) sees the image advance.
-    fn wait(&self) -> Result<ImageResult, std::sync::mpsc::RecvError> {
-        use std::sync::mpsc::{RecvError, RecvTimeoutError};
+    fn wait(&self) -> Result<ImageResult, mpsc::RecvError> {
+        use mpsc::{RecvError, RecvTimeoutError};
         let mut steps = self.steps.steps();
         loop {
             match self.result.recv_timeout(Duration::from_millis(100)) {
@@ -1515,13 +1531,12 @@ impl LogStore {
                 let temp_dir = own_temp_dir(&mut points, path)?;
                 remove_leftover_temps(&temp_dir);
                 let left_beside = images_left_beside(path);
-                let store = VolatileStore::create(incarnation, run.limits);
-                let initial_state = store.snapshot().map_err(OpenError::Read)?;
+                let mut store = VolatileStore::create(incarnation, run.limits);
                 save_state_in(
                     &mut points,
                     &temp_dir,
                     path,
-                    &initial_state,
+                    &store.share_state(),
                     policy.as_ref(),
                     &lease,
                 )?;
@@ -1730,12 +1745,11 @@ impl LogStore {
         if !self.store.adopt(run)? {
             return Ok(());
         }
-        let state = self.store.snapshot().map_err(OpenError::Read)?;
         save_state_in(
             &mut self.points,
             &self.temp_dir,
             &self.path,
-            &state,
+            &self.store.share_state(),
             self.policy.as_ref(),
             &self.lease,
         )?;
@@ -1743,12 +1757,12 @@ impl LogStore {
             &mut self.points,
             &self.temp_dir,
             &self.wal_path,
-            state.ledger.incarnation(),
-            state.revision,
+            self.store.ledger.incarnation(),
+            self.store.revision,
         )?;
         self.wal_len = WAL_HEADER_LEN;
         self.wal_alloc_len = WAL_HEADER_LEN;
-        self.wal_base_rev = state.revision;
+        self.wal_base_rev = self.store.revision;
         Ok(())
     }
 
@@ -2126,15 +2140,14 @@ impl LogStore {
         // not committed and that a failed cut left past the end is cut
         // first, durably, or the rotation is refused.
         self.settle_cut()?;
-        let state = self.store.snapshot().map_err(OpenError::Read)?;
         self.points
             .pass(StorePoint::Sealing)
             .map_err(OpenError::WriterLock)?;
         // A failed seal leaves either header, both valid: the log stays
         // the one appended to.
         seal_segment(&self.wal).map_err(OpenError::WriterLock)?;
-        let next_base = state.revision;
-        let next = match self.create_next_segment(state.ledger.incarnation(), next_base) {
+        let next_base = self.store.revision;
+        let next = match self.create_next_segment(self.store.ledger.incarnation(), next_base) {
             Ok(next) => next,
             Err(NextFailure::NotNamed(error)) => return Err(error),
             Err(NextFailure::Unexplained) => {
@@ -2155,7 +2168,7 @@ impl LogStore {
             sealed_len,
             next_id: next.id,
             checkpoint: Checkpoint::Pending {
-                state: Arc::new(state),
+                state: Arc::new(self.store.share_state()),
                 retry_at: 0,
             },
         });
@@ -2283,13 +2296,13 @@ impl LogStore {
         Install::Installed { synced }
     }
 
-    /// Writes and installs a checkpoint of `state` at `<path>`, on this
-    /// thread.
-    fn write_checkpoint(&mut self, state: &DurableState) -> Result<(), OpenError> {
-        let image = prepare_state_image_in(
+    /// Writes and installs a checkpoint of the current state at `<path>`, on
+    /// this thread.
+    fn write_checkpoint(&mut self) -> Result<(), OpenError> {
+        let image = prepare_image(
             &self.temp_dir,
             &self.path,
-            state,
+            &self.store.share_state(),
             self.policy.as_ref(),
             &self.lease,
         )?;
@@ -2297,51 +2310,40 @@ impl LogStore {
     }
 
     /// Starts the worker that writes the image of `state`. It holds a
-    /// share of the lease until it exits; it renames nothing.
-    fn spawn_image(&self, state: &Arc<DurableState>) -> Result<ImageWorker, OpenError> {
+    /// share of the lease until its image ends; it renames nothing.
+    fn spawn_image(&self, state: &Arc<StateView>) -> Result<ImageWorker, OpenError> {
         let path = self.path.clone();
         let temp_dir = self.temp_dir.clone();
         let policy = self.policy.clone();
         let lease = Arc::clone(&self.lease);
-        let state = Arc::clone(state);
         #[cfg(feature = "log-write-points")]
         let gate = self.image_gate.clone();
         #[cfg(feature = "log-write-points")]
         let teardown = self.teardown_gate.clone();
-        // The result is sent before the thread ends; a panic drops the
-        // sender (declared first, dropped last) with no result.
-        let (result, done) = std::sync::mpsc::channel::<ImageResult>();
         let steps = Progress::default();
-        let done = ImageDone {
-            result: done,
-            steps: steps.clone(),
-        };
-        std::thread::Builder::new()
-            .name("mqttiumd-log-checkpoint".to_owned())
-            .spawn(move || {
-                let result = result;
-                let image = steps.watch(|| {
-                    #[cfg(feature = "log-write-points")]
-                    if let Some(gate) = gate {
-                        gate();
-                    }
-                    prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease)
-                });
-                // The share of the lease ends with the image: the thread's
-                // teardown holds nothing of the store.
-                drop(lease);
-                if let Err(std::sync::mpsc::SendError(Ok(image))) = result.send(image) {
-                    // The store is gone: its image is not installed.
-                    let _ = remove_file(&image.path);
-                }
-                drop(result);
+        let watched = steps.clone();
+        let image = move |state: &StateView| {
+            watched.watch(|| {
                 #[cfg(feature = "log-write-points")]
-                if let Some(teardown) = teardown {
-                    teardown();
+                if let Some(gate) = gate {
+                    gate();
                 }
+                prepare_image(&temp_dir, &path, state, policy.as_ref(), &lease)
             })
-            .map(|worker| (worker, done))
-            .map_err(OpenError::WriterLock)
+        };
+        let after = move |unsent: Option<ImageResult>| {
+            if let Some(Ok(image)) = unsent {
+                // The store is gone: its image is not installed.
+                let _ = remove_file(&image.path);
+            }
+            #[cfg(feature = "log-write-points")]
+            if let Some(teardown) = teardown {
+                teardown();
+            }
+        };
+        let (worker, result) =
+            handover::start(state, image, after).map_err(OpenError::WriterLock)?;
+        Ok((worker, ImageDone { result, steps }))
     }
 
     /// Installs the synced image `tmp` at `<path>`, or removes it.
@@ -2436,7 +2438,7 @@ impl LogStore {
                     // cap, as long as it takes for the explicit checkpoint.
                     // The thread itself is never joined here: it may still
                     // be tearing down after its result was sent.
-                    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+                    use mpsc::{RecvTimeoutError, TryRecvError};
                     let published = match mode {
                         Advance::Background => match done.result.try_recv() {
                             Ok(result) => Some(Ok(result)),
@@ -2479,15 +2481,18 @@ impl LogStore {
                             )))
                         }
                     };
-                    if let Err(error) = installed {
-                        // An attempt writes the whole state: the next one
-                        // waits for as much log again.
-                        rotation.checkpoint = Checkpoint::Pending {
-                            state,
-                            retry_at: self.retry_at(rotation.sealed_len, total),
-                        };
-                        self.checkpoint_failed(&error);
-                        return Err(error);
+                    match installed {
+                        Ok(()) => self.ended_workers.extend(handover::free(state)),
+                        Err(error) => {
+                            // An attempt writes the whole state: the next
+                            // one waits for as much log again.
+                            rotation.checkpoint = Checkpoint::Pending {
+                                state,
+                                retry_at: self.retry_at(rotation.sealed_len, total),
+                            };
+                            self.checkpoint_failed(&error);
+                            return Err(error);
+                        }
                     }
                 }
                 Checkpoint::Installed => {
@@ -2784,8 +2789,7 @@ impl LogStore {
 
     fn repair_steps(&mut self) -> Result<(), OpenError> {
         if self.repair == Some(Repair::Checkpoint) {
-            let state = self.store.snapshot().map_err(OpenError::Read)?;
-            self.write_checkpoint(&state)?;
+            self.write_checkpoint()?;
             // The fresh log claims that checkpoint: it is durable first.
             self.settle_directory()?;
             self.repair = Some(Repair::Log);
@@ -3809,7 +3813,7 @@ struct ReadRotation {
     /// The segment handed over is the descriptor replayed: `.mlog.next` must
     /// name this file before the promotion's rename, and `.mlog` after it.
     next_id: Option<FileId>,
-    state_at_next: Option<Box<DurableState>>,
+    state_at_next: Option<Box<StateView>>,
 }
 
 /// What the logs of a store say after its checkpoint.
@@ -3958,7 +3962,7 @@ fn read_rotation(
         if store.revision != new.base_revision {
             return Err(OpenError::Corrupt);
         }
-        Some(Box::new(store.snapshot().map_err(OpenError::Read)?))
+        Some(Box::new(store.share_state()))
     } else if checkpoint_rev == new.base_revision {
         None
     } else {
@@ -4008,7 +4012,7 @@ fn complete_rotation(
             // An image that cannot be written (no space, a read-only
             // medium) refuses the open: the error names the file that
             // failed (`prepare_state_image_in`).
-            let image = prepare_state_image_in(temp_dir, paths.path, &state, policy, lease)?;
+            let image = prepare_image(temp_dir, paths.path, &state, policy, lease)?;
             let installed = points
                 .pass(StorePoint::RecoveryImageWritten)
                 .map_err(OpenError::WriterLock)
