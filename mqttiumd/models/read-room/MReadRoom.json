@@ -1,0 +1,894 @@
+{
+  "module": "MReadRoom.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "Who reads next when the memory for the stored messages is short: a read takes its bound in bytes before it leaves, the store stops before the row that would pass it and says what that row counts, and those without room wait in one line in the order in which they began to, a session with an empty page at its rank. A content leaves the memory once it is written, one that cannot be written is given up while the first in the line has no room, and a session whose window is full does not wait: so the first in the line reads in the end whoever acknowledges nothing. A client that takes its bytes too slowly keeps one bound and one message, and is closed if, while the line waits, it has not taken what a note names once this note is of age and takes nothing, or no read was under way meanwhile. The report of an answer to a client is told apart from that of a message. With and without a threshold below which no report of a write is asked for, with messages claimed with their admission, messages longer than the part, claims under way in the store, and connections that end during a read.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {
+    "TheLineEmpties": [
+      "MReadRoom-reach-silent-clients.cfg"
+    ],
+    "WhoWaitsReads": [
+      "MReadRoom-reach-a-close-for-a-long-message.cfg"
+    ],
+    "SomebodyReads": [
+      "MReadRoom-reach-a-close-for-a-long-message.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MReadRoom-repaired-line.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "property": "TheLineEmpties",
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies",
+        "Return": "tested in repaired-leave"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-three-sessions.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-window.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-claims.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies",
+        "Return": "tested in repaired-leave"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-claims-window.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "GiveUp": "too few messages behind the window; tested in repaired-window",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies",
+        "Return": "tested in repaired-leave"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-leave.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-every-report.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "property": "TheLineEmpties",
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies",
+        "Return": "tested in repaired-leave"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-every-report-window.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-every-report-leave.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-slow-clients.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "property": "WhoWaitsReads",
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Leave": "tested in repaired-leave",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-restless-clients.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "property": "SomebodyReads",
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "GiveUp": "too few messages behind the window; tested in repaired-window",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-mut-each-first-reader-starts-the-time-again.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "SomebodyReads",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-replies.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "EveryReplyLeaves"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "GiveUp": "too few messages behind the window; tested in repaired-window",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Wait": "?"
+      }
+    },
+    {
+      "config": "MReadRoom-mut-a-reply-is-taken-for-a-message.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReplyLeaves",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-pages-of-three.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-slow-clients-window.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Leave": "tested in repaired-leave",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-released-rows-of-the-table.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      },
+      "fixed_by": "36aae1cf8"
+    },
+    {
+      "config": "MReadRoom-repaired-qos0.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "property": "TheLineEmpties",
+      "disabled_actions": {
+        "Age": "no client is slow; tested in repaired-slow-clients",
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "no client is slow; tested in repaired-slow-clients",
+        "Drop": "tested in repaired-leave",
+        "Leave": "tested in repaired-leave",
+        "Note": "no client is slow; tested in repaired-slow-clients",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-released-qos0.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      },
+      "fixed_by": "010e9cd11"
+    },
+    {
+      "config": "MReadRoom-mut-the-longest-only-alone.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-room-after-the-read.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WithinThePart",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-empty-page-goes-behind.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrderOfArrival",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-empty-page-goes-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrderOfArrival",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-same-bound-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneEmptyPage",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-any-room-is-enough.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WithinThePart",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-claim-passes-the-line.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrderOfArrival",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-a-claim-forgets-the-bound.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneClientKeepsLittle",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-dropped-answer-keeps-the-room.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "RoomIsForARead",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-content-leaves-at-the-acknowledgement.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-waiting-content-stays.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingIsHeldInVain",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-content-behind-a-gap-stays.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-full-window-stays-in-line.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OnlyWhoCanSendWaits",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-opened-window-asks-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsForgotten",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-written-content-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-page-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-end-of-connection-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-only-one-note.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingHoldsTheLine",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-no-bound-for-a-client.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneClientKeepsLittle",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-the-bound-counts-what-cannot-be-sent.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyStopsItself",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-the-bound-forgets-what-waits-for-the-window.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneClientKeepsLittle",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-room-returns-with-the-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WithinThePart",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-an-ended-read-ends-the-next-one.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsForgotten",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-an-ended-read-keeps-its-place.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrderOfArrival",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-a-page-keeps-what-cannot-be-sent.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingIsHeldInVain",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-mut-an-end-keeps-what-cannot-be-sent.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingIsHeldInVain",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-operations.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine"
+      ],
+      "disabled_actions": {
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Receive": "tested in repaired-replies",
+        "Report": "tested in repaired-replies"
+      }
+    },
+    {
+      "config": "MReadRoom-mut-an-operation-keeps-what-cannot-be-sent.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingIsHeldInVain",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MReadRoom-reach-two-empty-pages.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoEmptyPagesWitness"
+    },
+    {
+      "config": "MReadRoom-reach-silent-clients.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSilentClientsWitness"
+    },
+    {
+      "config": "MReadRoom-reach-refusal.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusalWitness"
+    },
+    {
+      "config": "MReadRoom-reach-excess.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoExcessWitness"
+    },
+    {
+      "config": "MReadRoom-reach-gap.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGapWitness"
+    },
+    {
+      "config": "MReadRoom-reach-late-answer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLateAnswerWitness"
+    },
+    {
+      "config": "MReadRoom-reach-qos0-with-a-full-window.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoQos0WithAFullWindowWitness"
+    },
+    {
+      "config": "MReadRoom-reach-a-report-among-messages.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReportAmongMessagesWitness"
+    },
+    {
+      "config": "MReadRoom-reach-a-close-for-a-long-message.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCloseForALongMessageWitness"
+    }
+  ]
+}

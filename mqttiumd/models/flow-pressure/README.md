@@ -331,13 +331,15 @@ places and an output queue of two frames; one control frame may enter the
 queue of the slow one. An emitted frame holds its place of the window
 after the wire write, until its receipt is applied.
 
-The product: `QOS0_WINDOW` = 224 frames in flight per connection,
-`QOS0_PARKED` = 1,024 deliveries waiting per connection, within half of
-the volatile queue and of its payload limit for all connections together
-(`VolatileQueue::may_park`), and `OUTPUT_SLOTS` = 256 places in the output
-queue, of which `QOS0_OUTPUT_RESERVE` = 32 are left to other frames (a
+The product: `QOS0_WINDOW` = 224 frames in flight per connection, or
+`QOS0_BYTES` = 256 KiB of them if that comes first, `QOS0_PARKED` = 1,024
+deliveries waiting per connection, and `OUTPUT_SLOTS` = 256 places in the
+output queue, of which `QOS0_OUTPUT_RESERVE` = 32 are left to other frames (a
 compile-time assertion of `net.rs`). The finite inputs stay within the
-process-wide limits, which are not modelled.
+process-wide limits, which are not modelled: past them, what waits at the
+connections that hold the most is dropped, the oldest first
+(`VolatileQueue::give_way`). That too is taken from the front of a lane, and
+leaves a gap.
 
 Abstracted away: the pending queue shared by all connections (`Arrive` is
 the continuation taking its oldest delivery), the round-robin among ready
@@ -355,7 +357,7 @@ ever.
 | `FastCompletes` | Under weak fairness of the fast lane, its socket and its receipts, the fast subscriber is sent everything. | `mut-stall` (`WaitForSlow`: nothing is taken for the fast lane while the slow window is full). |
 
 `reach-isolation` exhibits the fast lane drained while the slow one holds
-its full parking budget and has dropped a newer arrival.
+its full parking budget and has dropped the oldest of those that waited.
 
 In the unmutated model the test `Len(parked[p]) = 0` of `Arrive` never
 decides: a lane with a waiting delivery and room is served first, so
@@ -409,7 +411,7 @@ neighbour admitted. No test drives the neighbour's PUBREL of `reach-peer`.
 gives one owner a burst for two connections, completes one write of the
 first and checks that one frame follows, for that connection, the next in
 order, while the second holds its window; then every write in turn.
-`product_qos0_past_what_a_connection_keeps_waiting_the_newest_is_dropped`
+`product_qos0_past_what_a_connection_keeps_waiting_the_oldest_is_dropped`
 fills the parking budget and checks which deliveries are dropped.
 `a_qos0_burst_waits_for_the_output_of_its_subscriber_and_keeps_its_order`
 holds the output of a subscriber of the runtime, releases it and checks
@@ -438,7 +440,7 @@ the order received.
 | `Publish` | `MSessionQuota` | `Owner::plan_admission`: the QoS 2 slots of `slots_by_session`, `OwnerConfig::session_qos2_exchanges`, `CloseReason::CapacityExceeded` or a `NeedCapacity` | `a_session_holds_a_bounded_number_of_exchanges_across_its_connections`, `stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication` |
 | `CommitAdmission`, `CommitRelease` | `MSessionQuota` | The result of the store applied to the slot: `SlotState::AwaitPubrel` (or a held answer); the slot removed at the end of a release | `a_session_holds_a_bounded_number_of_exchanges_across_its_connections` |
 | `Rel`, `Reconnect` | `MSessionQuota` | A PUBREL of the current connection for an exchange of an earlier one; a CONNECT that resumes the session | `a_session_holds_a_bounded_number_of_exchanges_across_its_connections`, `stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication` |
-| `Arrive` | `MQos0Window` | `Owner::plan_qos0_continue` on the oldest pending delivery: `VolatileQueue::promote_front_to_inflight`, `VolatileQueue::park_front_pending` within `VolatileQueue::may_park`, or `VolatileQueue::drop_front_pending` | `product_qos0_burst_is_paced_by_the_window_and_resumes_in_order`, `product_qos0_past_what_a_connection_keeps_waiting_the_newest_is_dropped` |
+| `Arrive` | `MQos0Window` | `Owner::plan_qos0_continue` on the oldest pending delivery: `VolatileQueue::promote_front_to_inflight`, `VolatileQueue::park_front_pending`, with `VolatileQueue::drop_oldest` past the budget, or `VolatileQueue::drop_front_pending` | `product_qos0_burst_is_paced_by_the_window_and_resumes_in_order`, `product_qos0_past_what_a_connection_keeps_waiting_the_oldest_is_dropped` |
 | `Serve` | `MQos0Window` | `Owner::plan_qos0_continue` on `VolatileQueue::front_ready`, applied by `VolatileQueue::serve_ready` | `product_qos0_burst_is_paced_by_the_window_and_resumes_in_order` |
 | `Control` | `MQos0Window` | `ConnCore::try_send_outgoing` for a frame that is not a volatile QoS 0 publication; the room is `QOS0_OUTPUT_RESERVE` | No deterministic replay: no test fills the window and then sends a control frame; the room is a compile-time assertion |
 | `Write` | `MQos0Window` | The socket task takes the queue in order (`ConnCore::pop_outgoing_batch`) | `a_qos0_burst_waits_for_the_output_of_its_subscriber_and_keeps_its_order` |

@@ -40,7 +40,7 @@
     },
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-      "test": "a_full_closed_lane_drops_the_newest_and_opens_in_order"
+      "test": "a_full_closed_lane_drops_the_oldest_and_opens_in_order"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
@@ -370,7 +370,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-          "test": "a_full_closed_lane_drops_the_newest_and_opens_in_order"
+          "test": "a_full_closed_lane_drops_the_oldest_and_opens_in_order"
         }
       ]
     },
@@ -429,7 +429,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-          "test": "a_full_closed_lane_drops_the_newest_and_opens_in_order"
+          "test": "a_full_closed_lane_drops_the_oldest_and_opens_in_order"
         }
       ]
     },

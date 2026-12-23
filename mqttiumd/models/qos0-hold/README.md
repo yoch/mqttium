@@ -34,8 +34,8 @@ QoS 1 or 2 and sent at QoS 0 is outside the rule.
   them to open. Each would wait for the other
   (`mut-row-waits-for-the-lane`).
 - No message has a key of its own, and no row enters the lane. A message that
-  finds the lane full is dropped, and the lane stays closed
-  (`mut-full-lane-ends-the-hold`).
+  finds the lane full takes the place of the oldest one, which is dropped, and
+  the lane stays closed (`mut-full-lane-ends-the-hold`).
 
 While a SUBSCRIBE waits for the store, the owner takes no PUBLISH and attaches
 no session (`State::control_pending`): that is why its commit is early enough
@@ -51,8 +51,8 @@ committed. `comparison-subscribe-passes-the-lane` has the trace:
 2. "b" arrives, then "d" with RETAIN, on the same topic: both go to the lane;
 3. a second SUBSCRIBE commits a copy of "d";
 4. both copies are sent, then the lane opens: the client gets "d", then "b",
-   then "d" again. If the lane was full, the last "d" was dropped, and the
-   client is left with "b", the older value.
+   then "d" again. A full lane drops its oldest message, so "b" would go before
+   the last "d": the client is left with "d", the last value.
 
 `InOrder` states this exception and no other: the message that leaves late is a
 live one, and what passed it is a copy of a SUBSCRIBE that committed before it
@@ -220,21 +220,21 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 
 | Model action | Code | Replay |
 | - | - | - |
-| `ReceiveLive` | A message published at QoS 0 for a connected session (`Owner::plan_qos0_packet`): sent at once, put in the lane (`VolatileQueue`), or dropped. | `a_qos0_message_does_not_pass_an_earlier_one_with_retain`, `stored_and_live_qos0_messages_keep_one_order` |
+| `ReceiveLive` | A message published at QoS 0 for a connected session (`Owner::plan_qos0_packet`): sent at once, or put in the lane (`VolatileQueue`), which drops its oldest message when it is full. | `a_qos0_message_does_not_pass_an_earlier_one_with_retain`, `stored_and_live_qos0_messages_keep_one_order` |
 | `ReceiveStored` | A message with RETAIN that is a row for this absent session (`Owner::plan_admission`), or a SUBSCRIBE that commits a copy or opens a replay stream. | `a_retained_qos0_message_is_stored_for_the_absent_sessions_only`, `a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe` |
 | `Commit` | The store commits a command, or opens a replay stream; in `MQos0Hold`, the owner learns it, raises the key, and asks the question of the attach again. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session`, `a_row_said_after_the_reads_keeps_the_lane_closed`, `a_message_stored_at_qos1_closes_no_lane` |
 | `Refuse` | The store refuses a command, or commits it without a row for this session. | `a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command` |
 | `Fence` | A command stays without an answer and is fenced (`Effect::ResolveAndFence`); in `MShardQos0Hold`, issued again in the same step. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
 | `Reissue` | The fenced command is issued again, behind what was given since. | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
 | `Page` | The replay page of a stream commits its copy, or ends the stream without one. | `a_long_replay_comes_whole_before_the_live_messages`, `live_qos0_waits_for_the_copies` |
-| `Remove` | A row expires, is purged, or goes with its subscription. | `a_full_closed_lane_drops_the_newest_and_opens_in_order` |
+| `Remove` | A row expires, is purged, or goes with its subscription. | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |
 | `BeginRead` | A read of the rows starts, nothing being left to send and the Receive Maximum having room (`Owner::plan_work`). | `a_page_that_brings_the_row_opens_the_lane` |
 | `EndRead` | A work page is applied (`Connections::complete_page`). | `a_read_begun_before_the_row_opens_no_lane`, `a_page_that_brings_the_row_opens_the_lane` |
 | `Consume` | A row at QoS 0 is consumed in the store (`Recipe::ConsumeDelivery`). | `a_page_that_brings_the_row_opens_the_lane` |
 | `SendRow0` | The answer of the consumption: the row is sent (`Owner::plan_qos0_consumed`). | `a_page_that_brings_the_row_opens_the_lane` |
 | `SendRow1` | A row at QoS 1 is sent (`Owner::plan_delivery_emit`). | `a_message_stored_at_qos1_closes_no_lane` |
 | `Acknowledge` | The PUBACK of a row sent at QoS 1. | `a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window` |
-| `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_full_closed_lane_drops_the_newest_and_opens_in_order` |
+| `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |
 | `ExpireInLane` | A message of the lane expires. | `message_expiry_volatile_qos0_drops_expired_work_without_durable_identity_or_mqtt_credit` |
 | `Cut` | The connection ends and its lane with it; the rows not consumed stay stored, and the key stays. | `a_connection_that_ends_drops_what_waits_in_its_closed_lane` |
 | `Restart` | The process ends; recovery gives the rows and the key of the session. | `a_qos0_message_does_not_pass_the_one_stored_before_a_restart` |
@@ -248,5 +248,5 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `Take` | `MShardQos0Hold`: the shard takes the next message of the queue (`DeliveryShardWorker::handle_coord_message`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `StepLive` | `MShardQos0Hold`: the shard steps a live message it received (`DeliveryShardWorker::drain_pending_qos0`, `Owner::step_shard_qos0`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `SendRow` | `MShardQos0Hold`: a row is consumed and sent. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `EndHold` | `MShardQos0Hold`: the hold ends (`Owner::plan_work`). | `a_full_closed_lane_drops_the_newest_and_opens_in_order` |
+| `EndHold` | `MShardQos0Hold`: the hold ends (`Owner::plan_work`). | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |
 | `Done` | Nothing is left to do | every configuration |

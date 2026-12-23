@@ -9,7 +9,8 @@
 (*      VolatileQueue::serve_ready)                                        *)
 (*   else the oldest pending delivery           Arrive                     *)
 (*     its lane has deliveries waiting, or        park behind them, or     *)
-(*     its window is full                         drop it past the budget  *)
+(*     its window is full                         the oldest of them is    *)
+(*                                                lost past the budget     *)
 (*     otherwise                                  emit it                  *)
 (*   the write of a frame is reported           ApplyWritten               *)
 (*     (VolatileQueue::remove_inflight)                                    *)
@@ -53,8 +54,9 @@ Arrive(p) ==
        ELSE IF Len(parked[p]) < ParkSlots THEN
            /\ parked' = [parked EXCEPT ![p] = Append(@, next[p])]
            /\ UNCHANGED <<outgoing, dropped>>
-       ELSE /\ dropped' = [dropped EXCEPT ![p] = @ \cup {next[p]}]
-            /\ UNCHANGED <<outgoing, parked>>
+       ELSE /\ dropped' = [dropped EXCEPT ![p] = @ \cup {Head(parked[p])}]
+            /\ parked' = [parked EXCEPT ![p] = Append(Tail(@), next[p])]
+            /\ UNCHANGED outgoing
     /\ UNCHANGED <<receipts, sent, controlAdmitted>>
 Serve(p) ==
     /\ Len(parked[p]) > 0 /\ Room(p)
