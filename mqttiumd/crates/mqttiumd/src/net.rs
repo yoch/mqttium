@@ -1801,9 +1801,27 @@ impl ConnCore {
     #[inline]
     fn send_bytes(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
         let count = self.write_socket(head, tail)?;
+        self.count_sent(count);
+        Ok(count)
+    }
+
+    /// `send_bytes` of bytes that others follow at once: the system may keep
+    /// them for the same segment (`MSG_MORE`).
+    fn send_first(&self, head: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(result) = self.test_write(head) {
+            return result.inspect(|count| self.count_sent(*count));
+        }
+        let count = socket2::SockRef::from(&self.stream)
+            .send_with_flags(head, nix::libc::MSG_MORE | nix::libc::MSG_NOSIGNAL)?;
+        self.count_sent(count);
+        Ok(count)
+    }
+
+    #[inline]
+    fn count_sent(&self, count: usize) {
         let sent = self.sent.load(Ordering::Relaxed);
         self.sent.store(sent + count as u64, Ordering::Relaxed);
-        Ok(count)
     }
 
     /// One socket write of `head`, then `tail`.
