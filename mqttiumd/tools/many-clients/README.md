@@ -55,6 +55,6 @@ Beside each of these, `probe --until-eof` says what the other clients feel.
 The time of a client counts from when it was due by `--rate`. At most 256 are
 between their connection and their last SUBACK (`--in-progress`): behind a
 broker slower than the rate, a client also waits for its turn in the tool.
-
-TCP without TLS. A refused CONNECT is not tried again. On a busy machine a run
-is not `valid`. 100,000 clients need as many descriptors on each side.
+TCP without TLS, and no client has a Will. A refused CONNECT is not tried
+again. On a busy machine a run is not `valid`. 100,000 clients need as many
+descriptors on each side.
