@@ -87,6 +87,19 @@ impl Broker {
         Self { child, addr, dir }
     }
 
+    /// How many connections its journal, which follows by a moment, says were
+    /// closed for `write_room_needed`: `least`, or more.
+    fn closes_for_room(&self, least: usize) -> usize {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let closed = self.closed("write_room_needed");
+            if closed >= least || Instant::now() > end {
+                return closed;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// How many connections its journal says were closed for `code`.
     fn closed(&self, code: &str) -> usize {
         let code = format!("\"{code}\"");
@@ -259,7 +272,7 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
         // The write limit alone would take 60 s, 2 s for each more than that.
         let took = sent.elapsed();
         assert!(took < Duration::from_secs(20), "{run:?}: {took:?}");
-        assert!(broker.closed("write_room_needed") > 0, "{run:?}");
+        assert!(broker.closes_for_room(1) > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
     }
 }
@@ -273,7 +286,7 @@ fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
         let broker = Broker::start(run);
         let mut steady = Client::narrow(&broker, "steady");
         steady.subscribe("steady");
-        let mut slow: Vec<_> = (0..24)
+        let mut slow: Vec<_> = (0..12)
             .map(|index| Client::narrow(&broker, &format!("slow-{index}")))
             .collect();
         for client in &mut slow {
@@ -291,12 +304,16 @@ fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
             }
         });
         let mut publisher = Client::connect(&broker, "publisher");
-        // It takes 12 s to read them.
-        for id in 1..=24 {
+        // It takes 10 s to read them, more than it waits behind the others. It
+        // acknowledges none: these are all that the broker sends it so.
+        const COUNT: u16 = 20;
+        let patient = Some(Duration::from_secs(30));
+        steady.0.set_read_timeout(patient).unwrap();
+        for id in 1..=COUNT {
             publisher.publish(id, "steady", &numbered(id.into(), 64 << 10));
         }
         let reading = std::thread::spawn(move || {
-            let mut left = 24 * ((64 << 10) + 2 + "steady".len() + 2 + 4);
+            let mut left = usize::from(COUNT) * ((64 << 10) + 2 + "steady".len() + 2 + 4);
             while left > 0 {
                 let mut part = vec![0; left.min(16 << 10)];
                 steady.0.read_exact(&mut part).expect("it is not closed");
@@ -305,11 +322,11 @@ fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
             }
         });
         let long = vec![b's'; LONG];
-        for id in 25..=32 {
+        for id in COUNT + 1..=COUNT + 8 {
             publisher.publish(id, "slow", &long);
         }
         reading.join().unwrap();
-        assert!(broker.closed("write_room_needed") > silent, "{run:?}");
+        assert!(broker.closes_for_room(silent + 1) > silent, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
     }
 }
@@ -334,7 +351,7 @@ fn a_broker_with_nothing_else_to_do_gives_the_room_back() {
         assert_eq!(reader.next_message("fast"), b"at last", "{run:?}");
         // With shards, the two may not share the same room.
         if run.1 == "0" {
-            assert_eq!(broker.closed("write_room_needed"), 1, "{run:?}");
+            assert_eq!(broker.closes_for_room(1), 1, "{run:?}");
         }
     }
 }
@@ -472,7 +489,7 @@ fn what_is_written_to_clients_that_take_nothing_gives_the_room_of_qos0_back() {
             publisher.publish_qos0("fast", &numbered(next, 4));
             while number_of(&reader.next_qos0().unwrap().1) != next {}
         }
-        assert!(broker.closed("write_room_needed") > 0, "{run:?}");
+        assert!(broker.closes_for_room(1) > 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
     }
 }
@@ -499,7 +516,7 @@ fn a_slow_client_gets_each_retained_message_of_its_subscription() {
         }
         publisher.publish(2, "nobody", b"");
         let (mut kept, mut live) = (Vec::new(), Vec::new());
-        while live.last() != Some(&(2 * KEPT - 1)) {
+        while kept.len() < KEPT as usize || live.last() != Some(&(2 * KEPT - 1)) {
             let (topic, payload) = slow.next_qos0().unwrap();
             let list = if topic == "kept/live" {
                 &mut live

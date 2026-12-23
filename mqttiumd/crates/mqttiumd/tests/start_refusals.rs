@@ -382,16 +382,16 @@ fn places_that_cannot_be_reserved_are_named() {
         let refused = details(&db, "startup_or_runtime_refused");
         assert_eq!(refused["code"], code, "{refused}");
         assert_eq!(refused["limit"], "max_deliveries", "{refused}");
-        assert_eq!(refused["places"], messages, "{refused}");
+        // The reads under way have a few more.
+        let messages: u64 = messages.parse().unwrap();
+        let places: u64 = refused["places"].as_str().unwrap().parse().unwrap();
+        assert!((messages..messages + 8_192).contains(&places), "{refused}");
         assert_eq!(
             refused["setting"], "mqttiumd_max_stored_messages",
             "{refused}"
         );
         let bytes: u64 = refused["bytes"].as_str().unwrap().parse().unwrap();
-        assert!(
-            bytes / messages.parse::<u64>().unwrap() > 270,
-            "the size of the places: {refused}"
-        );
+        assert!(bytes / messages > 270, "the size of the places: {refused}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

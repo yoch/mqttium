@@ -116,6 +116,9 @@ impl Progress {
     }
 }
 
+/// Why a connection ended whose room others needed (`end_for_room`).
+const ROOM_NEEDED: &str = "write_room_needed";
+
 /// How far the output of a connection has gone (`Connection::output_progress`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputProgress {
@@ -1198,6 +1201,9 @@ pub(super) struct ConnCore {
     /// yet (`reactor::Driven::input_closed`): the connection is going to
     /// close. Only the transport's task writes and reads it.
     input_closed: AtomicBool,
+    /// The connection ends for the room it holds (`end_for_room`), whoever
+    /// records its end first.
+    room_needed: AtomicBool,
     // Slots held by the coordinator until it consumes or returns the batch.
     incoming_borrowed: AtomicU8,
     written_pending: AtomicBool,
@@ -1713,7 +1719,8 @@ impl ConnCore {
     /// `Connection::end_for_room`.
     fn end_for_room(&self, queued: u64) {
         if self.published_seq.load(Ordering::SeqCst) < queued {
-            self.stop("write_room_needed");
+            self.room_needed.store(true, Ordering::Release);
+            self.stop(ROOM_NEEDED);
             self.link.notify();
         }
     }
@@ -1809,6 +1816,7 @@ impl ConnCore {
             in_pending: AtomicBool::new(false),
             input_ended: AtomicBool::new(false),
             input_closed: AtomicBool::new(false),
+            room_needed: AtomicBool::new(false),
             incoming_borrowed: AtomicU8::new(0),
             written_pending: AtomicBool::new(false),
             progress_pending: AtomicBool::new(false),
@@ -1988,14 +1996,25 @@ impl ConnCore {
         }
     }
 
+    /// The end that `code` tells, seen now. The task sees that it is cancelled
+    /// before the one who cancels it for its room records why.
+    fn ended(&self, code: &'static str) -> Terminal {
+        let code = if self.room_needed.load(Ordering::Acquire) {
+            ROOM_NEEDED
+        } else {
+            code
+        };
+        Terminal {
+            code,
+            observed_ns: crate::events::monotonic_ns(),
+        }
+    }
+
     /// With `model-trace`, `record_traced`.
     #[cfg(not(feature = "model-trace"))]
     fn record(&self, code: &'static str) {
         if let Ok(mut state) = self.to_core.lock() {
-            state.terminal.get_or_insert_with(|| Terminal {
-                code,
-                observed_ns: crate::events::monotonic_ns(),
-            });
+            state.terminal.get_or_insert_with(|| self.ended(code));
         }
         self.mark_active();
     }
@@ -2006,10 +2025,7 @@ impl ConnCore {
     fn record_traced(&self, code: &'static str, trace: impl FnOnce(bool, &mut u64)) {
         if let Ok(mut state) = self.to_core.lock() {
             let inserted = state.terminal.is_none();
-            state.terminal.get_or_insert_with(|| Terminal {
-                code,
-                observed_ns: crate::events::monotonic_ns(),
-            });
+            state.terminal.get_or_insert_with(|| self.ended(code));
             trace(inserted, &mut state.sections);
         }
         self.mark_active();
@@ -9709,6 +9725,22 @@ mod tests {
             ] if *first == correlation(1) && *second == correlation(2) && *third == correlation(3)),
             "{written:?}"
         );
+    }
+
+    /// The task of a connection that ends for its room can see that it is
+    /// cancelled, and record its end, before the reason is written: the end
+    /// tells the reason all the same.
+    #[test]
+    fn a_task_cancelled_for_the_room_tells_why() {
+        let (connection, _peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let core = &connection.core;
+        core.room_needed.store(true, Ordering::Release);
+        core.cancelled.store(true, Ordering::Release);
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        assert_eq!(code, "cancelled");
+        Box::new(task).finish(code);
+        assert_eq!(connection.terminal_reason(), Some("write_room_needed"));
     }
 
     /// A client that reads nothing and ends its input is closed at the short
