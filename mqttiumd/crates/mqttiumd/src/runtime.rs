@@ -1624,6 +1624,12 @@ impl Outputs for PeerTable {
         Some(peer.io.output_progress())
     }
 
+    fn try_again(&self, connection: ConnectionKey) {
+        if let Some(peer) = self.get(&connection.generation) {
+            peer.io.try_output();
+        }
+    }
+
     fn end(&self, connection: ConnectionKey, queued: u64) {
         if let Some(peer) = self.get(&connection.generation) {
             peer.io.end_for_room(queued);

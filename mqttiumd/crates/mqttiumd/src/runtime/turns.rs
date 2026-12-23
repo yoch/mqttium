@@ -95,7 +95,8 @@ pub(crate) struct ReadLine {
     reading: BTreeMap<SessionId, Reading>,
     /// The bytes that the first did not find, on its connection of then.
     refused: Option<(Option<ConnectionGeneration>, u64)>,
-    /// Since when some wait and none of their reads was asked for.
+    /// Since when the first waits for room, whoever it is, and no read was
+    /// asked for nor came.
     unserved: Option<Instant>,
 }
 
@@ -189,12 +190,12 @@ impl ReadLine {
         if self.is_first(session) {
             self.refused = None;
         }
-        self.unserved.get_or_insert_with(crate::mono::now);
     }
 
     /// The first, on its `connection`, found no room for `bytes`.
     pub(crate) fn refused(&mut self, connection: Option<ConnectionGeneration>, bytes: u64) {
         self.refused = Some((connection, bytes));
+        self.unserved.get_or_insert_with(crate::mono::now);
     }
 
     /// Whether the first waits for room.
@@ -208,10 +209,11 @@ impl ReadLine {
         self.refused.map(|(_, bytes)| bytes)
     }
 
-    /// Since when some wait and none of their reads was asked for: one that
-    /// leaves changes nothing for those behind it.
-    pub(crate) fn unserved(&self) -> Option<Instant> {
-        self.unserved
+    /// Since when the first waits for room: one that leaves changes nothing
+    /// for those behind it. None while a read that `holds_room` is under way,
+    /// however long the store takes.
+    pub(crate) fn unserved(&self, holds_room: bool) -> Option<Instant> {
+        self.unserved.filter(|_| !holds_room)
     }
 
     /// The `read` of `session` is asked for on its `connection`.
@@ -227,7 +229,7 @@ impl ReadLine {
             .or_else(|| self.kept(session, connection))
             .unwrap_or_else(|| self.waiting.take_place());
         self.refused = None;
-        self.unserved = (!self.waiting.is_empty()).then(crate::mono::now);
+        self.unserved = None;
         self.reading.insert(
             session,
             Reading {
@@ -241,6 +243,9 @@ impl ReadLine {
     /// The page of the `read` of `session` came, `again` if it is to be read
     /// again for want of bytes: its place is kept then.
     pub(crate) fn end(&mut self, session: SessionId, read: EffectId, again: bool) {
+        if let Some(since) = &mut self.unserved {
+            *since = crate::mono::now();
+        }
         if !again
             && self
                 .reading

@@ -2010,6 +2010,14 @@ impl Outputs for SegmentedMap<SessionId, ShardSession> {
         (session.generation == connection.generation).then(|| session.outgoing.output_progress())
     }
 
+    fn try_again(&self, connection: ConnectionKey) {
+        if let Some(session) = self.get(&connection.session)
+            && session.generation == connection.generation
+        {
+            session.outgoing.try_output();
+        }
+    }
+
     fn end(&self, connection: ConnectionKey, queued: u64) {
         if let Some(session) = self.get(&connection.session)
             && session.generation == connection.generation

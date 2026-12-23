@@ -5118,6 +5118,12 @@ impl Owner {
         })
     }
 
+    /// Whether a read under way holds room: it comes back with its page.
+    #[must_use]
+    pub fn reads_hold_room(&self) -> bool {
+        self.pubsub.connections.taken_by_reads().1 > 0
+    }
+
     /// The connections that hold room of the stored messages and have
     /// something to write. O(rows).
     #[must_use]

@@ -1050,6 +1050,11 @@ impl OutgoingHandle {
         self.core.output_progress()
     }
 
+    /// `Connection::try_output`.
+    pub(crate) fn try_output(&self) {
+        self.core.link.notify();
+    }
+
     /// `Connection::end_for_room`.
     pub(crate) fn end_for_room(&self, queued: u64) {
         self.core.end_for_room(queued);
@@ -4665,6 +4670,12 @@ impl Connection {
     /// has not left.
     pub(crate) fn output_progress(&self) -> OutputProgress {
         self.core.output_progress()
+    }
+
+    /// The task tries the write that waits once more, whether the system says
+    /// that the socket takes bytes again or not.
+    pub(crate) fn try_output(&self) {
+        self.core.link.notify();
     }
 
     /// Ends the connection at once (`write_room_needed`) if one of its first
@@ -9477,6 +9488,24 @@ mod tests {
             assert_eq!(connection.terminal_reason(), Some(code));
             assert!(connection.is_finished());
         }
+    }
+
+    /// A write that waits is tried again when it is asked, without a word from
+    /// the system: the socket had room all along.
+    #[test]
+    fn a_write_that_waits_is_tried_again_when_asked() {
+        let (server, mut peer) = socket_pair();
+        let connection = spawn_with_clock(server, Arc::new(SystemClock::new().unwrap())).unwrap();
+        // The socket's first writable edge is taken before the test.
+        thread::sleep(Duration::from_millis(50));
+        connection.script_writes(&[ScriptedWrite::WouldBlock]);
+        (connection.try_send_outgoing(tracked(1, &[0xd0, 0]))).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(connection.output_progress().taken, 0);
+        connection.try_output();
+        let mut received = [0; 2];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(received, [0xd0, 0]);
     }
 
     /// The progress of an output counts the frames queued, those that left

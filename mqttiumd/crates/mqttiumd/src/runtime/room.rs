@@ -1,6 +1,7 @@
 //! The room of the outgoing messages comes back as the clients take what
 //! they are given. While some is missing, a note says who holds it and how
-//! far each had got: those that hardly advance after it are closed.
+//! far each had got. Those that hardly advance after it are asked to try once
+//! more, then closed.
 
 use super::turns::ReadLine;
 use crate::net::OutputProgress;
@@ -12,6 +13,9 @@ use std::time::{Duration, Instant};
 /// How long the clients have to give room back.
 pub(crate) const ROOM_WAIT: Duration = Duration::from_secs(2);
 
+/// How long a connection that was asked to try its write again has for it.
+const TRY_WAIT: Duration = Duration::from_millis(100);
+
 /// A client that takes less in that time is silent: it is not even a segment.
 const SILENT_BYTES: u64 = 1024;
 
@@ -19,6 +23,10 @@ const SILENT_BYTES: u64 = 1024;
 pub(crate) trait Outputs {
     /// How far `connection` has got. None if it is gone.
     fn progress(&self, connection: ConnectionKey) -> Option<OutputProgress>;
+    /// `connection` tries its write again. The system says that a socket takes
+    /// bytes again only once a third of its buffer has left: a client that
+    /// reads can be seen for seconds without one taken.
+    fn try_again(&self, connection: ConnectionKey);
     /// `connection` ends, unless its first `queued` frames have left.
     fn end(&self, connection: ConnectionKey, queued: u64);
 }
@@ -74,7 +82,8 @@ impl RoomWatch {
             return;
         }
         let next = owner.page_lack(bytes).map(|missing| {
-            let everyone = (line.unserved()).is_some_and(|since| now >= since + ROOM_WAIT);
+            let unserved = line.unserved(owner.reads_hold_room());
+            let everyone = unserved.is_some_and(|since| now >= since + ROOM_WAIT);
             let holders = || owner.page_holders();
             (self.pages).look(now, missing, everyone, holders, outputs)
         });
@@ -86,7 +95,10 @@ impl RoomWatch {
 /// got.
 #[derive(Debug, Default)]
 struct RoomNote {
-    taken: Option<Instant>,
+    /// When it can serve.
+    serves: Option<Instant>,
+    /// Whether those that hardly advanced were asked to try again.
+    asked: bool,
     held: BTreeMap<ConnectionGeneration, Noted>,
 }
 
@@ -98,9 +110,9 @@ struct Noted {
 }
 
 impl RoomNote {
-    /// Room is `missing`. A note that is old enough serves until those it
-    /// names cannot give it, then another is taken. Returns when to look
-    /// again.
+    /// Room is `missing`. A note that is old enough serves, once the silent
+    /// ones had one more try, until those it names cannot give the room; then
+    /// another is taken. Returns when to look again.
     fn look(
         &mut self,
         now: Instant,
@@ -109,7 +121,7 @@ impl RoomNote {
         holders: impl FnOnce() -> Vec<Holder>,
         outputs: &impl Outputs,
     ) -> Instant {
-        if let Some(serves) = self.taken.map(|taken| taken + ROOM_WAIT)
+        if let Some(serves) = self.serves
             && now < serves
         {
             return serves;
@@ -117,8 +129,20 @@ impl RoomNote {
         let holders: Vec<_> = (holders().into_iter())
             .filter_map(|holder| Some((holder, outputs.progress(holder.connection)?)))
             .collect();
-        if !self.close(missing, everyone, &holders, outputs) {
-            self.taken = Some(now);
+        let late = self.late(&holders);
+        if !std::mem::replace(&mut self.asked, true) {
+            let mut silent = (late.iter())
+                .filter(|(advanced, _)| advanced.is_some_and(|bytes| bytes < SILENT_BYTES))
+                .peekable();
+            if silent.peek().is_some() {
+                silent.for_each(|(_, holder)| outputs.try_again(holder.connection));
+                self.serves = Some(now + TRY_WAIT);
+                return now + TRY_WAIT;
+            }
+        }
+        if !self.close(missing, everyone, late, outputs) {
+            self.serves = Some(now + ROOM_WAIT);
+            self.asked = false;
             self.held = (holders.iter())
                 .filter(|(_, output)| output.written < output.queued)
                 .map(|&(holder, output)| {
@@ -130,17 +154,10 @@ impl RoomNote {
         now + ROOM_WAIT
     }
 
-    /// Closes those of the note that have not written yet all they had then,
-    /// the least advanced since first, until they make the room that is
-    /// `missing`: the silent ones, or `everyone`. One closed before and not
-    /// gone yet counts. Returns whether they make it.
-    fn close(
-        &mut self,
-        mut missing: Room,
-        everyone: bool,
-        holders: &[(Holder, OutputProgress)],
-        outputs: &impl Outputs,
-    ) -> bool {
+    /// Those of the note that have not written yet all they had then, and the
+    /// bytes each has taken since, the least first: none for one that was
+    /// closed and is not gone yet.
+    fn late<'a>(&self, holders: &'a [(Holder, OutputProgress)]) -> Vec<(Option<u64>, &'a Holder)> {
         let mut late: Vec<_> = (holders.iter())
             .filter_map(|(holder, output)| {
                 let noted = self.held.get(&holder.connection.generation)?;
@@ -150,6 +167,19 @@ impl RoomNote {
             })
             .collect();
         late.sort_by_key(|(advanced, _)| *advanced);
+        late
+    }
+
+    /// Closes the first ones of `late` until they make the room that is
+    /// `missing`: the silent ones, or `everyone`. One closed before counts.
+    /// Returns whether they make it.
+    fn close(
+        &mut self,
+        mut missing: Room,
+        everyone: bool,
+        late: Vec<(Option<u64>, &Holder)>,
+        outputs: &impl Outputs,
+    ) -> bool {
         for (advanced, holder) in late {
             if let Some(advanced) = advanced {
                 if advanced >= SILENT_BYTES && !everyone {
@@ -180,6 +210,9 @@ mod tests {
     #[derive(Default)]
     struct Clients {
         held: RefCell<BTreeMap<u64, (u64, OutputProgress)>>,
+        /// The bytes a client takes if it is asked to try again.
+        pending: RefCell<BTreeMap<u64, u64>>,
+        tried: RefCell<Vec<u64>>,
         ended: RefCell<Vec<u64>>,
         /// Whether one that is closed is gone at once.
         gone: Cell<bool>,
@@ -236,6 +269,13 @@ mod tests {
                 .map(|(_, output)| *output)
         }
 
+        fn try_again(&self, connection: ConnectionKey) {
+            let client = connection.session.get();
+            self.tried.borrow_mut().push(client);
+            let bytes = self.pending.borrow_mut().remove(&client);
+            self.takes(client, bytes.unwrap_or(0));
+        }
+
         fn end(&self, connection: ConnectionKey, queued: u64) {
             let client = connection.session.get();
             let output = self.held.borrow()[&client].1;
@@ -270,9 +310,24 @@ mod tests {
             }
         }
 
-        /// `missing` bytes lack `later`. Returns those closed, and how long
-        /// after it the next look is.
+        /// `missing` bytes lack `later`. Returns those closed, once those that
+        /// are asked to try again did, and how long after it the next look is.
         fn look(&mut self, later: Duration, missing: u64, everyone: bool) -> (Vec<u64>, Duration) {
+            let asked = self.clients.tried.borrow().len();
+            let (closed, next) = self.look_once(later, missing, everyone);
+            if self.clients.tried.borrow().len() == asked {
+                return (closed, next);
+            }
+            assert_eq!((closed, next), (vec![], TRY_WAIT));
+            self.look_once(TRY_WAIT, missing, everyone)
+        }
+
+        fn look_once(
+            &mut self,
+            later: Duration,
+            missing: u64,
+            everyone: bool,
+        ) -> (Vec<u64>, Duration) {
             self.now += later;
             let missing = Room {
                 bytes: missing,
@@ -303,6 +358,22 @@ mod tests {
         world.clients.takes(1, SILENT_BYTES);
         world.clients.takes(2, SILENT_BYTES - 1);
         assert_eq!(world.look(ROOM_WAIT, 192 * KIB, false).0, [3, 2]);
+    }
+
+    /// One that reads without a stop is seen without a byte taken, beside one
+    /// that takes a byte from time to time: it takes some once it is asked to
+    /// try again, and only the other is closed. A note asks once.
+    #[test]
+    fn one_that_takes_bytes_when_it_tries_again_is_not_silent() {
+        let mut world = World::new(&[64 * KIB, 64 * KIB, 64 * KIB]);
+        world.look(MS, 60 * KIB, false);
+        world.clients.pending.borrow_mut().insert(1, SILENT_BYTES);
+        world.clients.takes(2, 2);
+        world.clients.takes(3, 3);
+        assert_eq!(world.look(ROOM_WAIT, 60 * KIB, false).0, [2]);
+        world.clients.held.borrow_mut().remove(&2);
+        assert_eq!(world.look(MS, 60 * KIB, false).0, [3]);
+        assert_eq!(world.clients.tried.take(), [1, 2, 3]);
     }
 
     /// Those that advance are closed when no read is served any more, the
@@ -384,27 +455,28 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(world.now - begun, ROOM_WAIT, "{served} reads");
+        assert_eq!(world.now - begun, ROOM_WAIT + TRY_WAIT, "{served} reads");
         assert!(served > 100, "{served} reads");
     }
 
     /// The clock of the line is not that of its first reader: one that leaves
-    /// changes nothing for those behind it. A read that is served starts it
-    /// again, and an empty line has none.
+    /// changes nothing for those behind it. It runs while one waits for room,
+    /// and not while the store takes its time.
     #[test]
     fn a_first_reader_that_leaves_restarts_nothing() {
         use mqttiumd_contract::ids::{EffectId, EffectSeq, LogicalOwnerId, RunEpoch};
         let clock = crate::mono::Frozen::at(Instant::now());
         let begun = clock.now();
         let mut line = ReadLine::new(8);
-        assert_eq!(line.unserved(), None);
         for session in 1..=4 {
             line.wait(SessionId::new(session), None);
-            clock.advance(ROOM_WAIT - MS);
         }
+        assert_eq!(line.unserved(false), None);
         for session in 1..=2 {
+            line.refused(None, 1);
+            clock.advance(ROOM_WAIT - MS);
             line.leave(SessionId::new(session));
-            assert_eq!(line.unserved(), Some(begun));
+            assert_eq!(line.unserved(false), Some(begun));
         }
         let read = EffectId {
             epoch: RunEpoch::new(1),
@@ -412,8 +484,13 @@ mod tests {
             sequence: EffectSeq::new(1),
         };
         line.begin(SessionId::new(3), None, read);
-        assert_eq!(line.unserved(), Some(clock.now()));
+        assert_eq!(line.unserved(false), None);
+        line.refused(None, 1);
+        clock.advance(ROOM_WAIT);
+        assert_eq!(line.unserved(true), None);
+        line.end(SessionId::new(3), read, false);
+        assert_eq!(line.unserved(false), Some(clock.now()));
         line.leave(SessionId::new(4));
-        assert_eq!(line.unserved(), None);
+        assert_eq!(line.unserved(false), None);
     }
 }
