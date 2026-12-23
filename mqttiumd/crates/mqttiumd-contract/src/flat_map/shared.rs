@@ -7,6 +7,10 @@
 //! by then. Rows that come and go together share their part ([`BlockKey`]),
 //! so few are copied. Messages that come and go in their order, as many at
 //! any time, allocate nothing beside those copies.
+//!
+//! When a large backlog empties, one removal in some hundred thousand takes
+//! milliseconds: the allocator then gives memory back to the system, in one
+//! piece.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -15,11 +19,13 @@ use core::mem;
 use core::ops::Deref;
 
 use super::{FlatKey, FlatMap, MIN_CAPACITY, combine64, mix64};
-use crate::ids::{InboundPacketId, PayloadSeq, PublicationSeq, SessionId};
+use crate::ids::{PayloadSeq, PublicationSeq};
 use crate::scoped_map::ScopedKey;
 
 mod part;
+mod places;
 use part::Part;
+pub use places::SharedPlaces;
 
 const BLOCK_PLACES: usize = 64;
 
@@ -80,15 +86,6 @@ impl BlockKey for (PublicationSeq, u32) {
         // The blocks of each k, apart from the others in the ring.
         let apart = u64::from(k + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (block.wrapping_add(apart), place)
-    }
-}
-
-impl BlockKey for (SessionId, InboundPacketId) {
-    #[inline]
-    fn place(self) -> (u64, usize) {
-        let packet = self.1.get();
-        let block = combine64(self.0.get(), u64::from(packet) >> 6);
-        (block, usize::from(packet) % BLOCK_PLACES)
     }
 }
 
@@ -316,6 +313,11 @@ impl<K: BlockKey, V> SharedMap<K, V> {
     /// The same rows, for a reader. None is copied: this map copies a table
     /// when it first changes it, unless the reader is gone by then. To read,
     /// or to look for a row that is not there, copies nothing.
+    ///
+    /// It visits every table, with one small allocation for each that is not
+    /// shared yet: its time follows the number of rows. The start of a
+    /// rotation of the log, which shares the whole store, takes 1.9 ms of
+    /// processor with 400,000 stored messages on a small 64-bit ARM computer.
     #[must_use]
     pub fn share(&mut self) -> View<Self>
     where

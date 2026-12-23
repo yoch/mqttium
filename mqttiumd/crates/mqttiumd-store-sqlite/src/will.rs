@@ -540,7 +540,8 @@ mod tests {
     #[test]
     fn a_will_is_reached_by_its_index() {
         let conn = Connection::open_in_memory().expect("database");
-        conn.execute_batch(schema::CREATE).expect("schema");
+        conn.execute_batch(schema::TABLES).expect("tables");
+        conn.execute_batch(schema::INDEXES).expect("indexes");
         for (sql, index) in [
             (PENDING, "wills_pending (id>?)"),
             (OF_CLIENT, "wills_by_client (client_id=?)"),

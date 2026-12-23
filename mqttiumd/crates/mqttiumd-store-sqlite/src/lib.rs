@@ -355,8 +355,8 @@ pub use policy_transition::{
 pub use schema::{FORMAT, SCHEMA_VERSION};
 pub use security::{SECURE_SCHEMA_VERSION, StoragePolicy};
 pub use snapshot::{
-    PreparedImage, prepare_state_image, prepare_state_image_in, remove_state_sidecars,
-    save_state_atomic, sync_parent_dir,
+    PreparedImage, StateMeta, StateRows, Written, prepare_state_image, prepare_state_image_in,
+    remove_state_sidecars, save_state_atomic, sync_parent_dir,
 };
 
 /// Whether this compiled store carries test-only transaction kill points.
@@ -3248,7 +3248,8 @@ impl SqliteStore {
             routes_staged: 0,
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(schema::CREATE)?;
+        tx.execute_batch(schema::TABLES)?;
+        tx.execute_batch(schema::INDEXES)?;
         create_meta(&tx, &meta).map_err(|_| OpenError::Corrupt)?;
         if let Some(policy) = policy {
             policy.install(&tx)?;

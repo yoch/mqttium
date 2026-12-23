@@ -38,22 +38,19 @@ fn subscribed(store: &mut VolatileStore, n: u64) -> SessionId {
         OperationSeq::new(session.get()),
     );
     store.sessions.set_opened_by(session, Some(opened_by));
-    store.wills.insert(
-        opened_by,
-        WillIntent {
-            id: opened_by,
-            session,
-            client_id: bytes(&client),
-            owner: None,
-            spec: mqttiumd_contract::will::WillSpec {
-                retain: false,
-                qos: Qos::AtMostOnce,
-                topic: bytes(b"w"),
-                payload: bytes(b"gone"),
-            },
-            state: WillState::Armed,
+    store.wills.insert(WillIntent {
+        id: opened_by,
+        session,
+        client_id: bytes(&client),
+        owner: None,
+        spec: mqttiumd_contract::will::WillSpec {
+            retain: false,
+            qos: Qos::AtMostOnce,
+            topic: bytes(b"w"),
+            payload: bytes(b"gone"),
         },
-    );
+        state: WillState::Armed,
+    });
     session
 }
 
@@ -84,7 +81,7 @@ fn rows_visited(others: u64) -> u64 {
         assert_eq!(left, kept, "the subscribers of {filter:?}");
     }
     assert_eq!(store.total_routes, kept.len() * FILTERS.len());
-    for intent in store.wills.values() {
+    for intent in store.wills.rows().values() {
         let state = if intent.session == ending {
             WillState::Pending
         } else {

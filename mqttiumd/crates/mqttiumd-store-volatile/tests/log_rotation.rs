@@ -20,15 +20,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mqttiumd_contract::capacity::ExchangeSlots;
-use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_contract::command::{
+    ClaimedPublication, Command, FinishDelivery, FrozenRecipe, InlineClaim, Recipe,
+};
+use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
+use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
-use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_lab::store::conformance::{World, fixture_limits, operation_id, publication_id};
 use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::progress::{Progress, advance};
 use mqttiumd_store_api::{
     AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
 };
-use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
+use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
 
@@ -2169,6 +2173,122 @@ fn writes_commit_while_the_checkpoint_image_is_held() {
         expected,
     }
     .recovers("after a held checkpoint");
+}
+
+/// QoS 1 messages to a session that holds many: each turn stores one and
+/// ends another.
+struct Traffic {
+    world: World<LogStore>,
+    sequence: u64,
+    held: Vec<u64>,
+}
+
+impl Traffic {
+    fn commit(&mut self, recipe: Recipe, payload: Option<SharedBytes>) {
+        let recipe = FrozenRecipe::freeze(recipe).expect("well formed");
+        let applied = self.world.store.apply(&Command { recipe, payload });
+        assert!(applied.committed_now(), "{applied:?}");
+    }
+
+    /// Every third message has a second copy, which nobody takes.
+    fn store_one(&mut self) {
+        self.sequence += 1;
+        let (seq, world) = (self.sequence, &self.world);
+        let targets = &[world.b, world.c][..if seq.is_multiple_of(3) { 2 } else { 1 }];
+        let packet = u16::try_from(seq).expect("small");
+        let command = world.admission(seq, packet, &[0x5a; 100], targets);
+        let canonical = command.recipe.to_canonical_bytes();
+        let Ok(Recipe::AdmitPublication(mut admission)) =
+            Recipe::decode_canonical(&canonical, 16, 1024)
+        else {
+            panic!("not an admission");
+        };
+        admission.qos = Qos::AtLeastOnce;
+        admission.costs.exchange_slots = ExchangeSlots::ZERO;
+        let claimed = ClaimedPublication {
+            admission,
+            claim: InlineClaim {
+                target_index: 0,
+                packet_id: OutboundPacketId::new(packet).expect("not zero"),
+            },
+        };
+        self.commit(Recipe::ClaimedPublication(claimed), command.payload);
+        self.held.push(seq);
+    }
+
+    /// The acknowledgement of a message among those held.
+    fn end_one(&mut self) {
+        self.sequence += 1;
+        let at = self.sequence as usize * 7 % self.held.len();
+        let message = self.held.swap_remove(at);
+        let finish = FinishDelivery {
+            operation: operation_id(self.world.epoch, self.sequence),
+            delivery: DeliveryId {
+                publication: publication_id(self.world.epoch, message),
+                index: 0,
+            },
+            target: self.world.b,
+            target_revision: Revision::new(1),
+            packet_id: OutboundPacketId::new(message as u16).expect("not zero"),
+            claim: operation_id(self.world.epoch, message),
+        };
+        self.commit(Recipe::FinishDelivery(finish), None);
+    }
+
+    fn turn(&mut self) {
+        self.store_one();
+        self.end_one();
+    }
+}
+
+/// Messages come and go while an image is written, first with its worker
+/// held before it reads anything, then beside it: the image is the state at
+/// the instant the rotation shared it, and the store loses nothing.
+#[test]
+fn an_image_is_the_state_at_its_rotation_whatever_comes_and_goes_since() {
+    let dir = temp_dir("in-and-out");
+    let path = dir.join("store.sqlite");
+    let limits = Limits {
+        budget: Budget::of(64 * 1024 * 1024),
+        references: Shares::of(16_384),
+        exchange_slots: ExchangeSlots::new(1_024),
+        receipt_slots: ReceiptLimit::of(65_536),
+        ..limits()
+    };
+    let create = |incarnation, limits| {
+        open_log(&path, incarnation, limits, None, false).expect("a new store")
+    };
+    let mut traffic = Traffic {
+        world: World::with_limits(&create, limits),
+        sequence: 0,
+        held: Vec::new(),
+    };
+    let (gate, open) = closed_gate();
+    traffic.world.store.set_image_gate(Some(gate));
+    (0..600).for_each(|_| traffic.store_one());
+    // The next message begins a rotation.
+    let bytes = traffic.world.store.wal_len();
+    traffic.world.store.set_checkpoint_bytes(bytes);
+    let next = suffixed(&path, ".mlog.next");
+    assert!(!next.exists());
+    traffic.store_one();
+    assert!(next.exists());
+    let then = traffic.world.store.snapshot().unwrap();
+
+    (0..200).for_each(|_| traffic.turn());
+    assert!(traffic.world.store.image_in_progress(), "it is still held");
+    open.send(()).unwrap();
+    while next.exists() {
+        traffic.turn();
+    }
+    assert_eq!(traffic.world.store.checkpoint_stats().rotations, 1);
+    assert_eq!(SqliteStore::inspect(&path).unwrap(), then);
+
+    let now = traffic.world.store.snapshot().unwrap();
+    assert_ne!(now, then);
+    drop(traffic);
+    let store = open_log(&path, StoreIncarnation::new(9), limits, None, true).unwrap();
+    assert_eq!(store.snapshot().unwrap(), now);
 }
 
 /// The end of the broker waits for the image of a rotation in progress on

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::{format, vec::Vec};
 
 use super::*;
@@ -545,4 +545,89 @@ fn traffic_copies_few_rows_of_a_share() {
         });
         assert!(copies <= 1_000 + BLOCK_PLACES, "over {kept}: {copies}");
     }
+}
+
+/// Places against a plain list, and each view against the list at the time
+/// of its share, whatever is put, taken, added or trimmed since.
+#[test]
+fn places_and_their_views_match_a_plain_list() {
+    let mut random = random(0x91ac);
+    let mut places = SharedPlaces::new();
+    let mut list: VecDeque<Option<u64>> = VecDeque::new();
+    let mut views = Vec::new();
+    for step in 0..60_000_u64 {
+        let place = random() as usize % (list.len() + 1);
+        match random() % 8 {
+            0..=2 if list.len() < 700 => {
+                let row = (!random().is_multiple_of(4)).then_some(step);
+                places.push(row);
+                list.push_back(row);
+            }
+            3 if place < list.len() => {
+                assert_eq!(places.put(place, step), list[place].replace(step));
+            }
+            4 => assert_eq!(
+                places.take(place),
+                list.get_mut(place).and_then(Option::take)
+            ),
+            5 => {
+                places.clear(place);
+                list.get_mut(place).map(Option::take);
+            }
+            6 => {
+                if let Some(row) = places.get_mut(place) {
+                    *row += 1;
+                }
+                if let Some(Some(row)) = list.get_mut(place) {
+                    *row += 1;
+                }
+            }
+            _ => {
+                let empty = list.iter().take_while(|row| row.is_none()).count();
+                assert_eq!(places.trim(), empty);
+                list.drain(..empty);
+            }
+        }
+        assert_eq!(
+            (places.len(), places.is_empty()),
+            (list.len(), list.is_empty())
+        );
+        assert_eq!(places.get(place), list.get(place).and_then(Option::as_ref));
+        if random().is_multiple_of(3_000) {
+            views.push((places.share(), list.clone()));
+        }
+        if random().is_multiple_of(6_000) {
+            views.pop();
+        }
+    }
+    assert!(views.len() > 5);
+    views.push((places.share(), list));
+    for (view, then) in views {
+        let rows = then.iter().enumerate();
+        assert!(
+            view.iter()
+                .eq(rows.filter_map(|(at, row)| Some((at, row.as_ref()?))))
+        );
+    }
+}
+
+/// Rows that come at the end and go at the front, as the receipts do, take
+/// the places others left; with a view, each part of 64 is copied once.
+#[test]
+fn places_in_a_row_are_copied_once_and_used_again() {
+    let mut places = SharedPlaces::new();
+    (0..200).for_each(|n| places.push(Some(Counted(n))));
+    let view = places.share();
+    assert_eq!(copied(|| places.push(Some(Counted(200)))), 200 % 64);
+    let mut pass = || {
+        for n in 0..1_000 {
+            places.clear(0);
+            assert_eq!(places.trim(), 1);
+            places.push(Some(Counted(n)));
+        }
+    };
+    assert_eq!(copied(&mut pass), 64 * 3);
+    assert_eq!(copied(&mut pass), 0);
+    assert!(places.parts.len() <= 5);
+    assert_eq!(view.iter().count(), 200);
 }
