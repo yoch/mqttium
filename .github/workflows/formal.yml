@@ -7,7 +7,9 @@ on:
       - "formal/**"
       - "tools/formal/**"
       - ".github/workflows/formal.yml"
+  # The job waits until a pull request is no longer a draft.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "formal/**"
       - "tools/formal/**"
@@ -23,6 +25,7 @@ concurrency:
 jobs:
   tlc:
     name: TLC model checking
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

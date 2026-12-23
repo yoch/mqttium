@@ -7,7 +7,9 @@ on:
       - "mqttiumd/**"
       - "tools/formal/**"
       - ".github/workflows/mqttiumd.yml"
+  # The jobs wait until a pull request is no longer a draft.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "mqttiumd/**"
       - "tools/formal/**"
@@ -27,6 +29,7 @@ defaults:
 jobs:
   contracts:
     name: contracts
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     # Includes normal/instrumented suites, isolated reconstruction of three
     # deterministic crash campaigns and the bounded complementary experiments.
@@ -200,6 +203,7 @@ jobs:
   # board, and each check runs on one core.
   model-files:
     name: model files and kept traces
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     # Measured: test_check_models.py 1,387 s, test_check_trace.py 2,356 s,
     # check_trace.py --kept 84 s, the gate a few seconds: 64 minutes.
@@ -236,6 +240,7 @@ jobs:
 
   model-directories:
     name: model directories
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -292,6 +297,7 @@ jobs:
   # libtest like any other.
   loom:
     name: loom
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     # Measured, debug: the build 8 minutes, the 93 harnesses 5,802 s, the
     # slowest loom_acceptor_lanes_of_two_acceptors_deliver_both_items
@@ -322,6 +328,7 @@ jobs:
   # those files is reviewed and recorded again before this job is green.
   pilot-proof:
     name: pilot proof
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -360,6 +367,7 @@ jobs:
   # mutants.
   proofs:
     name: proofs
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -385,6 +393,7 @@ jobs:
   # mqttiumd-frozen-receptions.yml.
   runtime:
     name: runtime
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     # Measured on the hosted runner: the product tests 652 s in the normal
     # build and 715 s in the instrumented one, the distribution profile
@@ -507,6 +516,7 @@ jobs:
   # where the brokers differ, and the classification says what it means.
   compat:
     name: compat
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+  # The jobs wait until a pull request is no longer a draft.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -20,6 +22,7 @@ jobs:
   # Keep this job name until branch protection has migrated to "CI required".
   quality:
     name: quality
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -88,6 +91,7 @@ jobs:
 
   # Keep the generated contexts test (3.11) ... test (3.15) during migration.
   test:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -129,6 +133,7 @@ jobs:
 
   resilience:
     name: Resilience
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -150,6 +155,7 @@ jobs:
 
   formal:
     name: Formal models (TLC)
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -168,6 +174,7 @@ jobs:
 
   cross-platform:
     name: Cross-platform (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    if: github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -195,6 +202,7 @@ jobs:
   # to give. "CI required" does not wait for it.
   macos:
     name: Cross-platform (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    if: github.event.pull_request.draft != true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
@@ -221,6 +229,7 @@ jobs:
   # Keep this job name until branch protection has migrated to "CI required".
   fuzz:
     name: fuzz
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -283,6 +292,7 @@ jobs:
   # Keep this job name until branch protection has migrated to "CI required".
   package:
     name: package
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -371,6 +381,8 @@ jobs:
           version="$(python -I -c 'import importlib.metadata; print(importlib.metadata.version("mqttium"))')"
           python -I tests/installed_distribution_smoke.py --expected-version "$version" --host 127.0.0.1 --port 11883
 
+  # On a draft every job is skipped, and this one runs and fails: a required
+  # check that is skipped itself would count as passed.
   required:
     name: CI required
     if: always()
