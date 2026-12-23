@@ -744,10 +744,19 @@ pub fn publication_bytes(topic: &[u8], properties: Option<&PublishProperties>) -
     (topic.len() + properties.map_or(0, PublishProperties::canonical_len)) as u64
 }
 
-/// The content of a Will: what its message will hold of payload and topic.
+/// What a Will and a retained message keep of the client they come from: its
+/// ClientID and its user.
 #[must_use]
-pub fn will_content(spec: &WillSpec) -> u64 {
+pub fn client_bytes(client_id: &[u8], owner: Option<&[u8]>) -> u64 {
+    (client_id.len() + owner.map_or(0, <[u8]>::len)) as u64
+}
+
+/// The content of a Will: its payload, its topic, and what it keeps of its
+/// client. A retained message without receivers has the same.
+#[must_use]
+pub fn will_content(spec: &WillSpec, client_id: &SharedBytes, owner: Option<&SharedBytes>) -> u64 {
     (spec.payload.len() + spec.topic.len()) as u64
+        + client_bytes(client_id.as_slice(), owner.map(SharedBytes::as_slice))
 }
 
 /// The one rule of all limits: one refuses an operation when the total it
@@ -829,9 +838,11 @@ pub struct Accounts {
     /// the retained value of its topic holds it.
     pub payloads: u64,
     pub payload_bytes: PayloadBytes,
-    /// The topics and the encoded properties of the publications kept
-    /// (`publication_bytes`). A retained message sent again to a new
-    /// subscriber has a publication of its own, on the payload it shares.
+    /// What the messages hold beside their payloads: the topics and the
+    /// encoded properties of the publications kept (`publication_bytes`), and
+    /// what each retained message keeps of its client (`client_bytes`). A
+    /// retained message sent again to a new subscriber has a publication of
+    /// its own, on the payload it shares.
     pub publication_bytes: u64,
     /// Those who hold them: one for each recipient and for a retained value.
     pub references: References,
@@ -840,7 +851,7 @@ pub struct Accounts {
     pub wills: u64,
     pub will_bytes: u64,
     /// The retained messages, counted above with the others, and the bytes of
-    /// their contents: payload, topic and properties.
+    /// their contents: payload, topic, properties and `client_bytes`.
     pub retained: u64,
     pub retained_bytes: u64,
     pub exchange_slots: ExchangeSlots,
@@ -893,13 +904,15 @@ impl Accounts {
         }
     }
 
-    /// One message that becomes the retained value of its topic, and whose
-    /// content takes `content` bytes. The message itself is charged apart.
+    /// One message that becomes the retained value of its topic, whose
+    /// payload, topic and properties take `message` bytes, and that keeps
+    /// `client` bytes (`client_bytes`). The message itself is charged apart.
     #[must_use]
-    pub const fn retained(content: u64) -> Self {
+    pub const fn retained(message: u64, client: u64) -> Self {
         Self {
             retained: 1,
-            retained_bytes: content,
+            retained_bytes: message + client,
+            publication_bytes: client,
             ..Self::NONE
         }
     }
@@ -927,9 +940,9 @@ impl Accounts {
         }
     }
 
-    /// What the messages take of it: for each one its payload, its topic and
-    /// its properties, `Budget::message`, and `Budget::recipient` for each
-    /// one that holds it after the first.
+    /// What the messages take of it: for each one its payload, its topic, its
+    /// properties and the client a retained one keeps, `Budget::message`, and
+    /// `Budget::recipient` for each one that holds it after the first.
     #[inline]
     #[must_use]
     pub const fn message_share(&self, budget: &Budget) -> u64 {
@@ -1214,6 +1227,14 @@ pub struct RetainedRecord {
     /// The user of the session (or of the Will) that produced it; None is
     /// the shared anonymous principal.
     pub producer_owner: Option<Vec<u8>>,
+}
+
+impl RetainedRecord {
+    /// What it keeps of its client (`client_bytes`).
+    #[must_use]
+    pub fn client_bytes(&self) -> u64 {
+        client_bytes(&self.producer_client_id, self.producer_owner.as_deref())
+    }
 }
 
 /// How far the retained replay of one filter of a session has come.
@@ -2108,7 +2129,7 @@ mod tests {
             budget: Budget::of(8 * MESSAGE_BYTES),
             ..limits()
         };
-        let one = Accounts::retained(MESSAGE_BYTES);
+        let one = Accounts::retained(MESSAGE_BYTES, 0);
         let full = one.charged(one, &one, &limits).expect("a half is for two");
         assert_eq!(full.retained_share(&OURS), limits.budget.retained);
         assert_eq!(full.stored_bytes(&OURS), 0, "the message is charged apart");
@@ -2119,7 +2140,7 @@ mod tests {
         let left = full.released(one).unwrap();
         assert_eq!(left.charged(one, &full, &limits), Ok(full));
         assert_eq!(
-            left.charged(Accounts::retained(MESSAGE_BYTES + 1), &full, &limits),
+            left.charged(Accounts::retained(MESSAGE_BYTES, 1), &full, &limits),
             Err(Resource::PayloadBytes)
         );
         let lower = Limits {

@@ -242,7 +242,8 @@ pub(super) fn open(
     else {
         return refused(RejectReason::PreconditionFailed);
     };
-    let owner = owner.as_ref().map(SharedBytes::as_slice);
+    let command_owner = owner.as_ref();
+    let owner = command_owner.map(SharedBytes::as_slice);
     // Before anything else is decided for this Open, and before any delete.
     let current = sessions::owned_session(conn, meta, client_id.as_slice(), owner)?;
     if has_client(conn, client_id.as_slice())? {
@@ -269,7 +270,8 @@ pub(super) fn open(
         (will, facts)
     {
         // The deliveries of the session this one replaces have left.
-        charge(meta, Accounts::will(will_content(spec)))?;
+        let content = will_content(spec, client_id, command_owner);
+        charge(meta, Accounts::will(content))?;
         conn.prepare_cached(
             "INSERT INTO wills(id,session,state,retain,qos,owner,client_id,topic,payload) \
              VALUES(?1,?2,1,?3,?4,?5,?6,?7,?8)",
@@ -288,8 +290,21 @@ pub(super) fn open(
     Ok(facts)
 }
 
-/// Removes the Wills a `DELETE … RETURNING length(payload)+length(topic)`
-/// names, and what they take from the account; how many there were.
+/// The statement that deletes the Wills a condition names, and returns the
+/// content of each (`will_content`).
+macro_rules! removal {
+    ($which:literal) => {
+        concat!(
+            "DELETE FROM wills ",
+            $which,
+            " RETURNING length(payload)+length(topic)+length(client_id)+coalesce(length(owner),0)"
+        )
+    };
+}
+pub(super) use removal;
+
+/// Removes the Wills a `removal!` names, and what they take from the account;
+/// how many there were.
 pub(super) fn remove(
     conn: &Connection,
     meta: &mut Meta,
@@ -358,7 +373,7 @@ pub(super) fn end(
         remove(
             conn,
             meta,
-            "DELETE FROM wills WHERE id=?1 AND session=?2 AND state=1 RETURNING length(payload)+length(topic)",
+            removal!("WHERE id=?1 AND session=?2 AND state=1"),
             params![key.as_slice(), guard.session.to_be_bytes().as_slice()],
         )?;
     }
@@ -409,7 +424,7 @@ pub(super) fn publish(
     if remove(
         conn,
         meta,
-        "DELETE FROM wills WHERE id=?1 AND state=2 RETURNING length(payload)+length(topic)",
+        removal!("WHERE id=?1 AND state=2"),
         [value.will.to_be_bytes().as_slice()],
     )? != 1
     {

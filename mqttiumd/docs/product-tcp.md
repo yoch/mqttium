@@ -150,10 +150,11 @@ messages may take 256 MiB if nothing is written, and a percentage that is
 written refuses the start (`stored_messages_limit_unmeasured`): a size must be
 given. A message counts its content (its payload, its topic and its
 properties) and 1,024 bytes, and 256 bytes for each receiver after the first.
-A retained message sent to a new subscriber counts 256 bytes, its topic and
+A retained message counts, besides, the ClientID and the user of the client
+that sent it. One sent to a new subscriber counts 256 bytes, its topic and
 its properties again, not its payload; a QoS 2 message that waits for its
 PUBREL once every receiver has it, its topic and its properties; a Will, its
-payload, its topic and 1,024 bytes.
+payload, its topic, the ClientID and the user of its client, and 1,024 bytes.
 
 The messages may take seven eighths of the limit, the retained ones, which are
 among them, half of it: a new message past that is refused, those accepted are

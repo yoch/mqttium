@@ -1008,12 +1008,30 @@ impl Staging for DurableState {
             admit.topic.as_slice(),
             admit.properties.map(std::sync::Arc::as_ref),
         );
+        // The client a retained value keeps: that of the Will it was, or of
+        // the session that sent it. Copied at the retained write only.
+        let producer = if retained_mask.is_some() && length > 0 && !expired {
+            Some(match admit.will_source {
+                Some((client, owner)) => (
+                    client.to_vec(),
+                    owner.map(|owner| owner.as_slice().to_vec()),
+                ),
+                None => {
+                    let row = self.sessions.get(&admit.source_session).ok_or(failed)?;
+                    (row.client_id.clone(), row.owner.clone())
+                }
+            })
+        } else {
+            None
+        };
         if retained_mask.is_some() {
             retained_memory::prepare_mutation(
                 self,
                 &before,
                 admit.topic.as_slice(),
-                (length > 0 && !expired).then_some(length + own_bytes),
+                producer.as_ref().map(|(client, owner)| {
+                    Accounts::retained(length + own_bytes, client_bytes(client, owner.as_deref()))
+                }),
             )?;
         }
         let reference_count = if expired { 0 } else { reference_count };
@@ -1147,14 +1165,8 @@ impl Staging for DurableState {
             ..Accounts::message(admit.costs.payload_bytes, References::new(reference_count))
         };
         self.charge_after(&before, costs)?;
-        if retained_mask.is_some() && length > 0 && !expired {
-            retained_memory::install(
-                self,
-                admit.topic.as_slice(),
-                admit.publication,
-                admit.source_session,
-                admit.will_source,
-            )?;
+        if let Some(producer) = producer {
+            retained_memory::install(self, admit.topic.as_slice(), admit.publication, producer)?;
         }
         Ok(match admit.inbound {
             Some((_, exchange)) => CommitFacts::PublicationAdmitted {

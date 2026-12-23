@@ -461,9 +461,12 @@ pub(crate) struct RetainedEntry {
 }
 
 impl RetainedEntry {
-    /// Its payload, its topic and its properties.
-    const fn content(&self) -> u64 {
-        self.length + self.own_bytes
+    /// What it adds to the message it is.
+    fn accounts(&self) -> Accounts {
+        Accounts::retained(
+            self.length + self.own_bytes,
+            client_bytes(&self.producer_client_id, self.producer_owner.as_deref()),
+        )
     }
 }
 
@@ -733,19 +736,21 @@ pub(super) fn snapshot(conn: &Connection) -> Result<BTreeMap<Vec<u8>, RetainedRe
         .collect())
 }
 
-/// One retained message leaves its topic, and its content of `content` bytes
-/// the part of the retained ones.
-fn release_content(meta: &mut Meta, content: u64) -> Guard<()> {
-    meta.accounts = meta
-        .accounts
-        .released(Accounts::retained(content))
-        .ok_or(Abort::Fault)?;
+/// One retained message leaves its topic, with what it took (`retained`,
+/// from `Accounts::retained`).
+fn release_retained(meta: &mut Meta, retained: Accounts) -> Guard<()> {
+    meta.accounts = meta.accounts.released(retained).ok_or(Abort::Fault)?;
     Ok(())
 }
 
-/// The retained message `publication`, whose row left, ends: its content, and
-/// its reference, never an obligation's.
-pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: PublicationId) -> Guard<()> {
+/// The retained message `publication`, whose row left, ends: its content with
+/// the `client` bytes that row held, and its reference, never an obligation's.
+pub(super) fn release(
+    conn: &Connection,
+    meta: &mut Meta,
+    publication: PublicationId,
+    client: u64,
+) -> Guard<()> {
     let row = conn
         .prepare_cached(
             "SELECT p.payload,y.refs,y.length,length(p.topic)+coalesce(length(p.properties),0) \
@@ -763,7 +768,7 @@ pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: Publicati
     let refs = blob_u64(&row.1)?.checked_sub(1).ok_or(Abort::Fault)?;
     let length = blob_u64(&row.2)?;
     let own_bytes = u64::try_from(row.3).map_err(|_| Abort::Fault)?;
-    release_content(meta, length + own_bytes)?;
+    release_retained(meta, Accounts::retained(length + own_bytes, client))?;
     release_reference(meta, length, refs == 0).ok_or(Abort::Fault)?;
     if refs == 0 {
         conn.prepare_cached("DELETE FROM payloads WHERE id=?1")?
@@ -816,8 +821,8 @@ fn release_cached(
     Ok(())
 }
 
-/// The retained value of `topic` leaves for one whose content takes `new`
-/// bytes, or for none.
+/// The retained value of `topic` leaves for one that takes `new`
+/// (`Accounts::retained`), or for none.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_mutation(
     conn: &Connection,
@@ -826,17 +831,12 @@ pub(super) fn prepare_mutation(
     group_delta: &TxDelta,
     member_delta: &mut TxDelta,
     topic: &[u8],
-    new: Option<u64>,
+    new: Option<Accounts>,
 ) -> Guard<()> {
     let base = ensure_loaded(conn, caches)?;
     let old = current_entry(base, group_delta, member_delta, topic).cloned();
-    if let Some(old) = &old {
-        release_content(meta, old.content())?;
-    }
-    if let Some(new) = new {
-        charge(meta, Accounts::retained(new))?;
-    }
     if let Some(old) = old {
+        release_retained(meta, old.accounts())?;
         // The overlay records only a row the statement removed.
         if conn
             .prepare_cached("DELETE FROM retained WHERE topic=?1")?
@@ -859,7 +859,8 @@ pub(super) fn prepare_mutation(
             old.length,
         )?;
     }
-    Ok(())
+    // What it replaces has left.
+    new.map_or(Ok(()), |new| charge(meta, new))
 }
 
 #[allow(clippy::too_many_arguments)]

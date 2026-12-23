@@ -219,42 +219,26 @@ pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), R
     Ok(())
 }
 
-/// The retained value of `topic` leaves for one whose content takes `new`
-/// bytes, or for none.
+/// The retained value of `topic` leaves for one that takes `new`
+/// (`Accounts::retained`), or for none.
 pub(super) fn prepare_mutation(
     state: &mut DurableState,
     before: &Accounts,
     topic: &[u8],
-    new: Option<u64>,
+    new: Option<Accounts>,
 ) -> Guard<()> {
     validate(state, ReadBudget::complete()).map_err(|_| RejectReason::PreconditionFailed)?;
     if let Some(old) = state.retained.get(topic) {
         release(state, topic, old.publication)?;
     }
-    new.map_or(Ok(()), |new| {
-        state.charge_after(before, Accounts::retained(new))
-    })
+    new.map_or(Ok(()), |new| state.charge_after(before, new))
 }
 pub(super) fn install(
     state: &mut DurableState,
     topic: &[u8],
     publication: PublicationId,
-    source: SessionId,
-    will_source: Option<(&[u8], Option<&SharedBytes>)>,
+    (client, owner): (Vec<u8>, Option<Vec<u8>>),
 ) -> Guard<()> {
-    // The producer's owner is copied here, at the retained write only.
-    let (client, owner) = if let Some((client, owner)) = will_source {
-        (
-            client.to_vec(),
-            owner.map(|owner| owner.as_slice().to_vec()),
-        )
-    } else {
-        let row = state
-            .sessions
-            .get(&source)
-            .ok_or(RejectReason::PreconditionFailed)?;
-        (row.client_id.clone(), row.owner.clone())
-    };
     if client.is_empty() || client.contains(&0) || std::str::from_utf8(&client).is_err() {
         return Err(RejectReason::PreconditionFailed);
     }
@@ -434,10 +418,10 @@ pub(super) fn release(
     if let Some(old) = state.retained.remove(topic) {
         let row = state.publications.get(&old.publication).ok_or(failed)?;
         let payload = state.payloads.get(&row.payload).ok_or(failed)?;
-        let content = payload.bytes.len() as u64 + row.own_bytes();
+        let message = payload.bytes.len() as u64 + row.own_bytes();
         state.accounts = state
             .accounts
-            .released(Accounts::retained(content))
+            .released(Accounts::retained(message, old.client_bytes()))
             .ok_or(failed)?;
         state.release_reference(old.publication).ok_or(failed)?;
         state.discard_completed_publication(old.publication);

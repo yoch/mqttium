@@ -131,8 +131,9 @@ fn semantic_retained_corruption_is_a_typed_snapshot_refusal() {
             ReadError::InvalidData,
         ),
         (
+            // Its bytes are counted before it is read.
             "UPDATE retained SET producer_client_id=zeroblob(65536)",
-            ReadError::LimitExceeded,
+            ReadError::InvalidData,
         ),
         (
             "UPDATE retained SET publication=zeroblob(32)",

@@ -33,6 +33,14 @@ fn wills_never_pass_a_limit() {
 }
 
 #[test]
+fn the_client_of_a_will_and_of_a_retained_message_counts() {
+    account_conformance::the_client_of_a_will_and_of_a_retained_message_counts(
+        &memory,
+        &|store, _| Ok(store.expect("still open")),
+    );
+}
+
+#[test]
 fn opening_opens_the_next_epoch_and_closes_the_older_ones() {
     conformance::opening_opens_the_next_epoch_and_closes_the_older_ones(&memory);
 }

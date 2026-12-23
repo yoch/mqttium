@@ -40,7 +40,7 @@ use mqttiumd_contract::wide::{
 use super::durable::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, Decision, DurableState,
     DurableStore, Limits, MAX_CLIENT_ID_BYTES, MESSAGE_BYTES, ObligationPhase, ReadBudget,
-    ReadError, ReceiptLimit, RecoveryRefused, Resolved, Shares, UnknownCause,
+    ReadError, ReceiptLimit, RecoveryRefused, Resolved, RetainedRecord, Shares, UnknownCause,
 };
 
 /// The incarnation every check creates its data set with.
@@ -1068,17 +1068,26 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
 /// Every account equals what the state holds: a receipt slot per receipt
 /// and per fence, an exchange slot per inbound marker or outgoing claim, a
 /// reference per obligation and retained value, the payloads kept and their
-/// bytes, the Wills and the retained messages and theirs. Returns the first
+/// bytes, the Wills and the retained messages and theirs, with the ClientID
+/// and the user that each of the last two keeps. Returns the first
 /// account that differs.
 pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static str> {
     let count = |n: usize| u64::try_from(n).expect("a count fits u64");
+    let producer = |retained: &RetainedRecord| {
+        let owner = retained.producer_owner.as_ref().map_or(0, Vec::len);
+        count(retained.producer_client_id.len() + owner)
+    };
     let held = Accounts {
         payloads: count(state.payloads.len()),
         wills: count(state.wills.len()),
         will_bytes: state
             .wills
             .values()
-            .map(|will| count(will.spec.payload.len() + will.spec.topic.len()))
+            .map(|will| {
+                let owner = will.owner.as_ref().map_or(0, SharedBytes::len);
+                let client = will.client_id.len() + owner;
+                count(will.spec.payload.len() + will.spec.topic.len() + client)
+            })
             .sum(),
         retained: count(state.retained.len()),
         retained_bytes: state
@@ -1091,7 +1100,8 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
                     some.encode_canonical(&mut properties).expect("well formed");
                 }
                 let payload = &state.payloads[&publication.payload];
-                count(payload.bytes.len() + publication.topic.len() + properties.len())
+                let content = payload.bytes.len() + publication.topic.len() + properties.len();
+                count(content) + producer(retained)
             })
             .sum(),
         payload_bytes: PayloadBytes::new(
@@ -1111,6 +1121,7 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
                 }
                 count(publication.topic.len() + properties.len())
             })
+            .chain(state.retained.values().map(producer))
             .sum(),
         references: References::new(count(state.obligations.len() + state.retained.len())),
         exchange_slots: ExchangeSlots::new(count(state.inbound.len() + state.outbound.len())),

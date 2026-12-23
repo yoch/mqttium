@@ -210,13 +210,13 @@ fn revoke_wills(conn: &Connection, meta: &mut Meta, session: SessionId) -> Guard
     will::remove(
         conn,
         meta,
-        "DELETE FROM wills WHERE session=?1 AND state=1 RETURNING length(payload)+length(topic)",
+        will::removal!("WHERE session=?1 AND state=1"),
         [key.as_slice()],
     )?;
     will::remove(
         conn,
         meta,
-        "DELETE FROM wills WHERE state=2 AND owner IS ?1 RETURNING length(payload)+length(topic)",
+        will::removal!("WHERE state=2 AND owner IS ?1"),
         [owner.as_deref()],
     )?;
     Ok(())

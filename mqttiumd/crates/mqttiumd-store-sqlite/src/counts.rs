@@ -28,12 +28,14 @@ pub(super) fn session_routes(
     usize::try_from(routes).map_err(|_| Fault::Corrupt)
 }
 
-/// The publications, counted up to one more than `bound`, and what they hold
-/// beside their payloads (`publication_bytes`).
+/// The publications, counted up to one more than `bound`, and what the
+/// messages hold beside their payloads (`Accounts::publication_bytes`).
 pub(super) fn publications(conn: &Connection, bound: usize) -> Result<(usize, u64), Fault> {
     let (rows, bytes): (i64, i64) = conn
         .prepare_cached(
-            "SELECT count(*), coalesce(sum(held), 0) \
+            "SELECT count(*), coalesce(sum(held), 0) + (SELECT \
+             coalesce(sum(length(producer_client_id)+coalesce(length(producer_owner),0)), 0) \
+             FROM retained) \
              FROM (SELECT length(topic)+coalesce(length(properties),0) AS held \
              FROM publications LIMIT ?1)",
         )?
@@ -48,17 +50,19 @@ pub(super) fn publications(conn: &Connection, bound: usize) -> Result<(usize, u6
 pub(super) fn wills(conn: &Connection) -> Result<(u64, u64), Fault> {
     whole(
         conn,
-        "SELECT count(*), coalesce(sum(length(payload)+length(topic)), 0) FROM wills",
+        "SELECT count(*), coalesce(sum(length(payload)+length(topic)+length(client_id)\
+         +coalesce(length(owner),0)), 0) FROM wills",
     )
 }
 
-/// The retained messages and the bytes of their contents: payload, topic and
-/// properties.
+/// The retained messages and the bytes of their contents
+/// (`Accounts::retained`).
 pub(super) fn retained(conn: &Connection) -> Result<(u64, u64), Fault> {
     whole(
         conn,
         "SELECT count(*), \
-         coalesce(sum(length(y.bytes)+length(p.topic)+coalesce(length(p.properties),0)), 0) \
+         coalesce(sum(length(y.bytes)+length(p.topic)+coalesce(length(p.properties),0)\
+         +length(r.producer_client_id)+coalesce(length(r.producer_owner),0)), 0) \
          FROM retained r LEFT JOIN publications p ON p.id=r.publication \
          LEFT JOIN payloads y ON y.id=p.payload",
     )

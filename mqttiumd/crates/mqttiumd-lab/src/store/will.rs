@@ -128,7 +128,10 @@ pub(super) fn open(state: &mut DurableState, command: &SessionLifecycle) -> Guar
         (will, facts)
     {
         // The deliveries of the session this one replaces have left.
-        state.charge_after(&before, Accounts::will(will_content(spec)))?;
+        state.charge_after(
+            &before,
+            Accounts::will(will_content(spec, client_id, owner.as_ref())),
+        )?;
         state.wills.insert(
             command.operation,
             WillIntent {
@@ -185,9 +188,8 @@ pub(super) fn end(state: &mut DurableState, command: &SessionLifecycle) -> Guard
 /// The Will `id` leaves the state, and the account with it.
 pub(super) fn remove(state: &mut DurableState, id: OperationId) -> Option<()> {
     let intent = state.wills.remove(&id)?;
-    state.accounts = state
-        .accounts
-        .released(Accounts::will(will_content(&intent.spec)))?;
+    let content = will_content(&intent.spec, &intent.client_id, intent.owner.as_ref());
+    state.accounts = state.accounts.released(Accounts::will(content))?;
     Some(())
 }
 

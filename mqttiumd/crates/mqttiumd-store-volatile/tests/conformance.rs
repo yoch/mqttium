@@ -162,6 +162,11 @@ fn wills_never_pass_a_limit() {
 }
 
 #[test]
+fn the_client_of_a_will_and_of_a_retained_message_counts() {
+    under_other_limits(account_conformance::the_client_of_a_will_and_of_a_retained_message_counts);
+}
+
+#[test]
 fn an_image_over_a_limit_is_refused_by_its_name() {
     under_other_limits(limits_conformance::a_limit_below_what_is_held_is_refused_by_name);
 }

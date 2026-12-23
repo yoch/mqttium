@@ -430,8 +430,9 @@ pub fn quota_full_replacement_and_no_local_client_identity<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut l = limits();
-    // The retained values, and their topics, may take half of it.
-    l.budget = Budget::of(2 * message_bytes(32, 32 * (3 + 4)));
+    // The retained values, their topics and their client may take half of it.
+    let client = b"p1-producer".len() as u64;
+    l.budget = Budget::of(2 * message_bytes(32, 32 * (3 + 4 + client)));
     let mut w = World::with_limits(make, l);
     for n in 1..=32 {
         let c = admitted(
@@ -1154,7 +1155,7 @@ pub mod expiry {
             tick: seconds * NANOS_PER_SECOND,
         }
     }
-    fn clock<S: DurableStore>(store: &mut S, observed: MessageTime) {
+    pub(crate) fn clock<S: DurableStore>(store: &mut S, observed: MessageTime) {
         let expected = store.snapshot().unwrap().session_clock;
         store
             .checkpoint_session_clock(
@@ -1572,7 +1573,8 @@ pub mod expiry {
     ) {
         let mut l = limits();
         l.references = Shares::of(1);
-        l.budget = Budget::of(2 * message_bytes(1, 3 + 12));
+        let client = b"p1-producer".len() as u64;
+        l.budget = Budget::of(2 * message_bytes(1, 3 + 12 + client));
         let mut w = World::with_limits(make, l);
         clock(&mut w.store, at(0));
         let old = admitted(&w, 1, b"expiry/value", b"old", Qos::AtLeastOnce, &[]);
