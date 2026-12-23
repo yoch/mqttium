@@ -564,10 +564,14 @@ fn a_client_that_sends_is_not_the_silent_one(mode: Mode, what: Sent) {
             Sent::Slowly => vec![0x32, 0xc0, 0x84, 0x3d, 0, 1, b'x', 0, 9, 0],
         };
         sender_client.write_all(&begun).unwrap();
+        // The burst goes on while the queues fill, then moves no more.
+        let mut last = (0, 0);
         let sends = rounds_until(runtime, PATIENCE, |r| {
             let progress = r.peers[sending].io.output_progress();
+            let still = progress.received == last.0;
+            last = (progress.received, if still { last.1 + 1 } else { 0 });
             match what {
-                Sent::Burst => progress.input_changes % 2 == 1,
+                Sent::Burst => progress.input_changes % 2 == 1 && last.1 >= 50,
                 Sent::Slowly => progress.received > 0,
             }
         });
