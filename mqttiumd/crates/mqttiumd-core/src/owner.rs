@@ -2304,7 +2304,8 @@ impl Owner {
             self.keep_discovery_of(session, old);
             // The next one, if it is there already, reads them back.
             if self.page_reads_wait {
-                self.pubsub.deliveries.evict_session(session, None, 0);
+                let now = self.message_now;
+                self.pubsub.deliveries.evict_session(session, None, 0, now);
             }
         }
         if let Some(new) = connection {
