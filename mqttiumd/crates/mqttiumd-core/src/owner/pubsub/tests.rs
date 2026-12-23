@@ -3689,12 +3689,12 @@ fn message_expiry_recovered_or_previously_uncertain_claim_never_becomes_certainl
         .unwrap();
     message_clock(&mut owner, 12);
     assert!(message_progress(&mut owner, frame, key, FrameProgress::Expired).is_empty());
+    // Not removed: it may have left before. It goes again, as itself.
     let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-    assert!(
-        !effects
-            .iter()
-            .any(|(_, e)| matches!(e, Effect::Persist { .. } | Effect::EmitPublish { .. }))
-    );
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::EmitPublish { packet_id, dup: true, .. })] if packet_id.get() == 1
+    ));
     assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
     assert_eq!(owner.pubsub.deliveries.len(), 1);
 }
