@@ -51,6 +51,27 @@ pub(super) struct RetainedFlight {
     /// The retained PUBLISH it stores: a fenced command is issued again
     /// from it (record 0071). Its topic and payload are shared, not copied.
     packet: InboundPacket,
+    /// The message has its record without a target: it has one at most,
+    /// whatever is lost of it later.
+    loss_recorded: bool,
+}
+
+impl RetainedFlight {
+    /// Records that the store keeps nothing of the message for some of those
+    /// it owed it to, unless the message has its record.
+    fn dropped(&self, reason: Qos0DropReason, draft: &mut Draft) -> Result<(), Stop> {
+        if self.loss_recorded {
+            return Ok(());
+        }
+        draft.emit(|| Effect::Qos0Dropped {
+            origin: Qos0Origin::Volatile {
+                publication: self.origin,
+            },
+            target: None,
+            reason,
+        })?;
+        Ok(())
+    }
 }
 
 /// A message published at QoS 0, for its connected receivers.
@@ -1457,7 +1478,8 @@ impl Owner {
                 None => absent.push(*target),
             }
         }
-        let flight = self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
+        let mut flight =
+            self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
         let message = LiveMessage {
             origin: live,
             topic: topic.clone(),
@@ -1466,10 +1488,12 @@ impl Owner {
             properties: properties.clone(),
         };
         let count = lanes.len();
+        let live = self.plan_live(message, lanes.into_iter(), count, draft)?;
+        flight.loss_recorded = selected.is_none() || (count != 0 && live.is_none());
         Ok(changed(Change::RetainedSubmit {
             connection,
             flight: alloc::boxed::Box::new(flight),
-            live: self.plan_live(message, lanes.into_iter(), count, draft)?,
+            live,
         }))
     }
     /// Submits the retained QoS 0 command of `packet` from the session at
@@ -1597,6 +1621,7 @@ impl Owner {
             retired: false,
             targets: selected,
             packet: packet.clone(),
+            loss_recorded: false,
         })
     }
     fn plan_retained_qos0_result(
@@ -1632,15 +1657,7 @@ impl Owner {
             .in_flight
             .phase
             .on(CommandEvent::StoreResult(OutcomeClass::of(&outcome)));
-        let mut dropped = |reason| {
-            draft.emit(|| Effect::Qos0Dropped {
-                origin: Qos0Origin::Volatile {
-                    publication: flight.origin,
-                },
-                target: None,
-                reason,
-            })
-        };
+        let mut dropped = |reason| flight.dropped(reason, draft);
         let (phase, facts) = match (verdict, outcome) {
             (Verdict::Transition(CommandPhase::Committed), StoreOutcome::Committed(facts)) => {
                 match facts {
@@ -4141,22 +4158,18 @@ impl Owner {
                 let exists = |target: &&super::routing::Selected| {
                     self.survives(target.session, target.revision)
                 };
-                Some(self.retained_qos0_flight(
+                let mut flight = self.retained_qos0_flight(
                     session,
                     (source.generation, kept.origin.ingress_order),
                     &kept.packet,
                     kept.targets.iter().filter(exists).copied().collect(),
                     draft,
-                )?)
+                )?;
+                flight.loss_recorded = kept.loss_recorded;
+                Some(flight)
             }
             None => {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: Qos0Origin::Volatile {
-                        publication: kept.origin,
-                    },
-                    target: None,
-                    reason: Qos0DropReason::WriteFailed,
-                })?;
+                kept.dropped(Qos0DropReason::WriteFailed, draft)?;
                 None
             }
         };

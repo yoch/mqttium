@@ -5734,10 +5734,24 @@ fn a_retained_qos0_message_is_stored_for_the_absent_sessions_only() {
     assert_eq!(frames.len(), 1, "{sent:?}");
 }
 
-/// A retained QoS 0 message for more receivers than an admission takes is
-/// dropped for all of them. Its value still replaces the one of its topic.
-#[test]
-fn a_retained_qos0_message_for_too_many_receivers_keeps_its_value() {
+/// The reasons of the records without a target in `effects`.
+fn lost_for_all(effects: &[(EffectId, Effect)]) -> Vec<crate::contract::pubsub::Qos0DropReason> {
+    effects
+        .iter()
+        .filter_map(|(_, effect)| match effect {
+            Effect::Qos0Dropped {
+                target: None,
+                reason,
+                ..
+            } => Some(*reason),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A retained QoS 0 message for two receivers where an admission takes one:
+/// the drop is recorded, and the command that keeps its value is sent.
+fn retained_qos0_to_too_many() -> (World, EffectId, Command) {
     use crate::contract::pubsub::Qos0DropReason;
     let mut facts = fixture(EPOCH);
     facts[1] = RecoveredFact::Limits {
@@ -5753,27 +5767,120 @@ fn a_retained_qos0_message_for_too_many_receivers_keeps_its_value() {
     world.owner.lifecycle_enabled = true;
     world.applied(retained_qos0_packet(1));
     let sent = run_volatile(&mut world);
-    let [
-        (
-            _,
-            Effect::Qos0Dropped {
-                target: None,
-                reason,
-                ..
-            },
-        ),
-        (_, Effect::Persist { command }),
-        (_, Effect::ArmDeadline { .. }),
-    ] = &sent[..]
-    else {
-        panic!("{sent:?}")
+    assert_eq!(lost_for_all(&sent), [Qos0DropReason::CapacityExceeded]);
+    let (effect, command) = only_command(sent);
+    (world, effect, command)
+}
+
+fn only_command(effects: Vec<(EffectId, Effect)>) -> (EffectId, Command) {
+    let mut commands = effects.into_iter().filter_map(|(id, effect)| match effect {
+        Effect::Persist { command } => Some((id, command)),
+        _ => None,
+    });
+    let only = commands.next().expect("a command");
+    assert!(commands.next().is_none(), "one command");
+    only
+}
+
+/// What the store's answer to `command` brings out.
+fn answer_to(
+    world: &mut World,
+    effect: EffectId,
+    command: &Command,
+    outcome: StoreOutcome,
+) -> Vec<(EffectId, Effect)> {
+    world.applied(Input::StoreResult {
+        effect,
+        operation: command.recipe.operation(),
+        reply: StoreReply::Outcome(outcome),
+    });
+    run_volatile(world)
+}
+
+/// The store had no room for the value of `command` either.
+fn without_its_value(command: &Command) -> StoreOutcome {
+    let Recipe::RetainedQos0(value) = command.recipe.get() else {
+        panic!("{command:?}")
     };
-    assert_eq!(*reason, Qos0DropReason::CapacityExceeded);
+    StoreOutcome::Committed(CommitFacts::RetainedQos0Short {
+        publication: value.publication,
+        value: false,
+    })
+}
+
+/// The deadline at which a command the store fenced is issued again.
+fn kept_until(effects: &[(EffectId, Effect)]) -> DeadlineToken {
+    let armed = effects.iter().find_map(|(_, effect)| match effect {
+        Effect::ArmDeadline { token, .. } => Some(*token),
+        _ => None,
+    });
+    armed.expect("armed")
+}
+
+/// A retained QoS 0 message for more receivers than an admission takes is
+/// dropped for all of them. Its value still replaces the one of its topic; if
+/// the store has no room for that one either, the message is lost once: it
+/// has one record.
+#[test]
+fn a_retained_qos0_message_for_too_many_receivers_keeps_its_value() {
+    let (mut world, effect, command) = retained_qos0_to_too_many();
     let Recipe::RetainedQos0(value) = command.recipe.get() else {
         panic!("{command:?}")
     };
     assert!(value.targets.is_empty());
     assert_eq!(value.costs.references, References::new(1));
+    let said = answer_to(&mut world, effect, &command, without_its_value(&command));
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+}
+
+/// The first reason is the one recorded, whatever the store answers after it.
+#[test]
+fn a_retained_qos0_message_lost_then_refused_has_one_record() {
+    let (mut world, effect, command) = retained_qos0_to_too_many();
+    let refused = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
+    let said = answer_to(&mut world, effect, &command, refused);
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+}
+
+/// A command issued again is still that of a message whose loss is recorded,
+/// and so is one that its session leaves behind.
+#[test]
+fn a_retained_qos0_message_lost_then_fenced_has_one_record() {
+    let fenced = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+    let again = |token| Input::Deadline {
+        token,
+        now: LogicalTime::new(10_000),
+    };
+    let (mut world, effect, command) = retained_qos0_to_too_many();
+    let kept = kept_until(&answer_to(&mut world, effect, &command, fenced));
+    world.applied(again(kept));
+    let (effect, command) = only_command(run_volatile(&mut world));
+    let said = answer_to(&mut world, effect, &command, without_its_value(&command));
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+
+    let (mut world, effect, command) = retained_qos0_to_too_many();
+    let kept = kept_until(&answer_to(&mut world, effect, &command, fenced));
+    world
+        .owner
+        .retire_session(SessionId::new(1))
+        .expect("the publisher's");
+    world.applied(again(kept));
+    let said = run_volatile(&mut world);
+    assert!(world.owner.pubsub.retained.is_none());
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
+}
+
+/// The queue of the connected receivers has no room for the message, and the
+/// store has none for its value.
+#[test]
+fn a_retained_qos0_message_without_room_twice_has_one_record() {
+    use crate::contract::pubsub::Qos0DropReason;
+    let mut world = burst_world_of(1);
+    let (effect, command, sent) = retained_qos0_to_one_absent(&mut world);
+    assert_eq!(lost_for_all(&sent), [Qos0DropReason::CapacityExceeded]);
+    assert!(volatile_frames(&sent, 12).is_empty(), "{sent:?}");
+    let said = answer_to(&mut world, effect, &command, without_its_value(&command));
+    assert!(lost_for_all(&said).is_empty(), "{said:?}");
 }
 
 /// One work turn of `session`: the read of the store it asks for, if any.
