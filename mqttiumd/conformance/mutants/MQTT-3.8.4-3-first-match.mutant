@@ -1,23 +1,23 @@
-diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 1cd637c3..e37685a5 100644
---- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-+++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -1108,6 +1108,9 @@ pub(super) fn subscribe(
-             && (change.options.retain_handling() == 0
-                 || change.options.retain_handling() == 1 && !existed)
-         {
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
+index 8479e49f9..796c63aa4 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
+@@ -262,9 +262,17 @@ pub(super) fn subscribe(
+             return Ok(facts);
+         };
+         let mut plans = Vec::with_capacity(found.len());
++        let mut replayed_walk = None;
+         for message in found {
+-            let (_, _, granted, options) = asked[message.walk];
++            let (_, filter, granted, options) = asked[message.walk];
 +            // MUTANT MQTT-3.8.4-3 (first match): an identical filter already
 +            // held replays only its first matching retained message.
-+            let first_plan = plans.len();
-             for_each_retained(base, delta, |topic, entry| {
-                 if mqttiumd_contract::topic::matches(name, topic)
-                     && !(change.options.no_local()
-@@ -1123,7 +1126,7 @@ pub(super) fn subscribe(
-                         ),
-                         (Some(_), None) => false,
-                     };
--                    if eligible {
-+                    if eligible && !(existed && plans.len() > first_plan) {
-                         plans.push(ReplayPlan {
-                             topic,
-                             version: entry.publication,
++            if replayed_walk == Some(message.walk) && route(conn, update.session, filter)?.is_some()
++            {
++                continue;
++            }
+             if reader.reads(message.topic, message.value, options)? {
++                replayed_walk = Some(message.walk);
+                 let qos = message.value.qos.min(granted);
+                 plans.push((message.topic, message.value, qos));
+             }

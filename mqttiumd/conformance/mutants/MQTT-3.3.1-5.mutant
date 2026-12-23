@@ -1,14 +1,14 @@
-diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 1cd637c3..80d5c3c5 100644
---- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-+++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -1166,7 +1166,8 @@ pub(super) fn subscribe(
-                     .ok_or(Abort::Fault)?,
-             ),
-         );
--        let qos = plan.pub_qos.min(plan.granted);
-+        // MUTANT MQTT-3.3.1-5: the retained message is replayed at QoS 1 at most.
-+        let qos = plan.pub_qos.min(plan.granted).min(Qos::AtLeastOnce);
-         let payload_bytes = plan.payload.to_be_bytes();
-         conn.prepare_cached(
-             "INSERT INTO \
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
+index 8479e49f9..91851a6df 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/replay.rs
+@@ -265,7 +265,8 @@ pub(super) fn subscribe(
+         for message in found {
+             let (_, _, granted, options) = asked[message.walk];
+             if reader.reads(message.topic, message.value, options)? {
+-                let qos = message.value.qos.min(granted);
++                // MUTANT MQTT-3.3.1-5: the retained message is replayed at QoS 1 at most.
++                let qos = message.value.qos.min(granted).min(Qos::AtLeastOnce);
+                 plans.push((message.topic, message.value, qos));
+             }
+         }
