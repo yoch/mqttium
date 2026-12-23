@@ -10,7 +10,8 @@
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
     "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs"
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_beside_commands.rs"
   ],
   "replays": [
     {
@@ -48,6 +49,10 @@
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
       "test": "a_page_that_brings_the_row_opens_the_lane"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_beside_commands.rs",
+      "test": "a_message_goes_behind_the_copies_of_an_earlier_subscribe"
     }
   ],
   "mutant_actions": {},
@@ -334,6 +339,18 @@
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
           "test": "a_row_said_between_two_pages_keeps_the_lane_closed"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-live-beside-its-subscribe.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_beside_commands.rs",
+          "test": "a_message_goes_behind_the_copies_of_an_earlier_subscribe"
         }
       ]
     }
