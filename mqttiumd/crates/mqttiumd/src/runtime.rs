@@ -478,6 +478,9 @@ pub struct Limits {
     /// Whether the configuration gives that number. Where it does not, the
     /// start lowers it to what the memory holds (`ConnectionLimit`).
     pub(crate) written: bool,
+    /// What bounds that number, as the `ready` event says it: the start
+    /// writes it (`ConnectionLimit::bound`).
+    pub(crate) connections_bound: &'static str,
     closing_inputs: usize,
     /// Per transport: the queued frames, one active and eight terminal
     /// receipts.
@@ -608,6 +611,7 @@ impl Limits {
         Self {
             connections,
             written: true,
+            connections_bound: "written",
             closing_inputs: 2 * connections,
             frames,
             terminal_inputs: 2 * frames + effect_box,

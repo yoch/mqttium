@@ -738,6 +738,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     if served.connections < limits.connections {
         limits = Limits::new(served.connections).with_settings(limits.settings);
     }
+    limits.connections_bound = served.bound;
     events
         .emit(
             "starting",
@@ -2856,7 +2857,7 @@ pub(super) fn run_inner_with(
                 "epoch": epoch.get().to_string(),
                 "incarnation": incarnation.get().to_string(),
                 "max_connections": limits.connections,
-                "max_connections_bound": served.bound,
+                "max_connections_bound": limits.connections_bound,
                 "max_sessions": capacities.sessions,
                 "max_packet_bytes": net::MAX_PACKET_BYTES,
                 "max_client_id_bytes": limits.settings.max_client_id_bytes,
