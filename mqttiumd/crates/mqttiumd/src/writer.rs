@@ -23,12 +23,12 @@ use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, Budget, DurableState, DurableStore, ExpiryCursor, Held, Limits,
-    OpenReceipts, OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget,
-    ReadError, ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
-    SessionClockAnchor, SessionClockReading, SessionState, Shares, WillPage, WorkPage,
+    AdminCommand, AdminDone, Budget, DurableStore, ExpiryCursor, Limits, OpenReceipts, OverLimit,
+    POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
+    ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
+    SessionClockReading, SessionState, Shares, WillPage, WorkPage,
 };
-use mqttiumd_store_sqlite::SqliteStore;
+use mqttiumd_store_sqlite::{OpenError, SqliteStore, StateRows};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -139,6 +139,14 @@ impl StoreBackend {
         match self {
             Self::Log(s) => Some(s.wal_len()),
             _ => None,
+        }
+    }
+
+    fn session_clock(&mut self) -> Result<Option<SessionClockAnchor>, OpenError> {
+        match self {
+            Self::Durable(s) => s.read_rows(|rows| Ok(rows.meta().session_clock)),
+            Self::Log(s) => Ok(s.rows()?.meta().session_clock),
+            Self::Volatile { handle, .. } => Ok(handle.rows()?.meta().session_clock),
         }
     }
 
@@ -6379,12 +6387,9 @@ fn open_store_and_epoch(
     };
     let session_clock = match session_clock {
         Some(clock) => clock,
-        None => {
-            store
-                .snapshot()
-                .map_err(|e| Failure::read(e, ReadPhase::Snapshot))?
-                .session_clock
-        }
+        None => store
+            .session_clock()
+            .map_err(|e| Failure::read(e.read_error(), ReadPhase::Snapshot))?,
     };
     // The broker's time is established before the cleanup of the new epoch
     // derives any deadline from it, the length of the stop included. Each
@@ -6451,17 +6456,14 @@ fn open_store_and_epoch(
         .map_err(|_| Failure::plain("opening_grant"))?;
     // Epoch opening atomically expires previous zero-retention transports.
     // The first snapshot validated all durable discriminants before cleanup;
-    // only the post-opening state supplies recovery/cache authority. A store
-    // on disk may hold more payloads than the memory does: they stay there.
-    let opened = match &store {
-        StoreBackend::Durable(s) => s.snapshot_sizes().map(|state| Opened::of(&state, &limits)),
-        _ => store.snapshot().map(|state| Opened::of(&state, &limits)),
-    };
+    // only the post-opening state supplies recovery/cache authority. Its rows
+    // are read where they are, not copied.
     let Opened {
         sessions,
         collect_closed,
         over_budget,
-    } = opened.map_err(|e| Failure::read(e, ReadPhase::Snapshot))??;
+    } = Opened::of(&mut store, &limits)
+        .map_err(|e| Failure::read(e.read_error(), ReadPhase::Snapshot))?;
     let sqlite = match &mut store {
         StoreBackend::Durable(s) => {
             s.end_opening()
@@ -6495,21 +6497,29 @@ struct Opened {
 }
 
 impl Opened {
-    fn of<P>(state: &DurableState<P>, run: &RunLimits) -> Result<Self, Failure> {
+    fn of(store: &mut StoreBackend, run: &RunLimits) -> Result<Self, OpenError> {
+        match store {
+            StoreBackend::Durable(s) => s.read_rows(|rows| Self::of_rows(rows, run)),
+            StoreBackend::Log(s) => Self::of_rows(&s.rows()?, run),
+            StoreBackend::Volatile { handle, .. } => Self::of_rows(&handle.rows()?, run),
+        }
+    }
+
+    fn of_rows(state: &impl StateRows, run: &RunLimits) -> Result<Self, OpenError> {
         let mut sessions = BTreeMap::new();
-        for (id, s) in &state.sessions {
+        state.sessions(|id, s| {
             if s.state != SessionState::Active {
-                continue;
+                return Ok(());
             }
             let client = SharedBytes::copy_from(&s.client_id, MAX_CLIENT)
-                .map_err(|_| Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot))?;
+                .map_err(|_| ReadError::LimitExceeded)?;
             if sessions.len() >= run.limits.max_sessions {
-                return Err(Failure::read(ReadError::LimitExceeded, ReadPhase::Snapshot));
+                return Err(ReadError::LimitExceeded.into());
             }
             sessions.insert(
                 client.clone(),
                 Session {
-                    id: *id,
+                    id,
                     revision: s.revision,
                     client,
                     present: true,
@@ -6518,15 +6528,24 @@ impl Opened {
                     detached: s.detached.map(Box::new),
                 },
             );
-        }
-        let left = state.operations.values().map(|r| r.recipe.len() as u64);
-        let collect_closed = state.receipt_frontiers.len() >= 32
-            || state.accounts.receipt_slots.get() >= 4096
-            || left.sum::<u64>() > OpenReceipts::LEFT_BYTES;
+            Ok(())
+        })?;
+        let (mut left, mut origins) = (0u64, 0);
+        state.operations(|_, r| {
+            left += r.recipe.len() as u64;
+            Ok(())
+        })?;
+        state.receipt_frontiers(|_| {
+            origins += 1;
+            Ok(())
+        })?;
+        let accounts = state.meta().accounts;
         Ok(Self {
             sessions,
-            collect_closed,
-            over_budget: Held::of(state).over_budget(&run.limits.budget).collect(),
+            collect_closed: origins >= 32
+                || accounts.receipt_slots.get() >= 4096
+                || left > OpenReceipts::LEFT_BYTES,
+            over_budget: accounts.over_budget(&run.limits.budget).collect(),
         })
     }
 }

@@ -275,7 +275,7 @@ impl SessionTable {
         self.len += 1;
     }
 
-    pub(crate) fn insert_record(&mut self, id: SessionId, record: SessionRecord) {
+    pub(crate) fn insert_record(&mut self, id: SessionId, record: &SessionRecord) {
         let client_id = SharedBytes::copy_from(&record.client_id, record.client_id.len())
             .expect("in-memory client_id fits its own length");
         let owner = record.owner.as_ref().map(|owner| {

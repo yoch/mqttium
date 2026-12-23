@@ -502,6 +502,15 @@ pub(crate) struct RetainedEntry {
 }
 
 impl RetainedEntry {
+    pub(super) fn record(&self) -> RetainedRecord {
+        RetainedRecord {
+            publication: self.publication,
+            stored_rev: self.stored_rev,
+            producer_client_id: self.producer_client_id.to_vec(),
+            producer_owner: self.producer_owner.as_deref().map(<[u8]>::to_vec),
+        }
+    }
+
     /// What it adds to the message it is.
     fn accounts(&self) -> Accounts {
         Accounts::retained(
@@ -564,17 +573,35 @@ impl RetainedCache {
     /// counted (`check_row_counts`), without copying payload bytes.
     fn load(conn: &Connection) -> Result<Self, Fault> {
         let mut cache = Self::default();
-        let mut stmt = conn.prepare_cached(
+        each(conn, |topic, entry| -> Result<(), Fault> {
+            cache.topics.insert(topic, entry);
+            Ok(())
+        })?;
+        Ok(cache)
+    }
+}
+
+/// Gives each retained message to `take`, in the order of their topics. The
+/// lengths and the reference counts of their payloads are held against the rows
+/// they depend on.
+pub(super) fn each<E: From<Fault>>(
+    conn: &Connection,
+    mut take: impl FnMut(&[u8], RetainedEntry) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut statement = conn
+        .prepare_cached(
             "SELECT \
              r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
              y.length,y.refs,length(y.bytes),p.expiry_from,p.expiry_interval,\
              p.source,p.payload,r.producer_owner,coalesce(length(p.properties),0),r.stored_rev \
              FROM retained r LEFT JOIN publications p \
              ON p.id=r.publication \
-             LEFT JOIN payloads y ON y.id=p.payload",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
+             LEFT JOIN payloads y ON y.id=p.payload ORDER BY r.topic",
+        )
+        .map_err(Fault::from)?;
+    let mut rows = statement.query([]).map_err(Fault::from)?;
+    while let Some(row) = rows.next().map_err(Fault::from)? {
+        let entry = || -> Result<(&[u8], RetainedEntry), Fault> {
             let topic = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES)?;
             let client = reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES)?;
             let producer_owner = sessions::owner(row, 14)?;
@@ -605,7 +632,7 @@ impl RetainedCache {
                 .map_err(|_| Fault::Corrupt)?;
             let stored_rev = Revision::new(blob_u64(reader::borrow_blob(row, 16, 8)?)?);
             let producer_client_id: std::sync::Arc<[u8]> = std::sync::Arc::from(client);
-            cache.topics.insert(
+            Ok((
                 topic,
                 RetainedEntry {
                     publication,
@@ -619,10 +646,12 @@ impl RetainedCache {
                     own_bytes,
                     expiry,
                 },
-            );
-        }
-        Ok(cache)
+            ))
+        };
+        let (topic, entry) = entry()?;
+        take(topic, entry)?;
     }
+    Ok(())
 }
 
 pub(super) fn ensure_loaded<'a>(
@@ -654,28 +683,6 @@ pub(super) fn current_entry<'a>(
         };
     }
     base.topics.get(topic)
-}
-
-/// The retained messages of a snapshot, whose rows were read within its budget
-/// first (`reader::snapshot`). Payload lengths and reference counts are
-/// validated without copying payload bytes.
-pub(super) fn snapshot(conn: &Connection) -> Result<BTreeMap<Vec<u8>, RetainedRecord>, Fault> {
-    let cache = RetainedCache::load(conn)?;
-    Ok(cache
-        .topics
-        .iter()
-        .map(|(topic, entry)| {
-            (
-                topic.to_vec(),
-                RetainedRecord {
-                    publication: entry.publication,
-                    stored_rev: entry.stored_rev,
-                    producer_client_id: entry.producer_client_id.to_vec(),
-                    producer_owner: entry.producer_owner.as_deref().map(<[u8]>::to_vec),
-                },
-            )
-        })
-        .collect())
 }
 
 /// One retained message leaves its topic, with what it took (`retained`,

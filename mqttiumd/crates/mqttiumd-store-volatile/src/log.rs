@@ -63,7 +63,7 @@ use mqttiumd_store_api::{
     SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    GroupRefused, OpenError, PreparedImage, StoragePolicy, StoredState, WriterLease,
+    GroupRefused, OpenError, PreparedImage, StateRows, StoragePolicy, StoredState, WriterLease,
     acquire_writer_lock, prepare_state_image_in, remove_state_sidecars, sync_parent_dir,
 };
 
@@ -1516,10 +1516,10 @@ impl LogStore {
 
         // Everything is read, and held against the limits of this run,
         // before anything is written: a refusal changes nothing of the store.
-        let (state, checkpoint) = StoredState::read(path, policy.as_ref())?;
-        let checkpoint_rev = state.revision;
-        let incarnation = state.ledger.incarnation();
-        let mut store = VolatileStore::reopen(state);
+        let (mut store, checkpoint) =
+            StoredState::read(path, policy.as_ref(), |rows| VolatileStore::of_rows(rows))?;
+        let checkpoint_rev = store.revision;
+        let incarnation = store.ledger.incarnation();
         let paths = LogPaths {
             path,
             wal_path: &wal_path,
@@ -1925,6 +1925,11 @@ impl LogStore {
     /// Bounded attachment barrier, O(log N) via `VolatileStore::has_will_for_client`.
     pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
         self.store.has_will_for_client(client)
+    }
+
+    /// The state of the tables under the log ([`VolatileStore::rows`]).
+    pub fn rows(&mut self) -> Result<impl StateRows, ReadError> {
+        self.store.rows()
     }
 
     /// Borrow the underlying in-memory [`VolatileStore`].
@@ -4696,9 +4701,9 @@ mod tests {
     /// What the store at `path` holds for a program whose SUBSCRIBEs serve
     /// themselves what `bounds` allow.
     fn read_under(path: &Path, bounds: InlineBounds) -> DurableState {
-        let (image, _) = StoredState::read(path, None).unwrap();
-        let (revision, incarnation) = (image.revision, image.ledger.incarnation());
-        let mut store = VolatileStore::reopen(image);
+        let (mut store, _) =
+            StoredState::read(path, None, |rows| VolatileStore::of_rows(rows)).unwrap();
+        let (revision, incarnation) = (store.revision, store.ledger.incarnation());
         store.set_inline_replays(bounds);
         let paths = LogPaths {
             path,
@@ -4964,9 +4969,9 @@ mod tests {
         };
         let kept = files();
         {
-            let (state, stored) = StoredState::read(&path, None).unwrap();
-            let (revision, incarnation) = (state.revision, state.ledger.incarnation());
-            let mut store = VolatileStore::reopen(state);
+            let (mut store, stored) =
+                StoredState::read(&path, None, |rows| VolatileStore::of_rows(rows)).unwrap();
+            let (revision, incarnation) = (store.revision, store.ledger.incarnation());
             damage(&mut store);
             let paths = LogPaths {
                 path: &path,
