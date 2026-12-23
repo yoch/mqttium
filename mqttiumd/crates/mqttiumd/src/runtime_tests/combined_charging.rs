@@ -69,9 +69,14 @@ const OPENS: usize = 16;
 /// messages, `READS` reads of work admitted at once, and a reply storage of
 /// `page_quota(READS) + ROOM` places.
 fn with_mode(mode: Mode, test: impl FnOnce(&mut Runtime<'_>)) {
+    with_stored_room(mode, 16, test);
+}
+
+/// The same, with `bytes` for the stored messages.
+fn with_stored_room(mode: Mode, bytes: u64, test: impl FnOnce(&mut Runtime<'_>)) {
     REFUSED.with(|r| r.set(false));
     let _uncapped = super::peer_deadlines::Uncapped::on();
-    OUTGOING_BYTES.with(|bytes| bytes.set(Some(16)));
+    OUTGOING_BYTES.with(|limit| limit.set(Some(bytes)));
     let test = |runtime: &mut Runtime<'_>| {
         runtime.set_in_flight_limit(READS);
         test(runtime);
@@ -516,4 +521,68 @@ fn direct_a_claim_refused_for_its_answer_is_made_again() {
 #[test]
 fn threaded_a_claim_refused_for_its_answer_is_made_again() {
     a_claim_refused_for_its_answer_is_made_again(Mode::Threaded);
+}
+
+/// Two clients whose sockets take nothing hold all the room, and a third waits
+/// to read. The first of the two sends a long burst, and reads once it is sent:
+/// the broker, which has no place for the answers, stops reading it. It is not
+/// the silent one: the other is closed, and the third gets its message.
+fn a_client_left_unread_is_not_the_silent_one(mode: Mode) {
+    with_stored_room(mode, 2_500, |runtime| {
+        let mut client = |id: &[u8], topic| subscriber(runtime, id, 8, SessionExpiry::Never, topic);
+        let mut clients = [client(b"unread-one", b'a'), client(b"unread-two", b'b')];
+        let (_, mut reader_client) = client(b"unread-reader", b'c');
+        let (publisher, _publisher_client) = client(b"unread-publisher", b'p');
+        for (generation, _) in &clients {
+            let blocked = [net::ScriptedWrite::WouldBlock; 10_000];
+            runtime.peers[generation].io.script_writes(&blocked);
+        }
+        for (id, topic) in [(1, b'a'), (2, b'b')] {
+            let message = [&[0, 1, topic, 0, id, 0][..], &[b'm'; 1_000]].concat();
+            runtime.packet(publisher, 0x32, message).unwrap();
+        }
+        let both = rounds_until(runtime, PATIENCE, |r| r.owner.page_holders().len() == 2);
+        assert!(both, "{mode:?}: both hold; {}", runtime.rest_report());
+        let first = runtime.owner.page_holders()[0].connection.generation;
+        if clients[1].0 == first {
+            clients.swap(0, 1);
+        }
+        let [(sending, sender_client), (silent, _silent_client)] = &mut clients;
+        // More than its queue of frames, the lane and the transport can hold.
+        let burst = net::OUTPUT_SLOTS + 2 * net::INPUT_SLOTS;
+        sender_client.write_all(&[0xc0, 0].repeat(burst)).unwrap();
+        let unread = rounds_until(runtime, PATIENCE, |r| {
+            r.peers[sending].io.output_progress().input_changes % 2 == 1
+        });
+        assert!(
+            unread,
+            "{mode:?}: its input stops; {}",
+            runtime.rest_report()
+        );
+        let message = [&[0, 1, b'c', 0, 3, 0][..], &[b'm'; 1_000]].concat();
+        runtime.packet(publisher, 0x32, message).unwrap();
+        let served = rounds_until(runtime, PATIENCE, |_| {
+            (received(&mut reader_client).iter()).any(|(kind, _)| kind & 0xf6 == 0x32)
+        });
+        assert!(
+            served,
+            "{mode:?}: the third reads; {}",
+            runtime.rest_report()
+        );
+        let ended = |r: &Runtime<'_>, generation| {
+            (r.peers.get(generation)).is_none_or(|peer| peer.io.terminal_reason().is_some())
+        };
+        assert!(ended(runtime, silent), "{mode:?}: the silent one is closed");
+        assert!(!ended(runtime, sending), "{mode:?}: the other one is not");
+    });
+}
+
+#[test]
+fn direct_a_client_left_unread_is_not_the_silent_one() {
+    a_client_left_unread_is_not_the_silent_one(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_client_left_unread_is_not_the_silent_one() {
+    a_client_left_unread_is_not_the_silent_one(Mode::Threaded);
 }
