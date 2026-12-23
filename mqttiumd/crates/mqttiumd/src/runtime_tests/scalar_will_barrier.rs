@@ -201,12 +201,6 @@ fn a_will_barrier_whose_incumbent_closed_goes_at_its_retry() {
 /// pass is not zero (no pass again and again for an instant past), and
 /// the one place the writer frees signals the coordinator, whose next pass
 /// sends the barrier.
-///
-/// The signals are told apart by the thread that raised them (the test's
-/// thread runs the coordinator and frees the place): a thread of the
-/// runtime may signal the coordinator meanwhile for work of its own, such
-/// as the store writer's answer to a command of the set-up, which a loaded
-/// machine delays past the rest.
 #[test]
 fn a_due_will_barrier_refused_by_a_full_lane_waits_for_its_place() {
     with_runtime(128, |runtime, _| {
@@ -217,7 +211,7 @@ fn a_due_will_barrier_refused_by_a_full_lane_waits_for_its_place() {
         let lane = HeldControlLane::full(runtime);
         let (generation, _socket) = pending_barrier(runtime, b"barrier-full", clock.now(), None);
         let _ = runtime.wake.take();
-        let _ = runtime.wake.take_sets_for_test();
+        let _ = signals(runtime);
         runtime.turn_at(clock.now()).unwrap();
         assert!(!sent(runtime, generation), "a full lane took the barrier");
         let now = clock.now();
@@ -226,21 +220,13 @@ fn a_due_will_barrier_refused_by_a_full_lane_waits_for_its_place() {
             matches!(until, Some(until) if until.is_none_or(|until| until > now)),
             "a barrier refused by a full lane makes the wait zero: {until:?}"
         );
-        let coordinator = thread::current().name().map(str::to_owned);
-        let own = |sets: Vec<crate::wake::WakeSet>| -> (Vec<String>, Vec<String>) {
-            let (own, other): (Vec<_>, Vec<_>) =
-                sets.into_iter().partition(|set| set.thread == coordinator);
-            let text =
-                |sets: Vec<crate::wake::WakeSet>| sets.iter().map(ToString::to_string).collect();
-            (text(own), text(other))
-        };
-        let (signalled, other) = own(runtime.wake.take_sets_for_test());
+        let (signalled, other) = signals(runtime);
         assert!(
             signalled.is_empty(),
             "signalled with no place freed: {signalled:?} (other threads: {other:?})"
         );
         assert!(matches!(lane.rx.try_recv(), Ok(ControlRequest::Barrier)));
-        let (signalled, other) = own(runtime.wake.take_sets_for_test());
+        let (signalled, other) = signals(runtime);
         assert!(
             !signalled.is_empty() && runtime.wake.is_pending(),
             "the place freed did not signal the coordinator (other threads: {other:?})"

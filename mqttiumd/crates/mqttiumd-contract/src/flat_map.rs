@@ -27,6 +27,8 @@ use crate::ids::{
 };
 use crate::scoped_map::ScopedKey;
 
+pub mod shared;
+
 const MIN_CAPACITY: usize = 16;
 
 /// Deterministic 64-bit Fibonacci mixer (2 instructions on ARM64: `mul` +
@@ -312,7 +314,7 @@ impl<K: FlatKey, V> FlatMap<K, V> {
 
     #[cold]
     #[inline(never)]
-    fn grow(&mut self, min_cap: usize) {
+    fn resize(&mut self, min_cap: usize) {
         let new_cap = min_cap.max(MIN_CAPACITY).next_power_of_two();
         let mask = new_cap - 1;
         let mut new_slots: Vec<Option<(K, V)>> = Vec::with_capacity(new_cap);
@@ -331,9 +333,9 @@ impl<K: FlatKey, V> FlatMap<K, V> {
     fn ensure_capacity_for_insert(&mut self) {
         let cap = self.slots.len();
         if cap == 0 {
-            self.grow(MIN_CAPACITY);
+            self.resize(MIN_CAPACITY);
         } else if (self.len + 1) * 2 > cap {
-            self.grow(cap * 2);
+            self.resize(cap * 2);
         }
     }
 
@@ -820,7 +822,7 @@ impl<K: FlatKey, V> SegmentedMap<K, V> {
             self.tables = (0..1usize << self.bits).map(|_| FlatMap::new()).collect();
         }
         if let Some(table) = self.table_mut(hash) {
-            table.grow(table.slots.len() * 2);
+            table.resize(table.slots.len() * 2);
         }
     }
 
