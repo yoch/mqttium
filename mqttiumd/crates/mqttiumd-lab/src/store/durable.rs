@@ -1163,7 +1163,7 @@ impl Staging for DurableState {
                         self.routes.remove(filter);
                     }
                 }
-                self.replay_streams.remove(&(session, filter.to_vec()));
+                replay_memory::stop(self, session, filter);
             }
         }
         let after = subscriptions(self, session);
@@ -1972,7 +1972,7 @@ fn cancel_session(
         targets.retain(|target| target.session != session);
     }
     state.routes.retain(|_, targets| !targets.is_empty());
-    state.replay_streams.retain(|(of, _), _| *of != session);
+    replay_memory::stop_all(state, session);
     if routes != 0 {
         state.route_revision = state
             .route_revision

@@ -837,6 +837,8 @@ pub struct Accounts {
     /// The topics and the encoded properties of the publications kept
     /// (`publication_bytes`). A retained message sent again to a new
     /// subscriber has a publication of its own, on the payload it shares.
+    /// With them, how far each replay has come
+    /// (`ReplayStreamRecord::own_bytes`).
     pub publication_bytes: u64,
     /// Those who hold them: one for each recipient and for a retained value.
     pub references: References,
@@ -1237,6 +1239,15 @@ pub struct ReplayStreamRecord {
     /// The last place of the topic tree a page has visited; None before the
     /// first page.
     pub after_topic: Option<Vec<u8>>,
+}
+
+impl ReplayStreamRecord {
+    /// What it takes of the memory of the stored messages: a topic may be
+    /// long, and the message it was read from may be gone.
+    #[must_use]
+    pub fn own_bytes(&self) -> u64 {
+        self.after_topic.as_ref().map_or(0, Vec::len) as u64
+    }
 }
 
 /// The durable QoS 1/2 obligations towards one session, read at recovery
