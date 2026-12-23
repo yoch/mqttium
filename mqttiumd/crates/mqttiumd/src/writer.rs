@@ -726,7 +726,7 @@ const GROUP: usize = if QUEUE < mqttiumd_store_sqlite::MAX_GROUP {
     mqttiumd_store_sqlite::MAX_GROUP
 };
 pub const MAX_CLIENT: usize = mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES;
-pub const MAX_TOPIC: usize = 1024;
+pub const MAX_TOPIC: usize = mqttiumd_contract::topic::MAX_TOPIC_BYTES;
 pub const MAX_PAYLOAD: usize = 1_048_576;
 const _: () = assert!(
     MAX_PAYLOAD <= mqttiumd_store_api::STORED_PAYLOAD_BYTES,

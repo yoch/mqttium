@@ -773,7 +773,7 @@ with Will Delay absent or zero. Other Will properties, including Message
 Expiry, are explicitly refused. SQLite schema10 is a new explicit format;
 old formats remain refused without modification or implicit migration.
 The separate reserve is 256 installed/pending intentions and 8 MiB of Will
-bytes; each topic is at most1024 bytes and payload at most65535 bytes.
+bytes; topic and payload are of at most 65,535 bytes each.
 
 Canonical format1/kind8 retains action subtags0–4 byte for byte. Action5
 `OpenWillAt` carries clean-start, the existing expiry encoding, optional

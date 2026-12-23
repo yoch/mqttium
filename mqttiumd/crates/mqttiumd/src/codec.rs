@@ -12,7 +12,7 @@ use mqttiumd_contract::properties::{
 };
 use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, SubscriptionOptions};
 use mqttiumd_contract::session::SessionExpiry;
-use mqttiumd_contract::topic::MAX_SEPARATORS;
+use mqttiumd_contract::topic::{MAX_SEPARATORS, MAX_TOPIC_BYTES};
 use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
 
 use crate::net::FrameBytes;
@@ -45,6 +45,7 @@ pub fn connect_response_version(body: &[u8]) -> Option<Version> {
 pub struct Bounds {
     pub max_packet: usize,
     pub max_client_id: usize,
+    /// Of a topic name, and of a filter of a SUBSCRIBE.
     pub max_topic: usize,
     pub max_payload: usize,
 }
@@ -412,8 +413,9 @@ pub(crate) fn topic(bytes: &[u8]) -> Result<usize, Error> {
     Ok(separators)
 }
 
-/// A topic name with more than `MAX_SEPARATORS` (MQTT 5 0x90).
-fn too_deep(code: &'static str) -> Error {
+/// A topic name longer than the bound or with more than `MAX_SEPARATORS`
+/// (MQTT 5 0x90).
+fn topic_refused(code: &'static str) -> Error {
     Error {
         reason: 0x90,
         ..oversized(code)
@@ -933,13 +935,13 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     {
         return Err(Error {
             peer_maximum,
-            ..oversized("WillTopicTooLarge")
+            ..topic_refused("WillTopicTooLarge")
         });
     }
     if will_separators > MAX_SEPARATORS {
         return Err(Error {
             peer_maximum,
-            ..too_deep("WillTopicTooDeep")
+            ..topic_refused("WillTopicTooDeep")
         });
     }
     if will_fields.as_ref().is_some_and(|(_, payload, _)| {
@@ -979,7 +981,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
                 topic: SharedBytes::copy_from(topic, bounds.max_topic.min(MAX_WILL_TOPIC_BYTES))
                     .map_err(|_| Error {
                         peer_maximum,
-                        ..oversized("WillTopicTooLarge")
+                        ..topic_refused("WillTopicTooLarge")
                     })?,
                 payload: SharedBytes::copy_from(
                     payload,
@@ -1100,7 +1102,8 @@ impl TopicCache {
         {
             return Ok(cached.clone());
         }
-        let fresh = SharedBytes::copy_from(bytes, max).map_err(|_| oversized("TopicTooLarge"))?;
+        let fresh =
+            SharedBytes::copy_from(bytes, max).map_err(|_| topic_refused("TopicTooLarge"))?;
         self.slots[idx] = Some(fresh.clone());
         Ok(fresh)
     }
@@ -1114,7 +1117,7 @@ fn publish_topic(version: Version, bytes: &[u8]) -> Result<(), Error> {
     }
     let _ = version;
     if topic(bytes)? > MAX_SEPARATORS {
-        return Err(too_deep("TopicTooDeep"));
+        return Err(topic_refused("TopicTooDeep"));
     }
     Ok(())
 }
@@ -1176,7 +1179,7 @@ fn valid_publish(
         publish_topic(version, topic_bytes)?;
         let payload = &body[input.at..];
         if topic_bytes.len() > bounds.max_topic {
-            return Err(oversized("TopicTooLarge"));
+            return Err(topic_refused("TopicTooLarge"));
         }
         if payload.len() > bounds.max_payload {
             return Err(oversized("PayloadTooLarge"));
@@ -1184,7 +1187,7 @@ fn valid_publish(
         let topic = match topic_cache.as_deref_mut() {
             Some(cache) => cache.intern(topic_bytes, bounds.max_topic)?,
             None => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
-                .map_err(|_| oversized("TopicTooLarge"))?,
+                .map_err(|_| topic_refused("TopicTooLarge"))?,
         };
         return Ok(ValidPublish {
             topic,
@@ -1235,7 +1238,7 @@ fn valid_publish(
     }
     // Check every field before making any application-owned copy.
     if topic_bytes.len() > bounds.max_topic {
-        return Err(oversized("TopicTooLarge"));
+        return Err(topic_refused("TopicTooLarge"));
     }
     if payload.len() > bounds.max_payload {
         return Err(oversized("PayloadTooLarge"));
@@ -1270,7 +1273,7 @@ fn valid_publish(
     let topic = match topic_cache {
         Some(cache) => cache.intern(topic_bytes, bounds.max_topic)?,
         None => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
-            .map_err(|_| oversized("TopicTooLarge"))?,
+            .map_err(|_| topic_refused("TopicTooLarge"))?,
     };
     Ok(ValidPublish {
         topic,
@@ -1759,12 +1762,20 @@ fn subscribe(
     }
     let mut parsed = Vec::with_capacity(MAX_FILTERS);
     let outside = props.unsupported;
-    // What a filter longer than the profile stores, or of more levels, is
-    // answered: it holds no subscription and can hold none.
+    // What a filter of more levels than a store keeps is answered, which holds
+    // no subscription and can hold none, and one longer than a SUBSCRIBE may
+    // carry: a limit of the broker for every client (0x97), not a filter that
+    // this one may not use (0x8F). An UNSUBSCRIBE may name a longer one,
+    // stored under a larger bound.
     let unstorable = match (unsubscribe, version) {
         (false, Version::V5) => 0x97,
         (false, Version::V311) => 0x80,
         (true, _) => 0x11,
+    };
+    let longest = if unsubscribe {
+        MAX_TOPIC_BYTES
+    } else {
+        bounds.max_topic
     };
     let mut count = 0usize;
     let mut answers = Vec::with_capacity(MAX_FILTERS);
@@ -1831,7 +1842,7 @@ fn subscribe(
                 .ok_or_else(|| protocol("InvalidSubscriptionOptions"))?;
         }
         count += 1;
-        let storable = text.len() <= bounds.max_topic && separators <= MAX_SEPARATORS;
+        let storable = text.len() <= longest && separators <= MAX_SEPARATORS;
         #[cfg(feature = "mutants")]
         if !storable
             && !unsubscribe
@@ -1862,7 +1873,7 @@ fn subscribe(
                 #[cfg(feature = "mutants")]
                 let text = &generalized.as_deref().unwrap_or(text);
                 filters.push(
-                    SharedBytes::copy_from(text, bounds.max_topic)
+                    SharedBytes::copy_from(text, longest)
                         .map_err(|_| oversized("FilterTooLarge"))?,
                 );
             }
@@ -1875,7 +1886,7 @@ fn subscribe(
             let mut filters = Vec::with_capacity(unit.len());
             for (text, qos, options) in unit {
                 filters.push(SubscriptionFilter {
-                    filter: SharedBytes::copy_from(text, bounds.max_topic)
+                    filter: SharedBytes::copy_from(text, longest)
                         .map_err(|_| oversized("FilterTooLarge"))?,
                     qos: *qos,
                     options: *options,
@@ -3414,8 +3425,9 @@ mod tests {
             assert_eq!(super::filter_ack_codes(version, &part), [1, 0x80]);
         }
         assert!(super::filter_ack_codes(Version::V311, &[0xb0, 2, 0, 1]).is_empty());
-        // A filter longer than the profile stores is answered for itself;
-        // its neighbours are served.
+        // A filter longer than a SUBSCRIBE may carry is answered for itself;
+        // its neighbours are served. An UNSUBSCRIBE of it is served: it may be
+        // stored since a larger bound.
         let long = [
             &[0u8, 1, 0][..],
             &2_000u16.to_be_bytes(),
@@ -3433,10 +3445,11 @@ mod tests {
             (false, vec![1], vec![Some(0x97), None])
         );
         let gone = [&[0u8, 1, 0][..], &2_000u16.to_be_bytes(), &[b'f'; 2_000]].concat();
-        assert_eq!(
-            split(super::decode(0xa2, &gone, BOUNDS).unwrap()),
-            (true, vec![], vec![Some(0x11)])
-        );
+        assert!(matches!(
+            super::decode(0xa2, &gone, BOUNDS),
+            Ok(Packet::Core(InboundPacket::Unsubscribe { filters, .. }))
+                if filters.as_slice()[0].as_slice() == [b'f'; 2_000]
+        ));
         // One of more levels than the broker serves is answered the same.
         for (first, options, code) in [(0x82, &[1u8][..], 0x97), (0xa2, &[], 0x11)] {
             let request = |separators: usize| {
@@ -3773,18 +3786,20 @@ mod tests {
             )
             .is_ok()
         );
-        for (name, body) in [
+        for (name, reason, body) in [
             (
                 "WillTopicTooLarge",
+                0x90,
                 will_connect(EXPIRY, &[], 0x0c, &vec![b't'; BOUNDS.max_topic + 1], b"p"),
             ),
             (
                 "WillPayloadTooLarge",
+                0x95,
                 will_connect(EXPIRY, &[], 0x0c, b"t", &vec![b'p'; BOUNDS.max_payload + 1]),
             ),
         ] {
             let error = decode(0x10, &body, BOUNDS).unwrap_err();
-            assert_eq!(error.code(), name);
+            assert_eq!((error.code(), error.reason_code()), (name, reason));
             assert_eq!(error.kind(), ErrorKind::Oversized);
         }
     }

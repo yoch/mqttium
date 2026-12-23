@@ -115,6 +115,7 @@ in its `restart_required` record.
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
 | `mqttiumd_max_client_id_bytes` | Length of the ClientID of a CONNECT; a longer one is refused (0x85, or return code 2 in MQTT 3.1.1) | 1,024 bytes | 23 to 65,535 bytes | Raising serves clients with longer identifiers. No other limit counts the ClientIDs of the sessions: the broker keeps, in memory and in the store, up to this many bytes for each session `global_max_clients` allows, 4 MiB by default and 6.5 GB for 100,000 clients at 65,535 bytes. Lowering refuses the clients whose ClientID is longer: a store that holds one opens all the same, and its session waits for the setting to be raised, or expires |
+| `mqttiumd_max_topic_bytes` | Length of the topic of a message, of the topic of a Will, and of a filter of a SUBSCRIBE. A PUBLISH with a longer topic closes the connection (DISCONNECT 0x90 in MQTT 5), a CONNECT with a longer Will topic is refused (0x90, or return code 3 in MQTT 3.1.1), a longer filter is refused for itself (0x97, or 0x80 in MQTT 3.1.1) | 1,024 bytes | 1 to 65,535 bytes | Raising serves longer topics. The topics of the stored messages count in `mqttiumd_stored_messages_limit`, but no limit counts the filters: the broker keeps, in memory and in the store, up to this many bytes for each subscription `mqttiumd_max_subscriptions` allows, 21 MB by default and 33 GB for 500,000 subscriptions at 65,535 bytes. The messages on their way to a slow client, 1,248 at most at QoS 0, are counted by their payload, not by their topic. Lowering keeps what is stored with a longer topic or filter: the messages are delivered, the subscriptions served, and an UNSUBSCRIBE removes them |
 | `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 3.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
@@ -515,7 +516,7 @@ or topic-alias support. The announced size follows the payload limit: no
 PUBLISH within it carries more than 1,048,576 bytes of payload, so none is refused
 for its size. The announcement is also a limit: an MQTT 5 packet larger than
 it, of any kind, is answered DISCONNECT 0x95 and the connection is closed.
-The transport itself reads frames up to 1,114,112 bytes, which a CONNECT with a
+The transport itself reads frames up to 1,115,136 bytes, which a CONNECT with a
 large Will needs before any announcement, and which bounds an MQTT 3.1.1
 packet, to whose client nothing is announced. Maximum QoS is omitted: that property can
 only encode 0 or 1, while this profile accepts incoming QoS 2.
@@ -540,12 +541,16 @@ The core takes eight in one request, so a larger one is served as the sequence
 of its unit requests, in order, each authorized as a request of its own, and
 acknowledged once with one code per filter: what it leaves subscribed or
 removed is what the unit requests would leave (MQTT-3.8.4-5, MQTT-3.10.4-6).
-No other packet of the connection is taken while it lasts. A filter longer
-than 1,024 bytes, or with more than 200 `/`, holds no subscription and can hold
-none: it is answered for itself (0x97 in a SUBACK, 0x80 in MQTT 3.1.1, 0x11 in
-an MQTT 5 UNSUBACK) and its neighbours are served. A topic name has at most
-200 `/` too: a PUBLISH with more closes the connection (0x90), and a CONNECT
-whose Will has more is refused (0x90, return code 3 in MQTT 3.1.1).
+No other packet of the connection is taken while it lasts. A filter of a
+SUBSCRIBE longer than `mqttiumd_max_topic_bytes`, 1,024 by default, or with
+more than 200 `/`, is refused for itself (0x97, 0x80 in MQTT 3.1.1) and its
+neighbours are served: 0x97 names a limit of the broker, the same for every
+client, where 0x8F would say that this client may not use the filter. An
+UNSUBSCRIBE takes a filter of any length, which may be stored since a larger
+setting; one with more than 200 `/` holds no subscription (0x11 in MQTT 5). A
+topic name has the same two bounds: a PUBLISH past one closes the connection
+(0x90), and a CONNECT whose Will is past one is refused (0x90, return code 3 in
+MQTT 3.1.1).
 
 ## Bounds and transport
 
@@ -562,10 +567,10 @@ with it, at sixteen connections.
 | Subscriptions (`mqttiumd_max_subscriptions`) | 128 | 20,480 by default |
 | Filters per core request | 8 | 8; a larger SUBSCRIBE is split |
 | Receivers of a publication (`mqttiumd_max_receivers`) | 16 | 1,024 by default |
-| Packet read from the transport, bytes | 65,536 | 1,114,112 |
+| Packet read from the transport, bytes | 65,536 | 1,115,136 |
 | Maximum Packet Size announced, bytes | 32,776 | 1,048,584 |
 | ClientID (`mqttiumd_max_client_id_bytes`), bytes | 1,024 | 1,024 by default |
-| Topic and filter, bytes | 1,024 | 1,024 |
+| Topic and filter (`mqttiumd_max_topic_bytes`), bytes | 1,024 | 1,024 by default |
 | `/` of a topic and of a filter | | 200, as Mosquitto |
 | Payload, bytes | 32,768 | 1,048,576 |
 | Payload of a Will, bytes | 32,768 | 65,535, the most a CONNECT carries |
@@ -1683,8 +1688,8 @@ the saved producer ClientID; normal output QoS0/1 and durable Finish apply to it
 targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
-There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 65,535 payload bytes and 1,024 topic
-bytes each. They and the messages they become have the last eighth of
+There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 65,535 payload bytes and
+`mqttiumd_max_topic_bytes` topic bytes each. They and the messages they become have the last eighth of
 `mqttiumd_stored_messages_limit`, and of the number of stored messages, that no
 other message takes. The receipts of the CONNECTs with a Will are bounded in the
 stores too, at 16 MiB, which the waits of the owner and the sweep of a start keep

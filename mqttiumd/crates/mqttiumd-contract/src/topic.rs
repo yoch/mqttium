@@ -1,5 +1,9 @@
 //! MQTT 5 topic filters, byte-exact UTF-8 levels, no normalization (ADR 0031).
 
+/// The most bytes of a topic name and of a filter: the length of a string of
+/// MQTT.
+pub const MAX_TOPIC_BYTES: usize = u16::MAX as usize;
+
 /// The most `/` of a topic name and of a filter, as in Mosquitto. The filters
 /// with a wildcard are a tree of one node for each level, that the core walks
 /// by recursion; a retained replay visits each level of the topics it meets.
@@ -9,7 +13,7 @@ pub const MAX_SEPARATORS: usize = 200;
 #[must_use]
 pub fn valid_filter(filter: &[u8]) -> bool {
     if filter.is_empty()
-        || filter.len() > usize::from(u16::MAX)
+        || filter.len() > MAX_TOPIC_BYTES
         || filter.starts_with(b"$share/")
         || filter.contains(&0)
         || core::str::from_utf8(filter).is_err()
@@ -44,7 +48,7 @@ pub fn valid_name(name: &[u8]) -> bool {
         }
     }
     !name.is_empty()
-        && name.len() <= usize::from(u16::MAX)
+        && name.len() <= MAX_TOPIC_BYTES
         && separators <= MAX_SEPARATORS
         && core::str::from_utf8(name).is_ok()
 }

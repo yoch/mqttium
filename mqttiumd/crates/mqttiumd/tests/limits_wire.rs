@@ -1086,6 +1086,92 @@ fn the_longest_client_id_and_will_are_served() {
     }
 }
 
+/// Topics and filters of 65,535 bytes, the longest, under
+/// `mqttiumd_max_topic_bytes` 65535: eight filters in one SUBSCRIBE, a
+/// PUBLISH with the longest payload too, a Will, a retained message and one
+/// kept for an absent client. A later run under the default bound delivers
+/// what is stored, takes the UNSUBSCRIBE of the filters it holds, and refuses
+/// one byte more than 1,024 in a SUBSCRIBE (its neighbour is granted), in a
+/// PUBLISH and in a Will.
+#[test]
+fn the_longest_topics_are_served() {
+    let filters: Vec<String> = (0..8)
+        .map(|n| {
+            let end = if n % 2 == 0 { "/#" } else { "ff" };
+            format!("{n}/{}{end}", "f".repeat(65_531))
+        })
+        .collect();
+    let requests: Vec<(&str, u8)> = filters.iter().map(|filter| (filter.as_str(), 1)).collect();
+    let names: Vec<&str> = filters.iter().map(String::as_str).collect();
+    let (parent, exact) = (names[0].strip_suffix("/#").unwrap(), names[1]);
+    let payload = vec![b'p'; 1_048_576];
+    let will = |topic: &str| Will {
+        topic: topic.into(),
+        payload: b"gone".to_vec(),
+        retain: false,
+    };
+    let over = "g".repeat(1_025);
+    for (mode, shards) in [
+        ("durable", "0"),
+        ("log", "0"),
+        ("volatile", "0"),
+        ("durable", "2"),
+    ] {
+        let what = format!("{mode}, {shards} shards");
+        let options = ["--storage-mode", mode, "--delivery-shards", shards];
+        let broker = Broker::configured("mqttiumd_max_topic_bytes 65535\n", &options);
+        assert_eq!(number(&broker.ready()["max_topic_bytes"]), Some(65_535));
+        let (mut keeper, _) = Client::session(broker.addr, "keeper", true, KEEP);
+        assert_eq!(keeper.subscribe(1, &requests), [1; 8], "{what}");
+
+        // MQTT 3.1.1, to whose client no packet size is announced.
+        let mut legacy = Client::open(broker.addr, "legacy");
+        legacy.send(&packet(0x10, b"\0\x04MQTT\x04\x02\0\0\0\x06legacy"));
+        assert_eq!(legacy.expect(0x20), [0, 0], "{what}");
+        let mut longest = Vec::new();
+        field(exact.as_bytes(), &mut longest);
+        longest.extend_from_slice(&[0, 1]);
+        longest.extend_from_slice(&payload);
+        legacy.send(&packet(0x33, &longest));
+        assert_eq!(legacy.expect(0x40), [0, 1], "{what}");
+        let got = keeper.next_message();
+        assert!(got.topic == exact && got.payload == payload, "{what}");
+
+        let (_, reason, client) = try_session(broker.addr, "willed", 0, Some(&will(parent)));
+        assert_eq!(reason, 0, "{what}");
+        drop_transport(client);
+        let got = keeper.next_message();
+        assert!(got.topic == parent && got.payload == b"gone", "{what}");
+
+        if mode == "volatile" {
+            assert_eq!(keeper.unsubscribe(2, &names), [0; 8], "{what}");
+            continue;
+        }
+        drop_transport(keeper);
+        let (mut publisher, _) = Client::session(broker.addr, "publisher", true, 0);
+        assert_eq!(publisher.publish1(parent, false, 1, None, b"kept"), 0);
+
+        broker.configure("");
+        let broker = broker.restart();
+        let (mut keeper, present) = Client::session(broker.addr, "keeper", false, KEEP);
+        assert!(present, "{what}");
+        let got = keeper.next_message();
+        assert!(got.topic == parent && got.payload == b"kept", "{what}");
+        let mixed = [(over.as_str(), 1), ("1/#", 1)];
+        assert_eq!(keeper.subscribe(3, &mixed), [QUOTA_EXCEEDED, 1], "{what}");
+        let got = keeper.next_message();
+        assert!(got.topic == exact && got.payload == payload, "{what}");
+        assert!(got.retain, "{what}");
+        assert_eq!(keeper.unsubscribe(4, &names), [0; 8], "{what}");
+        assert_eq!(keeper.unsubscribe(5, &names), [0x11; 8], "{what}");
+
+        let (mut publisher, _) = Client::session(broker.addr, "publisher", true, 0);
+        publisher.send(&publish(&over, 0, false, 0, None, b"p"));
+        assert_eq!(publisher.expect(0xe0)[0], 0x90, "{what}");
+        refused(broker.addr, "willed", Some(&will(&over)), 0x90);
+    }
+}
+
 /// `mqttiumd_max_receivers` 2: a third subscriber of one filter is refused; a
 /// message that three subscribers would have through two filters goes to none,
 /// and to two once one gives up.

@@ -115,7 +115,7 @@ async def read_packet(reader):
         value = (await reader.readexactly(1))[0]
         length += (value & 127) << shift
         if value < 128:
-            if length > 1_114_112:
+            if length > 1_115_136:
                 raise ValueError(f"packet exceeds profile: {length}")
             return header[0], await reader.readexactly(length)
     raise ValueError("invalid remaining length")

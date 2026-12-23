@@ -8,7 +8,7 @@ use crate::retained::{LEGACY_MAX_TARGETS, MAX_RETAIN_MASK_TARGETS, RetainMask};
 use alloc::vec::Vec;
 use core::fmt;
 
-pub const MAX_WILL_TOPIC_BYTES: usize = 1024;
+pub const MAX_WILL_TOPIC_BYTES: usize = crate::topic::MAX_TOPIC_BYTES;
 /// Bound of a Will payload: a CONNECT carries no more.
 pub const MAX_WILL_PAYLOAD_BYTES: usize = 65_535;
 

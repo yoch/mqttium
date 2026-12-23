@@ -6479,6 +6479,7 @@ impl Runtime<'_> {
             .security
             .as_ref()
             .map(|security| (&security.policy, peer.io.principal()));
+        let bounds = self.bounds();
         for (index, (first, body)) in packets.into_iter().enumerate() {
             let refused = |code| Some((index, PrefixDecision::Refused(code)));
             if first >> 4 == 1 {
@@ -6494,12 +6495,12 @@ impl Runtime<'_> {
             // A PUBLISH is decoded only when the policy needs its packet:
             // its payload is not copied otherwise.
             let decoded = if first >> 4 == 3 && policy.is_none() {
-                if !codec::well_formed(version, first, body, BOUNDS) {
+                if !codec::well_formed(version, first, body, bounds) {
                     return refused("packet_refused");
                 }
                 None
             } else {
-                match codec::decode_for(version, first, body, BOUNDS) {
+                match codec::decode_for(version, first, body, bounds) {
                     Err(_) => return refused("packet_refused"),
                     Ok(codec::Packet::Disconnect {
                         expiry,
@@ -11501,6 +11502,17 @@ impl Runtime<'_> {
         self.promote_checks_owed()
     }
 
+    /// What a packet may carry when it is received: the settings, within what
+    /// a store keeps.
+    fn bounds(&self) -> Bounds {
+        let settings = &self.limits.settings;
+        Bounds {
+            max_client_id: settings.max_client_id_bytes.into(),
+            max_topic: settings.max_topic_bytes.into(),
+            ..BOUNDS
+        }
+    }
+
     /// Whether the listener of `generation` offers credentials
     /// (`ListenerAuth::offered`).
     fn credentials_offered(&self, generation: ConnectionGeneration) -> bool {
@@ -13079,16 +13091,14 @@ impl Runtime<'_> {
         // A CONNECT's credentials are read only on a listener that offers
         // them; elsewhere the decoder refuses them as outside the profile.
         // Only the decoding of a CONNECT reads the flag.
-        let mut bounds = BOUNDS;
         if first >> 4 == 1 {
             codec::offer_credentials(self.credentials_offered(generation));
-            bounds.max_client_id = self.limits.settings.max_client_id_bytes.into();
         }
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
             &mut body,
-            bounds,
+            self.bounds(),
             Some(&mut self.topic_cache),
         ) {
             Ok(v) => v,
