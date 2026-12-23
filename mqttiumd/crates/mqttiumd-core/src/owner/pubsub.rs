@@ -4900,19 +4900,19 @@ impl Owner {
     }
 
     pub(super) fn inline_claims_globally_allowed(&self) -> bool {
-        self.inline_claim_enabled
-            && self.pubsub.control.is_none()
-            && self.pubsub.retained.is_empty()
+        self.inline_claim_enabled && self.pubsub.control.is_none()
     }
 
     /// Whether no other publication of `session` forbids to claim one with
     /// its admission. One stored without a claim is open: it is read from
-    /// the store after its commit, and the claim would pass it. An earlier
-    /// claim has an unknown outcome: it may still commit, and a claim that
-    /// commits after it is sent only once it is known. A replay still has
-    /// copies to store, which go before it.
+    /// the store after its commit, and the claim would pass it. So would it
+    /// pass the copy a retained message at QoS 0 is owed. An earlier claim has
+    /// an unknown outcome: it may still commit, and a claim that commits after
+    /// it is sent only once it is known. A replay still has copies to store,
+    /// which go before it.
     pub(super) fn session_claimable(&self, session: SessionId) -> bool {
         !self.pubsub.non_inline_by_session.contains_key(&session)
+            && !self.pubsub.retained.owes(session)
             && !self.replaying(session)
             && !self.delegated_inline_unknown(session)
     }
@@ -5525,10 +5525,11 @@ impl Owner {
                     hold.passed =
                         frontier.is_none() && next.is_none_or(|next| next.order_rev > up_to);
                 }
+                let owed_retained = page_session.is_some_and(|s| self.pubsub.retained.owes(s));
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
                     && self.pubsub.control.is_none()
-                    && self.pubsub.retained.is_empty();
+                    && !owed_retained;
                 let (page_items, frontier) = match input {
                     Input::WorkPage {
                         items, frontier, ..
@@ -5593,7 +5594,7 @@ impl Owner {
                         && whole
                         && self.inline_claim_enabled
                         && self.pubsub.control.is_none()
-                        && self.pubsub.retained.is_empty()
+                        && !owed_retained
                         && let Some(high) = next.or(last)
                         && self
                             .pubsub

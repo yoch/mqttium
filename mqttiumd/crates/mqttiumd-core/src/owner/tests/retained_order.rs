@@ -1003,6 +1003,91 @@ fn a_lane_opens_once_every_command_that_owes_a_copy_is_decided() {
     );
 }
 
+/// A message at QoS 1 goes to a session without a reading of the store only
+/// if no command in flight may still store it a copy: it would pass the
+/// copy. The session beside it, which is owed none, does not wait.
+#[test]
+fn a_claim_without_a_reading_is_refused_to_who_may_still_get_a_copy() {
+    const FIRST: &[u8] = b"first";
+    const KEPT: &[u8] = b"kept";
+    const LIVE: &[u8] = b"live";
+    let returns = |flow: &mut Flow| {
+        assert!(flow.offer(connect(13, b"p1-b"), None));
+        assert!(flow.offer(product_settings(13, 8), None));
+        flow.read();
+    };
+    let live = |flow: &mut Flow| {
+        assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, LIVE));
+        claimed(flow.lane.back().expect("a command").1.recipe.get())
+    };
+    let had = |flow: &Flow, to| -> Vec<Vec<u8>> {
+        let had = flow.frames.iter().filter(|frame| frame.0 == to);
+        had.map(|frame| frame.1.clone()).collect()
+    };
+    for fenced in [false, true] {
+        let mut flow = Flow::new();
+        flow.world.owner.enable_inline_claims();
+        // Session 2 is away when the retained message comes. It is back, and
+        // has read all that the store holds for it, before the commit.
+        close_wide(&mut flow.world, 11);
+        let _ = flow.world.drain();
+        assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, FIRST));
+        flow.commit();
+        flow.read();
+        while !flow.lane.is_empty() {
+            flow.commit();
+        }
+        let sent = flow.zero(KEPT);
+        returns(&mut flow);
+        if fenced {
+            let _ = flow.lane.pop_front();
+            flow.fire(sent);
+        }
+        assert_eq!(live(&mut flow), [SessionId::new(3)], "{fenced}");
+        if fenced {
+            flow.fire(sent);
+        }
+        while !flow.lane.is_empty() {
+            flow.commit();
+            flow.read();
+        }
+        assert_eq!(had(&flow, 12), [FIRST, KEPT, LIVE], "{fenced}");
+        // The second issue of the fenced one is the newer message.
+        let expected = if fenced {
+            [FIRST, LIVE, KEPT]
+        } else {
+            [FIRST, KEPT, LIVE]
+        };
+        assert_eq!(had(&flow, 13), expected, "{fenced}");
+        assert!(flow.rows.is_empty());
+    }
+
+    // Session 2 is there when it comes, and has it by its lane. It leaves
+    // and is back before the answer: no copy is owed, and none comes.
+    let mut flow = Flow::new();
+    flow.world.owner.enable_inline_claims();
+    let sent = flow.zero(KEPT);
+    close_wide(&mut flow.world, 11);
+    let _ = flow.world.drain();
+    assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, FIRST));
+    let unsure = flow.execute();
+    flow.answer(unsure, StoreOutcome::PendingOrUnknown);
+    returns(&mut flow);
+    while !flow.lane.is_empty() {
+        flow.commit();
+        flow.read();
+    }
+    assert_eq!(live(&mut flow), [2, 3].map(SessionId::new));
+    flow.fire(sent);
+    while !flow.lane.is_empty() {
+        flow.commit();
+        flow.read();
+    }
+    assert_eq!(had(&flow, 11), [KEPT]);
+    assert_eq!(had(&flow, 12), [KEPT, FIRST, LIVE]);
+    assert_eq!(had(&flow, 13), [FIRST, LIVE]);
+}
+
 /// A topic without a subscriber yet, and the SUBSCRIBE of session 3 to it.
 const ASKED: &[u8] = b"p1/asked";
 
