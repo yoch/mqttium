@@ -475,7 +475,8 @@ fn sent_and_dropped(
 
 /// The copies of a replay are older than the live messages at QoS 0, which
 /// wait in the lane of their receiver from the start of the replay until the
-/// last copy is sent. A slow receiver fills its lane: it keeps the oldest.
+/// last copy is sent. A slow receiver fills its lane: the oldest of the live
+/// messages is dropped, never a copy, which the subscription is owed.
 #[test]
 fn live_qos0_waits_for_the_copies() {
     const KEPT: u64 = QOS0_PARKED as u64;
@@ -497,7 +498,7 @@ fn live_qos0_waits_for_the_copies() {
         let effects: Vec<_> = (most - KEPT / 2 + 1..=most + more)
             .flat_map(|order| apply(&mut owner, live(order)))
             .collect();
-        let expected = (most + 1..=most + more).collect();
+        let expected = (1..=more).collect();
         assert_eq!(sent_and_dropped(&mut owner, effects), (vec![], expected));
 
         let (read, _) = scan(&mut owner);
@@ -522,7 +523,7 @@ fn live_qos0_waits_for_the_copies() {
     assert!(owner.has_ready_work(TARGET), "the lane opens");
     let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
     let (sent, dropped) = sent_and_dropped(&mut owner, effects);
-    assert_eq!(sent, (1..=QOS0_WINDOW as u64).collect::<Vec<_>>());
+    assert_eq!(sent, (4..=3 + QOS0_WINDOW as u64).collect::<Vec<_>>());
     assert!(dropped.is_empty());
 }
 

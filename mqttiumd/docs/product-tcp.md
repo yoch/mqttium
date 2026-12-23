@@ -214,10 +214,16 @@ waits.
 
 A QoS 0 message counts its payload once, and its topic, its properties and 320
 bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
-its properties for each. A QoS 0 message that has no room for all its receivers
-reaches those it has room for and is lost for the others: the journal's
-`qos0_dropped` record gives their number (`receivers`), with the reason
-`capacity_exceeded`. One at QoS 1 or 2 waits in the store. It leaves the count
+its properties for each. When a QoS 0 message has no room, those that wait for
+the clients that hold the most are dropped for it, the oldest first: a client
+that does not read costs the others nothing. The journal's `qos0_dropped`
+record gives the number of deliveries lost at a time (`receivers`), with the
+reason `output_saturated`. If what is being written fills the share by itself,
+the message reaches the receivers it has room for and is lost for the others,
+with the reason `capacity_exceeded`, and the connections that hold the most
+have 250 ms to take it (`write_room_needed`). One at QoS 1 or 2 waits in the
+store, and is read for a client once less than 64 KiB is being written to it.
+It leaves the count
 once it is written or acknowledged, so that a client that acknowledges nothing
 does not keep the others from their messages. No limit is too small to work:
 each share can be passed by one message, 1,115,136 bytes at most, the largest
@@ -923,9 +929,10 @@ a correlated outcome. For ordinary live QoS 0 deliveries, output saturation retu
 refusal to the owner for an explicit drop. The owner
 paces QoS 0 per connection
 ([ADR 0063](decisions/0063-qos0-paced-per-connection.md)): at most 224 QoS 0
-frames are in the output queue of a connection, which has 256 places, and the
+frames, and 256 KiB unless one is longer, are in the output queue of a
+connection, which has 256 places, and the
 next ones leave as writes complete. Up to 1,024 deliveries wait for a connection,
-in order; past that the newest is dropped with `output_saturated`. For a required retained replay at QoS 0, a full queue
+in order; past that the oldest is dropped with `output_saturated`. For a required retained replay at QoS 0, a full queue
 leaves the send pending on its original connection. Each generation holds
 up to 16 consumed deliveries. They preserve order while other subscribers
 continue to receive theirs. A write or a terminal connection outcome releases
@@ -984,9 +991,10 @@ received them. When the store holds some for it, published while it was absent
 or copied by its SUBSCRIBE, the live ones wait in the queue of its connection
 until those are sent. They are read in the order of all the stored messages, so
 a session that is slow to acknowledge QoS 1 or 2 messages stored before them
-waits longer. The queue keeps the oldest 1,024 and drops the newest, as above:
-while many retained values are sent to a slow client, the live messages beyond
-that number are dropped and counted.
+waits longer. The queue keeps the newest 1,024 and drops the oldest, as above:
+while many retained values are sent to a slow client, the first of the live
+messages beyond that number are dropped and counted. The retained values never
+are.
 
 A live message that waits is judged again as it leaves if a reload replaced
 the access rules meanwhile. By the rules then in force, a client that may not

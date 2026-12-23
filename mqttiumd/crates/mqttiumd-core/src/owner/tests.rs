@@ -5448,18 +5448,34 @@ fn burst_world() -> World {
     burst_world_of(1 << 22)
 }
 
-/// `burst_world` with `outgoing_bytes` for the messages on their way out.
+/// `burst_world` with `outgoing_bytes` for the messages on their way out, of
+/// 1 MiB at most.
 fn burst_world_of(outgoing_bytes: u64) -> World {
     let mut wide = config();
     wide.max_routes = bound(4);
     wide.max_exchanges = bound(4096);
     wide.outgoing_bytes = outgoing_bytes;
     let mut world = World::with(wide, EPOCH, CAPACITY);
-    world.applied(page(&fixture(EPOCH), true));
+    let mut facts = fixture(EPOCH);
+    if let RecoveredFact::Limits {
+        max_payload_bytes, ..
+    } = &mut facts[1]
+    {
+        *max_payload_bytes = PayloadBytes::new(1 << 20);
+    }
+    world.applied(page(&facts, true));
     for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {
         world.applied(connect(connection, client));
         let _ = world.drain();
-        world.applied(product_settings(connection, 8));
+        let mut settings = product_settings(connection, 8);
+        if let Input::ConnectionSettings {
+            maximum_packet_size,
+            ..
+        } = &mut settings
+        {
+            *maximum_packet_size = 2 << 20;
+        }
+        world.applied(settings);
         let _ = world.drain();
     }
     world
@@ -5615,15 +5631,16 @@ fn dropped(
 }
 
 /// Record 0063: a connection keeps a bounded number of deliveries
-/// waiting for its window. Past it the newest are dropped, the oldest
-/// keep their place, and the other connection is served the same.
+/// waiting for its window. Past it the oldest of them are dropped, the
+/// others keep their order, and the other connection is served the same.
 #[test]
-fn product_qos0_past_what_a_connection_keeps_waiting_the_newest_is_dropped() {
+fn product_qos0_past_what_a_connection_keeps_waiting_the_oldest_is_dropped() {
     use crate::contract::pubsub::Qos0DropReason;
     use std::collections::VecDeque;
     const WINDOW: usize = pubsub::QOS0_WINDOW;
     const KEPT: u64 = (WINDOW + pubsub::QOS0_PARKED) as u64;
-    const BURST: u64 = KEPT + 44;
+    const LOST: u64 = 44;
+    const BURST: u64 = KEPT + LOST;
     let mut world = burst_world();
     for order in 1..=BURST {
         world.applied(qos0_packet(CONN, order, b"p1/example"));
@@ -5634,8 +5651,8 @@ fn product_qos0_past_what_a_connection_keeps_waiting_the_newest_is_dropped() {
         assert_eq!(volatile_frames(&first, generation).len(), WINDOW);
         assert_eq!(
             dropped(&first, session),
-            (KEPT + 1..=BURST)
-                .map(|order| (order, Qos0DropReason::OutputSaturated))
+            (1..=LOST)
+                .map(|order| (WINDOW as u64 + order, Qos0DropReason::OutputSaturated))
                 .collect::<Vec<_>>(),
             "session {session}"
         );
@@ -5654,7 +5671,7 @@ fn product_qos0_past_what_a_connection_keeps_waiting_the_newest_is_dropped() {
             for frame in volatile_frames(&next, generation) {
                 let count = delivered.get_mut(&generation).unwrap();
                 *count += 1;
-                assert_eq!(frame.2, *count, "connection {generation} in order");
+                assert_eq!(frame.2, LOST + *count, "connection {generation} in order");
                 waiting.push_back(frame);
             }
         }
@@ -5716,6 +5733,171 @@ fn a_full_qos0_queue_serves_the_receivers_it_has_room_for() {
     assert_eq!((counts(&both), lost), ([1, 1], vec![]));
 }
 
+/// The producer's message `order`, with a payload of `length` bytes.
+fn qos0_of(order: u64, length: usize) -> Input {
+    let mut packet = qos0_packet(CONN, order, b"p1/example");
+    if let Input::Packet {
+        packet: InboundPacket::Publish { payload, .. },
+        ..
+    } = &mut packet
+    {
+        *payload = SharedBytes::copy_from(&vec![b'p'; length], length).unwrap();
+    }
+    packet
+}
+
+/// The drops told in `effects`: whom each names, how many it counts, and why.
+fn losses(
+    effects: &[(EffectId, Effect)],
+) -> Vec<(Option<u64>, u32, crate::contract::pubsub::Qos0DropReason)> {
+    effects
+        .iter()
+        .filter_map(|(_, effect)| match effect {
+            Effect::Qos0Dropped {
+                target,
+                receivers,
+                reason,
+                ..
+            } => Some((target.map(SessionId::get), *receivers, *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The frames of a connection hold 256 KiB, or one longer message. The next
+/// ones wait, and leave as the first are written.
+#[test]
+fn the_window_of_a_connection_counts_its_bytes() {
+    let mut world = burst_world();
+    let orders = |sent: &[(EffectId, Effect)]| {
+        let frames = volatile_frames(sent, 11);
+        frames.iter().map(|frame| frame.2).collect::<Vec<_>>()
+    };
+    for order in 1..=4 {
+        world.applied(qos0_of(order, 100 << 10));
+    }
+    world.applied(qos0_of(5, 300 << 10));
+    world.applied(qos0_of(6, 1));
+    let sent = run_volatile(&mut world);
+    assert_eq!(orders(&sent), [1, 2, 3], "the third passes the limit");
+    let mut frames = volatile_frames(&sent, 11);
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        let (effect, connection, _) = frames.remove(0);
+        world.applied(frame_written(effect, connection));
+        let sent = run_volatile(&mut world);
+        seen.push(orders(&sent));
+        frames.extend(volatile_frames(&sent, 11));
+    }
+    // 200 KiB are left after the first, then 200, 100 with the message of
+    // 300 KiB, and nothing beside it.
+    assert_eq!(seen, [vec![4], vec![5], vec![], vec![], vec![6], vec![]]);
+}
+
+/// One client does not read and one does: the messages that wait at the first
+/// make the room of all, the oldest first, and the second loses nothing. Each
+/// time is told once, with the number of the messages.
+#[test]
+fn a_client_that_does_not_read_makes_the_room_of_the_qos0_messages() {
+    use crate::contract::pubsub::Qos0DropReason;
+    const LENGTH: usize = 10 << 10;
+    const COUNT: u64 = 400;
+    let mut world = burst_world_of(1 << 20);
+    let (mut read, mut slow) = (Vec::new(), Vec::new());
+    let (mut told, mut lost) = (0, 0);
+    for order in 1..=COUNT {
+        world.applied(qos0_of(order, LENGTH));
+        let sent = run_volatile(&mut world);
+        for (effect, connection, order) in volatile_frames(&sent, 12) {
+            read.push(order);
+            world.applied(frame_written(effect, connection));
+        }
+        slow.extend(volatile_frames(&sent, 11));
+        for (target, receivers, reason) in losses(&sent) {
+            assert_eq!(reason, Qos0DropReason::OutputSaturated);
+            assert!(target.is_none_or(|target| target == 2));
+            told += 1;
+            lost += u64::from(receivers);
+        }
+        assert!(world.owner.pubsub.volatile.bytes <= 1 << 20);
+    }
+    assert_eq!(read, (1..=COUNT).collect::<Vec<_>>());
+    assert!(world.owner.connections_to_hurry().is_empty());
+    // A sixteenth of the room is six of these messages.
+    assert!(
+        told > 0 && lost / told >= 5,
+        "{lost} lost, told {told} times"
+    );
+    // It has the first ones that were on their way, and the last ones.
+    let first = slow.len() as u64;
+    let mut next = 0;
+    while next < slow.len() {
+        let (effect, connection, _) = slow[next];
+        world.applied(frame_written(effect, connection));
+        slow.extend(volatile_frames(&run_volatile(&mut world), 11));
+        next += 1;
+    }
+    let orders: Vec<_> = slow.iter().map(|frame| frame.2).collect();
+    let kept = (1..=first).chain(first + lost + 1..=COUNT);
+    assert_eq!(orders, kept.collect::<Vec<_>>());
+}
+
+/// A burst of messages of 1 MiB to clients that read them after it: the room
+/// is full of the first one and of the last ones, as many as it has room for.
+#[test]
+fn a_burst_of_long_messages_leaves_the_room_full() {
+    const LENGTH: usize = 1 << 20;
+    for count in 4..=12 {
+        let mut world = burst_world_of(4 << 20);
+        let mut orders = Vec::new();
+        let mut frames = Vec::new();
+        for order in 1..=count {
+            world.applied(qos0_of(order, LENGTH));
+            frames.extend(volatile_frames(&run_volatile(&mut world), 11));
+        }
+        while let Some((effect, connection, order)) = frames.pop() {
+            orders.push(order);
+            world.applied(frame_written(effect, connection));
+            frames.extend(volatile_frames(&run_volatile(&mut world), 11));
+        }
+        assert_eq!(orders, [1, count - 1, count]);
+    }
+}
+
+/// What is being written fills the room by itself: nothing that waits can make
+/// it, the message is lost, and the connections that hold the most are told
+/// so, once until they have written what they had.
+#[test]
+fn the_connections_that_fill_the_room_of_the_qos0_messages_are_told_so() {
+    use crate::contract::pubsub::Qos0DropReason;
+    let none = vec![(None, 2, Qos0DropReason::CapacityExceeded)];
+    let mut world = burst_world_of(1 << 20);
+    let hurry = |world: &mut World| core::mem::take(world.owner.connections_to_hurry());
+    world.applied(qos0_of(1, 1 << 20));
+    let first = run_volatile(&mut world);
+    assert!(losses(&first).is_empty() && hurry(&mut world).is_empty());
+
+    // The payload leaves with the last of its two frames: both are told.
+    world.applied(qos0_of(2, 1 << 10));
+    assert_eq!(losses(&run_volatile(&mut world)), none);
+    let (one, other) = (volatile_frames(&first, 12), volatile_frames(&first, 11));
+    assert_eq!(hurry(&mut world), [one[0].1, other[0].1]);
+    world.applied(qos0_of(3, 1 << 10));
+    assert_eq!(losses(&run_volatile(&mut world)), none);
+    assert!(hurry(&mut world).is_empty(), "told once");
+
+    world.applied(frame_written(one[0].0, one[0].1));
+    world.applied(qos0_of(4, 1 << 10));
+    assert_eq!(losses(&run_volatile(&mut world)), none);
+    assert!(hurry(&mut world).is_empty(), "the other has not written");
+    world.applied(frame_written(other[0].0, other[0].1));
+    world.applied(qos0_of(5, 1 << 20));
+    assert!(losses(&run_volatile(&mut world)).is_empty());
+    world.applied(qos0_of(6, 1 << 10));
+    assert_eq!(losses(&run_volatile(&mut world)), none);
+    assert_eq!(hurry(&mut world).len(), 2, "a new round");
+}
+
 /// The transport of `connection` ends. The tables of `burst_world` are
 /// wide: a close costs more work there than the grant of the other tests.
 fn close_wide(world: &mut World, connection: u64) {
@@ -5742,13 +5924,16 @@ fn retained_qos0_packet(order: u64) -> Input {
     packet
 }
 
-/// A retained QoS 0 message for sessions 2 and 3, session 2 absent: its
-/// command and what else the step sent.
-fn retained_qos0_to_one_absent(world: &mut World) -> (EffectId, Command, Vec<(EffectId, Effect)>) {
+/// The producer's message `order` at QoS 0, retained, for sessions 2 and 3,
+/// session 2 absent: its command and what else the step sent.
+fn retained_qos0_to_one_absent(
+    world: &mut World,
+    order: u64,
+) -> (EffectId, Command, Vec<(EffectId, Effect)>) {
     world.owner.lifecycle_enabled = true;
     close_wide(world, 11);
     let _ = world.drain();
-    world.applied(retained_qos0_packet(1));
+    world.applied(retained_qos0_packet(order));
     let mut sent = run_volatile(world);
     let at = sent
         .iter()
@@ -5765,7 +5950,7 @@ fn retained_qos0_to_one_absent(world: &mut World) -> (EffectId, Command, Vec<(Ef
 #[test]
 fn a_retained_qos0_message_is_stored_for_the_absent_sessions_only() {
     let mut world = burst_world();
-    let (_, command, sent) = retained_qos0_to_one_absent(&mut world);
+    let (_, command, sent) = retained_qos0_to_one_absent(&mut world, 1);
     let Recipe::RetainedQos0(value) = command.recipe.get() else {
         panic!("{command:?}")
     };
@@ -5921,8 +6106,12 @@ fn a_retained_qos0_message_lost_then_fenced_has_one_record() {
 #[test]
 fn a_retained_qos0_message_without_room_twice_has_one_record() {
     use crate::contract::pubsub::Qos0DropReason;
+    // The first message takes the queue whatever it counts, and more is lost.
     let mut world = burst_world_of(1);
-    let (effect, command, sent) = retained_qos0_to_one_absent(&mut world);
+    world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    let sent = run_volatile(&mut world);
+    assert_eq!(volatile_frames(&sent, 12).len(), 1);
+    let (effect, command, sent) = retained_qos0_to_one_absent(&mut world, 2);
     assert_eq!(lost_for_all(&sent), [Qos0DropReason::CapacityExceeded]);
     assert!(volatile_frames(&sent, 12).is_empty(), "{sent:?}");
     let said = answer_to(&mut world, effect, &command, without_its_value(&command));
@@ -6077,10 +6266,10 @@ fn idle_turn(world: &mut World, session: SessionId) {
 }
 
 /// The lane of session 2 closes for a row stored at QoS 0. It keeps the
-/// oldest of the messages that wait and drops the newest, and opens once
+/// newest of the messages that wait and drops the oldest, and opens once
 /// the reads have passed the row, here one that no read finds.
 #[test]
-fn a_full_closed_lane_drops_the_newest_and_opens_in_order() {
+fn a_full_closed_lane_drops_the_oldest_and_opens_in_order() {
     use crate::contract::pubsub::Qos0DropReason;
     const KEPT: u64 = pubsub::QOS0_PARKED as u64;
     let session = SessionId::new(2);
@@ -6096,7 +6285,7 @@ fn a_full_closed_lane_drops_the_newest_and_opens_in_order() {
     assert_eq!(volatile_frames(&sent, 12).len(), pubsub::QOS0_WINDOW);
     assert_eq!(
         dropped(&sent, 2),
-        (KEPT + 1..=KEPT + 3)
+        (1..=3)
             .map(|order| (order, Qos0DropReason::OutputSaturated))
             .collect::<Vec<_>>()
     );
@@ -6110,7 +6299,8 @@ fn a_full_closed_lane_drops_the_newest_and_opens_in_order() {
         .iter()
         .map(|frame| frame.2)
         .collect();
-    assert_eq!(orders, (1..=pubsub::QOS0_WINDOW as u64).collect::<Vec<_>>());
+    let window = pubsub::QOS0_WINDOW as u64;
+    assert_eq!(orders, (4..=3 + window).collect::<Vec<_>>());
     assert!(world.owner.pubsub.qos0_holds.is_empty());
 }
 

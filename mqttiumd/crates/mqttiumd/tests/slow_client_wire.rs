@@ -7,6 +7,7 @@
 #[path = "support/journal.rs"]
 mod journal;
 
+use socket2::{Domain, Socket, Type};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -24,6 +25,9 @@ const RUNS: [(&str, &str); 4] = [
     ("log", "2"),
 ];
 
+/// Those of the messages published at QoS 0, which no store keeps.
+const QOS0_RUNS: [(&str, &str); 2] = [("durable", "0"), ("durable", "2")];
+
 /// The longest message of the broker, longer than the room divided by nine.
 const LONG: usize = 1 << 20;
 
@@ -34,7 +38,8 @@ struct Broker {
 }
 
 impl Broker {
-    /// The messages loaded from the store have 8 MiB.
+    /// The messages loaded from the store have 8 MiB, the live ones at QoS 0
+    /// as much, or 4 MiB in each of two delivery shards.
     fn start((storage, shards): (&str, &str)) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-slow-client-{}-{}",
@@ -119,7 +124,18 @@ struct Client(TcpStream);
 
 impl Client {
     fn connect(broker: &Broker, id: &str) -> Self {
-        let stream = TcpStream::connect(broker.addr).unwrap();
+        Self::opened(TcpStream::connect(broker.addr).unwrap(), id)
+    }
+
+    /// One whose system keeps little of what it does not read.
+    fn narrow(broker: &Broker, id: &str) -> Self {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        socket.set_recv_buffer_size(64 << 10).unwrap();
+        socket.connect(&broker.addr.into()).unwrap();
+        Self::opened(socket.into(), id)
+    }
+
+    fn opened(stream: TcpStream, id: &str) -> Self {
         stream.set_nodelay(true).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -161,14 +177,31 @@ impl Client {
     }
 
     fn subscribe(&mut self, topic: &str) {
-        self.send(0x82, &[b"\0\x01".to_vec(), text(topic), vec![1]].concat());
-        assert_eq!(self.expect(0x90), [0, 1, 1]);
+        self.subscribe_at(topic, 1);
+    }
+
+    fn subscribe_at(&mut self, topic: &str, qos: u8) {
+        self.send(0x82, &[b"\0\x01".to_vec(), text(topic), vec![qos]].concat());
+        assert_eq!(self.expect(0x90), [0, 1, qos]);
     }
 
     fn publish(&mut self, id: u16, topic: &str, payload: &[u8]) {
         let body = [&text(topic)[..], &id.to_be_bytes(), payload].concat();
         self.send(0x32, &body);
         assert_eq!(self.expect(0x40), id.to_be_bytes());
+    }
+
+    fn publish_qos0(&mut self, topic: &str, payload: &[u8]) {
+        self.send(0x30, &[&text(topic)[..], payload].concat());
+    }
+
+    /// The topic and the payload of the next message, sent at QoS 0.
+    fn next_qos0(&mut self) -> std::io::Result<(String, Vec<u8>)> {
+        let (first, mut body) = self.read()?;
+        assert_eq!(first & 0xf6, 0x30);
+        let topic = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+        let payload = body.split_off(topic);
+        Ok((String::from_utf8(body.split_off(2)).unwrap(), payload))
     }
 
     /// The payload of the next QoS 1 message, on `topic`, acknowledged.
@@ -248,5 +281,146 @@ fn a_slow_client_alone_is_not_closed() {
         }
         assert_eq!(broker.closed("write_room_needed"), 0, "{run:?}");
         assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
+    }
+}
+
+/// `length` bytes that begin with `number`.
+fn numbered(number: u32, length: usize) -> Vec<u8> {
+    let mut payload = vec![b'q'; length];
+    payload[..4].copy_from_slice(&number.to_be_bytes());
+    payload
+}
+
+fn number_of(payload: &[u8]) -> u32 {
+    u32::from_be_bytes(payload[..4].try_into().unwrap())
+}
+
+/// One client takes nothing of the messages at QoS 0 that a hundred others
+/// read: these get each of them. The first loses the oldest that waited for
+/// it, is not closed, and has the last ones when it reads again.
+#[test]
+fn a_client_that_takes_nothing_costs_nothing_to_a_hundred_that_read() {
+    const ROUNDS: u32 = 48;
+    const ROUND: u32 = 4;
+    for run in QOS0_RUNS {
+        let broker = Broker::start(run);
+        let mut slow = Client::narrow(&broker, "slow");
+        slow.subscribe_at("all", 0);
+        let mut readers: Vec<_> = (0..100)
+            .map(|index| Client::connect(&broker, &format!("reader-{index}")))
+            .collect();
+        for reader in &mut readers {
+            reader.subscribe_at("all", 0);
+        }
+        let mut publisher = Client::connect(&broker, "publisher");
+        for round in 0..ROUNDS {
+            let numbers = round * ROUND..(round + 1) * ROUND;
+            for number in numbers.clone() {
+                publisher.publish_qos0("all", &numbered(number, 64 << 10));
+            }
+            for reader in &mut readers {
+                for number in numbers.clone() {
+                    let (_, payload) = reader.next_qos0().unwrap();
+                    assert_eq!(number_of(&payload), number, "{run:?}");
+                }
+            }
+        }
+        let mut got = vec![number_of(&slow.next_qos0().unwrap().1)];
+        while got.last() != Some(&(ROUNDS * ROUND - 1)) {
+            got.push(number_of(&slow.next_qos0().unwrap().1));
+        }
+        assert_eq!(got[0], 0);
+        assert!(got.len() < (ROUNDS * ROUND) as usize, "{run:?}");
+        assert!(got.is_sorted_by(|one, next| one < next), "{run:?}: {got:?}");
+        assert_eq!(broker.closed("write_room_needed"), 0, "{run:?}");
+    }
+}
+
+/// Clients that take nothing have more being written at QoS 0 than the room:
+/// some are closed, and the messages of one that reads have it again.
+#[test]
+fn what_is_written_to_clients_that_take_nothing_gives_the_room_of_qos0_back() {
+    for run in QOS0_RUNS {
+        let broker = Broker::start(run);
+        let slow: Vec<_> = (0..24)
+            .map(|index| {
+                let mut client = Client::narrow(&broker, &format!("slow-{index}"));
+                client.subscribe_at(&format!("slow/{index}"), 0);
+                client
+            })
+            .collect();
+        let mut reader = Client::connect(&broker, "reader");
+        reader.subscribe_at("fast", 0);
+        let mut publisher = Client::connect(&broker, "publisher");
+        // The system takes the first ones for each.
+        for _ in 0..12 {
+            for index in 0..slow.len() {
+                publisher.publish_qos0(&format!("slow/{index}"), &numbered(0, LONG));
+            }
+        }
+        publisher.publish(1, "nobody", b"");
+        let brief = Some(Duration::from_millis(50));
+        reader.0.set_read_timeout(brief).unwrap();
+        let begun = Instant::now();
+        let mut number = 0;
+        loop {
+            publisher.publish_qos0("fast", &numbered(number, 4));
+            if reader.next_qos0().is_ok() {
+                break;
+            }
+            number += 1;
+            // The write limit alone would take 60 s.
+            assert!(begun.elapsed() < Duration::from_secs(5), "{run:?}");
+        }
+        let long = Some(Duration::from_secs(10));
+        reader.0.set_read_timeout(long).unwrap();
+        for next in number + 1..number + 20 {
+            publisher.publish_qos0("fast", &numbered(next, 4));
+            while number_of(&reader.next_qos0().unwrap().1) != next {}
+        }
+        assert!(broker.closed("write_room_needed") > 0, "{run:?}");
+        assert_eq!(broker.closed("write_timeout"), 0, "{run:?}");
+        drop(slow);
+    }
+}
+
+/// The retained messages that a new subscription is owed are sent, however
+/// slowly it reads, and whatever the live messages at QoS 0 that wait behind
+/// them lose for want of room.
+#[test]
+fn a_slow_client_gets_each_retained_message_of_its_subscription() {
+    const KEPT: u32 = 12;
+    for run in RUNS {
+        let broker = Broker::start(run);
+        let mut publisher = Client::connect(&broker, "publisher");
+        for number in 0..KEPT {
+            let topic = text(&format!("kept/{number:02}"));
+            let body = [&topic[..], &[0, 1], &numbered(number, LONG)].concat();
+            publisher.send(0x33, &body);
+            assert_eq!(publisher.expect(0x40), [0, 1]);
+        }
+        let mut slow = Client::narrow(&broker, "slow");
+        slow.subscribe_at("kept/#", 0);
+        for number in 0..2 * KEPT {
+            publisher.publish_qos0("kept/live", &numbered(number, LONG));
+        }
+        publisher.publish(2, "nobody", b"");
+        let (mut kept, mut live) = (Vec::new(), Vec::new());
+        while live.last() != Some(&(2 * KEPT - 1)) {
+            let (topic, payload) = slow.next_qos0().unwrap();
+            let list = if topic == "kept/live" {
+                &mut live
+            } else {
+                &mut kept
+            };
+            list.push(number_of(&payload));
+        }
+        kept.sort_unstable();
+        assert_eq!(kept, (0..KEPT).collect::<Vec<_>>(), "{run:?}");
+        assert!(
+            live.is_sorted_by(|one, next| one < next),
+            "{run:?}: {live:?}"
+        );
+        assert_eq!(broker.closed("write_room_needed"), 0, "{run:?}");
     }
 }

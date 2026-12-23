@@ -1356,6 +1356,11 @@ impl Deliveries {
         }
     }
 
+    /// Whether the connection of `session` is a TLS one.
+    pub(super) fn is_sealed(&self, session: SessionId) -> bool {
+        !self.sealed.is_empty() && self.sealed.contains(&session)
+    }
+
     /// The bytes of the contents loaded for `session`.
     pub(super) fn session_bytes(&self, session: SessionId) -> u64 {
         self.session(session).map_or(0, |sd| sd.loaded)

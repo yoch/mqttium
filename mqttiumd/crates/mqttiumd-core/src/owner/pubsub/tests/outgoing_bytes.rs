@@ -71,12 +71,27 @@ fn check(queue: &VolatileQueue) {
         queue.bytes,
         alone + recount(pending.chain(parked()).chain(in_flight))
     );
-    assert_eq!(queue.parked_bytes, recount(parked()));
     assert_eq!(queue.parked_len, parked().count());
+    for (generation, lane) in queue.lanes.iter() {
+        let frames = || {
+            let of_lane = |item: &&InFlightVolatile| item.connection.generation == *generation;
+            queue.inflight.values().filter(of_lane)
+        };
+        assert_eq!(lane.window, frames().count());
+        let writing: u64 = frames().map(|item| item.held.carried()).sum();
+        let waiting: u64 = lane.parked.iter().map(|item| item.shared.carried()).sum();
+        assert_eq!((lane.writing, lane.waiting), (writing, waiting));
+        assert!(!lane.ready || !lane.parked.is_empty());
+    }
+    let copies: u64 = queue.lanes.values().map(Lane::sealed_bytes).sum();
+    assert_eq!(queue.sealed_bytes, copies);
+    let hurried = queue.lanes.values().filter(|lane| lane.hurried.is_some());
+    assert_eq!(queue.hurried, hurried.count());
 }
 
-/// Whatever the places of the queue do, its two totals are what a recount
-/// of its records gives, and nothing is left when they are all gone.
+/// Whatever the places of the queue do, its totals and those of its lanes are
+/// what a recount of its records gives, and nothing is left when they are all
+/// gone. The connections with an odd number are TLS ones.
 #[test]
 fn the_queue_counts_what_its_records_hold() {
     let mut queue = VolatileQueue::new(NonZeroU32::new(512).unwrap(), 16).unwrap();
@@ -93,9 +108,10 @@ fn the_queue_counts_what_its_records_hold() {
         last += 1;
         effect(last)
     };
-    let mut seen = [0usize; 7];
+    let mut seen = [0usize; 9];
+    let sealed = |receiver: SessionId| receiver.get() % 2 == 1;
     for order in 0..20_000 {
-        let what = draw(7);
+        let what = draw(9);
         match what {
             0 if queue.len() < 400 => {
                 let shared = alloc::sync::Arc::new(message(order, draw(40), draw(300)).into());
@@ -105,7 +121,10 @@ fn the_queue_counts_what_its_records_hold() {
             }
             1 if !queue.pending.is_empty() => {
                 let effect = frame();
-                queue.promote_front_to_inflight(effect).unwrap();
+                let receiver = queue.front_pending().unwrap().target;
+                queue
+                    .promote_front_to_inflight(effect, sealed(receiver))
+                    .unwrap();
                 frames.push(effect);
             }
             2 if !queue.pending.is_empty() => queue.drop_front_pending().unwrap(),
@@ -115,10 +134,11 @@ fn the_queue_counts_what_its_records_hold() {
                 queue.remove_inflight(effect).unwrap();
             }
             5 if queue.front_ready().is_some() => {
-                let (generation, _) = queue.front_ready().unwrap();
+                let (generation, item) = queue.front_ready().unwrap();
+                let receiver = item.target;
                 let effect = (draw(3) > 0).then(&mut frame);
                 let stays = queue.parked(generation) > 1;
-                queue.serve_ready(effect, stays).unwrap();
+                queue.serve_ready(effect, stays, sealed(receiver)).unwrap();
                 frames.extend(effect);
             }
             6 if queue.len() < 400 => {
@@ -133,8 +153,24 @@ fn the_queue_counts_what_its_records_hold() {
                     expiry: None,
                     held: Held::Alone(message.bytes(1)),
                 };
-                queue.push_inflight_direct(effect, item).unwrap();
+                let sealed = sealed(item.target);
+                queue.push_inflight_direct(effect, item, sealed).unwrap();
                 frames.push(effect);
+            }
+            7 if queue.parked_len > 0 => {
+                let limit = queue.taken_bytes();
+                let waiting = queue.parked_len;
+                queue.give_way(1, 1 + draw(300) as u64, limit).unwrap();
+                let lost: usize = queue
+                    .lost
+                    .drain(..)
+                    .map(|lost| lost.receivers as usize)
+                    .sum();
+                assert!(lost > 0 && queue.parked_len + lost == waiting);
+            }
+            8 if queue.hurried == 0 && !frames.is_empty() => {
+                let limit = queue.taken_bytes();
+                assert!(!queue.hurry(1, 1 + draw(300) as u64, limit).is_empty());
             }
             _ => continue,
         }
@@ -150,10 +186,44 @@ fn the_queue_counts_what_its_records_hold() {
     }
     while let Some((generation, _)) = queue.front_ready() {
         let stays = queue.parked(generation) > 1;
-        queue.serve_ready(None, stays).unwrap();
+        queue.serve_ready(None, stays, false).unwrap();
         check(&queue);
     }
-    assert_eq!((queue.len(), queue.bytes, queue.parked_bytes), (0, 0, 0));
+    let left = (queue.len(), queue.taken_bytes(), queue.hurried);
+    assert_eq!(left, (0, 0, 0));
+}
+
+/// The connections that hold the most give their room first, each its oldest
+/// message, and a payload that they share comes back with its last place.
+#[test]
+fn what_waits_at_the_connections_that_hold_the_most_leaves_first() {
+    let mut queue = VolatileQueue::new(NonZeroU32::new(512).unwrap(), 16).unwrap();
+    let mut park = |order, payload, receivers: &[u64]| {
+        let shared = alloc::sync::Arc::new(message(order, 0, payload).into());
+        for &receiver in receivers {
+            queue.push_pending(place(&shared, receiver)).unwrap();
+            queue.park_front_pending().unwrap();
+        }
+    };
+    park(1, 10_000, &[1, 2]);
+    park(2, 20_000, &[2]);
+    park(3, 15_000, &[1]);
+    park(4, 9_000, &[3]);
+    let limit = queue.bytes;
+    let waiting = |queue: &VolatileQueue| {
+        [1, 2, 3].map(|receiver| queue.parked(ConnectionGeneration::new(receiver)))
+    };
+    let mut give = |bytes| {
+        queue.give_way(1, bytes, limit).unwrap();
+        check(&queue);
+        waiting(&queue)
+    };
+    // The second holds 30,000 and the first 25,000: message 1 leaves both.
+    // Then the second has 20,000 and the first 15,000.
+    assert_eq!(give(9_000), [1, 1, 1]);
+    assert_eq!(give(20_000), [1, 0, 1]);
+    assert_eq!(queue.lost.len(), 1);
+    assert_eq!((queue.lost[0].receivers, queue.lost[0].target), (3, None));
 }
 
 fn effect(seq: u64) -> EffectId {
