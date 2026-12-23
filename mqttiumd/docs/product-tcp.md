@@ -124,7 +124,9 @@ in its `restart_required` record.
 | `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x80, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none and its publisher is told (0x97); a SUBSCRIBE of one more client to the same filter is refused | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
 
-These seven, and `max_connections`, say what the broker holds at most.
+These seven, and `max_connections`, say what the broker holds at most. The
+address space they reserve is that of a broker without delivery shards; each
+shard (`--delivery-shards`) reserves half as much again.
 `global_max_clients 100000` alone is enough to serve so many clients: the
 subscriptions, the stored messages and the Wills left out follow it. A
 setting left out whose default would pass one that is written is lowered to
