@@ -7,6 +7,8 @@ repository owner's delegation on the advice of the independent audit of
 Amendment of acceptance (21 November 2026).
 Amended by 0058 (accepted): every client DISCONNECT whose reason code is not
 0x00 leads to Pending publication, not only DISCONNECT4.
+Amended 23 December 2026, by the project owner (the message of a Will takes
+the place its Will had; see "Capacity and progress").
 Amended by 0037. The zero-delay QoS 1 Will supports both Retain values. Size
 durable intentions and their payloads independently of the number of
 connected transports. Record 0048 states the capacities of the runtime and
@@ -95,3 +97,42 @@ used solely for the inherited live-corruption regression. The parent commits
 its artificial invalid row before releasing the actual bounded Work read.
 This prevents SQLITE_BUSY from being mistaken for the required InvalidData
 proof. Normal builds expose neither the control option nor the hook.
+
+**Amendment (23 December 2026): the message of a Will takes the place its Will
+had.** It replaces the separate reserve of Will bytes of this section, as
+raised by record 0051, and what the section says of a Will refused for message
+capacity.
+
+The stored messages have one limit in bytes and one in number, one for each
+receiver. Of each, seven eighths are for the ordinary messages and an eighth
+for the Wills, armed or pending. A Will counts its payload, its topic and
+1,024 bytes, and one in number.
+
+| Command | Compared with |
+| - | - |
+| An ordinary message, retained ones included | the messages' seven eighths, and the whole |
+| A CONNECT that installs a Will | the Wills' eighth, and the whole |
+| A Will that becomes a message | the whole only |
+| The opening of a store | the whole, for messages and Wills together; in bytes, the Wills' eighth too |
+
+A limit refuses only what raises the total it bounds. The whole is never
+passed by a command, except where a calculated budget opened a store already
+above it; that store only goes down.
+
+The Will of a client whose own queue fills the store is therefore published at
+once: its CONNECT has nothing to wait for, and record 0037 stands unchanged.
+Its message is a stored message like any other from then on.
+
+What follows from it:
+- The number of Wills a store keeps, armed or pending, has a limit of its own
+  (1,024 today), beside their eighth of the bytes and their eighth of the
+  number of messages. The lowest of the three decides.
+- While the store stays full, the messages of Wills that no receiver has
+  acknowledged use the last eighth. Once it is used up, a CONNECT with a Will
+  is refused with 0x80 (return code 3 in MQTT 3.1.1), not 0x97: record 0071. A
+  CONNECT without a Will is accepted, and the client that returns so empties
+  its queue.
+- A CONNECT still waits behind its Will in three cases: the retained inventory
+  has no room for it; it has more than 1,024 receivers; or it has several
+  absent receivers and the last eighth has no room for the 256 bytes, and the
+  one in number, of each after the first.

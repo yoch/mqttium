@@ -26,7 +26,7 @@
 //! producer had signalled: a signal ends the wait at once on its own
 //! (`Runtime::served_end`), which would hide the branch.
 use super::peer_deadlines::Uncapped;
-use super::scalar_waits::SkipsEmptySweeps;
+use super::scalar_waits::{SkipsEmptySweeps, signals};
 use super::settled_wait::{quiesce, unmatched_publication, with_settling_runtime};
 use super::start::{
     DEFERRED_WAIT_FOR_TEST, OWNER_STEPS_FOR_TEST, OwnerStep, OwnerStepEnd, owner_step_end,
@@ -672,9 +672,10 @@ fn one_release_facing_two_refused_requests_serves_one_and_a_second_release_the_o
         for (release, left) in [(0, 2), (1, 1), (2, 0)] {
             if release > 0 {
                 taken.push(lane.try_recv().expect("the lane holds a request"));
+                let (signalled, other) = signals(runtime);
                 assert!(
-                    runtime.wake.is_pending(),
-                    "release {release}: the freed place did not signal"
+                    !signalled.is_empty() && runtime.wake.is_pending(),
+                    "release {release}: the freed place did not signal (other threads: {other:?})"
                 );
             }
             let end = served_to_a_wait(runtime);
@@ -683,9 +684,10 @@ fn one_release_facing_two_refused_requests_serves_one_and_a_second_release_the_o
                 "release {release}: the lane is not full again"
             );
             assert_eq!(refused(runtime), left, "release {release}: {end:?}");
+            let (signalled, other) = signals(runtime);
             assert!(
-                !runtime.wake.is_pending(),
-                "release {release}: a signal is left that no release raised"
+                signalled.is_empty(),
+                "release {release}: a signal is left that no release raised: {signalled:?} (other threads: {other:?})"
             );
         }
         assert!(
@@ -772,6 +774,8 @@ fn served_to_a_wait(runtime: &mut Runtime<'_>) -> PassEnd {
         let now = Instant::now();
         runtime.turn_at(now).unwrap();
         let idle = runtime.progress == before;
+        // The end of the pass consumes what it signalled.
+        let _ = signals(runtime);
         if let Some(end) = runtime.served_end(idle, true, now)
             && end.wait_until().is_some()
         {

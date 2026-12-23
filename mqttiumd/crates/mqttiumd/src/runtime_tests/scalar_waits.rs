@@ -56,6 +56,23 @@ pub(super) fn wait_after(runtime: &Runtime<'_>, now: Instant) -> Option<Option<I
     runtime.after_pass(true, true, now).wait_until()
 }
 
+/// The signals of the coordinator's `Wake` since the last call: those this
+/// thread raised, then the others. A test's thread runs the coordinator
+/// and frees the places; a thread of the runtime may signal meanwhile for
+/// work of its own, such as the store writer, whose signal follows the
+/// answer it put in the lane and may come once that answer was read, past
+/// the rest.
+pub(super) fn signals(runtime: &Runtime<'_>) -> (Vec<String>, Vec<String>) {
+    let coordinator = thread::current().name().map(str::to_owned);
+    let (own, other): (Vec<_>, Vec<_>) = runtime
+        .wake
+        .take_sets_for_test()
+        .into_iter()
+        .partition(|set| set.thread == coordinator);
+    let text = |sets: Vec<crate::wake::WakeSet>| sets.iter().map(ToString::to_string).collect();
+    (text(own), text(other))
+}
+
 /// Passes on `clock` until the Will inventory owes a read, as the step
 /// that moved a Will on leaves it; the read that step queued at once is
 /// taken back, so that the read owed waits for the discovery's throttle.
