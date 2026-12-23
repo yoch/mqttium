@@ -842,9 +842,11 @@ or remove/add gap. An unknown mutation retains its OperationId and authorizes
 no positive SUBACK.
 
 FIFO submissions and routing revision define the cut. Earlier admissions
-precede a mutation. Dependent new admissions, including initially volatile
-QoS 0 routing, wait rather than use its stale projection. A known mutation
-installs the new projection before SUBACK/UNSUBACK and subsequent admissions.
+precede a mutation. New admissions wait rather than use its stale projection. A
+QoS 0 PUBLISH without RETAIN, of which the store is told nothing, waits only for
+an open SUBSCRIBE or UNSUBSCRIBE of its own client or of one of its receivers,
+never for a session that opens or ends. A known mutation installs the new
+projection before SUBACK/UNSUBACK and subsequent admissions.
 UNSUBSCRIBE prevents new matching work while preserving obligations already
 admitted, including their original effective QoS.
 

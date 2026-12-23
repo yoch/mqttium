@@ -39,8 +39,8 @@ newcomer while it is.
 
 and, the rule chosen for progress (below):
 
-- while a route admission (a PUBLISH, a SUBSCRIBE or UNSUBSCRIBE) waits
-  for the lifecycle (`BarrierOnRoute`), or a CONNECT waits for its own
+- while a route admission (a SUBSCRIBE, an UNSUBSCRIBE, or a PUBLISH that is
+  given to the store: not one at QoS 0 without RETAIN) waits for the lifecycle (`BarrierOnRoute`), or a CONNECT waits for its own
   pending Will (`BarrierOnWillConnect`), nothing joins a live lifecycle:
   it drains (the drain barrier);
 - while a CONNECT waits for its own pending Will, the read of the Will
