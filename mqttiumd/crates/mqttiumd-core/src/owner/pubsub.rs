@@ -1079,7 +1079,7 @@ impl Owner {
         if ingress_order <= self.pubsub.connections.as_slice()[connection].last_qos0_ingress {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
-        if self.pubsub.retained.is_some() {
+        if self.pubsub.retained.is_some() || self.retained_will_first() {
             return Err(blocked());
         }
         let limits = self.limits.ok_or(IMPOSSIBLE)?;

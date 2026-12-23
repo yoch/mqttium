@@ -7102,7 +7102,7 @@ impl Runtime<'_> {
         self.leave_waiting_ends();
         // The next start publishes the Wills, armed and pending: a page
         // already asked for is the last one read.
-        self.owner.set_will_gated(true);
+        self.hold_wills();
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
         // Before the first close, which may drain the inputs: every
@@ -9006,7 +9006,8 @@ impl Runtime<'_> {
                 && self.lifecycle.cohort_closed(&self.owner);
             self.owner
                 .set_lifecycle_barrier(self.route_admission_deferred() || will_connect || closed);
-            self.owner.set_will_read_first(will_connect);
+            self.owner
+                .set_will_read_first(will_connect || self.owner.retained_will_read_due());
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its
@@ -9181,6 +9182,8 @@ impl Runtime<'_> {
             }
             Input::WillPage { next, .. } => {
                 facts.will_progress = next.is_some();
+                // The retained messages behind it go on if the Will is gone.
+                facts.wakes_business = self.owner.retained_will_first();
             }
             Input::MaintainReceipts => {
                 facts.may_change_timers = has_timers;
@@ -11178,12 +11181,19 @@ impl Runtime<'_> {
     }
     /// Whether the read of the Will inventory is asked for without the
     /// discovery's throttle: a CONNECT waits for its Will and a lifecycle
-    /// answer was applied since the last read was asked. A read whose page
-    /// asked to be read again (a retained Will behind a retained QoS 0
-    /// command the owner holds) is asked again at the throttle, not at
-    /// every pass.
+    /// answer was applied since the last read was asked, or a retained Will
+    /// waited for a retained QoS 0 command that is done, the next ones
+    /// waiting for it. While that command is held, the Will is read again
+    /// at the throttle, not at every pass.
     fn will_read_prompt(&self) -> bool {
-        self.lifecycle_answered_since_scan && self.will_connect_waits()
+        (self.lifecycle_answered_since_scan && self.will_connect_waits())
+            || self.owner.retained_will_read_due()
+    }
+    /// Holds the Wills (`Owner::set_will_gated`): the retained messages that
+    /// waited for one are tried again.
+    fn hold_wills(&mut self) {
+        self.owner.set_will_gated(true);
+        self.retry_deferred();
     }
     /// Whether a CONNECT waits for its own Will, still stored: the store
     /// refuses its open until the Will is published, which needs a read of
@@ -11228,8 +11238,8 @@ impl Runtime<'_> {
         // (`will_discovery_owed`): an idle broker reads none.
         // While a CONNECT waits for its Will, the read is asked for as soon
         // as the owner would start it after a lifecycle answer that may
-        // have emptied the lifecycle (record 0069): not after the throttle
-        // (`will_read_prompt`).
+        // have emptied the lifecycle (record 0069): not after the throttle.
+        // Nor a retained Will whose turn has come (`will_read_prompt`).
         if (now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
             || self.will_read_prompt())
             && self.will_discovery_startable()
