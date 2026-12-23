@@ -39,6 +39,11 @@ impl Broker {
     /// Every event is written: `delivery_discarded` is only counted at the
     /// default level of the executable.
     fn start(name: &str) -> Self {
+        Self::start_with(name, &[], "")
+    }
+
+    /// With these arguments, and these directives in a configuration file.
+    fn start_with(name: &str, args: &[&str], directives: &str) -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let directory = std::env::temp_dir().join(format!(
             "mqttiumd-{name}-{}-{}",
@@ -51,7 +56,13 @@ impl Broker {
         let binary = std::env::var_os("MQTTIUMD_TEST_BINARY")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_mqttiumd")));
-        let mut child = broker_command(binary)
+        let mut command = broker_command(binary);
+        if !directives.is_empty() {
+            let file = directory.join("broker.conf");
+            std::fs::write(&file, directives).unwrap();
+            command.arg("-c").arg(file);
+        }
+        let mut child = command
             .arg("--db")
             .arg(directory.join("store.sqlite"))
             .arg("--listen")
@@ -59,6 +70,7 @@ impl Broker {
             .arg("--events")
             .arg(directory.join("events.jsonl"))
             .args(["--event-level", "audit"])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -403,7 +415,13 @@ fn resident(broker: &Broker) -> usize {
 fn a_packet_announced_and_not_sent_costs_no_memory() {
     const CLIENTS: usize = 200;
     const MOST_KIB: usize = 16;
-    let broker = Broker::start("announced");
+    // A build with test hooks accepts 16 connections unless told, and a
+    // loaded machine can take longer than the 3 s a CONNECT has.
+    let broker = Broker::start_with(
+        "announced",
+        &["--max-connections", "256"],
+        "mqttiumd_connect_timeout 60\nmqttiumd_partial_packet_timeout 60\n",
+    );
     for connected in [false, true] {
         let mut clients: Vec<TcpStream> = (0..CLIENTS)
             .map(|index| {
