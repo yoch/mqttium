@@ -387,6 +387,66 @@ fn a_delivery_over_the_maximum_packet_size_is_discarded_and_the_session_goes_on(
     }
 }
 
+/// The memory the broker holds, in KiB.
+fn resident(broker: &Broker) -> usize {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", broker.child.id())).unwrap();
+    let line = status.lines().find(|line| line.starts_with("VmRSS:"));
+    let size = line.and_then(|line| line.split_whitespace().nth(1));
+    size.unwrap().parse().unwrap()
+}
+
+/// 200 clients announce a packet of 1 MiB, send ten bytes of it, then one
+/// more, and stop: the broker holds little for each, not what their headers
+/// announce. First from peers it does not know, whose packet is a CONNECT,
+/// then from connected clients, whose packet is a PUBLISH.
+#[test]
+fn a_packet_announced_and_not_sent_costs_no_memory() {
+    const CLIENTS: usize = 200;
+    const MOST_KIB: usize = 16;
+    let broker = Broker::start("announced");
+    for connected in [false, true] {
+        let mut clients: Vec<TcpStream> = (0..CLIENTS)
+            .map(|index| {
+                if connected {
+                    connect(broker.address, &format!("announcer-{index}"), None).0
+                } else {
+                    TcpStream::connect(broker.address).unwrap()
+                }
+            })
+            .collect();
+        // The connections themselves are not what is measured.
+        std::thread::sleep(Duration::from_millis(300));
+        let before = resident(&broker);
+        let mut begun = vec![if connected { 0x30 } else { 0x10 }];
+        remaining_length(1 << 20, &mut begun);
+        begun.extend_from_slice(&[0, 4, b'M', b'Q', b'T', b'T', 5, 2, 0, 60]);
+        for client in &mut clients {
+            client.write_all(&begun).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        for client in &mut clients {
+            client.write_all(&[0]).unwrap();
+        }
+        // Less than the time a packet, or a CONNECT, may take to end.
+        let end = Instant::now() + Duration::from_secs(1);
+        let mut most = before;
+        while Instant::now() < end {
+            most = most.max(resident(&broker));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for client in &clients {
+            assert!(client.set_nonblocking(true).is_ok());
+            let error = client.peek(&mut [0]).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "closed early");
+        }
+        let each = (most - before) / CLIENTS;
+        assert!(
+            each <= MOST_KIB,
+            "{each} KiB held for each client, connected: {connected}"
+        );
+    }
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).
