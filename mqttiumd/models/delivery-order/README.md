@@ -156,6 +156,6 @@ the rule of the product.
 | `Acknowledge` | The PUBACK of a sent row, its place of the window and its bytes released | `inline_preclaim_burst_respects_receive_maximum_and_emits_fifo` (`pubsub/tests.rs`) |
 | `Disconnect` | `Deliveries::close_generation`; a claim without its answer stays | `product_pubsub_late_claim_result_does_not_overtake_earlier_replay_after_takeover` (`owner/tests.rs`) |
 | `Reconnect` | The new connection starts with a scan | `the_discovery_owed_to_a_connected_session_survives_its_disconnection` |
-| `Evict` | `Deliveries::evict_detached_payloads`: the bytes of a stored row of a session without connection, while no command of the row is in flight | `a_page_that_brings_bytes_back_keeps_the_key` |
+| `Evict` | `Deliveries::evict_session`: the bytes of a stored row of a session without connection, while no command of the row is in flight | `a_page_that_brings_bytes_back_keeps_the_key` |
 | `Crash` | Recovery adds every stored row with its `order_rev`, without its bytes (`Owner::add_outbound_fact`) | `rows_are_resent_in_commit_order` |
 | `Done` | Everything delivered | every configuration |

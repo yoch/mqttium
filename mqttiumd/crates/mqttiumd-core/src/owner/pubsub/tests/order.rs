@@ -349,12 +349,8 @@ fn a_page_that_brings_bytes_back_keeps_the_key() {
     let (read, _) = scan(&mut owner);
     let held = at(5, stored(9));
     let _ = page(&mut owner, read, &[item(held)], None);
-    let mut owed = Vec::new();
-    let freed = owner
-        .pubsub
-        .deliveries
-        .evict_detached_payloads(1, |_| true, &mut owed);
-    assert_eq!((freed, owed.as_slice()), (1, [TARGET].as_slice()));
+    let back = owner.pubsub.deliveries.evict_session(TARGET, None, 0, None);
+    assert!(back.bytes > 0 && owner.pubsub.deliveries.row(0).payload.is_none());
 
     owner.mark_session_dirty(TARGET, true);
     let (read, after) = scan(&mut owner);
