@@ -328,6 +328,10 @@ fn a_client_that_ends_and_reads_nothing_is_closed_within_the_bounds() {
         for _ in 0..512 {
             publisher.write_all(&publish(b"flood", &payload)).unwrap();
         }
+        // The broker has read them all: until then the reply may still leave
+        // behind the few that it has.
+        publisher.write_all(&[0xc0, 0]).unwrap();
+        assert_eq!(read_packet(&mut publisher).0, 0xd0, "{mode:?}: PINGRESP");
         subscriber
             .write_all(&[0xc0, 0xff, 0xff, 0xff, 0xff, 0xff])
             .unwrap();
