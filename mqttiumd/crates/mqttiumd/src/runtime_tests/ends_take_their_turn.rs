@@ -760,3 +760,50 @@ fn a_blocked_output_holds_the_end_up_to_its_limit() {
         });
     }
 }
+
+/// A client whose end waits does not read what it is sent: its transport ends
+/// first, at the limit of a write or for the room that others need. What the
+/// core has put aside is taken, the rest is given up, and the reason of the
+/// close stays the end of the input, which came first.
+#[test]
+fn a_transport_that_fails_while_the_end_waits_does_not_change_the_reason() {
+    for failure in ["write_timeout", "write_room_needed"] {
+        with_held_stores(|mut world| {
+            let (generation, _sender) = leaves_behind(&mut world, 12, false);
+            until(world.runtime, |r| {
+                end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
+            });
+            let io = &world.runtime.peers[&generation].io;
+            if failure == "write_room_needed" {
+                // The limit of a write is never reached.
+                io.set_write_clock(&[Instant::now()]);
+            }
+            // More than the socket buffers of both ends take.
+            for _ in 0..16 {
+                io.try_send_outgoing(net::Write {
+                    expiry: None,
+                    correlation: None,
+                    bytes: net::FrameBytes::from(vec![0x30; 1 << 20]),
+                    payload: None,
+                    report: net::WriteReport::None,
+                })
+                .unwrap();
+            }
+            if failure == "write_room_needed" {
+                io.end_for_room(io.output_progress().queued, u64::MAX);
+            }
+            until(world.runtime, |r| {
+                r.peers[&generation].retire_code().is_some()
+            });
+            let peer = &world.runtime.peers[&generation];
+            assert_eq!(peer.io.terminal_reason(), Some(failure));
+            assert_eq!(peer.retire_code(), Some("eof"));
+            world.gate.free();
+            let details = closed(world.runtime, world.directory, generation);
+            assert_eq!(details["code"], "eof");
+            assert_eq!(details["not_taken"], not_taken(0, 4, 0));
+            let read = payloads(world.runtime, &mut world.reader.1, 9, false);
+            assert_eq!(read, "aaaaaaaaw");
+        });
+    }
+}

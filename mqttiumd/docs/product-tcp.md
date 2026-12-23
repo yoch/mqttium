@@ -528,6 +528,13 @@ not ended its input: only its Keep Alive closes it. `connection_closed`
 counts the PUBLISH packets given up, by QoS, in `not_taken`:
 `{"qos0": 0, "qos1": 0, "qos2": 1}`; the field is absent when there is none.
 
+A client whose end waits must still read what it is sent. If it takes no byte
+for 2 s, or does not read while others need the memory it holds
+(`mqttiumd_transit_messages_limit`), its transport ends before that limit: the
+packets that the core has already put aside are taken and the others are given
+up. The reason in `connection_closed` stays the end of its input, which came
+first.
+
 A close's facts (its code, its instant and session clock, and for a
 DISCONNECT its expiry and Will decision) are fixed by the first decision to
 close, and neither the flush nor a write that fails during it changes them:

@@ -7128,8 +7128,29 @@ impl Runtime<'_> {
         generation: ConnectionGeneration,
         code: &'static str,
     ) -> Result<(), Failure> {
-        self.take_up_decoded_prefix(generation)?;
+        self.take_up_before_transport_end(generation)?;
         self.close(generation, code)
+    }
+
+    /// What decides the close of `generation`, whose transport failed or
+    /// ended, before that failure: a packet it had decoded, else the end of
+    /// its input that waits (`end_waits`), read before.
+    fn take_up_before_transport_end(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<(), Failure> {
+        self.take_up_decoded_prefix(generation)?;
+        if let Some(cold) = self
+            .peers
+            .get_mut(&generation)
+            .and_then(|peer| peer.cold.as_deref_mut())
+            && cold.closing.is_none()
+            && let Some(mut end) = cold.end_wait.as_mut().and_then(|wait| wait.input.take())
+        {
+            end.decided = crate::mono::now();
+            cold.input_end = Some(end);
+        }
+        Ok(())
     }
 
     /// The peer ended its input (`code`) and its transport still writes:
@@ -14944,7 +14965,7 @@ impl Runtime<'_> {
                                 .get(&generation)
                                 .is_some_and(|peer| peer.closing().is_some()))
                     {
-                        self.take_up_decoded_prefix(generation)?;
+                        self.take_up_before_transport_end(generation)?;
                         self.abandon_unanswered_at_end(generation);
                         // The two queue observations may race even though they come
                         // from one TLS task. Apply the frame facts while the exact
