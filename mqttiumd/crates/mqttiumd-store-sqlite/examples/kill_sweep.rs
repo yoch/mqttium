@@ -22,7 +22,7 @@ use mqttiumd_lab::manifest::sha256_hex;
 use mqttiumd_lab::store::conformance::{
     World, accounts_match_what_is_held, altered, fixture_limits,
 };
-use mqttiumd_lab::store::durable::{DurableState, DurableStore, Limits, MemoryStore};
+use mqttiumd_lab::store::durable::{Budget, DurableState, DurableStore, Limits, MemoryStore};
 use mqttiumd_store_sqlite::SqliteStore;
 use serde_json::{Value, json};
 
@@ -57,7 +57,7 @@ impl Target {
 
 fn limits() -> Limits {
     Limits {
-        stored_bytes: 1 << 20,
+        budget: Budget::of(1 << 20),
         references: References::new(100),
         receipt_slots: ReceiptSlots::new(100),
         max_payload_bytes: PAYLOAD,

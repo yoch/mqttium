@@ -392,15 +392,59 @@ pub const MESSAGE_BYTES: u64 = 1_024;
 /// What each recipient of a message after the first takes.
 pub const RECIPIENT_BYTES: u64 = 256;
 
+/// The memory of the stored messages, content and what surrounds it: how it
+/// is shared, and what each message takes of it. A store records the budget
+/// it was last under, which decided what it admitted and what it refused: a
+/// log is replayed under that one, and a run compares what the store holds
+/// with its own ([`RunLimits::admit`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Budget {
+    /// `Accounts::stored_bytes` never goes above it.
+    pub stored: u64,
+    /// The most the retained messages may take.
+    pub retained: u64,
+    /// The most the Wills may take, and what the messages may not, but those
+    /// that Wills become.
+    pub wills: u64,
+    /// What a message takes beside its content, its first recipient included.
+    pub message: u64,
+    /// What each recipient of a message after the first takes.
+    pub recipient: u64,
+}
+
+impl Budget {
+    /// `stored` bytes, shared and counted as this program does: half for the
+    /// retained messages, an eighth for the Wills.
+    #[must_use]
+    pub const fn of(stored: u64) -> Self {
+        Self {
+            stored,
+            retained: stored / 2,
+            wills: of_wills(stored),
+            message: MESSAGE_BYTES,
+            recipient: RECIPIENT_BYTES,
+        }
+    }
+
+    /// The most the messages may take, the retained ones among them: all that
+    /// the Wills may not.
+    #[inline]
+    #[must_use]
+    pub const fn messages(&self) -> u64 {
+        self.stored.saturating_sub(self.wills)
+    }
+
+    /// What `messages` of `content` bytes in all take, each for one recipient.
+    #[inline]
+    const fn taken_by(&self, messages: u64, content: u64) -> u64 {
+        content.saturating_add(messages.saturating_mul(self.message))
+    }
+}
+
 /// The limits of a data set.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
-    /// The memory of the stored messages, content and what surrounds it:
-    /// `Accounts::stored_bytes` never goes above it. The messages may take
-    /// seven eighths of it (`message_bytes`), the retained ones a half
-    /// (`retained_bytes`), and the last eighth is for the Wills
-    /// (`will_bytes`) and the messages they become.
-    pub stored_bytes: u64,
+    pub budget: Budget,
     /// The recipients of the stored messages, a retained value counting for
     /// one, and a Will too. Shared as the memory is.
     pub references: References,
@@ -421,30 +465,6 @@ pub struct Limits {
     pub max_wills: usize,
 }
 
-impl Limits {
-    /// The most the messages may take, the retained ones among them: all that
-    /// the Wills may not.
-    #[inline]
-    #[must_use]
-    pub const fn message_bytes(&self) -> u64 {
-        self.stored_bytes - self.will_bytes()
-    }
-
-    /// The most the retained messages may take, each its content and
-    /// `MESSAGE_BYTES`.
-    #[must_use]
-    pub const fn retained_bytes(&self) -> u64 {
-        self.stored_bytes / 2
-    }
-
-    /// The most the Wills may take, each its content and `MESSAGE_BYTES`.
-    #[inline]
-    #[must_use]
-    pub const fn will_bytes(&self) -> u64 {
-        of_wills(self.stored_bytes)
-    }
-}
-
 /// The part of a limit of the stored messages that is for the Wills.
 const fn of_wills(limit: u64) -> u64 {
     limit / 8
@@ -462,15 +482,15 @@ impl Shared {
         self.messages.saturating_add(self.wills)
     }
 
-    /// Whether `limit` refuses an operation that leaves this of what was held
-    /// `before` (`exceeds`). The messages stay out of the part of the Wills,
-    /// and these within it. The message a Will becomes goes with its Will to
-    /// where that one had its place, and is compared with the whole alone:
-    /// it never waits for the room that only its own client can make. No
-    /// operation that raises the whole leaves it above the limit.
+    /// Whether `limit`, `of_wills` of it for the Wills, refuses an operation
+    /// that leaves this of what was held `before` (`exceeds`). The messages
+    /// stay out of the part of the Wills, and these within it. The message a
+    /// Will becomes goes with its Will to where that one had its place, and is
+    /// compared with the whole alone: it never waits for the room that only
+    /// its own client can make. No operation that raises the whole leaves it
+    /// above the limit.
     #[inline]
-    const fn over(self, limit: u64, before: Self) -> bool {
-        let of_wills = of_wills(limit);
+    const fn over(self, limit: u64, of_wills: u64, before: Self) -> bool {
         // No other message comes with the end of a Will: a command publishes
         // it, and adds that message alone, or drops it, and adds none.
         let ends_a_will = self.wills < before.wills;
@@ -484,7 +504,7 @@ impl Shared {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RunLimits {
     pub limits: Limits,
-    /// `stored_bytes` is a part of what the machine has, not an amount
+    /// The budget is a part of what the machine has, not an amount
     /// someone wrote. It may be lower than at the last start with nothing
     /// changed by anyone, so it refuses no store: one that holds more opens,
     /// and only goes down (`exceeds`).
@@ -505,9 +525,9 @@ impl RunLimits {
     /// Whether a store that holds `held`, last under the limits `last`, opens
     /// under these; if not, the first one it is over. A limit is compared when
     /// it is lower than the last one, under which what is held was admitted;
-    /// the budget always, since a store may have gone over a calculated one.
-    /// The bounds of one message are not compared: they are those of the next
-    /// ones.
+    /// the budget always, since a store may have gone over a calculated one,
+    /// or counted what it holds in another way. The bounds of one message are
+    /// not compared: they are those of the next ones.
     pub fn admit(&self, last: &Limits, held: &Held) -> Result<(), OverLimit> {
         let Self { limits, calculated } = self;
         let accounts = &held.accounts;
@@ -624,22 +644,19 @@ impl Held {
     /// What this is over of the budget of `limits` and its shares. The share
     /// of the messages is not compared: those of Wills may stand above it.
     pub fn over_budget(&self, limits: &Limits) -> impl Iterator<Item = OverLimit> {
+        let budget = &limits.budget;
         [
             (
                 "stored_bytes",
-                self.accounts.stored_bytes(),
-                limits.stored_bytes,
+                self.accounts.stored_bytes(budget),
+                budget.stored,
             ),
             (
                 "retained_bytes",
-                self.accounts.retained_share(),
-                limits.retained_bytes(),
+                self.accounts.retained_share(budget),
+                budget.retained,
             ),
-            (
-                "will_bytes",
-                self.accounts.will_share(),
-                limits.will_bytes(),
-            ),
+            ("will_bytes", self.accounts.will_share(budget), budget.wills),
         ]
         .into_iter()
         .filter(|(_, held, allowed)| held > allowed)
@@ -671,12 +688,6 @@ pub fn publication_bytes(topic: &[u8], properties: Option<&PublishProperties>) -
 #[must_use]
 pub fn will_content(spec: &WillSpec) -> u64 {
     (spec.payload.len() + spec.topic.len()) as u64
-}
-
-/// What `messages` of `content` bytes in all take, each for one recipient.
-#[must_use]
-pub const fn message_bytes(messages: u64, content: u64) -> u64 {
-    content.saturating_add(messages.saturating_mul(MESSAGE_BYTES))
 }
 
 /// The one rule of all limits: one refuses an operation when the total it
@@ -828,18 +839,18 @@ impl Accounts {
         }
     }
 
-    /// The memory the stored messages take, Wills included.
+    /// The memory the stored messages take of `budget`, Wills included.
     #[inline]
     #[must_use]
-    pub const fn stored_bytes(&self) -> u64 {
-        self.bytes().whole()
+    pub const fn stored_bytes(&self, budget: &Budget) -> u64 {
+        self.bytes(budget).whole()
     }
 
     #[inline]
-    const fn bytes(&self) -> Shared {
+    const fn bytes(&self, budget: &Budget) -> Shared {
         Shared {
-            messages: self.message_share(),
-            wills: self.will_share(),
+            messages: self.message_share(budget),
+            wills: self.will_share(budget),
         }
     }
 
@@ -852,18 +863,18 @@ impl Accounts {
     }
 
     /// What the messages take of it: for each one its payload, its topic and
-    /// its properties, `MESSAGE_BYTES`, and `RECIPIENT_BYTES` for each one
-    /// that holds it after the first.
+    /// its properties, `Budget::message`, and `Budget::recipient` for each
+    /// one that holds it after the first.
     #[inline]
     #[must_use]
-    pub const fn message_share(&self) -> u64 {
+    pub const fn message_share(&self, budget: &Budget) -> u64 {
         let held = self
             .references
             .get()
-            .saturating_mul(RECIPIENT_BYTES)
+            .saturating_mul(budget.recipient)
             .saturating_add(
                 self.payloads
-                    .saturating_mul(MESSAGE_BYTES - RECIPIENT_BYTES),
+                    .saturating_mul(budget.message.saturating_sub(budget.recipient)),
             );
         held.saturating_add(self.payload_bytes.get())
             .saturating_add(self.publication_bytes)
@@ -872,16 +883,16 @@ impl Accounts {
     /// What the Wills take of it: each what a message for one recipient does.
     #[inline]
     #[must_use]
-    pub const fn will_share(&self) -> u64 {
-        message_bytes(self.wills, self.will_bytes)
+    pub const fn will_share(&self, budget: &Budget) -> u64 {
+        budget.taken_by(self.wills, self.will_bytes)
     }
 
     /// What the retained messages take of what the messages do: each what a
     /// message for one recipient does.
     #[inline]
     #[must_use]
-    pub const fn retained_share(&self) -> u64 {
-        message_bytes(self.retained, self.retained_bytes)
+    pub const fn retained_share(&self, budget: &Budget) -> u64 {
+        budget.taken_by(self.retained, self.retained_bytes)
     }
 
     /// These accounts with `more`, or the first resource without room for it
@@ -917,24 +928,27 @@ impl Accounts {
                 .checked_add(more.receipt_slots)
                 .ok_or(Resource::ReceiptSlots)?,
         };
-        if charged.bytes().over(limits.stored_bytes, before.bytes())
+        let budget = &limits.budget;
+        if charged
+            .bytes(budget)
+            .over(budget.stored, budget.wills, before.bytes(budget))
             || exceeds(
-                limits.retained_bytes(),
-                before.retained_share(),
-                charged.retained_share(),
+                budget.retained,
+                before.retained_share(budget),
+                charged.retained_share(budget),
             )
             || exceeds(limits.max_wills as u64, before.wills, charged.wills)
         {
             Err(bytes)
-        } else if charged
-            .recipients()
-            .over(limits.references.get(), before.recipients())
-            || exceeds(
-                limits.max_retained_topics as u64,
-                before.retained,
-                charged.retained,
-            )
-        {
+        } else if charged.recipients().over(
+            limits.references.get(),
+            of_wills(limits.references.get()),
+            before.recipients(),
+        ) || exceeds(
+            limits.max_retained_topics as u64,
+            before.retained,
+            charged.retained,
+        ) {
             Err(Resource::References)
         } else if exceeds(
             limits.exchange_slots.get(),
@@ -1794,9 +1808,12 @@ pub enum Durability {
 mod tests {
     use super::*;
 
+    /// What a message takes does not depend on the size of the budget.
+    const OURS: Budget = Budget::of(0);
+
     fn limits() -> Limits {
         Limits {
-            stored_bytes: 256 * 1024 * 1024,
+            budget: Budget::of(256 * 1024 * 1024),
             references: References::new(65_536),
             exchange_slots: ExchangeSlots::new(32_768),
             receipt_slots: ReceiptSlots::new(65_536),
@@ -1854,19 +1871,20 @@ mod tests {
     #[test]
     fn a_stored_message_takes_its_content_and_what_surrounds_it() {
         let message = |length, references| {
-            Accounts::message(PayloadBytes::new(length), References::new(references)).stored_bytes()
+            Accounts::message(PayloadBytes::new(length), References::new(references))
+                .stored_bytes(&OURS)
         };
         assert_eq!(message(0, 0), 0);
         assert_eq!(message(1_000, 0), 0, "nobody holds it: it is not stored");
         assert_eq!(message(0, 1), 1_024);
         assert_eq!(message(1_000, 1), 2_024);
         assert_eq!(message(1_000, 4), 2_024 + 3 * 256);
-        assert_eq!(Accounts::will(1_000).stored_bytes(), message(1_000, 1));
-        assert_eq!(Accounts::RECEIPT.stored_bytes(), 0);
+        assert_eq!(Accounts::will(1_000).stored_bytes(&OURS), message(1_000, 1));
+        assert_eq!(Accounts::RECEIPT.stored_bytes(&OURS), 0);
         // A topic and properties count in full, with a payload or without.
         let mut described = Accounts::message(PayloadBytes::new(1), References::new(1));
         described.publication_bytes = 16_384;
-        assert_eq!(described.stored_bytes(), 16_384 + 1_025);
+        assert_eq!(described.stored_bytes(&OURS), 16_384 + 1_025);
         // The recipients of a message end one by one: the last one returns
         // what the first one took.
         let mut held = Accounts::message(PayloadBytes::new(1_000), References::new(3));
@@ -1882,7 +1900,7 @@ mod tests {
                     }
                 })
                 .unwrap();
-            assert_eq!(held.stored_bytes(), left);
+            assert_eq!(held.stored_bytes(&OURS), left);
         }
         assert_eq!(held, Accounts::NONE);
         assert_eq!(held.released(Accounts::RECEIPT), None);
@@ -1891,14 +1909,14 @@ mod tests {
     #[test]
     fn a_charge_names_the_first_resource_without_room() {
         let mut limits = limits();
-        limits.stored_bytes = 4_681;
+        limits.budget = Budget::of(4_681);
         limits.references = References::new(3);
         limits.receipt_slots = ReceiptSlots::new(1);
         let one = Accounts::message(PayloadBytes::new(1_024), References::new(1));
         let two = one
             .charged(one, &one, &limits)
             .expect("4096 bytes are its room");
-        assert_eq!(two.stored_bytes(), 4_096);
+        assert_eq!(two.stored_bytes(&OURS), 4_096);
         assert_eq!(two.payloads, 2);
         assert_eq!(two.charged(one, &two, &limits), Err(Resource::PayloadBytes));
         let small = Accounts::message(PayloadBytes::ZERO, References::new(4));
@@ -1914,7 +1932,7 @@ mod tests {
             Err(Resource::ReceiptSlots)
         );
         assert_eq!(
-            (limits.message_bytes(), limits.retained_bytes()),
+            (limits.budget.messages(), limits.budget.retained),
             (4_096, 2_340)
         );
         let over = Accounts {
@@ -1925,7 +1943,7 @@ mod tests {
             over.charged(one, &one, &limits),
             Err(Resource::PayloadBytes)
         );
-        assert_eq!(over.stored_bytes(), u64::MAX);
+        assert_eq!(over.stored_bytes(&OURS), u64::MAX);
     }
 
     /// The memory and the recipients are shared alike: seven eighths for the
@@ -1935,7 +1953,7 @@ mod tests {
     #[test]
     fn a_will_keeps_its_place_when_it_becomes_a_message() {
         let by_bytes = Limits {
-            stored_bytes: 16 * MESSAGE_BYTES,
+            budget: Budget::of(16 * MESSAGE_BYTES),
             ..limits()
         };
         let by_recipients = Limits {
@@ -1998,7 +2016,7 @@ mod tests {
         let mut held = (0..3).fold(Accounts::NONE, |held, _| {
             held.charged(one, &held, &limits).unwrap()
         });
-        limits.stored_bytes = 4_681;
+        limits.budget = Budget::of(4_681);
         limits.references = References::new(2);
         for _ in 0..2 {
             assert_eq!(
@@ -2016,7 +2034,7 @@ mod tests {
         held = held
             .charged(one, &held, &limits)
             .expect("there is room again");
-        assert_eq!(held.message_share(), limits.message_bytes());
+        assert_eq!(held.message_share(&OURS), limits.budget.messages());
     }
 
     /// The retained messages keep to one half of the memory, and one that
@@ -2024,13 +2042,13 @@ mod tests {
     #[test]
     fn a_retained_message_takes_the_place_of_the_one_it_replaces() {
         let limits = Limits {
-            stored_bytes: 8 * MESSAGE_BYTES,
+            budget: Budget::of(8 * MESSAGE_BYTES),
             ..limits()
         };
         let one = Accounts::retained(MESSAGE_BYTES);
         let full = one.charged(one, &one, &limits).expect("a half is for two");
-        assert_eq!(full.retained_share(), limits.retained_bytes());
-        assert_eq!(full.stored_bytes(), 0, "the message is charged apart");
+        assert_eq!(full.retained_share(&OURS), limits.budget.retained);
+        assert_eq!(full.stored_bytes(&OURS), 0, "the message is charged apart");
         assert_eq!(
             full.charged(one, &full, &limits),
             Err(Resource::PayloadBytes)
@@ -2042,7 +2060,7 @@ mod tests {
             Err(Resource::PayloadBytes)
         );
         let lower = Limits {
-            stored_bytes: limits.stored_bytes / 2,
+            budget: Budget::of(limits.budget.stored / 2),
             ..limits
         };
         assert_eq!(left.charged(one, &full, &lower), Ok(full));
@@ -2067,7 +2085,7 @@ mod tests {
         };
         let run = |limits, calculated| RunLimits { limits, calculated };
         let higher = Limits {
-            stored_bytes: last.stored_bytes + 1,
+            budget: Budget::of(last.budget.stored + 1),
             references: References::new(last.references.get() + 1),
             max_payload_bytes: 1,
             ..last
@@ -2088,8 +2106,8 @@ mod tests {
                 })
             );
         }
-        let budget = |stored_bytes| Limits {
-            stored_bytes,
+        let budget = |stored| Limits {
+            budget: Budget::of(stored),
             ..last
         };
         assert_eq!(run(budget(4_048), false).admit(&last, &held), Ok(()));

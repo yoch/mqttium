@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_lab::store::conformance::{World, accounts_match_what_is_held, fixture_limits};
-use mqttiumd_lab::store::durable::{DurableStore, Limits};
+use mqttiumd_lab::store::durable::{Budget, DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +36,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn roomy() -> Limits {
     Limits {
-        stored_bytes: 1 << 20,
+        budget: Budget::of(1 << 20),
         references: References::new(10_000),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(10_000),

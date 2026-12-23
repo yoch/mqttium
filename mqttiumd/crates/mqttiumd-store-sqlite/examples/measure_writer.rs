@@ -40,10 +40,9 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
-use mqttiumd_lab::store::conformance::{budget_for, open};
+use mqttiumd_lab::store::conformance::{budget_for, message_bytes, open};
 use mqttiumd_lab::store::durable::{
-    AdminCommand, AdminDone, Applied, DurableStore, Limits, MemoryStore, RECIPIENT_BYTES,
-    message_bytes,
+    AdminCommand, AdminDone, Applied, Budget, DurableStore, Limits, MemoryStore, RECIPIENT_BYTES,
 };
 use mqttiumd_store_sqlite::{MAX_GROUP, SqliteStore};
 use serde_json::{Value, json};
@@ -105,10 +104,10 @@ fn options() -> Options {
 fn limits(options: &Options) -> Limits {
     let total = options.ops + options.warmup;
     Limits {
-        stored_bytes: budget_for(
+        budget: Budget::of(budget_for(
             message_bytes(total, total * (options.payload + TOPIC.len()) as u64)
                 + total * options.fanout as u64 * RECIPIENT_BYTES,
-        ),
+        )),
         references: References::new(budget_for(total * options.fanout as u64 + 1)),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(2 * total + 1),

@@ -57,7 +57,7 @@ struct Ids {
 
 fn roomy() -> Limits {
     Limits {
-        stored_bytes: 1 << 20,
+        budget: Budget::of(1 << 20),
         references: References::new(1024),
         exchange_slots: ExchangeSlots::new(256),
         receipt_slots: ReceiptSlots::new(1024),

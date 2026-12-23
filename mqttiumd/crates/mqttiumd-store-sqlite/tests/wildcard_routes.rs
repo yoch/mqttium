@@ -11,7 +11,7 @@ use mqttiumd_contract::ids::{
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
-use mqttiumd_store_api::{AdminCommand, AdminDone, DurableStore, Limits};
+use mqttiumd_store_api::{AdminCommand, AdminDone, Budget, DurableStore, Limits};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +38,7 @@ impl Drop for Directory {
 }
 fn limits() -> Limits {
     Limits {
-        stored_bytes: 64 * 1024,
+        budget: Budget::of(64 * 1024),
         references: References::new(16),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(8192),

@@ -38,9 +38,9 @@ use mqttiumd_contract::wide::{
 };
 
 use super::durable::{
-    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, DurableState, DurableStore,
-    Limits, MAX_CLIENT_ID_BYTES, ObligationPhase, ReadBudget, ReadError, RecoveryRefused, Resolved,
-    UnknownCause,
+    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, Decision, DurableState,
+    DurableStore, Limits, MAX_CLIENT_ID_BYTES, MESSAGE_BYTES, ObligationPhase, ReadBudget,
+    ReadError, RecoveryRefused, Resolved, UnknownCause,
 };
 
 /// The incarnation every check creates its data set with.
@@ -53,7 +53,7 @@ pub const TOPIC: &[u8] = b"p1/example";
 #[must_use]
 pub fn fixture_limits() -> Limits {
     Limits {
-        stored_bytes: 64 * 1024,
+        budget: Budget::of(64 * 1024),
         references: References::new(16),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(8),
@@ -67,6 +67,12 @@ pub fn fixture_limits() -> Limits {
         max_retained_topics: 4_096,
         max_wills: 1_024,
     }
+}
+
+/// What `messages` of `content` bytes in all take, each for one recipient.
+#[must_use]
+pub const fn message_bytes(messages: u64, content: u64) -> u64 {
+    content + messages * MESSAGE_BYTES
 }
 
 /// The limit, of the memory or of the recipients, whose messages may take
@@ -786,7 +792,7 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     let cases: [(Tighten, Resource); 3] = [
         (
             |limits| {
-                limits.stored_bytes = budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256 - 1);
+                limits.budget = Budget::of(budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256 - 1));
             },
             Resource::PayloadBytes,
         ),
@@ -832,7 +838,7 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     );
     // An account at its limit exactly is not exceeded.
     let mut limits = fixture_limits();
-    limits.stored_bytes = budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256);
+    limits.budget = Budget::of(budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256));
     limits.references = References::new(2);
     limits.exchange_slots = ExchangeSlots::new(1);
     limits.receipt_slots = ReceiptSlots::new(1);
@@ -1690,7 +1696,7 @@ pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut limits = fixture_limits();
-    limits.stored_bytes = budget_for((1_000 + TOPIC.len()) as u64 + 1_024);
+    limits.budget = Budget::of(budget_for((1_000 + TOPIC.len()) as u64 + 1_024));
     limits.receipt_slots = ReceiptSlots::new(16);
     let mut world = World::with_limits(make, limits);
     let payload = [7u8; 1000];
@@ -1706,7 +1712,10 @@ pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
         );
         let state = world.store.snapshot().expect("healthy durable snapshot");
         assert_eq!(state.accounts.payload_bytes, PayloadBytes::ZERO);
-        assert_eq!(state.accounts.stored_bytes(), TOPIC.len() as u64);
+        assert_eq!(
+            state.accounts.stored_bytes(&state.limits.budget),
+            TOPIC.len() as u64
+        );
         assert!(state.payloads.is_empty());
         let release = world.release(admit + 1, packet, admit);
         assert!(world.store.apply(&release).committed_now(), "round {round}");
@@ -4209,7 +4218,7 @@ pub fn a_maximum_product_subscription_prefix_fits_the_collection_budget<S: Durab
         ReceiptOrigin,
     };
     let limits = Limits {
-        stored_bytes: 4 * 1024 * 1024,
+        budget: Budget::of(4 * 1024 * 1024),
         references: References::new(128),
         exchange_slots: ExchangeSlots::new(128),
         receipt_slots: ReceiptSlots::new(8192),

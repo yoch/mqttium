@@ -8,7 +8,7 @@
 //! holds, without what the command itself releases, leaves none.
 use super::conformance::{
     INCARNATION, TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for,
-    fixture_limits, open, operation_id, publication_id,
+    fixture_limits, message_bytes, open, operation_id, publication_id,
 };
 use super::durable::*;
 use super::ownership_conformance::{DenyTopic, claim_of, open_command, opened, purge_all};
@@ -38,7 +38,7 @@ use mqttiumd_contract::will::{WillPublication, WillSpec, WillState};
 #[must_use]
 pub fn limits() -> Limits {
     let mut limits = fixture_limits();
-    limits.stored_bytes = 20 * 1024;
+    limits.budget = Budget::of(20 * 1024);
     limits.references = References::new(RECIPIENTS);
     limits.exchange_slots = ExchangeSlots::new(4_096);
     limits.receipt_slots = ReceiptSlots::new(65_536);
@@ -383,7 +383,7 @@ impl<S: DurableStore> Run<'_, S> {
             ]
         };
         let [messages, wills, first] = shared(
-            self.limits.stored_bytes,
+            self.limits.budget.stored,
             (held.messages, held.will_bytes),
             (after.messages, after.will_bytes),
         );
@@ -392,7 +392,7 @@ impl<S: DurableStore> Run<'_, S> {
             (held.recipients, held.wills),
             (after.recipients, after.wills),
         );
-        let retained = over(held.retained, after.retained, self.limits.stored_bytes / 2);
+        let retained = over(held.retained, after.retained, self.limits.budget.stored / 2);
         let short = if messages || wills || retained {
             Some(Resource::PayloadBytes)
         } else {
@@ -832,13 +832,19 @@ impl<S: DurableStore> Run<'_, S> {
         let after = self.state();
         assert_eq!(accounts_match_what_is_held(&after), Ok(()));
         let held = taken(&after, NOBODY);
-        assert_eq!(after.accounts.message_share(), held.messages);
-        assert_eq!(after.accounts.will_share(), held.will_bytes);
+        assert_eq!(
+            after.accounts.message_share(&after.limits.budget),
+            held.messages
+        );
+        assert_eq!(
+            after.accounts.will_share(&after.limits.budget),
+            held.will_bytes
+        );
         assert_eq!(after.accounts.references.get(), held.recipients);
         assert_eq!(after.accounts.wills, held.wills);
-        assert!(held.messages + held.will_bytes <= self.limits.stored_bytes);
+        assert!(held.messages + held.will_bytes <= self.limits.budget.stored);
         assert!(held.recipients + held.wills <= self.limits.references.get());
-        assert!(held.retained <= self.limits.stored_bytes / 2);
+        assert!(held.retained <= self.limits.budget.stored / 2);
         self
     }
 }
@@ -919,7 +925,7 @@ pub fn another_budget<S: DurableStore>(
     const PAYLOAD: [u8; 100] = [7; 100];
     let each = message_bytes(1, (PAYLOAD.len() + TOPIC.len()) as u64);
     let budget = |messages: u64| Limits {
-        stored_bytes: budget_for(messages * each),
+        budget: Budget::of(budget_for(messages * each)),
         ..limits()
     };
     let full = StoreReply::Outcome(StoreOutcome::RejectedCertain(
@@ -961,7 +967,7 @@ pub fn another_budget<S: DurableStore>(
 
     // One byte less than what it holds.
     let less = Limits {
-        stored_bytes: 4 * each - 1,
+        budget: Budget::of(4 * each - 1),
         ..limits()
     };
     let refused = reopen(Some(store), less.into()).err();
@@ -982,7 +988,7 @@ pub fn another_budget<S: DurableStore>(
         .admin(AdminCommand::DeleteSession { session: b })
         .unwrap();
     let least = Limits {
-        stored_bytes: budget_for(each + 4 * TOPIC.len() as u64),
+        budget: Budget::of(budget_for(each + 4 * TOPIC.len() as u64)),
         ..limits()
     };
     let mut store = reopen(Some(store), least.into()).expect("it holds no message");
@@ -991,7 +997,10 @@ pub fn another_budget<S: DurableStore>(
     assert_eq!(admit(&mut store, third, 8, c).reply(), full);
     let store = reopen(Some(store), least.into()).expect("it holds one message");
     let state = store.snapshot().unwrap();
-    assert_eq!(state.accounts.message_share(), least.message_bytes());
+    assert_eq!(
+        state.accounts.message_share(&least.budget),
+        least.budget.messages()
+    );
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
 }
 
@@ -1016,7 +1025,7 @@ fn few_bytes() -> Limits {
 /// The limits of a store that its recipients fill first.
 fn few_recipients() -> Limits {
     Limits {
-        stored_bytes: 1 << 20,
+        budget: Budget::of(1 << 20),
         ..limits()
     }
 }
@@ -1143,7 +1152,7 @@ fn wills_never_pass<S: DurableStore>(
         assert!(w.store.apply(&end).committed_now());
         let state = w.store.snapshot().unwrap();
         let held = state.accounts;
-        assert!(held.stored_bytes() <= limits.stored_bytes);
+        assert!(held.stored_bytes(&limits.budget) <= limits.budget.stored);
         assert!(held.references.get() + held.wills <= limits.references.get());
         let will = *state.wills.keys().next().expect("the Will waits");
         let message = will_message(&state, w.epoch, sequence + 2, will, &[w.c]);
@@ -1158,7 +1167,7 @@ fn wills_never_pass<S: DurableStore>(
     let held = before.accounts;
     let recipients = held.references.get();
     assert!(
-        held.message_share() > limits.message_bytes()
+        held.message_share(&limits.budget) > limits.budget.messages()
             || recipients > limits.references.get() * 7 / 8
     );
 

@@ -11,7 +11,9 @@ use mqttiumd_contract::outcome::StoreOutcome;
 use mqttiumd_lab::store::conformance::{
     INCARNATION, World, accounts_match_what_is_held, fixture_limits, opening_command, operation_id,
 };
-use mqttiumd_lab::store::durable::{AdminCommand, Durability, DurableStore, Limits, MemoryStore};
+use mqttiumd_lab::store::durable::{
+    AdminCommand, Budget, Durability, DurableStore, Limits, MemoryStore,
+};
 use mqttiumd_store_sqlite::{OpenError, SCHEMA_VERSION, SqliteStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -319,7 +321,7 @@ fn a_value_that_does_not_decode_is_an_error_of_the_snapshot() {
 fn a_sixteen_page_autocheckpoint_reaches_the_main_database_while_the_writer_lives() {
     let path = fresh_path();
     let limits = Limits {
-        stored_bytes: 4 << 20,
+        budget: Budget::of(4 << 20),
         max_payload_bytes: 1 << 20,
         ..fixture_limits()
     };

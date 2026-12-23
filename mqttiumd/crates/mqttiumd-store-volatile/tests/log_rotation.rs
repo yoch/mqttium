@@ -25,7 +25,7 @@ use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
 use mqttiumd_lab::store::limits_conformance::every_file;
 use mqttiumd_store_api::progress::{Progress, advance};
-use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
+use mqttiumd_store_api::{AdminCommand, Budget, DurableState, DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
@@ -107,7 +107,7 @@ fn open_log_hooked(
 
 fn limits() -> Limits {
     Limits {
-        stored_bytes: 1024 * 1024,
+        budget: Budget::of(1024 * 1024),
         references: References::new(256),
         exchange_slots: ExchangeSlots::new(128),
         receipt_slots: ReceiptSlots::new(256),

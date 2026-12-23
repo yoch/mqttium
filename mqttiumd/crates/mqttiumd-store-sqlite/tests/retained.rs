@@ -1,7 +1,7 @@
 //! Retained operations use exactly the deterministic writer's contract tests.
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::retained_conformance;
-use mqttiumd_store_api::Limits;
+use mqttiumd_store_api::{Budget, Limits};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,7 +47,7 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
     let mut limits = fixture_limits();
     limits.references = References::new(128);
     limits.receipt_slots = ReceiptSlots::new(8192);
-    limits.stored_bytes = 4 * 1024 * 1024;
+    limits.budget = Budget::of(4 * 1024 * 1024);
     let mut w = World::with_limits(&|i, l| SqliteStore::create(&path, i, l).unwrap(), limits);
     let old = w.admission(1, 1, b"frozen", &[]);
     let mut canonical = Vec::new();

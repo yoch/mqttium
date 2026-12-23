@@ -46,7 +46,7 @@ const SATURATED: [Saturated; 5] = [
 /// `bound`.
 fn limits(saturated: Saturated, bound: u64) -> Limits {
     let mut limits = Limits {
-        stored_bytes: 1 << 22,
+        budget: Budget::of(1 << 22),
         references: References::new(1 << 12),
         exchange_slots: ExchangeSlots::new(1 << 12),
         receipt_slots: ReceiptSlots::new(1 << 12),
@@ -61,7 +61,9 @@ fn limits(saturated: Saturated, bound: u64) -> Limits {
         max_wills: 1_024,
     };
     match saturated {
-        Saturated::PayloadBytes => limits.stored_bytes = budget_for(bound * (64 + MESSAGE_BYTES)),
+        Saturated::PayloadBytes => {
+            limits.budget = Budget::of(budget_for(bound * (64 + MESSAGE_BYTES)))
+        }
         Saturated::References => limits.references = References::new(bound),
         Saturated::ExchangeSlots => limits.exchange_slots = ExchangeSlots::new(bound),
         Saturated::ReceiptSlots => limits.receipt_slots = ReceiptSlots::new(bound),
@@ -420,7 +422,9 @@ pub fn a_store_over_a_limit_only_goes_down<S: DurableStore>(from: &dyn Fn(&Durab
         let limits = &mut state.limits;
         limits.max_route_targets = 1;
         match over {
-            Saturated::PayloadBytes => limits.stored_bytes = held.stored_bytes() - 1,
+            Saturated::PayloadBytes => {
+                limits.budget = Budget::of(held.stored_bytes(&limits.budget) - 1)
+            }
             Saturated::References => {
                 limits.references = References::new(held.references.get() - 1);
             }

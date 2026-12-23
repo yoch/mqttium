@@ -24,7 +24,9 @@ use mqttiumd_lab::store::adapter::{
     StoreEvent, WorkId, WorkKind, startup_nonce,
 };
 use mqttiumd_lab::store::conformance::{self, World, altered, open, operation_id, publication_id};
-use mqttiumd_lab::store::durable::{AdminCommand, AdminDone, DurableStore, Limits, MemoryStore};
+use mqttiumd_lab::store::durable::{
+    AdminCommand, AdminDone, Budget, DurableStore, Limits, MemoryStore,
+};
 use mqttiumd_lab::store::evidence::{
     Cause, CauseRefused, SnapshotContext, TraceWriter, outcome_fields, recovered_fact, snapshot,
 };
@@ -33,7 +35,7 @@ use mqttiumd_lab::workspace::Workspace;
 /// The limits of the corpus's examples.
 fn fixture_limits() -> Limits {
     Limits {
-        stored_bytes: 4_096,
+        budget: Budget::of(4_096),
         ..conformance::fixture_limits()
     }
 }

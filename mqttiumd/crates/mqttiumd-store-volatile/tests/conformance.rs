@@ -172,6 +172,11 @@ fn an_image_over_a_calculated_budget_opens() {
 }
 
 #[test]
+fn an_image_whose_budget_was_counted_otherwise_opens_when_it_fits() {
+    under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
+}
+
+#[test]
 fn a_bound_of_one_message_applies_to_the_next_ones() {
     under_other_limits(limits_conformance::a_bound_of_one_message_applies_to_the_next_ones);
 }

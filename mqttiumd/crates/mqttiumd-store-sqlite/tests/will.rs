@@ -22,7 +22,7 @@ use mqttiumd_lab::store::conformance::{
     World, accounts_match_what_is_held, fixture_limits, open, operation_id, publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::{AdminCommand, AdminDone, DurableStore, ReadBudget, ReadError};
+use mqttiumd_store_api::{AdminCommand, AdminDone, Budget, DurableStore, ReadBudget, ReadError};
 use mqttiumd_store_sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -685,7 +685,7 @@ fn canonical_pressure(mut store: impl DurableStore) {
 #[test]
 fn both_stores_reserve_small_fence_progress_when_large_open_receipts_are_full() {
     let mut limits = fixture_limits();
-    limits.stored_bytes = 64 << 20;
+    limits.budget = Budget::of(64 << 20);
     limits.max_payload_bytes = 32768;
     limits.receipt_slots = ReceiptSlots::new(8192);
     limits.max_sessions = 128;

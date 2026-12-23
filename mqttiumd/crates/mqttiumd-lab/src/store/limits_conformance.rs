@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use super::account_conformance::{self, Reopen, finish_of};
 use super::conformance::{
-    TOPIC, World, accounts_match_what_is_held, admission_in, budget_for, fixture_limits, open,
-    operation_id, publication_id,
+    TOPIC, World, accounts_match_what_is_held, admission_in, budget_for, fixture_limits,
+    message_bytes, open, operation_id, publication_id,
 };
 use super::durable::*;
 use super::ownership_conformance::{claim_of, open_command, opened, will};
@@ -89,10 +89,11 @@ fn of_every_share<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S)
 
 /// The lowest limits under which a store that holds `held` opens.
 fn tight(limits: Limits, held: &Held) -> Limits {
-    let retained = 2 * held.accounts.retained_share();
-    let wills = 8 * held.accounts.will_share();
+    let budget = &limits.budget;
+    let retained = 2 * held.accounts.retained_share(budget);
+    let wills = 8 * held.accounts.will_share(budget);
     Limits {
-        stored_bytes: held.accounts.stored_bytes().max(retained).max(wills),
+        budget: Budget::of(held.accounts.stored_bytes(budget).max(retained).max(wills)),
         references: References::new(held.accounts.references.get() + held.accounts.wills),
         exchange_slots: held.accounts.exchange_slots,
         receipt_slots: held.accounts.receipt_slots,
@@ -116,13 +117,13 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
     let before = store.snapshot().unwrap();
     let held = Held::of(&before);
     let tight = tight(before.limits, &held);
-    let budget = |stored_bytes| Limits {
-        stored_bytes,
+    let budget = |stored| Limits {
+        budget: Budget::of(stored),
         ..tight
     };
-    let stored = held.accounts.stored_bytes();
-    let retained = held.accounts.retained_share();
-    let wills = held.accounts.will_share();
+    let stored = held.accounts.stored_bytes(&tight.budget);
+    let retained = held.accounts.retained_share(&tight.budget);
+    let wills = held.accounts.will_share(&tight.budget);
     let bounded = [
         (
             "max_sessions",
@@ -231,9 +232,9 @@ pub fn a_calculated_budget_refuses_no_start<S: DurableStore>(
 ) {
     let mut w = filled(make);
     let before = w.store.snapshot().unwrap();
-    let held = before.accounts.stored_bytes();
+    let held = before.accounts.stored_bytes(&before.limits.budget);
     let limits = Limits {
-        stored_bytes: held - 1,
+        budget: Budget::of(held - 1),
         ..before.limits
     };
     let calculated = RunLimits {
@@ -259,7 +260,7 @@ pub fn a_calculated_budget_refuses_no_start<S: DurableStore>(
         Some(OverLimit {
             limit: "stored_bytes",
             held,
-            allowed: limits.stored_bytes,
+            allowed: limits.budget.stored,
         })
     );
     w.store = reopen(None, calculated).expect("it starts");
@@ -301,7 +302,9 @@ pub fn a_group_over_a_limit_only_goes_down<S: DurableStore>(
     // exchange. The next is smaller, and there is no room for it before the
     // second has ended too.
     let released = message_bytes(1, PAYLOAD.len() as u64);
-    state.limits.stored_bytes = budget_for(state.accounts.message_share() - released);
+    state.limits.budget = Budget::of(budget_for(
+        state.accounts.message_share(&state.limits.budget) - released,
+    ));
     let end = |sequence, delivery| {
         let claimed = &state.outbound[&delivery];
         finish_of(operation_id(w.epoch, sequence), delivery, claimed)
@@ -459,11 +462,34 @@ pub fn a_refused_subscription<S: DurableStore>(
 pub fn a_refused_message<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) -> Refusal<S> {
-    let roomier = fixture_limits();
-    let limits = Limits {
-        stored_bytes: budget_for(2 * message_bytes(1, (PAYLOAD.len() + TOPIC.len()) as u64)),
-        ..roomier
+    let each = message_bytes(1, (PAYLOAD.len() + TOPIC.len()) as u64);
+    refused_message_under(make, Budget::of(budget_for(2 * each)))
+}
+
+/// The same in a store of a program that shares the budget in other parts and
+/// counts less beside the content of a message: this one would have refused
+/// the second message too.
+pub fn a_refused_message_counted_otherwise<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) -> Refusal<S> {
+    let messages = 2 * (PAYLOAD.len() + TOPIC.len() + 64) as u64;
+    let budget = Budget {
+        stored: 2 * messages,
+        retained: messages / 2,
+        wills: messages,
+        message: 64,
+        recipient: 16,
     };
+    refused_message_under(make, budget)
+}
+
+/// `budget` has room for two of the messages.
+fn refused_message_under<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    budget: Budget,
+) -> Refusal<S> {
+    let roomier = fixture_limits();
+    let limits = Limits { budget, ..roomier };
     let mut w = World::with_limits(make, limits);
     let message = |n: u16| w.admission(n.into(), n, &PAYLOAD, &[w.b]);
     let messages = [1, 2, 3, 4].map(message);
@@ -498,6 +524,79 @@ pub fn a_refused_message<S: DurableStore>(
         refused,
         roomier,
     }
+}
+
+/// A store records how its budget was shared and counted. Another program
+/// compares what it holds as itself counts it: an amount too small refuses the
+/// store and leaves it as it was, and one that is enough becomes its own, with
+/// all that the store answered.
+pub fn a_budget_counted_otherwise_is_read<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    reopen: Reopen<'_, S>,
+) {
+    let Refusal {
+        world,
+        refused,
+        roomier,
+    } = a_refused_message_counted_otherwise(make);
+    let full = RejectReason::CapacityExceeded(Resource::PayloadBytes);
+    let before = world.store.snapshot().unwrap();
+    let held = before.accounts.stored_bytes(&roomier.budget);
+    assert!(held > before.limits.budget.stored);
+    let roomier = Limits {
+        exchange_slots: ExchangeSlots::new(32),
+        receipt_slots: ReceiptSlots::new(64),
+        ..roomier
+    };
+    let under = |stored| Limits {
+        budget: Budget::of(stored),
+        ..roomier
+    };
+    let over = Some(OverLimit {
+        limit: "stored_bytes",
+        held,
+        allowed: held - 1,
+    });
+    assert_eq!(
+        reopen(Some(world.store), under(held - 1).into()).err(),
+        over
+    );
+    let store = reopen(None, before.limits.into()).expect("the program that wrote it");
+    assert_eq!(store.snapshot().unwrap(), before);
+
+    // Just enough: it opens, and has no room.
+    let mut store = reopen(Some(store), under(held).into()).expect("what it holds fits");
+    let message = |epoch, sequence: u16| {
+        let (routes, sender, to) = (before.route_revision, world.producer, [world.b]);
+        admission_in(
+            epoch,
+            routes,
+            sender,
+            sequence.into(),
+            sequence,
+            &PAYLOAD,
+            &to,
+        )
+    };
+    let epoch = open(&mut store);
+    assert!(is_refused(store.apply(&message(epoch, 8)).reply(), full));
+    assert_eq!(store.snapshot().unwrap().limits, under(held));
+
+    // What it takes under the budget of this program is there in the next
+    // run: nothing is decided again under the one that the store had first.
+    let mut store = reopen(Some(store), roomier.into()).expect("there is room");
+    let epoch = open(&mut store);
+    for sequence in 9..13 {
+        assert!(store.apply(&message(epoch, sequence)).committed_now());
+    }
+    let last = store.snapshot().unwrap();
+    assert_eq!(last.limits, roomier);
+    assert_eq!(last.payloads.len(), before.payloads.len() + 4);
+    let mut store = reopen(Some(store), roomier.into()).expect("its own limits");
+    let after = store.snapshot().unwrap();
+    assert_eq!(after.limits, roomier);
+    assert_eq!(content(after, &last), last);
+    assert!(is_refused(store.apply(&refused).reply(), full));
 }
 
 /// A session one too many, then one that ends, another in its place, and a

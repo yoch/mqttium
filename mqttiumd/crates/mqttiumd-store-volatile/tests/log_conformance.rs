@@ -21,7 +21,9 @@ use mqttiumd_lab::store::ownership_conformance::{open_command, opened};
 use mqttiumd_lab::store::{
     account_conformance, bounds_conformance, limits_conformance, retained_conformance,
 };
-use mqttiumd_store_api::{AdminCommand, AdminDone, Durability, DurableStore, Limits, RunLimits};
+use mqttiumd_store_api::{
+    AdminCommand, AdminDone, Budget, Durability, DurableStore, Limits, RunLimits,
+};
 use mqttiumd_store_sqlite::{
     OpenError, SqliteStore, StoragePolicy, acquire_writer_lock, save_state_atomic,
 };
@@ -374,7 +376,7 @@ fn log_reopens_after_a_group_larger_than_one_frame() {
     let dir = temp_dir("large-group");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        stored_bytes: 128 * 1024 * 1024,
+        budget: Budget::of(128 * 1024 * 1024),
         references: mqttiumd_contract::capacity::References::new(256),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(128),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(256),
@@ -442,7 +444,7 @@ fn log_does_not_write_a_command_larger_than_one_frame() {
     let dir = temp_dir("large-command");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        stored_bytes: 128 * 1024 * 1024,
+        budget: Budget::of(128 * 1024 * 1024),
         max_payload_bytes: PAYLOAD,
         ..fixture_limits()
     };
@@ -1247,7 +1249,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     let path2 = dir2.join("store.sqlite");
     let wal_path2 = dir2.join("store.sqlite.mlog");
     let wide_limits = Limits {
-        stored_bytes: 64 * 1024,
+        budget: Budget::of(64 * 1024),
         references: mqttiumd_contract::capacity::References::new(32),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(32),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(64),
@@ -1729,7 +1731,7 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
 fn log_straddling_footer_detection_boundary_and_documented_limit() {
     let base_limits = fixture_limits();
     let wide_limits = Limits {
-        stored_bytes: 64 * 1024,
+        budget: Budget::of(64 * 1024),
         references: mqttiumd_contract::capacity::References::new(64),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(64),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(128),
@@ -1955,7 +1957,7 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
     let dir = temp_dir("checkpoint-retry");
     let path = dir.join("store.sqlite");
     let limits = Limits {
-        stored_bytes: 1024 * 1024,
+        budget: Budget::of(1024 * 1024),
         references: mqttiumd_contract::capacity::References::new(256),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(128),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(256),
@@ -2289,7 +2291,7 @@ fn log_refuses_a_journal_admission_whose_topic_name_is_invalid() {
 /// Limits wide enough for a payload that spans several sectors.
 fn wide_limits() -> Limits {
     Limits {
-        stored_bytes: 64 * 1024,
+        budget: Budget::of(64 * 1024),
         references: mqttiumd_contract::capacity::References::new(32),
         exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(32),
         receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(64),
@@ -2593,7 +2595,7 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
 fn a_log_holding_every_reference_is_rotated_while_it_serves() {
     const SESSIONS: usize = 64;
     let limits = Limits {
-        stored_bytes: 256 * 1024 * 1024,
+        budget: Budget::of(256 * 1024 * 1024),
         references: References::new(65_536),
         exchange_slots: ExchangeSlots::new(32_768),
         receipt_slots: ReceiptSlots::new(65_536),
@@ -2762,6 +2764,11 @@ fn a_log_over_a_limit_is_refused_by_its_name() {
 #[test]
 fn a_log_over_a_calculated_budget_opens() {
     under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn a_log_whose_budget_was_counted_otherwise_opens_when_it_fits() {
+    under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
 }
 
 #[test]

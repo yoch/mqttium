@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{INCARNATION, World, fixture_limits};
-use mqttiumd_lab::store::durable::{DurableStore, Limits};
+use mqttiumd_lab::store::durable::{Budget, DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, SqliteStore};
 
 /// Set in the environment of the child: the path of the store it holds.
@@ -43,7 +43,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 fn roomy() -> Limits {
     Limits {
-        stored_bytes: 1 << 20,
+        budget: Budget::of(1 << 20),
         references: References::new(10_000),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptSlots::new(10_000),

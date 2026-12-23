@@ -100,14 +100,14 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
-    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, Durability, DurableState,
-    DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
-    MESSAGE_BYTES, MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts,
+    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, Decision, Durability,
+    DurableState, DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
+    MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts,
     OperationRecord, OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord,
-    RECIPIENT_BYTES, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    ReplayStreamRecord, Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES,
-    STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord,
-    SessionState, Settled, UnknownCause, WorkPage, exceeds, publication_bytes, will_content,
+    ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, ReplayStreamRecord,
+    Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS,
+    STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord, SessionState,
+    Settled, UnknownCause, WorkPage, exceeds, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -971,12 +971,12 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     let mut statement = conn.prepare_cached(
         "SELECT format, opened_by, incarnation, last_opened, collected_through, revision,
                 next_session, route_revision,
-                limit_stored_budget, limit_references, limit_exchange_slots,
-                limit_receipt_slots, max_targets_per_admission, max_topic_bytes,
-                max_payload_bytes, max_sessions, max_subscriptions,
-                max_subscriptions_per_session, max_route_targets, max_retained_topics,
-                max_wills, limit_retained_budget, limit_wills_budget, budget_msg_overhead,
-                budget_extra_recipient,
+                limit_stored_budget, limit_retained_budget, limit_wills_budget,
+                budget_msg_overhead, budget_extra_recipient,
+                limit_references, limit_exchange_slots, limit_receipt_slots,
+                max_targets_per_admission, max_topic_bytes, max_payload_bytes, max_sessions,
+                max_subscriptions, max_subscriptions_per_session, max_route_targets,
+                max_retained_topics, max_wills,
                 used_payloads, used_payload_bytes, used_publication_bytes, used_references,
                 used_wills, used_will_bytes, used_retained, used_retained_bytes,
                 used_exchange_slots, used_receipt_slots
@@ -1009,8 +1009,15 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     let revision = next()?;
     let next_session = SessionId::new(next()?);
     let route_revision = Revision::new(next()?);
+    let budget = Budget {
+        stored: next()?,
+        retained: next()?,
+        wills: next()?,
+        message: next()?,
+        recipient: next()?,
+    };
     let limits = Limits {
-        stored_bytes: next()?,
+        budget,
         references: References::new(next()?),
         exchange_slots: ExchangeSlots::new(next()?),
         receipt_slots: ReceiptSlots::new(next()?),
@@ -1024,9 +1031,6 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
         max_retained_topics: size(next()?)?,
         max_wills: size(next()?)?,
     };
-    if budget_rule(&limits) != [next()?, next()?, next()?, next()?] {
-        return Err(Fault::Corrupt);
-    }
     let accounts = Accounts {
         payloads: next()?,
         payload_bytes: PayloadBytes::new(next()?),
@@ -1054,19 +1058,6 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
     })
 }
 
-/// What decides, with the limits, what the stored messages may take: the share
-/// of the retained ones, that of the Wills, and what a message and each other
-/// recipient take beside its content. The file records it with the limits,
-/// since what it holds was admitted under both.
-fn budget_rule(limits: &Limits) -> [u64; 4] {
-    [
-        limits.retained_bytes(),
-        limits.will_bytes(),
-        MESSAGE_BYTES,
-        RECIPIENT_BYTES,
-    ]
-}
-
 /// Writes the row of the metadata of a new file.
 fn create_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     conn.execute(
@@ -1092,7 +1083,7 @@ fn create_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
 fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     let limits = &meta.limits;
     let opened_by = meta.ledger.opened_by().map(attempt_blob);
-    let [retained, wills, message, recipient] = budget_rule(limits);
+    let budget = &limits.budget;
     let changed = conn
         .prepare_cached(
             "UPDATE meta SET incarnation = ?1, last_opened = ?2, opened_by = ?3,
@@ -1108,9 +1099,9 @@ fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
             u64_blob(meta.ledger.incarnation().get()),
             u64_blob(meta.ledger.last_opened().get()),
             opened_by.as_ref().map(<[u8; 24]>::as_slice),
-            u64_blob(limits.stored_bytes),
-            u64_blob(retained),
-            u64_blob(wills),
+            u64_blob(budget.stored),
+            u64_blob(budget.retained),
+            u64_blob(budget.wills),
             u64_blob(limits.references.get()),
             u64_blob(limits.exchange_slots.get()),
             u64_blob(limits.receipt_slots.get()),
@@ -1123,8 +1114,8 @@ fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
             usize_blob(limits.max_route_targets)?,
             usize_blob(limits.max_retained_topics)?,
             usize_blob(limits.max_wills)?,
-            u64_blob(message),
-            u64_blob(recipient),
+            u64_blob(budget.message),
+            u64_blob(budget.recipient),
         ])?;
     if changed == 1 {
         Ok(())
@@ -5418,7 +5409,7 @@ mod writer_lease_tests {
             &path,
             StoreIncarnation::new(1),
             Limits {
-                stored_bytes: 4096,
+                budget: Budget::of(4096),
                 references: References::new(16),
                 exchange_slots: ExchangeSlots::new(4),
                 receipt_slots: ReceiptSlots::new(8),
@@ -5540,7 +5531,7 @@ mod transaction_read_tests {
             &path,
             StoreIncarnation::new(1),
             Limits {
-                stored_bytes: 4096,
+                budget: Budget::of(4096),
                 references: References::new(16),
                 exchange_slots: ExchangeSlots::new(4),
                 receipt_slots: ReceiptSlots::new(8),
@@ -5674,7 +5665,7 @@ mod review_tests {
 
     fn roomy() -> Limits {
         Limits {
-            stored_bytes: 1 << 20,
+            budget: Budget::of(1 << 20),
             references: References::new(1024),
             exchange_slots: ExchangeSlots::new(256),
             receipt_slots: ReceiptSlots::new(1024),

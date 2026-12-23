@@ -20,9 +20,9 @@ use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, DurableState, DurableStore, ExpiryCursor, Held, Limits, OverLimit,
-    POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
+    AdminCommand, AdminDone, Budget, DurableState, DurableStore, ExpiryCursor, Held, Limits,
+    OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError,
+    ReadPhase, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
     SessionClockReading, SessionState, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::SqliteStore;
@@ -769,7 +769,7 @@ const MAX_TARGETS: usize = 1_024;
 /// The limits of a run whose stored messages may take `stored_bytes`.
 pub const fn limits(stored_bytes: u64) -> Limits {
     Limits {
-        stored_bytes,
+        budget: Budget::of(stored_bytes),
         references: References::new(MAX_REFERENCES as u64),
         exchange_slots: ExchangeSlots::new(32_768),
         receipt_slots: ReceiptSlots::new(MAX_RECEIPTS),
