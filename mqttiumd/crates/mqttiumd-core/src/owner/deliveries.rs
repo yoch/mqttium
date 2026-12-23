@@ -77,6 +77,16 @@ impl Delivery {
         self.expiry.as_deref().copied()
     }
 
+    /// What it counts while its message is loaded (`carried_bytes`).
+    fn loaded_bytes(&self) -> u64 {
+        match (&self.topic, &self.payload) {
+            (Some(topic), Some(payload)) => {
+                carried_bytes(topic, payload, self.properties.as_deref())
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn awaits_pubcomp(&self) -> bool {
         self.claim.is_some_and(|claim| claim.await_pubcomp)
     }
@@ -466,7 +476,7 @@ pub(super) struct Deliveries {
     /// they are held for, each in the order of their identities: a close
     /// finds its own without reading the others. No empty set is kept.
     qos0_ready: BTreeMap<ConnectionGeneration, BTreeMap<DeliveryId, usize>>,
-    loaded_payload_bytes: u64,
+    loaded_bytes: u64,
 }
 
 impl Deliveries {
@@ -488,7 +498,7 @@ impl Deliveries {
             retired: BTreeSet::new(),
             pubrec_pending_count: 0,
             qos0_ready: BTreeMap::new(),
-            loaded_payload_bytes: 0,
+            loaded_bytes: 0,
         })
     }
 
@@ -647,7 +657,7 @@ impl Deliveries {
     }
 
     pub(super) fn loaded_bytes(&self) -> u64 {
-        self.loaded_payload_bytes
+        self.loaded_bytes
     }
 
     pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
@@ -771,11 +781,7 @@ impl Deliveries {
                 sd.queued = sd.queued.saturating_add(1);
             }
         }
-        if let Some(payload) = &d.payload {
-            self.loaded_payload_bytes = self
-                .loaded_payload_bytes
-                .saturating_add(payload.len() as u64);
-        }
+        self.loaded_bytes = self.loaded_bytes.saturating_add(d.loaded_bytes());
         if Self::is_control_candidate(d) {
             self.control_candidates.insert(index);
         }
@@ -833,7 +839,7 @@ impl Deliveries {
         let was_inline = Self::is_inline_pending(d);
         let was_unsent = Self::is_unsent_delivery(d);
         let was_queued = Self::is_queued_delivery(d);
-        let payload_len = d.payload.as_ref().map_or(0, |p| p.len() as u64);
+        let loaded = d.loaded_bytes();
         let was_ctrl = Self::is_control_candidate(d);
         let had_expiry = d.expiry.is_some();
         let was_retired = d.retired;
@@ -860,9 +866,7 @@ impl Deliveries {
                 sd.queued = sd.queued.saturating_sub(1);
             }
         }
-        if payload_len != 0 {
-            self.loaded_payload_bytes = self.loaded_payload_bytes.saturating_sub(payload_len);
-        }
+        self.loaded_bytes = self.loaded_bytes.saturating_sub(loaded);
         if was_ctrl {
             self.control_candidates.remove(&index);
         }
@@ -1356,16 +1360,16 @@ impl Deliveries {
                 self.rewrite(index, |d| {
                     d.retired = true;
                     d.window = None;
-                    d.topic = None;
                     // A consumed retained replay can still be held by its
-                    // adapter. Keep its shared payload charged until the
-                    // exact write or refusal removes this retired row.
+                    // adapter. Keep its content charged until the exact
+                    // write or refusal removes this retired row.
                     if d.cause != DeliveryCause::RetainedReplay
                         || !matches!(d.phase, Phase::Qos0Writing(_))
                     {
+                        d.topic = None;
                         d.payload = None;
+                        d.properties = None;
                     }
-                    d.properties = None;
                 });
             } else {
                 let (delivery_id, target) = (self.rows[index].id, self.rows[index].target);
@@ -1403,11 +1407,8 @@ impl Deliveries {
                 && d.in_flight().is_none()
                 && (matches!(d.phase, Phase::Queued)
                     || (matches!(d.phase, Phase::AwaitPuback) && !d.awaits_pubcomp()));
-            if let Some(payload) = &d.payload
-                && durable
-                && detached(d.target)
-            {
-                freed = freed.saturating_add(payload.len() as u64);
+            if d.payload.is_some() && durable && detached(d.target) {
+                freed = freed.saturating_add(d.loaded_bytes());
                 chosen.push(index);
             }
         }
@@ -1720,7 +1721,7 @@ mod tests {
             self.retired.clear();
             self.pubrec_pending_count = 0;
             self.qos0_ready.clear();
-            self.loaded_payload_bytes = 0;
+            self.loaded_bytes = 0;
             let live: alloc::vec::Vec<usize> = self.rows.iter().map(|(idx, _)| idx).collect();
             for index in live {
                 self.index(index);
@@ -1848,7 +1849,7 @@ mod tests {
                 one(&self.retired),
                 one(self.pubrec_pending_count),
                 one(&self.qos0_ready),
-                one(self.loaded_payload_bytes),
+                one(self.loaded_bytes),
             ]
         }
 

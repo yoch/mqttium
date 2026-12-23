@@ -876,6 +876,7 @@ mod tests {
                 max_deliveries: nz(8),
                 session_qos2_exchanges: NonZeroU32::MAX,
                 account: AccountId::new(1),
+                outgoing_bytes: 1 << 26,
                 payload_bytes: PayloadBytes::new(1024),
                 resolution_delay: LogicalDuration::new(1),
                 retained_operations: nz(32),

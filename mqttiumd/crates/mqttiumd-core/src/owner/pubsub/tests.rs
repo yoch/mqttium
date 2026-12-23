@@ -203,6 +203,7 @@ fn recovering(max_exchanges: u32, max_deliveries: u32) -> (Owner, Vec<RecoveredF
         max_deliveries: nonzero(max_deliveries),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(1024),
         resolution_delay: LogicalDuration::new(1),
         retained_operations: nonzero(max_exchanges.max(16) * 2),
@@ -2710,6 +2711,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
                     origin,
                     target,
                     reason,
+                    ..
                 } => Some((*origin, *target, *reason)),
                 _ => None,
             })
@@ -2749,6 +2751,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
                     origin,
                     target,
                     reason,
+                    ..
                 } => Some((*origin, *target, *reason)),
                 _ => None,
             })
@@ -2864,6 +2867,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
                     origin,
                     target,
                     reason,
+                    ..
                 } => Some((*origin, *target, *reason)),
                 _ => None,
             })
@@ -6113,6 +6117,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
         max_deliveries: nonzero(16),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(4096),
         resolution_delay: LogicalDuration::new(1),
         retained_operations: nonzero(16),
@@ -6686,7 +6691,7 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
     let mut owner = world();
     owner.enable_inline_claims();
     owner.pubsub.volatile = VolatileQueue::new(nonzero(512), 8).unwrap();
-    owner.pubsub.payload_limit = PayloadBytes::new(1_048_576);
+    owner.pubsub.outgoing_limit = 1_048_576;
     let pub_conn = ConnectionGeneration::new(11);
     let sub_conn = CONNECTION;
     let sub_session = TARGET;
@@ -7753,8 +7758,8 @@ fn an_offline_session_gives_its_payload_way_and_reads_it_back() {
         },
     );
     let loaded = owner.pubsub.loaded_bytes();
-    assert_eq!(loaded, b"payload".len() as u64);
-    let page = owner.pubsub.payload_limit.get() - loaded + 1;
+    assert_eq!(loaded, b"topicpayload".len() as u64);
+    let page = owner.pubsub.outgoing_limit - loaded + 1;
     assert_eq!(owner.evict_detached_payloads(page), loaded);
     assert_eq!(owner.pubsub.loaded_bytes(), 0);
     assert!(owner.pubsub.discovery_owed.contains(&TARGET));
@@ -7980,6 +7985,7 @@ mod fenced_delivery {
 }
 
 mod lent_bytes;
+mod outgoing_bytes;
 mod page_admission;
 mod queue_bound;
 mod rest;

@@ -1354,20 +1354,13 @@ impl Sink<'_, '_> {
             Effect::Qos0Dropped {
                 origin,
                 target,
+                receivers,
                 reason,
             } => {
-                let (origin, target, reason) = (*origin, *target, *reason);
+                let (origin, target, receivers, reason) = (*origin, *target, *receivers, *reason);
                 if self
                     .events
-                    .emit_with("qos0_dropped", || {
-                        json!({
-                            "details": {
-                                "origin": qos0_origin(origin),
-                                "target": target.map(|t|t.get().to_string()).unwrap_or_default(),
-                                "reason": reason.code(),
-                            },
-                        })
-                    })
+                    .qos0_dropped(origin, target, receivers, reason)
                     .is_err()
                 {
                     self.error = Some(Failure::plain("events_unavailable"));

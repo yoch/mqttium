@@ -107,6 +107,7 @@ pub fn owner_config(
         // No bound of its own: the table of the fixture bounds a scenario.
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(1),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(payload_bytes),
         resolution_delay: LogicalDuration::new(resolution_delay),
         retained_operations: bound(16, "retained operation")?,

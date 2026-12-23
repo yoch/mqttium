@@ -12,7 +12,7 @@ fn subscribed(qos: Qos) -> Owner {
     let mut owner = world_with_exchanges(64);
     owner.enable_inline_claims();
     owner.pubsub.volatile = VolatileQueue::new(nonzero(512), 8).unwrap();
-    owner.pubsub.payload_limit = PayloadBytes::new(1_048_576);
+    owner.pubsub.outgoing_limit = 1_048_576;
     let _ = apply(
         &mut owner,
         Input::Packet {

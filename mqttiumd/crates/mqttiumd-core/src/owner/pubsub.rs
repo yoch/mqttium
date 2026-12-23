@@ -10,6 +10,7 @@ use crate::contract::command::{
 };
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
 use crate::contract::packet::Qos2Ack;
+use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{
     DeliveryClaim, DeliveryDiscardReason, DeliveryPlace, FilterResults, GrantedSubscriptionChange,
     MAX_FILTERS, PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT,
@@ -53,6 +54,31 @@ pub(super) struct RetainedFlight {
     packet: InboundPacket,
 }
 
+/// `receivers` as an effect tells them.
+fn number(receivers: usize) -> u32 {
+    u32::try_from(receivers).unwrap_or(u32::MAX)
+}
+
+/// What each receiver of a QoS 0 message counts beside the topic and the
+/// properties its packet carries: the start of that packet, and its records
+/// in the queue of its owner and in that of its connection.
+pub const RECEIVER_BYTES: u64 = 320;
+
+/// What the packet of a message carries beside its payload.
+fn heading_bytes(topic: &SharedBytes, properties: Option<&PublishProperties>) -> u64 {
+    (topic.len() + properties.map_or(0, PublishProperties::wire_len)) as u64
+}
+
+/// What the packet of a message carries: what a QoS 1 or 2 message counts
+/// while it is loaded for one receiver.
+pub fn carried_bytes(
+    topic: &SharedBytes,
+    payload: &SharedBytes,
+    properties: Option<&PublishProperties>,
+) -> u64 {
+    payload.len() as u64 + heading_bytes(topic, properties)
+}
+
 /// A message published at QoS 0, for its connected receivers.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LiveMessage {
@@ -63,12 +89,43 @@ pub struct LiveMessage {
     pub properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
 }
 
+impl LiveMessage {
+    /// What each of its receivers counts.
+    fn part(&self) -> u64 {
+        RECEIVER_BYTES + heading_bytes(&self.topic, self.properties.as_deref())
+    }
+
+    /// Which of its `count` receivers is served first when there is no room
+    /// for all. It changes from one message to the next, so that a queue that
+    /// stays full does not always leave out the same ones.
+    fn first(&self, count: usize) -> usize {
+        let turn = match self.origin {
+            Qos0Origin::Volatile { publication } => publication.ingress_order,
+            Qos0Origin::Will { will }
+            | Qos0Origin::Consumed {
+                operation: will, ..
+            } => will.sequence().get(),
+        };
+        usize::try_from(turn % count as u64).unwrap_or(0)
+    }
+
+    /// What it counts with `receivers`: its payload once.
+    pub fn bytes(&self, receivers: usize) -> u64 {
+        (receivers as u64)
+            .saturating_mul(self.part())
+            .saturating_add(self.payload.len() as u64)
+    }
+}
+
 /// A live message its receivers share in the queue of one owner. Its
-/// payload is there once, whatever their number, and is charged once: with
-/// the first of its places, until the last is gone.
+/// payload is there once, whatever their number, and is counted once: with
+/// the first of its places, until the last is gone. Each place counts its
+/// part beside it.
 #[derive(Debug)]
-pub struct QueuedMessage {
-    pub message: LiveMessage,
+pub(super) struct QueuedMessage {
+    message: LiveMessage,
+    /// What each place counts (`LiveMessage::part`).
+    part: u64,
     /// Its places in the queue, and those that wait for a window. Only the
     /// owner of the queue counts them.
     queued: AtomicU32,
@@ -78,6 +135,7 @@ pub struct QueuedMessage {
 impl From<LiveMessage> for QueuedMessage {
     fn from(message: LiveMessage) -> Self {
         Self {
+            part: message.part(),
             message,
             queued: AtomicU32::new(0),
             parked: AtomicU32::new(0),
@@ -93,36 +151,32 @@ impl PartialEq for QueuedMessage {
 impl Eq for QueuedMessage {}
 
 impl QueuedMessage {
-    fn bytes(&self) -> u64 {
-        self.message.payload.len() as u64
+    /// What a place counts, the only one of `places` or one beside others.
+    fn place(&self, alone: bool) -> u64 {
+        self.part
+            + if alone {
+                self.message.payload.len() as u64
+            } else {
+                0
+            }
     }
 
-    /// What one more place in the queue adds to its bytes.
-    pub(super) fn charge(&self) -> u64 {
-        self.next_charge(&self.queued)
-    }
-
-    /// What one more place adds to the total its first place is charged to.
-    fn next_charge(&self, places: &AtomicU32) -> u64 {
-        if places.load(Relaxed) == 0 {
-            self.bytes()
-        } else {
-            0
-        }
+    /// What one more place adds to the total of `places`.
+    fn next_place(&self, places: &AtomicU32) -> u64 {
+        self.place(places.load(Relaxed) == 0)
     }
 
     fn enter(&self, places: &AtomicU32, total: &mut u64) -> Result<(), CoreFault> {
         *total = total
-            .checked_add(self.next_charge(places))
+            .checked_add(self.next_place(places))
             .ok_or(CoreFault::StalePlan)?;
         places.fetch_add(1, Relaxed);
         Ok(())
     }
 
     fn leave(&self, places: &AtomicU32, total: &mut u64) {
-        if places.fetch_sub(1, Relaxed) == 1 {
-            *total = total.saturating_sub(self.bytes());
-        }
+        let alone = places.fetch_sub(1, Relaxed) == 1;
+        *total = total.saturating_sub(self.place(alone));
     }
 }
 
@@ -162,11 +216,17 @@ pub(super) struct InFlightVolatile {
     pub(super) origin: Qos0Origin,
     pub(super) target: SessionId,
     pub(super) connection: ConnectionKey,
-    pub(super) payload_len: u64,
     pub(super) expiry: Option<alloc::boxed::Box<MessageExpiry>>,
-    /// The message, when it went through the queue: the charge of its
-    /// payload is shared (`QueuedMessage`).
-    pub(super) shared: Option<alloc::sync::Arc<QueuedMessage>>,
+    held: Held,
+}
+
+/// What a frame in flight counts.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Held {
+    /// The payload and the part of its one receiver: it went to it at once.
+    Alone(u64),
+    /// A place of a message that went through the queue.
+    Shared(alloc::sync::Arc<QueuedMessage>),
 }
 
 impl InFlightVolatile {
@@ -180,9 +240,8 @@ impl InFlightVolatile {
             origin: item.message().origin,
             target: item.target,
             connection,
-            payload_len: item.shared.bytes(),
             expiry: item.expiry().map(alloc::boxed::Box::new),
-            shared: Some(item.shared),
+            held: Held::Shared(item.shared),
         })
     }
 }
@@ -262,8 +321,10 @@ pub(super) struct VolatileQueue {
     /// the order they became so: each is served one delivery in its turn.
     ready: VecDeque<ConnectionGeneration>,
     parked_len: usize,
+    /// What the deliveries that wait for a window count, and all those of
+    /// the queue (`QueuedMessage`).
     parked_bytes: u64,
-    payload_bytes: u64,
+    bytes: u64,
     expiring_count: usize,
 }
 
@@ -278,7 +339,7 @@ impl VolatileQueue {
             ready: VecDeque::new(),
             parked_len: 0,
             parked_bytes: 0,
-            payload_bytes: 0,
+            bytes: 0,
             expiring_count: 0,
         })
     }
@@ -291,22 +352,23 @@ impl VolatileQueue {
         self.len() == 0
     }
 
-    /// Whether the queue holds one more message to `count` receivers, of
-    /// whose payload `bytes` are not charged yet.
-    pub(super) fn holds(&self, count: usize, bytes: u64, payload_limit: u64) -> bool {
-        count <= self.capacity - self.len()
-            && self
-                .payload_bytes
-                .checked_add(bytes)
-                .is_some_and(|total| total <= payload_limit)
+    /// Of the `count` receivers of one more message, how many the queue has
+    /// room for within `limit` bytes: its `payload` once and a `part` each.
+    /// An empty queue takes one whatever it counts: nothing that leaves
+    /// would ever make room for a message longer than the limit.
+    fn room(&self, count: usize, payload: u64, part: u64, limit: u64) -> usize {
+        let left = limit.saturating_sub(self.bytes.saturating_add(payload));
+        count
+            .min(self.capacity - self.len())
+            .min(usize::try_from(left / part).unwrap_or(usize::MAX))
+            .max(usize::from(self.is_empty() && count > 0))
     }
 
     pub(super) fn push_pending(&mut self, item: Volatile) -> Result<(), CoreFault> {
         if self.len() >= self.capacity {
             return Err(CoreFault::StalePlan);
         }
-        item.shared
-            .enter(&item.shared.queued, &mut self.payload_bytes)?;
+        item.shared.enter(&item.shared.queued, &mut self.bytes)?;
         if item.expiry().is_some() {
             self.expiring_count += 1;
         }
@@ -376,20 +438,15 @@ impl VolatileQueue {
 
     /// Whether one more delivery of `item` may wait for a window: within
     /// what one connection may keep waiting, and within half of the queue
-    /// and of its payload, so that connections that wait never take the
+    /// and of its bytes, so that connections that wait never take the
     /// place of the publications of the others.
-    fn may_park(
-        &self,
-        generation: ConnectionGeneration,
-        item: &QueuedMessage,
-        payload_limit: u64,
-    ) -> bool {
+    fn may_park(&self, generation: ConnectionGeneration, item: &QueuedMessage, limit: u64) -> bool {
         self.parked(generation) < QOS0_PARKED
             && self.parked_len < self.capacity / 2
             && self
                 .parked_bytes
-                .checked_add(item.next_charge(&item.parked))
-                .is_some_and(|total| total <= payload_limit / 2)
+                .checked_add(item.next_place(&item.parked))
+                .is_some_and(|total| total <= limit / 2)
     }
 
     /// The lane to serve next and its oldest waiting delivery.
@@ -410,17 +467,16 @@ impl VolatileQueue {
     }
 
     fn forget(&mut self, item: &Volatile) {
-        item.shared
-            .leave(&item.shared.queued, &mut self.payload_bytes);
+        item.shared.leave(&item.shared.queued, &mut self.bytes);
         if item.expiry().is_some() {
             self.expiring_count = self.expiring_count.saturating_sub(1);
         }
     }
 
     fn forget_inflight(&mut self, item: &InFlightVolatile) {
-        match &item.shared {
-            Some(shared) => shared.leave(&shared.queued, &mut self.payload_bytes),
-            None => self.payload_bytes = self.payload_bytes.saturating_sub(item.payload_len),
+        match &item.held {
+            Held::Shared(shared) => shared.leave(&shared.queued, &mut self.bytes),
+            Held::Alone(bytes) => self.bytes = self.bytes.saturating_sub(*bytes),
         }
         if item.expiry.is_some() {
             self.expiring_count = self.expiring_count.saturating_sub(1);
@@ -443,10 +499,10 @@ impl VolatileQueue {
         if self.len() >= self.capacity {
             return Err(CoreFault::StalePlan);
         }
-        self.payload_bytes = self
-            .payload_bytes
-            .checked_add(item.payload_len)
-            .ok_or(CoreFault::StalePlan)?;
+        let Held::Alone(bytes) = item.held else {
+            return Err(CoreFault::StalePlan);
+        };
+        self.bytes = self.bytes.checked_add(bytes).ok_or(CoreFault::StalePlan)?;
         if item.expiry.is_some() {
             self.expiring_count += 1;
         }
@@ -585,7 +641,7 @@ pub(super) struct State {
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
     pub(super) retained: Option<RetainedFlight>,
-    payload_limit: PayloadBytes,
+    outgoing_limit: u64,
     pub(super) volatile: VolatileQueue,
     pub(super) continuation: Option<ContinuationId>,
     pub(super) continuations_started: bool,
@@ -689,6 +745,8 @@ pub(super) enum Change {
     Page {
         connection: usize,
         discard: bool,
+        /// The first items of the page, which have room.
+        taken: usize,
         next: Option<DeliveryId>,
     },
     Claim {
@@ -807,7 +865,7 @@ impl State {
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,
             retained: None,
-            payload_limit: config.payload_bytes,
+            outgoing_limit: config.outgoing_bytes,
             volatile: VolatileQueue::new(config.max_exchanges, max_sessions)?,
             continuation: None,
             continuations_started: false,
@@ -815,8 +873,11 @@ impl State {
         })
     }
 
-    pub(super) fn payload_limit(&self) -> u64 {
-        self.payload_limit.get()
+    /// Whether a message loaded from the store that counts `bytes` has room
+    /// beside `loaded`. Alone it always has: no release would ever make room
+    /// for one longer than the limit.
+    pub(super) fn has_room(&self, loaded: u64, bytes: u64) -> bool {
+        bytes == 0 || loaded == 0 || loaded.saturating_add(bytes) <= self.outgoing_limit
     }
 
     pub(super) fn work_bound(&self, input: &Input) -> u64 {
@@ -921,7 +982,7 @@ impl State {
         )
     }
 
-    fn loaded_bytes(&self) -> u64 {
+    pub(super) fn loaded_bytes(&self) -> u64 {
         self.deliveries.loaded_bytes()
     }
 
@@ -1348,6 +1409,7 @@ impl Owner {
                         operation,
                     },
                     target: Some(target),
+                    receivers: 1,
                     reason: Qos0DropReason::ConnectionClosed,
                 })?;
             }
@@ -1638,6 +1700,7 @@ impl Owner {
                     publication: flight.origin,
                 },
                 target: None,
+                receivers: number(flight.targets.len()),
                 reason,
             })
         };
@@ -1778,6 +1841,7 @@ impl Owner {
             draft.emit(|| Effect::Qos0Dropped {
                 origin,
                 target: None,
+                receivers: 0,
                 reason: Qos0DropReason::NoSubscribers,
             })?;
             return admit(None);
@@ -1790,10 +1854,13 @@ impl Owner {
             && let Some(target) = selected.iter().next()
             && let Some(target_gen) = self.connection_of(target.session)
             && self.pubsub.volatile.open(target_gen)
+            && let part = RECEIVER_BYTES + heading_bytes(topic, properties.as_deref())
+            && let length = payload.len() as u64
             && self
                 .pubsub
                 .volatile
-                .holds(1, payload.len() as u64, self.pubsub.payload_limit.get())
+                .room(1, length, part, self.pubsub.outgoing_limit)
+                == 1
             && expiry.is_none_or(|exp| {
                 self.message_now
                     .is_some_and(|now| matches!(exp.state(now), Ok(ExpiryState::Fresh { .. })))
@@ -1815,9 +1882,8 @@ impl Owner {
                         origin,
                         target: target.session,
                         connection: target_conn,
-                        payload_len: payload.len() as u64,
                         expiry: expiry.map(alloc::boxed::Box::new),
-                        shared: None,
+                        held: Held::Alone(length + part),
                     },
                 }));
             }
@@ -1851,6 +1917,7 @@ impl Owner {
         origin: Qos0Origin,
         draft: &mut Draft,
     ) -> Result<Option<super::routing::Selection>, Stop> {
+        let maximum = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
         match self.route_index.select_client(
             self.routes.as_slice(),
             self.sessions.as_slice(),
@@ -1858,7 +1925,7 @@ impl Owner {
             Some(source.client_id.as_slice()),
             topic.as_slice(),
             Qos::AtMostOnce,
-            self.limits.ok_or(IMPOSSIBLE)?.max_targets,
+            maximum,
         ) {
             Ok(selected) => Ok(Some(selected)),
             Err(super::routing::Refusal::Revision) => Err(IMPOSSIBLE),
@@ -1866,6 +1933,7 @@ impl Owner {
                 draft.emit(|| Effect::Qos0Dropped {
                     origin,
                     target: None,
+                    receivers: maximum.saturating_add(1),
                     reason: Qos0DropReason::CapacityExceeded,
                 })?;
                 Ok(None)
@@ -1874,12 +1942,12 @@ impl Owner {
     }
 
     /// `message`, published at QoS 0, for the lanes of its `count` receivers
-    /// `targets`, in the order it was received. It is dropped for all when
-    /// the queue has no room for it.
+    /// `targets`, in the order it was received. Those the queue has no room
+    /// for lose it, each on its own.
     pub(super) fn plan_live(
         &self,
         message: LiveMessage,
-        targets: impl Iterator<Item = super::DelegatedQos0Target>,
+        targets: impl Iterator<Item = super::DelegatedQos0Target> + Clone,
         count: usize,
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
@@ -1894,21 +1962,28 @@ impl Owner {
                 },
             ))));
         }
-        if !self.pubsub.volatile.holds(
+        let served = self.pubsub.volatile.room(
             count,
             message.payload.len() as u64,
-            self.pubsub.payload_limit.get(),
-        ) {
+            message.part(),
+            self.pubsub.outgoing_limit,
+        );
+        let mut first = 0;
+        if served < count {
             draft.emit(|| Effect::Qos0Dropped {
                 origin: message.origin,
                 target: None,
+                receivers: number(count - served),
                 reason: Qos0DropReason::CapacityExceeded,
             })?;
-            return Ok(None);
+            if served == 0 {
+                return Ok(None);
+            }
+            first = message.first(count);
         }
         let shared = alloc::sync::Arc::new(QueuedMessage::from(message));
-        let mut items = alloc::vec::Vec::with_capacity(count);
-        items.extend(targets.map(|to| Volatile {
+        let mut items = alloc::vec::Vec::with_capacity(served);
+        items.extend(targets.cycle().skip(first).take(served).map(|to| Volatile {
             shared: shared.clone(),
             target: to.target,
             connection: to.connection,
@@ -1984,6 +2059,7 @@ impl Owner {
                     draft.emit(|| Effect::Qos0Dropped {
                         origin: v.message().origin,
                         target: Some(v.target),
+                        receivers: 1,
                         reason,
                     })?;
                     None
@@ -2008,6 +2084,7 @@ impl Owner {
             draft.emit(|| Effect::Qos0Dropped {
                 origin: v.message().origin,
                 target: Some(v.target),
+                receivers: 1,
                 reason,
             })?;
             return Ok(changed(Change::Qos0Drop { continuation: next }));
@@ -2020,13 +2097,14 @@ impl Owner {
             if self
                 .pubsub
                 .volatile
-                .may_park(generation, &v.shared, self.pubsub.payload_limit.get())
+                .may_park(generation, &v.shared, self.pubsub.outgoing_limit)
             {
                 return Ok(changed(Change::Qos0Park { continuation: next }));
             }
             draft.emit(|| Effect::Qos0Dropped {
                 origin: v.message().origin,
                 target: Some(v.target),
+                receivers: 1,
                 reason: Qos0DropReason::OutputSaturated,
             })?;
             return Ok(changed(Change::Qos0Drop { continuation: next }));
@@ -2105,6 +2183,7 @@ impl Owner {
                 draft.emit(|| Effect::Qos0Dropped {
                     origin: v.origin,
                     target: Some(v.target),
+                    receivers: 1,
                     reason,
                 })?;
             }
@@ -2133,6 +2212,7 @@ impl Owner {
                             operation: finished.operation,
                         },
                         target: Some(d.target),
+                        receivers: 1,
                         reason,
                     })?;
                 }
@@ -2187,6 +2267,7 @@ impl Owner {
                 draft.emit(|| Effect::Qos0Dropped {
                     origin: v.origin,
                     target: Some(v.target),
+                    receivers: 1,
                     reason,
                 })?;
             }
@@ -2228,6 +2309,7 @@ impl Owner {
                         operation: finished.operation,
                     },
                     target: Some(d.target),
+                    receivers: 1,
                     reason,
                 })?;
             }
@@ -3295,6 +3377,7 @@ impl Owner {
             return Ok(changed(Change::Page {
                 connection,
                 discard: true,
+                taken: 0,
                 next: None,
             }));
         }
@@ -3312,8 +3395,9 @@ impl Owner {
             .get(&session)
             .and_then(|&idx| self.sessions.as_slice().get(idx))
             .ok_or(IMPOSSIBLE)?;
-        let mut total = self.pubsub.loaded_bytes();
-        let mut added = 0usize;
+        let mut loaded = self.pubsub.loaded_bytes();
+        let mut rows = self.pubsub.deliveries.len();
+        let mut taken = 0;
         for (position, item) in items.iter().enumerate() {
             if item.target != session
                 || item.target_revision != target.revision
@@ -3398,18 +3482,31 @@ impl Owner {
                 {
                     return Err(IMPOSSIBLE);
                 }
-            } else if !self.expired_unclaimed_item(item) {
-                added += 1;
             }
-            if !self.expired_unclaimed_item(item) && known.is_none_or(|d| d.payload.is_none()) {
-                total = total
-                    .checked_add(item.payload.len() as u64)
-                    .ok_or(IMPOSSIBLE)?;
+            // Those that have room are taken, up to the first that has none:
+            // an expired one, unclaimed, takes no row and no byte.
+            if taken == position {
+                let mut room = true;
+                if !self.expired_unclaimed_item(item) {
+                    rows += usize::from(known.is_none());
+                    let bytes = if known.is_some_and(|d| d.payload.is_some()) {
+                        0
+                    } else {
+                        carried_bytes(&item.topic, &item.payload, item.properties.as_deref())
+                    };
+                    room = rows <= self.pubsub.deliveries.capacity()
+                        && self.pubsub.has_room(loaded, bytes);
+                    loaded = loaded.saturating_add(bytes);
+                }
+                taken += usize::from(room);
             }
         }
-        if self.pubsub.deliveries.len() + added > self.pubsub.deliveries.capacity()
-            || total > self.pubsub.payload_limit.get()
-        {
+        // The others are read again after those.
+        let next = match items[..taken].last() {
+            Some(last) if taken < items.len() => Some(last.delivery),
+            _ => next,
+        };
+        if taken == 0 && !items.is_empty() {
             return Err(Stop::Need(CapacityNeed {
                 resource: Resource::PayloadBytes,
                 amount: 1,
@@ -3419,6 +3516,7 @@ impl Owner {
         Ok(changed(Change::Page {
             connection,
             discard: false,
+            taken,
             next,
         }))
     }
@@ -3502,6 +3600,7 @@ impl Owner {
             draft.emit(|| Effect::Qos0Dropped {
                 origin,
                 target: Some(d.target),
+                receivers: 1,
                 reason,
             })?;
             return Ok((None, None));
@@ -3855,6 +3954,7 @@ impl Owner {
                                 operation,
                             },
                             target: Some(d.target),
+                            receivers: 1,
                             reason: Qos0DropReason::ConnectionClosed,
                         })?;
                     }
@@ -4155,6 +4255,7 @@ impl Owner {
                         publication: kept.origin,
                     },
                     target: None,
+                    receivers: number(kept.targets.len()),
                     reason: Qos0DropReason::WriteFailed,
                 })?;
                 None
@@ -4440,6 +4541,13 @@ impl Owner {
         (self.pubsub.deliveries.len(), self.pubsub.loaded_bytes())
     }
 
+    /// Whether `bytes` more of live QoS 0 messages would stay within what
+    /// the queue may hold.
+    #[must_use]
+    pub fn has_live_room(&self, bytes: u64) -> bool {
+        self.pubsub.volatile.bytes.saturating_add(bytes) <= self.pubsub.outgoing_limit
+    }
+
     /// A work page of `page_bytes` did not fit the payload cache: the
     /// bytes of durable rows of sessions without a connection are dropped
     /// until it would (`Deliveries::evict_detached_payloads`), and each
@@ -4451,7 +4559,7 @@ impl Owner {
             .pubsub
             .loaded_bytes()
             .saturating_add(page_bytes)
-            .saturating_sub(self.pubsub.payload_limit.get());
+            .saturating_sub(self.pubsub.outgoing_limit);
         if need == 0 {
             return 0;
         }
@@ -4574,16 +4682,11 @@ impl Owner {
     pub(super) fn plan_inline_claim(
         &self,
         selected: routing::Selected,
-        length: u64,
+        bytes: u64,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         if !self.inline_claims_globally_allowed()
             || self.pubsub.deliveries.len() >= self.pubsub.deliveries.capacity()
-            || self
-                .pubsub
-                .deliveries
-                .loaded_bytes()
-                .checked_add(length)
-                .is_none_or(|total| total > self.pubsub.payload_limit.get())
+            || !self.pubsub.has_room(self.pubsub.loaded_bytes(), bytes)
         {
             return None;
         }
@@ -5131,8 +5234,14 @@ impl Owner {
             Change::Page {
                 connection,
                 discard,
+                taken,
                 next,
             } => {
+                if let Input::WorkPage { items, .. } = &mut *input {
+                    while !discard && items.as_slice().len() > taken {
+                        items.pop();
+                    }
+                }
                 let page_session = match input {
                     Input::WorkPage { session, .. } => Some(*session),
                     _ => None,

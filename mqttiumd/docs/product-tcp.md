@@ -652,7 +652,7 @@ reservations, would close it without slowing anyone.
 There are 32,768 incoming exchange entries, eight for each session the
 broker can hold whatever `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
-outgoing delivery table of 65,536 entries with 64 MiB of loaded payload: one
+outgoing delivery table of 65,536 entries: one
 entry for every reference the durable account admits, since a restart hands
 that table every stored delivery, those queued for absent sessions included.
 The outgoing identifier bindings (a PUBREL's packet identifier bound to its
@@ -661,10 +661,16 @@ coordinator and each delivery shard alike, whatever `--max-connections`, since
 each binding names a distinct live delivery row. They are not the PUBLISH
 window: PUBRELs a resumed session is sent again take no place of the new
 connection's window, so one connection may hold more bindings than its window.
-QoS 0 fanout has
-a volatile queue of 32,768 entries, one for each recipient, whose payload bytes
-are shared and charged once for each message, against a limit of 64 MiB. A new fanout that does not fit is dropped as a batch with
-`capacity_exceeded`. The frozen profile had 128 entries and 4 MiB for each. The durable
+QoS 0 messages have
+a volatile queue of 32,768 entries, one for each receiver. The messages on
+their way to the clients may take 64 MiB for those at QoS 0, and 64 MiB for
+those at QoS 1 and 2 that are loaded from the store. A QoS 0 message counts its
+payload once, and its topic, its properties and 320 bytes for each receiver;
+one at QoS 1 or 2 counts its payload, its topic and its properties for each. A
+QoS 0 message that has no room for all its receivers reaches those it has room
+for and is lost for the others: one `qos0_dropped` record gives their number
+(`receivers`), with `capacity_exceeded`. One at QoS 1 or 2 waits in the store.
+With delivery shards, each has these limits. The frozen profile had 128 entries and 4 MiB for each. The durable
 account has 65,536 references and 32,768 exchange slots, and the memory
 `mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
@@ -853,9 +859,10 @@ cannot replay it. The owner records `qos0_dropped` with origin, target when
 applicable, and one of `message_expired`, `temporal_uncertain`,
 `no_subscribers`, `destination_absent`, `capacity_exceeded`,
 `packet_too_large`, `connection_closed`, `output_saturated` or
-`write_failed`. An unavailable fanout budget drops the new batch; a closed,
-absent, slow/saturated or undersized destination can lose its own delivery while
-independent destinations and controls progress. A local or ambiguous write
+`write_failed`, and with the number of receivers that lose the message. Each
+loses it on its own: one the queue has no room for, and one that is closed,
+absent, slow/saturated or undersized, while independent destinations and
+controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
 
 A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path, at

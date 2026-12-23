@@ -39,13 +39,15 @@ use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
-use mqttiumd_contract::pubsub::{DeliveryPlace, PubackTarget, Qos0DropReason, Qos0Origin};
+#[cfg(test)]
+use mqttiumd_contract::pubsub::Qos0Origin;
+use mqttiumd_contract::pubsub::{DeliveryPlace, PubackTarget, Qos0DropReason};
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, Owner, OwnerConfig, QueuedMessage, ShardAckProgress, ShardLimits,
-    ShardStepOutcome, TURN_WORK,
+    InlineClaimOracle, Owner, OwnerConfig, ShardAckProgress, ShardLimits, ShardStepOutcome,
+    TURN_WORK, carried_bytes,
 };
 use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
@@ -71,9 +73,8 @@ use crate::writer::{
 pub const MAX_DELIVERY_SHARDS: usize = 16;
 
 pub(crate) const COORD_CHANNEL_CAP: usize = 4_096;
-/// Deliveries of delegated QoS 0 a shard keeps while its core cannot take
-/// them: what one full lane of the coordinator brings.
-const PENDING_QOS0_LIMIT: usize = COORD_CHANNEL_CAP;
+/// What the messages on their way to the clients of one core may take.
+pub(crate) const OUTGOING_BYTES: u64 = 64 * 1024 * 1024;
 const IDLE_TICK: Duration = Duration::from_millis(20);
 const BACKPRESSURE_TICK: Duration = Duration::from_millis(1);
 const BOUNDS: Bounds = Bounds {
@@ -349,7 +350,7 @@ pub(crate) enum ShardTest {
         reached: mpsc::SyncSender<()>,
         release: mpsc::Receiver<()>,
     },
-    /// Park one volatile QoS 0 item in `pending_qos0` with `NeedCapacity`
+    /// Park one volatile QoS 0 message in `pending_qos0` with `NeedCapacity`
     /// held active so shutdown must decide its outcome cleanly.
     ParkQos0BehindNeedCapacity {
         origin: Qos0Origin,
@@ -1011,6 +1012,7 @@ impl ShardPool {
             max_deliveries: NonZeroU32::new(max_deliveries as u32).expect("nonzero"),
             session_qos2_exchanges: NonZeroU32::new(1).expect("nonzero"),
             account: AccountId::new(1),
+            outgoing_bytes: OUTGOING_BYTES,
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10_000),
             retained_operations: NonZeroU32::new(128).expect("nonzero"),
@@ -1991,11 +1993,6 @@ struct PendingInlineItem {
     properties: Option<Arc<PublishProperties>>,
 }
 
-struct PendingQos0Item {
-    shared: Arc<QueuedMessage>,
-    target: DelegatedQos0Target,
-}
-
 struct DeliveryShardWorker {
     owner: Owner,
     store: ShardStoreHandle,
@@ -2065,7 +2062,10 @@ struct DeliveryShardWorker {
     /// theirs waits in `pending_inline` (`fence_after_message`).
     inline_fenced: SegmentedSet<SessionId>,
     pending_inline: VecDeque<PendingInlineItem>,
-    pending_qos0: VecDeque<PendingQos0Item>,
+    /// The delegated QoS 0 messages the core has not taken yet, and what
+    /// they count.
+    pending_qos0: VecDeque<DelegatedQos0Batch>,
+    pending_qos0_bytes: u64,
     io_scratch: VecDeque<ShardIoEvent>,
     /// The owner's completions of a pass, moved to the sessions' leases.
     completions: Vec<(SessionId, u32)>,
@@ -2144,6 +2144,7 @@ impl DeliveryShardWorker {
             inline_fenced: SegmentedSet::with_limit(crate::writer::SESSIONS),
             pending_inline: VecDeque::new(),
             pending_qos0: VecDeque::new(),
+            pending_qos0_bytes: 0,
             io_scratch: VecDeque::new(),
             completions: Vec::new(),
             message_last_time: None,
@@ -3357,19 +3358,7 @@ impl DeliveryShardWorker {
                     });
                 }
             }
-            CoordToShard::Qos0Deliver(DelegatedQos0Batch { message, targets }) => {
-                let shared = Arc::new(QueuedMessage::from(message));
-                for target in targets {
-                    if self.pending_qos0.len() >= PENDING_QOS0_LIMIT {
-                        self.shed_qos0(shared.message.origin, target.target)?;
-                        continue;
-                    }
-                    self.pending_qos0.push_back(PendingQos0Item {
-                        shared: shared.clone(),
-                        target,
-                    });
-                }
-            }
+            CoordToShard::Qos0Deliver(batch) => self.wait_qos0(batch)?,
             CoordToShard::MessagesExpired { deliveries } => {
                 if !deliveries.is_empty()
                     && let Some(bv) = BoundedVec::from_slice(&deliveries, deliveries.len())
@@ -3387,20 +3376,20 @@ impl DeliveryShardWorker {
                 }
                 ShardTest::ParkQos0BehindNeedCapacity { origin, target } => {
                     self.force_qos0_need_capacity = true;
-                    self.pending_qos0.push_back(PendingQos0Item {
-                        shared: Arc::new(QueuedMessage::from(mqttiumd_core::owner::LiveMessage {
+                    self.wait_qos0(DelegatedQos0Batch {
+                        message: mqttiumd_core::owner::LiveMessage {
                             origin,
                             topic: SharedBytes::copy_from(b"r5/qos0", 64).unwrap(),
                             payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
                             expiry: None,
                             properties: None,
-                        })),
-                        target: DelegatedQos0Target {
+                        },
+                        targets: vec![DelegatedQos0Target {
                             target,
                             connection: None,
                             retain: false,
-                        },
-                    });
+                        }],
+                    })?;
                 }
                 ShardTest::ParkInlineBehindNeedCapacity { claim } => {
                     self.force_inline_need_capacity = true;
@@ -3604,29 +3593,42 @@ impl DeliveryShardWorker {
         Ok(())
     }
 
-    /// Drops a delegated QoS 0 delivery the shard has no room to keep, as
+    /// Drops a delegated QoS 0 message the shard has no room to keep, as
     /// the core drops one its volatile queue cannot hold, with the same
     /// journal entry.
-    fn shed_qos0(&self, origin: Qos0Origin, target: SessionId) -> Result<(), Failure> {
+    fn shed_qos0(&self, batch: &DelegatedQos0Batch) -> Result<(), Failure> {
+        let target = match batch.targets.as_slice() {
+            [one] => Some(one.target),
+            _ => None,
+        };
+        let receivers = u32::try_from(batch.targets.len()).unwrap_or(u32::MAX);
+        let origin = batch.message.origin;
         self.events
-            .emit_with("qos0_dropped", || {
-                json!({
-                    "details": {
-                        "origin": crate::runtime::qos0_origin(origin),
-                        "target": target.get().to_string(),
-                        "reason": Qos0DropReason::CapacityExceeded.code(),
-                    }
-                })
-            })
+            .qos0_dropped(origin, target, receivers, Qos0DropReason::CapacityExceeded)
             .map_err(|_| Failure::plain("events_unavailable"))
+    }
+
+    /// Puts `batch` behind those the core has not taken yet. They count
+    /// what they will in its queue, and with it, within one limit: beyond
+    /// it the newest is lost. The first of the line is for the queue to judge.
+    fn wait_qos0(&mut self, batch: DelegatedQos0Batch) -> Result<(), Failure> {
+        let bytes = self.pending_qos0_bytes + batch.message.bytes(batch.targets.len());
+        if !self.pending_qos0.is_empty() && !self.owner.has_live_room(bytes) {
+            return self.shed_qos0(&batch);
+        }
+        self.pending_qos0_bytes = bytes;
+        self.pending_qos0.push_back(batch);
+        Ok(())
     }
 
     fn drain_pending_qos0(&mut self) -> Result<(), Failure> {
         let mut budget = 1024usize;
         while budget > 0
-            && let Some(item) = self.pending_qos0.pop_front()
+            && let Some(batch) = self.pending_qos0.pop_front()
         {
-            budget -= 1;
+            budget = budget.saturating_sub(batch.targets.len());
+            let bytes = batch.message.bytes(batch.targets.len());
+            self.pending_qos0_bytes -= bytes;
             let mut close_notices = Vec::new();
             let mut sink = ShardSink {
                 store: &mut self.store,
@@ -3653,18 +3655,13 @@ impl DeliveryShardWorker {
                     wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
                 })
             } else {
-                self.owner.step_shard_qos0(
-                    &item.shared,
-                    item.target,
-                    Some(&mut self.retained_output.sink(&mut sink)),
-                )
+                self.owner
+                    .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)))
             };
             #[cfg(not(test))]
-            let outcome = self.owner.step_shard_qos0(
-                &item.shared,
-                item.target,
-                Some(&mut self.retained_output.sink(&mut sink)),
-            );
+            let outcome = self
+                .owner
+                .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)));
             let sink_err = sink.error.take();
             for notice in close_notices {
                 self.notify_coord(notice);
@@ -3678,13 +3675,14 @@ impl DeliveryShardWorker {
                 }
                 ShardStepOutcome::NeedCapacity(_) => {
                     if self.stopping {
-                        // A volatile QoS 0 delivery is never worth a stop
+                        // A volatile QoS 0 message is never worth a stop
                         // deadline: it is shed with its journal entry, as the
                         // core sheds one its queue cannot hold (review R5).
-                        self.shed_qos0(item.shared.message.origin, item.target.target)?;
+                        self.shed_qos0(&batch)?;
                         self.progress = self.progress.wrapping_add(1);
                     } else {
-                        self.pending_qos0.push_front(item);
+                        self.pending_qos0_bytes += bytes;
+                        self.pending_qos0.push_front(batch);
                         break;
                     }
                 }
@@ -4301,13 +4299,13 @@ fn shard_frame_info(frame: OutboundFrame) -> (&'static str, u16) {
     }
 }
 
-/// The payload bytes of a work page's items.
+/// What the items of a work page count once they are loaded.
 pub(crate) fn page_bytes(input: &Input) -> u64 {
     match input {
         Input::WorkPage { items, .. } => items
             .as_slice()
             .iter()
-            .map(|item| item.payload.len() as u64)
+            .map(|item| carried_bytes(&item.topic, &item.payload, item.properties.as_deref()))
             .sum(),
         _ => 0,
     }
@@ -4977,20 +4975,13 @@ impl EffectSink for ShardSink<'_> {
             Effect::Qos0Dropped {
                 origin,
                 target,
+                receivers,
                 reason,
             } => {
-                let (origin, target, reason) = (*origin, *target, *reason);
+                let (origin, target, receivers, reason) = (*origin, *target, *receivers, *reason);
                 if self
                     .events
-                    .emit_with("qos0_dropped", || {
-                        json!({
-                            "details": {
-                                "origin": crate::runtime::qos0_origin(origin),
-                                "target": target.map(|t| t.get().to_string()).unwrap_or_default(),
-                                "reason": reason.code(),
-                            }
-                        })
-                    })
+                    .qos0_dropped(origin, target, receivers, reason)
                     .is_err()
                 {
                     self.error = Some(Failure::plain("events_unavailable"));

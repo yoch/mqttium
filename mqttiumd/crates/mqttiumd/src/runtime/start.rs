@@ -3165,6 +3165,7 @@ pub(super) fn runtime_on_boot<'a>(
             max_deliveries: nz(super::OWNER_DELIVERY_ROWS as u32),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
+            outgoing_bytes: crate::delivery_shard::OUTGOING_BYTES,
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
             resolution_delay: super::RESOLUTION_DELAY,
             retained_operations: nz(128),

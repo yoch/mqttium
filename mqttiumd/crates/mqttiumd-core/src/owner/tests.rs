@@ -282,6 +282,7 @@ fn config() -> OwnerConfig {
         max_deliveries: bound(2),
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(9),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(16),
         resolution_delay: LogicalDuration::new(5),
         retained_operations: bound(4),
@@ -3366,6 +3367,7 @@ fn held_acknowledgements_leave_one_after_the_other_with_the_receipts() {
             max_exchanges: bound(3),
             max_deliveries: bound(3),
             session_qos2_exchanges: NonZeroU32::MAX,
+            outgoing_bytes: 1 << 26,
             payload_bytes: PayloadBytes::new(32),
             ..config()
         };
@@ -3459,6 +3461,7 @@ fn a_session_holds_a_bounded_number_of_exchanges_across_its_connections() {
         max_exchanges: bound(8),
         max_deliveries: bound(8),
         session_qos2_exchanges: bound(2),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(64),
         ..config()
     };
@@ -3842,6 +3845,7 @@ fn a_publish_no_credit_can_ever_cover_closes_its_connection() {
         (
             "a payload above the account of the owner",
             OwnerConfig {
+                outgoing_bytes: 1 << 26,
                 payload_bytes: PayloadBytes::new(6),
                 ..config()
             },
@@ -5417,15 +5421,15 @@ fn begin_volatile(world: &mut World, order: u64) -> Vec<(EffectId, Effect)> {
 /// `p1/example` connected on 11 and 12, and room for a thousand
 /// volatile deliveries.
 fn burst_world() -> World {
-    burst_world_of(1 << 20)
+    burst_world_of(1 << 22)
 }
 
-/// `burst_world` with room for `payload_bytes` of payload.
-fn burst_world_of(payload_bytes: u64) -> World {
+/// `burst_world` with `outgoing_bytes` for the messages on their way out.
+fn burst_world_of(outgoing_bytes: u64) -> World {
     let mut wide = config();
     wide.max_routes = bound(4);
     wide.max_exchanges = bound(4096);
-    wide.payload_bytes = PayloadBytes::new(payload_bytes);
+    wide.outgoing_bytes = outgoing_bytes;
     let mut world = World::with(wide, EPOCH, CAPACITY);
     world.applied(page(&fixture(EPOCH), true));
     for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {
@@ -5579,6 +5583,7 @@ fn dropped(
                 origin: crate::contract::pubsub::Qos0Origin::Volatile { publication },
                 target: Some(target),
                 reason,
+                ..
             } if target.get() == session => Some((publication.ingress_order, *reason)),
             _ => None,
         })
@@ -5634,40 +5639,57 @@ fn product_qos0_past_what_a_connection_keeps_waiting_the_newest_is_dropped() {
     assert!(world.owner.pubsub.volatile.is_empty());
 }
 
-/// A payload its receivers share is there once, and is charged once until
-/// the last of them has it: with room for one and a half, it reaches both
-/// subscribers, and the next waits for the slowest.
+/// A message counts its payload once, and a part for each receiver. Those
+/// the queue has no room for lose it, the others have it: the drop is told
+/// once, with their number, and the one served first is not always the same.
 #[test]
-fn a_qos0_payload_is_charged_once_whatever_its_receivers() {
+fn a_full_qos0_queue_serves_the_receivers_it_has_room_for() {
     use crate::contract::pubsub::Qos0DropReason;
+    let part = pubsub::RECEIVER_BYTES + bytes(b"p1/example").len() as u64;
     let length = bytes(b"payload").len() as u64;
-    let mut world = burst_world_of(length + length / 2);
-    world.applied(qos0_packet(CONN, 1, b"p1/example"));
-    let first = run_volatile(&mut world);
-    let one = [11, 12].map(|generation| volatile_frames(&first, generation));
-    assert!(one.iter().all(|frames| frames.len() == 1), "{first:?}");
-
-    let mut refused = Vec::new();
-    for (order, frames) in (2..).zip(&one) {
+    let mut world = burst_world_of((length + 2 * part) + (length + part));
+    let publish = |world: &mut World, order| {
         world.applied(qos0_packet(CONN, order, b"p1/example"));
-        refused.extend(run_volatile(&mut world));
-        world.applied(frame_written(frames[0].0, frames[0].1));
-        refused.extend(run_volatile(&mut world));
-    }
-    let reasons: Vec<_> = refused
-        .iter()
-        .map(|(_, effect)| match effect {
-            Effect::Qos0Dropped { target, reason, .. } => (*target, *reason),
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(reasons, [(None, Qos0DropReason::CapacityExceeded); 2]);
+        let said = run_volatile(world);
+        let lost: Vec<_> = said
+            .iter()
+            .filter_map(|(_, effect)| match effect {
+                Effect::Qos0Dropped {
+                    target,
+                    receivers,
+                    reason,
+                    ..
+                } => Some((*target, *receivers, *reason)),
+                _ => None,
+            })
+            .collect();
+        (
+            [11, 12].map(|generation| volatile_frames(&said, generation)),
+            lost,
+        )
+    };
+    let counts = |frames: &[Vec<_>; 2]| [frames[0].len(), frames[1].len()];
+    let none_of = |receivers| vec![(None, receivers, Qos0DropReason::CapacityExceeded)];
 
-    world.applied(qos0_packet(CONN, 4, b"p1/example"));
-    let last = run_volatile(&mut world);
-    for generation in [11, 12] {
-        assert_eq!(volatile_frames(&last, generation).len(), 1, "{last:?}");
-    }
+    let (both, lost) = publish(&mut world, 1);
+    assert_eq!((counts(&both), lost), ([1, 1], vec![]));
+    let (one, lost) = publish(&mut world, 2);
+    assert_eq!((counts(&one), lost), ([1, 0], none_of(1)));
+    let (full, lost) = publish(&mut world, 3);
+    assert_eq!((counts(&full), lost), ([0, 0], none_of(2)));
+
+    // The frame of the second leaves: its payload and its part are free.
+    world.applied(frame_written(one[0][0].0, one[0][0].1));
+    let (other, lost) = publish(&mut world, 5);
+    assert_eq!((counts(&other), lost), ([0, 1], none_of(1)));
+
+    // One of the two frames of the first leaves: a part, not the payload.
+    world.applied(frame_written(both[0][0].0, both[0][0].1));
+    let (still, lost) = publish(&mut world, 6);
+    assert_eq!((counts(&still), lost), ([0, 0], none_of(2)));
+    world.applied(frame_written(both[1][0].0, both[1][0].1));
+    let (both, lost) = publish(&mut world, 7);
+    assert_eq!((counts(&both), lost), ([1, 1], vec![]));
 }
 
 /// The transport of `connection` ends. The tables of `burst_world` are
@@ -8342,6 +8364,7 @@ fn a_closed_connection_finishes_its_acknowledgements_in_slot_order() {
     let wide = OwnerConfig {
         max_exchanges: bound(4),
         max_deliveries: bound(4),
+        outgoing_bytes: 1 << 26,
         payload_bytes: PayloadBytes::new(64),
         ..config()
     };

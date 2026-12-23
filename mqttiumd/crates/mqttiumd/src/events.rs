@@ -1,7 +1,8 @@
 //! Bounded product observations, independent of fixture-based campaign verdicts.
 use crate::wake::Wake;
 use crate::writer::CommandKind;
-use mqttiumd_contract::ids::OperationId;
+use mqttiumd_contract::ids::{OperationId, SessionId};
+use mqttiumd_contract::pubsub::{Qos0DropReason, Qos0Origin};
 use mqttiumd_store_api::UnknownCause;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -559,6 +560,17 @@ impl Counted<'_> {
             return Ok(());
         }
         self.events.emit(kind, fields)
+    }
+
+    /// `Events::qos0_dropped`.
+    pub(crate) fn qos0_dropped(
+        &self,
+        origin: Qos0Origin,
+        target: Option<SessionId>,
+        receivers: u32,
+        reason: Qos0DropReason,
+    ) -> io::Result<()> {
+        self.events.qos0_dropped(origin, target, receivers, reason)
     }
 
     #[inline]
@@ -1257,6 +1269,34 @@ impl Events {
         }
         self.write(kind, fields())
     }
+    /// `receivers` lose a message published at QoS 0, `target` if it is
+    /// told alone. Counted and not written, it counts once for each.
+    pub(crate) fn qos0_dropped(
+        &self,
+        origin: Qos0Origin,
+        target: Option<SessionId>,
+        receivers: u32,
+        reason: Qos0DropReason,
+    ) -> io::Result<()> {
+        const KIND: &str = "qos0_dropped";
+        if self.level == Level::Ops
+            && let Some(index) = fast_tally_index(KIND)
+        {
+            self.tallies.fast_many(index, u64::from(receivers.max(1)));
+            return Ok(());
+        }
+        self.emit_with(KIND, || {
+            json!({
+                "details": {
+                    "origin": crate::runtime::qos0_origin(origin),
+                    "target": target.map(|target| target.get().to_string()).unwrap_or_default(),
+                    "receivers": receivers,
+                    "reason": reason.code(),
+                },
+            })
+        })
+    }
+
     /// Writes the record of `kind` whose members `fields` writes, straight
     /// into the journal's buffer, when `kind` is recorded; counts it
     /// otherwise, without building anything. `fields` writes its members
