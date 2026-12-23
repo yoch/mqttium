@@ -4039,12 +4039,12 @@ impl Owner {
         // Without the report, the content goes with the acknowledgement. The
         // clients that never send one keep half of the room at most so, which
         // `State::has_room` allows for.
+        let bytes = delivery.loaded_bytes();
+        let taken = self.pubsub.taken_bytes() + if listed { 0 } else { bytes };
+        let untold = held.map_or(0, SessionDeliveries::untold_bytes);
         let report = delivery.expiry.is_some()
-            || self.pubsub.taken_bytes() > self.pubsub.outgoing_limit / 2
-            || held
-                .map_or(0, SessionDeliveries::untold_bytes)
-                .saturating_add(delivery.loaded_bytes())
-                > REPORT_BYTES;
+            || taken > self.pubsub.outgoing_limit / 2
+            || untold.saturating_add(bytes) > REPORT_BYTES;
         let effect = draft.emit(|| Effect::EmitPublish {
             connection,
             delivery: delivery.id,
