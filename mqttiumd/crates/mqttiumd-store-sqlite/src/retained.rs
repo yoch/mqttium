@@ -706,7 +706,7 @@ pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: Publicati
     let length = blob_u64(&row.2)?;
     let own_bytes = u64::try_from(row.3).map_err(|_| Abort::Fault)?;
     release_content(meta, length + own_bytes)?;
-    release_reference(meta, length, refs == 0).ok_or(Abort::Fault)?;
+    release_references(meta, length, References::new(1), refs == 0).ok_or(Abort::Fault)?;
     if refs == 0 {
         conn.prepare_cached("DELETE FROM payloads WHERE id=?1")?
             .execute([row.0.as_slice()])?;
@@ -729,7 +729,7 @@ fn release_cached(
     let deleted = conn
         .prepare_cached("DELETE FROM payloads WHERE id=?1 AND refs=?2")?
         .execute(params![payload_bytes.as_slice(), u64_blob(1).as_slice()])?;
-    release_reference(meta, length, deleted == 1).ok_or(Abort::Fault)?;
+    release_references(meta, length, References::new(1), deleted == 1).ok_or(Abort::Fault)?;
     if deleted != 1 {
         let (refs_blob, len_blob) = conn
             .prepare_cached("SELECT refs, length FROM payloads WHERE id=?1")?

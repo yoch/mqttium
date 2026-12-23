@@ -1126,15 +1126,20 @@ fn charge(meta: &mut Meta, costs: Accounts) -> Guard<()> {
     Ok(())
 }
 
-/// One of those who hold a payload of `length` bytes left it; the `last` one
-/// took the payload with it. `None` when the account did not hold that much.
-fn release_reference(meta: &mut Meta, length: u64, last: bool) -> Option<()> {
-    let one = References::new(1);
+/// `references` of those who hold a payload of `length` bytes left it; the
+/// `last` ones took the payload with them. `None` when the account did not
+/// hold that much.
+fn release_references(
+    meta: &mut Meta,
+    length: u64,
+    references: References,
+    last: bool,
+) -> Option<()> {
     let left = if last {
-        Accounts::message(PayloadBytes::new(length), one)
+        Accounts::message(PayloadBytes::new(length), references)
     } else {
         Accounts {
-            references: one,
+            references,
             ..Accounts::NONE
         }
     };
@@ -1975,7 +1980,6 @@ fn end_obligation_inner(
     index: i64,
     outbound_removed: bool,
 ) -> Result<(), Abort<AdminRefused>> {
-    let broken = Abort::Refused(AdminRefused::Inconsistent);
     let removed = if outbound_removed {
         1
     } else {
@@ -1991,6 +1995,17 @@ fn end_obligation_inner(
     }
     conn.prepare_cached("DELETE FROM obligations WHERE publication = ?1 AND idx = ?2")?
         .execute(params![publication, index])?;
+    release_copies(conn, meta, publication, 1)
+}
+
+/// Releases what `copies` copies of a message held, whose rows have left.
+fn release_copies(
+    conn: &Connection,
+    meta: &mut Meta,
+    publication: &[u8],
+    copies: u64,
+) -> Result<(), Abort<AdminRefused>> {
+    let broken = Abort::Refused(AdminRefused::Inconsistent);
     let (payload, qos, retain, has_expiry, own_bytes) = {
         let mut statement = conn.prepare_cached(
             "SELECT payload, qos, retain, expiry_interval IS NOT NULL, \
@@ -2022,9 +2037,10 @@ fn end_obligation_inner(
         (refs, length)
     };
     let refs = refs
-        .checked_sub(1)
+        .checked_sub(copies)
         .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
-    release_reference(meta, length, refs == 0).ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
+    release_references(meta, length, References::new(copies), refs == 0)
+        .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
     if refs == 0 {
         conn.prepare_cached("DELETE FROM payloads WHERE id = ?1")?
             .execute([payload.as_slice()])?;
@@ -6416,9 +6432,19 @@ mod recovery_scan_tests {
             for (name, sql, values, expected) in [
                 (
                     "expiry first",
-                    message_expiry::FIRST,
-                    vec![bound.clone()],
+                    message_expiry::AFTER,
+                    vec![Value::Blob(Vec::new()), bound.clone()],
                     publications[..limit].to_vec(),
+                ),
+                (
+                    "expiry from",
+                    message_expiry::FROM,
+                    vec![late.clone(), bound.clone()],
+                    [
+                        vec![cursor.clone()],
+                        after(&publications, &cursor, limit - 1),
+                    ]
+                    .concat(),
                 ),
                 (
                     "expiry late",
@@ -7026,11 +7052,9 @@ mod recovery_scan_tests {
             skipped.push(Value::Null);
             statements.push((section.offset_sql(), skipped));
         }
-        statements.push((message_expiry::FIRST.to_owned(), Vec::new()));
-        statements.push((
-            message_expiry::AFTER.to_owned(),
-            vec![Value::Blob(vec![0; 32])],
-        ));
+        for sql in [message_expiry::AFTER, message_expiry::FROM] {
+            statements.push((sql.to_owned(), vec![Value::Blob(vec![0; 32])]));
+        }
         let limits = [64, 3, 0, 1, 997, 64];
         let mut recompiled = 0;
         for (sql, fixed) in &statements {

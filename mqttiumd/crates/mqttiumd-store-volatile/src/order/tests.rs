@@ -541,7 +541,10 @@ fn a_sweep_page_is_the_one_its_definition_selects() {
                 .store
                 .expire_messages(NOW, after.map(ExpiryCursor::AfterPublication), limit)
                 .unwrap();
-            let next = page.next.map(|next| next.publication().unwrap());
+            let next = page.next.map(|next| match next {
+                ExpiryCursor::AfterPublication(id) => id,
+                within => panic!("no message has more copies than a page: {within:?}"),
+            });
             let ended: Vec<_> = page
                 .removed
                 .as_slice()

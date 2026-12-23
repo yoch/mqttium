@@ -349,6 +349,7 @@ fn a_receipt_with_the_targets_of_a_wide_publication_is_damage() {
 #[test]
 fn wide_publications_are_those_of_the_reference() {
     wide_conformance::a_wide_publication_goes_to_every_target(&holding);
+    wide_conformance::a_wide_message_expires_in_slices(&holding);
     wide_conformance::a_refused_wide_publication_reaches_nobody(&holding);
     wide_conformance::a_wide_qos0_message_loses_its_copies_then_its_value(&holding);
     wide_conformance::a_damaged_receipt_of_a_wide_publication_is_seen(&holding);

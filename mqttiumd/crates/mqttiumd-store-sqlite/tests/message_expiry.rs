@@ -190,6 +190,19 @@ fn failed_expiry_transaction_preserves_all_shared_ownership() {
     assert_eq!(state.accounts.references.get(), 1);
 }
 
+/// It would stay in the store when its message leaves.
+#[test]
+fn a_claim_without_its_copy_stops_the_sweep() {
+    use mqttiumd_store_api::{DurableStore, ReadError};
+    let (path, mut store, _target) = prepared_file();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("DELETE FROM obligations").unwrap();
+    assert_eq!(
+        store.expire_messages(expiry::at(1), None, 4),
+        Err(ReadError::InvalidData)
+    );
+}
+
 #[test]
 fn maintenance_does_not_read_past_its_publication_budget() {
     use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};

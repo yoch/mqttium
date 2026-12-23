@@ -181,18 +181,6 @@ pub enum ExpiryCursor {
     WithinPublication(DeliveryId),
 }
 
-impl ExpiryCursor {
-    /// The publication this is after, for a store that ends within one page
-    /// each publication it visits. A cursor within a publication is not one of
-    /// its own.
-    pub const fn publication(self) -> Result<PublicationId, ReadError> {
-        match self {
-            Self::AfterPublication(publication) => Ok(publication),
-            Self::WithinPublication(_) => Err(ReadError::InvalidData),
-        }
-    }
-}
-
 /// Absolute receiptless maintenance knowledge. A lost response can be retried
 /// with the same observation and key cursor without granting credits twice.
 #[derive(PartialEq, Eq, Debug)]
