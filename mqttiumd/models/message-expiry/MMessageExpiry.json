@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Finite original-publication Message Expiry and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable domain/tick/interval, guarded first send, started QoS1 ownership through durable Finish, ambiguous-claim recovery, unknown-continuity quarantine, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
+  "summary": "Finite original-publication Message Expiry in the broker's one time and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable instant and interval, a stop of any length counted by the civil clock, guarded first send, started QoS1 ownership through durable Finish, ambiguous-claim recovery, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
   "issues": [
     648
   ],
@@ -12,7 +12,9 @@
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
     "mqttiumd/crates/mqttiumd/src/net.rs",
-    "mqttiumd/crates/mqttiumd/src/net.rs"
+    "mqttiumd/crates/mqttiumd/src/net.rs",
+    "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -29,15 +31,14 @@
         "ClaimOwnershipExact",
         "NoStaleFirstSend",
         "StartedReferenceHeld",
-        "NoAssumedContinuity",
+        "NoEarlyExpiry",
         "NoLostObligations",
         "WideRetainedSingleAndFinal"
       ],
       "disabled_actions": {
         "SweepExpirySlice": "tested in repaired-wide-sweep",
-        "Crash": "tested in recovery, domain-change, and repaired-wide-sweep",
-        "LoseContinuity": "tested in domain-change and repaired-wide-sweep",
-        "Recover": "tested in recovery, domain-change, and repaired-wide-sweep"
+        "Crash": "tested in recovery, civil-clock-wrong, and repaired-wide-sweep",
+        "Recover": "tested in recovery, civil-clock-wrong, and repaired-wide-sweep"
       }
     },
     {
@@ -52,17 +53,16 @@
         "ClaimOwnershipExact",
         "NoStaleFirstSend",
         "StartedReferenceHeld",
-        "NoAssumedContinuity",
+        "NoEarlyExpiry",
         "NoLostObligations",
         "WideRetainedSingleAndFinal"
       ],
       "disabled_actions": {
-        "SweepExpirySlice": "tested in repaired-wide-sweep",
-        "LoseContinuity": "tested in domain-change and repaired-wide-sweep"
+        "SweepExpirySlice": "tested in repaired-wide-sweep"
       }
     },
     {
-      "config": "MMessageExpiry-domain-change.cfg",
+      "config": "MMessageExpiry-civil-clock-wrong.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -73,7 +73,7 @@
         "ClaimOwnershipExact",
         "NoStaleFirstSend",
         "StartedReferenceHeld",
-        "NoAssumedContinuity",
+        "NoEarlyExpiry",
         "NoLostObligations",
         "WideRetainedSingleAndFinal"
       ],
@@ -93,7 +93,7 @@
         "ClaimOwnershipExact",
         "NoStaleFirstSend",
         "StartedReferenceHeld",
-        "NoAssumedContinuity",
+        "NoEarlyExpiry",
         "NoLostObligations",
         "WideRetainedSingleAndFinal"
       ],
@@ -121,7 +121,7 @@
         "ClaimOwnershipExact",
         "NoStaleFirstSend",
         "StartedReferenceHeld",
-        "NoAssumedContinuity",
+        "NoEarlyExpiry",
         "NoLostObligations",
         "WideRetainedSingleAndFinal"
       ],
@@ -141,7 +141,7 @@
         "ClaimOwnershipExact",
         "NoStaleFirstSend",
         "StartedReferenceHeld",
-        "NoAssumedContinuity",
+        "NoEarlyExpiry",
         "NoLostObligations",
         "WideRetainedSingleAndFinal"
       ],
@@ -210,14 +210,26 @@
       ]
     },
     {
-      "config": "MMessageExpiry-mut-domain-assumption.cfg",
+      "config": "MMessageExpiry-mut-stop-not-counted.cfg",
       "kind": "guard",
       "expect": "violation",
-      "invariant": "NoAssumedContinuity",
+      "invariant": "NoStaleFirstSend",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
-          "test": "temporal_quarantine_and_observation_refusals"
+          "file": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+          "test": "the_brokers_time_follows_its_clock_and_counts_a_break_by_the_civil_one"
+        }
+      ]
+    },
+    {
+      "config": "MMessageExpiry-mut-tick-across-break.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoEarlyExpiry",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+          "test": "the_brokers_time_follows_its_clock_and_counts_a_break_by_the_civil_one"
         }
       ]
     },
@@ -226,10 +238,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "WideRetainedSingleAndFinal",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "The expiry of one publication in several steps (ExpiryCursor::WithinPublication) is not built."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
+          "test": "wide_publications_are_those_of_the_reference"
+        }
+      ]
     },
     {
       "config": "MMessageExpiry-reach-past-ttl-finish.cfg",
@@ -244,10 +258,16 @@
       "invariant": "NoAmbiguousExpiryWitness"
     },
     {
-      "config": "MMessageExpiry-reach-domain-quarantine.cfg",
+      "config": "MMessageExpiry-reach-expiry-in-stop.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoDomainQuarantineWitness"
+      "invariant": "NoExpiryInStopWitness"
+    },
+    {
+      "config": "MMessageExpiry-reach-later-than-now.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLaterThanNowWitness"
     },
     {
       "config": "MMessageExpiry-reach-zero.cfg",
