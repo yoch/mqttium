@@ -7,7 +7,13 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
+    "mqttiumd/crates/mqttiumd/tests/limits_wire.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {
     "ClientDrains": [
@@ -354,80 +360,120 @@
       "expect": "liveness",
       "property": "ClientDrains",
       "allow_deadlock": "Comparing a fired Will against the 7/8 messages share deadlocks a cut client whose CONNECT waits for the pending Will under record 0037; the liveness check observes the stuttering cycle.",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Whole-budget Will firing rule not yet built; tests to be written with the stored budget."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+          "test": "a_will_keeps_its_place_when_it_becomes_a_message"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "test": "a_full_store_takes_the_client_that_empties_it"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/limits_wire.rs",
+          "test": "a_cut_client_empties_the_durable_store_it_fills"
+        }
+      ]
     },
     {
       "config": "MStoredBudget-mut-arm-not-against-whole.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "SumWithinBudget",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Whole-budget Will arming rule not yet built; tests to be written with the stored budget."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+          "test": "a_will_keeps_its_place_when_it_becomes_a_message"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "test": "wills_never_pass_a_limit"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "wills_never_pass_a_limit"
+        }
+      ]
     },
     {
       "config": "MStoredBudget-mut-opening-against-messages-share.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "SameLimitsOpenAccepts",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Whole-budget opening check not yet built; tests to be written with the stored budget."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "test": "wills_never_pass_a_limit"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "wills_never_pass_a_limit"
+        }
+      ]
     },
     {
       "config": "MStoredBudget-mut-replay-under-new-limits.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoRefusedAccepted",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
+          "test": "a_change_of_limits_stopped_at_any_step_replays_the_same_answers"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
+          "test": "a_frame_that_left_nothing_is_not_replayed_under_other_limits"
+        }
+      ]
     },
     {
       "config": "MStoredBudget-mut-rotation-after-image.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NeverCorrupt",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
+          "test": "a_rotation_left_half_done_is_completed_before_a_change_of_limits"
+        }
+      ]
     },
     {
       "config": "MStoredBudget-mut-rlim-equals-r2.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoRefusedAccepted",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
+          "test": "a_frame_that_left_nothing_is_not_replayed_under_other_limits"
+        }
+      ]
     },
     {
       "config": "MStoredBudget-mut-refused-open-writes.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "RefusedOpenWritesNothing",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "a_log_over_a_limit_is_refused_by_its_name"
+        }
+      ]
     },
     {
       "config": "MStoredBudget-mut-skip-wal-checkpoint.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AckedSurvivesCrash",
-      "pending": {
-        "date": "2026-12-22",
-        "reason": "Stored budget and limit-change opening not yet built; tests to be written with the stored budget."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_faults.rs",
+          "test": "a_killed_file_opened_as_a_log_keeps_its_last_commits"
+        }
+      ]
     }
   ]
 }
