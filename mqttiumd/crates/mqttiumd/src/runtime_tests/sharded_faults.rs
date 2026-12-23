@@ -618,3 +618,88 @@ fn a_puback_routed_before_a_disconnect_survives_a_later_failed_publish() {
         );
     });
 }
+
+/// MQTT-4.6.0-5: a claim committed for a connection that ended is sent on
+/// the next one after the message that connection owes again. The shard
+/// keeps the claim of the second message, as a full effect box makes it do,
+/// while the subscriber leaves without acknowledging the first. Then it
+/// reads the attach of the next connection in the pass that takes the claim.
+#[test]
+fn a_claim_held_over_a_reconnection_follows_the_message_sent_again() {
+    const CLIENT: &[u8] = b"held-claim-sub";
+    sharded_on(1, |runtime, _| {
+        let (first, mut subscribed) = connected(runtime, CLIENT);
+        let (publisher, mut publishing) = connected(runtime, b"held-claim-pub");
+        runtime
+            .packet(first, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        assert_eq!(
+            served_frame(runtime, &mut subscribed),
+            (0x90, vec![0, 1, 0, 1])
+        );
+        let session = runtime.peers[&first].session.unwrap();
+        let ask = |runtime: &mut Runtime<'_>, test| {
+            runtime.shards.as_mut().unwrap().send_for_test(0, test);
+        };
+        let eligible = |r: &Runtime<'_>| r.shards.as_ref().unwrap().lease_is_eligible(session);
+        served_until(runtime, eligible);
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 1, 0, b'A'])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing), (0x40, vec![0, 1]));
+        let (kind, body) = served_frame(runtime, &mut subscribed);
+        assert_eq!((kind & 0xf6, body[6]), (0x32, b'A'));
+
+        served_until(runtime, eligible);
+        ask(runtime, ShardTest::HoldInlineBehindNeedCapacity);
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 2, 0, b'B'])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing), (0x40, vec![0, 2]));
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            pump(runtime);
+            let (reply, replied) = mpsc::sync_channel(1);
+            ask(runtime, ShardTest::PendingInline(reply));
+            if replied.recv_timeout(PATIENCE).unwrap().len() == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the second message has no claim");
+        }
+
+        drop(subscribed);
+        served_until(runtime, |r| !r.peers.contains_key(&first));
+        let (reached, at_hold) = mpsc::sync_channel(1);
+        let (release, held) = mpsc::channel();
+        ask(
+            runtime,
+            ShardTest::Hold {
+                reached,
+                release: held,
+            },
+        );
+        at_hold.recv_timeout(PATIENCE).unwrap();
+        ask(runtime, ShardTest::ReleaseHeldInline);
+        let room = |r: &Runtime<'_>| r.shards.as_ref().unwrap().coordinator_lane_room(0);
+        let before = room(runtime);
+        let (second, mut resumed) = peer(runtime);
+        runtime.connect(second, connect_packet(CLIENT)).unwrap();
+        // The attach is the next message of the lane.
+        served_until(runtime, |r| room(r) < before);
+        release.send(()).unwrap();
+
+        let (kind, body) = served_frame(runtime, &mut resumed);
+        assert_eq!((kind, &body[..2]), (0x20, &[1, 0][..]), "not resumed");
+        let sent: Vec<_> = (0..2)
+            .map(|_| {
+                let (kind, body) = served_frame(runtime, &mut resumed);
+                (kind, body[6])
+            })
+            .collect();
+        assert_eq!(
+            sent.iter().map(|&(_, payload)| payload).collect::<Vec<_>>(),
+            b"AB",
+            "the later message was sent before the one owed again: {sent:x?}"
+        );
+    });
+}
