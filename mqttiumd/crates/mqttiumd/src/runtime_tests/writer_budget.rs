@@ -155,6 +155,9 @@ fn answers_behind_a_full_box(writers: Writers) {
             quiet.spins == 0 && quiet.ticked == 0 && quiet.passes <= 30,
             "{what}: the coordinator does not wait quietly with the box full: {quiet:?}"
         );
+        // Without the next look, a signal alone ends the wait: the release
+        // must not count on it.
+        runtime.room.look_at(Instant::now() + 2 * PATIENCE);
         released_from_a_wait(
             runtime,
             &what,
