@@ -484,7 +484,7 @@ fn burst_after_watching(
         }
         match own {
             Own::Shutdown | Own::ShutdownUnread | Own::ShutdownAfterRelease => {
-                runtime.shutdown_sessions(PATIENCE).unwrap();
+                runtime.shutdown_within(PATIENCE).unwrap();
                 stopped = true;
             }
             Own::Takeover => {

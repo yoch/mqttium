@@ -1,9 +1,7 @@
 //! Bounded retained ownership and transactional replay for the deterministic store.
 use super::*;
 use mqttiumd_contract::command::DeliveryCause;
-use mqttiumd_contract::retained::{
-    MAX_REPLAYS, MAX_RETAINED_BYTES, MAX_RETAINED_TOPICS, ReplaySubscriptions,
-};
+use mqttiumd_contract::retained::{MAX_REPLAYS, MAX_RETAINED_TOPICS, ReplaySubscriptions};
 
 #[derive(Clone, Copy)]
 pub(super) struct IdentityBounds {
@@ -51,7 +49,6 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, ReadErro
     })
 }
 pub(super) fn receipt_bounds(
-    state: &DurableState,
     operation: OperationId,
     record: &OperationRecord,
 ) -> Result<Option<IdentityBounds>, ReadError> {
@@ -63,18 +60,14 @@ pub(super) fn receipt_bounds(
     {
         return Ok(None);
     }
-    let recipe = Recipe::decode_canonical(
-        &record.recipe,
-        state.limits.max_targets_per_admission,
-        state.limits.max_topic_bytes,
-    )
-    .map_err(|error| match error {
-        RecipeError::AllocationFailed => ReadError::AllocationFailed,
-        RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
-            ReadError::LimitExceeded
-        }
-        _ => ReadError::InvalidData,
-    })?;
+    let recipe = Recipe::decode_canonical(&record.recipe, STORED_TARGETS, STORED_TOPIC_BYTES)
+        .map_err(|error| match error {
+            RecipeError::AllocationFailed => ReadError::AllocationFailed,
+            RecipeError::TooManyTargets { .. } | RecipeError::TopicTooLong(_) => {
+                ReadError::LimitExceeded
+            }
+            _ => ReadError::InvalidData,
+        })?;
     if recipe.operation() != operation {
         return Err(ReadError::InvalidData);
     }
@@ -160,18 +153,15 @@ pub(super) fn identity_was_used(state: &DurableState, recipe: &Recipe) -> Result
             OperationSeq::new(seq),
         )
     };
-    let mut meter = ReadMeter::new(ReadBudget::complete(state.limits));
+    let mut meter = ReadMeter::new(ReadBudget::complete());
     for (op, record) in state.operations.range(id(0)..=id(u64::MAX)) {
-        meter.field(
-            record.recipe.len(),
-            ReadBudget::complete(state.limits).max_field_bytes,
-        )?;
+        meter.field(record.recipe.len(), ReadBudget::complete().max_field_bytes)?;
         meter.charge(
             256usize
                 .checked_add(record.recipe.len())
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        if let Some(old) = receipt_bounds(state, *op, record)?
+        if let Some(old) = receipt_bounds(*op, record)?
             && (incoming.first <= old.last && old.first <= incoming.last
                 || incoming.payload.is_some() && incoming.payload == old.payload)
         {
@@ -185,13 +175,9 @@ pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), R
     if state.retained.len() > MAX_RETAINED_TOPICS {
         return Err(ReadError::LimitExceeded);
     }
-    let mut total = 0u64;
     let mut meter = ReadMeter::new(budget);
     for (topic, record) in &state.retained {
-        meter.field(
-            topic.len(),
-            state.limits.max_topic_bytes.min(usize::from(u16::MAX)),
-        )?;
+        meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.charge(
             256usize
@@ -229,54 +215,50 @@ pub(super) fn validate(state: &DurableState, budget: ReadBudget) -> Result<(), R
         {
             return Err(ReadError::InvalidData);
         }
-        if payload.bytes.len() > state.limits.max_payload_bytes {
-            return Err(ReadError::LimitExceeded);
-        }
-        total = total
-            .checked_add(payload.bytes.len() as u64)
-            .ok_or(ReadError::LimitExceeded)?;
-        if total > MAX_RETAINED_BYTES {
+        if payload.bytes.len() > STORED_PAYLOAD_BYTES {
             return Err(ReadError::LimitExceeded);
         }
     }
     Ok(())
 }
 
+/// The retained value of `topic` leaves for one whose content takes `new`
+/// bytes, or for none.
 pub(super) fn prepare_mutation(
     state: &mut DurableState,
     topic: &[u8],
-    new_length: u64,
+    new: Option<u64>,
 ) -> Guard<()> {
-    validate(state, ReadBudget::complete(state.limits))
-        .map_err(|_| RejectReason::PreconditionFailed)?;
-    if new_length > 0
+    validate(state, ReadBudget::complete()).map_err(|_| RejectReason::PreconditionFailed)?;
+    if new.is_some()
         && !state.retained.contains_key(topic)
         && state.retained.len() >= MAX_RETAINED_TOPICS
     {
         return Err(RejectReason::CapacityExceeded(Resource::References));
     }
-    let mut total = 0u64;
+    let (mut others, mut old) = (0, 0);
     for (name, record) in &state.retained {
-        if name.as_slice() != topic {
-            let publication = state
-                .publications
-                .get(&record.publication)
-                .ok_or(RejectReason::PreconditionFailed)?;
-            total = total
-                .checked_add(
-                    state
-                        .payloads
-                        .get(&publication.payload)
-                        .ok_or(RejectReason::PreconditionFailed)?
-                        .bytes
-                        .len() as u64,
-                )
-                .ok_or(RejectReason::PreconditionFailed)?;
+        let publication = state
+            .publications
+            .get(&record.publication)
+            .ok_or(RejectReason::PreconditionFailed)?;
+        let payload = state
+            .payloads
+            .get(&publication.payload)
+            .ok_or(RejectReason::PreconditionFailed)?;
+        let held = message_bytes(1, payload.bytes.len() as u64 + publication.own_bytes());
+        if name.as_slice() == topic {
+            old = held;
+        } else {
+            others += held;
         }
     }
-    if total
-        .checked_add(new_length)
-        .is_none_or(|n| n > MAX_RETAINED_BYTES)
+    if let Some(new) = new
+        && exceeds(
+            state.limits.retained_bytes(),
+            others + old,
+            others + message_bytes(1, new),
+        )
     {
         return Err(RejectReason::CapacityExceeded(Resource::PayloadBytes));
     }
@@ -331,8 +313,7 @@ pub(super) fn subscribe(
         check_message_observation(state, now).map_err(|_| RejectReason::PreconditionFailed)?;
     }
     state.active_session(update.session, update.session_revision)?;
-    validate(state, ReadBudget::complete(state.limits))
-        .map_err(|_| RejectReason::PreconditionFailed)?;
+    validate(state, ReadBudget::complete()).map_err(|_| RejectReason::PreconditionFailed)?;
     let subscriber = state
         .sessions
         .get(&update.session)
@@ -352,6 +333,8 @@ pub(super) fn subscribe(
         })
     };
     let mut plans = Vec::new();
+    // Each replay has a publication of its own, on the payload it shares.
+    let mut copied = 0u64;
     let reserve = state
         .retained
         .len()
@@ -382,12 +365,11 @@ pub(super) fn subscribe(
                     && !(change.options.no_local() && value.producer_client_id == client)
                     && served(topic, value)
                 {
-                    let expiry = state
+                    let publication = state
                         .publications
                         .get(&value.publication)
-                        .ok_or(RejectReason::PreconditionFailed)?
-                        .expiry;
-                    let eligible = match (expiry, observed) {
+                        .ok_or(RejectReason::PreconditionFailed)?;
+                    let eligible = match (publication.expiry, observed) {
                         (None, _) => true,
                         (Some(expiry), Some(now)) => matches!(
                             expiry
@@ -399,6 +381,7 @@ pub(super) fn subscribe(
                     };
                     if eligible {
                         plans.push((value.publication, granted));
+                        copied += publication.own_bytes();
                     }
                 }
             }
@@ -406,6 +389,7 @@ pub(super) fn subscribe(
     }
     let mut facts = state.stage_updates(update)?;
     state.charge(Accounts {
+        publication_bytes: copied,
         references: References::new(plans.len() as u64),
         ..Accounts::default()
     })?;
@@ -478,27 +462,7 @@ pub(super) fn release(
         return Err(failed);
     }
     if let Some(old) = state.retained.remove(topic) {
-        let failed = RejectReason::PreconditionFailed;
-        let id = state
-            .publications
-            .get(&old.publication)
-            .ok_or(failed)?
-            .payload;
-        let payload = state.payloads.get_mut(&id).ok_or(failed)?;
-        payload.references = payload.references.checked_sub(1).ok_or(failed)?;
-        state.accounts.references = state
-            .accounts
-            .references
-            .checked_sub(References::new(1))
-            .ok_or(failed)?;
-        if payload.references == 0 {
-            state.accounts.payload_bytes = state
-                .accounts
-                .payload_bytes
-                .checked_sub(PayloadBytes::new(payload.bytes.len() as u64))
-                .ok_or(failed)?;
-            state.payloads.remove(&id);
-        }
+        state.release_reference(old.publication).ok_or(failed)?;
         state.discard_completed_publication(old.publication);
     }
     Ok(())

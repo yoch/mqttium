@@ -40,7 +40,7 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{Owner, OwnerConfig, TURN_WORK};
+use mqttiumd_core::owner::{InlineClaimOracle as _, Owner, OwnerConfig, TURN_WORK};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -121,7 +121,7 @@ pub(crate) const OWNER_EXCHANGE_SLOTS: usize = crate::writer::SESSIONS * crate::
 /// every reference the store admits, since a recovery hands the owner every
 /// stored delivery, those of absent sessions included. It is also the bound
 /// of the outgoing bindings (`Limits::outgoing_bindings`).
-pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::limits().references.get() as usize;
+pub(crate) const OWNER_DELIVERY_ROWS: usize = crate::writer::MAX_REFERENCES;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
@@ -651,6 +651,9 @@ pub struct Config {
     /// The configuration file SIGHUP reads again, as it was read at start;
     /// none for a broker started from its command line.
     pub reload: Option<reload::Source>,
+    /// The service manager told that the run is ready, stops and advances;
+    /// the default tells nobody.
+    pub service_manager: crate::service_manager::ServiceManager,
 }
 /// The shortest time between two `session_queue_dropped` records of one
 /// session.
@@ -1915,6 +1918,11 @@ struct Runtime<'a> {
     pending_peers: PendingPeers,
     capacity_waiters: usize,
     retiring: Retiring,
+    /// What each listener holds of the transports it accepted.
+    accepted: ListenerLoad,
+    /// The clients' phase of the stop has begun: an end may be left to the
+    /// next start (`left_to_the_next_start`).
+    stopping: bool,
     sessions: Sessions,
     session_ids: BTreeSet<SessionId>,
     session_revisions: SegmentedMap<SessionId, Revision>,
@@ -1978,7 +1986,7 @@ struct Runtime<'a> {
     /// (`Input::ConnectionClosed`), first in first out: the lifecycle
     /// closes wait in `lifecycle`. Both take places of the closing bound.
     closing_inputs: Closes,
-    terminal_inputs: Lane,
+    terminal_inputs: Results,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
     deferred_by_conn: SegmentedMap<ConnectionGeneration, usize>,
@@ -2472,6 +2480,50 @@ impl Runtime<'_> {
             }),
             SessionExpiry::Never => None,
         }
+    }
+
+    /// Whether a stop leaves `end`, of a session whose expiry in the store is
+    /// `stored`, to the next start: a stop commits only what the next start
+    /// could not find out by itself.
+    ///
+    /// The next start publishes the Will of every session that still has one,
+    /// then erases every session of zero expiry, as after a crash, and keeps
+    /// every session that never expires (record 0034 for the Will). It
+    /// cannot find the instant a finite interval counts from, an expiry the
+    /// DISCONNECT changed, nor a Will the DISCONNECT cancelled. No successor
+    /// can meet the session meanwhile: a stop opens none (`close_sessions`).
+    fn left_to_the_next_start(&self, end: &Input, stored: SessionExpiry) -> bool {
+        let expiry = match end {
+            Input::EndSession { .. } => SessionExpiry::OnDisconnect,
+            Input::DetachSession { expiry, .. }
+            | Input::EndSessionWill {
+                expiry,
+                publish: true,
+                ..
+            } => *expiry,
+            _ => return false,
+        };
+        self.stopping
+            && expiry == stored
+            && matches!(stored, SessionExpiry::OnDisconnect | SessionExpiry::Never)
+    }
+
+    /// The stop begins: of the ends that wait in the lifecycle queue, those
+    /// `left_to_the_next_start` go. One already handed to the owner is
+    /// committed. An expiry already due is too: where the next start does
+    /// not recognise the clock, it goes on from the last instant committed,
+    /// and the session would live again until its deadline comes once more.
+    fn leave_waiting_ends(&mut self) {
+        let mut lifecycle = std::mem::take(&mut self.lifecycle);
+        lifecycle.withdraw_closes(|waiting| {
+            waiting
+                .client
+                .as_ref()
+                .and_then(|client| self.sessions.get(client.as_slice()))
+                .filter(|held| Some(held.id) == waiting.session)
+                .is_some_and(|held| self.left_to_the_next_start(&waiting.input, held.expiry))
+        });
+        self.lifecycle = lifecycle;
     }
 
     /// Whether a successor of the closing generation's Client Identifier
@@ -4999,21 +5051,34 @@ impl Runtime<'_> {
     /// listener has none. A retiring transport still in its handshake
     /// counts against its own listener until its thread ends. While the budget is spent, pending transports
     /// wait in the listener's backlog instead of being closed.
-    fn admits_handshake(&self, listener: ListenerId) -> bool {
+    fn admits_handshake(&mut self, listener: ListenerId) -> bool {
+        let bound = self.limits.settings.tls_max_handshakes;
         self.listeners
             .get(listener.index())
             .is_none_or(|on| on.tls.is_none())
-            || self.handshakes(listener) < self.limits.settings.tls_max_handshakes
+            || self.accepted.watched(listener) < bound
+            || self.handshakes(listener) < bound
+    }
+
+    /// The open connections `listener` accepted.
+    fn connections_of(&self, listener: ListenerId) -> usize {
+        let open = self.accepted.open(listener);
+        #[cfg(test)]
+        assert_eq!(
+            open,
+            self.peers
+                .values()
+                .filter(|peer| peer.listener == listener)
+                .count(),
+            "the connections kept as open on a listener are those it accepted"
+        );
+        open
     }
 
     /// The transports of `listener` in their TLS handshake, the retiring
     /// ones in theirs included.
-    fn handshakes(&self, listener: ListenerId) -> usize {
-        self.peers
-            .values()
-            .filter(|peer| peer.listener == listener && peer.io.is_authenticating())
-            .count()
-            + self.retiring.handshakes(listener)
+    fn handshakes(&mut self, listener: ListenerId) -> usize {
+        self.accepted.handshakes(listener)
     }
 
     /// Whether the next accepted transport waits in the acceptor's lane
@@ -5075,12 +5140,7 @@ impl Runtime<'_> {
             .listeners
             .get(listener.index())
             .and_then(|held| held.max_connections)
-            && self
-                .peers
-                .values()
-                .filter(|peer| peer.listener == listener)
-                .count()
-                >= max
+            && self.connections_of(listener) >= max
         {
             Some("listener_connection_limit")
         } else if self
@@ -5138,6 +5198,7 @@ impl Runtime<'_> {
         .map_err(|_| Failure::plain("socket_spawn"))?;
         let sendbuf = io.send_buffer_bytes();
         let now_ns = self.elapsed_ns(crate::mono::now());
+        self.accepted.opened(listener, &io);
         self.pending_peers.insert(self.generation);
         self.peers.insert(
             self.generation,
@@ -6824,12 +6885,8 @@ impl Runtime<'_> {
     }
 
     /// Whether a frame result of `generation` waits in the terminal lane.
-    fn terminal_inputs_of(&self, generation: ConnectionGeneration) -> bool {
-        self.terminal_inputs.iter().any(|input| {
-            matches!(input,
-            Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..}
-                if connection.generation == generation)
-        })
+    fn terminal_inputs_of(&mut self, generation: ConnectionGeneration) -> bool {
+        self.terminal_inputs.holds(generation)
     }
 
     fn finish_close(
@@ -6867,6 +6924,7 @@ impl Runtime<'_> {
             });
         }
         if let Some(peer) = self.peers.remove(&generation) {
+            self.accepted.left(peer.listener);
             self.peer_deadlines.forget(generation, &peer, self.started);
             self.pending_peers.remove(&generation);
             self.auth.forget(generation);
@@ -6970,6 +7028,7 @@ impl Runtime<'_> {
             };
             if let Some(session) = peer.session
                 && let Some(input) = Self::closure_input(session, generation, opened_by, intent)
+                && !self.left_to_the_next_start(&input, peer.connect_expiry)
             {
                 closing.intent_queued = Self::intent_gates_successor(&input, peer.connect_expiry);
                 self.queue(input)?;
@@ -7005,7 +7064,7 @@ impl Runtime<'_> {
             self.seal_inputs(generation, &mut closing);
             self.closing_generations.insert(generation, closing);
             peer.io.close();
-            self.retiring.retire(peer.listener, peer.io);
+            self.retiring.push(peer.io);
             crate::events::lifecycle::connection_closed(
                 &self.events,
                 generation,
@@ -7020,16 +7079,30 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// Orderly process shutdown closes transports first, then gives exact
-    /// zero-session ends and already accepted commands a bounded final turn.
-    /// An unresolved command remains uncertain; startup has its durable policy.
-    fn shutdown_sessions(&mut self, budget: Duration) -> Result<(), Failure> {
+    /// Orderly process shutdown closes the transports first, then commits
+    /// the ends the next start could not find by itself and the commands
+    /// already accepted, for as long as it advances (`StopWait`). An
+    /// unresolved command remains uncertain; startup has its durable policy.
+    fn shutdown_sessions(&mut self, wait: &mut StopWait) -> Result<(), Failure> {
+        let closed = self.close_sessions(wait);
+        // Whatever ended the phase, ends may be left uncommitted.
+        if closed.is_err() {
+            wait.given_up();
+        }
+        closed
+    }
+
+    fn close_sessions(&mut self, wait: &mut StopWait) -> Result<(), Failure> {
         if self.owner.is_recovering() {
             return Ok(());
         }
-        let deadline = Instant::now()
-            .checked_add(budget)
-            .ok_or_else(|| Failure::plain("shutdown_deadline_overflow"))?;
+        wait.enter(StopPhase::Clients);
+        let mut fewest = Fewest::new();
+        self.stopping = true;
+        self.leave_waiting_ends();
+        // The next start publishes the Wills, armed and pending: a page
+        // already asked for is the last one read.
+        self.hold_wills();
         let mut generations: Vec<_> = self.peers.keys().copied().collect();
         generations.sort_unstable();
         // Before the first close, which may drain the inputs: every
@@ -7097,8 +7170,12 @@ impl Runtime<'_> {
                 && self.lifecycle_inflight.is_empty()
                 && self.inflight.is_empty()
                 && self.work_reads.is_empty()
+                && self.will_reads.is_none()
                 && self.frames.is_empty()
-                && self.timers.is_empty()
+                && self
+                    .timers
+                    .iter()
+                    .all(|(token, _)| self.owner.will_retry() == Some(token))
                 && self.owner.outbox().is_empty();
             if settled && !self.peers.is_empty() && !peers_reported {
                 peers_reported = true;
@@ -7155,7 +7232,11 @@ impl Runtime<'_> {
                         "session_shutdown_completed",
                         json!({
                             "details": {
-                                "persistent_sessions": self.sessions.len(),
+                                "persistent_sessions": self
+                                    .sessions
+                                    .values()
+                                    .filter(|held| held.expiry != SessionExpiry::OnDisconnect)
+                                    .count(),
                                 "owner_bindings": status.bindings,
                             },
                         }),
@@ -7163,7 +7244,19 @@ impl Runtime<'_> {
                     .map_err(event_failure)?;
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let left = self.left_at_stop();
+            if !wait.goes_on(fewest.steps(left), left[1]) {
+                // The store of this thread answers when it is asked.
+                if !self.writer.is_direct()
+                    && (barrier.is_some()
+                        || !self.inflight.is_empty()
+                        || !self.lifecycle_inflight.is_empty()
+                        || !self.work_reads.is_empty()
+                        || self.will_reads.is_some()
+                        || self.clock_checkpoint.is_some())
+                {
+                    wait.store_is_silent();
+                }
                 let mut fields = json!({
                     "details": {
                         "code": "pending_or_unknown",
@@ -7188,6 +7281,43 @@ impl Runtime<'_> {
             // receipts and closes meanwhile.
             crate::net::pause(Duration::from_millis(1));
         }
+    }
+
+    /// The clients' phase of a stop that waits `bound` for a step.
+    #[cfg(test)]
+    pub(crate) fn shutdown_within(&mut self, bound: Duration) -> Result<(), Failure> {
+        self.shutdown_sessions(&mut self.stop_wait(bound))
+    }
+
+    /// A stop that waits `bound` for a step, those of the writer included.
+    #[cfg(test)]
+    pub(crate) fn stop_wait(&self, bound: Duration) -> StopWait {
+        let mut stop = StopWait::for_test(&self.events, bound);
+        stop.follow(&self.writer);
+        stop
+    }
+
+    /// What the stop waits for from the clients: the connections still in
+    /// the table, then with them everything their closes left to do. One
+    /// thing becomes another on its way (a connection an end, an end a
+    /// command), so only the sum tells what is done.
+    fn left_at_stop(&self) -> [usize; 2] {
+        let peers = self.peers.len();
+        let work = self.sessions.unsettled()
+            + self.inputs.total()
+            + self.ack_inputs.len()
+            + self.deferred_inputs.len()
+            + self.closing_inputs.len()
+            + self.terminal_inputs.len()
+            + self.control_inputs.len()
+            + self.lifecycle.len()
+            + self.lifecycle_inflight.len()
+            + self.inflight.len()
+            + self.work_reads.len()
+            + usize::from(self.will_reads.is_some())
+            + usize::from(self.clock_checkpoint.is_some())
+            + self.frames.len();
+        [peers, peers + work]
     }
 
     /// Apply the adapter responsibility before any following network effect
@@ -7348,6 +7478,7 @@ impl Runtime<'_> {
                             })
                         }) && let Some(input) =
                             Self::closure_input(session, generation, Some(changed_by), intent)
+                            && !self.left_to_the_next_start(&input, expiry)
                         {
                             if let Some(closing) = self.closing_generations.get_mut(&generation) {
                                 closing.intent_queued =
@@ -8325,7 +8456,6 @@ impl Runtime<'_> {
                             #[cfg(test)]
                             self.check_outgoing_bindings();
                         }
-                        OutgoingPrune::Full => self.prune_outgoing_bindings(),
                     }
                     // A terminal result is consumed only after the exact input was
                     // applied. The timers whose deadline ended are dropped at the
@@ -8876,7 +9006,8 @@ impl Runtime<'_> {
                 && self.lifecycle.cohort_closed(&self.owner);
             self.owner
                 .set_lifecycle_barrier(self.route_admission_deferred() || will_connect || closed);
-            self.owner.set_will_read_first(will_connect);
+            self.owner
+                .set_will_read_first(will_connect || self.owner.retained_will_read_due());
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its
@@ -8983,7 +9114,7 @@ impl Runtime<'_> {
                         CommitFacts::RetainedQos0Stored { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
-                            if self.shards.is_some()
+                            if let Some(shards) = self.shards.as_mut()
                                 && self.session_ids.contains(session)
                                 && self.owner.subscribe_in_flight(*operation)
                             {
@@ -8994,6 +9125,12 @@ impl Runtime<'_> {
                                 // overtake it (MQTT-3.8.4-1). An
                                 // UNSUBACK consumes no notification.
                                 self.pending_suback_notify.insert(*session);
+                                // Its lease is taken back now: the SUBACK
+                                // may wait for a place, and a publication
+                                // claimed meanwhile would pass the
+                                // retained messages the shard has not
+                                // read.
+                                shards.mark_ineligible(*session);
                             }
                         }
                         CommitFacts::WillPublished { .. } => {
@@ -9015,7 +9152,7 @@ impl Runtime<'_> {
                     StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)) => {
                         facts.was_rejected_certain = true;
                         if has_outgoing_bindings {
-                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                         }
                         if self.owner.lifecycle_operation_is_live(*operation) {
                             self.lifecycle_answered_since_scan = true;
@@ -9030,7 +9167,7 @@ impl Runtime<'_> {
                     }
                     _ => {
                         if has_outgoing_bindings {
-                            facts.outgoing_binding_prune = OutgoingPrune::Full;
+                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                         }
                     }
                 }
@@ -9045,6 +9182,8 @@ impl Runtime<'_> {
             }
             Input::WillPage { next, .. } => {
                 facts.will_progress = next.is_some();
+                // The retained messages behind it go on if the Will is gone.
+                facts.wakes_business = self.owner.retained_will_first();
             }
             Input::MaintainReceipts => {
                 facts.may_change_timers = has_timers;
@@ -9119,7 +9258,7 @@ impl Runtime<'_> {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             Input::MessagesExpired { .. } => {
@@ -9129,7 +9268,7 @@ impl Runtime<'_> {
                 facts.unbounded_work = true;
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             Input::ConnectionSettings { .. } => {
@@ -9138,11 +9277,13 @@ impl Runtime<'_> {
                     facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
-            Input::Deadline { .. } => {
+            Input::Deadline { token, .. } => {
                 facts.may_raise_lifecycle = true;
+                // The packets that wait for the retained ones may go.
+                facts.returns_credit = self.owner.retained_kept_until(*token);
                 facts.may_change_timers = has_timers;
                 if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Full;
+                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
                 }
             }
             // Classified on the data plane (`classify_input`): never
@@ -9435,7 +9576,6 @@ impl Runtime<'_> {
             let code = match reason {
                 mqttiumd_core::owner::WillDeferredReason::Fanout => "fanout_capacity",
                 mqttiumd_core::owner::WillDeferredReason::ReceiptCapacity => "receipt_capacity",
-                mqttiumd_core::owner::WillDeferredReason::PayloadLimit => "payload_limit",
                 mqttiumd_core::owner::WillDeferredReason::StoreRefusal => "store_refusal",
             };
             self.events
@@ -9914,14 +10054,6 @@ impl Runtime<'_> {
             self.outgoing_bindings.remove(&key);
         }
     }
-    fn prune_outgoing_bindings(&mut self) {
-        let owner = &self.owner;
-        note_end_visited(self.outgoing_bindings.len());
-        self.outgoing_bindings
-            .retain(|(connection, packet_id), target| {
-                owner.outgoing_binding_is_live(*connection, *packet_id, *target)
-            });
-    }
     /// Queues the receipt maintenance owed once it is due
     /// (`maintenance_due`): under high-throughput traffic, receipts
     /// accumulate up to one full `MAX_COLLECTION_ROWS` sweep or one tick
@@ -10030,6 +10162,28 @@ impl Runtime<'_> {
             }
         }
         self.scratch_rebound = learned;
+    }
+
+    /// The binding of `frame`, sent as `effect` and of which no byte left,
+    /// goes.
+    fn unbind_unsent(&mut self, effect: EffectId, frame: &PendingFrame) {
+        if let Some(packet_id) = frame.packet_id.and_then(OutboundPacketId::new) {
+            let key = (frame.connection, packet_id);
+            if self
+                .outgoing_bindings
+                .get(&key)
+                .is_some_and(|bound| bound.frame == effect)
+            {
+                self.outgoing_bindings.remove(&key);
+            }
+        }
+        #[cfg(test)]
+        assert!(
+            self.outgoing_bindings
+                .values()
+                .all(|bound| bound.frame != effect),
+            "the binding of a frame is under its connection and identifier"
+        );
     }
 
     /// The outgoing bindings of `connection` go: those of the deliveries
@@ -11029,12 +11183,19 @@ impl Runtime<'_> {
     }
     /// Whether the read of the Will inventory is asked for without the
     /// discovery's throttle: a CONNECT waits for its Will and a lifecycle
-    /// answer was applied since the last read was asked. A read whose page
-    /// asked to be read again (a retained Will behind a retained QoS 0
-    /// command the owner holds) is asked again at the throttle, not at
-    /// every pass.
+    /// answer was applied since the last read was asked, or a retained Will
+    /// waited for a retained QoS 0 command that is done, the next ones
+    /// waiting for it. While that command is held, the Will is read again
+    /// at the throttle, not at every pass.
     fn will_read_prompt(&self) -> bool {
-        self.lifecycle_answered_since_scan && self.will_connect_waits()
+        (self.lifecycle_answered_since_scan && self.will_connect_waits())
+            || self.owner.retained_will_read_due()
+    }
+    /// Holds the Wills (`Owner::set_will_gated`): the retained messages that
+    /// waited for one are tried again.
+    fn hold_wills(&mut self) {
+        self.owner.set_will_gated(true);
+        self.retry_deferred();
     }
     /// Whether a CONNECT waits for its own Will, still stored: the store
     /// refuses its open until the Will is published, which needs a read of
@@ -11079,8 +11240,8 @@ impl Runtime<'_> {
         // (`will_discovery_owed`): an idle broker reads none.
         // While a CONNECT waits for its Will, the read is asked for as soon
         // as the owner would start it after a lifecycle answer that may
-        // have emptied the lifecycle (record 0069): not after the throttle
-        // (`will_read_prompt`).
+        // have emptied the lifecycle (record 0069): not after the throttle.
+        // Nor a retained Will whose turn has come (`will_read_prompt`).
         if (now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
             || self.will_read_prompt())
             && self.will_discovery_startable()
@@ -14589,8 +14750,7 @@ impl Runtime<'_> {
                             if pending.connection != connection {
                                 return Err(Failure::plain("frame_connection_mismatch"));
                             }
-                            self.outgoing_bindings
-                                .retain(|_, value| value.frame != effect);
+                            self.unbind_unsent(effect, &pending);
                             self.events
                                 .emit(
                                     "message_transmission_not_started",
@@ -15285,9 +15445,11 @@ enum OutgoingPrune {
     #[default]
     None,
     Key((ConnectionKey, OutboundPacketId)),
-    /// Those of the connections the step unbound.
+    /// Those of the connections the step unbound. No other binding ends
+    /// with a step that names no packet identifier: a claim whose frame
+    /// left the writer ends with its acknowledgement, its frame's result
+    /// or its connection only.
     Unbound,
-    Full,
 }
 /// What the step loop reads of the input it steps, classified once before
 /// the step: by `Runtime::classify_input` on the data plane (a packet, a
@@ -15369,7 +15531,7 @@ struct Sink<'a, 'b> {
     /// The work notifications that wait for an ordinary place
     /// (`Runtime::queue_work`): a CONNACK's, when the lane has none.
     pending_work: &'a mut Turns,
-    terminal_inputs: &'a mut Lane,
+    terminal_inputs: &'a mut Results,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
@@ -15756,6 +15918,7 @@ mod lane;
 // queue, the kept bits and the conditions only.
 #[allow(dead_code)]
 mod lifecycle_queue;
+mod listener_load;
 mod peer_deadlines;
 pub mod reload;
 mod retiring;
@@ -15765,18 +15928,21 @@ mod session_requests;
 mod sessions;
 mod sink;
 mod start;
+mod stop;
 pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 pub(crate) mod waiting_frames;
-use lane::{Closes, Lane, Ordered, Park, Releases};
+use lane::{Closes, Lane, Ordered, Park, Releases, Results};
+use listener_load::ListenerLoad;
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 use sessions::Sessions;
 pub use start::run;
-pub(crate) use start::{STARTUP_BOUND, WRITER_STOP_BUDGET_DEFAULT};
+pub(crate) use start::{STARTUP_BOUND, STOP_BOUND};
+pub(crate) use stop::{Fewest, StopPhase, StopWait};
 use turns::Turns;
 use waiting_frames::{FrameLink, waiting_frames};
 

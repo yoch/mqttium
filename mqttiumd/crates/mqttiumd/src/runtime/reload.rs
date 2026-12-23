@@ -447,7 +447,7 @@ impl Runtime<'_> {
             )?;
             self.close(*generation, "policy_reload")?;
         }
-        self.owner.set_will_gated(true);
+        self.hold_wills();
         let mut event = Event::new(
             generation,
             Some(parsed),
@@ -501,7 +501,7 @@ impl Runtime<'_> {
             .collect();
         let removed = Removed::from(removed);
         let sessions = self.revoked_sessions(&removed);
-        self.owner.set_will_gated(true);
+        self.hold_wills();
         let old_rules = rules.clone();
         self.reload.event = Some(Box::new(Event::new(
             self.reload.generation,
@@ -521,7 +521,7 @@ impl Runtime<'_> {
     #[cfg(test)]
     pub(super) fn reload_begin_rules(&mut self, rules: Arc<AclPolicy>) {
         let snapshots = snapshots(shared(Some(&rules)), self.auth.scopes().to_vec(), true);
-        self.owner.set_will_gated(true);
+        self.hold_wills();
         self.reload.event = Some(Box::new(Event::new(
             self.reload.generation.wrapping_add(1),
             None,
@@ -938,7 +938,7 @@ impl Runtime<'_> {
         if self.reload.event.is_some() {
             return Ok(());
         }
-        self.owner.set_will_gated(false);
+        self.owner.set_will_gated(self.stopping);
         self.continue_will_discovery()?;
         for (generation, connect) in held {
             if !self
@@ -1362,6 +1362,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     named |= check(s.max_keepalive != t.max_keepalive, "max_keepalive");
     named |= check(s.log_timestamp != t.log_timestamp, "log_timestamp");
+    named |= check(
+        s.stored_messages_limit != t.stored_messages_limit,
+        "mqttiumd_stored_messages_limit",
+    );
     for native in crate::settings::NATIVE {
         named |= check((native.get)(s) != (native.get)(t), native.directive);
     }

@@ -1035,6 +1035,17 @@ impl Owner {
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
+    /// Whether `token` ends the delay of a fenced retained command. It then
+    /// goes again or, its session ended, is dropped: the packets that wait
+    /// for it may have no other answer to wake them.
+    #[must_use]
+    pub fn retained_kept_until(&self, token: DeadlineToken) -> bool {
+        self.pubsub.retained.as_ref().is_some_and(|flight| {
+            flight.in_flight.phase == CommandPhase::RejectedCertain
+                && flight.in_flight.deadline() == Some(token)
+        })
+    }
+
     fn qos0_continuation(&self, draft: &mut Draft) -> Result<ContinuationId, Stop> {
         let continuation = draw(
             &mut draft.counters.continuation,
@@ -1079,7 +1090,7 @@ impl Owner {
         if ingress_order <= self.pubsub.connections.as_slice()[connection].last_qos0_ingress {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
-        if self.pubsub.retained.is_some() {
+        if self.pubsub.retained.is_some() || self.retained_will_first() {
             return Err(blocked());
         }
         let limits = self.limits.ok_or(IMPOSSIBLE)?;
@@ -2548,10 +2559,9 @@ impl Owner {
             return Err(IMPOSSIBLE);
         }
         if let Some(limits) = self.limits
-            && changes
-                .as_slice()
-                .iter()
-                .any(|c| c.topic.len() as u64 > u64::from(limits.max_topic_bytes))
+            && changes.as_slice().iter().any(|c| {
+                c.granted.is_some() && c.topic.len() as u64 > u64::from(limits.max_topic_bytes)
+            })
         {
             return Err(IMPOSSIBLE);
         }
@@ -2767,7 +2777,7 @@ impl Owner {
             && matches!(d.phase, Phase::AwaitPuback)
             && d.ready_to_send(generation, room)
         {
-            match self.plan_delivery_emit(d, draft)? {
+            match self.plan_delivery_emit(d, true, draft)? {
                 Emission::Frame(effect, connection) => {
                     return Ok(changed(Change::Emit {
                         slot,
@@ -2933,12 +2943,9 @@ impl Owner {
             .ok_or(IMPOSSIBLE)?;
         let mut total = self.pubsub.loaded_bytes();
         let mut added = 0usize;
-        let limits = self.limits.ok_or(IMPOSSIBLE)?;
         for (position, item) in items.iter().enumerate() {
             if item.target != session
                 || item.target_revision != target.revision
-                || item.topic.len() as u64 > u64::from(limits.max_topic_bytes)
-                || item.payload.len() as u64 > limits.max_payload_bytes.get()
                 || (item.cause == DeliveryCause::RetainedReplay && !item.retain)
                 || self.check_message_expiry(item.expiry).is_err()
                 || item
@@ -3147,9 +3154,13 @@ impl Owner {
     /// Every gate that holds a delivery stands ahead of the size test, so a
     /// delivery is found too large exactly where its PUBLISH would have been
     /// emitted, in delivery order and on the connection of that moment.
+    ///
+    /// `listed`: whether `delivery` is a row of the table already. It is not
+    /// when a shard plans a committed claim before it inserts it.
     pub(super) fn plan_delivery_emit(
         &self,
         delivery: &Delivery,
+        listed: bool,
         draft: &mut Draft,
     ) -> Result<Emission, Stop> {
         if !delivery.expiry_allows_send(self.message_now) {
@@ -3193,7 +3204,8 @@ impl Owner {
         {
             let sent = sd.sent_on(generation, self.pubsub.deliveries.slab());
             let busy = usize::from(sd.busy);
-            let self_uncounted = !Deliveries::is_busy_delivery(delivery)
+            let self_uncounted = listed
+                && !Deliveries::is_busy_delivery(delivery)
                 && Deliveries::sent_gen(delivery) != Some((delivery.target, generation));
             let only_self_waiting = self_uncounted && sent + busy + 1 == sd.all.len();
             if !only_self_waiting {
@@ -3509,7 +3521,7 @@ impl Owner {
                     // A delivery found too large is not decided here: it
                     // keeps its claim and its window, and the work turn
                     // that follows this commit submits its discard.
-                    let emission = match self.plan_delivery_emit(d, draft)? {
+                    let emission = match self.plan_delivery_emit(d, true, draft)? {
                         Emission::Frame(effect, connection) => Some((effect, connection)),
                         Emission::Held | Emission::TooLarge => None,
                     };
@@ -4255,7 +4267,7 @@ impl Owner {
                 )));
             }
             let emission = if draft.effects.count + 1 < super::MAX_TRANSITION_EFFECTS {
-                match self.plan_delivery_emit(d, draft)? {
+                match self.plan_delivery_emit(d, true, draft)? {
                     Emission::Frame(effect, connection) => Some((effect, connection)),
                     Emission::Held | Emission::TooLarge => None,
                 }
@@ -4277,7 +4289,7 @@ impl Owner {
                 continue;
             }
             let emission = if draft.effects.count + 1 < super::MAX_TRANSITION_EFFECTS {
-                match self.plan_delivery_emit(d, draft)? {
+                match self.plan_delivery_emit(d, true, draft)? {
                     Emission::Frame(effect, connection) => Some((effect, connection)),
                     Emission::Held | Emission::TooLarge => None,
                 }

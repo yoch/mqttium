@@ -51,13 +51,15 @@ use mqttiumd_contract::receipts::{
     ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::retained::MAX_REPLAYS;
+use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore, Limits,
     MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, SessionClockAnchor, SessionClockReading, UnknownCause, WillPage, WorkPage,
+    Resolved, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS, STORED_TOPIC_BYTES,
+    SessionClockAnchor, SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
-    GroupRefused, OpenError, PreparedImage, Settings, SqliteStore, StoragePolicy, WriterLease,
+    GroupRefused, OpenError, PreparedImage, StoragePolicy, StoredState, WriterLease,
     acquire_writer_lock, prepare_state_image_in, remove_state_sidecars, sync_parent_dir,
 };
 
@@ -170,6 +172,10 @@ pub enum StorePoint {
     /// is ignored: the point exists for a change of the directory
     /// meanwhile.
     FreshLogRenamed,
+    /// An open that writes a whole state, that of a new store or the one under
+    /// other limits, renamed its image over `<path>`, before the directory
+    /// sync and the log that starts there. An error: the open stops.
+    StateRenamed,
     /// The bytes of a frame are written and synced. An error: the sync is
     /// reported failed, and the bytes stay in the file.
     FrameSynced,
@@ -876,6 +882,9 @@ fn save_state_in(
         return Err(error);
     }
     rename_pinned(points, &image, path)?;
+    points
+        .pass(StorePoint::StateRenamed)
+        .map_err(OpenError::WriterLock)?;
     sync_parent_dir(path)
 }
 
@@ -1210,10 +1219,36 @@ enum Checkpoint {
         /// The worker's result, sent before its thread ends; disconnected
         /// without a result if it panicked. The writer reads the result
         /// here and never joins the thread on the request path.
-        done: std::sync::mpsc::Receiver<ImageResult>,
+        done: ImageDone,
     },
     /// `<path>` names the checkpoint at `R1`.
     Installed,
+}
+
+/// The end of the worker's image, and what the image completed so far.
+struct ImageDone {
+    result: std::sync::mpsc::Receiver<ImageResult>,
+    steps: Progress,
+}
+
+impl ImageDone {
+    /// The worker's result, however long its image takes. Whoever watches
+    /// this thread (the end of the broker) sees the image advance.
+    fn wait(&self) -> Result<ImageResult, std::sync::mpsc::RecvError> {
+        use std::sync::mpsc::{RecvError, RecvTimeoutError};
+        let mut steps = self.steps.steps();
+        loop {
+            match self.result.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return Ok(result),
+                Err(RecvTimeoutError::Disconnected) => return Err(RecvError),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.steps.steps() != steps {
+                steps = self.steps.steps();
+                let _ = mqttiumd_store_api::progress::advance();
+            }
+        }
+    }
 }
 
 /// The repair of a log whose name no longer refers to the file appended to:
@@ -1225,8 +1260,8 @@ enum Repair {
     Log,
 }
 
-/// A started image worker, and the channel its end disconnects.
-type ImageWorker = (JoinHandle<()>, std::sync::mpsc::Receiver<ImageResult>);
+/// A started image worker, and what its end is known by.
+type ImageWorker = (JoinHandle<()>, ImageDone);
 
 /// What the worker publishes once its image is written, or failed.
 type ImageResult = Result<PreparedImage, OpenError>;
@@ -1294,7 +1329,6 @@ pub struct LogStore {
     cut_pending: bool,
     checkpoint_bytes: u64,
     policy: Option<StoragePolicy>,
-    sqlite_settings: Option<Settings>,
     /// Shared with the checkpoint worker, which holds it until it exits.
     lease: Arc<WriterLease>,
     durability: Durability,
@@ -1399,14 +1433,14 @@ impl LogStore {
     pub fn open_or_create(
         path: &Path,
         incarnation: StoreIncarnation,
-        limits: Limits,
+        run: impl Into<RunLimits>,
         policy: Option<StoragePolicy>,
         require_existing: bool,
     ) -> Result<Self, OpenError> {
         Self::open_with_points(
             path,
             incarnation,
-            limits,
+            run.into(),
             policy,
             require_existing,
             Points::default(),
@@ -1419,7 +1453,7 @@ impl LogStore {
     pub fn open_or_create_with_store_hook(
         path: &Path,
         incarnation: StoreIncarnation,
-        limits: Limits,
+        run: impl Into<RunLimits>,
         policy: Option<StoragePolicy>,
         require_existing: bool,
         hook: StoreHook,
@@ -1427,7 +1461,7 @@ impl LogStore {
         Self::open_with_points(
             path,
             incarnation,
-            limits,
+            run.into(),
             policy,
             require_existing,
             Points { hook: Some(hook) },
@@ -1443,7 +1477,7 @@ impl LogStore {
     fn open_with_points(
         path: &Path,
         incarnation: StoreIncarnation,
-        limits: Limits,
+        run: RunLimits,
         policy: Option<StoragePolicy>,
         require_existing: bool,
         mut points: Points,
@@ -1481,7 +1515,7 @@ impl LogStore {
                 let temp_dir = own_temp_dir(&mut points, path)?;
                 remove_leftover_temps(&temp_dir);
                 let left_beside = images_left_beside(path);
-                let store = VolatileStore::create(incarnation, limits);
+                let store = VolatileStore::create(incarnation, run.limits);
                 let initial_state = store.snapshot().map_err(OpenError::Read)?;
                 save_state_in(
                     &mut points,
@@ -1505,7 +1539,6 @@ impl LogStore {
                     cut_pending: false,
                     checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
                     policy,
-                    sqlite_settings: None,
                     lease: Arc::new(lease),
                     durability: Durability::Available,
                     compact_at: DEFAULT_CHECKPOINT_BYTES,
@@ -1550,151 +1583,42 @@ impl LogStore {
             }
         }
 
-        let sqlite = match policy.as_ref() {
-            Some(p) => SqliteStore::open_secured(path, p)?,
-            None => SqliteStore::open(path)?,
-        };
-        if sqlite.limits().map_err(OpenError::Read)? != limits {
-            return Err(OpenError::LimitsMismatch);
-        }
-        let (state, settings, lease) = sqlite.into_state_and_lease()?;
+        // Everything is read, and held against the limits of this run,
+        // before anything is written: a refusal changes nothing of the store.
+        let (state, checkpoint) = StoredState::read(path, policy.as_ref())?;
         let checkpoint_rev = state.revision;
-        let checkpoint_incarnation = state.ledger.incarnation();
+        let incarnation = state.ledger.incarnation();
         let mut store = VolatileStore::reopen(state);
+        let paths = LogPaths {
+            path,
+            wal_path: &wal_path,
+            next_path: &next_path,
+        };
+        let read = read_log(&paths, &mut store, checkpoint_rev, incarnation)?;
+        store.check(&run)?;
+        // The first write: what a killed `durable` run left in the write-ahead
+        // log of its file goes into the file, before that name is removed.
+        let lease = checkpoint.into_lease()?;
         // Under the lease, before recovery or a rotation writes any.
         let temp_dir = own_temp_dir(&mut points, path)?;
         remove_leftover_temps(&temp_dir);
         let left_beside = images_left_beside(path);
-
-        // The whole file set is checked before a missing log is created or
-        // a stale one replaced: a rotation in progress is completed first.
-        let recovered = recover_rotation(
-            RecoveryPaths {
-                path,
-                temp_dir: &temp_dir,
-                wal_path: &wal_path,
-                next_path: &next_path,
-            },
-            &mut store,
-            checkpoint_rev,
-            checkpoint_incarnation,
-            policy.as_ref(),
-            &lease,
-            &mut points,
-        )?;
-
-        let wal_exists = recovered.is_some()
-            || match std::fs::symlink_metadata(&wal_path) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                        return Err(OpenError::Corrupt);
-                    }
-                    true
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                Err(err) => return Err(OpenError::WriterLock(err)),
-            };
-
-        let mut wal_base_rev = checkpoint_rev;
-        let (wal, footer_key, wal_len, wal_alloc_len) = if let Some(segment) = recovered {
-            wal_base_rev = segment.base_revision;
-            (segment.file, segment.key, segment.len, segment.alloc_len)
-        } else if !wal_exists {
-            let (wal, key) = write_fresh_wal_atomic(
-                &mut points,
-                &temp_dir,
-                &wal_path,
-                checkpoint_incarnation,
-                checkpoint_rev,
-            )?;
-            (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
-        } else {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&wal_path)
-                .map_err(OpenError::WriterLock)?;
-            let file_len = file.metadata().map_err(OpenError::WriterLock)?.len();
-            if file_len < WAL_HEADER_V1_LEN {
-                return Err(OpenError::Corrupt);
-            }
-            let mut raw_header = [0u8; WAL_HEADER_V1_LEN as usize];
-            file.read_exact(&mut raw_header)
-                .map_err(OpenError::WriterLock)?;
-            // A sealed segment alone: a rotation stopped before its
-            // successor was named. It is the log, as any other.
-            let (wal_version, _sealed, wal_incarnation, base_rev) =
-                decode_header_of(&mut file, file_len, &raw_header)?;
-            // A v2 header is checked whole before anything else is read or
-            // cut: a damaged secret would make every genuine footer fail.
-            let key = if wal_version == WAL_VERSION {
-                if file_len < WAL_HEADER_LEN {
-                    return Err(OpenError::Corrupt);
-                }
-                let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
-                file.read_exact(&mut rest).map_err(OpenError::WriterLock)?;
-                Some(decode_wal_header_v2(&raw_header, &rest)?)
-            } else {
-                None
-            };
-            if wal_incarnation != checkpoint_incarnation {
-                return Err(OpenError::Corrupt);
-            }
-            if base_rev > checkpoint_rev {
-                return Err(OpenError::Corrupt);
-            }
-            if base_rev < checkpoint_rev {
-                // Crash occurred after atomic checkpoint rename and before WAL rotation
-                // (including upgrading past a stale v1 WAL behind the checkpoint).
-                // The checkpoint's name may be one whose directory sync
-                // failed: until it is durable, this log is the only durable
-                // copy of the writes since the checkpoint before, and a
-                // power loss after its replacement could restore that one.
-                drop(file);
-                points.sync(StorePoint::DirectorySync, || sync_parent_dir(path))?;
-                let (wal, key) = write_fresh_wal_atomic(
-                    &mut points,
+        let (segment, wal_base_rev) = match read {
+            // A rotation in progress is completed first.
+            LogRead::Rotation(rotation) => {
+                let base = rotation.next.base_revision;
+                let segment = complete_rotation(
+                    &paths,
+                    rotation,
                     &temp_dir,
-                    &wal_path,
-                    checkpoint_incarnation,
-                    checkpoint_rev,
-                )?;
-                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
-            } else if wal_version == WAL_VERSION_V1 {
-                // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
-                // past the 24-byte header) upgrades cleanly to a fresh v2 WAL;
-                // an uncompacted v1 WAL still holding frames fails closed.
-                if !remaining_is_all_zero(&mut file, WAL_HEADER_V1_LEN, file_len)? {
-                    return Err(OpenError::Corrupt);
-                }
-                drop(file);
-                let (wal, key) = write_fresh_wal_atomic(
+                    policy.as_ref(),
+                    &lease,
                     &mut points,
-                    &temp_dir,
-                    &wal_path,
-                    checkpoint_incarnation,
-                    checkpoint_rev,
                 )?;
-                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
-            } else {
-                let key = key.ok_or(OpenError::Corrupt)?;
-                let (valid_len, clean_tail) = replay_wal(&mut file, file_len, &mut store, &key)?;
-                let cut = !clean_tail && valid_len < file_len;
-                if cut {
-                    file.set_len(valid_len).map_err(OpenError::WriterLock)?;
-                }
-                // A replayed frame may be in the page cache only (its writer
-                // stopped before its sync): the log is synced before any
-                // recovered outcome is exposed, or a power loss could erase
-                // an outcome the store confirmed.
-                points.sync(StorePoint::LogSync, || {
-                    if cut {
-                        file.sync_all()
-                    } else {
-                        file.sync_data()
-                    }
-                    .map_err(OpenError::WriterLock)
-                })?;
+                (segment, base)
+            }
+            LogRead::Log(log) => {
+                let segment = log.kept(&mut points)?;
                 // The names of the log and of the checkpoint may be ones
                 // whose directory sync failed before a restart: a writer
                 // that did not sync the log's name at open could have
@@ -1707,12 +1631,41 @@ impl LogStore {
                 // this log. Every kept log is opened only once the directory
                 // is synced, frames or none.
                 points.sync(StorePoint::DirectorySync, || sync_parent_dir(&wal_path))?;
-                let alloc_len = if cut { valid_len } else { file_len };
-                (file, key, valid_len, alloc_len)
+                (segment, checkpoint_rev)
+            }
+            LogRead::Replaced { stale } => {
+                if stale {
+                    // The checkpoint's name may be one whose directory sync
+                    // failed: until it is durable, this log is the only
+                    // durable copy of the writes since the checkpoint before,
+                    // and a power loss after its replacement could restore
+                    // that one.
+                    points.sync(StorePoint::DirectorySync, || sync_parent_dir(path))?;
+                }
+                let (file, key) = write_fresh_wal_atomic(
+                    &mut points,
+                    &temp_dir,
+                    &wal_path,
+                    incarnation,
+                    checkpoint_rev,
+                )?;
+                let segment = Segment {
+                    file,
+                    key,
+                    len: WAL_HEADER_LEN,
+                    alloc_len: WAL_HEADER_LEN,
+                };
+                (segment, checkpoint_rev)
             }
         };
+        let Segment {
+            file: wal,
+            key: footer_key,
+            len: wal_len,
+            alloc_len: wal_alloc_len,
+        } = segment;
 
-        Ok(Self {
+        let mut opened = Self {
             store,
             path: path.to_path_buf(),
             temp_dir,
@@ -1724,7 +1677,6 @@ impl LogStore {
             cut_pending: false,
             checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
             policy,
-            sqlite_settings: Some(settings),
             lease: Arc::new(lease),
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
@@ -1765,7 +1717,39 @@ impl LogStore {
             #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),
-        })
+        };
+        opened.adopt(&run)?;
+        Ok(opened)
+    }
+
+    /// Puts the store under the limits of this run. A replay decides the
+    /// commands of a log again, under the limits of the checkpoint the log
+    /// follows: other limits start from a checkpoint of their own, at the next
+    /// revision, which makes the log before it a stale one.
+    fn adopt(&mut self, run: &RunLimits) -> Result<(), OpenError> {
+        if !self.store.adopt(run)? {
+            return Ok(());
+        }
+        let state = self.store.snapshot().map_err(OpenError::Read)?;
+        save_state_in(
+            &mut self.points,
+            &self.temp_dir,
+            &self.path,
+            &state,
+            self.policy.as_ref(),
+            &self.lease,
+        )?;
+        (self.wal, self.footer_key) = write_fresh_wal_atomic(
+            &mut self.points,
+            &self.temp_dir,
+            &self.wal_path,
+            state.ledger.incarnation(),
+            state.revision,
+        )?;
+        self.wal_len = WAL_HEADER_LEN;
+        self.wal_alloc_len = WAL_HEADER_LEN;
+        self.wal_base_rev = state.revision;
+        Ok(())
     }
 
     /// Observes the write stages of frames appended while the hook is installed.
@@ -2000,12 +1984,6 @@ impl LogStore {
     pub fn wal_len(&self) -> u64 {
         self.wal_len
             .saturating_add(self.rotation.as_ref().map_or(0, |r| r.sealed_len))
-    }
-
-    /// SQLite settings from initial checkpoint load, if loaded from an existing file.
-    #[must_use]
-    pub fn sqlite_settings(&self) -> Option<&Settings> {
-        self.sqlite_settings.as_ref()
     }
 
     /// Sets whether the medium accepts durable writes (used by conformance and
@@ -2333,16 +2311,22 @@ impl LogStore {
         // The result is sent before the thread ends; a panic drops the
         // sender (declared first, dropped last) with no result.
         let (result, done) = std::sync::mpsc::channel::<ImageResult>();
+        let steps = Progress::default();
+        let done = ImageDone {
+            result: done,
+            steps: steps.clone(),
+        };
         std::thread::Builder::new()
             .name("mqttiumd-log-checkpoint".to_owned())
             .spawn(move || {
                 let result = result;
-                #[cfg(feature = "log-write-points")]
-                if let Some(gate) = gate {
-                    gate();
-                }
-                let image =
-                    prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease);
+                let image = steps.watch(|| {
+                    #[cfg(feature = "log-write-points")]
+                    if let Some(gate) = gate {
+                        gate();
+                    }
+                    prepare_state_image_in(&temp_dir, &path, &state, policy.as_ref(), &lease)
+                });
                 // The share of the lease ends with the image: the thread's
                 // teardown holds nothing of the store.
                 drop(lease);
@@ -2454,7 +2438,7 @@ impl LogStore {
                     // be tearing down after its result was sent.
                     use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
                     let published = match mode {
-                        Advance::Background => match done.try_recv() {
+                        Advance::Background => match done.result.try_recv() {
                             Ok(result) => Some(Ok(result)),
                             Err(TryRecvError::Empty) => None,
                             Err(TryRecvError::Disconnected) => Some(Err(())),
@@ -2465,13 +2449,13 @@ impl LogStore {
                             {
                                 self.cap_wait_asked = Some(wait);
                             }
-                            match done.recv_timeout(wait) {
+                            match done.result.recv_timeout(wait) {
                                 Ok(result) => Some(Ok(result)),
                                 Err(RecvTimeoutError::Timeout) => None,
                                 Err(RecvTimeoutError::Disconnected) => Some(Err(())),
                             }
                         }
-                        Advance::Join => Some(done.recv().map_err(|_| ())),
+                        Advance::Join => Some(done.wait().map_err(|_| ())),
                     };
                     let Some(published) = published else {
                         return Ok(false);
@@ -2687,7 +2671,7 @@ impl LogStore {
         else {
             unreachable!("matched above");
         };
-        match done.recv() {
+        match done.wait() {
             Ok(Ok(image)) => {
                 let _ = remove_file(&image.path);
             }
@@ -3760,50 +3744,182 @@ fn encode_admin_record(buf: &mut Vec<u8>, command: &AdminCommand) {
     }
 }
 
-/// The three names recovery reads.
-struct RecoveryPaths<'a> {
+/// The names of a store.
+struct LogPaths<'a> {
     path: &'a Path,
-    temp_dir: &'a Path,
     wal_path: &'a Path,
     next_path: &'a Path,
 }
 
-/// The segment a completed rotation left as the log, replayed.
-struct RecoveredSegment {
+/// A segment open for writing: the log of the store.
+struct Segment {
     file: File,
     key: FooterKey,
-    base_revision: u64,
     len: u64,
     alloc_len: u64,
 }
 
-/// Completes, under the writer lease, a rotation the store left: `.mlog`
+/// A segment replayed, and nothing of it written yet.
+struct ReadSegment {
+    file: File,
+    key: FooterKey,
+    base_revision: u64,
+    valid_len: u64,
+    file_len: u64,
+    /// A torn frame follows the last whole one.
+    torn: bool,
+}
+
+impl ReadSegment {
+    /// Cuts the torn frame and syncs the rest. A replayed frame may be in the
+    /// page cache only (its writer stopped before its sync): the log is
+    /// synced before any recovered outcome is exposed, or a power loss could
+    /// erase an outcome the store confirmed.
+    fn kept(self, points: &mut Points) -> Result<Segment, OpenError> {
+        if self.torn {
+            self.file
+                .set_len(self.valid_len)
+                .map_err(OpenError::WriterLock)?;
+        }
+        points.sync(StorePoint::LogSync, || {
+            if self.torn {
+                self.file.sync_all()
+            } else {
+                self.file.sync_data()
+            }
+            .map_err(OpenError::WriterLock)
+        })?;
+        Ok(Segment {
+            file: self.file,
+            key: self.key,
+            len: self.valid_len,
+            alloc_len: if self.torn {
+                self.valid_len
+            } else {
+                self.file_len
+            },
+        })
+    }
+}
+
+/// A rotation the store left, read: `.mlog.next`, and the state it starts
+/// from when the checkpoint is not there yet.
+struct ReadRotation {
+    next: ReadSegment,
+    /// The segment handed over is the descriptor replayed: `.mlog.next` must
+    /// name this file before the promotion's rename, and `.mlog` after it.
+    next_id: Option<FileId>,
+    state_at_next: Option<Box<DurableState>>,
+}
+
+/// What the logs of a store say after its checkpoint.
+enum LogRead {
+    Rotation(ReadRotation),
+    Log(ReadSegment),
+    /// No log, one behind the checkpoint (`stale`), or an empty one of the
+    /// version before: a fresh one takes its place.
+    Replaced {
+        stale: bool,
+    },
+}
+
+/// Replays, under the writer lease, what follows the checkpoint whose state
+/// `store` holds. The whole file set is checked, and nothing is written.
+fn read_log(
+    paths: &LogPaths<'_>,
+    store: &mut VolatileStore,
+    checkpoint_rev: u64,
+    incarnation: StoreIncarnation,
+) -> Result<LogRead, OpenError> {
+    if let Some(rotation) = read_rotation(paths, store, checkpoint_rev, incarnation)? {
+        return Ok(LogRead::Rotation(rotation));
+    }
+    match std::fs::symlink_metadata(paths.wal_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(OpenError::Corrupt);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LogRead::Replaced { stale: false });
+        }
+        Err(err) => return Err(OpenError::WriterLock(err)),
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(paths.wal_path)
+        .map_err(OpenError::WriterLock)?;
+    let file_len = file.metadata().map_err(OpenError::WriterLock)?.len();
+    if file_len < WAL_HEADER_V1_LEN {
+        return Err(OpenError::Corrupt);
+    }
+    let mut raw_header = [0u8; WAL_HEADER_V1_LEN as usize];
+    file.read_exact(&mut raw_header)
+        .map_err(OpenError::WriterLock)?;
+    // A sealed segment alone: a rotation stopped before its
+    // successor was named. It is the log, as any other.
+    let (wal_version, _sealed, wal_incarnation, base_revision) =
+        decode_header_of(&mut file, file_len, &raw_header)?;
+    // A v2 header is checked whole before anything else is read or
+    // cut: a damaged secret would make every genuine footer fail.
+    let key = if wal_version == WAL_VERSION {
+        if file_len < WAL_HEADER_LEN {
+            return Err(OpenError::Corrupt);
+        }
+        let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
+        file.read_exact(&mut rest).map_err(OpenError::WriterLock)?;
+        Some(decode_wal_header_v2(&raw_header, &rest)?)
+    } else {
+        None
+    };
+    if wal_incarnation != incarnation || base_revision > checkpoint_rev {
+        return Err(OpenError::Corrupt);
+    }
+    if base_revision < checkpoint_rev {
+        // Crash occurred after atomic checkpoint rename and before WAL rotation
+        // (including upgrading past a stale v1 WAL behind the checkpoint).
+        return Ok(LogRead::Replaced { stale: true });
+    }
+    if wal_version == WAL_VERSION_V1 {
+        // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
+        // past the 24-byte header) upgrades cleanly to a fresh v2 WAL;
+        // an uncompacted v1 WAL still holding frames fails closed.
+        if !remaining_is_all_zero(&mut file, WAL_HEADER_V1_LEN, file_len)? {
+            return Err(OpenError::Corrupt);
+        }
+        return Ok(LogRead::Replaced { stale: false });
+    }
+    let key = key.ok_or(OpenError::Corrupt)?;
+    let (valid_len, clean_tail) = replay_wal(&mut file, file_len, store, &key)?;
+    Ok(LogRead::Log(ReadSegment {
+        file,
+        key,
+        base_revision,
+        valid_len,
+        file_len,
+        torn: !clean_tail && valid_len < file_len,
+    }))
+}
+
+/// Reads, under the writer lease, a rotation the store left: `.mlog`
 /// sealed at `R0`, `.mlog.next` based at `R1 > R0`, the checkpoint `C` at
 /// `<path>`. `store` holds the state of the checkpoint.
 ///
 /// - `C == R0`: `.mlog` is replayed and must reach `R1` exactly (a torn
-///   tail is cut only if the complete prefix gets there); the state at
-///   `R1` is checkpointed, then the case below.
-/// - `C == R1`: the body of `.mlog` is superseded. The directory is synced
-///   (reading `R1` does not prove its rename durable), `.mlog.next` is
-///   replayed with the rules of any log, renamed over `.mlog`, and the
-///   directory synced again.
+///   tail is cut only if the complete prefix gets there).
+/// - `C == R1`: the body of `.mlog` is superseded.
 ///
-/// `.mlog.next` is replayed before any name changes: interior damage in
-/// either segment fails closed with both kept. Any other set (no or an
+/// `.mlog.next` is replayed too, with the rules of any log: interior damage
+/// in either segment fails closed with both kept. Any other set (no or an
 /// unsealed `.mlog`, a sealed `.mlog.next`, another incarnation, `R1 <= R0`,
 /// `C` outside `{R0, R1}`, a name that is not a regular file) is refused as
-/// `Corrupt` and nothing is touched. A crash at any step leaves a set this
-/// function accepts again. `None` when there is no `.mlog.next`.
-fn recover_rotation(
-    paths: RecoveryPaths<'_>,
+/// `Corrupt`. `None` when there is no `.mlog.next`.
+fn read_rotation(
+    paths: &LogPaths<'_>,
     store: &mut VolatileStore,
     checkpoint_rev: u64,
     incarnation: StoreIncarnation,
-    policy: Option<&StoragePolicy>,
-    lease: &WriterLease,
-    points: &mut Points,
-) -> Result<Option<RecoveredSegment>, OpenError> {
+) -> Result<Option<ReadRotation>, OpenError> {
     match named(paths.next_path).map_err(OpenError::WriterLock)? {
         Named::Missing => return Ok(None),
         Named::File(_) => {}
@@ -3825,10 +3941,6 @@ fn recover_rotation(
         .map_err(OpenError::WriterLock)?;
     let next_meta = next.metadata().map_err(OpenError::WriterLock)?;
     let next_len = next_meta.len();
-    // The segment handed over is the descriptor replayed and synced here:
-    // `.mlog.next` must name its file before the promotion's rename, and
-    // `.mlog` after it.
-    let next_id = file_id(&next_meta);
     let new = read_v2_header(&mut next, next_len)?;
     if !old.sealed
         || new.sealed
@@ -3846,33 +3958,46 @@ fn recover_rotation(
         if store.revision != new.base_revision {
             return Err(OpenError::Corrupt);
         }
-        Some(store.snapshot().map_err(OpenError::Read)?)
+        Some(Box::new(store.snapshot().map_err(OpenError::Read)?))
     } else if checkpoint_rev == new.base_revision {
         None
     } else {
         return Err(OpenError::Corrupt);
     };
-    drop(sealed);
     next.seek(SeekFrom::Start(WAL_HEADER_LEN))
         .map_err(OpenError::WriterLock)?;
     let (valid_len, clean_tail) = replay_wal(&mut next, next_len, store, &new.key)?;
-    // A replayed frame of `.mlog.next` may be in the page cache only (its
-    // writer stopped before its sync): the segment is cut to its valid end
-    // and synced before any name changes and before any recovered outcome
-    // is exposed.
-    let cut = !clean_tail && valid_len < next_len;
-    if cut {
-        next.set_len(valid_len).map_err(OpenError::WriterLock)?;
-    }
-    points.sync(StorePoint::LogSync, || {
-        if cut {
-            next.sync_all()
-        } else {
-            next.sync_data()
-        }
-        .map_err(OpenError::WriterLock)
-    })?;
-    match state_at_next {
+    Ok(Some(ReadRotation {
+        next: ReadSegment {
+            file: next,
+            key: new.key,
+            base_revision: new.base_revision,
+            valid_len,
+            file_len: next_len,
+            torn: !clean_tail && valid_len < next_len,
+        },
+        next_id: file_id(&next_meta),
+        state_at_next,
+    }))
+}
+
+/// Completes a rotation [`read_rotation`] read. The state at `R1` is
+/// checkpointed if it was not; the directory is synced (reading `R1` does not
+/// prove its rename durable), `.mlog.next` is renamed over `.mlog`, and the
+/// directory synced again. A crash at any step leaves a set `read_rotation`
+/// accepts again.
+fn complete_rotation(
+    paths: &LogPaths<'_>,
+    rotation: ReadRotation,
+    temp_dir: &Path,
+    policy: Option<&StoragePolicy>,
+    lease: &WriterLease,
+    points: &mut Points,
+) -> Result<Segment, OpenError> {
+    let next_id = rotation.next_id;
+    // Cut to its valid end and synced before any name changes.
+    let segment = rotation.next.kept(points)?;
+    match rotation.state_at_next {
         Some(state) => {
             points
                 .pass(StorePoint::RecoveryCheckpointing)
@@ -3883,7 +4008,7 @@ fn recover_rotation(
             // An image that cannot be written (no space, a read-only
             // medium) refuses the open: the error names the file that
             // failed (`prepare_state_image_in`).
-            let image = prepare_state_image_in(paths.temp_dir, paths.path, &state, policy, lease)?;
+            let image = prepare_state_image_in(temp_dir, paths.path, &state, policy, lease)?;
             let installed = points
                 .pass(StorePoint::RecoveryImageWritten)
                 .map_err(OpenError::WriterLock)
@@ -3922,14 +4047,7 @@ fn recover_rotation(
         return Err(segment_replaced());
     }
     sync_parent_dir(paths.wal_path)?;
-    let alloc_len = if cut { valid_len } else { next_len };
-    Ok(Some(RecoveredSegment {
-        file: next,
-        key: new.key,
-        base_revision: new.base_revision,
-        len: valid_len,
-        alloc_len,
-    }))
+    Ok(segment)
 }
 
 struct Cursor<'a> {
@@ -4226,14 +4344,10 @@ fn replay_wal(
 }
 
 /// The recipe of a record.
-fn take_recipe(cur: &mut Cursor<'_>, limits: Limits) -> Result<FrozenRecipe, OpenError> {
+fn take_recipe(cur: &mut Cursor<'_>) -> Result<FrozenRecipe, OpenError> {
     let len = cur.take_u32()? as usize;
-    let recipe = Recipe::decode_canonical(
-        cur.take(len)?,
-        limits.max_targets_per_admission,
-        limits.max_topic_bytes,
-    )
-    .map_err(|_| OpenError::Corrupt)?;
+    let recipe = Recipe::decode_canonical(cur.take(len)?, STORED_TARGETS, STORED_TOPIC_BYTES)
+        .map_err(|_| OpenError::Corrupt)?;
     FrozenRecipe::freeze(recipe).map_err(|_| OpenError::Corrupt)
 }
 
@@ -4244,12 +4358,11 @@ fn take_recipe(cur: &mut Cursor<'_>, limits: Limits) -> Result<FrozenRecipe, Ope
 fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenError> {
     let mut cur = Cursor::new(body);
     let count = cur.take_u16()?;
-    let limits = store.limits;
     for _ in 0..count {
         let tag = cur.take_u8()?;
         match tag {
             TAG_COMMAND => {
-                let recipe = take_recipe(&mut cur, limits)?;
+                let recipe = take_recipe(&mut cur)?;
                 let has_payload = cur.take_u8()?;
                 let payload = match has_payload {
                     0 => None,
@@ -4257,7 +4370,7 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                         let plen = cur.take_u32()? as usize;
                         let pbytes = cur.take(plen)?;
                         Some(
-                            SharedBytes::copy_from(pbytes, limits.max_payload_bytes)
+                            SharedBytes::copy_from(pbytes, STORED_PAYLOAD_BYTES)
                                 .map_err(|_| OpenError::Corrupt)?,
                         )
                     }
@@ -4270,7 +4383,7 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
             }
             TAG_SERVED_REPLAY => {
                 let cmd = Command {
-                    recipe: take_recipe(&mut cur, limits)?,
+                    recipe: take_recipe(&mut cur)?,
                     payload: None,
                 };
                 let count = cur.take_u32()? as usize;

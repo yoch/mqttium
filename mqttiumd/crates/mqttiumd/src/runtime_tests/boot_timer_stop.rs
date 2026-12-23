@@ -47,7 +47,8 @@ impl Drop for Plant {
 
 /// The failure code of the stop's release of transports and timer.
 fn stop_code(runtime: &mut Runtime<'_>, bound: Duration) -> Result<(), &'static str> {
-    crate::runtime::start::release_at_stop(runtime, bound).map_err(|failure| failure.code)
+    let mut stop = runtime.stop_wait(bound);
+    crate::runtime::start::release_at_stop(runtime, &mut stop).map_err(|failure| failure.code)
 }
 
 /// A boot-time timer whose task has not released it when the stop's

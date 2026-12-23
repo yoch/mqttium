@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::ids::{Revision, RunEpoch, SessionId, StoreIncarnation};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_lab::store::durable::{
@@ -31,7 +31,7 @@ fn the_plan_holds_what_the_fixture_declares() {
     assert_eq!(
         plan.limits,
         Limits {
-            payload_bytes: PayloadBytes::new(4096),
+            stored_bytes: 4096,
             references: References::new(16),
             exchange_slots: ExchangeSlots::new(4),
             receipt_slots: ReceiptSlots::new(8),

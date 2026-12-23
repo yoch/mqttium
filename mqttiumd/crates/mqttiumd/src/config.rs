@@ -306,6 +306,7 @@ impl ParsedConfig {
             auth: self.auth,
             access,
             reload: None,
+            service_manager: crate::service_manager::ServiceManager::default(),
         })
     }
 }
@@ -1234,6 +1235,28 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             ),
         },
+        "mqttiumd_stored_messages_limit" => {
+            use crate::stored_memory::StoredMessagesLimit;
+            match StoredMessagesLimit::parse(rest) {
+                Some(limit) => {
+                    acc.settings.stored_messages_limit = Some(limit);
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Equivalent,
+                        format!("the stored messages take at most {limit} (a percentage: of the memory, or of the file system of a `durable` store, read at the start; a size: bytes), 1 KiB and 256 bytes for each receiver after the first counted with the payload, the topic and the properties of each; a new one past it is refused"),
+                    );
+                }
+                None => acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    format!("{directive} expects {}", StoredMessagesLimit::EXPECTED),
+                ),
+            }
+        }
         "max_packet_size" => match rest.parse::<u32>() {
             Ok(n) if (20..=ANNOUNCED_PACKET_BYTES).contains(&n) => {
                 acc.settings.max_packet_size = Some(n);

@@ -66,7 +66,7 @@ struct Ids {
 
 fn roomy() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 20,
         references: References::new(1024),
         exchange_slots: ExchangeSlots::new(256),
         receipt_slots: ReceiptSlots::new(1024),
@@ -604,10 +604,10 @@ fn retained_row_insertion_that_touched_nothing_commits_nothing() {
 
 // --- The zero-target shortcut -------------------------------------------
 
-/// A non-retained admission without targets still stages its publication
-/// row: a fault on that statement leaves the admission undecided.
+/// Nothing keeps the publication of a non-retained admission without targets:
+/// it is admitted without its row, which this file would refuse.
 #[test]
-fn non_retained_admission_without_targets_stages_its_publication() {
+fn non_retained_admission_without_targets_stages_no_publication() {
     let dir = Dir::new("zero-target");
     let path = dir.db("store");
     let (mut store, ids) = create(&path, roomy());
@@ -624,14 +624,8 @@ fn non_retained_admission_without_targets_stages_its_publication() {
         "CREATE TRIGGER refuses_publications BEFORE INSERT ON publications
          BEGIN SELECT RAISE(ABORT, 'injected'); END;",
     );
-    let reply = store.apply(&zero_target);
-    assert!(
-        !reply.committed_now(),
-        "admission under the fault: {reply:?}"
-    );
-    assert!(!reply.wrote());
-    on_file(&path, "DROP TRIGGER refuses_publications;");
     assert!(store.apply(&zero_target).committed_now());
+    assert!(store.snapshot().expect("snapshot").publications.is_empty());
 }
 
 // --- Missing witnesses: a cached twin against a reopened twin -----------

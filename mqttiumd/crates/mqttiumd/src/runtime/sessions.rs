@@ -1,10 +1,10 @@
 //! The sessions the store holds, by Client Identifier, as the coordinator
 //! last learned them, with the number of those a stop still waits for.
 //!
-//! A stop ends once every session is settled: never expiring, or detached
-//! with its deadline. It asks at every turn, so the number of the others
-//! is kept where a session enters, leaves or detaches, and no turn visits
-//! the sessions.
+//! A stop ends once every session is settled: detached with its deadline,
+//! or with nothing the next start could not find by itself. It asks at
+//! every turn, so the number of the others is kept where a session enters,
+//! leaves or detaches, and no turn visits the sessions.
 use crate::writer::Session;
 use mqttiumd_contract::ids::SessionId;
 use mqttiumd_contract::packet::SharedBytes;
@@ -18,12 +18,14 @@ pub(super) struct Sessions {
     unsettled: usize,
 }
 
-/// Whether nothing of `session` is left for a stop to write.
+/// Whether nothing of `session` is left for a stop to write: a session that
+/// never expires stays, and the next start erases one of zero expiry. What
+/// its close still has to commit (`Runtime::left_to_the_next_start`) is a
+/// command, waited for as such.
 fn settled(session: &Session) -> bool {
     match session.expiry {
-        SessionExpiry::Never => true,
+        SessionExpiry::Never | SessionExpiry::OnDisconnect => true,
         SessionExpiry::After(_) => session.detached.is_some(),
-        SessionExpiry::OnDisconnect => false,
     }
 }
 
@@ -84,6 +86,11 @@ impl Sessions {
     /// Whether every session is settled.
     #[inline]
     pub(super) fn all_settled(&self) -> bool {
+        self.unsettled() == 0
+    }
+
+    /// The sessions not settled yet.
+    pub(super) fn unsettled(&self) -> usize {
         #[cfg(test)]
         assert_eq!(
             self.unsettled,
@@ -93,6 +100,6 @@ impl Sessions {
                 .count(),
             "the unsettled sessions are counted where they change"
         );
-        self.unsettled == 0
+        self.unsettled
     }
 }

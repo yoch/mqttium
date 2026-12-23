@@ -843,7 +843,7 @@ coord
 advance 1
 coord
 shard 0
-advance 30000
+advance 60000
 shard 0
 coord
 ";
@@ -854,7 +854,7 @@ coord
     assert_eq!(
         &outcomes[outcomes.len() - 3..],
         [
-            "advance 30000 # virtual +30000ms",
+            "advance 60000 # virtual +60000ms",
             "shard 0 # by time-out; exit err shard_receipt_registration_deadline",
             "coord # exit err shard_receipt_registration_deadline",
         ],

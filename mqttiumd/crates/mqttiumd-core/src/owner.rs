@@ -5892,7 +5892,7 @@ impl Owner {
                 ) {
                     return Err(STALE);
                 }
-                self.retained_admitted(slot, &admission);
+                self.store_returned(slot, &admission);
                 self.slots[slot].admission = Some(admission);
                 self.await_pubrel(slot)?;
             }
@@ -5923,7 +5923,7 @@ impl Owner {
                 {
                     return Err(STALE);
                 }
-                self.retained_admitted(slot, &admission);
+                self.store_returned(slot, &admission);
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
                 held.admission = Some(admission);
@@ -5951,7 +5951,7 @@ impl Owner {
                     return Err(STALE);
                 }
                 if let Some(admission) = &admission {
-                    self.retained_admitted(slot, admission);
+                    self.store_returned(slot, admission);
                 }
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
@@ -5973,7 +5973,7 @@ impl Owner {
                 if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
                     return Err(STALE);
                 }
-                self.retained_admitted(slot, &finished);
+                self.store_returned(slot, &finished);
                 let admission = self.remove_slot_at(slot)?;
                 // The operations of the exchange stay visible, the latest
                 // last.
@@ -6093,23 +6093,25 @@ impl Owner {
         Ok(())
     }
 
-    /// A held answer left: its exchange goes where the answer takes it.
-    /// The admission of the retained publication of `slot` committed: it
-    /// cleared or replaced a retained value, which a Will refused for
-    /// message references or payload bytes may wait for (record 0071).
-    fn retained_admitted(&mut self, slot: usize, admission: &Finished) {
+    /// A command of the exchange at `slot` committed. The admission of a
+    /// retained publication cleared or replaced a retained value; the release
+    /// of the exchange returned the topic and the properties it kept, unless a
+    /// delivery keeps them. A Will refused for message references or payload
+    /// bytes may wait for either (record 0071).
+    fn store_returned(&mut self, slot: usize, committed: &Finished) {
         if self.will_waits_for_stored()
-            && self.slots[slot].retain
-            && admission.phase == CommandPhase::Consumed
-            && matches!(
-                admission.facts,
-                Some(CompactFacts::PublicationAdmitted { .. })
-            )
+            && committed.phase == CommandPhase::Consumed
+            && match committed.facts {
+                Some(CompactFacts::PublicationAdmitted { .. }) => self.slots[slot].retain,
+                Some(CompactFacts::InboundReleased { .. }) => true,
+                _ => false,
+            }
         {
             self.will_stored_released();
         }
     }
 
+    /// A held answer left: its exchange goes where the answer takes it.
     fn apply_release(&mut self, released: Released) -> Result<(), CoreFault> {
         const STALE: CoreFault = CoreFault::StalePlan;
         let Some(current) = self.slots.get(released.slot) else {

@@ -5,19 +5,24 @@
 //!
 //! The generator is seeded: a failure names its case, and the step.
 use super::conformance::{
-    INCARNATION, World, accounts_match_what_is_held, operation_id, publication_id,
+    TOPIC, World, accounts_match_what_is_held, budget_for, open, operation_id, publication_id,
 };
 use super::durable::*;
-use super::ownership_conformance::{open_as, open_command, will};
-use super::retained_conformance::admitted as retained_admission;
-use mqttiumd_contract::capacity::{
-    ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
+use super::ownership_conformance::{
+    claim_of, lifecycle, open_as, open_command, opened, will, will_message,
 };
-use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe};
+use super::retained_conformance::admitted as retained_admission;
+use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, ReceiptSlots, References, Resource};
+use mqttiumd_contract::command::{
+    ChangeSubscriptions, ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe,
+};
 use mqttiumd_contract::effects::RecoveredFact;
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, SessionId, StoreIncarnation};
 use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
-use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::pubsub::SubscriptionChange;
+use mqttiumd_contract::receipts::ClosedReceiptCollection;
+use mqttiumd_contract::session::{SessionAction, SessionEndReason, SessionExpiry, SessionGuard};
 
 /// The bound a history is driven to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,7 +46,7 @@ const SATURATED: [Saturated; 5] = [
 /// `bound`.
 fn limits(saturated: Saturated, bound: u64) -> Limits {
     let mut limits = Limits {
-        payload_bytes: PayloadBytes::new(1 << 20),
+        stored_bytes: 1 << 22,
         references: References::new(1 << 12),
         exchange_slots: ExchangeSlots::new(1 << 12),
         receipt_slots: ReceiptSlots::new(1 << 12),
@@ -52,7 +57,7 @@ fn limits(saturated: Saturated, bound: u64) -> Limits {
         max_route_targets: 256,
     };
     match saturated {
-        Saturated::PayloadBytes => limits.payload_bytes = PayloadBytes::new(bound * 64),
+        Saturated::PayloadBytes => limits.stored_bytes = budget_for(bound * (64 + MESSAGE_BYTES)),
         Saturated::References => limits.references = References::new(bound),
         Saturated::ExchangeSlots => limits.exchange_slots = ExchangeSlots::new(bound),
         Saturated::ReceiptSlots => limits.receipt_slots = ReceiptSlots::new(bound),
@@ -316,7 +321,6 @@ impl<S: DurableStore> Pair<S> {
         let state = self.tested.store.snapshot().expect("the state is read");
         assert!(state == expected, "{state:?}\n{expected:?}");
         let facts = recovered(&self.reference.store, 64);
-        assert!(facts.len() <= InventoryRows::admitted_by(expected.limits).facts());
         let limit = [1, 3, 64][rng.below(3)];
         assert_eq!(recovered(&self.tested.store, limit), facts);
     }
@@ -386,58 +390,212 @@ pub fn a_store_of_every_account<S: DurableStore>(
     world
 }
 
-/// A state with one more row of a kind than its limits admit, for each
-/// kind: what no admission makes, and what a store refuses to read. The
-/// kinds one limit covers count against it together.
-pub fn states_past_a_bound() -> Vec<(&'static str, DurableState)> {
-    let world = a_store_of_every_account(&MemoryStore::create);
-    let mut full = world.store.snapshot().expect("within every bound");
-    full.limits.references = full.accounts.references;
-    full.limits.exchange_slots = full.accounts.exchange_slots;
-    full.limits.receipt_slots = full.accounts.receipt_slots;
-    assert!(MemoryStore::reopen(full.clone()).recover(None, 64).is_ok());
-    let delivery = |index| DeliveryId {
-        publication: publication_id(world.epoch, 1),
-        index,
-    };
-    let mut past = Vec::new();
-    let mut with = |name, change: &dyn Fn(&mut DurableState)| {
-        let mut state = full.clone();
-        change(&mut state);
-        past.push((name, state));
-    };
-    with("a session", &|state| {
-        let row = state.sessions[&world.producer].clone();
-        for extra in 0..state.limits.max_sessions as u64 {
-            let mut row = row.clone();
-            row.client_id = format!("extra-{extra}").into_bytes();
-            state.sessions.insert(SessionId::new(1_000 + extra), row);
+/// A store that holds more than a limit, made by hand: a run leaves one only
+/// under a calculated budget.
+/// It is read whole and by pages, goes on with all that ends what it holds,
+/// refuses what takes more of that limit, and takes it again once there is
+/// room. `from` makes a store of a state.
+pub fn a_store_over_a_limit_only_goes_down<S: DurableStore>(from: &dyn Fn(&DurableState) -> S) {
+    for over in SATURATED {
+        let mut world = a_store_of_every_account(&MemoryStore::create);
+        let epoch = world.epoch;
+        let last = will(b"p1/last", Qos::AtLeastOnce, false);
+        let open = open_command(epoch, 4, b"p1-will", None, None, true, Some(last));
+        let guard = opened(world.store.apply(&open).reply(), epoch, 4);
+        let end = SessionAction::EndWill {
+            guard,
+            expiry: SessionExpiry::Never,
+            observed_at: 0,
+            publish: true,
+        };
+        let end = world.store.apply(&lifecycle(operation_id(epoch, 5), end));
+        assert!(end.committed_now());
+
+        let mut state = world.store.snapshot().expect("the state");
+        let held = state.accounts;
+        let limits = &mut state.limits;
+        limits.max_route_targets = 1;
+        match over {
+            Saturated::PayloadBytes => limits.stored_bytes = held.stored_bytes() - 1,
+            Saturated::References => {
+                limits.references = References::new(held.references.get() - 1);
+            }
+            Saturated::ExchangeSlots => {
+                limits.exchange_slots = ExchangeSlots::new(held.exchange_slots.get() - 1);
+            }
+            Saturated::ReceiptSlots => {
+                limits.receipt_slots = ReceiptSlots::new(held.receipt_slots.get() - 1);
+            }
+            Saturated::Sessions => limits.max_sessions = state.sessions.len() - 1,
         }
-    });
-    with("a delivery", &|state| {
-        let row = state.obligations[&delivery(0)];
-        state.obligations.insert(delivery(2), row);
-    });
-    with("a retained value", &|state| {
-        let row = state.retained.first_key_value().expect("one").1.clone();
-        state.retained.insert(b"another".to_vec(), row);
-    });
-    with("an inbound exchange", &|state| {
-        let ((session, _), marker) = state.inbound.first_key_value().expect("one");
-        let (session, marker) = (*session, *marker);
-        let packet = mqttiumd_contract::ids::InboundPacketId::new(9).expect("non-zero");
-        state.inbound.insert((session, packet), marker);
-    });
-    with("a claim", &|state| {
-        let mut row = state.outbound[&delivery(0)];
-        row.target = world.c;
-        state.outbound.insert(delivery(1), row);
-    });
-    with("a receipt", &|state| {
-        state.fences.insert(operation_id(world.epoch, 9));
-    });
-    assert_eq!(full.ledger.incarnation(), INCARNATION);
-    past
+        let (producer, b, c) = (world.producer, world.b, world.c);
+        let mut pair = Pair {
+            tested: World {
+                store: from(&state),
+                producer,
+                b,
+                c,
+                epoch,
+                route_revision: state.route_revision,
+            },
+            reference: world.wrap(|_| MemoryStore::reopen(state.clone())),
+            sequence: 9,
+            refused: 0,
+        };
+        pair.check(&mut Rng(1));
+        if over == Saturated::ReceiptSlots {
+            only_its_collection_ends_a_receipt(pair);
+            continue;
+        }
+
+        // Each command, and the limits of which it takes more.
+        let step = |pair: &mut Pair<S>, build: &dyn Fn(&World<S>, u64) -> Command, more: &[_]| {
+            let sequence = pair.next();
+            let command = build(&pair.tested, sequence);
+            pair.apply(&command, over);
+            let after = pair.tested.store.snapshot().expect("the state");
+            pair.tested.route_revision = after.route_revision;
+            let committed = matches!(
+                after.operations[&command.recipe.operation()].decision,
+                Decision::Committed(_)
+            );
+            assert_eq!(committed, !more.contains(&over), "{over:?}: {command:?}");
+        };
+        let none: [SessionId; 0] = [];
+        let kept = |payload: &'static [u8]| {
+            move |w: &World<S>, n| {
+                retained_admission(w, n, b"kept", payload, Qos::AtLeastOnce, &none)
+            }
+        };
+        let first = |index| DeliveryId {
+            publication: publication_id(epoch, 1),
+            index,
+        };
+        let subscription = |session, subscribe| {
+            move |w: &World<S>, n| {
+                let change = SubscriptionChange {
+                    topic: SharedBytes::copy_from(TOPIC, 64).expect("fits"),
+                    subscribe,
+                };
+                command(Recipe::ChangeSubscriptions(ChangeSubscriptions {
+                    operation: operation_id(epoch, n),
+                    session,
+                    session_revision: Revision::new(1),
+                    route_revision: w.route_revision,
+                    changes: BoundedVec::from_slice(&[change], 1).expect("fits"),
+                }))
+            }
+        };
+        let close = |guard| {
+            move |_: &World<S>, n| {
+                let reason = SessionEndReason::Disconnect;
+                lifecycle(
+                    operation_id(epoch, n),
+                    SessionAction::Close { guard, reason },
+                )
+            }
+        };
+        let unopened = |session| SessionGuard {
+            session,
+            opened_by: None,
+        };
+        let newcomer = |_: &World<S>, n: u64| {
+            let client = format!("p1-new-{n}");
+            open_command(epoch, n, client.as_bytes(), None, None, true, None)
+        };
+        let message = |to| {
+            move |w: &World<S>, n| {
+                let packet = u16::try_from(n).expect("small");
+                w.admission(n, packet, b"another", &[to])
+            }
+        };
+        let messages = [
+            Saturated::PayloadBytes,
+            Saturated::References,
+            Saturated::ExchangeSlots,
+        ];
+        step(&mut pair, &message(b), &messages);
+        step(&mut pair, &newcomer, &[Saturated::Sessions]);
+        // One in the place of another takes the difference.
+        step(&mut pair, &kept(b"longer"), &[Saturated::PayloadBytes]);
+        step(&mut pair, &kept(b"less"), &[]);
+        step(
+            &mut pair,
+            &|w, n| claim_of(w, n, first(1), c, 1),
+            &[Saturated::ExchangeSlots],
+        );
+        // The message of a Will takes its place.
+        step(
+            &mut pair,
+            &|w, n| {
+                let will = operation_id(epoch, 4);
+                will_message(epoch, w.route_revision, n, will, b"p1/last", None, Some(b))
+            },
+            &[],
+        );
+        step(&mut pair, &subscription(b, true), &[]);
+        step(&mut pair, &subscription(c, false), &[]);
+        step(
+            &mut pair,
+            &|_, n| {
+                command(Recipe::FinishDelivery(FinishDelivery {
+                    operation: operation_id(epoch, n),
+                    delivery: first(0),
+                    target: b,
+                    target_revision: Revision::new(1),
+                    packet_id: OutboundPacketId::new(1).expect("non-zero"),
+                    claim: operation_id(epoch, 3),
+                }))
+            },
+            &[],
+        );
+        let fence = operation_id(epoch, pair.next());
+        assert!(pair.tested.store.resolve_and_fence(fence).fenced_now);
+        assert!(pair.reference.store.resolve_and_fence(fence).fenced_now);
+        // A session in the place of the one it ends.
+        step(
+            &mut pair,
+            &|_, n| {
+                let expected = Some(unopened(c));
+                open_command(epoch, n, b"p1-c", None, expected, true, None)
+            },
+            &[],
+        );
+        step(&mut pair, &kept(b""), &[]);
+        step(&mut pair, &|w, n| w.release(n, 1, 1), &[]);
+        step(&mut pair, &close(unopened(b)), &[]);
+        step(&mut pair, &newcomer, &[Saturated::Sessions]);
+        step(&mut pair, &close(guard), &[]);
+        // There is room again.
+        step(&mut pair, &message(producer), &[]);
+        step(&mut pair, &newcomer, &[]);
+        pair.check(&mut Rng(2));
+    }
+}
+
+/// Without a receipt nothing certain is said: a store over that limit
+/// executes nothing until the receipts of an epoch are collected.
+fn only_its_collection_ends_a_receipt<S: DurableStore>(mut pair: Pair<S>) {
+    let before = pair.tested.store.snapshot().expect("the state");
+    let release = |w: &World<S>| w.release(10, 1, 1);
+    let command = release(&pair.tested);
+    pair.apply(&command, Saturated::ReceiptSlots);
+    assert_eq!(pair.refused, 1);
+    assert_eq!(pair.tested.store.snapshot(), Ok(before));
+    let through = pair.tested.epoch;
+    let next = open(&mut pair.tested.store);
+    assert_eq!(open(&mut pair.reference.store), next);
+    pair.tested.epoch = next;
+    let collection = ClosedReceiptCollection { through, limit: 64 };
+    let collected = pair.tested.store.collect_closed_receipts(collection);
+    assert_eq!(
+        collected,
+        pair.reference.store.collect_closed_receipts(collection)
+    );
+    let command = release(&pair.tested);
+    pair.apply(&command, Saturated::ReceiptSlots);
+    assert_eq!(pair.refused, 1, "there is room again");
+    pair.check(&mut Rng(2));
 }
 
 /// A store that holds the receipts of all the openings but one it has room

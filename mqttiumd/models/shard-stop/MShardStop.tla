@@ -25,6 +25,10 @@
 (* 6. The outcome is clean only when every shard was joined and the writer *)
 (*    consumed Stop and was joined; a shard left running makes it          *)
 (*    incomplete, whatever the writer did.                                 *)
+(* 7. The shards and the writer are stopped after the clients' phase, over,*)
+(*    given up without a step or ended by a failure                        *)
+(*    (Runtime::shutdown_sessions, StopWait). One not over makes the       *)
+(*    outcome incomplete, whatever they did.                               *)
 (***************************************************************************)
 EXTENDS Integers
 
@@ -35,9 +39,11 @@ CONSTANTS
     AllowPanic, \* Whether a shard may panic mid-run
     Mutation    \* "None", "LaneStop", "DropInflight", "SilentPanic",
                 \* "EmptyBeforeStop", "CleanOnWriterSuccess", "OpenLanes",
-                \* "StopBeforeLastClose"
+                \* "StopBeforeLastClose", "CleanAfterClientsGivenUp"
 
 VARIABLES
+    clients,         \* "closing", "closed" or "given_up": the phase of the
+                     \* stop before the shards'
     sent,
     laneLen,
     stopAsked,       \* Shards whose `stop` the coordinator stored
@@ -55,14 +61,14 @@ VARIABLES
     lateSubmit,      \* The writer took a shard submission after accepting Stop
     outcome          \* "none", "clean", "incomplete"
 
-vars == << sent, laneLen, stopAsked, stopFlag, stopLost, drainPhase,
+vars == << clients, sent, laneLen, stopAsked, stopFlag, stopLost, drainPhase,
            shardStopping, inflight, shardState, fatalPublished, joined,
            joinsDone, writer, closed, lateSubmit, outcome >>
 
 shardVars == << sent, laneLen, stopFlag, stopLost, drainPhase, shardStopping,
                 inflight, shardState, fatalPublished >>
 
-coordVars == << stopAsked, joined, joinsDone, writer, closed,
+coordVars == << clients, stopAsked, joined, joinsDone, writer, closed,
                 lateSubmit, outcome >>
 
 Exited == {"exited_ok", "exited_err", "failed"}
@@ -72,7 +78,9 @@ Exited == {"exited_ok", "exited_err", "failed"}
 Kinds == {"request", "control"}
 Lanes == Shards \X Kinds
 
-Init ==
+\* A run whose clients' phase is at `phase`: a recorded one starts after it.
+InitAt(phase) ==
+    /\ clients = phase
     /\ sent = [s \in Shards |-> 0]
     /\ laneLen = [s \in Shards |-> 0]
     /\ stopAsked = {}
@@ -90,6 +98,19 @@ Init ==
     /\ lateSubmit = FALSE
     /\ outcome = "none"
 
+Init == InitAt("closing")
+
+\* The clients' phase ends: complete, or given up, at any moment (the model
+\* does not count time) because a whole bound passed without a step, or
+\* because it failed. Then the shards and the writer are stopped all the
+\* same, whether or not the store completes anything meanwhile.
+ClientsPhaseEnds ==
+    /\ clients = "closing"
+    /\ clients' \in {"closed", "given_up"}
+    /\ UNCHANGED shardVars
+    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, closed, lateSubmit,
+                    outcome >>
+
 \* Coordinator sends a CoordToShard message into the bounded lane of `s`.
 CoordSend(s) ==
     /\ stopAsked = {}
@@ -97,7 +118,7 @@ CoordSend(s) ==
     /\ laneLen[s] < LaneCap
     /\ sent' = [sent EXCEPT ![s] = @ + 1]
     /\ laneLen' = [laneLen EXCEPT ![s] = @ + 1]
-    /\ UNCHANGED << stopAsked, stopFlag, stopLost, drainPhase, shardStopping,
+    /\ UNCHANGED << clients, stopAsked, stopFlag, stopLost, drainPhase, shardStopping,
                     inflight, shardState, fatalPublished >>
     /\ UNCHANGED << joined, joinsDone, writer, closed, lateSubmit, outcome >>
 
@@ -106,6 +127,7 @@ CoordSend(s) ==
 \* its own stop before the next shard's is stored. The coordinator sends
 \* nothing once it began.
 CoordRequestStop(s) ==
+    /\ clients # "closing"
     /\ s \notin stopAsked
     /\ stopAsked' = stopAsked \cup {s}
     /\ IF Mutation = "LaneStop" THEN
@@ -114,7 +136,7 @@ CoordRequestStop(s) ==
        ELSE
            /\ stopFlag' = [stopFlag EXCEPT ![s] = TRUE]
            /\ UNCHANGED stopLost
-    /\ UNCHANGED << sent, laneLen, drainPhase, shardStopping, inflight,
+    /\ UNCHANGED << clients, sent, laneLen, drainPhase, shardStopping, inflight,
                     shardState, fatalPublished >>
     /\ UNCHANGED << joined, joinsDone, writer, closed, lateSubmit, outcome >>
 
@@ -140,7 +162,7 @@ ShardRecvMsg(s) ==
               /\ UNCHANGED shardState
     /\ UNCHANGED << sent, stopFlag, stopLost, drainPhase, shardStopping,
                     fatalPublished >>
-    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, closed, outcome >>
+    /\ UNCHANGED << clients, stopAsked, joined, joinsDone, writer, closed, outcome >>
 
 \* Non-atomic step 1: try_recv() returns Empty before the worker checks `stop`.
 ShardObserveEmpty(s) ==
@@ -238,7 +260,7 @@ CoordJoin(s) ==
     /\ shardState[s] \in Exited
     /\ joined' = joined \cup {s}
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joinsDone, writer, closed, lateSubmit,
+    /\ UNCHANGED << clients, stopAsked, joinsDone, writer, closed, lateSubmit,
                     outcome >>
 
 \* The join phase ends: every shard joined, or the deadline passed (at any
@@ -249,7 +271,7 @@ CoordJoinsDone ==
     /\ ~joinsDone
     /\ joinsDone' = TRUE
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joined, writer, closed, lateSubmit,
+    /\ UNCHANGED << clients, stopAsked, joined, writer, closed, lateSubmit,
                     outcome >>
 
 \* finish_threaded journals `writer_stop_requested`; no lane is closed by
@@ -259,7 +281,7 @@ WriterRequestStop ==
     /\ writer = "running"
     /\ writer' = "requested"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joined, joinsDone, closed, lateSubmit,
+    /\ UNCHANGED << clients, stopAsked, joined, joinsDone, closed, lateSubmit,
                     outcome >>
 
 \* Writer::close_shard_lanes closes one lane (LaneCloser::close, under the
@@ -275,7 +297,7 @@ CloseLane(l) ==
     /\ l \notin closed
     /\ closed' = closed \cup {l}
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, lateSubmit,
+    /\ UNCHANGED << clients, stopAsked, joined, joinsDone, writer, lateSubmit,
                     outcome >>
 
 \* The writer's request lane takes Request::Stop (`writer_stop_accepted`),
@@ -285,7 +307,7 @@ WriterAcceptStop ==
     /\ (closed = Lanes \/ Mutation \in {"OpenLanes", "StopBeforeLastClose"})
     /\ writer' = "accepted"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joined, joinsDone, closed, lateSubmit,
+    /\ UNCHANGED << clients, stopAsked, joined, joinsDone, closed, lateSubmit,
                     outcome >>
 
 \* The writer reads Stop and answers Stopped (`writer_stop_consumed`).
@@ -293,7 +315,7 @@ WriterConsumeStop ==
     /\ writer = "accepted"
     /\ writer' = "consumed"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joined, joinsDone, closed, lateSubmit,
+    /\ UNCHANGED << clients, stopAsked, joined, joinsDone, closed, lateSubmit,
                     outcome >>
 
 \* The writer thread ends and is joined (`writer_joined`).
@@ -301,7 +323,7 @@ WriterJoin ==
     /\ writer = "consumed"
     /\ writer' = "joined"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joined, joinsDone, closed, lateSubmit,
+    /\ UNCHANGED << clients, stopAsked, joined, joinsDone, closed, lateSubmit,
                     outcome >>
 
 \* The writer missed its own deadline, or ended without answering Stop:
@@ -311,26 +333,31 @@ CoordWriterIncomplete ==
     /\ outcome = "none"
     /\ outcome' = "incomplete"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, closed,
+    /\ UNCHANGED << clients, stopAsked, joined, joinsDone, writer, closed,
                     lateSubmit >>
 
 \* The end of finish_threaded after the writer was joined: `stopped` when
-\* every step was reached (StopSteps::clean), otherwise no clean stop
-\* (`shutdown_incomplete` of `shard_deadline`). Under
-\* "CleanOnWriterSuccess" the writer's success alone is reported clean.
+\* the clients' phase was complete (StopWait::is_clean) and every step was
+\* reached (StopSteps::clean), otherwise no clean stop (`shutdown_incomplete`
+\* of the phase given up). Under "CleanOnWriterSuccess" the writer's success
+\* is reported clean although a shard was left, under
+\* "CleanAfterClientsGivenUp" although the clients' phase was given up.
 CoordReport ==
     /\ writer = "joined"
     /\ outcome = "none"
-    /\ outcome' = IF joined = Shards \/ Mutation = "CleanOnWriterSuccess"
+    /\ outcome' = IF /\ joined = Shards \/ Mutation = "CleanOnWriterSuccess"
+                     /\ \/ clients = "closed"
+                        \/ Mutation = "CleanAfterClientsGivenUp"
                   THEN "clean" ELSE "incomplete"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, closed,
+    /\ UNCHANGED << clients, stopAsked, joined, joinsDone, writer, closed,
                     lateSubmit >>
 
 \* A run with an outcome; a shard left running may still take steps.
 Done == outcome # "none" /\ UNCHANGED vars
 
 Next ==
+    \/ ClientsPhaseEnds
     \/ \E s \in Shards : CoordSend(s)
     \/ \E s \in Shards : CoordRequestStop(s)
     \/ \E s \in Shards : ShardRecvMsg(s)
@@ -355,6 +382,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
+    /\ clients \in {"closing", "closed", "given_up"}
     /\ sent \in [Shards -> 0..MaxSent]
     /\ laneLen \in [Shards -> 0..LaneCap]
     /\ stopAsked \subseteq Shards
@@ -398,6 +426,10 @@ LanesClosedBeforeStopAccepted ==
 \* was joined. A shard left running is incomplete, never clean.
 CleanOnlyWhenAllJoined ==
     outcome = "clean" => (joined = Shards /\ writer = "joined")
+
+\* A clean outcome: nothing of the clients was given up.
+CleanOnlyWhenClientsClosed ==
+    outcome = "clean" => clients = "closed"
 
 \* Reachability: the writer is stopped while a shard still runs (the
 \* deadline path is in the model). Expected violated.

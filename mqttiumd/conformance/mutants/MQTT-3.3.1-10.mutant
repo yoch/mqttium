@@ -1,14 +1,14 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 1cd637c3..b2ea3f9e 100644
+index 89d56290a..10ee0508a 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -949,7 +949,10 @@ pub(super) fn prepare_mutation(
+@@ -934,7 +934,10 @@ pub(super) fn prepare_mutation(
      {
          return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
      }
 -    if let Some(old) = old {
 +    // MUTANT MQTT-3.3.1-10: an empty retained PUBLISH leaves the retained message.
-+    if new_length > 0
++    if new.is_some()
 +        && let Some(old) = old
 +    {
          // The overlay records only a row the statement removed.

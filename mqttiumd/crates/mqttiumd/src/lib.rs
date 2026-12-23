@@ -23,12 +23,14 @@ pub mod settings;
 #[cfg(all(loom, test))]
 mod shared_parts_loom_tests;
 pub mod signals;
+pub mod stored_memory;
 pub mod wake;
 pub mod writer;
 
 mod receiving;
 mod retained_output;
 pub mod security;
+pub mod service_manager;
 pub(crate) mod sync;
 
 /// Tests: the child processes the tests spawn. A child holds a copy of

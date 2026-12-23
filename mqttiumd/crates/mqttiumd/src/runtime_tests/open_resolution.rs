@@ -2126,7 +2126,7 @@ fn a_resolution_answered_across_shutdown_reaches_the_owner() {
                     original
                 })
             };
-            let result = runtime.shutdown_sessions(PATIENCE);
+            let result = runtime.shutdown_within(PATIENCE);
             stop.store(true, Ordering::Release);
             runtime.writer.threaded_mut().control_receiver = forwarder.join().unwrap();
             drop(hold_guard);

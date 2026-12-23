@@ -89,7 +89,7 @@ impl AccessCheck for Hides {
 
 fn limits() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1 << 40),
+        stored_bytes: 1 << 40,
         references: References::new(1 << 30),
         exchange_slots: ExchangeSlots::new(1 << 30),
         receipt_slots: ReceiptSlots::new(1 << 30),
@@ -147,6 +147,7 @@ fn hold(state: &mut DurableState, id: PublicationId, indexes: &[u32], target: Se
         properties: None,
         payload: payload_id,
     };
+    state.accounts.publication_bytes += record.own_bytes();
     state.publications.insert(id, record);
     for &index in indexes {
         state.obligations.insert(
@@ -170,6 +171,7 @@ fn hold(state: &mut DurableState, id: PublicationId, indexes: &[u32], target: Se
             references: indexes.len() as u64,
         };
         state.payloads.insert(payload_id, row);
+        state.accounts.payloads += 1;
         state.accounts.payload_bytes = PayloadBytes::new(state.accounts.payload_bytes.get() + 1);
         state.accounts.references =
             References::new(state.accounts.references.get() + indexes.len() as u64);
@@ -244,6 +246,7 @@ fn drawn(random: &mut Random) -> World<VolatileStore> {
                 .payloads
                 .entry(publication.payload)
                 .or_insert_with(|| {
+                    state.accounts.payloads += 1;
                     state.accounts.payload_bytes =
                         PayloadBytes::new(state.accounts.payload_bytes.get() + 1);
                     PayloadRecord {

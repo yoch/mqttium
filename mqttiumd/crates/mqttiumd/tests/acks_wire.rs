@@ -33,6 +33,10 @@ struct Broker {
 
 impl Broker {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(options: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-acks-wire-{}-{}",
             std::process::id(),
@@ -48,6 +52,7 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        command.args(options);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -600,13 +605,13 @@ fn publish_v5(topic: &[u8], qos: u8, retain: bool, packet_id: u16, payload: &[u8
 #[test]
 fn puback_and_pubrec_stay_within_the_maximum_packet_size() {
     guard_varint_diagnostics();
-    let broker = Broker::start();
-    // Fill 64 * 1_048_000 = 67_072_000 bytes of the 64 MiB retained byte budget
-    // so a 40_000-byte retained publication on a new topic is refused 0x97
-    // (Quota exceeded) in 64 writes rather than 4,096.
+    // The retained messages may take 2 MiB, half of the limit: two of
+    // 1_030_000 bytes, counted 1_031_024 each, leave no room for one of
+    // 40_000, which is refused 0x97 (Quota exceeded).
+    let broker = Broker::start_with(&["--stored-messages-limit", "4M"]);
     let mut filler = connected(&broker, V5, b"puback-filler", None);
-    let chunk = vec![b'r'; 1_048_000];
-    for i in 0u16..64 {
+    let chunk = vec![b'r'; 1_030_000];
+    for i in 0u16..2 {
         let topic = format!("r/{i:02}");
         let pid = i + 1;
         filler.send(&publish_v5(topic.as_bytes(), 1, true, pid, &chunk));

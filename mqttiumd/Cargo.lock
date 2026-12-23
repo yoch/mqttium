@@ -536,6 +536,7 @@ dependencies = [
  "mqttiumd-store-api",
  "mqttiumd-store-sqlite",
  "nix",
+ "rusqlite",
  "sha2",
 ]
 

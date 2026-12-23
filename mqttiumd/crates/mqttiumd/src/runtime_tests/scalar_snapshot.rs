@@ -10,6 +10,7 @@ pub(super) fn with_snapshotting_runtime(test: impl FnOnce(&mut Runtime<'_>, &Pat
     let directory = Directory::new();
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
     let (mut direct, boot) = DirectWriter::open(
+        &mqttiumd_store_api::progress::Progress::default(),
         directory.0.join("store.sqlite"),
         events.clone(),
         Hooks::default(),
@@ -19,6 +20,7 @@ pub(super) fn with_snapshotting_runtime(test: impl FnOnce(&mut Runtime<'_>, &Pat
         crate::writer::StorageMode::Volatile {
             snapshot_interval: Some(Duration::from_secs(1)),
         },
+        crate::writer::limits(crate::writer::STORED_BYTES).into(),
     )
     .unwrap();
     let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);

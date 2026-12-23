@@ -17,11 +17,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots, References};
 use mqttiumd_contract::ids::StoreIncarnation;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_lab::store::limits_conformance::every_file;
+use mqttiumd_store_api::progress::{Progress, advance};
 use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
 use mqttiumd_store_sqlite::{OpenError, StoragePolicy};
 use mqttiumd_store_volatile::LogStore;
@@ -104,7 +107,7 @@ fn open_log_hooked(
 
 fn limits() -> Limits {
     Limits {
-        payload_bytes: PayloadBytes::new(1024 * 1024),
+        stored_bytes: 1024 * 1024,
         references: References::new(256),
         exchange_slots: ExchangeSlots::new(128),
         receipt_slots: ReceiptSlots::new(256),
@@ -2166,6 +2169,35 @@ fn writes_commit_while_the_checkpoint_image_is_held() {
     .recovers("after a held checkpoint");
 }
 
+/// The end of the broker waits for the image of a rotation in progress on
+/// the thread that asked, while the worker writes it: each step of the
+/// image is seen by whoever watches that thread, before the image is done.
+#[test]
+fn the_steps_of_an_image_reach_whoever_watches_the_thread_that_waits_for_it() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("image-steps", &script);
+    let ending = Progress::default();
+    let seen = Arc::new(AtomicU64::new(0));
+    run.world.store.set_image_gate(Some({
+        let (ending, seen) = (ending.clone(), Arc::clone(&seen));
+        Arc::new(move || {
+            for _ in 0..3 {
+                let (before, asked) = (ending.steps(), Instant::now());
+                assert!(advance());
+                while ending.steps() == before && asked.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                seen.fetch_add(u64::from(ending.steps() > before), Ordering::SeqCst);
+            }
+        })
+    }));
+    run.step_until(|r| r.next().exists());
+    ending
+        .watch(|| run.world.store.compact())
+        .expect("the image is installed");
+    assert!(seen.load(Ordering::SeqCst) >= 3, "{seen:?}");
+}
+
 /// A worker that panics is an attempt that failed: the writer keeps its
 /// state at `R1`, the lease stays held, the next attempt completes.
 #[test]
@@ -3345,7 +3377,10 @@ fn a_policy_purge_page_refused_at_the_cap_is_deferred_then_removes_its_copies_on
     run.step_until(|r| r.next().exists());
     run.step_to_the_cap();
     let Run {
-        dir, path, world, ..
+        dir: _dir,
+        path,
+        world,
+        ..
     } = run;
     let mut store = world.store;
     let queued = store.snapshot().unwrap();
@@ -3406,7 +3441,7 @@ fn maintenance_whose_frame_found_no_room_is_deferred() {
     use mqttiumd_store_api::{PurgeScope, ReadError, SessionClockReading};
     let script = Arc::new(Mutex::new(Script::default()));
     let Run {
-        dir,
+        dir: _dir,
         path,
         mut world,
         ..
@@ -3837,4 +3872,29 @@ fn a_delayed_creator_recovers_a_rotation_left_meanwhile() {
     let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
     assert_eq!(store.snapshot().unwrap(), acknowledged);
     drop(store);
+}
+
+/// A run whose limits do not hold what a crash left is refused before
+/// anything is cut, completed or removed: every file stays as it was, and
+/// the store opens under the limits it had.
+#[test]
+fn a_store_over_the_limits_of_the_run_is_refused_and_untouched() {
+    for point in EARLY.into_iter().chain(LATE) {
+        let crashed = crash_at(point, |_| Vec::new());
+        let sessions = crashed.expected.sessions.len();
+        let low = Limits {
+            max_sessions: sessions - 1,
+            ..limits()
+        };
+        let before = every_file(&crashed.dir);
+        let error = open_log(&crashed.path, StoreIncarnation::new(9), low, None, true)
+            .expect_err("the store holds more");
+        assert!(
+            matches!(error, OpenError::OverLimit(over)
+                if over.limit == "max_sessions" && over.held == sessions as u64),
+            "{point:?}: {error:?}"
+        );
+        assert_eq!(every_file(&crashed.dir), before, "{point:?}");
+        crashed.recovers(&format!("{point:?}"));
+    }
 }

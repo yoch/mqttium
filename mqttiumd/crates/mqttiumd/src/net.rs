@@ -3782,6 +3782,20 @@ struct Terminal {
     observed_ns: Option<u64>,
 }
 
+/// Whether a transport is still in its TLS handshake, whoever holds the
+/// transport and after it is gone.
+pub(crate) struct HandshakeWatch(Weak<ConnCore>);
+
+impl HandshakeWatch {
+    /// The handshake has neither succeeded nor ended with its transport's
+    /// task.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.upgrade().is_some_and(|core| {
+            core.handshaking.load(Ordering::Acquire) && !core.link.is_finished()
+        })
+    }
+}
+
 /// The owner's handle on a connection's bounded lanes and transport lifecycle.
 /// In release builds this is a single 8-byte `Arc<ConnCore>`.
 pub struct Connection {
@@ -3803,6 +3817,12 @@ pub struct WirePause(Arc<ConnCore>);
 
 #[cfg(test)]
 impl WirePause {
+    /// `Connection::close`, of a plain transport.
+    pub fn close(&self) {
+        self.0.stop("cancelled");
+        self.0.link.notify();
+    }
+
     /// Holds the transport's output, or lets it go
     /// (`Connection::hold_output`).
     pub fn hold_output(&self, hold: bool) {
@@ -4371,6 +4391,11 @@ impl Connection {
     #[inline]
     pub fn is_authenticating(&self) -> bool {
         self.core.handshaking.load(Ordering::Acquire)
+    }
+
+    /// Its handshake, to be looked at without the connection.
+    pub(crate) fn handshake_watch(&self) -> HandshakeWatch {
+        HandshakeWatch(Arc::downgrade(&self.core))
     }
 
     #[inline]

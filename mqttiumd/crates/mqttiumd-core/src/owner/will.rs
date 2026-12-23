@@ -12,7 +12,6 @@ pub(super) const PAGE_WORK: u64 = 256;
 pub enum WillDeferredReason {
     Fanout,
     ReceiptCapacity,
-    PayloadLimit,
     StoreRefusal,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,8 +69,11 @@ pub(super) struct State {
     /// inventory's start: a stored delivery that ends, or a retained value
     /// cleared or replaced, owes that read.
     stored: bool,
-    /// A policy reload is under way: no Will publication is planned until
-    /// it is done (`Owner::set_will_gated`).
+    /// A retained Will was read behind a retained QoS 0 command the owner
+    /// holds: it goes next (`Owner::retained_will_first`).
+    held: bool,
+    /// A policy reload is under way, or the broker stops: no Will
+    /// publication is planned meanwhile (`Owner::set_will_gated`).
     gated: bool,
 }
 impl State {
@@ -86,6 +88,7 @@ impl State {
             fanout: false,
             receipts: false,
             stored: false,
+            held: false,
             gated: false,
         }
     }
@@ -111,6 +114,8 @@ pub(super) enum Change {
         deferred: Option<(OperationId, WillDeferredReason)>,
         /// The Will is read again from the same place.
         again: bool,
+        /// It is, for it waits for a retained QoS 0 command.
+        held: bool,
         retry: Option<DeadlineToken>,
     },
     Submit(Flight),
@@ -189,11 +194,32 @@ impl Owner {
     /// Holds (`true`) or releases the planning of Will publications while
     /// a policy reload is under way: a Will is judged under the policy in
     /// force when it fires, never published by a user the reload removed.
-    /// While held no read of the inventory starts and a page read before
-    /// is answered "again"; the Wills stay owed, so the discovery the
-    /// caller asks for after releasing loses none.
+    /// A stop holds it too, for good. While held no read of the inventory
+    /// starts and a page read before is answered "again"; the Wills stay
+    /// owed, so the discovery the caller asks for after releasing, or the
+    /// next start, loses none.
     pub fn set_will_gated(&mut self, gated: bool) {
         self.wills.gated = gated;
+        // A Will that is not published holds nobody.
+        self.wills.held &= !gated;
+    }
+    /// Whether the retained QoS 0 messages wait for a retained Will: one
+    /// that waited for the command held when it was read, or one in flight.
+    /// Without it, a constant flow of them would keep the Will waiting.
+    #[must_use]
+    pub fn retained_will_first(&self) -> bool {
+        self.wills.held || self.wills.flight.as_ref().is_some_and(|will| will.retain)
+    }
+    /// Whether the command a retained Will waited for is done: its turn has
+    /// come, and it is read again now.
+    #[must_use]
+    pub fn retained_will_read_due(&self) -> bool {
+        self.wills.held && self.pubsub.retained.is_none()
+    }
+    /// The deadline at which the Wills refused or deferred are read again.
+    #[must_use]
+    pub fn will_retry(&self) -> Option<DeadlineToken> {
+        self.wills.retry
     }
     /// Whether `token` is a deadline of the Wills.
     #[must_use]
@@ -307,6 +333,7 @@ impl Owner {
                 next: None,
                 deferred: None,
                 again: false,
+                held: false,
                 retry: None,
             }));
         };
@@ -333,42 +360,34 @@ impl Owner {
                 next: read.after,
                 deferred: None,
                 again: true,
+                held: false,
                 retry: None,
             }));
         }
         // Retained mutations are stored in the order they were admitted:
         // a retained QoS 0 command the owner holds, which a fence may make
         // it issue again, goes first (record 0071). The Will is read again
-        // by a later scan.
+        // by a later scan, and no other such command is admitted before it.
         if intent.spec.retain && self.pubsub.retained.is_some() {
             return Ok(changed(Change::Page {
                 next: read.after,
                 deferred: None,
                 again: true,
+                held: true,
                 retry: None,
             }));
         }
-        // A deferred Will is read again at the retry deadline; one refused
-        // for the run's limits waits for a restart with other limits.
+        // A deferred Will is read again at the retry deadline.
         let mut defer = |reason| -> Result<super::Change, Stop> {
-            let retry = if reason == WillDeferredReason::PayloadLimit {
-                None
-            } else {
-                self.retry_deadline(draft)?
-            };
+            let retry = self.retry_deadline(draft)?;
             Ok(changed(Change::Page {
                 next,
                 deferred: Some((intent.id, reason)),
                 again: false,
+                held: false,
                 retry,
             }))
         };
-        let limits = self.limits.ok_or(IMPOSSIBLE)?;
-        if intent.spec.topic.len() > limits.max_topic_bytes as usize
-            || intent.spec.payload.len() as u64 > limits.max_payload_bytes.get()
-        {
-            return defer(WillDeferredReason::PayloadLimit);
-        }
         if !self.receipts.control_available() {
             return defer(WillDeferredReason::ReceiptCapacity);
         }
@@ -385,6 +404,7 @@ impl Owner {
                 intent.client_id.as_slice(),
                 intent.spec.topic.as_slice(),
             );
+        let max_targets = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
         let mut selected = if refused {
             super::routing::Selection::empty()
         } else {
@@ -396,7 +416,7 @@ impl Owner {
                 intent.spec.topic.as_slice(),
                 // The Will is published at the QoS its client asked for.
                 intent.spec.qos,
-                limits.max_targets.min(super::routing::MAX_TARGETS as u32),
+                max_targets.min(super::routing::MAX_TARGETS as u32),
             ) {
                 Ok(selected) => selected,
                 Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
@@ -636,9 +656,11 @@ impl Owner {
                 next,
                 deferred,
                 again,
+                held,
                 retry,
             } => {
                 self.wills.read = None;
+                self.wills.held = held;
                 self.wills.after = next;
                 self.wills.deferred = deferred;
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
@@ -651,6 +673,7 @@ impl Owner {
             }
             Change::Submit(mut flight) => {
                 self.wills.read = None;
+                self.wills.held = false;
                 if let Some(queue) = flight.queue.take() {
                     self.apply_queue(flight.in_flight.operation, *queue, oracle);
                 }
@@ -704,6 +727,8 @@ impl Owner {
     }
 }
 
+#[cfg(test)]
+mod behind_retained;
 #[cfg(test)]
 mod capacity_wake;
 #[cfg(test)]
