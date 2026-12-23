@@ -43,9 +43,10 @@ pub const OUTPUT_SLOTS: usize = 256;
 pub const QOS0_OUTPUT_RESERVE: usize = 32;
 const _: () = assert!(mqttiumd_core::owner::QOS0_WINDOW + QOS0_OUTPUT_RESERVE == OUTPUT_SLOTS);
 pub const MAX_PACKET_BYTES: usize = 1_048_576 + 65_536;
-// A correlated frame can publish Started and one terminal result. This is a
-// receipt bound; it grants no additional outgoing-frame admission capacity.
-pub const WRITTEN_SLOTS: usize = 2 * (OUTPUT_SLOTS + 1) + 8;
+// A correlated frame publishes one receipt, its end: queued writes, one active
+// write and eight more. This is a receipt bound; it grants no additional
+// outgoing-frame admission capacity.
+pub const WRITTEN_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
 // Queued writes, one active write and eight terminal receipts. Wire
 // progress is an independent bounded lane, not the core's receipt lane.
 const WIRE_PROGRESS_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
@@ -381,9 +382,6 @@ pub struct WriteExpiry {
 
 #[derive(Debug)]
 pub enum Written {
-    Started {
-        correlation: Option<(EffectId, ConnectionKey)>,
-    },
     /// The message expired before the first byte of its frame left.
     NotStarted {
         correlation: Option<(EffectId, ConnectionKey)>,
@@ -469,7 +467,6 @@ fn frame_id(correlation: Option<(EffectId, ConnectionKey)>) -> String {
 #[cfg(feature = "model-trace")]
 fn receipt_entry(written: &Written) -> serde_json::Value {
     let (correlation, kind) = match written {
-        Written::Started { correlation } => (*correlation, "Started"),
         Written::NotStarted { correlation } => (*correlation, "NotStarted"),
         Written::Complete { correlation, .. } => (*correlation, "Complete"),
         Written::Failed { correlation, .. } => (*correlation, "Failed"),
@@ -721,8 +718,7 @@ impl Drop for WriteSlot {
 #[derive(Debug)]
 pub struct ShardWrittenCredit {
     queued: Arc<AtomicUsize>,
-    // One slot covers a possible Started and the subsequent terminal Written.
-    _terminal_slot: Option<WriteSlot>,
+    _slot: WriteSlot,
 }
 impl Drop for ShardWrittenCredit {
     fn drop(&mut self) {
@@ -847,22 +843,16 @@ impl ShardIoRoute {
 
     fn written_event(&self, written: Written) -> Option<ShardIoEvent> {
         let id = written_effect(&written)?;
-        let mut writes = self.writes.lock().expect("shard writes");
-        let terminal_slot = if matches!(written, Written::Started { .. }) {
-            writes.get(&id)?;
-            None
-        } else {
-            Some(writes.remove(&id)?)
-        };
-        Some(self.count_written(written, terminal_slot))
+        let slot = self.writes.lock().expect("shard writes").remove(&id)?;
+        Some(self.count_written(written, slot))
     }
 
-    fn count_written(&self, written: Written, terminal_slot: Option<WriteSlot>) -> ShardIoEvent {
+    fn count_written(&self, written: Written, slot: WriteSlot) -> ShardIoEvent {
         self.written_pending.fetch_add(1, Ordering::Release);
         ShardIoEvent::Written {
             _credit: ShardWrittenCredit {
                 queued: Arc::clone(&self.written_pending),
-                _terminal_slot: terminal_slot,
+                _slot: slot,
             },
             generation: self.connection.generation,
             written,
@@ -3333,7 +3323,7 @@ impl ConnCore {
                         correlation: Some((effect, route.connection)),
                         code,
                     },
-                    Some(slot),
+                    slot,
                 ));
             }
             drop(remaining);
@@ -4905,8 +4895,7 @@ impl Connection {
 #[inline]
 fn written_effect(written: &Written) -> Option<EffectId> {
     let corr = match written {
-        Written::Started { correlation }
-        | Written::NotStarted { correlation }
+        Written::NotStarted { correlation }
         | Written::Complete { correlation, .. }
         | Written::Failed { correlation, .. } => *correlation,
     };
@@ -5818,9 +5807,8 @@ impl Active {
     /// Moves into `reports`, in order, the receipts of the frames of this
     /// write whose every byte left: they were written, whatever happens to
     /// the rest (SO3). For a coalesced batch the frames left are the
-    /// unwritten ones; a single frame is retired when its last byte left
-    /// (and the report of its first byte found no room). Returns whether a
-    /// frame of the write is left unwritten.
+    /// unwritten ones; a single frame is retired when its last byte left.
+    /// Returns whether a frame of the write is left unwritten.
     fn retire_written(&mut self, reports: &mut Vec<Report>) -> bool {
         if self.batch.is_empty() {
             let total = self.frame.total_len();
@@ -5870,15 +5858,13 @@ impl Active {
 /// budget is judged only immediately after an attempt that leaves bytes
 /// outstanding, never before an attempt and never once every byte left: an
 /// overdue write gets at most this one attempt, and a write the transport
-/// takes whole is complete whatever the clock reads. `started` runs once,
-/// on the first accepted byte.
+/// takes whole is complete whatever the clock reads.
 fn write_attempt(
     active: &mut Active,
     cancelled: &AtomicBool,
     clock: &BrokerClock,
     now: &impl Fn() -> Instant,
     write: &mut impl FnMut(&[u8], &[u8]) -> io::Result<usize>,
-    started: &mut impl FnMut() -> bool,
 ) -> Result<Attempt, WriteFailure> {
     let total = active.frame.total_len();
     if total > MAX_PACKET_BYTES {
@@ -5919,11 +5905,7 @@ fn write_attempt(
                 if count > total - active.offset {
                     return Err(WriteFailure::Failed("invalid_write_progress"));
                 }
-                let first = active.offset == 0;
                 active.offset += count;
-                if first && !started() {
-                    return Err(WriteFailure::Failed("write_result_queue_full"));
-                }
                 if active.offset == total {
                     return Ok(Attempt::Done);
                 }
@@ -5950,7 +5932,6 @@ fn write_attempts(
     cancelled: &AtomicBool,
     clock: &BrokerClock,
     mut write: impl FnMut(&[u8], Duration) -> io::Result<usize>,
-    mut started: impl FnMut() -> bool,
 ) -> Result<(), WriteFailure> {
     let mut active = Active::new(Write {
         correlation: None,
@@ -5967,14 +5948,7 @@ fn write_attempts(
                 deadline.saturating_duration_since(Instant::now()).min(POLL),
             )
         };
-        match write_attempt(
-            &mut active,
-            cancelled,
-            clock,
-            &Instant::now,
-            &mut bounded,
-            &mut started,
-        ) {
+        match write_attempt(&mut active, cancelled, clock, &Instant::now, &mut bounded) {
             Ok(Attempt::Done) => break Ok(()),
             Ok(_) => {}
             Err(failure) => break Err(failure),
@@ -6177,7 +6151,6 @@ impl Task {
                                     "Start",
                                     serde_json::json!({
                                         "frames": [frame_id(frame.correlation)],
-                                        "timed": false,
                                     }),
                                 )
                             });
@@ -6304,10 +6277,7 @@ impl Task {
                             .map(|frame| frame_id(frame.correlation))
                             .collect();
                         self.core.trace("task", || {
-                            credit_record(
-                                "Start",
-                                serde_json::json!({ "frames": frames, "timed": false }),
-                            )
+                            credit_record("Start", serde_json::json!({ "frames": frames }))
                         });
                         if *count == total {
                             self.core.trace("task", || {
@@ -6390,13 +6360,9 @@ impl Task {
             let active = self.active.as_mut().expect("frame taken above");
             if !active.written {
                 let correlation = active.frame.correlation;
-                let reports_start = active.frame.expiry.is_some() && correlation.is_some();
                 let sender = &self.core;
                 #[cfg(feature = "model-trace")]
-                let core = &self.core;
-                #[cfg(feature = "model-trace")]
-                let frames = active.frames();
-                let reports_out = &mut scratch.reports_batch;
+                let unstarted = active.offset == 0;
                 let attempt = write_attempt(
                     active,
                     &self.core.cancelled,
@@ -6409,28 +6375,17 @@ impl Task {
                         }
                         written
                     },
-                    &mut || {
-                        if reports_start {
-                            reports_out.push(Report::Written(Written::Started { correlation }));
-                        }
-                        #[cfg(feature = "model-trace")]
-                        core.trace("task", || {
-                            credit_record(
-                                "Start",
-                                serde_json::json!({ "frames": frames, "timed": reports_start }),
-                            )
-                        });
-                        true
-                    },
                 );
+                #[cfg(feature = "model-trace")]
+                if unstarted && active.offset > 0 {
+                    self.core.trace("task", || {
+                        credit_record("Start", serde_json::json!({ "frames": active.frames() }))
+                    });
+                }
                 match attempt {
                     Ok(Attempt::Done) => active.written = true,
                     Ok(Attempt::Advanced) => {
                         progressed = true;
-                        if !scratch.reports_batch.is_empty() {
-                            self.core
-                                .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
-                        }
                         continue;
                     }
                     Ok(Attempt::Blocked) => break,
@@ -6712,8 +6667,8 @@ impl Driven for Task {
                 self.watermark.advance(&self.core, in_progress, held);
             }
             Err(code) => {
-                // A successful write or first byte can precede this failure in
-                // the same turn. Publish its evidence before finish_task emits
+                // A successful write can precede this failure in the same
+                // turn. Publish its evidence before finish_task emits
                 // failures for the remaining correlated writes.
                 if !scratch.reports_batch.is_empty() {
                     let _ = self
@@ -8158,7 +8113,6 @@ mod tests {
                     clock.set(reading(expiry.expiry.deadline()));
                     Err(io::Error::from(error_kind))
                 },
-                || panic!("no byte was accepted"),
             );
             assert_eq!(result, Err(WriteFailure::NotStarted));
             assert_eq!(attempts.get(), 1);
@@ -8188,7 +8142,6 @@ mod tests {
             &control(),
             &ticks_of(clock.clone()),
             |_, _| panic!("expired_retained_reached_socket"),
-            || panic!("expired_retained_reported_started"),
         );
         assert_eq!(
             result,
@@ -8203,7 +8156,6 @@ mod tests {
         let (mut bytes, expiry) = timed_frame();
         let original = bytes.clone();
         let attempts = Cell::new(0);
-        let starts = Cell::new(0);
         let mut observed = Vec::new();
         let result = write_attempts(
             &mut bytes,
@@ -8215,19 +8167,15 @@ mod tests {
                 let count = if attempts.get() == 1 { 1 } else { part.len() };
                 observed.extend_from_slice(&part[..count]);
                 // The blocking first attempt was authorized while fresh. Its
-                // positive result can arrive after the deadline.
+                // positive result can arrive after the deadline, and nothing
+                // reads the clock after it.
                 clock.set(reading(expiry.expiry.deadline()));
-                Ok(count)
-            },
-            || {
-                starts.set(starts.get() + 1);
                 clock.fail(TimeError::ClockUnavailable);
-                true
+                Ok(count)
             },
         );
         assert_eq!(result, Ok(()));
         assert_eq!(attempts.get(), 2);
-        assert_eq!(starts.get(), 1);
         assert_eq!(observed, bytes);
         assert_eq!(
             &bytes[expiry.value_offset.unwrap()..expiry.value_offset.unwrap() + 4],
@@ -8257,7 +8205,6 @@ mod tests {
                     &control(),
                     &ticks_of(clock),
                     |_, _| panic!("a write without a time"),
-                    || panic!("a start without a time"),
                 ),
                 Err(WriteFailure::Failed("session_clock_unavailable"))
             );
@@ -8269,7 +8216,7 @@ mod tests {
         let (mut bytes, mut expiry) = timed_frame();
         expiry.started = true;
         let clock = Arc::new(FakeClock::new(reading(expiry.expiry.deadline())));
-        let starts = Cell::new(0);
+        let attempts = Cell::new(0);
         assert_eq!(
             write_attempts(
                 &mut bytes,
@@ -8277,20 +8224,17 @@ mod tests {
                 &control(),
                 &ticks_of(clock),
                 |part, _| {
+                    attempts.set(attempts.get() + 1);
                     assert_eq!(
                         &part[expiry.value_offset.unwrap()..expiry.value_offset.unwrap() + 4],
                         &[0; 4]
                     );
                     Ok(part.len())
                 },
-                || {
-                    starts.set(starts.get() + 1);
-                    true
-                },
             ),
             Ok(())
         );
-        assert_eq!(starts.get(), 1);
+        assert_eq!(attempts.get(), 1);
     }
 
     #[test]
@@ -8324,7 +8268,6 @@ mod tests {
                 &control(),
                 &ticks_of(Arc::new(FakeClock::new(reading(100)))),
                 |_, _| panic!("bad patch granted I/O"),
-                || panic!("bad patch cannot start"),
             ),
             Err(WriteFailure::Failed("output_expiry_offset"))
         );
@@ -8525,11 +8468,7 @@ mod tests {
             let started = Instant::now();
             connection.hold_output(false);
             for _ in 0..count {
-                let mut receipt = connection.written.recv_timeout(Duration::from_secs(1));
-                // A frame with an expiry reports its first byte first.
-                if matches!(receipt, Ok(Written::Started { .. })) {
-                    receipt = connection.written.recv_timeout(Duration::from_secs(1));
-                }
+                let receipt = connection.written.recv_timeout(Duration::from_secs(1));
                 assert!(
                     matches!(receipt, Ok(Written::Complete { .. })),
                     "{shape}: {receipt:?} after {:?}",
@@ -8661,7 +8600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_started_receipt_and_peer_ack_precede_the_local_completion_receipt() {
+    fn a_peer_ack_precedes_the_local_completion_receipt() {
         let clock = Arc::new(FakeClock::new(reading(100)));
         let (mut connection, mut peer) = pair_with_clock(ticks_of(clock));
         connection.pause_wire_progress(true);
@@ -8688,9 +8627,6 @@ mod tests {
                 report: WriteReport::CompleteAndWireProgress,
             })
             .unwrap();
-        assert!(
-            matches!(connection.written.recv_timeout(Duration::from_millis(600)).unwrap(), Written::Started {correlation:value} if value==correlation(1))
-        );
         let mut actual = vec![0; expected.len()];
         peer.set_read_timeout(Some(Duration::from_millis(600)))
             .unwrap();
@@ -8861,7 +8797,6 @@ mod tests {
                     &session,
                     &|| clock.get(),
                     &mut write,
-                    &mut || true,
                 );
                 let case = (before.duration_since(deadline - NS), after);
                 assert_eq!(
@@ -8968,7 +8903,7 @@ mod tests {
     /// ends the write at once: a positive short write, a refusal (EAGAIN)
     /// and an interruption each end it, and none buys another attempt.
     /// One nanosecond before the deadline none does. Progress keeps the
-    /// deadline where it was, and the first byte is reported started once.
+    /// deadline where it was.
     #[test]
     fn an_incomplete_attempt_at_or_past_the_deadline_cannot_buy_a_retry() {
         let session = ticks_of(Arc::new(FakeClock::new(reading(100))));
@@ -8987,7 +8922,7 @@ mod tests {
                 let case = format!("{kind:?}, read {after:?} for {deadline:?}");
                 let mut active = active_write(late_frames(false), 0, deadline);
                 let clock = Cell::new(deadline - NS - NS);
-                let (writes, starts) = (Cell::new(0), Cell::new(0));
+                let writes = Cell::new(0);
                 let mut write = |_: &[u8], _: &[u8]| {
                     writes.set(writes.get() + 1);
                     clock.set(after);
@@ -9003,10 +8938,6 @@ mod tests {
                     &session,
                     &|| clock.get(),
                     &mut write,
-                    &mut || {
-                        starts.set(starts.get() + 1);
-                        true
-                    },
                 );
                 let expected = if ends {
                     Err(WriteFailure::Failed("write_timeout"))
@@ -9019,7 +8950,7 @@ mod tests {
                 };
                 assert_eq!((result, writes.get()), (expected, 1), "{case}");
                 let short = usize::from(kind == io::ErrorKind::Other);
-                assert_eq!((active.offset, starts.get()), (short, short), "{case}");
+                assert_eq!(active.offset, short, "{case}");
                 assert_eq!(active.deadline, deadline, "{case}");
             }
         }
@@ -9041,7 +8972,6 @@ mod tests {
                 &session,
                 &|| clock.get(),
                 &mut write,
-                &mut || true,
             );
             assert_eq!(result, expected);
         }
@@ -9071,14 +9001,7 @@ mod tests {
             panic!("an expired frame reached the socket")
         };
         assert_eq!(
-            write_attempt(
-                &mut active,
-                &control(),
-                &session,
-                &overdue,
-                &mut write,
-                &mut || true
-            ),
+            write_attempt(&mut active, &control(), &session, &overdue, &mut write),
             Err(WriteFailure::NotStarted)
         );
         let mut active = active_write(late_frames(true), 1, deadline);
@@ -9094,7 +9017,6 @@ mod tests {
                 &ticks_of(Arc::new(FakeClock::new(reading(100)))),
                 &overdue,
                 &mut write,
-                &mut || true
             ),
             Err(WriteFailure::Failed("cancelled"))
         );
@@ -9104,7 +9026,7 @@ mod tests {
     /// at the task: a coalesced write whose short attempt crosses the
     /// deadline reports the frames that left whole complete and the rest
     /// failed, each once, after one socket write; a timed frame whose first
-    /// bytes left in that attempt is reported started, then failed, once.
+    /// bytes left in that attempt is reported failed, once.
     #[test]
     fn an_overdue_incomplete_write_reports_its_prefix_and_its_remainder_once() {
         // Three coalesced frames of two bytes; the attempt takes three.
@@ -9156,9 +9078,8 @@ mod tests {
         connection.drain_written(&mut written, 8);
         assert!(
             matches!(written.as_slice(), [
-                Written::Started { correlation: started },
                 Written::Failed { correlation: failed, code: "write_timeout" },
-            ] if *started == correlation(1) && *failed == correlation(1)),
+            ] if *failed == correlation(1)),
             "{written:?}"
         );
     }
@@ -12601,7 +12522,6 @@ mod tests {
                 .map(|receipt| match receipt {
                     Written::Complete { .. } => "Complete",
                     Written::Failed { .. } => "Failed",
-                    Written::Started { .. } => "Started",
                     Written::NotStarted { .. } => "NotStarted",
                 })
                 .collect()

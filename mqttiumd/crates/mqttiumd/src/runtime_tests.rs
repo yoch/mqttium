@@ -2382,24 +2382,18 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
         // those same values unchanged to the unread reactor lane: no invented
         // FrameResult or StoreReply.
         let (held_tx, held_rx) = std::sync::mpsc::sync_channel(net::WRITTEN_SLOTS);
-        let mut genuine_started = false;
         loop {
             let receipt = runtime.peers[&subscriber]
                 .io
                 .written
                 .recv_timeout(PATIENCE)
                 .unwrap();
-            genuine_started |= matches!(&receipt, net::Written::Started { correlation: Some((effect, key)) } if *effect == target.frame && *key == connection);
             let complete = matches!(&receipt, net::Written::Complete { correlation: Some((effect, key)), .. } if *effect == target.frame && *key == connection);
             held_tx.send(receipt).unwrap();
             if complete {
                 break;
             }
         }
-        assert!(
-            genuine_started,
-            "actual positive socket write receipt must precede Complete"
-        );
         runtime.peers.get_mut(&subscriber).unwrap().io.written = held_rx.into();
         let before =
             mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite")).unwrap();
@@ -11744,7 +11738,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                     } if effect == old_target.frame && connection == old_connection => {
                         break bytes;
                     }
-                    net::Written::Started { .. } | net::Written::Complete { .. } => {}
+                    net::Written::Complete { .. } => {}
                     other => panic!("unexpected old write observation: {other:?}"),
                 }
             };

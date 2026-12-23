@@ -1,7 +1,7 @@
 {
   "format": "mqttiumd.product-event",
   "schema_version": 1,
-  "seq": "5",
+  "seq": "4",
   "pid": 1,
   "kind": "message_transmission_not_started",
   "details": {

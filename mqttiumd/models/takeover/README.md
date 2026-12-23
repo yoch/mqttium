@@ -108,7 +108,7 @@ generation it was submitted on; its receipt and its result carry that
   session is no longer bound to, with a Failed result at once
   ("unusable_generation"). The model has no such frame: its results are
   those of submitted frames.
-- `StalledState::reports`, Started, NotStarted, the receipts a turn holds
+- `StalledState::reports`, NotStarted, the receipts a turn holds
   and the writes that carry several frames, which `MTransportCredit`
   models. A frame is written in one step, one frame per write, and its
   receipt is published before the next frame is taken.
@@ -310,7 +310,7 @@ The family `takeover` of `models/check_trace.py` (its code in
 `models/trace_takeover.py`, selftests `models/test_trace_takeover.py`),
 trace specification `trace/MTakeoverInFlightTrace.tla`, judged against
 MTakeoverInFlight with NumOld and NumNew of the run (1 and 2, or 2 and 3),
-OutSlots 256, WrittenCap 522, Preserve, not Deferred, Mutation `none`.
+OutSlots 256, WrittenCap 265, Preserve, not Deferred, Mutation `none`.
 MTakeoverInFlight separates the task's publication of its terminal
 receipts (`TaskFinish`) from `retire`'s store of `finished` (`TaskFlag`),
 and the core's load of it that returned true (`CoreSeeFinished`, `seen`)
@@ -359,7 +359,7 @@ blocked on a full socket, not a write the shutdown fails: `TaskWrite`'s
 failing branch), a write the task reports before taking the next (reports
 are flushed in batches: a run that takes before it reports is refused),
 coalesced or expiring writes (not recorded, refused if they occur), the
-`Started` and `NotStarted` receipts (not in the model, not recorded),
+`NotStarted` receipts (not in the model, not recorded),
 MQTT 5 (its DISCONNECT 0x8e is MDisconnectQueue's), TLS
 (`Deferred`), delivery shards, a late result of the old connection after
 the new binding, or another schedule.

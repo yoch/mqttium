@@ -14,8 +14,8 @@
 (*   nothing behind it (e.g. DISCONNECT) is read until credit returns;     *)
 (* - ShardAckCredit stays charged across ShardInbox and worker ack_inputs  *)
 (*   until the worker consumes/drops it;                                   *)
-(* - WriteSlot is charged on reserve_write, untouched by Written::Started, *)
-(*   and released once when the terminal Written receipt is dropped.       *)
+(* - WriteSlot is charged on reserve_write and released once, when the     *)
+(*   shard drops the frame's one Written receipt.                          *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -40,14 +40,11 @@ VARIABLES
     writeSlots,
     writesAdmitted,
     activeWrites,
-    startedSent,
-    pendingStartWritten,
-    pendingTermWritten
+    pendingWritten
 
 vars == << wireIdx, availAck, pendingAck, unpaidAck, inbox, shardAcks,
            routedAcks, coordIn, readNonAckZeroCredit, writeSlots,
-           writesAdmitted, activeWrites, startedSent,
-           pendingStartWritten, pendingTermWritten >>
+           writesAdmitted, activeWrites, pendingWritten >>
 
 Init ==
     /\ wireIdx = 1
@@ -62,9 +59,7 @@ Init ==
     /\ writeSlots = WriteCap
     /\ writesAdmitted = 0
     /\ activeWrites = 0
-    /\ startedSent = 0
-    /\ pendingStartWritten = 0
-    /\ pendingTermWritten = 0
+    /\ pendingWritten = 0
 
 \* ConnCore::plan_read promotes a parked unpaid ACK once credit returns.
 PromoteUnpaid ==
@@ -76,8 +71,7 @@ PromoteUnpaid ==
     /\ routedAcks' = routedAcks \cup {unpaidAck}
     /\ unpaidAck' = 0
     /\ UNCHANGED << wireIdx, shardAcks, coordIn, readNonAckZeroCredit,
-                    writeSlots, writesAdmitted, activeWrites, startedSent,
-                    pendingStartWritten, pendingTermWritten >>
+                    writeSlots, writesAdmitted, activeWrites, pendingWritten >>
 
 \* ConnCore::plan_read + push_incoming_batch when ACK credit > 0.
 ReadWithCredit ==
@@ -95,8 +89,7 @@ ReadWithCredit ==
            /\ UNCHANGED << availAck, pendingAck, inbox, routedAcks >>
     /\ wireIdx' = wireIdx + 1
     /\ UNCHANGED << unpaidAck, shardAcks, readNonAckZeroCredit,
-                    writeSlots, writesAdmitted, activeWrites, startedSent,
-                    pendingStartWritten, pendingTermWritten >>
+                    writeSlots, writesAdmitted, activeWrites, pendingWritten >>
 
 \* ConnCore::plan_read + park_unpaid_ack when ACK credit = 0.
 ReadWithoutCredit ==
@@ -112,8 +105,7 @@ ReadWithoutCredit ==
            /\ UNCHANGED unpaidAck
     /\ wireIdx' = wireIdx + 1
     /\ UNCHANGED << availAck, pendingAck, inbox, shardAcks, routedAcks,
-                    writeSlots, writesAdmitted, activeWrites, startedSent,
-                    pendingStartWritten, pendingTermWritten >>
+                    writeSlots, writesAdmitted, activeWrites, pendingWritten >>
 
 \* DeliveryShardWorker::drain_io_events moves ACK from ShardInbox to ack_inputs.
 ShardDrainInbox ==
@@ -126,8 +118,7 @@ ShardDrainInbox ==
        ELSE
            /\ UNCHANGED << availAck, pendingAck >>
     /\ UNCHANGED << wireIdx, unpaidAck, routedAcks, coordIn, readNonAckZeroCredit,
-                    writeSlots, writesAdmitted, activeWrites, startedSent,
-                    pendingStartWritten, pendingTermWritten >>
+                    writeSlots, writesAdmitted, activeWrites, pendingWritten >>
 
 \* DeliveryShardWorker::drain_inputs steps ACK and drops ShardAckCredit.
 ShardStepAck ==
@@ -140,8 +131,7 @@ ShardStepAck ==
            /\ pendingAck' = pendingAck - 1
     /\ UNCHANGED << wireIdx, unpaidAck, inbox, routedAcks, coordIn,
                     readNonAckZeroCredit, writeSlots, writesAdmitted,
-                    activeWrites, startedSent, pendingStartWritten,
-                    pendingTermWritten >>
+                    activeWrites, pendingWritten >>
 
 \* ShardIoRoute::reserve_write on outgoing frame admission.
 AdmitWrite ==
@@ -151,48 +141,26 @@ AdmitWrite ==
     /\ writesAdmitted' = writesAdmitted + 1
     /\ activeWrites' = activeWrites + 1
     /\ UNCHANGED << wireIdx, availAck, pendingAck, unpaidAck, inbox, shardAcks,
-                    routedAcks, coordIn, readNonAckZeroCredit, startedSent,
-                    pendingStartWritten, pendingTermWritten >>
+                    routedAcks, coordIn, readNonAckZeroCredit, pendingWritten >>
 
-\* ShardIoRoute::written_event for Written::Started (does not free WriteSlot).
-EmitWriteStarted ==
-    /\ activeWrites > startedSent
-    /\ startedSent' = startedSent + 1
-    /\ pendingStartWritten' = pendingStartWritten + 1
-    /\ IF Mutation = "DoubleWriteFree" THEN
-           writeSlots' = writeSlots + 1
-       ELSE
-           UNCHANGED writeSlots
-    /\ UNCHANGED << wireIdx, availAck, pendingAck, unpaidAck, inbox, shardAcks,
-                    routedAcks, coordIn, readNonAckZeroCredit, writesAdmitted,
-                    activeWrites, pendingTermWritten >>
-
-\* ShardIoRoute::written_event for terminal Written::Complete/Failed/NotStarted.
-EmitWriteTerminal ==
+\* ShardIoRoute::written_event for Written::Complete/Failed/NotStarted.
+\* DoubleWriteFree frees the slot here too.
+EmitWritten ==
     /\ activeWrites > 0
     /\ activeWrites' = activeWrites - 1
-    /\ startedSent' = IF startedSent > activeWrites - 1 THEN activeWrites - 1 ELSE startedSent
-    /\ pendingTermWritten' = pendingTermWritten + 1
+    /\ pendingWritten' = pendingWritten + 1
+    /\ writeSlots' = IF Mutation = "DoubleWriteFree" THEN writeSlots + 1 ELSE writeSlots
     /\ UNCHANGED << wireIdx, availAck, pendingAck, unpaidAck, inbox, shardAcks,
-                    routedAcks, coordIn, readNonAckZeroCredit, writeSlots,
-                    writesAdmitted, pendingStartWritten >>
+                    routedAcks, coordIn, readNonAckZeroCredit, writesAdmitted >>
 
-\* Shard consumes Written::Started (drops ShardWrittenCredit without WriteSlot).
-ShardConsumeStarted ==
-    /\ pendingStartWritten > 0
-    /\ pendingStartWritten' = pendingStartWritten - 1
-    /\ UNCHANGED << wireIdx, availAck, pendingAck, unpaidAck, inbox, shardAcks,
-                    routedAcks, coordIn, readNonAckZeroCredit, writeSlots,
-                    writesAdmitted, activeWrites, startedSent, pendingTermWritten >>
-
-\* Shard consumes terminal Written (drops WriteSlot, returning 1 slot).
-ShardConsumeTerminal ==
-    /\ pendingTermWritten > 0
-    /\ pendingTermWritten' = pendingTermWritten - 1
+\* Shard consumes a Written (drops WriteSlot, returning 1 slot).
+ShardConsumeWritten ==
+    /\ pendingWritten > 0
+    /\ pendingWritten' = pendingWritten - 1
     /\ writeSlots' = writeSlots + 1
     /\ UNCHANGED << wireIdx, availAck, pendingAck, unpaidAck, inbox, shardAcks,
                     routedAcks, coordIn, readNonAckZeroCredit, writesAdmitted,
-                    activeWrites, startedSent, pendingStartWritten >>
+                    activeWrites >>
 
 Terminal ==
     /\ wireIdx > Len(Wire)
@@ -201,8 +169,7 @@ Terminal ==
     /\ shardAcks = << >>
     /\ writesAdmitted = MaxWrites
     /\ activeWrites = 0
-    /\ pendingStartWritten = 0
-    /\ pendingTermWritten = 0
+    /\ pendingWritten = 0
 
 Done == Terminal /\ UNCHANGED vars
 
@@ -213,10 +180,8 @@ Next ==
     \/ ShardDrainInbox
     \/ ShardStepAck
     \/ AdmitWrite
-    \/ EmitWriteStarted
-    \/ EmitWriteTerminal
-    \/ ShardConsumeStarted
-    \/ ShardConsumeTerminal
+    \/ EmitWritten
+    \/ ShardConsumeWritten
     \/ Done
 
 Spec == Init /\ [][Next]_vars
@@ -228,16 +193,14 @@ TypeOK ==
     /\ readNonAckZeroCredit \in BOOLEAN
     /\ writesAdmitted \in 0..MaxWrites
     /\ activeWrites \in 0..MaxWrites
-    /\ startedSent \in 0..MaxWrites
-    /\ pendingStartWritten \in 0..MaxWrites
-    /\ pendingTermWritten \in 0..MaxWrites
+    /\ pendingWritten \in 0..MaxWrites
 
 BudgetBounded ==
     /\ availAck >= 0 /\ availAck <= AckCap
     /\ availAck + pendingAck = AckCap
     /\ pendingAck = Len(inbox) + Len(shardAcks)
     /\ writeSlots >= 0 /\ writeSlots <= WriteCap
-    /\ writeSlots + activeWrites + pendingTermWritten = WriteCap
+    /\ writeSlots + activeWrites + pendingWritten = WriteCap
 
 DisconnectNeverOvertakesAck ==
     (\E i \in 1..Len(coordIn) : coordIn[i] = 4) => ({1, 3} \subseteq routedAcks)

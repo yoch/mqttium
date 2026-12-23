@@ -48,7 +48,7 @@
 (*     connection when its ConnectionClosed is applied.                    *)
 (*                                                                         *)
 (* The owner takes its inputs from several lanes whose relative order the  *)
-(* model does not fix: `inbox` is a set. `StalledState::reports`, Started, *)
+(* model does not fix: `inbox` is a set. `StalledState::reports`,          *)
 (* NotStarted and the writes that carry several frames are in              *)
 (* MTransportCredit; the DISCONNECT of MQTT 5 and the seal it puts on the  *)
 (* output queue are in MDisconnectQueue; the Will barrier and the store    *)

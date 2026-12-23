@@ -9,8 +9,8 @@ connections routed to a delivery shard (`--delivery-shards K >= 1`).
 ## Questions
 
 - Are ACK credits and write-receipt slots conserved across socket reads,
-  `ShardInbox`, worker retry queues, `Written::Started`, and terminal `Written`
-  completions? (`BudgetBounded`)
+  `ShardInbox`, worker retry queues, and `Written` receipts?
+  (`BudgetBounded`)
 - Can a `DISCONNECT` ever overtake an earlier `PUBACK`/`PUBREC`/`PUBCOMP` that
   was parked for lack of ACK credit? (`DisconnectNeverOvertakesAck`)
 - Can a non-ACK packet (such as `PINGREQ`) still progress when `ShardAckBudget`
@@ -27,7 +27,7 @@ connections routed to a delivery shard (`--delivery-shards K >= 1`).
 | `reach-nonack-zero-credit` | `None` | `NeverReadNonAckAtZeroCredit` violated |
 | `mut-no-park` | `NoPark` (continues reading behind unpaid ACK) | `DisconnectNeverOvertakesAck` violated |
 | `mut-early-credit` | `EarlyCredit` (frees ACK credit at inbox drain) | `BudgetBounded` violated |
-| `mut-double-write-free` | `DoubleWriteFree` (frees `WriteSlot` on `Started`) | `BudgetBounded` violated |
+| `mut-double-write-free` | `DoubleWriteFree` (frees `WriteSlot` when the receipt enters the inbox, and again when it is dropped) | `BudgetBounded` violated |
 
 ## Running
 
@@ -48,8 +48,6 @@ python ../tools/formal/run_tlc.py --models-dir models/shard-ack-route
 | `ShardDrainInbox` | `DeliveryShardWorker::drain_io_events` | `sharded_ack_backpressure_preserves_the_unread_suffix_and_write_receipts` |
 | `ShardStepAck` | `DeliveryShardWorker::drain_inputs` dropping `ShardAckCredit` | `sharded_ack_backpressure_preserves_the_unread_suffix_and_write_receipts` |
 | `AdmitWrite` | `ShardIoRoute::reserve_write` | `shard_socket_close_reports_only_admitted_unfinished_writes_once` |
-| `EmitWriteStarted` | `ShardIoRoute::written_event(Written::Started)` | `shard_socket_close_reports_only_admitted_unfinished_writes_once` |
-| `EmitWriteTerminal` | `ShardIoRoute::written_event(Written::Complete/Failed)` | `shard_socket_close_reports_only_admitted_unfinished_writes_once` |
-| `ShardConsumeStarted` | `DeliveryShardWorker::handle_written(Started)` | `shard_socket_close_reports_only_admitted_unfinished_writes_once` |
-| `ShardConsumeTerminal` | `DeliveryShardWorker::handle_written(Complete/Failed)` dropping `WriteSlot` | `shard_socket_close_reports_only_admitted_unfinished_writes_once` |
+| `EmitWritten` | `ShardIoRoute::written_event` | `shard_socket_close_reports_only_admitted_unfinished_writes_once` |
+| `ShardConsumeWritten` | `DeliveryShardWorker::handle_written` dropping `WriteSlot` | `shard_socket_close_reports_only_admitted_unfinished_writes_once` |
 | `Done` | quiescent terminal state | `sharded_ack_backpressure_preserves_the_unread_suffix_and_write_receipts` |

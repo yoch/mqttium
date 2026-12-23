@@ -2800,14 +2800,12 @@ impl DeliveryShardWorker {
                 } => {
                     #[cfg(feature = "model-trace")]
                     let traced = match &written {
-                        Written::Started { correlation }
-                        | Written::NotStarted { correlation }
+                        Written::NotStarted { correlation }
                         | Written::Complete { correlation, .. }
                         | Written::Failed { correlation, .. } => *correlation,
                     };
                     let reported = match &written {
-                        Written::Started { correlation }
-                        | Written::NotStarted { correlation }
+                        Written::NotStarted { correlation }
                         | Written::Complete { correlation, .. }
                         | Written::Failed { correlation, .. } => *correlation,
                     };
@@ -2867,11 +2865,6 @@ impl DeliveryShardWorker {
         written: Written,
     ) -> Result<(), Failure> {
         match written {
-            Written::Started {
-                correlation: Some((effect, connection)),
-            } => {
-                self.written_frame_is_pending(route, effect, connection)?;
-            }
             Written::NotStarted {
                 correlation: Some((effect, connection)),
             } => {

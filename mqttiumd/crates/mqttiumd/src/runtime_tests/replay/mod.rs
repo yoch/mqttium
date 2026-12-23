@@ -66,7 +66,7 @@
 //! no actor, runs no step and moves no time. The transport facts it names are read in what the
 //! transport queued for the coordinator, without taking it: a packet of a
 //! given kind, or the receipt of a completed write of a given size (a
-//! closed transport publishes neither, and a started write is not a
+//! closed transport publishes neither, and an expired write is not a
 //! completed one). A fact that does not come fails the replay; one that
 //! can no longer come (the transport ended its publications) fails it at
 //! once. What was queued and the end are read under one hold of the

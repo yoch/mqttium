@@ -671,24 +671,25 @@ fn a_coordinator_failure_outlives_clean_worker_exits() {
     );
 }
 
-/// The scenario action of the next test: a started write, published to
-/// the coordinator as the transport publishes a write receipt.
-fn started_actions() -> Actions {
+/// The scenario action of the next test: a write that expired before its
+/// first byte, published to the coordinator as the transport publishes a
+/// write receipt.
+fn expired_actions() -> Actions {
     Rc::new(RefCell::new(
         |world: &mut World, words: &[&str]| match words {
-            ["publish-started", client] => {
+            ["publish-expired", client] => {
                 let generation = match world.generation(client) {
                     Ok(generation) => generation,
                     Err(reason) => return Some(Err(reason)),
                 };
                 let runtime = world.runtime.as_ref()?;
                 let io = &runtime.peers.get(&generation)?.io;
-                io.publish_written_for_test(net::Written::Started { correlation: None });
+                io.publish_written_for_test(net::Written::NotStarted { correlation: None });
                 // What the expectation read before it named the write: a
                 // pending receipt of a ready connection.
                 Some(
                     if io.has_pending_written() && runtime.ready_peers.holds(generation.get()) {
-                        Ok("a started write published".into())
+                        Ok("an expired write published".into())
                     } else {
                         Err("the receipt is not pending".into())
                     },
@@ -699,17 +700,17 @@ fn started_actions() -> Actions {
     ))
 }
 
-/// A started write is not a completed one: `expect written` does not
+/// An expired write is not a completed one: `expect written` does not
 /// take its receipt, though the lane holds a receipt and the connection
 /// is ready.
 #[test]
-fn a_started_write_does_not_satisfy_expect_written() {
-    let dir = Directory::new("started-write");
+fn an_expired_write_does_not_satisfy_expect_written() {
+    let dir = Directory::new("expired-write");
     let schedule = format!(
-        "{START_UP}connect B\nacceptor\ncoord\npublish-started B\npatience 300\nexpect written B 5\n"
+        "{START_UP}connect B\nacceptor\ncoord\npublish-expired B\npatience 300\nexpect written B 5\n"
     );
     let world = world(&dir.0, &schedule);
-    let refused = try_run(&world, &schedule, &started_actions()).unwrap_err();
+    let refused = try_run(&world, &schedule, &expired_actions()).unwrap_err();
     assert_eq!(
         refused,
         "completed write of 5 bytes of B did not happen within 300ms"

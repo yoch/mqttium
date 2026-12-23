@@ -4021,7 +4021,7 @@ message_details = {
     "message_expiry_removed": {"source": "durable_commit", "publication": "1/1/0/1", "index": 0, "target": "2"},
 }
 for index, kind in enumerate(("message_expiry_received", "message_expiry_sweep", "message_expiry_clock",
-        "message_transmission_started", "message_transmission_not_started", "message_expiry_applied",
+        "message_transmission_not_started", "message_expiry_applied",
         "message_expiry_result_dropped", "message_expiry_removed")):
     ok(f"product-{kind.replace('_', '-')}.json", env("mqttiumd.product-event", seq=str(index + 1), pid=1, kind=kind,
         details=message_details.get(kind, {"logical": "100", "code": "format_example"})))

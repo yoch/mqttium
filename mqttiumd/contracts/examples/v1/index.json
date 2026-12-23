@@ -169,7 +169,6 @@
     "contracts/examples/v1/valid/product-message-expiry-received.json",
     "contracts/examples/v1/valid/product-message-expiry-sweep.json",
     "contracts/examples/v1/valid/product-message-expiry-clock.json",
-    "contracts/examples/v1/valid/product-message-transmission-started.json",
     "contracts/examples/v1/valid/product-message-transmission-not-started.json",
     "contracts/examples/v1/valid/product-message-expiry-applied.json",
     "contracts/examples/v1/valid/product-message-expiry-result-dropped.json",

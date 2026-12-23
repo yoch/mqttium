@@ -192,7 +192,6 @@ pub fn check(workspace: &Workspace, document: &Value, report: &mut Report) {
                     | "message_expiry_received"
                     | "message_expiry_sweep"
                     | "message_expiry_clock"
-                    | "message_transmission_started"
                     | "message_transmission_not_started"
                     | "message_expiry_applied"
                     | "message_expiry_result_dropped"

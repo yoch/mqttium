@@ -14682,30 +14682,6 @@ impl Runtime<'_> {
             for written in batch.drain(..) {
                 self.progress = self.progress.wrapping_add(1);
                 match written {
-                    net::Written::Started { correlation } => {
-                        if let Some((effect, connection)) = correlation
-                            && self.frames.get(&effect).is_some_and(|frame| {
-                                frame.connection == connection
-                                    && matches!(
-                                        frame.kind,
-                                        FrameKind::Publish | FrameKind::Publish0
-                                    )
-                            })
-                        {
-                            self.events
-                                .emit(
-                                    "message_transmission_started",
-                                    json!({
-                                        "connection": connection.generation.get().to_string(),
-                                        "details": {
-                                            "effect": effect_text(effect),
-                                            "authority": "positive_socket_write",
-                                        },
-                                    }),
-                                )
-                                .map_err(event_failure)?;
-                        }
-                    }
                     net::Written::NotStarted { correlation } => {
                         if let Some((effect, connection)) = correlation
                             && let Some(pending) = self.frames.remove(&effect)

@@ -9,8 +9,6 @@ const READ_CHUNK: usize = 16 * 1024;
 // 16-byte AEAD tag and one inner content-type byte beyond its plaintext.
 const RECORD_OVERHEAD: usize = 22;
 const RECORD_BODY: usize = 16 * 1024;
-#[cfg(feature = "test-hooks")]
-const MUTANT_TLS_EARLY_STARTED: bool = false;
 
 pub(super) struct Task {
     pub core: Arc<ConnCore>,
@@ -855,13 +853,6 @@ impl Task {
             && self.armed("fragment-next-tls-publish");
         #[cfg(feature = "test-hooks")]
         if frame.expiry.is_some() && frame.correlation.is_some() {
-            if MUTANT_TLS_EARLY_STARTED {
-                scratch
-                    .reports_batch
-                    .push(Report::Written(Written::Started {
-                        correlation: frame.correlation,
-                    }));
-            }
             // A held barrier keeps this reactor thread: test builds only.
             if self.armed("hold-next-tls-frame") {
                 // Its records are sealed: an end here leaves it unsent,
@@ -1019,14 +1010,8 @@ impl Task {
             Err(error) if retryable(&error) => return self.unfinished(encoded.deadline, false),
             Err(_) => return Err("tls_write_io"),
         };
+        #[cfg(feature = "test-hooks")]
         let first = encoded.offset == 0;
-        if first && encoded.frame.expiry.is_some() && encoded.frame.correlation.is_some() {
-            scratch
-                .reports_batch
-                .push(Report::Written(Written::Started {
-                    correlation: encoded.frame.correlation,
-                }));
-        }
         encoded.offset += count;
         #[cfg(feature = "test-hooks")]
         if first && encoded.fragment {
@@ -2880,9 +2865,6 @@ mod tests {
         receipts(connection)
             .iter()
             .map(|receipt| match receipt {
-                Written::Started { correlation } => {
-                    format!("Started {}", correlation.unwrap().0.sequence.get())
-                }
                 Written::Complete { correlation, .. } => {
                     format!("Complete {}", correlation.unwrap().0.sequence.get())
                 }
@@ -2976,11 +2958,6 @@ mod tests {
                 let before = connection.socket_writes();
                 let turn = task.turn(&mut scratch);
                 assert_eq!(connection.socket_writes() - before, 1, "{what}");
-                let started = if boxed {
-                    vec!["Started 1".to_owned()]
-                } else {
-                    vec![]
-                };
                 match case {
                     "writable" | "early" => {
                         assert!(turn.is_ok(), "{what}: {turn:?}");
@@ -2994,9 +2971,7 @@ mod tests {
                         let mut received = vec![0u8; plaintext.len()];
                         client.read_exact(&mut received).unwrap();
                         assert_eq!(received.len(), plaintext.len(), "{what}");
-                        let mut expected = started;
-                        expected.push("Complete 1".to_owned());
-                        assert_eq!(receipt_names(&connection), expected, "{what}");
+                        assert_eq!(receipt_names(&connection), ["Complete 1"], "{what}");
                         // The transport goes on: the next frame leaves.
                         connection.try_send_outgoing(pingresp()).unwrap();
                         task.turn(&mut scratch).unwrap();
@@ -3008,9 +2983,11 @@ mod tests {
                         let code = turn.expect_err(&what);
                         assert_eq!(code, "tls_write_timeout", "{what}");
                         Box::new(task).finish(code);
-                        let mut expected = if case == "short" { started } else { vec![] };
-                        expected.push("Failed 1 tls_write_timeout".to_owned());
-                        assert_eq!(receipt_names(&connection), expected, "{what}");
+                        assert_eq!(
+                            receipt_names(&connection),
+                            ["Failed 1 tls_write_timeout"],
+                            "{what}"
+                        );
                         let sent = if case == "short" { 5 } else { 0 };
                         assert_eq!(raw_to_end(&mut client).len(), sent, "{what}");
                     }
@@ -3133,10 +3110,7 @@ mod tests {
             ("cancelled", 0)
         );
         Box::new(task).finish(code);
-        assert_eq!(
-            receipt_names(&connection),
-            ["Started 1", "Failed 1 cancelled"]
-        );
+        assert_eq!(receipt_names(&connection), ["Failed 1 cancelled"]);
         assert_eq!(connection.terminal_reason(), Some("cancelled"));
         assert_eq!(raw_to_end(&mut client).len(), 5);
     }

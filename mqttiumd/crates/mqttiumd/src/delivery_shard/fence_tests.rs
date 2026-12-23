@@ -1699,10 +1699,10 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
 /// before it changes anything. The frame's key, the key the report names
 /// and the generation of the route it came by must agree; otherwise the
 /// report is `frame_connection_mismatch`, the frame stays pending, and no
-/// terminal input or journal entry is made. Covered: a started write for
-/// another connection, a failed write of a retained frame for another
-/// connection, completed and not-started writes for another connection,
-/// and a correct correlation that arrives by another connection's route.
+/// terminal input or journal entry is made. Covered: a failed write of a
+/// retained frame for another connection, completed and not-started writes
+/// for another connection, and a correct correlation that arrives by another
+/// connection's route.
 #[test]
 fn shard_write_report_is_checked_before_it_changes_anything() {
     let queued = ConnectionKey {
@@ -1719,15 +1719,7 @@ fn shard_write_report_is_checked_before_it_changes_anything() {
         fn(EffectId, ConnectionKey) -> Written,
         ConnectionKey,
     );
-    let cases: [Case; 6] = [
-        (
-            "started-other-key",
-            other.generation,
-            |e, k| Written::Started {
-                correlation: Some((e, k)),
-            },
-            other,
-        ),
+    let cases: [Case; 5] = [
         (
             "failed-retained-other-key",
             other.generation,
