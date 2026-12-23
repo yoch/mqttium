@@ -138,7 +138,7 @@ written and which follow the clients, and when
 how many it has room for:
 
 ```text
-mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024; the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 229376 messages of one receiver and 32768 Wills
+mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024; the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 203889 messages of one receiver and 29127 Wills
 ```
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
@@ -160,25 +160,27 @@ its properties again, not its payload; a QoS 2 message that waits for its
 PUBREL once every receiver has it, its topic and its properties; a Will, its
 payload, its topic, the ClientID and the user of its client, and 1,024 bytes.
 
-The messages may take seven eighths of the limit, the retained ones, which are
-among them, half of it: a new message past that is refused, those accepted are
-kept. The last eighth is for the Wills of the clients that are connected or
-left without a DISCONNECT, and for the messages they become: that of a Will
-takes the place its Will had. So the client whose queue fills the store and
-whose connection is cut has its Will published at once, comes back, and
-empties its queue. The whole limit is never passed: as long as the store stays
-full, the messages of the Wills that no receiver has acknowledged take from
-the last eighth. Once they fill it, a CONNECT with a Will is refused (0x80, or
+The messages may take seven ninths of the limit, the retained ones, which are
+among them, four ninths: a new message past that is refused, those accepted are
+kept. Another ninth is for the Wills of the clients that are connected or left
+without a DISCONNECT, and for the messages they become: that of a Will takes
+the place its Will had. So the client whose queue fills the store and whose
+connection is cut has its Will published at once, comes back, and empties its
+queue. The limit is never passed: as long as the store stays full, the messages
+of the Wills that no receiver has acknowledged take from the ninth of the
+Wills. The last ninth is set apart for the retained messages that are replaced
+while a new subscriber has yet to receive them; nothing takes it in this
+version. Once the Wills fill theirs, a CONNECT with a Will is refused (0x80, or
 return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
 to wait, each of them after the first counting 256 bytes more. The number of
-the stored messages is limited in the same way
-(`mqttiumd_max_stored_messages`): of 65,536, a message counting for one with
-each of its receivers and a Will for one, seven eighths (57,344) are for the
-messages. The journal's
+the stored messages is limited too (`mqttiumd_max_stored_messages`): of
+65,536, a message counting for one with each of its receivers and a Will for
+one, seven eighths (57,344) are for the messages, the last for the Wills. The journal's
 `stored_messages_limit` record gives what the run obtained: `setting`, `of`
 (what it is a part of), `total_bytes`, `available_bytes` (`durable` only: what
-is free, or taken by the store already), `stored_bytes`, the whole, and its
-shares `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
+is free, or taken by the store already), `limit_bytes`, the whole,
+`stored_bytes`, the eight ninths of the messages and the Wills, and its shares
+`message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
 
 `mqttiumd_outgoing_messages_limit` is the limit of the outgoing messages, those
@@ -212,7 +214,9 @@ refused with `store_over_limit`, whose record names the `limit`
 `max_route_targets`, `max_retained_topics`, `max_wills`, `references`,
 `exchange_slots`, `receipt_slots`, `stored_bytes`, `retained_bytes` or
 `will_bytes`), what the store holds (`held`), what is `allowed` and the
-`setting` to raise, where one sizes it. That is decided before the run
+`setting` to raise, where one sizes it. Of `mqttiumd_stored_messages_limit`,
+`allowed` is the part above: eight ninths for `stored_bytes`, four for
+`retained_bytes`, one for `will_bytes`. That is decided before the run
 writes anything: a refused start changes nothing of what the store holds, a log
 whose end is torn or a checkpoint in progress included, and it opens again
 under limits that have room. Only a change of the file that a power cut
@@ -1578,7 +1582,7 @@ Will variants outside the received profile and general migration remain separate
 ## Durable retained values (record 0032)
 
 The normal preview stores up to 4,096 exact retained topics
-(`mqttiumd_max_retained_messages`), which may take half of
+(`mqttiumd_max_retained_messages`), which may take four ninths of
 `mqttiumd_stored_messages_limit` (32 topics and 1 MiB in the frozen profile).
 Each topic owns one reference independently of subscribers
 and producer session lifetime. It records the original producer ClientID for
@@ -1712,8 +1716,8 @@ targets. Offline recipients remain responsible references after source expiry.
 Existing receipt retirement protects kind17 publication/payload identities.
 
 There are at most 4,096 intentions by default (`mqttiumd_max_wills`), of 65,535 payload bytes and
-`mqttiumd_max_topic_bytes` topic bytes each. They and the messages they become have the last eighth of
-`mqttiumd_stored_messages_limit`, and of the number of stored messages, that no
+`mqttiumd_max_topic_bytes` topic bytes each. They and the messages they become have a ninth of
+`mqttiumd_stored_messages_limit`, and an eighth of the number of stored messages, that no
 other message takes. The receipts of the CONNECTs with a Will are bounded in the
 stores too, at 16 MiB, which the waits of the owner and the sweep of a start keep
 out of reach: a CONNECT waits for a collection, it is not refused. The session,

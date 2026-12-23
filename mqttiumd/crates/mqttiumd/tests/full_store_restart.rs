@@ -331,7 +331,11 @@ impl Broker {
     fn start(db: &Path, mode: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
             .args(["--existing-db", db.to_str().unwrap()])
-            .args(["--stored-messages-limit", &STORED.budget.stored.to_string()])
+            .args([
+                "--stored-messages-limit",
+                // The messages and the Wills have eight ninths of it.
+                &(STORED.budget.stored / 8 * 9).to_string(),
+            ])
             .args(["--listen", "127.0.0.1:0", "--storage-mode"])
             .args(mode.split(' '))
             .stdout(Stdio::piped())

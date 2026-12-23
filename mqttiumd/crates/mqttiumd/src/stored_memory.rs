@@ -97,6 +97,7 @@ struct Medium {
 pub struct Sizing {
     limit: SizeSetting,
     medium: Option<Medium>,
+    /// All that the setting gives.
     pub bytes: u64,
     /// Whether the configuration does not give the bytes themselves.
     calculated: bool,
@@ -140,11 +141,18 @@ impl Sizing {
         })
     }
 
+    /// What the messages and the Wills may take of it. The last ninth is for
+    /// the retained messages that were replaced and that a client still has
+    /// to receive.
+    const fn stored(&self) -> u64 {
+        self.bytes - self.bytes / 9
+    }
+
     /// The limits of a run of these `capacities`.
     #[must_use]
     pub const fn limits(&self, capacities: &Capacities) -> RunLimits {
         RunLimits {
-            limits: crate::writer::run_limits(self.bytes, capacities),
+            limits: crate::writer::run_limits(self.stored(), capacities),
             calculated: self.calculated,
         }
     }
@@ -152,9 +160,10 @@ impl Sizing {
     /// The journal's record of the size. The bytes are texts: they pass the
     /// 32-bit integers of the journal.
     pub fn details(&self) -> serde_json::Value {
-        let budget = crate::writer::limits(self.bytes).budget;
+        let budget = crate::writer::limits(self.stored()).budget;
         let mut details = json!({
             "setting": self.limit.to_string(),
+            "limit_bytes": self.bytes.to_string(),
             "stored_bytes": budget.stored.to_string(),
             "message_bytes": budget.messages().to_string(),
             "retained_bytes": budget.retained.to_string(),
@@ -460,7 +469,7 @@ mod tests {
             let run = Sizing::of(setting, medium)
                 .unwrap()
                 .limits(&Capacities::DEFAULT);
-            assert_eq!(run.limits.budget.stored, bytes, "{setting:?}");
+            assert_eq!(run.limits.budget.stored, bytes - bytes / 9, "{setting:?}");
             assert_eq!(run.calculated, calculated, "{setting:?}");
         }
         let over = OverLimit {
@@ -616,12 +625,13 @@ mod tests {
             wills: 100_000,
             ..Capacities::DEFAULT
         };
-        // 875,000 messages and 125,000 Wills of 1,024 bytes.
-        assert_eq!(of(1_024_000_000).short_of(&many), None);
+        // 875,000 messages and 125,000 Wills of 1,024 bytes, and a ninth.
+        assert_eq!(of(1_152_000_000).short_of(&many), None);
+        assert!(of(1_151_000_000).short_of(&many).is_some());
         assert_eq!(
             of(256 << 20).short_of(&many).as_deref(),
             Some(
-                "the 268435456 bytes of mqttiumd_stored_messages_limit 268435456 hold at most 229376 messages of one receiver and 32768 Wills"
+                "the 268435456 bytes of mqttiumd_stored_messages_limit 268435456 hold at most 203889 messages of one receiver and 29127 Wills"
             )
         );
         assert_eq!(of(256 << 20).short_of(&Capacities::DEFAULT), None);
@@ -642,8 +652,8 @@ mod tests {
             quarter.details(),
             json!({
                 "setting": "25%", "of": "file system", "total_bytes": "1000",
-                "available_bytes": "100", "stored_bytes": "250", "message_bytes": "219",
-                "retained_bytes": "125", "will_bytes": "31",
+                "available_bytes": "100", "limit_bytes": "250", "stored_bytes": "223",
+                "message_bytes": "196", "retained_bytes": "111", "will_bytes": "27",
             })
         );
         let tenth = Sizing::of(Some(SizeSetting::Percent(10)), Ok(medium)).unwrap();

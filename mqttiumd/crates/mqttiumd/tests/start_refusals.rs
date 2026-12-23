@@ -243,7 +243,7 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
         broker.stop();
         assert_eq!(
             details(&db, "stored_messages_limit")["stored_bytes"],
-            "4194304"
+            "3728271"
         );
 
         let args = limited(&db, mode, "1M");
@@ -257,14 +257,14 @@ fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
                 "code": "store_over_limit",
                 "limit": "stored_bytes",
                 "held": HELD.to_string(),
-                "allowed": "1048576",
+                "allowed": "932068",
                 "setting": "mqttiumd_stored_messages_limit",
             }),
             "{mode}"
         );
 
         // Another limit, that has room for it.
-        let mut broker = Broker::start(&limited(&db, mode, "3700K"));
+        let mut broker = Broker::start(&limited(&db, mode, "4000K"));
         assert_eq!(broker.retained(2), [900_000, 900_000], "{mode}");
         broker.stop();
         let _ = std::fs::remove_dir_all(&dir);
@@ -465,7 +465,9 @@ fn a_start_records_what_the_stored_messages_may_take() {
         assert_eq!(share["setting"], "10%", "{share}");
         assert!(share["of"].as_str().unwrap().starts_with(of), "{share}");
         let bytes = |name: &str| share[name].as_str().unwrap().parse::<u64>().unwrap();
-        assert_eq!(bytes("stored_bytes"), bytes("total_bytes") / 10, "{share}");
+        let limit = bytes("limit_bytes");
+        assert_eq!(limit, bytes("total_bytes") / 10, "{share}");
+        assert_eq!(bytes("stored_bytes"), limit - limit / 9, "{share}");
         assert_eq!(bytes("retained_bytes"), bytes("stored_bytes") / 2);
         assert_eq!(bytes("will_bytes"), bytes("stored_bytes") / 8);
         assert_eq!(
