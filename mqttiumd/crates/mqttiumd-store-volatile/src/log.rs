@@ -4520,15 +4520,16 @@ mod tests {
     use mqttiumd_contract::retained::ReplaySubscriptions;
     use mqttiumd_lab::store::conformance::{World, operation_id, publication_id, wide};
     use mqttiumd_lab::store::replay_conformance;
+    use mqttiumd_lab::store::retained_conformance::expiry::at;
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_lab::store::wide_conformance;
     use mqttiumd_store_api::DurableState;
     use mqttiumd_store_sqlite::{OpenError, StoredState};
 
     use super::{
-        AdminCommand, AdminDone, Arc, AtomicU64, Command, DurableStore, FRAME_FOOTER_LEN,
-        FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogStore, MessageTime, Ordering, Qos,
-        Recipe, SharedBytes, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, crc32c,
+        AdminCommand, AdminDone, Arc, AtomicU64, Command, DurableStore, ExpiryCursor,
+        FRAME_FOOTER_LEN, FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogStore, MessageTime,
+        Ordering, Qos, Recipe, SharedBytes, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, crc32c,
         decode_wal_header, encode_command_record, encode_expire_messages_record, encode_wal_header,
         replay_frame_body, seal_segment, tags_equal,
     };
@@ -4843,6 +4844,30 @@ mod tests {
                 assert_eq!(recovered.snapshot(), store.snapshot());
             }
         }
+    }
+
+    /// The pages of a sweep that stops within a message come back from their
+    /// records.
+    #[test]
+    fn the_slices_of_a_wide_message_come_back_from_their_records() {
+        let world = wide_conformance::world_with_a_wide_message_that_expires();
+        let state = world.store.snapshot().unwrap();
+        let mut store = VolatileStore::reopen(state.clone());
+        let mut recovered = VolatileStore::reopen(state);
+        let (mut after, mut within) = (None, 0);
+        loop {
+            let mut body = 1u16.to_be_bytes().to_vec();
+            encode_expire_messages_record(&mut body, at(2), after, 4);
+            replay_frame_body(&body, &mut recovered).unwrap();
+            after = store.expire_messages(at(2), after, 4).unwrap().next;
+            assert_eq!(recovered.snapshot(), store.snapshot());
+            match after {
+                None => break,
+                Some(ExpiryCursor::WithinPublication(_)) => within += 1,
+                Some(ExpiryCursor::AfterPublication(_)) => {}
+            }
+        }
+        assert_eq!(within, 2);
     }
 
     /// A sweep whose cursor is of no kind, or whose limit no caller may give,

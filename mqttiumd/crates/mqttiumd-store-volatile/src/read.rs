@@ -21,10 +21,10 @@ use mqttiumd_contract::will::{
     MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
 };
 use mqttiumd_store_api::{
-    Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
-    MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OperationRecord,
-    PayloadRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES, SessionState, WillPage, WorkPage,
+    Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES, ObligationPhase,
+    ObligationRecord, OperationRecord, PayloadRecord, ReadBudget, ReadError, RecoveryCursor,
+    RecoveryPage, RecoveryRefused, RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES,
+    SessionState, WillPage, WorkPage,
 };
 
 use crate::VolatileStore;
@@ -318,11 +318,12 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
     Ok(())
 }
 
-/// Called by the expiry sweep only, after it moved the inline rows to the
-/// general tables.
+/// Whether a sweep can read the message `id`, `visited` copies of which it
+/// visits. Called after the inline rows moved to the general tables.
 pub(crate) fn check_message_candidate(
     store: &VolatileStore,
     id: PublicationId,
+    visited: u64,
 ) -> Result<(), ReadError> {
     debug_assert!(store.inline_live.is_empty(), "sweep reads general rows");
     let publication = store.publications.get(&id).ok_or(ReadError::InvalidData)?;
@@ -335,19 +336,7 @@ pub(crate) fn check_message_candidate(
     {
         return Err(ReadError::InvalidData);
     }
-    let mut references = 0u64;
-    for delivery in store.deliveries_of(id, 0) {
-        let record = store
-            .obligations
-            .get(&delivery)
-            .ok_or(ReadError::InvalidData)?;
-        references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if references > MESSAGE_EXPIRY_SWEEP_DELIVERIES as u64 {
-            return Err(ReadError::LimitExceeded);
-        }
-        check_delivery_metadata(store, delivery, record)?;
-        delivery_claim(store, delivery, record)?;
-    }
+    let mut references = visited;
     if !store.validated {
         for (delivery, _) in store.outbound.iter() {
             if delivery.publication == id && !store.obligations.contains_key(&delivery) {

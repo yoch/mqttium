@@ -1966,7 +1966,13 @@ fn cancel_session(
     })
 }
 
-fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<(), ReadError> {
+/// Whether a sweep can read the message `id` and those of its copies that it
+/// visits.
+fn check_message_candidate(
+    state: &DurableState,
+    id: PublicationId,
+    visited: &[(&DeliveryId, &ObligationRecord)],
+) -> Result<(), ReadError> {
     let publication = state.publications.get(&id).ok_or(ReadError::InvalidData)?;
     if publication.topic.is_empty()
         || publication.topic.len() > STORED_TOPIC_BYTES
@@ -1976,27 +1982,16 @@ fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<()
     {
         return Err(ReadError::InvalidData);
     }
-    let range = DeliveryId {
-        publication: id,
-        index: 0,
-    }..=DeliveryId {
-        publication: id,
-        index: u32::MAX,
-    };
-    let mut references = 0u64;
-    for (delivery, record) in state.obligations.range(range.clone()) {
-        references = references.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if references > MESSAGE_EXPIRY_SWEEP_DELIVERIES as u64 {
-            return Err(ReadError::LimitExceeded);
-        }
-        check_delivery_metadata(state, *delivery, record)?;
-        delivery_claim(state, *delivery, record)?;
+    for (delivery, record) in visited {
+        check_delivery_metadata(state, **delivery, record)?;
+        delivery_claim(state, **delivery, record)?;
     }
-    for (delivery, _) in state.outbound.range(range) {
+    for (delivery, _) in state.outbound.range(deliveries_of(id)) {
         if !state.obligations.contains_key(delivery) {
             return Err(ReadError::InvalidData);
         }
     }
+    let mut references = visited.len() as u64;
     let mut retained = false;
     for (topic, value) in &state.retained {
         if value.publication != id {
@@ -2031,6 +2026,17 @@ fn check_message_candidate(state: &DurableState, id: PublicationId) -> Result<()
     Ok(())
 }
 
+/// The identities of the copies of `publication`.
+const fn deliveries_of(publication: PublicationId) -> std::ops::RangeInclusive<DeliveryId> {
+    DeliveryId {
+        publication,
+        index: 0,
+    }..=DeliveryId {
+        publication,
+        index: u32::MAX,
+    }
+}
+
 impl DurableStore for MemoryStore {
     fn read_wills(
         &self,
@@ -2054,105 +2060,75 @@ impl DurableStore for MemoryStore {
         if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
             return Err(ReadError::LimitExceeded);
         }
-        let after = after.map(ExpiryCursor::publication).transpose()?;
         let mut result = MessageExpirySweep {
             removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
                 .map_err(|_| ReadError::AllocationFailed)?,
             ..MessageExpirySweep::default()
         };
-        let mut candidates = Vec::new();
-        candidates
-            .try_reserve_exact(limit as usize)
-            .map_err(|_| ReadError::AllocationFailed)?;
-        for (id, publication) in self
-            .committed
-            .publications
-            .range((
-                after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
-                std::ops::Bound::Unbounded,
-            ))
-            .take(limit as usize)
-        {
-            check_message_candidate(&self.committed, *id)?;
-            candidates.push((*id, publication.expiry));
-        }
-        result.more = candidates.last().is_some_and(|(last, _)| {
-            self.committed
-                .publications
-                .range((std::ops::Bound::Excluded(*last), std::ops::Bound::Unbounded))
-                .next()
-                .is_some()
-        });
-        result.next = candidates
-            .last()
-            .filter(|_| result.more)
-            .map(|(id, _)| ExpiryCursor::AfterPublication(*id));
-        let mut staged = self.committed.clone();
-        for (id, expiry) in candidates {
-            let Some(expiry) = expiry else {
-                continue;
-            };
-            if expiry.state(now) != ExpiryState::Expired {
+        // The place where the last page stopped, whether what stood there is
+        // still stored or not.
+        let (from, stopped) = match after {
+            None => (std::ops::Bound::Unbounded, None),
+            Some(ExpiryCursor::AfterPublication(id)) => (std::ops::Bound::Excluded(id), None),
+            Some(ExpiryCursor::WithinPublication(delivery)) => (
+                std::ops::Bound::Included(delivery.publication),
+                Some(delivery),
+            ),
+        };
+        let state = &self.committed;
+        let mut staged = state.clone();
+        let mut following = (state.publications).range((from, std::ops::Bound::Unbounded));
+        let mut room = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
+        for (&id, publication) in following.by_ref().take(limit as usize) {
+            result.next = Some(ExpiryCursor::AfterPublication(id));
+            // The copies of a message that has not expired are not read.
+            let expired = (publication.expiry)
+                .is_some_and(|expiry| expiry.state(now) == ExpiryState::Expired);
+            let mut copies = (state.obligations.range(deliveries_of(id)))
+                .filter(|(delivery, _)| stopped.is_none_or(|stopped| **delivery > stopped));
+            let visited: Vec<_> = (copies.by_ref())
+                .take(if expired { room } else { 0 })
+                .collect();
+            check_message_candidate(state, id, &visited)?;
+            if !expired {
                 continue;
             }
-            let uncertain = staged
-                .outbound
-                .range(
-                    DeliveryId {
-                        publication: id,
-                        index: 0,
-                    }..=DeliveryId {
-                        publication: id,
-                        index: u32::MAX,
-                    },
-                )
-                .filter(|(_, record)| !record.started)
-                .count();
-            result.quarantined = result
-                .quarantined
-                .checked_add(u32::try_from(uncertain).map_err(|_| ReadError::LimitExceeded)?)
-                .ok_or(ReadError::LimitExceeded)?;
-            if let Some(topic) = staged
-                .retained
-                .iter()
-                .find_map(|(topic, r)| (r.publication == id).then(|| topic.clone()))
-            {
-                retained_memory::release(&mut staged, &topic, id)
+            room -= visited.len();
+            for &(&delivery, record) in &visited {
+                if let Some(claim) = state.outbound.get(&delivery) {
+                    result.quarantined += u32::from(!claim.started);
+                    continue;
+                }
+                let ended = ExpiredDelivery {
+                    delivery,
+                    target: record.target,
+                    payload_len: 0,
+                    qos: record.qos,
+                };
+                (result.removed.try_push(ended)).map_err(|_| ReadError::LimitExceeded)?;
+                (staged.end_obligation(delivery)).map_err(|_| ReadError::InvalidData)?;
+            }
+            if copies.next().is_some() {
+                let last = visited.last().map(|(delivery, _)| **delivery);
+                result.next = last.map(ExpiryCursor::WithinPublication);
+                break;
+            }
+            // The retained value goes with the last copies.
+            if (state.retained.get(&publication.topic)).is_some_and(|r| r.publication == id) {
+                retained_memory::release(&mut staged, &publication.topic, id)
                     .map_err(|_| ReadError::InvalidData)?;
                 result.retained_removed += 1;
             }
-            let mut deliveries = BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
-                .map_err(|_| ReadError::AllocationFailed)?;
-            for (delivery, record) in staged.obligations.range(
-                DeliveryId {
-                    publication: id,
-                    index: 0,
-                }..=DeliveryId {
-                    publication: id,
-                    index: u32::MAX,
-                },
-            ) {
-                if !staged.outbound.contains_key(delivery) {
-                    deliveries
-                        .try_push((*delivery, record.target, record.qos))
-                        .map_err(|_| ReadError::LimitExceeded)?;
-                }
-            }
-            for &(delivery, target, qos) in deliveries.as_slice() {
-                result
-                    .removed
-                    .try_push(ExpiredDelivery {
-                        delivery,
-                        target,
-                        payload_len: 0,
-                        qos,
-                    })
-                    .map_err(|_| ReadError::LimitExceeded)?;
-                staged
-                    .end_obligation(delivery)
-                    .map_err(|_| ReadError::InvalidData)?;
+            if room == 0 {
+                break;
             }
         }
+        if matches!(result.next, Some(ExpiryCursor::AfterPublication(_)))
+            && following.next().is_none()
+        {
+            result.next = None;
+        }
+        result.more = result.next.is_some();
         if result.removed.is_empty() && result.retained_removed == 0 {
             return Ok(result);
         }

@@ -130,7 +130,8 @@ impl InventoryRows {
     }
 }
 
-/// A sweep visits at most four publications and returns at most 4096 deliveries.
+/// A page of a sweep visits at most four publications, and at most 4,096
+/// deliveries of those that have expired.
 pub const MESSAGE_EXPIRY_SWEEP_PUBLICATIONS: u32 = 4;
 pub const MESSAGE_EXPIRY_SWEEP_DELIVERIES: usize = 4_096;
 
@@ -1727,12 +1728,19 @@ impl RecoveryRefused {
 /// The writer of a store. Each method is one step in the single order
 /// of authority; a method either commits entirely or changes nothing.
 pub trait DurableStore {
-    /// Visit a bounded key range, removing only unclaimed expired copies.
-    /// Any outbound claim preserves its copy; `quarantined` counts those whose
-    /// transmission is not known to have started.
-    /// Limits are 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS; result identities fit
-    /// MESSAGE_EXPIRY_SWEEP_DELIVERIES. The caller advances `after` only after
-    /// receiving the absolute result; no historical cursor table is stored.
+    /// Visits the publications after `after`, at most `limit` of them, and
+    /// removes the copies that have expired. A claim preserves its copy;
+    /// `quarantined` counts those whose transmission is not known to have
+    /// started. `limit` is 1..=MESSAGE_EXPIRY_SWEEP_PUBLICATIONS.
+    ///
+    /// The copies of a message that has not expired are not read. Of those
+    /// that have, a page visits MESSAGE_EXPIRY_SWEEP_DELIVERIES copies at
+    /// most, claimed ones included. It stops there: within the message, whose
+    /// retained value goes with its last copies, or after it when it has no
+    /// other. `after` is a place, whether what stood there is still stored or
+    /// not. The caller advances it only after receiving the absolute result;
+    /// no historical cursor table is stored.
+    ///
     /// `ReadError::Unavailable` says that nothing was written, for a cause that
     /// can pass by itself: the same page is sent again. After any other error
     /// it is not.

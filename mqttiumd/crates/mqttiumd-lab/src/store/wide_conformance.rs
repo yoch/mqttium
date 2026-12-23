@@ -2,21 +2,23 @@
 //! with those of the reference store.
 use super::account_conformance::end_will;
 use super::conformance::{
-    TOPIC, World, accounts_match_what_is_held, create_session, operation_id, wide, wide_from,
+    TOPIC, World, accounts_match_what_is_held, create_session, operation_id, publication_id, wide,
+    wide_from,
 };
 use super::durable::*;
 use super::ownership_conformance::{open_command, opened};
-use super::retained_conformance::admitted;
-use super::retained_conformance::expiry::{at, clock};
-use mqttiumd_contract::capacity::Resource;
-use mqttiumd_contract::command::Command;
-use mqttiumd_contract::ids::SessionId;
+use super::retained_conformance::expiry::{at, claim, clock, expiring, lifetime};
+use super::retained_conformance::{admitted, commit, frozen};
+use mqttiumd_contract::capacity::{References, Resource};
+use mqttiumd_contract::command::{Command, LAST_KIND, Recipe};
+use mqttiumd_contract::ids::{DeliveryId, Revision, SessionId};
+use mqttiumd_contract::message_expiry::{ExpiringAdmission, MarkDeliveryStarted};
 use mqttiumd_contract::outcome::{
     CommitFacts, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::session::SessionExpiry;
-use mqttiumd_contract::wide::{MIN_WIDE_TARGETS, Wide};
+use mqttiumd_contract::wide::{MIN_WIDE_TARGETS, Wide, WideTarget, WideTargets};
 use mqttiumd_contract::wide_receipt::WideReceipt;
 use mqttiumd_contract::will::WillSpec;
 
@@ -207,6 +209,144 @@ pub fn a_wide_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(open
     }
 }
 
+/// More copies than two pages of a sweep visit.
+const MANY: usize = 2 * MESSAGE_EXPIRY_SWEEP_DELIVERIES + 100;
+
+/// A world that holds a message to [`MANY`] sessions, which expires after two
+/// seconds, and one to two sessions, which expires after one. Both are
+/// retained. Of the first, the copies 0 and 3 are claimed, the second of them
+/// is being sent, and so is the first copy of its second page.
+pub fn world_with_a_wide_message_that_expires() -> World<MemoryStore> {
+    let mut w = world();
+    let mut state = snapshot(&w.store);
+    let limits = &mut state.limits;
+    limits.budget = Budget::of(4 * MANY as u64 * RECIPIENT_BYTES);
+    limits.references = Shares::of(4 * MANY as u64);
+    limits.receipt_slots = ReceiptLimit::of(1 << 12);
+    limits.max_sessions = MANY;
+    limits.max_targets_per_admission = MANY;
+    let session = state.sessions[&w.b].clone();
+    for number in state.next_session.get()..=MANY as u64 {
+        let client_id = number.to_be_bytes().to_vec();
+        let session = SessionRecord {
+            client_id,
+            ..session.clone()
+        };
+        state.sessions.insert(SessionId::new(number), session);
+    }
+    state.next_session = SessionId::new(MANY as u64 + 1);
+    w.store = MemoryStore::reopen(state);
+
+    let is_wide = |command: &Command| {
+        matches!(command.recipe.get(), Recipe::ExpiringPublication(message)
+            if matches!(message.admission, ExpiringAdmission::WideQos12(_)))
+    };
+    let command = wide(&w, SEQUENCE).into_iter().find(is_wide);
+    let Command { recipe, payload } = command.expect("a wide message that expires");
+    let bytes = recipe.to_canonical_bytes();
+    let recipe = Recipe::decode_up_to(LAST_KIND, &bytes, MIN_WIDE_TARGETS, 256);
+    let Ok(Recipe::ExpiringPublication(mut message)) = recipe else {
+        unreachable!("a message that expires")
+    };
+    message.expiry = lifetime(2);
+    let ExpiringAdmission::WideQos12(admit) = &mut message.admission else {
+        unreachable!("a wide message")
+    };
+    let everyone = (1..=MANY as u64).map(|session| WideTarget {
+        session: SessionId::new(session),
+        session_revision: Revision::new(1),
+        effective_qos: Qos::AtLeastOnce,
+        retain: false,
+    });
+    admit.message.targets = WideTargets::pack(everyone).expect("in order");
+    admit.message.costs.references = References::new(MANY as u64 + 1);
+    let message = Command {
+        payload,
+        ..frozen(Recipe::ExpiringPublication(message), None)
+    };
+    commit(&mut w.store, &message);
+    let (seq, two) = (SEQUENCE + 3, [w.b, w.c]);
+    let small = admitted(&w, seq, b"small", b"small", Qos::AtLeastOnce, &two);
+    commit(&mut w.store, &expiring(small, lifetime(1)));
+
+    let page = MESSAGE_EXPIRY_SWEEP_DELIVERIES as u32;
+    for (sequence, index) in (SEQUENCE + 4..).step_by(2).zip([0, 3, page]) {
+        let copy = copy_of(&w, SEQUENCE, index);
+        let target = SessionId::new(u64::from(index) + 1);
+        let claimed = claim(&mut w, sequence, copy, target, 1);
+        if index != 0 {
+            let started = Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
+                operation: claimed.operation,
+                delivery: copy,
+                target,
+                target_revision: claimed.target_revision,
+                packet_id: claimed.packet_id,
+                claim: claimed.claim,
+            });
+            commit(&mut w.store, &frozen(started, None));
+        }
+    }
+    w
+}
+
+/// The copy `index` of the publication of the operation `sequence`.
+fn copy_of<S>(w: &World<S>, sequence: u64, index: u32) -> DeliveryId {
+    DeliveryId {
+        publication: publication_id(w.epoch, sequence),
+        index,
+    }
+}
+
+/// A page visits a bounded number of copies, and the next one goes on from
+/// there. The retained value of the message goes with its last copies.
+pub fn a_wide_message_expires_in_slices<S: DurableStore>(open: Open<'_, S>) {
+    let w = world_with_a_wide_message_that_expires();
+    let state = snapshot(&w.store);
+    let within = |sequence, index| ExpiryCursor::WithinPublication(copy_of(&w, sequence, index));
+    // The page after `after` is that of the reference, and so is its effect.
+    let page = |state: &DurableState, now, after| {
+        let mut reference = MemoryStore::reopen(state.clone());
+        let expected = reference.expire_messages(now, after, 4).expect("a page");
+        let after_it = snapshot(&reference);
+        accounts_match_what_is_held(&after_it).expect("what has left is given back");
+        let mut store = open(state);
+        let swept = store.expire_messages(now, after, 4);
+        assert_eq!(swept.as_ref(), Ok(&expected));
+        assert_eq!(snapshot(&store), after_it);
+        assert_eq!(expected.more, expected.next.is_some());
+        let removed = expected.removed.len();
+        let counted = (removed, expected.quarantined, expected.retained_removed);
+        (after_it, counted, expected.next)
+    };
+    let most = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
+
+    // One that has not expired is passed over, however many copies it has.
+    let (left, counted, next) = page(&state, at(1), None);
+    assert_eq!((counted, next), ((2, 0, 1), None));
+    assert_eq!(left.obligations.len(), MANY);
+
+    let (left, counted, next) = page(&state, at(2), None);
+    let stop = within(SEQUENCE, most as u32 - 1);
+    assert_eq!((counted, next), ((most - 2, 1, 0), Some(stop)));
+    let (left, counted, next) = page(&left, at(2), next);
+    let stop = within(SEQUENCE, 2 * most as u32 - 1);
+    assert_eq!((counted, next), ((most - 1, 0, 0), Some(stop)));
+    assert_eq!(left.retained.len(), 2);
+    let (left, counted, next) = page(&left, at(2), next);
+    assert_eq!((counted, next), ((102, 0, 2), None));
+    let claimed = [0, 3, most as u32].map(|index| copy_of(&w, SEQUENCE, index));
+    assert!(left.obligations.keys().eq(&claimed));
+    assert_eq!((left.publications.len(), left.retained.len()), (1, 0));
+
+    // What stood where a page stopped may have left since: the last copies of
+    // the message, or the message.
+    let (left, counted, next) = page(&state, at(2), Some(within(SEQUENCE, u32::MAX)));
+    assert_eq!((counted, next), ((2, 0, 2), None));
+    assert_eq!(left.obligations.len(), MANY);
+    let (_, counted, next) = page(&state, at(2), Some(within(SEQUENCE + 1, 7)));
+    assert_eq!((counted, next), ((2, 0, 1), None));
+}
+
 /// A receipt that does not say what its operation did is damage.
 pub fn a_damaged_receipt_of_a_wide_publication_is_seen<S: DurableStore>(open: Open<'_, S>) {
     let mut w = world();
@@ -260,5 +400,6 @@ mod tests {
         a_refused_wide_publication_reaches_nobody(&reference);
         a_wide_qos0_message_loses_its_copies_then_its_value(&reference);
         a_damaged_receipt_of_a_wide_publication_is_seen(&reference);
+        a_wide_message_expires_in_slices(&reference);
     }
 }

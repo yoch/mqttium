@@ -3536,70 +3536,86 @@ impl DurableStore for VolatileStore {
         if limit == 0 || limit > MESSAGE_EXPIRY_SWEEP_PUBLICATIONS {
             return Err(ReadError::LimitExceeded);
         }
-        let after = after.map(ExpiryCursor::publication).transpose()?;
         // The sweep reads and ends general rows; inline rows (never expiring)
         // keep their sweep positions there.
         self.spill_inline_live();
-        let mut result = MessageExpirySweep {
-            removed: BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
-                .map_err(|_| ReadError::AllocationFailed)?,
-            ..MessageExpirySweep::default()
-        };
-        let limit = limit as usize;
-        let mut candidates: Vec<(PublicationId, Option<MessageExpiry>)> = Vec::new();
-        candidates
-            .try_reserve_exact(limit)
-            .map_err(|_| ReadError::AllocationFailed)?;
-        let mut following = self
-            .publication_order
-            .from(after)
-            .filter(|id| after != Some(*id))
-            .filter_map(|id| Some((id, self.publications.get(&id)?.expiry())));
-        candidates.extend(following.by_ref().take(limit));
-        result.more = following.next().is_some();
-        drop(following);
-        for (id, _) in &candidates {
-            read::check_message_candidate(self, *id)?;
-        }
-        result.next = candidates
-            .last()
-            .filter(|_| result.more)
-            .map(|(id, _)| ExpiryCursor::AfterPublication(*id));
+        let mut result = MessageExpirySweep::default();
+        // The place where the last page stopped, whether what stood there is
+        // still stored or not.
+        let from = after.map(|after| match after {
+            ExpiryCursor::AfterPublication(id) => id,
+            ExpiryCursor::WithinPublication(delivery) => delivery.publication,
+        });
+        let mut following = (self.publication_order.from(from))
+            .filter(|id| after != Some(ExpiryCursor::AfterPublication(*id)));
 
         // Preflight all mutations before touching `self`.
         let mut retained_topics_to_release: Vec<SharedBytes> = Vec::new();
-        for (id, expiry) in candidates {
-            if expiry.is_none_or(|expiry| expiry.state(now) != ExpiryState::Expired) {
+        let mut room = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
+        for id in following.by_ref().take(limit as usize) {
+            result.next = Some(ExpiryCursor::AfterPublication(id));
+            let message = self.publications.get(&id).ok_or(ReadError::InvalidData)?;
+            // The copies of a message that has not expired are not read.
+            if (message.expiry()).is_none_or(|expiry| expiry.state(now) != ExpiryState::Expired) {
+                read::check_message_candidate(self, id, 0)?;
                 continue;
             }
-            if self.is_retained(id) {
-                let message = self.publications.get(&id);
-                retained_topics_to_release
-                    .push(message.ok_or(ReadError::InvalidData)?.topic.clone());
-                result.retained_removed += 1;
+            if result.removed.capacity() == 0 {
+                result.removed = BoundedVec::with_capacity(MESSAGE_EXPIRY_SWEEP_DELIVERIES)
+                    .map_err(|_| ReadError::AllocationFailed)?;
             }
-            for delivery in self.deliveries_of(id, 0) {
-                if let Some(claim) = self.outbound.get(&delivery) {
+            let first = match after {
+                Some(ExpiryCursor::WithinPublication(stopped)) if stopped.publication == id => {
+                    u64::from(stopped.index) + 1
+                }
+                _ => 0,
+            };
+            let mut copies = self.deliveries_of(id, first);
+            let mut last = None;
+            let had = room;
+            for delivery in copies.by_ref().take(room) {
+                room -= 1;
+                last = Some(delivery);
+                let record = self
+                    .obligations
+                    .get(&delivery)
+                    .ok_or(ReadError::InvalidData)?;
+                read::check_delivery_metadata(self, delivery, record)?;
+                if let Some(claim) = read::delivery_claim(self, delivery, record)? {
                     // A claimed copy stays; one not seen started may have
                     // been sent or not.
                     result.quarantined += u32::from(!claim.started);
                     continue;
                 }
-                let record = self
-                    .obligations
-                    .get(&delivery)
-                    .ok_or(ReadError::InvalidData)?;
-                result
-                    .removed
-                    .try_push(ExpiredDelivery {
-                        delivery,
-                        target: record.target,
-                        payload_len: 0,
-                        qos: record.qos,
-                    })
-                    .map_err(|_| ReadError::LimitExceeded)?;
+                let ended = ExpiredDelivery {
+                    delivery,
+                    target: record.target,
+                    payload_len: 0,
+                    qos: record.qos,
+                };
+                (result.removed.try_push(ended)).map_err(|_| ReadError::LimitExceeded)?;
+            }
+            read::check_message_candidate(self, id, (had - room) as u64)?;
+            if copies.next().is_some() {
+                result.next = last.map(ExpiryCursor::WithinPublication);
+                break;
+            }
+            // The retained value goes with the last copies.
+            if self.is_retained(id) {
+                retained_topics_to_release.push(message.topic.clone());
+                result.retained_removed += 1;
+            }
+            if room == 0 {
+                break;
             }
         }
+        if matches!(result.next, Some(ExpiryCursor::AfterPublication(_)))
+            && following.next().is_none()
+        {
+            result.next = None;
+        }
+        result.more = result.next.is_some();
+        drop(following);
         if result.removed.is_empty() && result.retained_removed == 0 {
             return Ok(result);
         }

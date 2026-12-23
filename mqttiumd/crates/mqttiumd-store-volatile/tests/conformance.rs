@@ -98,6 +98,7 @@ fn wide_publications_are_those_of_the_reference() {
     let open = |state: &DurableState| VolatileStore::reopen(state.clone());
     wide_conformance::a_refused_wide_publication_reaches_nobody(&open);
     wide_conformance::a_wide_qos0_message_loses_its_copies_then_its_value(&open);
+    wide_conformance::a_wide_message_expires_in_slices(&open);
 }
 
 /// A store that serves large replays in pages.

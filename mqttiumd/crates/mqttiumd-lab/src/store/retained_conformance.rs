@@ -1406,7 +1406,7 @@ pub mod expiry {
             interval: seconds,
         }
     }
-    fn claim<S: DurableStore>(
+    pub(crate) fn claim<S: DurableStore>(
         w: &mut World<S>,
         seq: u64,
         delivery: DeliveryId,
