@@ -374,7 +374,7 @@ impl RetainedList {
                 if older.place < place && older.topic() == entry.topic() {
                     older.outdated = true;
                     let targets = core::mem::take(&mut older.targets);
-                    older.spared = targets.len();
+                    older.spared += targets.len();
                     Self::owes_no_more(&mut self.owed, &targets);
                     spared.extend_from_slice(&targets);
                 }
