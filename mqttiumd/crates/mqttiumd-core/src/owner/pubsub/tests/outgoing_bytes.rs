@@ -991,8 +991,10 @@ fn a_message_of_unknown_age_holds_no_room() {
         owner.mark_session_dirty(TARGET, true);
         let read = run(&mut owner, Vec::new()).1.expect("a rescan").0;
         owner.set_page_reads_wait(true);
+        let releases = owner.page_room_releases();
         page(&mut owner, read, &[store[0].clone(), store[2].clone()]);
         assert_eq!(owner.pubsub.loaded_bytes(), 0, "read first: {read_first}");
+        assert_eq!(owner.page_room_releases(), releases, "nothing came back");
     }
 }
 

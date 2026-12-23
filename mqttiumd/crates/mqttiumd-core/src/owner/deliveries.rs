@@ -1577,8 +1577,10 @@ impl Deliveries {
                     || (matches!(d.phase, Phase::AwaitPuback) && !d.awaits_pubcomp()))
                 && (connection.is_none() || d.window != connection);
             if waits && d.has_unknown_age(now) {
-                back.bytes = back.bytes.saturating_add(d.loaded_bytes());
-                self.drop_content(index);
+                if d.payload.is_some() {
+                    back.bytes = back.bytes.saturating_add(d.loaded_bytes());
+                    self.drop_content(index);
+                }
             } else if waits {
                 let windowed = d.qos != Qos::AtMostOnce;
                 gap |= d.payload.is_none() || (windowed && places == 0);
