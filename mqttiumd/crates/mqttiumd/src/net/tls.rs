@@ -3,6 +3,7 @@
 use super::*;
 use crate::security::{HANDSHAKE_BYTES, HANDSHAKE_TIMEOUT};
 use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
+use std::io::BufRead as _;
 
 const READ_CHUNK: usize = 16 * 1024;
 // In the pinned ring TLS 1.3 provider, a record is a five byte header,
@@ -107,6 +108,27 @@ impl Source for Plaintext<'_> {
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
         read_plain(self.0, into, partial)
     }
+
+    /// The bytes that rustls holds are appended to the body: no room is
+    /// zeroed for them.
+    fn pull_body(
+        &mut self,
+        body: &mut FrameBytes,
+        filled: usize,
+        total: usize,
+        partial: bool,
+    ) -> Result<usize, &'static str> {
+        let mut reader = self.0.reader();
+        let held = match reader.fill_buf() {
+            Ok(held) => held,
+            Err(error) => return plain_ended(Err(error), partial),
+        };
+        let count = held.len().min(total - filled);
+        grow_body(body, filled + count, total)?;
+        body.extend_from_slice(&held[..count]);
+        reader.consume(count);
+        plain_ended(Ok(count), partial)
+    }
 }
 
 fn read_plain(
@@ -114,7 +136,13 @@ fn read_plain(
     into: &mut [u8],
     partial: bool,
 ) -> Result<usize, &'static str> {
-    match tls.reader().read(into) {
+    plain_ended(tls.reader().read(into), partial)
+}
+
+/// What a read of plaintext gave the parser: bytes, none now, or the end of
+/// the peer's input.
+fn plain_ended(read: io::Result<usize>, partial: bool) -> Result<usize, &'static str> {
+    match read {
         Ok(0) => Err(if partial {
             "truncated_packet"
         } else {
@@ -2846,6 +2874,35 @@ mod tests {
         );
         assert!(!task.state.wants_write() && task.machine.control_pending.is_none());
         (task, connection, client, scratch)
+    }
+
+    /// A packet announced long takes the memory of what has arrived of it on
+    /// TLS too (`a_packet_announced_long_holds_what_has_arrived`).
+    #[test]
+    fn an_encrypted_packet_announced_long_holds_what_has_arrived() {
+        use crate::net::tests::{arrived, in_pieces, whole};
+        const TOTAL: usize = 1 << 20;
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        let (bytes, pieces) = in_pieces(TOTAL);
+        let header = bytes.len() - TOTAL;
+        let mut sent = 0;
+        for piece in pieces {
+            let part = &bytes[sent..sent + piece];
+            sent += piece;
+            std::thread::scope(|scope| {
+                scope.spawn(|| client.write_all(part).unwrap());
+                let end = Instant::now() + SET_UP;
+                while !arrived(&task.machine.parser, sent - header)
+                    && connection.queued_incoming() == 0
+                {
+                    assert!(Instant::now() < end, "{sent} bytes sent, not read");
+                    task.readable(false);
+                    task.turn(&mut scratch).unwrap();
+                }
+            });
+        }
+        whole(&connection, &bytes[header..]);
     }
 
     /// A frame with an hour of message expiry left, correlated `sequence`:

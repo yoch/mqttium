@@ -674,7 +674,10 @@ account has 65,536 references and 32,768 exchange slots, and the memory
 256 per connection and honors a smaller Receive Maximum from the peer. The
 eight announced by the broker is the incoming limit. QoS 0 uses no such slot.
 
-Packet bodies are reserved after canonical bounded Remaining Length. Socket
+A packet in progress takes the memory of the bytes that have arrived, twice
+at most and never more than the packet, not of the Remaining Length its header
+announces: a peer that announces 1 MiB and sends ten bytes holds almost
+nothing, connected or not. Socket
 send buffers keep the size the system gives them; the effective value is
 recorded. Separate
 reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
