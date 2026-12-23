@@ -1,32 +1,160 @@
 //! Bounded validation, recovery inventory, work paging, and snapshot builders
 //! for `VolatileStore`, matching `MemoryStore` and `SqliteStore` semantics.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes};
-use mqttiumd_contract::command::DeliveryCause;
+use mqttiumd_contract::command::{DeliveryCause, EpochLedger};
 use mqttiumd_contract::effects::RecoveredFact;
-use mqttiumd_contract::ids::{DeliveryId, InboundPacketId, OperationId, PublicationId, SessionId};
+use mqttiumd_contract::flat_map::shared::ScopedSharedMap;
+use mqttiumd_contract::ids::{
+    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
+};
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{CommitFacts, Knowledge, RejectReason};
 use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_contract::properties::{MAX_CANONICAL_PROPERTY_BYTES, PublishProperties};
 use mqttiumd_contract::pubsub::{DeliveryClaim, SubscriptionOptions, WORK_PAGE_LIMIT, WorkItem};
 use mqttiumd_contract::receipts::{MAX_RECEIPT_ORIGINS, ReceiptClosure, ReceiptOrigin};
 use mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
-use mqttiumd_contract::session::SessionExpiry;
+use mqttiumd_contract::session::{MAX_SESSION_OWNER_BYTES, SessionExpiry};
+use mqttiumd_contract::topic::valid_name;
 use mqttiumd_contract::will::{
-    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillState,
+    MAX_WILL_INTENTS, MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillIntent, WillState,
 };
 use mqttiumd_store_api::{
     Decision, DurableState, InboundRecord, InventoryRows, MAX_CLIENT_ID_BYTES,
-    MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OperationRecord,
-    PayloadRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES, SessionState, WillPage, WorkPage,
+    MESSAGE_EXPIRY_SWEEP_DELIVERIES, ObligationPhase, ObligationRecord, OpenReceipts,
+    OperationRecord, OutboundRecord, PayloadRecord, ReadBudget, ReadError, RecoveryCursor,
+    RecoveryPage, RecoveryRefused, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES,
+    STORED_TOPIC_BYTES, SessionClockAnchor, SessionState, WillPage, WorkPage,
 };
 
-use crate::VolatileStore;
-use crate::tables::{RouteTargets, VSession};
+use crate::ordered::OrderedMap;
+use crate::tables::{RouteTargets, SessionRows, VSession};
+use crate::{InlineLive, VPayload, VPublication, VolatileStore};
+
+/// The tables of a state, those of a store or those an image is written
+/// from, as the rules that a state is held against read them.
+pub(crate) struct StateTables<'a> {
+    pub(crate) ledger: &'a EpochLedger,
+    pub(crate) next_session: SessionId,
+    pub(crate) session_clock: Option<&'a SessionClockAnchor>,
+    /// What the account of the payloads says.
+    pub(crate) payload_bytes: PayloadBytes,
+    pub(crate) sessions: SessionRows<'a>,
+    pub(crate) wills: &'a OrderedMap<OperationId, WillIntent>,
+    pub(crate) routes: &'a OrderedMap<Vec<u8>, RouteTargets>,
+    /// The receipts and the fences together.
+    pub(crate) receipts: usize,
+    pub(crate) open_receipts: OpenReceipts,
+    pub(crate) receipt_frontiers: &'a BTreeMap<ReceiptOrigin, ReceiptClosure>,
+    pub(crate) retained: &'a OrderedMap<Vec<u8>, RetainedRecord>,
+    pub(crate) publications: &'a ScopedSharedMap<PublicationId, VPublication>,
+    pub(crate) payloads: &'a ScopedSharedMap<PayloadId, VPayload>,
+    pub(crate) obligations: &'a ScopedSharedMap<DeliveryId, ObligationRecord>,
+    pub(crate) outbound: &'a ScopedSharedMap<DeliveryId, OutboundRecord>,
+    pub(crate) inline_live: &'a ScopedSharedMap<PublicationId, InlineLive>,
+    /// The inbound exchanges.
+    pub(crate) inbound: usize,
+}
+
+impl VolatileStore {
+    #[inline]
+    pub(crate) fn tables(&self) -> StateTables<'_> {
+        StateTables {
+            ledger: &self.ledger,
+            next_session: self.next_session,
+            session_clock: self.session_clock.as_ref(),
+            payload_bytes: self.accounts.payload_bytes,
+            sessions: self.sessions.rows(),
+            wills: self.wills.rows(),
+            routes: &self.routes,
+            receipts: self.operations.len() + self.fences.len(),
+            open_receipts: self.open_receipts,
+            receipt_frontiers: &self.receipt_frontiers,
+            retained: &self.retained,
+            publications: &self.publications,
+            payloads: &self.payloads,
+            obligations: &self.obligations,
+            outbound: &self.outbound,
+            inline_live: &self.inline_live,
+            inbound: self.inbound.len(),
+        }
+    }
+}
+
+/// The one delivery of an inline row.
+pub(crate) const fn inline_delivery(publication: PublicationId) -> DeliveryId {
+    DeliveryId {
+        publication,
+        index: 0,
+    }
+}
+
+impl<'a> StateTables<'a> {
+    /// The publication row of `id`, general or inline.
+    pub(crate) fn publication(&self, id: &PublicationId) -> Option<Cow<'a, VPublication>> {
+        match self.publications.get(id) {
+            Some(row) => Some(Cow::Borrowed(row)),
+            None => (self.inline_live.get(id)).map(|row| Cow::Owned(row.publication())),
+        }
+    }
+
+    /// The payload row `payload` of publication `publication`, general or
+    /// inline.
+    fn payload(
+        &self,
+        publication: &PublicationId,
+        payload: &PayloadId,
+    ) -> Option<Cow<'a, VPayload>> {
+        match self.payloads.get(payload) {
+            Some(row) => Some(Cow::Borrowed(row)),
+            None => (self.inline_live.get(publication))
+                .filter(|row| row.payload_id == *payload)
+                .map(|row| Cow::Owned(row.payload_row())),
+        }
+    }
+
+    /// The obligation of `delivery`, general or inline.
+    pub(crate) fn obligation(&self, delivery: &DeliveryId) -> Option<ObligationRecord> {
+        match self.obligations.get(delivery) {
+            Some(row) => Some(*row),
+            None if delivery.index == 0 => {
+                (self.inline_live.get(&delivery.publication)).map(InlineLive::obligation)
+            }
+            None => None,
+        }
+    }
+
+    /// The outbound claim of `delivery`, general or inline.
+    fn claim(&self, delivery: &DeliveryId) -> Option<OutboundRecord> {
+        match self.outbound.get(delivery) {
+            Some(row) => Some(*row),
+            None if delivery.index == 0 => {
+                (self.inline_live.get(&delivery.publication)).map(InlineLive::outbound)
+            }
+            None => None,
+        }
+    }
+
+    /// The session `id`, unless it ended.
+    fn active(&self, id: &SessionId) -> Option<&'a VSession> {
+        (self.sessions.get(id)).filter(|session| session.state == SessionState::Active)
+    }
+}
+
+/// A row of a read of the whole state: a step of the opening, or of the
+/// image, that reads it.
+fn step() -> Result<(), ReadError> {
+    if mqttiumd_store_api::progress::advance() {
+        Ok(())
+    } else {
+        Err(ReadError::Unavailable)
+    }
+}
 
 pub(crate) struct ReadMeter {
     budget: ReadBudget,
@@ -52,12 +180,9 @@ impl ReadMeter {
         self.budget.check_totals(self.rows, self.bytes)
     }
 
-    /// Charges a row of a read of the whole state: a step of the opening that
-    /// reads it.
+    /// Charges a row of a read of the whole state.
     fn step(&mut self, bytes: usize) -> Result<(), ReadError> {
-        if !mqttiumd_store_api::progress::advance() {
-            return Err(ReadError::Unavailable);
-        }
+        step()?;
         self.charge(bytes)
     }
 
@@ -70,16 +195,16 @@ impl ReadMeter {
 }
 
 pub(crate) fn delivery_claim(
-    store: &VolatileStore,
+    tables: &StateTables<'_>,
     delivery: DeliveryId,
     record: &ObligationRecord,
 ) -> Result<Option<DeliveryClaim>, ReadError> {
-    if !store.sessions.get(&record.target).is_some_and(|session| {
-        session.state == SessionState::Active && session.revision == record.target_revision
-    }) {
+    if !(tables.active(&record.target))
+        .is_some_and(|session| session.revision == record.target_revision)
+    {
         return Err(ReadError::InvalidData);
     }
-    let Some(claim) = store.outbound_view(&delivery) else {
+    let Some(claim) = tables.claim(&delivery) else {
         return if record.phase == ObligationPhase::Pending {
             Ok(None)
         } else {
@@ -88,7 +213,7 @@ pub(crate) fn delivery_claim(
     };
     if claim.target != record.target
         || claim.target_revision != record.target_revision
-        || claim.claim.incarnation() != store.ledger.incarnation()
+        || claim.claim.incarnation() != tables.ledger.incarnation()
     {
         return Err(ReadError::InvalidData);
     }
@@ -98,8 +223,8 @@ pub(crate) fn delivery_claim(
         started: claim.started,
         await_pubcomp: record.phase == ObligationPhase::AwaitPubcomp,
     };
-    let timed = store
-        .publication_view(&delivery.publication)
+    let timed = tables
+        .publication(&delivery.publication)
         .is_some_and(|p| p.expiry.is_some());
     if !claim.valid_for(record.qos, timed) {
         return Err(ReadError::InvalidData);
@@ -108,12 +233,12 @@ pub(crate) fn delivery_claim(
 }
 
 pub(crate) fn check_delivery_metadata(
-    store: &VolatileStore,
+    tables: &StateTables<'_>,
     delivery: DeliveryId,
     record: &ObligationRecord,
 ) -> Result<(), ReadError> {
-    let publication = store
-        .publication_view(&delivery.publication)
+    let publication = tables
+        .publication(&delivery.publication)
         .ok_or(ReadError::InvalidData)?;
     if let Some(expiry) = publication.expiry() {
         expiry.deadline().map_err(|_| ReadError::InvalidData)?;
@@ -130,12 +255,12 @@ pub(crate) fn check_delivery_metadata(
     Ok(())
 }
 
-pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
-    store.open_receipts.within()?;
-    if store.wills.len() > MAX_WILL_INTENTS {
+pub(crate) fn validate_wills(tables: &StateTables<'_>) -> Result<(), ReadError> {
+    tables.open_receipts.within()?;
+    if tables.wills.len() > MAX_WILL_INTENTS {
         return Err(ReadError::LimitExceeded);
     }
-    for (id, intent) in store.wills.rows().iter() {
+    for (id, intent) in tables.wills.iter() {
         if intent.client_id.len() > mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.spec.topic.len() > MAX_WILL_TOPIC_BYTES
             || intent.spec.payload.len() > MAX_WILL_PAYLOAD_BYTES
@@ -143,12 +268,12 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
             return Err(ReadError::LimitExceeded);
         }
         if *id != intent.id
-            || id.incarnation() != store.ledger.incarnation()
+            || id.incarnation() != tables.ledger.incarnation()
             || id.sequence().get() == 0
             || id.epoch().get() == 0
-            || id.epoch() > store.ledger.last_opened()
+            || id.epoch() > tables.ledger.last_opened()
             || intent.session.get() == 0
-            || intent.session >= store.next_session
+            || intent.session >= tables.next_session
             || intent.client_id.is_empty()
             || intent.client_id.as_slice().contains(&0)
             || std::str::from_utf8(intent.client_id.as_slice()).is_err()
@@ -157,9 +282,8 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
             return Err(ReadError::InvalidData);
         }
         if intent.state == WillState::Armed
-            && !store.sessions.get(&intent.session).is_some_and(|s| {
-                s.state == SessionState::Active
-                    && store.sessions.opened_by(intent.session, s) == Some(*id)
+            && !tables.active(&intent.session).is_some_and(|s| {
+                tables.sessions.opened_by(intent.session, s) == Some(*id)
                     && s.client_id.as_slice() == intent.client_id.as_slice()
                     && s.detached.is_none()
             })
@@ -171,14 +295,14 @@ pub(crate) fn validate_wills(store: &VolatileStore) -> Result<(), ReadError> {
 }
 
 pub(crate) fn validate_retained(
-    store: &VolatileStore,
+    tables: &StateTables<'_>,
     budget: ReadBudget,
 ) -> Result<(), ReadError> {
-    if store.retained.len() > MAX_RETAINED_TOPICS {
+    if tables.retained.len() > MAX_RETAINED_TOPICS {
         return Err(ReadError::LimitExceeded);
     }
     let mut meter = ReadMeter::new(budget);
-    for (topic, record) in store.retained.iter() {
+    for (topic, record) in tables.retained.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
         meter.field(record.producer_client_id.len(), MAX_CLIENT_ID_BYTES)?;
         meter.charge(
@@ -188,7 +312,7 @@ pub(crate) fn validate_retained(
                 .and_then(|n| n.checked_add(record.producer_owner.as_ref().map_or(0, Vec::len)))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        let publication = store
+        let publication = tables
             .publications
             .get(&record.publication)
             .ok_or(ReadError::InvalidData)?;
@@ -198,7 +322,7 @@ pub(crate) fn validate_retained(
             }
             expiry.deadline().map_err(|_| ReadError::InvalidData)?;
         }
-        let payload = store
+        let payload = tables
             .payloads
             .get(&publication.payload)
             .ok_or(ReadError::InvalidData)?;
@@ -224,9 +348,31 @@ pub(crate) fn validate_retained(
     Ok(())
 }
 
-pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadError> {
-    validate_wills(store)?;
-    for publication in store.publications.iter().map(|(_, row)| row) {
+/// What the first page of a recovery refuses.
+pub(crate) fn check_inventory_bound(tables: &StateTables<'_>) -> Result<(), ReadError> {
+    check_inventory(tables)?;
+    for (delivery, _) in tables.outbound.iter() {
+        let record = tables
+            .obligations
+            .get(&delivery)
+            .ok_or(ReadError::InvalidData)?;
+        delivery_claim(tables, delivery, record)?;
+    }
+    check_inline(tables)
+}
+
+/// The claims of the inline rows.
+fn check_inline(tables: &StateTables<'_>) -> Result<(), ReadError> {
+    for (publication, row) in tables.inline_live.iter() {
+        delivery_claim(tables, inline_delivery(publication), &row.obligation())?;
+    }
+    Ok(())
+}
+
+/// Every rule of an inventory but those of the claims.
+fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
+    validate_wills(tables)?;
+    for publication in tables.publications.iter().map(|(_, row)| row) {
         if let Some(expiry) = publication.expiry() {
             if expiry.observed.domain == [0; 32] {
                 return Err(ReadError::InvalidData);
@@ -234,9 +380,9 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             expiry.deadline().map_err(|_| ReadError::InvalidData)?;
         }
     }
-    for (&id, row) in store.sessions.iter() {
-        let opened_by = store.sessions.opened_by(id, row);
-        if matches!(row.expiry, SessionExpiry::After(_)) && store.session_clock.is_none() {
+    for (id, row) in tables.sessions.iter() {
+        let opened_by = tables.sessions.opened_by(id, row);
+        if matches!(row.expiry, SessionExpiry::After(_)) && tables.session_clock.is_none() {
             return Err(ReadError::InvalidData);
         }
         if let SessionExpiry::After(seconds) = row.expiry
@@ -246,51 +392,51 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         }
         if let Some(detached) = row.detached()
             && (opened_by.is_none()
-                || detached.operation.incarnation() != store.ledger.incarnation()
+                || detached.operation.incarnation() != tables.ledger.incarnation()
                 || detached.operation.epoch().get() == 0
-                || detached.operation.epoch() > store.ledger.last_opened()
+                || detached.operation.epoch() > tables.ledger.last_opened()
                 || !detached.valid_for(row.expiry))
         {
             return Err(ReadError::InvalidData);
         }
         if opened_by.is_some_and(|id| {
-            id.incarnation() != store.ledger.incarnation()
+            id.incarnation() != tables.ledger.incarnation()
                 || id.epoch().get() == 0
-                || id.epoch() > store.ledger.last_opened()
+                || id.epoch() > tables.ledger.last_opened()
         }) {
             return Err(ReadError::InvalidData);
         }
     }
-    if store.receipt_frontiers.len() > MAX_RECEIPT_ORIGINS {
+    if tables.receipt_frontiers.len() > MAX_RECEIPT_ORIGINS {
         return Err(ReadError::LimitExceeded);
     }
-    for (origin, closure) in &store.receipt_frontiers {
+    for (origin, closure) in tables.receipt_frontiers {
         if *origin != closure.origin
-            || origin.incarnation != store.ledger.incarnation()
+            || origin.incarnation != tables.ledger.incarnation()
             || origin.epoch.get() == 0
-            || origin.epoch > store.ledger.last_opened()
+            || origin.epoch > tables.ledger.last_opened()
         {
             return Err(ReadError::InvalidData);
         }
     }
-    let inline = store.inline_live.len();
+    let inline = tables.inline_live.len();
     let held = InventoryRows {
-        routes: store
+        routes: tables
             .routes
             .values()
             .fold(0usize, |rows, targets| rows.saturating_add(targets.len())),
-        sessions: store.sessions.len(),
-        inbound: store.inbound.len(),
-        obligations: store.obligations.len().saturating_add(inline),
-        receipts: store.operations.len().saturating_add(store.fences.len()),
-        receipt_origins: store.receipt_frontiers.len(),
-        claims: store.outbound.len().saturating_add(inline),
-        retained: store.retained.len(),
+        sessions: tables.sessions.len,
+        inbound: tables.inbound,
+        obligations: tables.obligations.len().saturating_add(inline),
+        receipts: tables.receipts,
+        receipt_origins: tables.receipt_frontiers.len(),
+        claims: tables.outbound.len().saturating_add(inline),
+        retained: tables.retained.len(),
     };
     if !held.within_format() {
         return Err(ReadError::LimitExceeded);
     }
-    for (filter, targets) in store.routes.iter() {
+    for (filter, targets) in tables.routes.iter() {
         if filter.len() > STORED_TOPIC_BYTES {
             return Err(ReadError::LimitExceeded);
         }
@@ -302,21 +448,91 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             return Err(ReadError::InvalidData);
         }
     }
-    for (delivery, _) in store.outbound.iter() {
-        let record = store
-            .obligations
-            .get(&delivery)
-            .ok_or(ReadError::InvalidData)?;
-        delivery_claim(store, delivery, record)?;
+    Ok(())
+}
+
+/// An owner that no opening refuses: at most `MAX_SESSION_OWNER_BYTES` of
+/// UTF-8 without NUL.
+fn check_owner(owner: Option<&[u8]>) -> Result<(), ReadError> {
+    let Some(owner) = owner else { return Ok(()) };
+    if owner.len() > MAX_SESSION_OWNER_BYTES {
+        return Err(ReadError::LimitExceeded);
     }
-    for (publication, row) in store.inline_live.iter() {
-        let delivery = DeliveryId {
-            publication,
-            index: 0,
-        };
-        delivery_claim(store, delivery, &row.obligation())?;
+    if owner.contains(&0) || std::str::from_utf8(owner).is_err() {
+        return Err(ReadError::InvalidData);
     }
     Ok(())
+}
+
+/// Refuses a state whose file no opening would accept: what the reading of
+/// the file refuses (`mqttiumd_store_sqlite::StoredState::read`), then what
+/// the pages of the recovery do. The receipts of the openings are counted
+/// by the caller (`StateTables::open_receipts`).
+pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
+    check_inventory(tables)?;
+    validate_retained(tables, ReadBudget::complete())?;
+    let inline = tables.inline_live.len();
+    let most = InventoryRows::FORMAT;
+    if tables.publications.len().saturating_add(inline) > most.publications()
+        || tables.payloads.len().saturating_add(inline) > most.obligations
+    {
+        return Err(ReadError::LimitExceeded);
+    }
+    for (_, session) in tables.sessions.iter() {
+        step()?;
+        if session.client_id.len() > MAX_CLIENT_ID_BYTES {
+            return Err(ReadError::LimitExceeded);
+        }
+        check_owner(session.owner.as_ref().map(SharedBytes::as_slice))?;
+    }
+    for intent in tables.wills.values() {
+        check_owner(intent.owner.as_ref().map(SharedBytes::as_slice))?;
+    }
+    for record in tables.retained.values() {
+        check_owner(record.producer_owner.as_deref())?;
+    }
+    for target in tables.routes.values().flat_map(RouteTargets::iter) {
+        if tables.active(&target.session).is_none() {
+            return Err(ReadError::InvalidData);
+        }
+    }
+    let inline = tables.inline_live.iter().map(|(_, row)| (&row.topic, None));
+    let general = tables.publications.iter();
+    let general = general.map(|(_, row)| (&row.topic, row.properties.as_deref()));
+    for (topic, properties) in general.chain(inline) {
+        step()?;
+        let bytes = properties.map_or(0, PublishProperties::wire_len);
+        if topic.len() > STORED_TOPIC_BYTES || bytes > MAX_CANONICAL_PROPERTY_BYTES {
+            return Err(ReadError::LimitExceeded);
+        }
+        if !valid_name(topic.as_slice()) || properties.is_some_and(PublishProperties::is_empty) {
+            return Err(ReadError::InvalidData);
+        }
+    }
+    let inline = tables.inline_live.iter().map(|(_, row)| &row.payload);
+    let general = tables.payloads.iter().map(|(_, row)| &row.bytes);
+    let mut payload_bytes = 0u64;
+    for payload in general.chain(inline) {
+        step()?;
+        if payload.len() > STORED_PAYLOAD_BYTES {
+            return Err(ReadError::LimitExceeded);
+        }
+        payload_bytes = payload_bytes.saturating_add(payload.len() as u64);
+    }
+    if payload_bytes != tables.payload_bytes.get() {
+        return Err(ReadError::InvalidData);
+    }
+    // Each claim is read with its copy: one that no copy has is left over.
+    let mut claims = 0;
+    for (delivery, record) in tables.obligations.iter() {
+        step()?;
+        check_delivery_metadata(tables, delivery, record)?;
+        claims += usize::from(delivery_claim(tables, delivery, record)?.is_some());
+    }
+    if claims != tables.outbound.len() {
+        return Err(ReadError::InvalidData);
+    }
+    check_inline(tables)
 }
 
 pub(crate) fn check_message_observation(
@@ -353,6 +569,7 @@ pub(crate) fn check_message_candidate(
     {
         return Err(ReadError::InvalidData);
     }
+    let tables = &store.tables();
     let mut references = 0u64;
     for delivery in store.deliveries_of(id, 0) {
         let record = store
@@ -363,8 +580,8 @@ pub(crate) fn check_message_candidate(
         if references > MESSAGE_EXPIRY_SWEEP_DELIVERIES as u64 {
             return Err(ReadError::LimitExceeded);
         }
-        check_delivery_metadata(store, delivery, record)?;
-        delivery_claim(store, delivery, record)?;
+        check_delivery_metadata(tables, delivery, record)?;
+        delivery_claim(tables, delivery, record)?;
     }
     if !store.validated {
         for (delivery, _) in store.outbound.iter() {
@@ -436,7 +653,7 @@ pub(crate) fn will_page(
     budget: ReadBudget,
 ) -> Result<WillPage, ReadError> {
     if !store.validated {
-        validate_wills(store)?;
+        validate_wills(&store.tables())?;
     }
     if limit == 0 || limit > MAX_WILL_INTENTS || limit > budget.max_rows {
         return Err(ReadError::LimitExceeded);
@@ -478,13 +695,14 @@ pub(crate) fn work_page(
     if limit == 0 || limit > WORK_PAGE_LIMIT as usize {
         return Err(ReadError::LimitExceeded);
     }
+    let tables = &store.tables();
     if !store.validated {
         // Inline rows are only created in a validated store.
         debug_assert!(store.inline_live.is_empty());
-        check_inventory_bound(store)?;
+        check_inventory_bound(tables)?;
         for (delivery, record) in store.obligations.iter() {
             if record.target == session {
-                check_delivery_metadata(store, delivery, record)?;
+                check_delivery_metadata(tables, delivery, record)?;
             }
         }
     }
@@ -497,24 +715,19 @@ pub(crate) fn work_page(
                 more = true;
                 break;
             }
-            let record = store
-                .obligation_view(&delivery)
-                .ok_or(ReadError::InvalidData)?;
+            let record = tables.obligation(&delivery).ok_or(ReadError::InvalidData)?;
             let record = &record;
-            let publication = store
-                .publication_view(&delivery.publication)
+            let publication = tables
+                .publication(&delivery.publication)
                 .ok_or(ReadError::InvalidData)?;
-            let payload = store
-                .payload_view(&delivery.publication, &publication.payload)
+            let payload = tables
+                .payload(&delivery.publication, &publication.payload)
                 .ok_or(ReadError::InvalidData)?;
             meter.field(publication.topic.len(), STORED_TOPIC_BYTES)?;
             meter.field(payload.bytes.len(), STORED_PAYLOAD_BYTES)?;
             let props_bytes = publication.properties.as_ref().map_or(0, |p| p.wire_len());
             if props_bytes > 0 {
-                meter.field(
-                    props_bytes,
-                    mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
-                )?;
+                meter.field(props_bytes, MAX_CANONICAL_PROPERTY_BYTES)?;
             }
             meter.charge(
                 256usize
@@ -524,9 +737,9 @@ pub(crate) fn work_page(
                     .ok_or(ReadError::LimitExceeded)?,
             )?;
             if !store.validated {
-                check_delivery_metadata(store, delivery, record)?;
+                check_delivery_metadata(tables, delivery, record)?;
             }
-            let claim = delivery_claim(store, delivery, record)?;
+            let claim = delivery_claim(tables, delivery, record)?;
             items
                 .try_push(WorkItem {
                     delivery,
@@ -562,7 +775,7 @@ enum FactRef<'a> {
     Table,
     Route(&'a [u8], &'a RouteTarget),
     Session(SessionId, &'a VSession),
-    Inbound(mqttiumd_contract::ids::InboundPacketId, &'a InboundRecord),
+    Inbound(InboundPacketId, &'a InboundRecord),
     Operation(OperationId, &'a crate::VOperation),
     Fence(OperationId),
     Outbound(DeliveryId, ObligationRecord),
@@ -650,14 +863,15 @@ impl FactRef<'_> {
             }
             Self::Outbound(delivery, record) => {
                 meter.field(32, 32)?;
-                let claim = delivery_claim(store, delivery, &record)?;
+                let tables = &store.tables();
+                let claim = delivery_claim(tables, delivery, &record)?;
                 RecoveredFact::OutboundDelivery {
                     delivery,
                     target: record.target,
                     target_revision: record.target_revision,
                     qos: record.qos,
-                    expiry: store
-                        .publication_view(&delivery.publication)
+                    expiry: tables
+                        .publication(&delivery.publication)
                         .ok_or(ReadError::InvalidData)?
                         .expiry(),
                     started: claim.is_some_and(|c| c.started),
@@ -694,7 +908,7 @@ impl RowKey {
             Self::Inbound(session, packet) => {
                 FactRef::Inbound(packet, store.inbound.get(&(session, packet))?)
             }
-            Self::Outbound(id) => FactRef::Outbound(id, store.obligation_view(&id)?),
+            Self::Outbound(id) => FactRef::Outbound(id, store.tables().obligation(&id)?),
             Self::ReceiptFrontier(origin) => {
                 FactRef::ReceiptFrontier(*store.receipt_frontiers.get(&origin)?)
             }
@@ -723,7 +937,7 @@ pub(crate) struct RecoveryRows {
 
 impl RecoveryRows {
     fn of(store: &VolatileStore) -> Result<Self, ReadError> {
-        check_inventory_bound(store)?;
+        check_inventory_bound(&store.tables())?;
         let open = store.ledger.open_epoch();
         let older = |operation: &OperationId| {
             Some(operation.epoch()) != open
@@ -928,8 +1142,7 @@ pub(crate) fn build_snapshot(
     store: &VolatileStore,
     budget: ReadBudget,
 ) -> Result<DurableState, ReadError> {
-    check_inventory_bound(store)?;
-    validate_retained(store, budget)?;
+    check_state(&store.tables())?;
     let mut meter = ReadMeter::new(budget);
     budget.check_field(8)?;
     if store.ledger.opened_by().is_some() {
@@ -996,19 +1209,9 @@ pub(crate) fn build_snapshot(
         meter.field(32, 32)?;
         meter.step(160)?;
     }
-    if store.receipt_frontiers.len() > MAX_RECEIPT_ORIGINS {
-        return Err(ReadError::LimitExceeded);
-    }
-    for (origin, closure) in &store.receipt_frontiers {
+    for _ in store.receipt_frontiers.keys() {
         meter.field(8, 8)?;
         meter.step(168)?;
-        if *origin != closure.origin
-            || origin.incarnation != store.ledger.incarnation()
-            || origin.epoch.get() == 0
-            || origin.epoch > store.ledger.last_opened()
-        {
-            return Err(ReadError::InvalidData);
-        }
     }
     for (topic, record) in store.retained.iter() {
         meter.field(topic.len(), STORED_TOPIC_BYTES)?;
@@ -1023,22 +1226,15 @@ pub(crate) fn build_snapshot(
     }
     let mut publications = BTreeMap::new();
     for (id, record) in store.publications.iter() {
-        let expiry = record.expiry();
-        if let Some(expiry) = expiry {
-            expiry.deadline().map_err(|_| ReadError::InvalidData)?;
-        }
         meter.field(32, 32)?;
         meter.field(record.topic.len(), STORED_TOPIC_BYTES)?;
         let props_bytes = record.properties.as_ref().map_or(0, |p| p.wire_len());
         if props_bytes > 0 {
-            meter.field(
-                props_bytes,
-                mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES,
-            )?;
+            meter.field(props_bytes, MAX_CANONICAL_PROPERTY_BYTES)?;
         }
         meter.step(
             248usize
-                .checked_add(if expiry.is_some() { 44 } else { 0 })
+                .checked_add(if record.expiry.is_some() { 44 } else { 0 })
                 .and_then(|n| n.checked_add(record.topic.len()))
                 .and_then(|n| n.checked_add(props_bytes))
                 .ok_or(ReadError::LimitExceeded)?,
@@ -1090,42 +1286,25 @@ pub(crate) fn build_snapshot(
     }
     let mut obligations = BTreeMap::new();
     for (delivery, record) in store.obligations.iter() {
-        check_delivery_metadata(store, delivery, record)?;
         meter.field(32, 32)?;
         meter.step(208)?;
         obligations.insert(delivery, *record);
     }
     for (publication, row) in store.inline_live.iter() {
-        let delivery = DeliveryId {
-            publication,
-            index: 0,
-        };
-        let record = row.obligation();
-        check_delivery_metadata(store, delivery, &record)?;
         meter.field(32, 32)?;
         meter.step(208)?;
-        obligations.insert(delivery, record);
+        obligations.insert(inline_delivery(publication), row.obligation());
     }
     let mut outbound = BTreeMap::new();
     for (delivery, out) in store.outbound.iter() {
         meter.field(32, 32)?;
         meter.step(232)?;
-        let record = store
-            .obligations
-            .get(&delivery)
-            .ok_or(ReadError::InvalidData)?;
-        delivery_claim(store, delivery, record)?;
         outbound.insert(delivery, *out);
     }
     for (publication, row) in store.inline_live.iter() {
-        let delivery = DeliveryId {
-            publication,
-            index: 0,
-        };
         meter.field(32, 32)?;
         meter.step(232)?;
-        delivery_claim(store, delivery, &row.obligation())?;
-        outbound.insert(delivery, row.outbound());
+        outbound.insert(inline_delivery(publication), row.outbound());
     }
     for _ in store.inbound.values() {
         meter.field(32, 32)?;

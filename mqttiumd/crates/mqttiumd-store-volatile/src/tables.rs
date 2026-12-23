@@ -310,6 +310,17 @@ impl SessionTable {
         self.iter().map(|(_, row)| row)
     }
 
+    /// The sessions, to read.
+    #[inline]
+    pub(crate) fn rows(&self) -> SessionRows<'_> {
+        SessionRows {
+            entries: &self.entries,
+            places: &self.index,
+            opened_by: &self.opened_by,
+            len: self.len,
+        }
+    }
+
     /// The same sessions, for the image.
     pub(crate) fn share(&mut self) -> SessionsView {
         SessionsView {
@@ -320,21 +331,63 @@ impl SessionTable {
     }
 }
 
+/// Sessions to read: those of a [`SessionTable`], or of a [`SessionsView`]
+/// and the places found for it.
+pub(crate) struct SessionRows<'a> {
+    entries: &'a SharedPlaces<(SessionId, VSession)>,
+    places: &'a SegmentedMap<SessionId, u32>,
+    opened_by: &'a OpenedBy,
+    pub(crate) len: usize,
+}
+
+impl<'a> SessionRows<'a> {
+    #[inline]
+    pub(crate) fn get(&self, id: &SessionId) -> Option<&'a VSession> {
+        let &slot = self.places.get(id)?;
+        self.entries.get(slot as usize).map(|(_, row)| row)
+    }
+
+    /// In no order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (SessionId, &'a VSession)> + use<'a> {
+        self.entries.iter().map(|(_, (id, row))| (*id, row))
+    }
+
+    #[inline]
+    pub(crate) fn opened_by(&self, id: SessionId, row: &VSession) -> Option<OperationId> {
+        self.opened_by.get(id, row)
+    }
+}
+
 /// The sessions a [`SessionTable`] had when it was shared.
 pub(crate) struct SessionsView {
     entries: View<SharedPlaces<(SessionId, VSession)>>,
-    pub(crate) len: usize,
+    len: usize,
     opened_by: OpenedBy,
 }
 
 impl SessionsView {
+    /// The place of each session, for [`rows`](Self::rows): the index of the
+    /// table is not shared.
+    pub(crate) fn places(&self) -> SegmentedMap<SessionId, u32> {
+        let mut places = SegmentedMap::with_limit(self.len);
+        for (place, (id, _)) in self.entries.iter() {
+            places.insert(*id, place as u32);
+        }
+        places
+    }
+
+    pub(crate) fn rows<'a>(&'a self, places: &'a SegmentedMap<SessionId, u32>) -> SessionRows<'a> {
+        SessionRows {
+            entries: &self.entries,
+            places,
+            opened_by: &self.opened_by,
+            len: self.len,
+        }
+    }
+
     /// In no order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (SessionId, &VSession)> + '_ {
         self.entries.iter().map(|(_, (id, row))| (*id, row))
-    }
-
-    pub(crate) fn opened_by(&self, id: SessionId, row: &VSession) -> Option<OperationId> {
-        self.opened_by.get(id, row)
     }
 
     pub(crate) fn record(&self, id: SessionId, row: &VSession) -> SessionRecord {
@@ -867,6 +920,11 @@ pub(crate) struct OperationsView<V> {
 }
 
 impl<V> OperationsView<V> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> + '_ {
+        let hot = self.hot.iter().flat_map(|(_, _, ring)| ring.iter());
+        hot.map(|(_, value)| value).chain(self.cold.values())
+    }
+
     pub(crate) fn iter_ordered(&self) -> Vec<(OperationId, &V)> {
         let hot = self
             .hot

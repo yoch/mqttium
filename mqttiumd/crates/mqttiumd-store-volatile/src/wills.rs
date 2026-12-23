@@ -36,10 +36,6 @@ impl Wills {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.rows.len()
-    }
-
     pub(crate) fn rows(&self) -> &OrderedMap<OperationId, WillIntent> {
         &self.rows
     }
@@ -162,7 +158,6 @@ mod tests {
                 25 => wills = Wills::new(wills.rows().to_btree()),
                 _ => {}
             }
-            assert_eq!(wills.len(), wills.rows().len());
             for after in [None, Some(id)] {
                 let walked = (wills.rows().values())
                     .filter(|will| will.state == WillState::Pending && Some(will.id) > after);
