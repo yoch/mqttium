@@ -262,7 +262,8 @@ impl ExactBucket {
 }
 
 /// The access policy the selection reads: allow-all until the coordinator
-/// sets one (`Owner::set_access`), which it gives to the delivery shards
+/// sets one (`Owner::set_access`). A delivery shard is built under the one in
+/// force (`Owner::new_delivery_shard`) and given the later ones
 /// (`Owner::shard_set_access`). With it, whether it lets every client write every topic
 /// (`AccessCheck::writes_everything`), read once from the immutable
 /// snapshot by `Access::new`, through which every policy is installed.
