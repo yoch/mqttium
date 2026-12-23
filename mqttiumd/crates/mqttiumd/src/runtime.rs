@@ -2237,27 +2237,10 @@ struct Runtime<'a> {
     #[cfg(feature = "test-hooks")]
     copied_session_close: Option<SessionCloseObservation>,
 }
+/// The places left in the ordinary lane, `reservations` counted as taken.
 #[inline]
-fn ordinary_room(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
-    // Most turns use only a small fraction of the ordinary lane.
-    let upper = inputs.len() + reservations;
-    if upper + 2 <= limit {
-        return limit - upper;
-    }
-    ordinary_room_counted(inputs, reservations, limit)
-}
-
-#[cold]
-#[inline(never)]
-fn ordinary_room_counted(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
-    let occupied = inputs
-        .iter()
-        .filter(|input| {
-            !Runtime::writer_input(input)
-                && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
-        })
-        .count();
-    limit.saturating_sub(occupied + reservations)
+fn ordinary_room(inputs: &Ordered, reservations: usize, limit: usize) -> usize {
+    limit.saturating_sub(inputs.ordinary() + reservations)
 }
 impl Runtime<'_> {
     #[inline]
@@ -6112,28 +6095,9 @@ impl Runtime<'_> {
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
-            self.deferred_inputs.len()
-                + self.will_connects.len()
-                + self.ack_inputs.len()
-                + self.aside_ordinary(),
+            self.deferred_inputs.len() + self.will_connects.len() + self.ack_inputs.len(),
             self.limits.ordinary_inputs,
         )
-    }
-    /// The inputs waiting aside that take ordinary room: those of the
-    /// writer and the deadlines keep their own charge while they wait.
-    #[inline]
-    fn aside_ordinary(&self) -> usize {
-        if self.inputs.aside().is_empty() {
-            return 0;
-        }
-        self.inputs
-            .aside()
-            .iter()
-            .filter(|(input, _)| {
-                !Self::writer_input(input)
-                    && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
-            })
-            .count()
     }
     fn writer_input(input: &Input) -> bool {
         matches!(
@@ -8179,7 +8143,6 @@ impl Runtime<'_> {
                     {
                         return Err(Failure::plain("inline_dispatch_reentered"));
                     }
-                    let aside = self.aside_ordinary();
                     // The sink is dropped where it is built, at the end of
                     // this block: moved into a drop, its whole value would
                     // be copied at every step.
@@ -8217,8 +8180,7 @@ impl Runtime<'_> {
                             terminal_effects: &mut self.terminal_effects,
                             ordinary_reserved: self.deferred_inputs.len()
                                 + self.will_connects.len()
-                                + self.ack_inputs.len()
-                                + aside,
+                                + self.ack_inputs.len(),
                             frames: &mut self.frames,
                             outgoing_bindings: &mut self.outgoing_bindings,
                             shards_active,
@@ -10294,7 +10256,6 @@ impl Runtime<'_> {
             }
         }
         let shards_active = self.shards.is_some();
-        let aside = self.aside_ordinary();
         let mut sink = Sink {
             writer: &mut self.writer,
             limits: &self.limits,
@@ -10328,8 +10289,7 @@ impl Runtime<'_> {
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
                 + self.will_connects.len()
-                + self.ack_inputs.len()
-                + aside,
+                + self.ack_inputs.len(),
             frames: &mut self.frames,
             outgoing_bindings: &mut self.outgoing_bindings,
             shards_active,
