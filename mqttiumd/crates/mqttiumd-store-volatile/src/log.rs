@@ -2486,8 +2486,8 @@ impl LogStore {
     /// store contract has no other answer for "not written" than
     /// `FailingMedium`, which means a medium declared failing, and the
     /// runtime treats every unknown cause alike. Disk use stays below the
-    /// sealed segment, the cap and one frame, a preallocation chunk and one
-    /// image.
+    /// sealed segment, the cap and one frame, a preallocation chunk, one
+    /// image and the sort of one of its indexes.
     fn within_cap(&mut self, needed_end: u64) -> bool {
         // Temporary when refused below for a recoverable cause: an image
         // still being written, or a failed image whose retry is due, with
@@ -4513,27 +4513,30 @@ mod tests {
     use std::fs::OpenOptions;
 
     use mqttiumd_contract::access::AllowAll;
-    use mqttiumd_contract::capacity::BoundedVec;
+    use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots, PayloadBytes};
     use mqttiumd_contract::command::UpdateSubscriptions;
     use mqttiumd_contract::ids::{Revision, StoreIncarnation};
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
     use mqttiumd_contract::retained::ReplaySubscriptions;
-    use mqttiumd_lab::store::conformance::{World, operation_id, publication_id, wide};
+    use mqttiumd_lab::store::conformance::{
+        World, fixture_limits, operation_id, publication_id, wide,
+    };
     use mqttiumd_lab::store::replay_conformance;
     use mqttiumd_lab::store::retained_conformance::expiry::at;
     use mqttiumd_lab::store::retained_conformance::{hiding_policy, limits, narrowed_replays};
     use mqttiumd_lab::store::wide_conformance;
-    use mqttiumd_store_api::DurableState;
-    use mqttiumd_store_sqlite::{OpenError, StoredState};
+    use mqttiumd_store_api::{Budget, DurableState, ReceiptLimit, Shares};
+    use mqttiumd_store_sqlite::OpenError;
 
     use super::{
-        AdminCommand, AdminDone, Arc, AtomicU64, Command, DurableStore, ExpiryCursor,
-        FRAME_FOOTER_LEN, FRAME_HEADER_LEN, FooterKey, FrozenRecipe, Limits, LogStore, MessageTime,
-        Ordering, Qos, Recipe, SharedBytes, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, crc32c,
-        decode_wal_header, encode_command_record, encode_expire_messages_record, encode_wal_header,
-        replay_frame_body, seal_segment, tags_equal,
+        AdminCommand, AdminDone, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore,
+        Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_HEADER_LEN, FooterKey, FrozenRecipe,
+        Limits, LogPaths, LogRead, LogStore, MessageTime, Ordering, Points, Qos, ReadError, Recipe,
+        SharedBytes, StoredState, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, complete_rotation,
+        crc32c, decode_wal_header, encode_command_record, encode_expire_messages_record,
+        encode_wal_header, own_temp_dir, read_log, replay_frame_body, seal_segment, tags_equal,
     };
-    use super::{InlineBounds, LogPaths, Path, TAG_REPLAY_IN_PAGES, read_log};
+    use super::{InlineBounds, Path, TAG_REPLAY_IN_PAGES};
     use super::{next_path_for, wal_path_for};
 
     /// The frame of each of `commands` in a log whose store has `policy`.
@@ -4888,6 +4891,111 @@ mod tests {
             let read = replay_frame_body(&body, &mut store);
             assert!(matches!(read, Err(OpenError::Corrupt)));
         }
+    }
+
+    /// A state that a defect of the store damaged, so that no opening would
+    /// accept it, never replaces the checkpoint before it. Every attempt is
+    /// refused as the first, whatever the store does since; writes are
+    /// refused once `.mlog.next` is at its cap; an opening that finds the
+    /// same state is refused and keeps every file. Nothing acknowledged is
+    /// lost: an opening without the defect finds it all.
+    #[test]
+    fn a_state_that_fails_its_check_is_never_installed() {
+        const DAMAGE: u64 = 1;
+        let damage = |store: &mut VolatileStore| {
+            let held = store.accounts.payload_bytes.get();
+            store.accounts.payload_bytes = PayloadBytes::new(held + DAMAGE);
+        };
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-failed-check-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.sqlite");
+        let limits = Limits {
+            budget: Budget::of(1024 * 1024),
+            references: Shares::of(256),
+            exchange_slots: ExchangeSlots::new(128),
+            receipt_slots: ReceiptLimit::of(256),
+            ..fixture_limits()
+        };
+        let mut world = World::with_limits(
+            &|incarnation, limits| {
+                LogStore::open_or_create(&path, incarnation, limits, None, false).unwrap()
+            },
+            limits,
+        );
+        let start = world.store.wal_len();
+        world.store.set_checkpoint_bytes(start + 2048);
+        let mut sequence = 0;
+        // Each write finds the image of the one before ended.
+        let mut writes = |world: &mut World<LogStore>| {
+            while world.store.image_in_progress() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            sequence += 1;
+            let packet = u16::try_from(sequence).unwrap();
+            let command = world.admission(sequence, packet, &[0x5a; 200], &[world.b]);
+            world.store.apply(&command).committed_now()
+        };
+
+        damage(&mut world.store.store);
+        let written = (0..64).take_while(|_| writes(&mut world)).count();
+        assert!(written < 64, "refused at the cap");
+        let failures = world.store.checkpoint_stats().failures;
+        assert!(failures >= 1);
+        assert_eq!(
+            world.store.take_checkpoint_failure_notice(),
+            Some(ReadError::InvalidData.code())
+        );
+        // The store is whole again, and the state of the rotation the same.
+        let held = world.store.store.accounts.payload_bytes.get();
+        world.store.store.accounts.payload_bytes = PayloadBytes::new(held - DAMAGE);
+        std::thread::sleep(CHECKPOINT_RETRY_AFTER);
+        // The first starts the attempt, the next finds it failed.
+        assert!(!writes(&mut world) && !writes(&mut world));
+        assert_eq!(world.store.checkpoint_stats().failures, failures + 1);
+
+        let acknowledged = world.store.snapshot().unwrap();
+        let (wal_path, next_path) = (world.store.wal_path.clone(), world.store.next_path.clone());
+        drop(world);
+        let files = || {
+            // A segment is read up to the end of what was written to it.
+            [&path, &wal_path, &next_path].map(|path| {
+                let mut bytes = std::fs::read(path).unwrap();
+                bytes.truncate(bytes.iter().rposition(|byte| *byte != 0).unwrap() + 1);
+                bytes
+            })
+        };
+        let kept = files();
+        {
+            let (state, stored) = StoredState::read(&path, None).unwrap();
+            let (revision, incarnation) = (state.revision, state.ledger.incarnation());
+            let mut store = VolatileStore::reopen(state);
+            damage(&mut store);
+            let paths = LogPaths {
+                path: &path,
+                wal_path: &wal_path,
+                next_path: &next_path,
+            };
+            let read = read_log(&paths, &mut store, revision, incarnation).unwrap();
+            let LogRead::Rotation(rotation) = read else {
+                panic!("a rotation in progress");
+            };
+            let lease = stored.into_lease().unwrap();
+            let points = &mut Points::default();
+            let temp_dir = own_temp_dir(points, &path).unwrap();
+            let opened = complete_rotation(&paths, rotation, &temp_dir, None, &lease, points);
+            assert!(matches!(
+                opened.err(),
+                Some(OpenError::Read(ReadError::InvalidData))
+            ));
+        }
+        assert!(files() == kept, "every file is kept");
+
+        let incarnation = acknowledged.ledger.incarnation();
+        let store = LogStore::open_or_create(&path, incarnation, limits, None, true).unwrap();
+        assert_eq!(store.snapshot().unwrap(), acknowledged);
+        drop(store);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     /// The comparison of two tags: equal only when every byte is, whichever

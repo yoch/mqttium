@@ -509,7 +509,7 @@ impl VolatileStore {
         self.active_session(session, revision)
             .map_err(CommitErr::Refused)?;
         if !self.validated {
-            read::validate_retained(self, ReadBudget::complete()).map_err(|_| FAILED)?;
+            read::validate_retained(&self.tables(), ReadBudget::complete()).map_err(|_| FAILED)?;
         }
         Ok(())
     }

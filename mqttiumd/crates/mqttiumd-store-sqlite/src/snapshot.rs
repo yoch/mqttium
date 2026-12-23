@@ -660,7 +660,8 @@ fn write_snapshot_file(
                 row.cutoff_rev.to_be_bytes().as_slice(),
                 row.after_topic.as_deref(),
             ])?;
-            Ok(())
+            let after = row.after_topic.as_ref().map_or(0, Vec::len);
+            parts.written(&tx, filter.len() + after)
         })?;
     }
 

@@ -1,27 +1,38 @@
 //! The shared state against the state a copy gives at the same instant.
 
 use std::fmt::Debug;
+use std::path::Path;
+use std::sync::Arc;
 
 use mqttiumd_contract::access::{AccessCheck, SharedAccess};
-use mqttiumd_contract::command::{Command, EpochLedger, OpenEpoch};
-use mqttiumd_contract::ids::{LogicalOwnerId, OutboundPacketId, RunEpoch, StoreIncarnation};
-use mqttiumd_contract::message_expiry::MessageTime;
-use mqttiumd_contract::outcome::{OpeningOutcome, StoreOutcome};
-use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::capacity::{PayloadBytes, References};
+use mqttiumd_contract::command::{Command, DeliveryCause, EpochLedger, OpenEpoch};
+use mqttiumd_contract::ids::{
+    LogicalOwnerId, OutboundPacketId, PayloadSeq, Revision, RunEpoch, StoreIncarnation,
+};
+use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
+use mqttiumd_contract::outcome::{OpeningOutcome, RejectReason, StoreOutcome};
+use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::WorkCursor;
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptCollection, ReceiptCollectionReply,
 };
-use mqttiumd_contract::session::SessionDetachment;
+use mqttiumd_contract::scoped_map::ScopedKey;
+use mqttiumd_contract::session::{MAX_SESSION_OWNER_BYTES, SessionDetachment, SessionExpiry};
+use mqttiumd_contract::will::WillState;
 use mqttiumd_lab::store::{conformance, ownership_conformance, retained_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, AdminRefused, Applied, DurableState, DurableStore, ExpiryCursor,
-    Limits, MessageExpirySweep, PolicyPurgePage, PurgeScope, QueuedCount, ReadBudget,
-    RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, SessionClockAnchor,
-    SessionClockReading, WillPage, WorkPage,
+    Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Decision, DurableState, DurableStore,
+    ExpiryCursor, InventoryRows, Limits, MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase,
+    PolicyPurgePage, PurgeScope, QueuedCount, ReadBudget, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, Resolved, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
+    WorkPage, will_content,
 };
+use mqttiumd_store_sqlite::{StoredState, acquire_writer_lock, save_state_atomic};
 
 use super::*;
+use crate::tables::{VRecipe, VSession};
+use crate::witness::CachedBounds;
 
 /// Notes `row` under `key`, which comes after every other one.
 fn note<K: Ord + Debug, V>(table: &mut BTreeMap<K, V>, key: K, row: V) -> Written {
@@ -267,12 +278,17 @@ fn a_shared_state_stays_that_of_its_instant_under_every_command() {
     retained_conformance::expiry::all(&Imaged::create);
 }
 
-/// A message with two copies, one of them claimed, a retained message, a
-/// replay under way and an armed Will, with the identities of all.
+/// A state with one row of each kind, whose image opens, and the identities
+/// of those that the damages change.
 struct Furnished {
     store: VolatileStore,
+    /// A copy that a session was sent, and one that waits.
     claimed: DeliveryId,
+    waiting: DeliveryId,
+    inline: PublicationId,
+    /// A message that its topic alone keeps.
     retained: PublicationId,
+    /// An armed Will of the session `owner`.
     will: OperationId,
     target: SessionId,
     owner: SessionId,
@@ -280,7 +296,7 @@ struct Furnished {
 
 fn furnished() -> Furnished {
     let world = &mut conformance::World::new(&VolatileStore::create);
-    for (seq, payload) in [(1, b"kept"), (2, b"seen")] {
+    for (seq, payload) in [(1, b"sent"), (2, b"kept")] {
         let packet = u16::try_from(seq).unwrap();
         let command = world.admission(seq, packet, payload, &[world.b, world.c]);
         assert!(world.store.apply(&command).committed_now());
@@ -290,44 +306,59 @@ fn furnished() -> Furnished {
         &mut world.store,
         VolatileStore::create(StoreIncarnation::new(1), conformance::fixture_limits()),
     );
-    let claimed = DeliveryId {
-        publication: conformance::publication_id(epoch, 1),
-        index: 0,
+    let copy = |seq, index| DeliveryId {
+        publication: conformance::publication_id(epoch, seq),
+        index,
     };
+    let (claimed, waiting) = (copy(1, 0), copy(1, 1));
+    let revision = store.sessions.get(&target).unwrap().revision;
     let will = conformance::operation_id(epoch, 9);
-    let copy = *store.obligations.get(&claimed).unwrap();
-    assert_eq!(copy.target, target);
-    store.outbound.insert(
-        claimed,
-        OutboundRecord {
+    let outbound = OutboundRecord {
+        target,
+        target_revision: revision,
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        claim: will,
+    };
+    store.outbound.insert(claimed, outbound);
+    let inline = conformance::publication_id(epoch, 3);
+    store.inline_live.insert(
+        inline,
+        InlineLive {
+            operation: conformance::operation_id(epoch, 3),
+            payload_id: PayloadId::new(
+                inline.incarnation(),
+                epoch,
+                inline.owner(),
+                PayloadSeq::new(3),
+            ),
+            source: world.producer,
             target,
-            target_revision: copy.target_revision,
-            packet_id: OutboundPacketId::new(1).unwrap(),
-            claim: will,
+            target_revision: revision,
+            packet_id: OutboundPacketId::new(2).unwrap(),
+            order_rev: Revision::new(store.revision),
+            topic: bytes(conformance::TOPIC),
+            payload: bytes(b"live"),
         },
     );
-    // Held by the retained message alone.
     let retained = conformance::publication_id(epoch, 2);
     for index in 0..2 {
-        store.obligations.remove(&DeliveryId {
-            publication: retained,
-            index,
-        });
+        store.obligations.remove(&copy(2, index));
     }
-    let message = store.publications.get_mut(&retained).unwrap();
-    message.retain = true;
+    store.publications.get_mut(&retained).unwrap().retain = true;
     store.retained.insert(
         conformance::TOPIC,
         RetainedRecord {
             publication: retained,
-            stored_rev: Revision::new(1),
+            stored_rev: Revision::new(store.revision),
             producer_client_id: b"p".to_vec(),
             producer_owner: None,
         },
     );
-    let topic = SharedBytes::copy_from(conformance::TOPIC, 64).unwrap();
-    let cutoff = Revision::new(store.revision);
-    store.streams.start(target, &topic, cutoff);
+    let replay = ReplayStreamRecord {
+        cutoff_rev: Revision::new(store.revision),
+        after_topic: Some(conformance::TOPIC.to_vec()),
+    };
+    (store.streams).insert(target, bytes(conformance::TOPIC), replay);
     store.sessions.set_opened_by(owner, Some(will));
     store.wills.insert(WillIntent {
         id: will,
@@ -337,84 +368,412 @@ fn furnished() -> Furnished {
         spec: ownership_conformance::will(b"w", Qos::AtMostOnce, false),
         state: WillState::Armed,
     });
-    Furnished {
+    let mut furnished = Furnished {
         store,
         claimed,
+        waiting,
+        inline,
         retained,
         will,
         target,
         owner,
+    };
+    furnished.recount();
+    furnished
+}
+
+fn bytes(bytes: &[u8]) -> SharedBytes {
+    SharedBytes::copy_from(bytes, bytes.len()).unwrap()
+}
+
+impl Furnished {
+    fn copy(&mut self, id: DeliveryId) -> &mut ObligationRecord {
+        self.store.obligations.get_mut(&id).unwrap()
+    }
+
+    fn claim(&mut self) -> &mut OutboundRecord {
+        self.store.outbound.get_mut(&self.claimed).unwrap()
+    }
+
+    fn message(&mut self, id: PublicationId) -> &mut VPublication {
+        self.store.publications.get_mut(&id).unwrap()
+    }
+
+    fn payload(&mut self, id: PublicationId) -> &mut VPayload {
+        let payload = self.message(id).payload;
+        self.store.payloads.get_mut(&payload).unwrap()
+    }
+
+    fn session(&mut self, id: SessionId) -> &mut VSession {
+        self.store.sessions.get_mut(&id).unwrap()
+    }
+
+    fn change_kept(&mut self, change: impl FnOnce(&mut RetainedRecord)) {
+        let mut kept = self.store.retained.remove(conformance::TOPIC).unwrap();
+        change(&mut kept);
+        self.store.retained.insert(conformance::TOPIC, kept);
+    }
+
+    fn change_will(&mut self, change: impl FnOnce(&mut WillIntent)) {
+        let mut will = self.store.wills.remove(self.will).unwrap();
+        change(&mut will);
+        self.store.wills.insert(will);
+    }
+
+    /// The accounts of what is stored now: a damage is refused for itself.
+    fn recount(&mut self) {
+        let held = state(&self.store.share_state());
+        let accounts = &mut self.store.accounts;
+        let bytes = held.payloads.values().map(|row| row.bytes.len() as u64);
+        accounts.payloads = held.payloads.len() as u64;
+        accounts.payload_bytes = PayloadBytes::new(bytes.sum());
+        let messages = held.publications.values().map(PublicationRecord::own_bytes);
+        let replays = (held.replay_streams.values()).map(ReplayStreamRecord::own_bytes);
+        accounts.publication_bytes = messages.chain(replays).sum();
+        accounts.wills = held.wills.len() as u64;
+        accounts.will_bytes = (held.wills.values())
+            .map(|will| will_content(&will.spec))
+            .sum();
+        accounts.retained = held.retained.len() as u64;
+        accounts.retained_bytes = (held.retained.values())
+            .filter_map(|row| {
+                let message = held.publications.get(&row.publication)?;
+                let payload = held.payloads.get(&message.payload)?;
+                Some(payload.bytes.len() as u64 + message.own_bytes())
+            })
+            .sum();
+    }
+
+    /// An operation of a run of the broker that has not begun.
+    fn to_come(&self) -> OperationId {
+        let next = RunEpoch::new(self.will.epoch().get() + 1);
+        conformance::operation_id(next, 1)
+    }
+
+    fn set_clock(&mut self) {
+        self.store.session_clock = Some(SessionClockAnchor {
+            reading: SessionClockReading {
+                domain: [1; 32],
+                tick: 1,
+            },
+            logical: 1,
+        });
+    }
+
+    fn set_expiry(&mut self) {
+        self.message(self.claimed.publication).expiry = Some(Box::new(MessageExpiry {
+            observed: MessageTime { logical: 1 },
+            interval: 1,
+        }));
     }
 }
 
-/// Each relation an opening relies on, broken alone.
-#[test]
-fn a_state_with_a_broken_relation_is_not_written() {
-    type Break = fn(&mut Furnished);
-    let broken: [(&str, Break); 13] = [
-        ("a copy of no message", |f| {
-            f.store.publications.remove(&f.claimed.publication);
-        }),
-        ("a claim of no copy", |f| {
-            f.store.obligations.remove(&f.claimed);
-        }),
-        ("a claim for another session than its copy", |f| {
-            f.store.outbound.get_mut(&f.claimed).unwrap().target = f.owner;
-        }),
-        ("a claim of a session that ended", |f| {
-            f.store.sessions.get_mut(&f.target).unwrap().state = SessionState::Terminal;
-        }),
-        ("a claim of a session since taken over", |f| {
-            f.store.sessions.get_mut(&f.target).unwrap().revision = Revision::new(7);
-        }),
-        ("a retained message that is not stored", |f| {
-            f.store.publications.remove(&f.retained);
-        }),
-        ("a retained message without its payload", |f| {
-            let payload = f.store.publications.get(&f.retained).unwrap().payload;
-            f.store.payloads.remove(&payload);
-        }),
-        ("an armed Will of a session that ended", |f| {
-            f.store.sessions.remove(&f.owner);
-        }),
-        ("an armed Will of an earlier connection", |f| {
-            f.store.sessions.set_opened_by(f.owner, None);
-        }),
-        ("a replay that outlives its subscription", |f| {
-            f.store.routes.remove(conformance::TOPIC);
-        }),
-        ("a replay that started after this state", |f| {
-            f.store.revision = 0;
-        }),
-        ("a replay that has gone on before an older one ended", |f| {
-            let filter = SharedBytes::copy_from(b"later/#", 64).unwrap();
-            let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
-            f.store.routes.insert(filter.as_slice().to_vec(), targets);
-            f.store.revision += 1;
-            let row = ReplayStreamRecord {
-                cutoff_rev: Revision::new(f.store.revision),
-                after_topic: Some(b"later/1".to_vec()),
-            };
-            f.store.streams.insert(f.target, filter, row);
-        }),
-        (
-            "an armed Will of a session that waits for its client",
-            |f| {
-                f.store.sessions.get_mut(&f.owner).unwrap().detached =
-                    Some(Box::new(SessionDetachment {
-                        operation: f.will,
-                        deadline: None,
-                    }));
-            },
-        ),
-    ];
-    for (what, break_it) in broken {
-        let mut furnished = furnished();
-        assert_eq!(furnished.store.share_state().check(), Ok(()), "{what}");
-        break_it(&mut furnished);
-        let refused = furnished.store.share_state().check();
-        assert_eq!(refused, Err(ReadError::InvalidData), "{what}");
+/// Whether the image of `view`, written at `path` without its check, opens:
+/// its file is read, then every page of its recovery.
+fn opens(view: &StateView, path: &Path) -> bool {
+    let lease = acquire_writer_lock(path).unwrap();
+    let written = save_state_atomic(path, view, None, &lease);
+    drop(lease);
+    let Ok((state, _)) = written.and_then(|()| StoredState::read(path, None)) else {
+        return false;
+    };
+    let store = VolatileStore::reopen(state);
+    let mut cursor = None;
+    loop {
+        match store.recover_with_budget(cursor, 16, ReadBudget::PAGE) {
+            Ok(page) if page.next.is_none() => return true,
+            Ok(page) => cursor = page.next,
+            Err(_) => return false,
+        }
     }
+}
+
+type Damage = fn(&mut Furnished);
+
+/// What an opening refuses, one damage each.
+const REFUSED: &[(&str, Damage)] = &[
+    ("a copy of no message", |f| {
+        f.store.publications.remove(&f.claimed.publication);
+    }),
+    ("a retained copy of a message that is not", |f| {
+        f.copy(f.waiting).retain = true;
+    }),
+    ("a replayed copy of a live message", |f| {
+        f.copy(f.waiting).cause = DeliveryCause::RetainedReplay;
+    }),
+    ("a live copy of a replayed message", |f| {
+        f.message(f.claimed.publication).retained_version = Some(f.retained);
+    }),
+    ("a copy for a session that ended", |f| {
+        f.copy(f.waiting).target = SessionId::new(77);
+    }),
+    ("a copy for a session since taken over", |f| {
+        f.copy(f.waiting).target_revision = Revision::new(7);
+    }),
+    ("a wait for PUBCOMP on a copy never sent", |f| {
+        let copy = f.copy(f.waiting);
+        copy.qos = Qos::ExactlyOnce;
+        copy.phase = ObligationPhase::AwaitPubcomp;
+    }),
+    ("a wait for PUBCOMP on a copy of QoS 1", |f| {
+        f.copy(f.claimed).phase = ObligationPhase::AwaitPubcomp;
+    }),
+    ("a claim of no copy", |f| {
+        f.store.obligations.remove(&f.claimed);
+    }),
+    ("a claim of a copy of QoS 0", |f| {
+        f.copy(f.claimed).qos = Qos::AtMostOnce;
+    }),
+    ("a claim for another session than its copy", |f| {
+        f.claim().target = f.owner;
+    }),
+    ("a claim at another revision than its copy", |f| {
+        f.claim().target_revision = Revision::new(7);
+    }),
+    ("a claim of another store", |f| {
+        let (_, epoch, owner) = f.will.scope();
+        let other = StoreIncarnation::new(77);
+        f.claim().claim = OperationId::new(other, epoch, owner, f.will.sequence());
+    }),
+    ("an inline claim of a session since taken over", |f| {
+        let inline = f.store.inline_live.get_mut(&f.inline).unwrap();
+        inline.target_revision = Revision::new(7);
+    }),
+    ("a session that ended, with copies", |f| {
+        f.session(f.target).state = SessionState::Terminal;
+    }),
+    ("a session taken over, with copies", |f| {
+        f.session(f.target).revision = Revision::new(7);
+    }),
+    ("a session that expires, without a clock", |f| {
+        f.session(f.owner).expiry = SessionExpiry::After(60);
+    }),
+    ("a session that expires at once", |f| {
+        f.set_clock();
+        f.session(f.owner).expiry = SessionExpiry::After(0);
+    }),
+    ("a session that waits for a client it never had", |f| {
+        let operation = f.will;
+        f.session(f.target).detached = Some(Box::new(SessionDetachment {
+            operation,
+            deadline: None,
+        }));
+    }),
+    ("a session opened by a run to come", |f| {
+        let to_come = f.to_come();
+        f.store.sessions.set_opened_by(f.target, Some(to_come));
+    }),
+    ("a session of a client identifier too long", |f| {
+        f.session(f.target).client_id = bytes(&vec![b'c'; MAX_CLIENT_ID_BYTES + 1]);
+    }),
+    ("a session of an owner that is no name", |f| {
+        f.session(f.target).owner = Some(bytes(b"a\0b"));
+    }),
+    ("a session of an owner too long", |f| {
+        f.session(f.target).owner = Some(bytes(&[b'o'; MAX_SESSION_OWNER_BYTES + 1]));
+    }),
+    ("a route to a session that ended", |f| {
+        let targets = f.store.routes.get_mut(conformance::TOPIC).unwrap();
+        let mut target = *targets.iter().next().unwrap();
+        target.session = SessionId::new(77);
+        targets.push(target);
+    }),
+    ("a route of no filter", |f| {
+        let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
+        f.store.routes.insert(b"a/#/b".to_vec(), targets);
+    }),
+    ("a message of no topic name", |f| {
+        f.message(f.claimed.publication).topic = bytes(b"a/+");
+    }),
+    ("a message with properties, but none", |f| {
+        f.message(f.claimed.publication).properties = Some(Arc::default());
+    }),
+    ("a message that expires, without a clock", |f| {
+        f.set_expiry();
+    }),
+    ("a replay that outlives its subscription", |f| {
+        f.store.routes.remove(conformance::TOPIC);
+    }),
+    ("a replay that started after this state", |f| {
+        let to_come = Revision::new(f.store.revision + 1);
+        (f.store.streams).start(f.target, &bytes(conformance::TOPIC), to_come);
+    }),
+    ("a replay that has gone on before an older one ended", |f| {
+        let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
+        f.store.routes.insert(b"later/#".to_vec(), targets);
+        f.store.revision += 1;
+        let replay = ReplayStreamRecord {
+            cutoff_rev: Revision::new(f.store.revision),
+            after_topic: Some(b"later/1".to_vec()),
+        };
+        (f.store.streams).insert(f.target, bytes(b"later/#"), replay);
+    }),
+    ("a retained message that is not stored", |f| {
+        f.store.publications.remove(&f.retained);
+    }),
+    ("a retained message without its payload", |f| {
+        let payload = f.message(f.retained).payload;
+        f.store.payloads.remove(&payload);
+    }),
+    ("a retained message of an empty payload", |f| {
+        f.payload(f.retained).bytes = bytes(b"");
+    }),
+    ("a retained message whose payload nothing holds", |f| {
+        f.payload(f.retained).references = 0;
+    }),
+    ("a retained message of another topic", |f| {
+        f.message(f.retained).topic = bytes(b"elsewhere");
+    }),
+    ("a retained message without its flag", |f| {
+        f.message(f.retained).retain = false;
+    }),
+    ("a retained message that is a replay", |f| {
+        f.message(f.retained).retained_version = Some(f.claimed.publication);
+    }),
+    ("a retained message of no client", |f| {
+        f.change_kept(|kept| kept.producer_client_id.clear());
+    }),
+    ("a retained message of an owner that is no name", |f| {
+        f.change_kept(|kept| kept.producer_owner = Some(vec![0xff]));
+    }),
+    ("an armed Will of a session that ended", |f| {
+        f.store.sessions.remove(&f.owner);
+        f.store.obligations.remove(&f.waiting);
+        let topic = conformance::TOPIC;
+        f.store.routes.get_mut(topic).unwrap().remove(f.owner);
+    }),
+    ("an armed Will of an earlier connection", |f| {
+        f.store.sessions.set_opened_by(f.owner, None);
+    }),
+    ("an armed Will of another client", |f| {
+        f.change_will(|will| will.client_id = bytes(b"another"));
+    }),
+    (
+        "an armed Will of a session that waits for its client",
+        |f| {
+            let operation = f.will;
+            f.session(f.owner).detached = Some(Box::new(SessionDetachment {
+                operation,
+                deadline: None,
+            }));
+        },
+    ),
+    ("a Will of a run to come", |f| {
+        let to_come = f.to_come();
+        f.change_will(|will| {
+            will.id = to_come;
+            will.state = WillState::Pending;
+        });
+    }),
+    ("a Will of a session never made", |f| {
+        let session = f.store.next_session;
+        f.change_will(|will| {
+            will.session = session;
+            will.state = WillState::Pending;
+        });
+    }),
+    ("a Will of no topic name", |f| {
+        f.change_will(|will| will.spec.topic = bytes(b"a/#"));
+    }),
+    ("a Will of an owner that is no name", |f| {
+        f.change_will(|will| will.owner = Some(bytes(&[0xff])));
+    }),
+    ("more receipts of openings than the bound", |f| {
+        let epoch = f.will.epoch();
+        for seq in 0..=OpenReceipts::MAX_ROWS as u64 {
+            let seq = 100 + seq;
+            let open =
+                ownership_conformance::open_command(epoch, seq, b"c", None, None, true, None);
+            f.store.operations.insert(
+                conformance::operation_id(epoch, seq),
+                VOperation {
+                    canonical_len: u32::try_from(open.recipe.canonical_len()).unwrap(),
+                    recipe: VRecipe::Frozen(open.recipe),
+                    decision: Decision::Rejected(RejectReason::PreconditionFailed),
+                    cached_bounds: CachedBounds::Unknown,
+                },
+            );
+        }
+    }),
+    ("the receipts of a run to come", |f| {
+        let origin = ReceiptOrigin::of(f.to_come());
+        let closure = ReceiptClosure::empty(origin);
+        f.store.receipt_frontiers.insert(origin, closure);
+    }),
+];
+
+/// What is wrong, and an opening takes.
+const ACCEPTED: &[(&str, Damage)] = &[
+    ("nothing", |_| {}),
+    ("a message that expires", |f| {
+        f.set_clock();
+        f.set_expiry();
+    }),
+    ("a message that nothing holds", |f| {
+        f.store.retained.remove(conformance::TOPIC);
+    }),
+    ("a message without its payload, not retained", |f| {
+        let payload = f.message(f.claimed.publication).payload;
+        f.store.payloads.remove(&payload);
+    }),
+];
+
+type Miscount = fn(&mut Accounts);
+
+/// One account that is not that of what is stored, and whether an opening
+/// takes it.
+const MISCOUNTED: &[(&str, Miscount, bool)] = &[
+    ("the payloads", |a| a.payloads += 1, false),
+    (
+        "their bytes",
+        |a| a.payload_bytes = PayloadBytes::new(a.payload_bytes.get() - 1),
+        false,
+    ),
+    ("the topics", |a| a.publication_bytes += 1, false),
+    ("the Wills", |a| a.wills += 1, false),
+    ("their contents", |a| a.will_bytes -= 1, false),
+    ("the retained messages", |a| a.retained += 1, false),
+    ("their contents", |a| a.retained_bytes -= 1, false),
+    (
+        "the references",
+        |a| a.references = References::new(77),
+        true,
+    ),
+];
+
+/// The check of a state answers as the opening of its image does: a state
+/// that no opening accepts never replaces the checkpoint before it, and one
+/// that is accepted is not held back.
+#[test]
+fn a_state_is_refused_where_the_opening_of_its_image_would_be() {
+    let dir = std::env::temp_dir().join(format!("mqttiumd-image-check-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut wrong = Vec::new();
+    let mut files = 0;
+    let mut answer = |what, mut furnished: Furnished, accepted| {
+        files += 1;
+        let view = furnished.store.share_state();
+        let opened = opens(&view, &dir.join(format!("{files}.db")));
+        let checked = view.check();
+        if (checked.is_ok(), opened) != (accepted, accepted) {
+            wrong.push((what, checked, opened));
+        }
+    };
+    let damages = (REFUSED.iter().map(|(what, damage)| (what, damage, false)))
+        .chain(ACCEPTED.iter().map(|(what, damage)| (what, damage, true)));
+    for (what, damage, accepted) in damages {
+        let mut furnished = furnished();
+        damage(&mut furnished);
+        furnished.recount();
+        answer(what, furnished, accepted);
+    }
+    for (what, miscount, accepted) in MISCOUNTED {
+        let mut furnished = furnished();
+        miscount(&mut furnished.store.accounts);
+        answer(what, furnished, *accepted);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(wrong.is_empty(), "(check, opened): {wrong:#?}");
 }
 
 /// More rows than an opening reads are not written either.

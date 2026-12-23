@@ -7,24 +7,24 @@
 
 use std::collections::BTreeMap;
 
-use mqttiumd_contract::flat_map::FlatMap;
 use mqttiumd_contract::flat_map::shared::{ScopedSharedMap, View};
 use mqttiumd_contract::ids::{
-    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, Revision, SessionId,
+    DeliveryId, InboundPacketId, OperationId, PayloadId, PublicationId, SessionId,
 };
 use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::packet::SharedBytes;
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
 use mqttiumd_contract::retained_trie::RetainedTrie;
-use mqttiumd_contract::will::{WillIntent, WillState};
+use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
-    InboundRecord, InventoryRows, ObligationRecord, OperationRecord, OutboundRecord, PayloadRecord,
-    PublicationRecord, ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget, SessionRecord,
-    SessionState,
+    InboundRecord, ObligationRecord, OpenReceipts, OperationRecord, OutboundRecord, PayloadRecord,
+    PublicationRecord, ReadBudget, ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget,
+    SessionRecord,
 };
 use mqttiumd_store_sqlite::{StateMeta, StateRows, Written};
 
-use crate::tables::{OperationsView, RouteTargets, SessionsView, VSession};
+use crate::read::{self, StateTables, inline_delivery};
+use crate::tables::{OperationsView, RouteTargets, SessionsView};
 use crate::{InlineLive, VOperation, VPayload, VPublication, VolatileStore};
 
 /// The tables of a store at one revision, to read.
@@ -47,7 +47,8 @@ pub(crate) struct StateView {
 }
 
 impl VolatileStore {
-    /// The state as it is now. No row is copied, and nothing can fail.
+    /// The state as it is now. No message, session or receipt is copied (the
+    /// receipt frontiers are, 64 at most), and nothing can fail.
     pub(crate) fn share_state(&mut self) -> StateView {
         StateView {
             meta: StateMeta {
@@ -84,89 +85,40 @@ enum Row<'a, T> {
     Inline(&'a InlineLive),
 }
 
-/// The one delivery of an inline row.
-fn inline_delivery(publication: PublicationId) -> DeliveryId {
-    DeliveryId {
-        publication,
-        index: 0,
-    }
-}
-
 impl StateView {
-    /// Whether an opening accepts how the rows refer to one another. What a
-    /// row holds was checked by the command that wrote it, or by the last
-    /// opening.
+    /// Whether an opening of this state would accept it
+    /// ([`read::check_state`]): one that none would is not written.
     pub(crate) fn check(&self) -> Result<(), ReadError> {
-        let inline = self.inline_live.len();
-        let held = InventoryRows {
-            routes: self.routes.values().map(RouteTargets::len).sum(),
-            sessions: self.sessions.len,
-            replay_streams: self.streams.len(),
-            inbound: self.inbound.len(),
-            obligations: self.obligations.len() + inline,
-            receipts: self.operations.len + self.fences.len(),
-            receipt_origins: self.receipt_frontiers.len(),
-            claims: self.outbound.len() + inline,
-            retained: self.retained.len(),
-            wills: self.wills.len(),
-        };
-        if !held.within_format() {
-            return Err(ReadError::LimitExceeded);
-        }
-        let mut sessions: FlatMap<SessionId, &VSession> = FlatMap::new();
-        for (id, row) in self.sessions.iter() {
-            sessions.insert(id, row);
-        }
-        let active = |id: &SessionId| {
-            let row = sessions.get(id).copied();
-            row.filter(|row| row.state == SessionState::Active)
-        };
-        let serves = |target, revision: Revision| {
-            active(&target).is_some_and(|session| session.revision == revision)
-        };
-
-        let mut copies = self.obligations.iter();
-        let mut claims = self.outbound.iter();
-        let mut inline = self.inline_live.iter();
-        let mut retained = self.retained.values();
-        let mut wills = self.wills.iter();
-        let mut streams = self.streams.iter();
-        // The replay of each session that is served next.
-        let mut first: FlatMap<SessionId, (Revision, &SharedBytes)> = FlatMap::new();
-        for ((session, filter), stream) in self.streams.iter() {
-            let place = (stream.cutoff_rev, filter);
-            if first.get(session).is_none_or(|first| place < *first) {
-                first.insert(*session, place);
+        let longest = ReadBudget::complete();
+        let mut open_receipts = OpenReceipts::default();
+        for receipt in self.operations.values() {
+            let length = receipt.canonical_len as usize;
+            longest.check_field(length)?;
+            if receipt.recipe.is_open_will() {
+                open_receipts = open_receipts.and(length);
             }
         }
-        let whole = copies.all(|(id, _)| {
-            self.publications.contains_key(&id.publication)
-                || self.inline_live.contains_key(&id.publication)
-        }) && claims.all(|(id, claim)| {
-            self.obligations.get(&id).is_some_and(|copy| {
-                (copy.target, copy.target_revision) == (claim.target, claim.target_revision)
-            }) && serves(claim.target, claim.target_revision)
-        }) && inline.all(|(_, row)| serves(row.target, row.target_revision))
-            && retained.all(|record| {
-                (self.publications.get(&record.publication))
-                    .is_some_and(|message| self.payloads.contains_key(&message.payload))
-            })
-            && wills.all(|(id, intent)| {
-                intent.state != WillState::Armed
-                    || active(&intent.session).is_some_and(|session| {
-                        self.sessions.opened_by(intent.session, session) == Some(*id)
-                            && session.client_id.as_slice() == intent.client_id.as_slice()
-                            && session.detached.is_none()
-                    })
-            })
-            && streams.all(|((session, filter), stream)| {
-                (self.routes.get(filter.as_slice()))
-                    .is_some_and(|targets| targets.get(*session).is_some())
-                    && stream.cutoff_rev.get() <= self.meta.revision
-                    && (stream.after_topic.is_none()
-                        || first.get(session) == Some(&(stream.cutoff_rev, filter)))
-            });
-        whole.then_some(()).ok_or(ReadError::InvalidData)
+        read::check_state(&StateTables {
+            ledger: &self.meta.ledger,
+            revision: self.meta.revision,
+            next_session: self.meta.next_session,
+            session_clock: self.meta.session_clock.as_ref(),
+            accounts: &self.meta.accounts,
+            sessions: self.sessions.rows(&self.sessions.places()),
+            wills: &self.wills,
+            routes: &self.routes,
+            streams: &self.streams,
+            receipts: self.operations.len + self.fences.len(),
+            open_receipts,
+            receipt_frontiers: &self.receipt_frontiers,
+            retained: &self.retained,
+            publications: &self.publications,
+            payloads: &self.payloads,
+            obligations: &self.obligations,
+            outbound: &self.outbound,
+            inline_live: &self.inline_live,
+            inbound: self.inbound.len(),
+        })
     }
 
     /// The rows of a general table and the inline rows that stand for some,
