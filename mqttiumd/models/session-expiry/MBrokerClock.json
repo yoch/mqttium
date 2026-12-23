@@ -1,0 +1,236 @@
+{
+  "module": "MBrokerClock.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The broker's one time across its stops: a stop is counted by the same monotonic clock or between two civil times that are both known, and nothing expires early.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MBrokerClock-repaired-right.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NothingExpiresEarly",
+        "LateAsTheTableSays",
+        "NeverBackwards",
+        "NeverAhead",
+        "NothingKnownIsLost",
+        "KnownIsRight"
+      ],
+      "disabled_actions": {
+        "Pause": "tested in repaired-wrong-with-a-pause"
+      }
+    },
+    {
+      "config": "MBrokerClock-repaired-trusted.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NothingExpiresEarly",
+        "LateAsTheTableSays",
+        "NeverBackwards",
+        "NeverAhead",
+        "NothingKnownIsLost",
+        "KnownIsRight"
+      ],
+      "disabled_actions": {
+        "Pause": "tested in repaired-wrong-with-a-pause",
+        "SetClock": "the clock is right already",
+        "NotCounted": "the clock is known at each start"
+      }
+    },
+    {
+      "config": "MBrokerClock-repaired-wrong-three-stops.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "EarlyByTheErrors",
+        "NeverBackwards",
+        "NothingKnownIsLost"
+      ],
+      "disabled_actions": {
+        "Pause": "tested in repaired-wrong-with-a-pause",
+        "SetClock": "these machines start with a clock said to be known; tested in repaired-wrong-with-a-pause"
+      }
+    },
+    {
+      "config": "MBrokerClock-repaired-wrong-with-a-pause.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "EarlyByTheErrors",
+        "NeverBackwards",
+        "NothingKnownIsLost"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MBrokerClock-released-restart-of-the-broker.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NeverAhead",
+      "fixed_by": null,
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-released-clock-never-set.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "fixed_by": null,
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-unknown-is-recorded.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-unknown-is-counted.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-not-counted-keeps-the-time.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-a-clock-of-1970-is-known.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-a-command-advances-an-unknown-time.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-same-clock-by-the-civil-one.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "LateAsTheTableSays",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-a-stop-can-be-negative.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBackwards",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-known-is-forgotten.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingKnownIsLost",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-a-clean-stop-writes-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingKnownIsLost",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-mut-the-hardware-clock-counts-after-an-unknown-run.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingExpiresEarly",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The rule is not in this tree yet; the README names its tests."
+      }
+    },
+    {
+      "config": "MBrokerClock-reach-written-back-before-a-new-store.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEarlyExpiryWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-written-back-without-an-anchor.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEarlyExpiryWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-errors-add-up.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSumOfErrorsWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-pause.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEarlyExpiryWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-unknown-again.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoUnknownAgainWitness"
+    },
+    {
+      "config": "MBrokerClock-reach-a-wait-that-helps.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitThatHelpsWitness"
+    }
+  ]
+}
