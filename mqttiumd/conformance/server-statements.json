@@ -102,7 +102,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "Certified on the wire for both Variable Byte Integers a client sends: a PINGREQ whose Remaining Length 0 is written C0 80 00 is refused, C0 00 gets a PINGRESP (`crates/mqttiumd/tests/packet_rules_wire.rs::a_remaining_length_on_more_bytes_than_needed_is_refused`, `noncanonical-remaining-length-refused`, runtime mutant `remaining-length-noncanonical-accepted` in `codec::header`); a QoS 1 PUBLISH whose Property Length 0 is written 80 00 is refused, the same PUBLISH with 00 gets a PUBACK (`a_property_length_on_more_bytes_than_needed_is_refused`, `noncanonical-property-length-refused`, runtime mutant `variable-integer-noncanonical-accepted` in `Cursor::variable`). The lengths the broker writes are checked by the codec tests cited below. Previous note: A non-minimal Remaining Length is malformed and closes the connection; sent lengths are checked at the 128 and 16,384 boundaries. The same rule for a Property Length (`Cursor::variable`) is not asserted.",
+        "note": "Certified on the wire for both Variable Byte Integers a client sends: a PINGREQ whose Remaining Length 0 is written C0 80 00 is refused, C0 00 gets a PINGRESP, and a PUBLISH whose Remaining Length 127 takes two bytes, or 128 three, is refused, the shortest forms get a PUBACK (`crates/mqttiumd/tests/packet_rules_wire.rs::a_remaining_length_on_more_bytes_than_needed_is_refused`, `noncanonical-remaining-length-refused`, runtime mutant `remaining-length-noncanonical-accepted` in `codec::header`); a QoS 1 PUBLISH whose Property Length 0 is written 80 00, 127 on two bytes or 128 on three is refused, the same PUBLISH with the shortest form gets a PUBACK (`a_property_length_on_more_bytes_than_needed_is_refused`, `noncanonical-property-length-refused`, runtime mutant `variable-integer-noncanonical-accepted` in `Cursor::variable`). The lengths the broker writes are checked by the codec tests cited below. Previous note: A non-minimal Remaining Length is malformed and closes the connection; sent lengths are checked at the 128 and 16,384 boundaries. The same rule for a Property Length (`Cursor::variable`) is not asserted.",
         "certification": "certified"
       },
       {
@@ -307,7 +307,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_wrong_protocol_name_is_refused_then_closed`): a level-5 CONNECT named MQIsdp gets no success CONNACK and the connection is closed (a second valid CONNECT on the socket meets EOF) (`protocol-name-refused`). Runtime mutant `protocol-name-unchecked` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed: the connection is closed without a CONNACK. Not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_wrong_protocol_name_is_refused_then_closed`): a level-5 CONNECT named MQIsdp, mqtt or MQTTx gets no answer or CONNACK 0x84, and the connection is closed (`protocol-name-refused`). Runtime mutant `protocol-name-unchecked` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed: the connection is closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-2",
@@ -782,7 +782,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_session_with_an_expiry_is_kept_after_its_connection_closes`): a session of expiry 300 s subscribed at QoS 1 loses its connection without DISCONNECT; a QoS 1 message published meanwhile is delivered after the reconnection with Clean Start 0 (Session Present 1), within 40 marker rounds (`session-stored-after-close`). Runtime mutant `session-expiry-dropped`. Previous note: A session with a finite or infinite interval survives its connection and a graceful stop; one with interval 0 does not."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_session_with_an_expiry_is_kept_after_its_connection_closes`): a session of expiry 2 s, 300 s or never (0xFFFFFFFF), subscribed at QoS 1, loses its connection without DISCONNECT and comes back within that time; a QoS 1 message published meanwhile is delivered after the reconnection with Clean Start 0 (Session Present 1), within 40 marker rounds (`session-stored-after-close`). Runtime mutant `session-expiry-dropped`. Previous note: A session with a finite or infinite interval survives its connection and a graceful stop; one with interval 0 does not."
       },
       {
         "id": "MQTT-3.1.2-24",
@@ -849,7 +849,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_too_large_delivery_is_discarded_as_if_completed`, last wave of lot 13): a subscriber of Maximum Packet Size 128 and Receive Maximum 1 is sent a 300-byte QoS 1 message, then a short one. The large PUBLISH is never read (`too-large-not-sent`; diff mutant `MQTT-3.1.2-25-sent.mutant` lifts both size tests, the core's in `owner/pubsub.rs:plan_delivery_emit` and the writer's in `runtime/sink.rs`, since either alone stops it), and the delivery behaves as completed: the short one is read within forty marker rounds, the Receive Maximum slot not held (`discarded-as-completed`; core diff mutant `MQTT-3.1.2-25.mutant`: the too large delivery stays owed). Previous note: A QoS 1 or 2 delivery whose PUBLISH would exceed the client's Maximum Packet Size is not sent and ends through the FinishDelivery guarded by its claim; the connection stays open and the next delivery is sent (record 0025 as amended). The core tests cover QoS 1 and 2, with and without Message Expiry; the cited runtime and executable tests cover QoS 1 and 2 on the wire."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_too_large_delivery_is_discarded_as_if_completed`, last wave of lot 13): a subscriber of Receive Maximum 1 and Maximum Packet Size 128, then 300, is sent a QoS 1 message that fits exactly (payload 117, then 288), one a byte longer, one of three times the maximum, and a short one. The two too large are never read (`too-large-not-sent`; diff mutant `MQTT-3.1.2-25-sent.mutant` lifts both size tests, the core's in `owner/pubsub.rs:plan_delivery_emit` and the writer's in `runtime/sink.rs`, since either alone stops it), and the delivery behaves as completed: the short one is read within forty marker rounds, the Receive Maximum slot not held by them (`discarded-as-completed`; core diff mutant `MQTT-3.1.2-25.mutant`: the too large delivery stays owed). Previous note: A QoS 1 or 2 delivery whose PUBLISH would exceed the client's Maximum Packet Size is not sent and ends through the FinishDelivery guarded by its claim; the connection stays open and the next delivery is sent (record 0025 as amended). The core tests cover QoS 1 and 2, with and without Message Expiry; the cited runtime and executable tests cover QoS 1 and 2 on the wire."
       },
       {
         "id": "MQTT-3.1.2-26",
@@ -1945,7 +1945,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_topic_name_is_refused`): a QoS 1 PUBLISH whose Topic Name is t/<FF> is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`topic-name-utf8`). Runtime mutant `topic-name-utf8-unchecked` reads the first field as binary data. The presence of the field as the first one is asserted by the codec tests cited. Previous note: The Topic Name is the first field decoded and the first field written."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_topic_name_is_refused`): a QoS 1 PUBLISH whose Topic Name is t/<FF> or holds a surrogate (t/<ED A0 80>), or whose Packet Identifier comes before the Topic Name, is refused by DISCONNECT >= 0x80 or a close, not a PUBACK; t/<C3 A9> is delivered, its Topic Name first (`topic-name-utf8`). Runtime mutant `topic-name-utf8-unchecked` reads the first field as binary data. The presence of the field as the first one is asserted by the codec tests cited. Previous note: The Topic Name is the first field decoded and the first field written."
       },
       {
         "id": "MQTT-3.3.2-2",
@@ -2796,7 +2796,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_subscribe_filter_is_refused`): a SUBSCRIBE of s/FF is refused (DISCONNECT with an error reason or a close); under the mutant the filter reaches the contract layer, which answers SUBACK 0x8F, not the Malformed Packet close of MQTT-1.5.4-1 (`subscribe-filter-utf8`). Runtime mutant `subscribe-filter-utf8-unchecked`. (`codec::subscribe`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_subscribe_filter_is_refused`): a SUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is refused (DISCONNECT with an error reason or a close); under the mutant the filter reaches the contract layer, which answers SUBACK 0x8F, not the Malformed Packet close of MQTT-1.5.4-1 (`subscribe-filter-utf8`). Runtime mutant `subscribe-filter-utf8-unchecked`. (`codec::subscribe`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.8.3-2",
@@ -3196,7 +3196,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_unsubscribe_filter_is_refused`): an UNSUBSCRIBE of s/FF is refused; under the mutant it gets UNSUBACK 0x8F (`unsubscribe-filter-utf8`). Runtime mutant `unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_unsubscribe_filter_is_refused`): an UNSUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is refused; under the mutant it gets UNSUBACK 0x8F (`unsubscribe-filter-utf8`). Runtime mutant `unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.10.3-2",
@@ -4866,7 +4866,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completions: `refusal-0x80-connack-closes` (same test): the session-open refusal 0x80 (Will table full), its CONNACK written and suppressed by Maximum Packet Size 4, each followed by the close within 1 s, diff mutant `MQTT-3.2.2-7-0x80-kept-open.mutant`; `unemitted-disconnect-closes` (`src/runtime_tests/unemitted_refusal.rs`): an established peer whose output queue is full gets a malformed SUBSCRIBE, its DISCONNECT 0x81 is not queued and the runtime closes the connection in that pass, diff mutant `MQTT-4.13.2-1-unemitted-kept-open.mutant`. On the wire a peer whose output is stuck is closed by the 250 ms write timeout. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with a Will Delay Interval gets CONNACK 0x83, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completions: `refusal-0x80-connack-closes` (same test): the session-open refusal 0x80 (Will table full), its CONNACK written and suppressed by Maximum Packet Size 4, each followed by the close within 1 s, diff mutant `MQTT-3.2.2-7-0x80-kept-open.mutant`; `unemitted-disconnect-closes` (`src/runtime_tests/unemitted_refusal.rs`): an established peer whose output queue is full gets a malformed SUBSCRIBE, its DISCONNECT 0x81 is not queued and the runtime closes the connection in that pass, diff mutant `MQTT-4.13.2-1-unemitted-kept-open.mutant`. On the wire a peer whose output is stuck is closed by the write timeout, 60 s without a byte taken (`mqttiumd_write_timeout`), 2 s once its connection ends. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with a Will Delay Interval gets CONNACK 0x83, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
       },
       {
         "id": "MQTT-6.0.0-1",
@@ -6037,7 +6037,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_connack_has_session_present_0`, level 4): as the 5.0 row at level 4 (return code 3) (`legacy-refusal-session-present-0`). Runtime mutant `legacy-refusal-session-present`. Previous note: Every refusing 3.1.1 CONNACK is 20 02 00 followed by the return code."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_connack_has_session_present_0`, level 4): as the 5.0 row at level 4, for a User Name on a listener without credentials (return code 4) and for a Will Topic longer than the broker takes (return code 3) (`legacy-refusal-session-present-0`). Runtime mutant `legacy-refusal-session-present`. Previous note: Every refusing 3.1.1 CONNACK is 20 02 00 followed by the return code."
       },
       {
         "id": "MQTT-3.2.2-5",
@@ -6498,7 +6498,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_subscribe_filter_is_closed`, level 4): a SUBSCRIBE of s/FF is closed without any packet; under the mutant it gets SUBACK 0x80 (`legacy-subscribe-filter-utf8`). Runtime mutant `legacy-subscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_subscribe_filter_is_closed`, level 4): a SUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is closed without any packet; under the mutant it gets SUBACK 0x80 (`legacy-subscribe-filter-utf8`). Runtime mutant `legacy-subscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.8.3-2",
@@ -6758,7 +6758,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed`, level 4): an UNSUBSCRIBE of s/FF is closed without any packet (`legacy-unsubscribe-filter-utf8`). Runtime mutant `legacy-unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed`, level 4): an UNSUBSCRIBE of s/FF, alone or behind a valid filter, or of a surrogate (s/ED A0 80) is closed without any packet (`legacy-unsubscribe-filter-utf8`). Runtime mutant `legacy-unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.10.3-2",
