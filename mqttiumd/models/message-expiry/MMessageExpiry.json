@@ -2,7 +2,7 @@
   "module": "MMessageExpiry.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "Finite original-publication Message Expiry in the broker's one time and multi-slice ExpiryCursor::WithinPublication wide sweeps: immutable instant and interval, a stop of any length counted by the civil clock, guarded first send, started QoS1 ownership through durable Finish, a recovered claim sent again, and multi-slice wide expiry that preserves claimed obligations and releases retained at most once on the final slice.",
   "issues": [
     648
@@ -14,6 +14,7 @@
     "mqttiumd/crates/mqttiumd/src/net.rs",
     "mqttiumd/crates/mqttiumd/src/net.rs",
     "mqttiumd/crates/mqttiumd-store-api/src/lib.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
     "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs"
   ],
   "mutant_actions": {},
@@ -238,6 +239,10 @@
       "expect": "violation",
       "invariant": "WideRetainedSingleAndFinal",
       "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "test": "wide_publications_are_those_of_the_reference"
+        },
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/conformance.rs",
           "test": "wide_publications_are_those_of_the_reference"
