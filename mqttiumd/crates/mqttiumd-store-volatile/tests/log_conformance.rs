@@ -14,8 +14,10 @@ use mqttiumd_contract::command::{ClaimDelivery, Command, FinishDelivery, FrozenR
 use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId, Revision, StoreIncarnation};
 use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
 use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
+use mqttiumd_lab::store::ownership_conformance::{open_command, opened};
 use mqttiumd_lab::store::{
     account_conformance, bounds_conformance, limits_conformance, retained_conformance,
 };
@@ -2047,7 +2049,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
     use mqttiumd_contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
     };
-    use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
+    use mqttiumd_contract::session::{SessionAction, SessionLifecycle};
 
     let dir = temp_dir("multi-owner-sharding");
     let log_path = dir.join("log.sqlite");
@@ -2576,9 +2578,10 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
 }
 
 /// The log rotates and is checkpointed whatever the store holds within its
-/// limits: here every reference is taken, and the rows of all the tables
-/// together are more than one of them admits. The checkpoint holds that
-/// state, and the store opens on it.
+/// limits: here every reference is taken, seven eighths by messages and the
+/// last one by those of Wills, and the rows of all the tables together are
+/// more than one of them admits. The checkpoint holds that state, and the
+/// store opens on it.
 #[test]
 fn a_log_holding_every_reference_is_rotated_while_it_serves() {
     const SESSIONS: usize = 64;
@@ -2618,16 +2621,43 @@ fn a_log_holding_every_reference_is_rotated_while_it_serves() {
         }
     }
     let publications = limits.references.get() / SESSIONS as u64;
-    for sequence in 1..publications {
+    let wills = publications / 8;
+    let (messages, epoch) = (publications - wills, world.epoch);
+    for sequence in 1..=messages {
         let packet = u16::try_from(sequence).unwrap();
         let command = world.admission(sequence, packet, b"queued", &targets);
         assert!(world.store.apply(&command).committed_now(), "{sequence}");
     }
-    // The last admission brings the log to its threshold.
-    world.store.set_checkpoint_bytes(world.store.wal_len());
-    let packet = u16::try_from(publications).unwrap();
-    let command = world.admission(publications, packet, b"queued", &targets);
-    assert!(world.store.apply(&command).committed_now());
+    let will_of = |will: u64| messages + 2 * will;
+    for will in 1..=wills {
+        let client = format!("cut-{will}").into_bytes();
+        let a_will = Some(account_conformance::a_will());
+        let connect = open_command(epoch, will_of(will), &client, None, None, true, a_will);
+        let connected = world.store.apply(&connect);
+        assert!(connected.committed_now(), "{will}");
+        let cut = account_conformance::end_will(
+            operation_id(epoch, will_of(will) + 1),
+            opened(connected.reply(), epoch, will_of(will)),
+            SessionExpiry::OnDisconnect,
+            true,
+        );
+        assert!(world.store.apply(&cut).committed_now(), "{will}");
+    }
+    let cut = world.store.snapshot().expect("state");
+    for will in 1..=wills {
+        // The last message brings the log to its threshold.
+        if will == wills {
+            world.store.set_checkpoint_bytes(world.store.wal_len());
+        }
+        let message = account_conformance::will_message(
+            &cut,
+            epoch,
+            will_of(wills) + 1 + will,
+            operation_id(epoch, will_of(will)),
+            &targets,
+        );
+        assert!(world.store.apply(&message).committed_now(), "{will}");
+    }
     let stats = world.store.checkpoint_stats();
     assert_eq!((stats.rotations, stats.failures), (1, 0), "{stats:?}");
     assert_eq!(world.store.take_checkpoint_failure_notice(), None);
@@ -2705,6 +2735,12 @@ fn under_other_limits(
 #[test]
 fn a_log_opens_under_another_budget_that_holds_it() {
     under_other_limits(account_conformance::another_budget);
+}
+
+#[test]
+fn wills_never_pass_a_limit() {
+    under_other_limits(account_conformance::wills_never_pass_the_budget);
+    under_other_limits(account_conformance::wills_never_pass_the_recipients);
 }
 
 #[test]

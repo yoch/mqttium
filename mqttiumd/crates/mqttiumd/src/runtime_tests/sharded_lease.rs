@@ -464,6 +464,92 @@ fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
     });
 }
 
+/// What a subscriber reads when a message is published to its topic, which
+/// has a retained one, while its SUBACK waits for a place in its output:
+/// the PUBLISH packets, as `read_acknowledging` tells them.
+fn values_around_a_waiting_suback(runtime: &mut Runtime<'_>, directory: &Path) -> Vec<(u8, u8)> {
+    let (subscriber, mut subscribed) = quiet(runtime, b"retained-subscriber");
+    let (publisher, mut publishing) = quiet(runtime, b"retained-publisher");
+    runtime
+        .packet(publisher, 0x33, publication(1, b'a'))
+        .unwrap();
+    assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+    let session = runtime.peers[&subscriber].session.unwrap();
+    if runtime.shards.is_some() {
+        assert!(
+            eligible_within(runtime, session, PATIENCE),
+            "the shard never published the lease of the subscriber"
+        );
+    }
+
+    // The output of the subscriber is full when its subscription commits.
+    runtime.peers[&subscriber].io.hold_output(true);
+    for _ in 0..net::OUTPUT_SLOTS {
+        runtime.packet(subscriber, 0xc0, Vec::new()).unwrap();
+        runtime.drain_inputs().unwrap();
+    }
+    runtime
+        .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+        .unwrap();
+    until(runtime, |r| {
+        r.inflight.is_empty()
+            && r.inputs.is_empty()
+            && super::journal_file_text(directory.join("events.jsonl"))
+                .lines()
+                .any(|line| line.contains("\"store_result\"") && line.contains("\"Subscriptions\""))
+    });
+    assert!(
+        !runtime.peers[&subscriber]
+            .io
+            .queued_first_bytes()
+            .contains(&0x90),
+        "the SUBACK found a place"
+    );
+
+    // The publisher of the retained message sends a later one meanwhile.
+    // Without RETAIN: a retained message is never claimed inline.
+    runtime
+        .packet(publisher, 0x32, publication(2, b'b'))
+        .unwrap();
+    assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+    runtime.peers[&subscriber].io.hold_output(false);
+    let publishes = |read: &[(u8, u8)]| -> Vec<(u8, u8)> {
+        let of = |frame: &&(u8, u8)| frame.0 & 0xf0 == 0x30;
+        read.iter().filter(of).copied().collect()
+    };
+    let read = read_acknowledging(runtime, &mut subscribed, PATIENCE, pump, |read| {
+        publishes(read).len() == 2
+    });
+    publishes(&read)
+}
+
+/// The retained message a subscription brings goes before the messages
+/// published after the subscription committed, even when the SUBACK waits
+/// for a place in the output of the subscriber: the shard learns of the
+/// subscription behind its SUBACK, so nothing of the session may be claimed
+/// inline before it has. The older value read last would be taken for the
+/// current one.
+#[test]
+fn a_live_message_does_not_pass_the_retained_one_of_a_waiting_suback() {
+    sharded(Hooks::default(), |runtime, directory| {
+        assert_eq!(
+            values_around_a_waiting_suback(runtime, directory),
+            [(0x33, b'a'), (0x32, b'b')],
+        );
+    });
+}
+
+/// The same without delivery shards.
+#[test]
+fn a_live_message_does_not_pass_the_retained_one_without_shards() {
+    with_runtime(128, |runtime, directory| {
+        assert_eq!(
+            values_around_a_waiting_suback(runtime, directory),
+            [(0x33, b'a'), (0x32, b'b')],
+        );
+    });
+}
+
 /// The runs of the trace family `inline-lease` (`models/inline-lease`,
 /// "Trace check"): a subscriber with Receive Maximum 1, whose lease has
 /// room for two claims, on its delivery shard's thread; a publisher whose

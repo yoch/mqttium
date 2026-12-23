@@ -2035,11 +2035,19 @@
           {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/message_expiry.rs",
             "test": "offline_expiry_removes_pending_copies"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/restart_time_wire.rs",
+            "test": "a_held_message_is_delivered_with_what_is_left"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/restart_time_wire.rs",
+            "test": "a_retained_message_is_sent_with_what_is_left"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_copy_whose_message_expiry_passed_offline_is_not_delivered`): for an offline session, a QoS 1 copy of Message Expiry 1 s then one of 600 s; reconnected after 2.5 s, the first delivery is the 600 s one (`expired-copy-deleted`). Runtime mutant `message-expiry-ignored`. Previous note: An expired copy is disposed before its first byte, on the write path and in the store."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_copy_whose_message_expiry_passed_offline_is_not_delivered`): for an offline session, a QoS 1 copy of Message Expiry 1 s then one of 600 s; reconnected after 2.5 s, the first delivery is the 600 s one (`expired-copy-deleted`). Runtime mutant `message-expiry-ignored`. Previous note: An expired copy is disposed before its first byte, on the write path and in the store. Over a restart of the broker (`crates/mqttiumd/tests/restart_time_wire.rs`, in each storage mode, without a claim): a stored and a retained publication of 2 s are not delivered after a stop of 3 s. After a restart of the machine the time passed is unknown: the copy is not delivered, and it is kept until its session ends or its topic is replaced or cleared (record 0033)."
       },
       {
         "id": "MQTT-3.3.2-6",
@@ -2059,9 +2067,21 @@
           {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "publication_expiry_encoding_keeps_zero_present_and_exposes_only_its_value"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/restart_time_wire.rs",
+            "test": "a_held_message_is_delivered_with_what_is_left"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/restart_time_wire.rs",
+            "test": "an_unacknowledged_message_is_sent_again_with_what_is_left"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/restart_time_wire.rs",
+            "test": "a_retained_message_is_sent_with_what_is_left"
           }
         ],
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_held_copy_is_delivered_with_its_remaining_message_expiry`): a QoS 1 publication with Message Expiry Interval 600 s, held 2.2 s for an offline session, is delivered on resume with an interval of at least 590 and less than 600 (`message-expiry-decremented`). Runtime mutant `message-expiry-as-received` at the writer's last decision (`net.rs:prepare_expiry`, which overwrites the interval the encoder computed). The encoder also computes the remaining interval when the frame is built: a frame built and written at once shows no difference between the two, so the mutant sits where the value is final. Previous note: The writer replaces the interval by the remaining lifetime at the first byte it sends.",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_held_copy_is_delivered_with_its_remaining_message_expiry`): a QoS 1 publication with Message Expiry Interval 600 s, held 2.2 s for an offline session, is delivered on resume with an interval of at least 590 and less than 600 (`message-expiry-decremented`). Runtime mutant `message-expiry-as-received` at the writer's last decision (`net.rs:prepare_expiry`, which overwrites the interval the encoder computed). The encoder also computes the remaining interval when the frame is built: a frame built and written at once shows no difference between the two, so the mutant sits where the value is final. Previous note: The writer replaces the interval by the remaining lifetime at the first byte it sends. Over a restart of the broker (`crates/mqttiumd/tests/restart_time_wire.rs`, in each storage mode, without a claim): a stored, an unacknowledged and a retained publication of 60 s carry what is left of it, the stop of 3 s counted. After a restart of the machine such a publication is not delivered, except one already sent, which carries 0 (record 0033).",
         "evidence_kind": "direct",
         "certification": "certified"
       },
@@ -3729,11 +3749,19 @@
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "unspecified_error_disconnect_with_zero_expiry_ends_the_session_and_publishes_the_will_once"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/restart_time_wire.rs",
+            "test": "a_session_ends_while_the_broker_is_stopped"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/restart_time_wire.rs",
+            "test": "a_session_keeps_what_is_left_after_a_stop"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_session_whose_expiry_passed_is_discarded`): a session of expiry 1 s left by DISCONNECT 0x00 is reconnected 2.5 s later with Clean Start 0: Session Present 0. Exact-deadline class: bucketed (1 s vs 2.5 s) (`expired-session-discarded`). Runtime mutant `session-expiry-read-as-never`. Previous note: A detached session is removed from the store at its deadline, and at once when the interval is 0, whether the CONNECT or a DISCONNECT of any legal reason code set it."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_session_whose_expiry_passed_is_discarded`): a session of expiry 1 s left by DISCONNECT 0x00 is reconnected 2.5 s later with Clean Start 0: Session Present 0. Exact-deadline class: bucketed (1 s vs 2.5 s) (`expired-session-discarded`). Runtime mutant `session-expiry-read-as-never`. Previous note: A detached session is removed from the store at its deadline, and at once when the interval is 0, whether the CONNECT or a DISCONNECT of any legal reason code set it. Over a restart of the broker (`crates/mqttiumd/tests/restart_time_wire.rs`, in each storage mode, without a claim): a session of 4 s ends during a stop, and one of 9 s stopped for 4 s ends at its ninth second. After a restart of the machine the time stopped is not counted and the session ends later (record 0030)."
       },
       {
         "id": "MQTT-4.2-1",
