@@ -57,6 +57,18 @@ pub(super) struct Flight {
     /// What choosing its receivers did to the per-session queue bound;
     /// applied with the submission.
     queue: Option<alloc::boxed::Box<super::queue_bound::QueuePlan>>,
+    /// What had been released when it was planned.
+    released: Released,
+}
+/// How many releases of what a refused Will waits for (`Waits`) the owner has
+/// observed. The refusal of a Will and a release reach the owner by two
+/// lanes: the release may come first, while no Will waits for it yet. The
+/// refusal is then compared with what had been released before.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Released {
+    receipts: u64,
+    /// While a Will may need it (`Owner::will_waits_for_stored`).
+    stored: u64,
 }
 #[derive(Debug)]
 pub(super) struct State {
@@ -101,6 +113,7 @@ pub(super) struct State {
     /// inventory's start: a stored delivery that ends, or a retained value
     /// cleared or replaced, owes that read.
     stored: bool,
+    released: Released,
     /// A policy reload is under way, or the broker stops: no Will
     /// publication is planned meanwhile (`Owner::set_will_gated`).
     gated: bool,
@@ -120,6 +133,10 @@ impl State {
             waits: false,
             receipts: false,
             stored: false,
+            released: Released {
+                receipts: 0,
+                stored: 0,
+            },
             gated: false,
         }
     }
@@ -350,6 +367,7 @@ impl Owner {
     /// from the inventory's start (record 0071), not only at its retry
     /// deadline.
     pub(super) fn will_receipts_released(&mut self) {
+        self.wills.released.receipts = self.wills.released.receipts.wrapping_add(1);
         self.wills.waits &= !self.receipts.will_available();
         if self.wills.receipts {
             self.wills.rescan = true;
@@ -363,15 +381,17 @@ impl Owner {
     /// nothing: a delivery reads no inventory. Every release the owner
     /// observes comes here.
     pub(super) fn will_stored_released(&mut self) {
+        self.wills.released.stored = self.wills.released.stored.wrapping_add(1);
         if self.wills.stored {
             self.wills.rescan = true;
         }
     }
-    /// Whether a Will waits for message references or payload bytes: only
-    /// then does a release of them owe a read.
+    /// Whether a release of message references or payload bytes matters to a
+    /// Will: one waits for them, or is with the store, which may refuse it
+    /// for want of them.
     #[inline]
     pub(super) fn will_waits_for_stored(&self) -> bool {
-        self.wills.stored
+        self.wills.stored || self.wills.flight.is_some()
     }
     pub(super) fn plan_will_discover(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         if !self.will_discovery_startable() {
@@ -608,6 +628,7 @@ impl Owner {
             topic: intent.spec.topic.clone(),
             retain,
             queue,
+            released: self.wills.released,
         })))
     }
     pub(super) fn plan_will_result(
@@ -848,8 +869,18 @@ impl Owner {
                     flight.targets.iter().map(|&(session, _)| session),
                 );
                 match waits {
-                    Some(Waits::Receipts) => self.wills.receipts = true,
-                    Some(Waits::Stored) => self.wills.stored = true,
+                    Some(Waits::Receipts) => {
+                        self.wills.receipts = true;
+                        if flight.released.receipts != self.wills.released.receipts {
+                            self.will_receipts_released();
+                        }
+                    }
+                    Some(Waits::Stored) => {
+                        self.wills.stored = true;
+                        if flight.released.stored != self.wills.released.stored {
+                            self.will_stored_released();
+                        }
+                    }
                     None => {}
                 }
                 if retry.is_some() {
