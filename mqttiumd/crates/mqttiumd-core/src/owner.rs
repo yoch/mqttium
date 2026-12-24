@@ -550,6 +550,8 @@ struct InFlight {
 /// The token of an operation for which no deadline is armed. Deadline
 /// counters start at 1 and only grow, so no armed deadline has it.
 const NO_DEADLINE: DeadlineToken = DeadlineToken::new(0);
+/// How many sessions `Owner::reads_may_wait` looks at.
+const UNREAD_LOOK: usize = 16;
 
 impl InFlight {
     /// The deadline armed for its result, if one is.
@@ -2945,6 +2947,18 @@ impl Owner {
     /// wait for. It is stored, and its session reads it after them.
     pub fn set_page_reads_wait(&mut self, wait: bool) {
         self.page_reads_wait = wait;
+    }
+
+    /// Whether a session may wait for the room of messages that are written: it
+    /// has something to read, and between two steps no read in flight, though
+    /// its window is not full. A report that a message was written may be left
+    /// unread otherwise, until the adapter has another reason to look. Past
+    /// `UNREAD_LOOK` such sessions, one of them is said to wait.
+    #[must_use]
+    pub fn reads_may_wait(&self) -> bool {
+        let mut unread = self.pubsub.connections.unread();
+        unread.len() > UNREAD_LOOK
+            || unread.any(|c| self.pubsub.active(c.generation) < usize::from(c.receive_maximum))
     }
 
     /// Whether the last step handed its input back because the read of

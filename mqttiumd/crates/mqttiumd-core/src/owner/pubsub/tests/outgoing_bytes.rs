@@ -1059,6 +1059,25 @@ fn a_client_does_not_wait_with_the_others_past_its_first_limit() {
     }
 }
 
+/// The report of a written message may be left unread, except while a session
+/// with something to read, and room in its window, has no read in flight.
+#[test]
+fn a_session_may_wait_for_room_while_it_could_read_and_does_not() {
+    let mut owner = world();
+    assert!(!owner.reads_may_wait(), "nothing to read");
+    owner.mark_session_dirty(TARGET, true);
+    owner.pubsub.rebuild_indices();
+    assert!(owner.reads_may_wait());
+    let read = run(&mut owner, Vec::new()).1.unwrap().0;
+    assert!(!owner.reads_may_wait(), "its read is in flight");
+    page(&mut owner, read, &[]);
+    assert!(!owner.reads_may_wait(), "it has read all");
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    given(&mut owner, TARGET, 0, 1).unwrap();
+    owner.mark_session_dirty(TARGET, true);
+    assert!(!owner.reads_may_wait(), "only an acknowledgement helps it");
+}
+
 /// Past half of the room, nothing is read for a client that holds 64 KiB, and
 /// no message is claimed for it with its content: it goes on once it wrote
 /// enough of them.

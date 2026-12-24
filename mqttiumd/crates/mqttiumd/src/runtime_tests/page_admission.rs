@@ -42,6 +42,16 @@ pub(super) fn with_writers(
     OUTGOING_BYTES.with(|bytes| bytes.set(None));
 }
 
+/// `Runtime::after_pass`, a wait told to the transports as the served loop
+/// tells them (`Runtime::end_pass`).
+pub(super) fn pass_end(runtime: &mut Runtime<'_>, idle: bool, now: Instant) -> PassEnd {
+    let end = runtime.after_pass(idle, true, now);
+    if end.wait_until().is_some() && runtime.tell_if_room_waits() {
+        return PassEnd::Again(Runnable::Progress);
+    }
+    end
+}
+
 /// Passes of the coordinator as its served loop makes them, without the
 /// tick, until `done` holds after a pass or `within` has passed: after a
 /// pass that leaves nothing runnable it waits for a signal (a transport,
@@ -58,7 +68,7 @@ pub(super) fn served(
         let before = runtime.progress;
         runtime.turn_at(now).unwrap();
         let idle = runtime.progress == before;
-        let end = runtime.after_pass(idle, true, now);
+        let end = pass_end(runtime, idle, now);
         if done(runtime) {
             return (true, end);
         }
@@ -176,12 +186,26 @@ impl Publisher {
         }
     }
 
+    pub(super) fn generation(&self) -> ConnectionGeneration {
+        self.generation
+    }
+
+    /// The next frame that the broker sends it.
+    pub(super) fn next_frame(&mut self, runtime: &mut Runtime<'_>) -> (u8, Vec<u8>) {
+        served_frame(runtime, &mut self.client)
+    }
+
     /// Publishes `payload` to `topic` and waits for its PUBACK.
     pub(super) fn publish(&mut self, runtime: &mut Runtime<'_>, topic: u8, payload: &[u8]) {
+        self.send(runtime, topic, payload);
+        assert_eq!(self.next_frame(runtime).0, 0x40);
+    }
+
+    /// `publish` without the wait.
+    pub(super) fn send(&mut self, runtime: &mut Runtime<'_>, topic: u8, payload: &[u8]) {
         let body = [&[0, 1, topic, 0, self.next][..], &[0], payload].concat();
         self.next += 1;
         runtime.packet(self.generation, 0x32, body).unwrap();
-        assert_eq!(served_frame(runtime, &mut self.client).0, 0x40);
     }
 }
 

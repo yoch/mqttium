@@ -299,7 +299,8 @@ pub(crate) enum Runnable {
     /// A message-expiry page or a session-expiry batch can go on, or a
     /// policy reload's step can act (`Runtime::reload_immediate_work`).
     ScanLeft,
-    /// The pass made progress and left work.
+    /// The pass made progress and left work, or a report came that woke
+    /// nobody (`Runtime::tell_if_room_waits`).
     Progress,
     /// An input no attempt refused since the last productive pass.
     Untried,
@@ -2205,6 +2206,8 @@ struct Runtime<'a> {
     peers: PeerTable,
     topic_cache: codec::TopicCache,
     ready_peers: Arc<net::ReadyQueue>,
+    /// What `ready_peers` was last told (`net::ReadyQueue::want_room`).
+    room_wanted: bool,
     /// The packets in progress of every connection.
     arriving: Arc<net::Arriving>,
     ready_raw: Vec<u64>,
@@ -3312,8 +3315,28 @@ impl Runtime<'_> {
         if let Some(runnable) = self.pass_runnable(idle, accepts_drained) {
             return PassEnd::Again(runnable);
         }
+        if self.tell_if_room_waits() {
+            return PassEnd::Again(Runnable::Progress);
+        }
         self.settle_wait(now);
         PassEnd::WaitUntil(self.wait_end(now))
+    }
+
+    /// Before a wait: tells the transports whether something waits for what a
+    /// written message gives back. Its report ends the wait only then
+    /// (`net::WriteReport::Room`). Returns whether one may have come before
+    /// they were told, for another pass.
+    ///
+    /// It gives back two things: the bytes of its content, which a read of
+    /// stored messages waits for, and its place among `frames`, which an
+    /// effect waits for in the box or in `retained_output`. An input that the
+    /// core refused waits for one of these effects, or for something else.
+    pub(super) fn tell_if_room_waits(&mut self) -> bool {
+        let wanted = self.owner.reads_may_wait()
+            || !self.owner.outbox_is_empty()
+            || !self.retained_output.is_empty();
+        let told = std::mem::replace(&mut self.room_wanted, wanted);
+        told != wanted && self.ready_peers.want_room(wanted) && wanted
     }
 
     /// How a pass of the served loop ends (`runtime/start.rs`; the

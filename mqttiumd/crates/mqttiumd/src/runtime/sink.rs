@@ -1121,10 +1121,14 @@ impl EffectSink for Sink<'_, '_> {
                         started: dup,
                     })
                 });
-                let track_written = *report
-                    || write_expiry.is_some()
-                    || peer.blocked_output() == Some(id)
-                    || self.events.records("frame_written");
+                let written = if self.events.records("frame_written") {
+                    net::WriteReport::Complete
+                } else if *report || write_expiry.is_some() || peer.blocked_output() == Some(id) {
+                    net::WriteReport::Room
+                } else {
+                    net::WriteReport::None
+                };
+                let track_written = written != net::WriteReport::None;
                 let mut sent = Ok(());
                 // The payload moves from the emission into its frame; a
                 // refused frame gives it back (`Lent`).
@@ -1137,11 +1141,7 @@ impl EffectSink for Sink<'_, '_> {
                         correlation: track_written.then_some((id, connection)),
                         bytes: encoded.header,
                         payload,
-                        report: if track_written {
-                            net::WriteReport::Complete
-                        } else {
-                            net::WriteReport::None
-                        },
+                        report: written,
                     }) {
                         Ok(()) => return SubmitResult::Accepted,
                         Err(TrySendError::Full(frame)) => {
