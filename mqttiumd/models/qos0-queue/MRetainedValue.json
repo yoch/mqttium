@@ -1,0 +1,421 @@
+{
+  "module": "MRetainedValue.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The retained messages of a topic, from several clients and at any QoS, for the readers that get them from memory: they leave in the order of their reception, one that waits for the others included, so that every reader ends on the value of the store. Lost answers, refusals, second issues, a reader that subscribes meanwhile, publishers that end, and messages that give way for want of room.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MRetainedValue-repaired-a-late-reader.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-a-will.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-no-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-one-topic.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-subscribes-again.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-the-readers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-two-lost-answers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-two-topics.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-command-gives-way.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCommandGivesWay",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-command-without-copies-does-not-count.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-late-reader-gets-what-waits.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-loss-asks-for-no-look.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-message-given-up-stays-open.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-message-that-leaves-asks-for-its-queue.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-message-without-retain-waits-too.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-note-ends-before-the-answer.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-refusal-asks-for-no-look.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-refused-message-is-sent.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EachIsSent",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-refused-message-stays-open.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-second-issue-goes-to-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-an-answer-does-not-wait.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-an-answer-ends-every-note.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-an-end-takes-its-messages.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-an-order-for-each-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneClientInOrder",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-one-order-for-all-topics.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-only-its-client-counts.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-only-the-answers-count.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-known-limit-a-session-passes-what-waits.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "NothingPassesFromASession",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-known-limit-a-session-that-still-waits.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the order of the retained messages of a topic is not built yet"
+      }
+    },
+    {
+      "config": "MRetainedValue-reach-a-lost-answer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoStoredOneIsUnknownWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-refusal-in-the-middle.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusalInTheMiddleWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-second-issue-to-the-late-reader.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSecondIssueToTheLateReaderWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-subscribe-while-copies-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubscribeWhileCopiesWaitWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-value-twice.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoValueTwiceWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-wait-for-one-that-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitForOneThatWaitsWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-the-first-gives-way.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFirstGivesWayWitness"
+    }
+  ]
+}
