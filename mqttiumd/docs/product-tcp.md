@@ -216,24 +216,35 @@ if it has more than 30 bytes, then counts in the place of its request until it
 has left. Each connection has 2 KiB of its own, which does not count in the part. A packet that is longer than what is left of them
 takes the room of its whole length, once, and is then read to its end. When the
 part is full, it waits, and the rest of it stays in the socket of its client,
-which TCP slows down. Those that wait are served in their order. A packet of 9
-bytes at most neither counts nor waits, so an acknowledgement or a PINGREQ
-always passes. Known limit: with delivery shards, a longer acknowledgement, one
-that has properties, does not count from the end of its packet to its shard.
+which TCP slows down. Those that wait are served in their order.
+
+A quarter of the part is for short packets, so that they do not wait for the
+long ones: a SUBSCRIBE of thousands of filters keeps its room until the store has
+taken them. A connection that has 64 KiB at most in the broker, its next packet
+included, takes room there when there is no other. When the quarter is full too,
+the short packets wait, and are served in their order. A connection that must
+wait, and whose packets wait for its client, for a PUBREL most often, leaves the
+quarter: what it has counts with the long packets from then on. What has no
+place in their three quarters is missing in the quarter until some of it ends.
+
+A packet of 9 bytes at most neither counts nor waits, so an acknowledgement or a
+PINGREQ always passes. Known limit: with delivery shards, a longer
+acknowledgement, one that has properties, does not count from the end of its
+packet to its shard.
 
 On TLS a record can be read only once it is whole. One that has begun counts what
 the broker needs to keep it, its length or 24 KiB at most, until it is whole, and
-waits for that room as a packet does; its packets count then. A packet that
-takes the room of its whole length takes 24 KiB more, for the records that bring
-it. A record of 64 bytes at most neither counts nor waits: that is room for eight
-acknowledgements.
-Known limit: a client of MQTT 3.1.1 with more than eight messages at QoS 2 under
-way, whose PUBREL comes in a longer record, may lose its connection though it
-does all it can, when such clients alone fill the part. So may another client
-beside them with more than eight at QoS 2 under way, whatever its records. So may
-a client that reads slowly while others wait for room, since what it reads gives
-it no time: one that has not read the whole answer to a SUBSCRIBE of more than
-about 2,000 filters, or one of MQTT 3.1.1 with more than eight messages under way,
+waits for that room as a packet does; its packets count then. A packet that takes
+the room of its whole length takes 24 KiB more, for the records that bring it:
+one of more than 40 KiB is a long one on TLS. A record of 64 bytes at most
+neither counts nor waits: that is room for eight acknowledgements. Known limit: a
+client of MQTT 3.1.1 with more than eight messages at QoS 2 under way, whose
+PUBREL comes in a longer record, may lose its connection though it does all it
+can, when such clients alone fill the part. So may another client beside them
+with more than eight at QoS 2 under way, whatever its records. So may a client
+that reads slowly while others wait for room, since what it reads gives it no
+time: one that has not read the whole answer to a SUBSCRIBE of more than about
+2,000 filters, or one of MQTT 3.1.1 with more than eight messages under way,
 whose socket does not take their acknowledgements. The session of each is kept.
 
 While a client waits, one that holds room and whose packets the broker cannot

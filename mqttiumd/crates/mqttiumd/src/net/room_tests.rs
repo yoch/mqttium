@@ -55,8 +55,17 @@ struct Bench {
 
 impl Bench {
     fn new(limit: usize, connections: usize) -> Self {
+        Self::with(Room::new(limit, LONGEST), connections)
+    }
+
+    /// The smallest room of a broker: 3 MiB, and a reserve of 1 MiB.
+    fn with_reserve(connections: usize) -> Self {
+        Self::with(Room::new(LIMIT, LONGEST).with_reserve(), connections)
+    }
+
+    fn with(room: Room<Connection>, connections: usize) -> Self {
         Self {
-            room: Room::new(limit, LONGEST),
+            room,
             connections: (0..connections).map(|_| Arc::default()).collect(),
             now: Instant::now(),
         }
@@ -139,6 +148,10 @@ impl Bench {
 
     fn count(&self) -> usize {
         self.room.count()
+    }
+
+    fn reserved(&self) -> usize {
+        self.room.reserved()
     }
 
     /// The connection in turn has read its two packets, and nothing can move:
@@ -688,6 +701,214 @@ fn a_connection_that_is_closed_takes_no_rank() {
     assert_eq!(bench.told(closed[0]), []);
 }
 
+/// Three long packets, which the store has, fill the room but for its reserve,
+/// and two more wait, the first of them connection 3.
+fn full_of_long_ones(connections: usize) -> Bench {
+    let bench = Bench::with_reserve(connections);
+    for index in 0..3 {
+        bench.sends(index, MIB);
+    }
+    assert!(!bench.ask(3, MIB) && !bench.ask(4, MIB));
+    assert_eq!(bench.told(3), [First]);
+    assert_eq!((bench.count(), bench.reserved()), (3 * (MIB - OWN), 0));
+    bench
+}
+
+const SHORT: usize = 64 * KIB;
+
+/// A packet of 64 KiB at most does not wait for the long ones, and one that is
+/// longer by a byte does.
+#[test]
+fn a_short_packet_does_not_wait_for_long_ones() {
+    let bench = full_of_long_ones(8);
+    assert!(bench.ask(5, SHORT) && bench.ask(6, 16 * KIB) && !bench.ask(7, SHORT + 1));
+    assert_eq!(bench.reserved(), 80 * KIB - 2 * OWN);
+    // It counts with what its connection has already.
+    bench.ends(6);
+    assert!(!bench.ask(6, 48 * KIB + 1));
+    // Once the core has the first packet, the second one is short.
+    bench.admits(6, 16 * KIB);
+    assert_eq!(bench.told(6), [HasRoom]);
+    assert_eq!(bench.told(3), []);
+    bench.admits(0, MIB);
+    assert_eq!((bench.told(3), bench.told(4)), (vec![HasRoom], vec![First]));
+}
+
+/// The reserve keeps its limit. What comes back to it goes to the short packet
+/// that has waited most, and to no long one.
+#[test]
+fn a_full_reserve_serves_short_packets_in_their_order() {
+    let bench = full_of_long_ones(30);
+    for index in 5..21 {
+        bench.sends(index, SHORT);
+    }
+    assert!(!bench.ask(21, SHORT) && !bench.ask(22, 3 * KIB));
+    assert_eq!(bench.reserved(), 16 * (SHORT - OWN));
+    bench.admits(9, SHORT);
+    assert_eq!(
+        (bench.told(21), bench.told(22)),
+        (vec![HasRoom], vec![HasRoom])
+    );
+    assert_eq!((bench.told(3), bench.told(4)), (vec![], vec![]));
+    for index in (5..21).filter(|index| *index != 9) {
+        bench.admits(index, SHORT);
+    }
+    assert_eq!(bench.reserved(), SHORT + 3 * KIB - 2 * OWN);
+    assert_eq!((bench.told(3), bench.told(4)), (vec![], vec![]));
+}
+
+/// A connection whose packets wait for its client does not keep them in the
+/// reserve while it waits for a longer one: nothing of it is read meanwhile.
+#[test]
+fn whoever_waits_for_a_long_packet_leaves_the_reserve() {
+    let bench = full_of_long_ones(30);
+    let full = bench.count();
+    let holds = 40 * KIB - OWN;
+    bench.sends(5, 40 * KIB);
+    bench.stuck(5, true);
+    bench.sends(6, 40 * KIB);
+    assert_eq!((bench.count(), bench.reserved()), (full, 2 * holds));
+    assert!(!bench.ask(5, MIB) && !bench.ask(6, MIB));
+    assert_eq!((bench.count(), bench.reserved()), (full + holds, holds));
+    // The store has yet to take those of the other one: they come back.
+    bench.admits(6, 30 * KIB);
+    assert_eq!(bench.reserved(), 10 * KIB - OWN);
+    bench.stuck(6, true);
+    assert_eq!(
+        (bench.count(), bench.reserved()),
+        (full + 50 * KIB - 2 * OWN, 0)
+    );
+}
+
+/// The whole room keeps its limit, whatever has left the reserve. That is given
+/// back to it as the long packets end, before another one is read.
+#[test]
+fn what_has_left_the_reserve_is_missing_there_until_a_long_packet_ends() {
+    let bench = full_of_long_ones(60);
+    let mut left = 0;
+    for index in 5..60 {
+        if !bench.ask(index, SHORT) {
+            break;
+        }
+        bench.ends(index);
+        bench.stuck(index, true);
+        assert!(!bench.ask(index, MIB));
+        left += 1;
+        assert_eq!(bench.reserved(), 0);
+        assert!(bench.count() <= LIMIT);
+    }
+    // 16 of them, and one had room besides in what the long ones have left.
+    assert_eq!(left, 16);
+    assert_eq!(bench.told(5 + left), []);
+    bench.admits(0, MIB);
+    assert_eq!(bench.told(5 + left), [HasRoom]);
+    assert_eq!((bench.told(3), bench.told(4)), (vec![], vec![]));
+}
+
+/// What has left the reserve is not taken for what the store gives back, though
+/// the store has it again: others may leave the reserve in their turn, and the
+/// first in the line would wait for ever. It goes past the limit instead.
+#[test]
+fn what_has_left_the_reserve_does_not_hold_the_line() {
+    let bench = Bench::with_reserve(8);
+    for (index, length) in [(0, MIB), (1, 900 * KIB), (2, MIB)] {
+        bench.sends(index, length);
+    }
+    bench.stuck(0, true);
+    bench.stuck(1, true);
+    // The store is to give the third packet back, which is enough.
+    assert!(!bench.ask(3, MIB));
+    assert_eq!(bench.told(3), [First]);
+    for index in 4..8 {
+        assert_eq!(bench.told(3), []);
+        bench.sends(index, 40 * KIB);
+        bench.stuck(index, true);
+        assert!(!bench.ask(index, MIB));
+        bench.stuck(index, false);
+    }
+    assert_eq!(bench.told(3), [HasRoom]);
+}
+
+/// The turn of a connection past the limit takes nothing from the reserve.
+#[test]
+fn a_turn_leaves_the_reserve_to_the_short_packets() {
+    let bench = full_of_long_ones(8);
+    for index in 0..3 {
+        bench.stuck(index, true);
+    }
+    assert_eq!(bench.told(3), [HasRoom]);
+    bench.ends(3);
+    bench.sends(3, MIB);
+    assert_eq!(bench.count(), 5 * MIB - 4 * OWN);
+    assert!(bench.ask(5, SHORT));
+    // Nor does a short packet end the turn.
+    assert!(!bench.ask(6, MIB));
+    assert_eq!(bench.told(4), [First]);
+}
+
+/// What has left the reserve may keep the room past its limit once the turn has
+/// given all its own back. The next connection has its turn then, and the first
+/// one, which has done all it can, is not closed.
+#[test]
+fn a_turn_ends_when_all_its_room_has_come_back() {
+    let bench = full_of_long_ones(8);
+    for index in [5, 6] {
+        bench.sends(index, 40 * KIB);
+        bench.stuck(index, true);
+        assert!(!bench.ask(index, MIB));
+    }
+    for index in 0..3 {
+        bench.stuck(index, true);
+    }
+    assert_eq!(bench.told(3), [HasRoom]);
+    bench.ends(3);
+    bench.sends(3, MIB);
+    assert!(!bench.ask(3, MIB));
+    bench.admits(3, MIB);
+    assert!(!bench.told(4).contains(&HasRoom));
+    bench.admits(3, MIB);
+    assert_eq!(bench.told(4).last(), Some(&HasRoom));
+}
+
+/// A client that holds some of the reserve, and does nothing, is closed after
+/// its time if a short packet waits for it, and only then.
+#[test]
+fn a_silent_client_leaves_the_reserve_to_another_short_packet() {
+    let mut bench = full_of_long_ones(30);
+    for index in 5..21 {
+        assert!(bench.ask(index, SHORT));
+        bench.pass(1);
+    }
+    bench.pass(600);
+    bench.look_at(3);
+    assert!((5..21).all(|index| bench.told(index).is_empty()));
+    assert!(!bench.ask(21, SHORT));
+    assert_eq!(bench.told(5), [Over]);
+    assert!((6..21).all(|index| bench.told(index).is_empty()));
+    bench.leaves(5);
+    assert_eq!(bench.told(21), [HasRoom]);
+}
+
+/// Once nobody waits, what a connection has in the reserve counts in the room
+/// that it reads ahead in.
+#[test]
+fn nothing_is_read_ahead_in_the_reserve() {
+    let bench = full_of_long_ones(6);
+    assert!(bench.ask(5, SHORT));
+    for index in 0..3 {
+        bench.admits(index, MIB);
+    }
+    assert_eq!(
+        (bench.told(3), bench.told(4)),
+        (vec![HasRoom], vec![First, HasRoom])
+    );
+    assert!(!bench.room.is_short());
+    bench.ends(5);
+    bench.change(5, |held| held.read = 32 * KIB);
+    assert_eq!(bench.reserved(), 0);
+    assert_eq!(bench.count(), 2 * MIB + SHORT + 32 * KIB - 3 * OWN);
+}
+
 /// What a client sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sent {
@@ -794,7 +1015,7 @@ struct Broker {
 
 impl Broker {
     fn new(store: Duration, clients: Vec<(Client, Vec<Sent>)>) -> Self {
-        let bench = Bench::new(LIMIT, clients.len());
+        let bench = Bench::with_reserve(clients.len());
         let peers = clients.into_iter().map(|(client, sent)| Peer {
             client,
             unsent: sent.iter().map(|sent| sent.length()).sum(),
@@ -831,7 +1052,7 @@ impl Broker {
                     self.core(index);
                 }
             }
-            self.most = self.most.max(self.bench.count());
+            self.most = (self.most).max(self.bench.count() + self.bench.reserved());
             self.bench.now += TICK;
         }
         done(&self.peers)
@@ -1022,7 +1243,7 @@ fn a_client_at_one_megabit_passes_silent_ones() {
     broker.run(120, |_| false);
     let closed = broker.closed();
     assert!(!closed.contains(&14), "{closed:?}");
-    assert!((8..=11).contains(&closed.len()), "{closed:?}");
+    assert!((9..=12).contains(&closed.len()), "{closed:?}");
 }
 
 /// A long message passes beside clients of MQTT 3.1.1 that have more messages
@@ -1065,7 +1286,7 @@ fn a_long_message_passes_among_short_ones_that_never_pause() {
     clients.push((FAST, Vec::new()));
     let mut broker = Broker::new(6 * TICK, clients);
     broker.run(1, |_| false);
-    let held = broker.bench.count();
+    let held = broker.bench.count() + broker.bench.reserved();
     assert!((LIMIT - MIB..LIMIT).contains(&held), "{held}");
     broker.sends(38, Sent::Publish(MIB, 1));
     assert!(broker.run(10, |peers| peers[38].admitted == 1));
@@ -1120,6 +1341,20 @@ fn a_late_store_uses_nothing_of_the_time_of_a_client() {
     let mut clients = vec![(ONE_THREAD, vec![Sent::Publish(100 * KIB, 1); 12]); 13];
     clients.push((FAST, vec![Sent::Publish(500 * KIB, 2); 8]));
     let mut broker = Broker::new(Duration::from_secs(65), clients);
+    assert!(broker.run(2_000, |peers| peers.iter().all(Peer::is_done)));
+    assert!(broker.closed().is_empty());
+    broker.assert_within();
+}
+
+/// Long messages that the store takes a minute for keep no short one waiting,
+/// whatever the QoS, and close nobody.
+#[test]
+fn short_messages_pass_beside_long_ones_that_take_a_minute() {
+    let mut clients = vec![(FAST, vec![Sent::Publish(MIB, 1); 12]); 6];
+    let short = |qos| (FAST, vec![Sent::Publish(16 * KIB, qos); 8]);
+    clients.extend([short(0), short(1), short(2)]);
+    let mut broker = Broker::new(Duration::from_secs(60), clients);
+    assert!(broker.run(1, |peers| peers[6..].iter().all(|peer| peer.admitted == 8)));
     assert!(broker.run(2_000, |peers| peers.iter().all(Peer::is_done)));
     assert!(broker.closed().is_empty());
     broker.assert_within();

@@ -1665,6 +1665,51 @@ fn clients_that_read_no_long_answer_leave_the_room_to_the_others() {
     assert!(took <= 12, "{took} MiB");
 }
 
+/// Six clients send a SUBSCRIBE of 1 MiB each, which is more than the part of
+/// the packets that arrive, 4 MiB here, and whose filters the core takes for
+/// seconds. The messages of 16 KiB of another client do not wait for them.
+#[test]
+fn a_short_message_does_not_wait_for_long_requests() {
+    let broker = Broker::configured(
+        "mqttiumd_transit_messages_limit 12M\n\
+         mqttiumd_max_subscriptions 32768\nmqttiumd_max_subscriptions_per_client 32768\n",
+        &["--storage-mode", "volatile"],
+    );
+    let filters = b"\0\x01a\0".repeat(262_000);
+    let subscribe = packet(0x82, &[&b"\0\x01\0"[..], &filters].concat());
+    let (begun, ended) = (AtomicU64::new(0), AtomicU64::new(0));
+    let start = Instant::now();
+    let longest = std::thread::scope(|scope| {
+        for n in 0..6 {
+            let (broker, subscribe, begun, ended) = (&broker, &subscribe, &begun, &ended);
+            scope.spawn(move || {
+                let (mut asks, _) = Client::session(broker.addr, &format!("asks{n}"), true, 0);
+                let (first, rest) = subscribe.split_at(64 << 10);
+                asks.send(first);
+                begun.fetch_add(1, Ordering::Relaxed);
+                asks.send(rest);
+                let answer = asks.read_within(Duration::from_secs(120));
+                ended.fetch_add(1, Ordering::Relaxed);
+                assert!(matches!(answer, Read1::Packet(0x90, _)), "{answer:?}");
+            });
+        }
+        reaches(&begun, 6);
+        let (mut other, _) = Client::session(broker.addr, "other", true, 0);
+        let mut longest = Duration::ZERO;
+        while ended.load(Ordering::Relaxed) < 6 {
+            let sent = Instant::now();
+            other.send(&publish("others", 1, false, 1, None, &[b's'; 16 << 10]));
+            let answer = other.read_within(Duration::from_secs(120));
+            assert!(matches!(answer, Read1::Packet(0x40, _)), "{answer:?}");
+            longest = longest.max(sent.elapsed());
+        }
+        longest
+    });
+    let all = start.elapsed();
+    assert!(longest * 4 < all, "{longest:?} of {all:?}");
+    assert_eq!(closed_for_room(&broker), 0);
+}
+
 /// Clients of MQTT 3.1.1 without a Keep Alive that read a few bytes from time to
 /// time: their sockets take no more of what they are sent, messages for some and
 /// long answers for the others, and the answers to their eight messages under way

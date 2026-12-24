@@ -7,6 +7,16 @@
 //! can end.
 //! Those that lack room wait in one line, by order of arrival.
 //!
+//! A quarter of the room is a reserve for short packets, which would wait for
+//! the long ones otherwise: a request of many filters takes the core seconds.
+//! When there is no other room, a connection that holds at most `SHORT`, its
+//! next packet included, takes it there and does not wait. All that it holds is
+//! in the reserve, or nothing of it. When it must wait, for a longer packet or
+//! for the reserve itself, it leaves the reserve with all that only its client
+//! gives back: that is in the rest of the room from then on, past its limit if
+//! need be. The reserve is smaller by what has no place there, so the whole room
+//! keeps its limit.
+//!
 //! The store frees most of the room by itself: the core admits what it can.
 //! Only the client frees the rest: a packet that is still arriving, whole
 //! packets behind eight exchanges that wait for its PUBREL, or behind an answer
@@ -23,8 +33,8 @@
 //!   connections would wait for one another for ever;
 //! - a client that holds room and does nothing about it is closed once it has
 //!   had its time (`PATIENCE`, `RATE`);
-//! - the connection in turn that has read its two packets is closed when
-//!   nothing else has been able to give room back for as long.
+//! - the connection in turn that may read no more is closed when nothing else
+//!   has been able to give room back for as long.
 //!
 //! The rules are those of `models/arriving-room`. The transports' tasks and
 //! the core do this among themselves, each change under one lock, which a
@@ -42,6 +52,12 @@ pub(super) const OWN: usize = 2_048;
 /// must arrive for each second more.
 const PATIENCE: Duration = Duration::from_secs(5);
 const RATE: u64 = 32 * 1_024;
+/// The most that a connection holds in the reserve, its own bytes included. At
+/// `RATE` this comes in two seconds, so a place there comes back within seven.
+const SHORT: usize = 64 * 1_024;
+/// The part of the room that is the reserve: 4 MiB is the smallest room, and
+/// the rest of it still holds two of the longest packets at once.
+const RESERVE: usize = 4;
 
 /// What a connection holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,11 +96,16 @@ impl Held {
         self.all().saturating_sub(OWN)
     }
 
+    /// The same, once its next packet has room for its `length` bytes.
+    fn with(self, length: usize) -> Self {
+        let room = self.room.max(length);
+        Self { room, ..self }
+    }
+
     /// The room that the next packet takes besides, of `length` bytes: none
     /// if it fits in `OWN`, or if all its bytes are there.
     pub(super) fn needs(self, length: usize) -> usize {
-        let room = self.room.max(length);
-        Self { room, ..self }.in_room() - self.in_room()
+        self.with(length).in_room() - self.in_room()
     }
 }
 
@@ -143,9 +164,8 @@ impl Drop for ConnectPart {
     }
 }
 
-/// The room and its limit.
+/// The room.
 pub(crate) struct Room<H> {
-    limit: usize,
     connects: Arc<Connects>,
     /// The longest packet.
     longest: usize,
@@ -155,24 +175,37 @@ pub(crate) struct Room<H> {
     state: Mutex<State<H>>,
 }
 
-struct State<H> {
-    /// The room taken.
+/// The room, or its reserve.
+#[derive(Default)]
+struct Part {
+    limit: usize,
+    /// What is taken of it.
     count: usize,
-    /// Of it, what comes back without any client.
+    /// Of that, what comes back without any client.
     of_store: usize,
-    /// Of it, what belongs to connections that wait for room themselves, and
+    /// No client that holds some of it has had its time before this instant.
+    next_over: Option<Instant>,
+}
+
+struct State<H> {
+    /// The room, but for the reserve.
+    main: Part,
+    /// What belongs in it to connections that wait for room themselves, and
     /// does not come back without a client.
     in_vain: usize,
+    /// What has left the reserve for it (`Entry::left`).
+    left: usize,
+    reserve: Part,
     /// Those that wait for room, the first one first.
     line: VecDeque<usize>,
+    /// Those of them that may have it in the reserve, the first one first.
+    short_line: VecDeque<usize>,
     turn: Option<Turn>,
     /// Every connection that holds room, or asks for some.
     holders: HashMap<usize, Entry<H>>,
     /// Somebody waits.
     wait: Option<Wait>,
     waits: u64,
-    /// No client that holds room has had its time before this instant.
-    next_over: Option<Instant>,
     /// Since when nothing can move, the connection in turn having read its two
     /// packets.
     still: Option<Instant>,
@@ -183,6 +216,11 @@ struct Turn {
     key: usize,
     /// What it has read so.
     past: usize,
+}
+
+/// The time of a client that sends `came` bytes meanwhile.
+fn allowed(came: u64) -> Duration {
+    PATIENCE + Duration::from_millis(came * 1_000 / RATE)
 }
 
 /// A time during which somebody waits for room.
@@ -196,8 +234,14 @@ struct Entry<H> {
     connection: Arc<H>,
     held: Held,
     in_room: usize,
+    /// All of that is in the reserve.
+    reserved: bool,
+    /// It has left the reserve, and waits.
+    left: bool,
     /// The packet that waits for room.
     asks: Option<Asked>,
+    /// It is one of `State::short_line`.
+    in_short_line: bool,
     /// It is told to end: all that it holds comes back.
     ending: bool,
     time: Time,
@@ -226,23 +270,50 @@ struct Time {
 }
 
 impl<H> Entry<H> {
-    /// What comes back without its client.
-    fn of_store(&self) -> usize {
-        if self.ending {
-            self.in_room
-        } else if self.held.stuck {
+    /// What the store has of it.
+    fn in_store(&self) -> usize {
+        if self.held.stuck {
             0
         } else {
             self.in_room.min(self.held.whole)
         }
     }
 
+    /// What is sure to come back without its client. Not what has left the
+    /// reserve: more may come from there each time that some goes back, and
+    /// whoever counts on it would wait for ever.
+    fn of_store(&self) -> usize {
+        if self.ending {
+            self.in_room
+        } else if self.left {
+            0
+        } else {
+            self.in_store()
+        }
+    }
+
+    /// In the room but for the reserve.
     fn in_vain(&self) -> usize {
-        if self.asks.is_some() {
+        if self.asks.is_some() && !self.reserved {
             self.in_room - self.of_store()
         } else {
             0
         }
+    }
+
+    fn has_left(&self) -> usize {
+        if self.left { self.in_room } else { 0 }
+    }
+
+    /// The room of this part that it lacks for its next packet, of `length`
+    /// bytes.
+    fn needs(&self, length: usize, reserved: bool) -> usize {
+        let there = if self.reserved == reserved {
+            self.in_room
+        } else {
+            0
+        };
+        self.held.with(length).in_room() - there
     }
 
     /// The broker reads it, and its packets wait for its client.
@@ -273,15 +344,14 @@ impl<H> Entry<H> {
         }
         // A TLS record counts whole until it opens, and may hold less.
         let came = self.held.came.saturating_sub(self.time.came);
-        let allowed = PATIENCE + Duration::from_millis(came * 1_000 / RATE);
-        Some(self.time.since? + allowed.saturating_sub(self.time.used))
+        Some(self.time.since? + allowed(came).saturating_sub(self.time.used))
     }
 }
 
 impl<H: Holder> Room<H> {
+    /// A room of `limit` bytes, without a reserve.
     pub(crate) fn new(limit: usize, longest: usize) -> Self {
         Self {
-            limit,
             connects: Arc::new(Connects {
                 limit: (limit / 8).max(2 * longest),
                 count: AtomicUsize::new(0),
@@ -289,18 +359,31 @@ impl<H: Holder> Room<H> {
             longest,
             short: AtomicBool::new(false),
             state: Mutex::new(State {
-                count: 0,
-                of_store: 0,
+                main: Part {
+                    limit,
+                    ..Part::default()
+                },
                 in_vain: 0,
+                left: 0,
+                reserve: Part::default(),
                 line: VecDeque::new(),
+                short_line: VecDeque::new(),
                 turn: None,
                 holders: HashMap::new(),
                 wait: None,
                 waits: 0,
-                next_over: None,
                 still: None,
             }),
         }
+    }
+
+    /// Sets a part of it apart, for short packets.
+    pub(crate) fn with_reserve(self) -> Self {
+        let mut state = self.lock();
+        state.reserve.limit = state.main.limit / RESERVE;
+        state.main.limit -= state.reserve.limit;
+        drop(state);
+        self
     }
 
     /// The part of a CONNECT that has just begun to need one.
@@ -342,8 +425,12 @@ impl<H: Holder> Room<H> {
             state.refresh(connection, now);
             // It may need no room any more, wherever it is in the line.
             let key = key(connection);
-            if state.needs(key) == Some(0) {
-                state.give(key, now, told);
+            if let Some(entry) = state.holders.get(&key)
+                && let Some(asked) = entry.asks
+                && entry.held.needs(asked.length) == 0
+            {
+                let reserved = entry.reserved;
+                state.give(key, reserved, now, told);
             }
         }));
     }
@@ -368,7 +455,11 @@ impl<H: Holder> Room<H> {
             if state.holders.get(&key).is_some_and(|entry| entry.ending) {
                 return;
             }
-            let needs = connection.held().needs(length);
+            let held = connection.held();
+            // Nothing more, or all that it holds if that was in the reserve.
+            let fits = held.needs(length) == 0;
+            let entry = state.holders.get(&key);
+            let needs = entry.map_or(held.needs(length), |entry| entry.needs(length, false));
             let in_turn = state.turn.as_mut().filter(|turn| turn.key == key);
             let its_turn = in_turn.is_some();
             has_room = match in_turn {
@@ -377,12 +468,15 @@ impl<H: Holder> Room<H> {
                     true
                 }
                 Some(_) => false,
-                None => needs == 0 || state.wait.is_none() && state.count + needs <= self.limit,
+                None => fits || state.wait.is_none() && state.main.lacks(needs) == 0,
             };
             if has_room {
                 connection.give(length);
+                if !fits {
+                    state.change(connection, now, |entry| entry.reserved = false);
+                }
                 state.refresh(connection, now);
-                if needs > 0 && !pubrel {
+                if !fits && !pubrel {
                     state.begin_time(key, now);
                 }
                 return;
@@ -398,10 +492,12 @@ impl<H: Holder> Room<H> {
                     number: state.waits,
                     since: now,
                 });
-                state.next_over = Some(now + PATIENCE);
+                for part in [&mut state.main, &mut state.reserve] {
+                    part.next_over = Some(now + PATIENCE);
+                }
             }
         });
-        // Its turn may have come at once.
+        // Its turn may have come at once, or the reserve had room.
         told.retain(|(other, verdict)| {
             let answered = *verdict == Verdict::HasRoom && Arc::ptr_eq(other, connection);
             has_room |= answered;
@@ -430,7 +526,8 @@ impl<H: Holder> Room<H> {
         let is_first = state.first() == Some(key(connection));
         // A client that has had its time without a shortage is looked at with
         // the next change.
-        state.next_over.filter(|at| is_first && *at > now)
+        let next = state.next_over().into_iter().flatten();
+        next.filter(|at| is_first && *at > now).min()
     }
 
     fn lock(&self) -> MutexGuard<'_, State<H>> {
@@ -446,16 +543,24 @@ impl<H: Holder> Room<H> {
     ) -> Told<H> {
         let mut told = Vec::new();
         let mut state = self.lock();
-        let before = (state.first(), state.next_over);
+        let before = (state.first(), state.next_over());
         change(&mut state, &mut told);
-        state.look(self.limit, self.longest, now, &mut told);
+        // What one of them does may allow the other something.
+        loop {
+            let done = told.len();
+            state.serve_short(now, &mut told);
+            state.look(now, &mut told);
+            if told.len() == done {
+                break;
+            }
+        }
         let first = state.first();
-        let short = first.is_some() || state.count >= self.limit;
+        let short = first.is_some() || state.main.lacks(1) > 0;
         if self.short.load(Ordering::Relaxed) != short {
             self.short.store(short, Ordering::Relaxed);
         }
         if let Some(first) = first
-            && before != (Some(first), state.next_over)
+            && before != (Some(first), state.next_over())
         {
             let connection = Arc::clone(&state.holders[&first].connection);
             told.push((connection, Verdict::First));
@@ -476,7 +581,26 @@ fn key<H>(connection: &Arc<H>) -> usize {
     Arc::as_ptr(connection) as usize
 }
 
+impl Part {
+    /// How much less than `bytes` is free.
+    fn lacks(&self, bytes: usize) -> usize {
+        (self.count + bytes).saturating_sub(self.limit)
+    }
+}
+
 impl<H: Holder> State<H> {
+    fn part(&mut self, reserved: bool) -> &mut Part {
+        if reserved {
+            &mut self.reserve
+        } else {
+            &mut self.main
+        }
+    }
+
+    fn next_over(&self) -> [Option<Instant>; 2] {
+        [self.main.next_over, self.reserve.next_over]
+    }
+
     /// The first of those that wait: the connection in turn that wants more
     /// than its two packets, then the line.
     fn first(&self) -> Option<usize> {
@@ -489,10 +613,11 @@ impl<H: Holder> State<H> {
         (self.holders.get(&key)).is_some_and(|entry| entry.asks.is_some())
     }
 
-    /// The room that the packet of `key` waits for.
-    fn needs(&self, key: usize) -> Option<usize> {
-        let entry = self.holders.get(&key)?;
-        Some(entry.held.needs(entry.asks?.length))
+    /// The room of this part that the packet of `key` waits for.
+    fn needs(&self, key: usize, reserved: bool) -> usize {
+        let entry = &self.holders[&key];
+        let asked = entry.asks.expect("it waits");
+        entry.needs(asked.length, reserved)
     }
 
     /// Reads again what `connection` holds, until it stands still: it may
@@ -515,21 +640,46 @@ impl<H: Holder> State<H> {
             connection: Arc::clone(connection),
             held: connection.held(),
             in_room: 0,
+            reserved: false,
+            left: false,
             asks: None,
+            in_short_line: false,
             ending: false,
             time: Time::default(),
         });
         if let Some(wait) = self.wait.filter(|wait| wait.number != entry.time.wait) {
             entry.begin_time(wait, wait.since);
         }
-        self.count -= entry.in_room;
-        self.of_store -= entry.of_store();
+        let parts = [&mut self.main, &mut self.reserve];
+        parts[usize::from(entry.reserved)].count -= entry.in_room;
+        parts[usize::from(entry.reserved)].of_store -= entry.of_store();
         self.in_vain -= entry.in_vain();
+        self.left -= entry.has_left();
         change(entry);
         entry.in_room = entry.held.in_room();
-        self.count += entry.in_room;
-        self.of_store += entry.of_store();
+        // What only its client gives back would stay as long as it waits.
+        if entry.reserved && entry.asks.is_some() && entry.in_store() < entry.in_room {
+            (entry.reserved, entry.left) = (false, true);
+        }
+        // Without a wait nobody needs the reserve, and what is read ahead must
+        // count where `Room::is_short` sees it.
+        let is_free = self.wait.is_none() && parts[0].lacks(1) == 0;
+        if entry.in_room == 0 || is_free {
+            (entry.reserved, entry.left) = (false, false);
+        }
+        let part = &mut *parts[usize::from(entry.reserved)];
+        part.count += entry.in_room;
+        part.of_store += entry.of_store();
         self.in_vain += entry.in_vain();
+        self.left += entry.has_left();
+        // The core may take what kept its packet out of the reserve.
+        if !entry.in_short_line
+            && let Some(asked) = entry.asks
+            && entry.held.with(asked.length).all() <= SHORT
+        {
+            entry.in_short_line = true;
+            self.short_line.push_back(key);
+        }
         if let Some(wait) = self.wait {
             // The time runs while the client can act, and what is used of it
             // stays used.
@@ -542,7 +692,7 @@ impl<H: Holder> State<H> {
                 _ => {}
             }
             let over = entry.over_at(wait);
-            self.next_over = [self.next_over, over].into_iter().flatten().min();
+            part.next_over = [part.next_over, over].into_iter().flatten().min();
         }
         let followed = entry.in_room > 0 || entry.asks.is_some();
         connection.followed().store(followed, Ordering::Relaxed);
@@ -560,15 +710,23 @@ impl<H: Holder> State<H> {
         }
     }
 
-    /// Gives its room to a connection that waits.
-    fn give(&mut self, key: usize, now: Instant, told: &mut Told<H>) {
+    /// It is not one of those that wait any more.
+    fn leave_lines(&mut self, key: usize) {
         self.line.retain(|other| *other != key);
+        self.short_line.retain(|other| *other != key);
+    }
+
+    /// Gives its room to a connection that waits. All that it holds is then in
+    /// the reserve, or none of it.
+    fn give(&mut self, key: usize, reserved: bool, now: Instant, told: &mut Told<H>) {
+        self.leave_lines(key);
         let entry = &self.holders[&key];
         let connection = Arc::clone(&entry.connection);
         let asked = entry.asks.expect("it waits");
         connection.give(asked.length);
         self.change(&connection, now, |entry| {
             (entry.held, entry.asks) = (connection.held(), None);
+            (entry.reserved, entry.left, entry.in_short_line) = (reserved, false, false);
         });
         if !asked.pubrel {
             self.begin_time(key, now);
@@ -579,20 +737,72 @@ impl<H: Holder> State<H> {
     /// `connection` ends: it waits for nothing, and all that it holds comes
     /// back.
     fn end(&mut self, connection: &Arc<H>, now: Instant) {
-        self.line.retain(|other| *other != key(connection));
+        self.leave_lines(key(connection));
         self.change(connection, now, |entry| {
-            (entry.asks, entry.ending) = (None, true);
+            (entry.asks, entry.in_short_line, entry.ending) = (None, false, true);
         });
     }
 
+    /// The client `over` has had its time: its connection ends.
+    fn close(&mut self, over: usize, now: Instant, told: &mut Told<H>) {
+        let connection = Arc::clone(&self.holders[&over].connection);
+        self.end(&connection, now);
+        told.push((connection, Verdict::Over));
+    }
+
+    /// What the reserve lacks for the packet that `key` waits for.
+    fn reserve_lacks(&self, key: usize) -> usize {
+        // What has left it fills the rest of the room, and is missing in it
+        // beyond that. That of `key` comes back to it.
+        let entry = &self.holders[&key];
+        let left = self.left - entry.has_left();
+        let mut rest = self.main.count - self.left;
+        if !entry.reserved && !entry.left {
+            rest -= entry.in_room;
+        }
+        let missing = left.saturating_sub(self.main.limit.saturating_sub(rest));
+        self.reserve.lacks(missing + self.needs(key, true))
+    }
+
+    /// The whole room is within its limit, and what was never in the reserve
+    /// within that of the rest.
+    fn within(&self) -> bool {
+        let (main, reserve) = (&self.main, &self.reserve);
+        main.count - self.left <= main.limit
+            && main.count + reserve.count <= main.limit + reserve.limit
+    }
+
+    /// Gives room in the reserve to those that may have it, in their order, as
+    /// far as it goes. They are in the line too, and have their rank there. If
+    /// what the store alone gives back is not enough for the first of them, a
+    /// client that holds some of the reserve and has had its time is closed.
+    fn serve_short(&mut self, now: Instant, told: &mut Told<H>) {
+        while let Some(&first) = self.short_line.front() {
+            let lacks = self.reserve_lacks(first);
+            if lacks == 0 {
+                self.give(first, true, now, told);
+            } else if lacks > self.reserve.of_store
+                && let Some(over) = self.overdue(true, now)
+            {
+                self.close(over, now, told);
+            } else {
+                return;
+            }
+        }
+    }
+
     /// Does all that can be done for those that wait.
-    fn look(&mut self, limit: usize, longest: usize, now: Instant, told: &mut Told<H>) {
+    fn look(&mut self, now: Instant, told: &mut Told<H>) {
         let still = self.still.take();
         loop {
-            // The turn ends within the limit, or when it holds nothing.
+            // The turn ends within the limit, or when it holds nothing there.
             let turn = self.turn.as_ref().map(|turn| turn.key);
+            let holds = |key| {
+                let entry = self.holders.get(&key);
+                entry.is_some_and(|entry| !entry.reserved && entry.in_room > 0)
+            };
             if let Some(key) = turn
-                && (self.count <= limit || !self.holders.contains_key(&key))
+                && (self.within() || !holds(key))
             {
                 self.turn = None;
                 if self.waits(key) {
@@ -600,13 +810,14 @@ impl<H: Holder> State<H> {
                 }
             }
             let Some(first) = self.first() else {
-                (self.wait, self.next_over) = (None, None);
+                (self.main.next_over, self.reserve.next_over) = (None, None);
+                self.wait = None;
                 return;
             };
-            let needs = self.needs(first).expect("it waits");
-            debug_assert!(needs <= longest);
-            if self.count + needs > limit {
-                if self.count + needs <= limit + self.of_store {
+            let needs = self.needs(first, false);
+            let lacks = self.main.lacks(needs);
+            if lacks > 0 {
+                if lacks <= self.main.of_store {
                     // What the store gives back is enough.
                     return;
                 }
@@ -614,18 +825,32 @@ impl<H: Holder> State<H> {
                     let Some(over) = self.next_to_end(first, still, now) else {
                         return;
                     };
-                    let connection = Arc::clone(&self.holders[&over].connection);
-                    self.end(&connection, now);
-                    told.push((connection, Verdict::Over));
+                    self.close(over, now, told);
                     continue;
                 }
                 self.turn = Some(Turn {
                     key: first,
-                    past: needs,
+                    past: needs + self.holders[&first].has_left(),
                 });
             }
-            self.give(first, now, told);
+            self.give(first, false, now, told);
         }
+    }
+
+    /// The client that has had its time, of those that hold some of this part.
+    fn overdue(&mut self, reserved: bool, now: Instant) -> Option<usize> {
+        let wait = self.wait?;
+        self.part(reserved).next_over.filter(|at| *at <= now)?;
+        let holders = self.holders.iter();
+        let next = holders
+            .filter(|(_, entry)| entry.reserved == reserved)
+            .filter_map(|(key, entry)| {
+                // Of two at the same instant, the one that holds more.
+                Some((entry.over_at(wait)?, Reverse(entry.in_room), *key))
+            })
+            .min();
+        self.part(reserved).next_over = next.map(|(at, ..)| at);
+        next.filter(|(at, ..)| *at <= now).map(|(.., key)| key)
     }
 
     /// In a shortage, with a connection in turn: the client that has had its
@@ -634,22 +859,11 @@ impl<H: Holder> State<H> {
     /// the time of a client. That time covers an output that is full for a
     /// moment only.
     fn next_to_end(&mut self, first: usize, still: Option<Instant>, now: Instant) -> Option<usize> {
-        if self.next_over.is_some_and(|at| at <= now) {
-            let wait = self.wait.expect("somebody waits");
-            let times = self.holders.iter();
-            let next = times
-                .filter_map(|(key, entry)| {
-                    // Of two at the same instant, the one that holds more.
-                    Some((entry.over_at(wait)?, Reverse(entry.in_room), *key))
-                })
-                .min();
-            self.next_over = next.map(|(at, ..)| at);
-            if let Some((.., key)) = next.filter(|(at, ..)| *at <= now) {
-                return Some(key);
-            }
+        if let Some(over) = self.overdue(false, now) {
+            return Some(over);
         }
         let turn_waits = self.turn.as_ref().is_some_and(|turn| turn.key == first);
-        if !turn_waits || self.count != self.in_vain {
+        if !turn_waits || self.main.count != self.in_vain {
             return None;
         }
         let since = still.unwrap_or(now);
@@ -658,7 +872,8 @@ impl<H: Holder> State<H> {
             return Some(first);
         }
         self.still = Some(since);
-        self.next_over = Some(self.next_over.map_or(over, |at| at.min(over)));
+        let next = &mut self.main.next_over;
+        *next = Some(next.map_or(over, |at| at.min(over)));
         None
     }
 }
@@ -670,20 +885,33 @@ impl<H: Holder> Room<H> {
         self.connects.count.load(Ordering::Relaxed)
     }
 
-    /// The room taken, which is what the connections hold of it.
+    /// The room taken but for the reserve, which is what the connections hold
+    /// of it. Checks the sums.
     pub(crate) fn count(&self) -> usize {
         let state = self.lock();
-        let sum = |part: fn(&Entry<H>) -> usize| state.holders.values().map(part).sum::<usize>();
-        assert_eq!(state.count, sum(|entry| entry.connection.held().in_room()));
-        assert_eq!(state.of_store, sum(Entry::of_store));
-        assert_eq!(state.in_vain, sum(Entry::in_vain));
+        for (reserved, part) in [(false, &state.main), (true, &state.reserve)] {
+            let sum = |of: fn(&Entry<H>) -> usize| {
+                let holders = state.holders.values();
+                let holders = holders.filter(|entry| entry.reserved == reserved);
+                holders.map(of).sum::<usize>()
+            };
+            assert_eq!(part.count, sum(|entry| entry.connection.held().in_room()));
+            assert_eq!(part.of_store, sum(Entry::of_store));
+        }
+        let vain = state.holders.values().map(Entry::in_vain);
+        assert_eq!(state.in_vain, vain.sum::<usize>());
+        let left = state.holders.values().map(Entry::has_left);
+        assert_eq!(state.left, left.sum::<usize>());
         let waits = |key| state.line.contains(key) || state.first() == Some(*key);
-        assert!(
-            state
-                .holders
-                .iter()
-                .all(|(key, entry)| entry.asks.is_some() == waits(key))
-        );
-        state.count
+        assert!(state.holders.iter().all(|(key, entry)| {
+            entry.asks.is_some() == waits(key)
+                && entry.in_short_line == state.short_line.contains(key)
+        }));
+        state.main.count
+    }
+
+    /// The part of the reserve that is taken.
+    pub(crate) fn reserved(&self) -> usize {
+        self.lock().reserve.count
     }
 }

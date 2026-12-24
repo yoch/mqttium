@@ -3369,10 +3369,13 @@ pub(super) fn runtime_on_boot<'a>(
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         room_wanted: true,
-        input_room: Arc::new(net::InputRoom::new(
-            usize::try_from(limits.settings.arriving_bytes).unwrap_or(usize::MAX),
-            net::PACKET_ROOM,
-        )),
+        input_room: Arc::new(
+            net::InputRoom::new(
+                usize::try_from(limits.settings.arriving_bytes).unwrap_or(usize::MAX),
+                net::PACKET_ROOM,
+            )
+            .with_reserve(),
+        ),
         admitted_of: Vec::new(),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(sessions),
