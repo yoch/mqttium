@@ -7,8 +7,8 @@ absent session, and by a SUBSCRIBE that brings a copy of the retained value: it
 is read back, consumed in the store, then sent. `MQos0Hold` states the rule
 that keeps both in the order of reception, but for the known gap below, in a
 broker without shards; `MShardQos0Hold` has the messages between the
-coordinator and a shard. Both are refinement models. A message published at
-QoS 1 or 2 and sent at QoS 0 is outside the rule.
+coordinator and a shard. Both are refinement models. The place of a message
+published at QoS 1 or 2 and sent at QoS 0 is the subject of `qos0-queue`.
 
 ## The rule
 
