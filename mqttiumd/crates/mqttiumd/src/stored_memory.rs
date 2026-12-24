@@ -309,8 +309,7 @@ impl Transit {
             "transit_bytes": self.bytes.to_string(),
             "arriving_bytes": self.arriving().to_string(),
             "shares": self.shares,
-            "qos0_bytes": self.outgoing().to_string(),
-            "loaded_bytes": self.outgoing().to_string(),
+            "share_bytes": self.outgoing().to_string(),
             "accepting_bytes": self.accepting().to_string(),
         });
         if let Some(medium) = self.medium {
@@ -756,8 +755,7 @@ mod tests {
                 "total_bytes": (100 * GIB).to_string(),
                 "transit_bytes": (9 * GIB).to_string(), "shares": 4,
                 "arriving_bytes": (3 * GIB).to_string(),
-                "qos0_bytes": (3 * GIB / 4).to_string(),
-                "loaded_bytes": (3 * GIB / 4).to_string(),
+                "share_bytes": (3 * GIB / 4).to_string(),
                 "accepting_bytes": (64 << 20).to_string(),
             })
         );

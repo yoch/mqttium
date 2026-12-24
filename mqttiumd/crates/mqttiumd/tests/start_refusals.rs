@@ -344,8 +344,7 @@ fn a_start_records_what_the_messages_in_transit_may_take() {
         assert_eq!(limit["transit_bytes"], "1048576", "{limit}");
         assert_eq!(limit["arriving_bytes"], "349525", "{limit}");
         assert_eq!(limit["shares"], shares, "{limit}");
-        assert_eq!(limit["qos0_bytes"], third, "{limit}");
-        assert_eq!(limit["loaded_bytes"], third, "{limit}");
+        assert_eq!(limit["share_bytes"], third, "{limit}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

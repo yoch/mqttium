@@ -3867,6 +3867,7 @@ ready_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="ready", detai
  'input_slots': 32,
  'max_client_id_bytes': 1024,
  'max_connections': 4096,
+ 'max_connections_bound': 'written',
  'max_exchange_slots': 32768,
  'max_handshakes': 64,
  'max_packet_bytes': 1114112,
