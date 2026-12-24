@@ -5636,12 +5636,18 @@ fn burst_world() -> World {
 /// `burst_world` with `outgoing_bytes` for the messages on their way out, of
 /// 1 MiB at most.
 fn burst_world_of(outgoing_bytes: u64) -> World {
+    burst_world_with(outgoing_bytes, 1 << 22, Qos::AtLeastOnce)
+}
+
+/// The same with `accepting_bytes` for the messages being accepted. Its
+/// subscriptions are granted `qos`.
+fn burst_world_with(outgoing_bytes: u64, accepting_bytes: u64, qos: Qos) -> World {
     let mut wide = config();
     wide.max_routes = bound(5);
     wide.max_exchanges = bound(4096);
     wide.max_deliveries = bound(8);
     wide.outgoing_bytes = outgoing_bytes;
-    wide.payload_bytes = PayloadBytes::new(1 << 22);
+    wide.payload_bytes = PayloadBytes::new(accepting_bytes);
     let mut world = World::with(wide, EPOCH, CAPACITY);
     let mut facts = fixture(EPOCH);
     if let RecoveredFact::Limits {
@@ -5649,6 +5655,11 @@ fn burst_world_of(outgoing_bytes: u64) -> World {
     } = &mut facts[1]
     {
         *max_payload_bytes = PayloadBytes::new(1 << 20);
+    }
+    for fact in &mut facts {
+        if let RecoveredFact::Route { max_qos, .. } = fact {
+            *max_qos = qos;
+        }
     }
     world.applied(page(&facts, true));
     for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {

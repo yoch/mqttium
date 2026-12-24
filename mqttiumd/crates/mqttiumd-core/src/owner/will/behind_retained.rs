@@ -1,7 +1,7 @@
 //! A retained Will and the retained QoS 0 messages of other clients. The
 //! Will takes its place behind those submitted before it (record 0071) and
-//! waits for none. It is given to its receivers once it is stored: the
-//! messages of its topic, and no others, wait for that.
+//! waits for none. It is given to its receivers once it is stored, and those
+//! of the later messages of its topic wait for that (`owner/qos0_queue.rs`).
 
 use super::super::*;
 use super::capacity_wake::{
@@ -111,34 +111,20 @@ fn a_retained_will_waits_for_no_retained_message() {
     admission(&read(&mut owner, &[will(9)]));
 }
 
-/// A retained message goes to its connected receivers at once, a Will once it
-/// is stored: a message of the topic of a retained Will in flight waits for its
-/// answer, and is stored after it. Those of the other topics go on.
+/// Nor does a retained message wait for a retained Will in flight, on its topic
+/// or on another: it is given to the store at once, after the Will.
 #[test]
-fn a_retained_message_waits_for_a_retained_will_of_its_topic_only() {
+fn a_retained_message_waits_for_no_retained_will() {
     let mut owner = world();
     let planned = read(&mut owner, &[will(9)]);
     admission(&planned);
-    assert!(
-        offered(&mut owner, 1, STATUS).is_none(),
-        "it passed the Will"
-    );
-    let other = offered(&mut owner, 1, b"atelier/flow").expect("held by a Will elsewhere");
+    let same = offered(&mut owner, 1, STATUS);
+    let other = offered(&mut owner, 2, b"atelier/flow");
     commit(&mut owner, &planned);
-    commit(&mut owner, &other);
-    assert!(offered(&mut owner, 2, STATUS).is_some());
-
-    // Refused, the Will is read again later and holds nobody meanwhile.
-    let mut owner = world();
-    refused(&mut owner, RejectReason::Fenced);
-    assert!(offered(&mut owner, 1, STATUS).is_some());
-
-    // Nor does a Will that is not retained.
-    let mut plain = will(9);
-    plain.spec.retain = false;
-    let mut owner = world();
-    admission(&read(&mut owner, core::slice::from_ref(&plain)));
-    assert!(offered(&mut owner, 1, STATUS).is_some());
+    for command in [same, other] {
+        commit(&mut owner, &command.expect("held by a Will"));
+    }
+    assert!(owner.qos0_queues.is_empty());
 }
 
 /// The device says "online" and the store fences it; then its Will says

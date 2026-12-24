@@ -303,10 +303,6 @@ impl Owner {
     pub(super) fn will_holds_changes(&self) -> bool {
         self.wills.flight.is_some()
     }
-    /// Whether a retained Will on `topic` is in flight.
-    pub(super) fn retained_will_on(&self, topic: &SharedBytes) -> bool {
-        (self.wills.flight.as_ref()).is_some_and(|will| will.retain && will.topic == *topic)
-    }
     /// The deadline at which the Wills refused or deferred are read again.
     #[must_use]
     pub fn will_retry(&self) -> Option<DeadlineToken> {
@@ -592,7 +588,7 @@ impl Owner {
             self.plan_submission(operation, recipe, Some(intent.spec.payload.clone()), draft)?;
         // Those that get it at QoS 0 get it once it is known committed. Sent
         // before, it could be sent again after a crash.
-        if !connected.is_empty() {
+        if retain || !connected.is_empty() {
             let message = LiveMessage {
                 access_revision: self.access_revision(),
                 origin: Qos0Origin::Will { will: intent.id },
@@ -603,7 +599,8 @@ impl Owner {
             };
             let bytes = message.bytes(connected.len());
             let client_id = &intent.client_id;
-            Self::plan_queue_admission(client_id, message, connected, operation, bytes, draft);
+            let command = (operation, retain);
+            Self::plan_queue_admission(client_id, message, connected, command, bytes, draft);
         }
         Ok(changed(Change::Submit(Flight {
             will: intent.id,

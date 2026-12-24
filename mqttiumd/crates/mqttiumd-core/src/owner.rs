@@ -4483,7 +4483,7 @@ impl Owner {
                 return Err(stop);
             }
         };
-        if !connected.is_empty() {
+        if *retain || !connected.is_empty() {
             let (generation, ingress_order) = publish_origin;
             let publisher = ConnectionKey {
                 session: source.id,
@@ -4502,7 +4502,7 @@ impl Owner {
                 &source.client_id,
                 message,
                 connected,
-                operation,
+                (operation, *retain),
                 held,
                 draft,
             );

@@ -2008,10 +2008,8 @@ impl Owner {
         if ingress_order <= self.pubsub.connections.as_slice()[connection].last_qos0_ingress {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
-        // A Will is given once it is stored, this message at once: behind a
-        // Will of its topic, it would pass it.
         let bytes = carried_bytes(topic, payload, properties.as_deref());
-        if !self.pubsub.retained.admits(bytes) || self.retained_will_on(topic) {
+        if !self.pubsub.retained.admits(bytes) {
             return Err(blocked());
         }
         let limits = self.limits.ok_or(IMPOSSIBLE)?;
@@ -2068,10 +2066,11 @@ impl Owner {
             properties: properties.clone(),
         };
         let count = lanes.len();
-        let waits = self.waits_in_queue(&source.client_id, topic);
+        let waits = self.waits_in_queue(&source.client_id, topic, true);
         let targets = lanes.into_iter();
         let live = if waits {
-            self.plan_live_behind(&source.client_id, message, targets, draft)?
+            let retained = Some(flight.place);
+            self.plan_live_behind(&source.client_id, message, targets, retained, draft)?
         } else {
             self.plan_live(message, targets, count, draft)?
         };
@@ -2400,7 +2399,7 @@ impl Owner {
             })?;
             return admit(None);
         }
-        let waits = self.waits_in_queue(&source.client_id, topic);
+        let waits = self.waits_in_queue(&source.client_id, topic, false);
         if !waits
             && self.inline_claim_enabled
             && !self.delegated_deliveries
@@ -2470,7 +2469,7 @@ impl Owner {
             retain: false,
         });
         admit(if waits {
-            self.plan_live_behind(&source.client_id, message, targets, draft)?
+            self.plan_live_behind(&source.client_id, message, targets, None, draft)?
         } else {
             self.plan_live(message, targets, selected.len(), draft)?
         })
@@ -2552,14 +2551,16 @@ impl Owner {
         }))
     }
 
-    /// `message` waits behind an earlier one of `client_id` on its topic, for
-    /// its receivers `targets`, if there are any.
+    /// `message` waits behind an earlier one on its topic, of `client_id` or
+    /// retained as itself, for its receivers `targets`, if there are any. The
+    /// command `retained` stores its value.
     #[cold]
     fn plan_live_behind(
         &self,
         client_id: &SharedBytes,
         message: LiveMessage,
         targets: impl Iterator<Item = super::DelegatedQos0Target>,
+        retained: Option<OperationId>,
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
         let targets: alloc::vec::Vec<_> = targets.collect();
@@ -2567,7 +2568,7 @@ impl Owner {
             return Ok(None);
         }
         let batch = super::DelegatedQos0Batch { message, targets };
-        let waits = self.plan_queue_wait(client_id, batch, draft)?;
+        let waits = self.plan_queue_wait(client_id, batch, retained, draft)?;
         Ok(Some(Live::Behind(alloc::boxed::Box::new(waits))))
     }
 

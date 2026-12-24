@@ -59,9 +59,13 @@ fn given(world: &mut World, raw: u16, payload: &[u8]) -> Flight {
     world.submitted()
 }
 
+fn will(world: &mut World, qos: Qos, payload: &[u8]) -> (Flight, Vec<u64>) {
+    will_with(world, qos, false, payload)
+}
+
 /// The Will of the producer on `TOPIC`, given to the store: its command, and
 /// the sessions that have a row there.
-fn will(world: &mut World, qos: Qos, payload: &[u8]) -> (Flight, Vec<u64>) {
+fn will_with(world: &mut World, qos: Qos, retain: bool, payload: &[u8]) -> (Flight, Vec<u64>) {
     world.applied(Input::DiscoverWills);
     let effects = world.drain();
     let [(read, Effect::LoadWills { .. })] = effects.as_slice() else {
@@ -78,7 +82,7 @@ fn will(world: &mut World, qos: Qos, payload: &[u8]) -> (Flight, Vec<u64>) {
         client_id: bytes(b"p1-producer"),
         owner: None,
         spec: WillSpec {
-            retain: false,
+            retain,
             qos,
             topic: bytes(TOPIC),
             payload: bytes(payload),
@@ -517,14 +521,8 @@ fn a_copy_ends_with_the_connection_of_its_reader() {
     assert!(read(&sent, 13).is_empty());
 }
 
-/// A message at QoS 0 that is retained waits as well. Its value goes to the
-/// store at once.
-#[test]
-fn a_retained_message_waits_for_the_one_before_it() {
-    let mut world = readers();
-    world.owner.lifecycle_enabled = true;
-    let first = given(&mut world, 1, b"a");
-    let mut packet = qos0_packet(CONN, 1, TOPIC);
+/// `packet`, published with RETAIN and this payload.
+fn retained(mut packet: Input, text: &[u8]) -> Input {
     if let Input::Packet {
         packet: InboundPacket::Publish {
             retain, payload, ..
@@ -533,9 +531,19 @@ fn a_retained_message_waits_for_the_one_before_it() {
     } = &mut packet
     {
         *retain = true;
-        *payload = bytes(b"b");
+        *payload = bytes(text);
     }
-    let sent = answered(&mut world, packet);
+    packet
+}
+
+/// A message at QoS 0 that is retained waits as well. Its value goes to the
+/// store at once.
+#[test]
+fn a_retained_message_waits_for_the_one_before_it() {
+    let mut world = readers();
+    world.owner.lifecycle_enabled = true;
+    let first = given(&mut world, 1, b"a");
+    let sent = answered(&mut world, retained(qos0_packet(CONN, 1, TOPIC), b"b"));
     assert_eq!(kinds(&sent), ["Persist", "ArmDeadline"]);
     let sent = answered(&mut world, committed(&first));
     assert_eq!(both(&sent), each(&[b"a", b"b"]));
@@ -799,4 +807,181 @@ fn a_long_message_takes_the_room_of_those_on_another_topic() {
     assert_eq!(both(&sent), each(&[b"a", &long]));
     let sent = answered(&mut world, committed(&second));
     assert_eq!(both(&sent), [vec![], vec![&b"o"[..]]]);
+}
+
+/// A retained message at QoS 0 on `TOPIC`, given to the store: what the two
+/// readers get there and then.
+fn state(world: &mut World, connection: u64, order: u64, text: &[u8]) -> [Vec<Vec<u8>>; 2] {
+    let sent = answered(world, retained(qos0_packet(connection, order, TOPIC), text));
+    assert_eq!(kinds(&sent)[..2], ["Persist", "ArmDeadline"]);
+    both(&sent).map(|had| had.into_iter().map(<[u8]>::to_vec).collect())
+}
+
+/// `readers`, one of which publishes too: retained messages at QoS 0.
+fn two_publishers(accepting: u64) -> World {
+    let mut world = readers_with(accepting);
+    world.owner.lifecycle_enabled = true;
+    world
+}
+
+/// A retained message at QoS 1 on `TOPIC`, given to the store.
+fn given_state(world: &mut World, connection: u64, text: &[u8]) -> Flight {
+    world.applied(retained(
+        publish_with(connection, 1, Qos::AtLeastOnce, b""),
+        text,
+    ));
+    world.submitted()
+}
+
+/// The store ends on the last retained message that it is given, whoever
+/// published it, and so do the readers: one at QoS 0 waits for the answer to
+/// one at QoS 1 of another client. What that client publishes on another topic,
+/// or without RETAIN on this one before it, does not wait (`MayLeave`, in the
+/// model `MRetainedValue`).
+#[test]
+fn a_retained_message_waits_for_the_one_of_another_client() {
+    for stored in [true, false] {
+        let mut world = two_publishers(1 << 16);
+        let first = given_state(&mut world, CONN, b"on");
+        let other = live(&mut world, 11, 1, OTHER, b"x");
+        assert_eq!(both(&other), [vec![], vec![&b"x"[..]]]);
+        assert_eq!(both(&live(&mut world, 11, 2, TOPIC, b"y")), each(&[b"y"]));
+        assert_eq!(state(&mut world, 11, 3, b"off"), nothing());
+        assert_eq!(both(&live(&mut world, 11, 4, TOPIC, b"z")), nothing());
+        let other = live(&mut world, 11, 5, OTHER, b"x");
+        assert_eq!(both(&other), [vec![], vec![&b"x"[..]]]);
+        let (answer, expected) = if stored {
+            (committed(&first), &[&b"on"[..], b"off", b"z"][..])
+        } else {
+            (rejected(&first), &[&b"off"[..], b"z"][..])
+        };
+        assert_eq!(both(&answered(&mut world, answer)), each(expected));
+        // Nothing is open any more: the next one leaves at once.
+        assert_eq!(state(&mut world, 11, 6, b"on"), each(&[b"on"]));
+    }
+}
+
+/// A retained message waits as well for the retained Will of another client, and
+/// is given to the store meanwhile. A Will that is not retained holds nobody
+/// else.
+#[test]
+fn a_retained_message_waits_for_the_retained_will_of_another_client() {
+    for (retain, stored) in [(true, true), (true, false), (false, true)] {
+        let mut world = two_publishers(1 << 16);
+        close(&mut world, CONN);
+        let (last, _) = will_with(&mut world, Qos::AtMostOnce, retain, b"off");
+        let had = state(&mut world, 11, 1, b"on");
+        let answer = if stored {
+            committed(&last)
+        } else {
+            rejected(&last)
+        };
+        let sent = answered(&mut world, answer);
+        if retain {
+            assert_eq!(had, nothing());
+            let values = [&b"off"[..], b"on"];
+            assert_eq!(both(&sent), each(&values[usize::from(!stored)..]));
+        } else {
+            assert_eq!(had, each(&[b"on"]));
+            assert_eq!(both(&sent), each(&[b"off"]));
+        }
+    }
+}
+
+/// A retained message waits for one without RETAIN of its own publisher. That
+/// of another client comes after it in the store, and for the readers.
+#[test]
+fn a_retained_message_waits_for_one_that_waits_itself() {
+    let mut world = two_publishers(1 << 16);
+    let first = given(&mut world, 1, b"a");
+    assert_eq!(state(&mut world, CONN, 1, b"off"), nothing());
+    assert_eq!(state(&mut world, 11, 1, b"on"), nothing());
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a", b"off", b"on"]));
+}
+
+/// Two retained messages at QoS 1 of two clients: the answer to the second
+/// comes first, and it waits for the first.
+#[test]
+fn a_retained_message_known_early_waits_for_the_one_of_another_client() {
+    let mut world = two_publishers(1 << 16);
+    let first = given_state(&mut world, CONN, b"1");
+    let second = given_state(&mut world, 11, b"2");
+    assert_eq!(both(&answered(&mut world, committed(&second))), nothing());
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"1", b"2"]));
+}
+
+/// A message that waits for the one of another client is the first of its queue,
+/// and gives its room as any other: the last value stays.
+#[test]
+fn the_first_message_of_a_queue_gives_its_room_while_it_waits() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    let mut world = two_publishers(held(TOPIC, 2) + 2 * weight(1));
+    let first = given_state(&mut world, CONN, b"on");
+    let mut lost = Vec::new();
+    for (order, text) in [(1, b"1"), (2, b"2"), (3, b"3")] {
+        let said = answered(&mut world, retained(qos0_packet(11, order, TOPIC), text));
+        assert_eq!(both(&said), nothing());
+        lost.extend(losses(&said));
+    }
+    assert_eq!(lost, [(None, 2, CapacityExceeded)]);
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"on", b"2", b"3"]));
+}
+
+/// One that gives its room while a message of another client waits for it: no
+/// answer is to come, and the other leaves at once.
+#[test]
+fn the_next_of_a_topic_leaves_when_the_one_before_it_gives_its_room() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    let mut world = two_publishers(held(TOPIC, 1) + weight(2) + weight(1));
+    let first = given(&mut world, 1, b"a");
+    assert_eq!(state(&mut world, CONN, 1, b"on"), nothing());
+    assert_eq!(state(&mut world, 11, 1, b"2"), nothing());
+    let sent = live(&mut world, CONN, 2, TOPIC, b"3");
+    assert_eq!(losses(&sent), [(None, 2, CapacityExceeded)]);
+    assert_eq!(both(&sent), each(&[b"2"]));
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a", b"3"]));
+}
+
+/// What a message drops to have room can be all that it would wait for: it
+/// leaves at once then. That is so for a retained one, behind that of another
+/// client, and for one of the client whose own message it drops.
+#[test]
+fn a_message_that_drops_what_it_would_wait_for_leaves() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    for retain in [true, false] {
+        let mut world = two_publishers(held(TOPIC, 2) + weight(3));
+        let first = if retain {
+            given(&mut world, 1, b"on")
+        } else {
+            given_state(&mut world, 11, b"on")
+        };
+        assert_eq!(state(&mut world, CONN, 1, b"off"), nothing());
+        let sent = if retain {
+            answered(&mut world, retained(qos0_packet(11, 1, TOPIC), b"new"))
+        } else {
+            live(&mut world, CONN, 2, TOPIC, b"new")
+        };
+        assert_eq!(losses(&sent), [(None, 2, CapacityExceeded)], "{retain}");
+        assert_eq!(both(&sent), each(&[b"new"]), "{retain}");
+        let sent = answered(&mut world, committed(&first));
+        assert_eq!(both(&sent), each(&[b"on"]), "{retain}");
+        assert!(world.owner.qos0_queues.is_settled(), "{retain}");
+    }
+}
+
+/// The messages that wait were accepted: they leave after the end of their
+/// publisher.
+#[test]
+fn what_waits_leaves_after_the_end_of_its_publisher() {
+    let mut world = two_publishers(1 << 16);
+    let first = given_state(&mut world, 11, b"on");
+    assert_eq!(state(&mut world, CONN, 1, b"off"), nothing());
+    close(&mut world, CONN);
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"on", b"off"]));
+    assert!(world.owner.qos0_queues.is_settled());
 }

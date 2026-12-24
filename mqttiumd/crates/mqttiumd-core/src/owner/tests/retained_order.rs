@@ -150,7 +150,11 @@ impl Flow {
 
     /// The deliveries are those of shards.
     fn with_shards() -> Self {
-        let mut flow = Self::new();
+        Self::with_shards_of(burst_world())
+    }
+
+    fn with_shards_of(world: World) -> Self {
+        let mut flow = Self::of(world);
         flow.world.owner.enable_delegated_deliveries();
         for (session, connection) in [(2, 11), (3, 12)] {
             flow.attach(session, connection);
@@ -2313,6 +2317,100 @@ fn whatever_the_faults_a_subscriber_ends_with_the_stored_value() {
     }
     assert!(noted > 100, "{noted}");
     assert!(closed_lanes > 20, "{closed_lanes}");
+}
+
+/// Two clients publish on one topic, at QoS 0 and 1, with RETAIN and without,
+/// and the store refuses, or its answers are lost. The receivers, at QoS 0 from
+/// the start, get the retained messages in the order of reception, whoever
+/// published them, and those of each client as well. They end with the stored
+/// value, if they had room for all that waits. Without it, what is left leaves
+/// in the same order, and nothing stays (`EveryReaderEndsOnTheValue`,
+/// `NeverBack`, `OneClientInOrder` and `NobodyWaitsForNothing`, in the model
+/// `MRetainedValue`).
+#[test]
+fn whoever_publishes_a_receiver_ends_with_the_stored_value() {
+    let (mut unknown, mut waited, mut short) = (0, 0, 0);
+    for seed in 1..=400u64 {
+        let mut random = Random(seed);
+        let narrow = seed % 4 > 1;
+        let accepting = if narrow {
+            5 * pubsub::RECEIVER_BYTES
+        } else {
+            1 << 22
+        };
+        let world = burst_world_with(1 << 22, accepting, Qos::AtMostOnce);
+        let mut flow = if seed % 2 == 0 {
+            Flow::with_shards_of(world)
+        } else {
+            Flow::of(world)
+        };
+        // By value: its publisher, and whether it is retained.
+        let mut published = BTreeMap::new();
+        for turn in 1..=60u8 {
+            match random.below(8) {
+                0..4 => {
+                    flow.from = [CONN, 11][random.below(2)];
+                    let qos = [Qos::AtMostOnce, Qos::AtLeastOnce][random.below(2)];
+                    let retained = random.below(3) > 0;
+                    let before = flow.frames.len();
+                    if flow.send(qos, retained, TOPIC, &[turn]) {
+                        published.insert(vec![turn], (flow.from, retained));
+                        let waits = qos == Qos::AtMostOnce && flow.frames.len() == before;
+                        waited += usize::from(waits);
+                    }
+                }
+                4 | 5 if !flow.lane.is_empty() => {
+                    flow.commit();
+                }
+                6 if !flow.lane.is_empty() => {
+                    let at_qos1 = flow.lane[0].1.recipe.get().admission().is_some();
+                    if at_qos1 && random.below(3) == 0 {
+                        flow.refuse();
+                    } else {
+                        let done = flow.execute();
+                        flow.answer(done, StoreOutcome::PendingOrUnknown);
+                        unknown += 1;
+                    }
+                }
+                _ => {
+                    let waiting = flow.waiting();
+                    if !waiting.is_empty() {
+                        flow.fire(waiting[random.below(waiting.len())]);
+                    }
+                }
+            }
+        }
+        flow.settle();
+        flow.run();
+        assert_eq!(flow.waiting(), [], "seed {seed}: one is not decided");
+        assert!(flow.world.owner.qos0_queues.is_settled(), "seed {seed}");
+        assert!(narrow || flow.dropped == 0, "seed {seed}");
+        short += flow.dropped;
+        for to in [11, 12] {
+            let had: Vec<_> = (flow.frames.iter())
+                .filter(|(connection, _, _)| *connection == to)
+                .map(|(_, value, _)| (value, published[value]))
+                .collect();
+            let states = had.iter().filter(|(_, (_, retained))| *retained);
+            let states: Vec<_> = states.map(|(value, _)| *value).collect();
+            assert!(states.is_sorted(), "seed {seed}, {to}: {states:?}");
+            if flow.dropped == 0 {
+                let stored = flow.stored.get(TOPIC);
+                assert_eq!(states.last().copied(), stored, "seed {seed}, {to}");
+            }
+            for client in [CONN, 11] {
+                let its = had.iter().filter(|(_, (from, _))| *from == client);
+                assert!(
+                    its.is_sorted_by_key(|(value, _)| *value),
+                    "seed {seed}, {client} to {to}"
+                );
+            }
+        }
+    }
+    assert!(
+        unknown > 1000 && waited > 1000 && short > 200,
+        "{unknown} {waited} {short}"
+    );
 }
 
 /// Messages, clears, faults and answers in any order: once the commands are
