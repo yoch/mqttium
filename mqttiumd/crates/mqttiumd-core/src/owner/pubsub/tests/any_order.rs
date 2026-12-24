@@ -298,6 +298,20 @@ impl World {
                     None => StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed),
                     Some(row) => {
                         self.nothing_waits_before(row);
+                        // A store refuses both, and the owner takes that for
+                        // a message that is gone.
+                        assert!(
+                            self.rows[row].claim.is_none(),
+                            "{:?} is claimed twice",
+                            c.delivery
+                        );
+                        assert!(
+                            (self.rows.iter())
+                                .filter_map(|held| held.claim)
+                                .all(|held| held.packet_id != c.packet_id),
+                            "{:?} takes the identifier of another",
+                            c.delivery
+                        );
                         self.rows[row].claim = Some(DeliveryClaim {
                             operation,
                             packet_id: c.packet_id,

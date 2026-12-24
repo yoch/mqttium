@@ -1,7 +1,9 @@
 //! The answers of the store do not all reach the core by the same way, nor
 //! always in the order in which the store did the commands: on the direct
-//! (volatile) store that of a command on a message is taken at once, that of
-//! the end of a session at the next pass over the answers.
+//! (volatile) store that of a command on a message is taken at once, those of
+//! the end of a session, of a read and of a page of a purge at the next pass
+//! over the answers.
+use super::reconcile_schedules::{narrowing_rules, queued_for_offline};
 use super::settled_wait::{START, connected, quiesce, with_settling_store_in};
 use super::*;
 
@@ -50,5 +52,40 @@ fn a_message_never_sent_that_expires_with_its_session_does_not_stop_the_broker()
         assert!(pass.is_ok(), "the broker stops: {pass:?}");
         quiesce(runtime);
         assert_eq!(runtime.owner.session_owners().count(), 1);
+    });
+}
+
+/// A client may read a topic no longer, and a page of the messages stored for
+/// it is read just before they are removed. Both answers are taken together:
+/// it receives none of them, and stays connected.
+#[test]
+fn a_page_read_before_a_reload_removes_its_messages_does_not_close_the_client() {
+    with_runtime(128, |runtime, _| {
+        let _publisher = queued_for_offline(runtime, 8);
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"narrowed"))
+            .unwrap();
+        until(runtime, |r| !r.work_reads.is_empty());
+        runtime.reload_begin_rules(narrowing_rules());
+        runtime.reload_progress(Instant::now()).unwrap();
+        assert!(runtime.reload_pages().is_some_and(|(out, ..)| out));
+        thread::sleep(Duration::from_millis(200));
+        client
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.reload.event.is_some() {
+            assert!(Instant::now() < deadline, "the reload did not end");
+            runtime.turn_at(Instant::now()).unwrap();
+            while let Ok((first, _)) = try_read_frame(&mut client) {
+                assert_ne!(first & 0xf0, 0x30, "a message that it may not read");
+            }
+        }
+        let peer = runtime.peers.get(&generation);
+        assert!(
+            peer.is_some_and(|peer| peer.closing().is_none()),
+            "the client is closed"
+        );
     });
 }

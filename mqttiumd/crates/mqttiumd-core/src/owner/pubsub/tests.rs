@@ -3989,23 +3989,20 @@ fn a_session_that_ends_does_not_hold_back_the_maintenance_of_the_others() {
 #[test]
 fn a_removal_overtaken_by_the_end_of_its_session_is_no_fault() {
     let gone = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
-    for ends in [true, false] {
-        let mut owner = never_sent_and_expired();
-        let (removal_effect, removal) = next_removal(&mut owner).expect("a removal");
-        let (effect, end) = session_end(&mut owner);
-        let _ = apply(&mut owner, outcome(removal_effect, &removal, gone));
-        if ends {
-            let _ = apply(&mut owner, outcome(effect, &end, session_ended()));
-            assert!(next_removal(&mut owner).is_none());
-            assert!(owner.pubsub.deliveries.is_empty());
-        } else {
-            let refused = StoreOutcome::RejectedCertain(RejectReason::Fenced);
-            let _ = apply(&mut owner, outcome(effect, &end, refused));
-            assert!(next_removal(&mut owner).is_some(), "forgotten");
-        }
-    }
+    let mut owner = never_sent_and_expired();
+    let (removal_effect, removal) = next_removal(&mut owner).expect("a removal");
+    let (effect, end) = session_end(&mut owner);
+    let _ = apply(&mut owner, outcome(removal_effect, &removal, gone));
+    assert!(
+        owner.pubsub.deliveries.is_empty(),
+        "it went with its session"
+    );
+    let _ = apply(&mut owner, outcome(effect, &end, session_ended()));
+    assert!(next_removal(&mut owner).is_none());
+
     // While its session stays, the store has no reason to refuse it.
     let mut owner = never_sent_and_expired();
+    owner.lifecycle_enabled = true;
     let (effect, removal) = next_removal(&mut owner).expect("a removal");
     let result = owner.step_checked(outcome(effect, &removal, gone), TURN);
     assert!(
@@ -7830,19 +7827,19 @@ mod fenced_delivery {
     use super::*;
     use crate::contract::ids::LogicalTime;
 
-    fn key() -> ConnectionKey {
+    pub(super) fn key() -> ConnectionKey {
         ConnectionKey {
             session: TARGET,
             generation: CONNECTION,
         }
     }
-    fn persisted(effects: &[(EffectId, Effect)]) -> Option<(EffectId, Command)> {
+    pub(super) fn persisted(effects: &[(EffectId, Effect)]) -> Option<(EffectId, Command)> {
         effects.iter().find_map(|(id, effect)| match effect {
             Effect::Persist { command } => Some((*id, command.clone())),
             _ => None,
         })
     }
-    fn closes(effects: &[(EffectId, Effect)]) -> bool {
+    pub(super) fn closes(effects: &[(EffectId, Effect)]) -> bool {
         effects
             .iter()
             .any(|(_, e)| matches!(e, Effect::CloseConnection { .. }))
@@ -7859,7 +7856,7 @@ mod fenced_delivery {
     }
     /// The first emission of one queued delivery of `qos`: its packet
     /// identifier.
-    fn sent(owner: &mut Owner, qos: Qos) -> OutboundPacketId {
+    pub(super) fn sent(owner: &mut Owner, qos: Qos) -> OutboundPacketId {
         queued(owner, 0);
         owner.pubsub.deliveries.row_mut(0).qos = qos;
         let claim = apply(owner, Input::WorkAvailable { session: TARGET });
@@ -7872,7 +7869,7 @@ mod fenced_delivery {
             })
             .expect("first emission")
     }
-    fn qos2_ack(
+    pub(super) fn qos2_ack(
         owner: &mut Owner,
         kind: Qos2Ack,
         packet_id: OutboundPacketId,
@@ -8021,6 +8018,7 @@ mod fenced_delivery {
 }
 
 mod any_order;
+mod gone;
 mod lent_bytes;
 mod order;
 mod outgoing_bytes;

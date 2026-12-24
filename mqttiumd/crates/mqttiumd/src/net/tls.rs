@@ -1667,7 +1667,8 @@ pub(super) mod tests {
         .expect("local demo credential generator");
         assert!(
             status.status.success(),
-            "local TLS fixture generation failed"
+            "local TLS fixture generation failed: {}",
+            String::from_utf8_lossy(&status.stderr)
         );
         Pki(path)
     }
