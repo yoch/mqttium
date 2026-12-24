@@ -60,6 +60,7 @@ mod policy_transition;
 mod pubsub;
 mod reader;
 mod receipts;
+mod released;
 mod replay;
 mod retained;
 mod schema;
@@ -662,6 +663,9 @@ struct Meta {
     /// `StoreCaches::sessions` and `StoreCaches::routes`.
     sessions_staged: i64,
     routes_staged: i64,
+    /// The references released, whose counts are not written yet. Not a
+    /// column: `write_meta` writes them in the rows of their payloads.
+    released: released::Released,
 }
 
 impl Meta {
@@ -1009,6 +1013,7 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
         expiring_staged: 0,
         sessions_staged: 0,
         routes_staged: 0,
+        released: released::Released::default(),
     })
 }
 
@@ -1084,6 +1089,7 @@ fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
 
 /// Writes what every commit may change.
 fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+    meta.released.write(conn)?;
     let accounts = &meta.accounts;
     let changed = conn
         .prepare_cached(
@@ -2006,45 +2012,24 @@ fn release_copies(
     copies: u64,
 ) -> Result<(), Abort<AdminRefused>> {
     let broken = Abort::Refused(AdminRefused::Inconsistent);
-    let (payload, qos, retain, has_expiry, own_bytes) = {
-        let mut statement = conn.prepare_cached(
-            "SELECT payload, qos, retain, expiry_interval IS NOT NULL, \
-             length(topic)+coalesce(length(properties),0) \
-             FROM publications WHERE id = ?1",
-        )?;
-        let mut rows = statement.query([publication])?;
-        let Some(row) = rows.next()? else {
-            return Err(broken);
-        };
-        let payload: [u8; 32] = reader::borrow_blob(row, 0, 32)?
-            .try_into()
-            .map_err(|_| Corrupt)?;
-        let qos: i64 = row.get(1)?;
-        let retain: i64 = row.get(2)?;
-        let has_expiry: bool = row.get(3)?;
-        let own_bytes: i64 = row.get(4)?;
-        (payload, qos, retain, has_expiry, own_bytes)
+    let Some(held) = meta.released.find(conn, publication)? else {
+        return Err(broken);
     };
-    let (refs, length) = {
-        let mut statement =
-            conn.prepare_cached("SELECT refs, length FROM payloads WHERE id = ?1")?;
-        let mut rows = statement.query([payload.as_slice()])?;
-        let Some(row) = rows.next()? else {
-            return Err(broken);
-        };
-        let refs = blob_u64(reader::borrow_blob(row, 0, 8)?)?;
-        let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
-        (refs, length)
+    let Some(refs) = held.refs.checked_sub(copies) else {
+        return Err(broken);
     };
-    let refs = refs
-        .checked_sub(copies)
-        .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
-    release_references(meta, length, References::new(copies), refs == 0)
-        .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
-    if refs == 0 {
+    release_references(meta, held.length, References::new(copies), refs == 0).ok_or(broken)?;
+    let message = held.message;
+    if refs > 0 {
+        meta.released.keep(conn, released::Held { refs, ..held })?;
+        if !message.retain {
+            return Ok(());
+        }
+    } else {
+        meta.released.forget(&held.payload);
         conn.prepare_cached("DELETE FROM payloads WHERE id = ?1")?
-            .execute([payload.as_slice()])?;
-        if qos != qos_code(Qos::ExactlyOnce) && retain == 0 {
+            .execute([held.payload.as_slice()])?;
+        if !message.exactly_once && !message.retain {
             let deleted = conn
                 .prepare_cached(
                     "DELETE FROM publications WHERE id = ?1 \
@@ -2052,14 +2037,8 @@ fn release_copies(
                 )?
                 .execute([publication])?;
             if deleted == 1 {
-                publication_left(meta, has_expiry, own_bytes)?;
+                publication_left(meta, message.expiring, message.own_bytes)?;
             }
-            return Ok(());
-        }
-    } else {
-        conn.prepare_cached("UPDATE payloads SET refs = ?2 WHERE id = ?1")?
-            .execute(params![payload.as_slice(), u64_blob(refs).as_slice()])?;
-        if retain == 0 {
             return Ok(());
         }
     }
@@ -3246,6 +3225,7 @@ impl SqliteStore {
             expiring_staged: 0,
             sessions_staged: 0,
             routes_staged: 0,
+            released: released::Released::default(),
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(schema::TABLES)?;
@@ -5412,6 +5392,9 @@ mod retained_cache_tests;
 
 #[cfg(test)]
 mod target_sessions_tests;
+
+#[cfg(test)]
+mod references_tests;
 
 #[cfg(test)]
 mod review_tests {

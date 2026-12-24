@@ -693,6 +693,7 @@ pub(super) fn release(
     publication: PublicationId,
     client: u64,
 ) -> Guard<()> {
+    meta.released.settle(conn)?;
     let row = conn
         .prepare_cached(
             "SELECT p.payload,y.refs,y.length,length(p.topic)+coalesce(length(p.properties),0) \
@@ -730,6 +731,7 @@ fn release_cached(
     payload: PayloadId,
     length: u64,
 ) -> Guard<()> {
+    meta.released.settle(conn)?;
     let payload_bytes = payload.to_be_bytes();
     let deleted = conn
         .prepare_cached("DELETE FROM payloads WHERE id=?1 AND refs=?2")?

@@ -445,6 +445,7 @@ pub(super) fn sweep(
     let mut room = MESSAGE_EXPIRY_SWEEP_DELIVERIES;
     for &id in ids.iter().take(limit) {
         result.next = Some(ExpiryCursor::AfterPublication(id));
+        meta.released.settle(conn)?;
         let message = message(conn, id)?;
         // The copies of a message that has not expired are not read.
         if (message.expiry).is_none_or(|expiry| expiry.state(now) != ExpiryState::Expired) {

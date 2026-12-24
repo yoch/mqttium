@@ -440,6 +440,7 @@ fn write_snapshot_file(
         expiring_staged: 0,
         sessions_staged: 0,
         routes_staged: 0,
+        released: crate::released::Released::default(),
     };
     create_meta(&tx, &meta).map_err(fault_to_open)?;
 
