@@ -39,9 +39,9 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
-/// The limits every store of this broker holds, written out: they are part
+/// The limits of the first stores of this broker, written out: they are part
 /// of the store and compared when it is opened, so a build that lowered one
-/// could refuse the stores made before it.
+/// could refuse the stores made before it. The exchange slots are more now.
 const STORED: Limits = Limits {
     // Messages may take seven eighths of it: what `EVERY_PAYLOAD_BYTE` holds.
     budget: Budget::of(256 * (1_048_576 + TOPIC.len() as u64 + 1_024) / 7 * 8 + 8),
@@ -505,6 +505,15 @@ fn a_log_with_every_payload_byte_starts_again() {
 }
 
 #[test]
-fn the_limits_written_in_a_store_do_not_change() {
-    assert_eq!(mqttiumd::writer::limits(STORED.budget.stored), STORED);
+fn no_limit_written_in_a_store_is_lower_now() {
+    let now = mqttiumd::writer::limits(STORED.budget.stored);
+    let exchange_slots = STORED.exchange_slots;
+    assert!(now.exchange_slots.get() >= exchange_slots.get());
+    assert_eq!(
+        Limits {
+            exchange_slots,
+            ..now
+        },
+        STORED
+    );
 }

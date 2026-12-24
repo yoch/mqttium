@@ -143,6 +143,11 @@ fn text(value: &str) -> Vec<u8> {
     out
 }
 
+/// An empty list of properties, which MQTT 3.1.1 does not have.
+fn no_properties(version: u8) -> Vec<u8> {
+    vec![0; usize::from(version == 5)]
+}
+
 struct Client(TcpStream);
 
 impl Client {
@@ -161,14 +166,19 @@ impl Client {
     }
 
     fn opened(stream: TcpStream, id: &str) -> Self {
+        Self::opened_as(4, stream, id)
+    }
+
+    fn opened_as(version: u8, stream: TcpStream, id: &str) -> Self {
         stream.set_nodelay(true).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let mut client = Self(stream);
-        let connect = [b"\0\x04MQTT\x04\x02\0\0".to_vec(), text(id)].concat();
+        let head = [&b"\0\x04MQTT"[..], &[version, 2, 0, 0]].concat();
+        let connect = [head, no_properties(version), text(id)].concat();
         client.send(0x10, &connect);
-        assert_eq!(client.expect(0x20), [0, 0]);
+        assert_eq!(client.expect(0x20)[..2], [0, 0]);
         client
     }
 
@@ -463,6 +473,93 @@ fn nine_behind_a_long_one(run: (&str, &str), ends: bool) {
     }
     for _ in 0..9 {
         assert!(reader.expect(0x30).ends_with(b"m"), "{run:?}");
+    }
+}
+
+/// The former connection of a device takes nothing any longer, as when its
+/// link is cut. In MQTT 5 it is owed a DISCONNECT, and two seconds for it. The
+/// device that comes back has its CONNACK at once: they have passed.
+#[test]
+fn a_device_that_comes_back_does_not_wait_for_its_blocked_connection() {
+    for run in QOS0_RUNS {
+        let broker = Broker::start(run);
+        // With this buffer and the segments of loopback, the system takes a
+        // last few bytes once it has said that it takes no more.
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        socket.set_recv_buffer_size(4 << 10).unwrap();
+        socket.connect(&broker.addr.into()).unwrap();
+        let mut former = Client::opened_as(5, socket.into(), "device");
+        let filter = [b"\0\x01\0".to_vec(), text("long"), vec![0]].concat();
+        former.send(0x82, &filter);
+        former.expect(0x90);
+        let mut source = Client::connect(&broker, "source");
+        for _ in 0..4 {
+            source.publish_qos0("long", &vec![b's'; LONG]);
+        }
+        former.0.read_exact(&mut [0]).unwrap();
+        // The attempt a second after the output stopped, then the two.
+        std::thread::sleep(Duration::from_millis(3_500));
+        let asked = Instant::now();
+        Client::connect(&broker, "device");
+        let waited = asked.elapsed();
+        assert!(waited < Duration::from_secs(1), "{run:?}: {waited:?}");
+    }
+}
+
+/// Clients publish at QoS 1 and read nothing: each has the answers of eight
+/// messages of 1 MiB behind a long one. Those messages are in the store, and
+/// are together the most that the messages being accepted ever take. The
+/// publications of another client are answered all the same. (A debug build
+/// needs half a minute to write as much in the log: it is not played here.)
+#[test]
+fn publishers_that_read_nothing_do_not_hold_back_the_others() {
+    for run in [("durable", "0"), ("durable", "2"), ("volatile", "0")] {
+        let broker = Broker::start_with(run, "96M", 5);
+        let mut silent: Vec<_> = (0..6)
+            .map(|index| Client::narrow(&broker, &format!("silent-{index}")))
+            .collect();
+        for client in &mut silent {
+            client.subscribe_at("long", 0);
+        }
+        let mut witness = Client::connect(&broker, "witness");
+        witness.subscribe("in");
+        let long = vec![b's'; LONG];
+        let mut source = Client::connect(&broker, "source");
+        source.publish_qos0("long", &long);
+        for client in &mut silent {
+            client.0.read_exact(&mut [0]).unwrap();
+        }
+        for id in 1u16..=8 {
+            for client in &mut silent {
+                let body = [&text("in")[..], &id.to_be_bytes(), &long].concat();
+                client.send(0x32, &body);
+            }
+        }
+        for _ in 0..8 * silent.len() {
+            assert!(witness.next_message("in") == long, "{run:?}");
+        }
+        let mut reader = Client::connect(&broker, "reader");
+        reader.subscribe("fast");
+        for version in [4, 5] {
+            let stream = TcpStream::connect(broker.addr).unwrap();
+            let mut publisher = Client::opened_as(version, stream, "publisher");
+            for qos in [1, 2] {
+                let id = vec![0, qos];
+                let none = no_properties(version);
+                let body = [text("fast"), id.clone(), none, vec![version]].concat();
+                publisher.send(0x30 | qos << 1, &body);
+                let answer = publisher
+                    .read()
+                    .unwrap_or_else(|error| panic!("{run:?}, MQTT {version}, QoS {qos}: {error}"));
+                assert_eq!(answer, (0x30 + 0x10 * qos, id.clone()), "{run:?}");
+                if qos == 2 {
+                    publisher.send(0x62, &id);
+                    assert_eq!(publisher.expect(0x70), id, "{run:?}");
+                }
+                assert_eq!(reader.next_message("fast"), [version], "{run:?}");
+            }
+        }
+        assert_eq!(broker.closed("input_capacity"), 0, "{run:?}");
     }
 }
 

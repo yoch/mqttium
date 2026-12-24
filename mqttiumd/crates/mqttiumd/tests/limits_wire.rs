@@ -113,6 +113,15 @@ impl Broker {
         Self::run(self.dir.clone(), self.extra.clone(), run)
     }
 
+    /// The broker stopped (SIGTERM), which keeps the volatile store too, then
+    /// started again on the same store.
+    fn stop_and_start(mut self) -> Self {
+        let child = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        nix::sys::signal::kill(child, nix::sys::signal::Signal::SIGTERM).unwrap();
+        assert!(self.child.wait().unwrap().success(), "a clean stop");
+        self.restart()
+    }
+
     fn run(dir: PathBuf, extra: Vec<String>, run: u64) -> Self {
         let events = dir.join(format!("events-{run}.jsonl"));
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
@@ -1023,6 +1032,75 @@ fn a_store_as_full_as_its_limit_is_delivered() {
             assert_eq!(away.next_message().payload, expected);
         }
     }
+}
+
+/// The messages that clients never acknowledge take nothing from the others.
+/// Sixteen clients allowed, whose QoS 2 publications may take 128 exchanges,
+/// and as many messages sent and not acknowledged: the other clients still
+/// receive and publish at QoS 1 and 2, then too when the silent ones left with
+/// their sessions kept, and after a start.
+#[test]
+fn messages_never_acknowledged_take_nothing_from_the_others() {
+    const SILENT: usize = 8;
+    const EACH: usize = 16;
+    for extra in [
+        &["--storage-mode", "durable"][..],
+        &["--storage-mode", "durable", "--delivery-shards", "2"],
+        &["--storage-mode", "log"],
+        &["--storage-mode", "volatile", "--snapshot-interval", "3600"],
+    ] {
+        eprintln!("{extra:?}");
+        let broker = Broker::configured("global_max_clients 16\n", extra);
+        let (mut source, _) = Client::session(broker.addr, "source", true, 0);
+        let silent: Vec<_> = (0..SILENT)
+            .map(|index| {
+                let name = format!("silent-{index}");
+                let (mut client, _) = Client::session(broker.addr, &name, true, KEEP);
+                assert_eq!(client.subscribe(1, &[(name.as_str(), 1)]), [1]);
+                let held = source.publish1_many(&name, false, None, &payloads("held", EACH));
+                assert!(held.iter().all(|&reason| reason == 0), "{held:02x?}");
+                for _ in 0..EACH {
+                    client.expect(0x30);
+                }
+                client
+            })
+            .collect();
+        others_are_served(broker.addr);
+        silent.into_iter().for_each(Client::disconnect);
+        others_are_served(broker.addr);
+        source.disconnect();
+        let broker = broker.stop_and_start();
+        others_are_served(broker.addr);
+        let (mut back, present) = Client::session(broker.addr, "silent-0", false, KEEP);
+        assert!(present);
+        for index in 0..EACH {
+            let expected = format!("held:{index}").into_bytes();
+            assert_eq!(back.next_message().payload, expected);
+        }
+    }
+}
+
+/// A client receives at QoS 1 and 2 what another publishes at each.
+fn others_are_served(addr: SocketAddr) {
+    let (mut target, _) = Client::session(addr, "target", true, 0);
+    assert_eq!(target.subscribe(1, &[("one", 1), ("two", 2)]), [1, 2]);
+    let (mut publisher, _) = Client::session(addr, "publisher", true, 0);
+    assert_eq!(publisher.publish1("one", false, 1, None, b"at 1"), 0);
+    assert_eq!(target.next_message().payload, b"at 1");
+    publisher.send(&publish("two", 2, false, 2, None, b"at 2"));
+    assert_eq!(accepted(ack_reason(&publisher.expect(0x50))), 0);
+    publisher.send(&packet(0x62, &2u16.to_be_bytes()));
+    publisher.expect(0x70);
+    let (first, body) = target.read();
+    let received = message(first, &body);
+    assert_eq!((received.qos, &received.payload[..]), (2, &b"at 2"[..]));
+    target.send(&packet(0x50, &received.id.to_be_bytes()));
+    let released = target.expect(0x60);
+    assert_eq!(&released[..2], &received.id.to_be_bytes());
+    target.send(&packet(0x70, &received.id.to_be_bytes()));
+    target.ping();
+    target.disconnect();
+    publisher.disconnect();
 }
 
 /// `mqttiumd_max_retained_messages` 2: a third topic is refused, a held one
@@ -2806,6 +2884,15 @@ mod tls {
         ]
     }
 
+    /// A broker of these credentials whose configuration file has `lines`.
+    pub fn broker(pki: &Pki, lines: &str) -> Broker {
+        let file = pki.dir.join("mosquitto.conf");
+        std::fs::write(&file, format!("allow_anonymous false\n{lines}")).unwrap();
+        let mut args = args(pki);
+        args.extend(["-c".to_owned(), file.to_str().unwrap().to_owned()]);
+        Broker::start(&args.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
     pub struct TlsClient {
         stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     }
@@ -2835,6 +2922,37 @@ mod tls {
         pub fn send(&mut self, bytes: &[u8]) {
             self.stream.write_all(bytes).unwrap();
             self.stream.flush().unwrap();
+        }
+
+        /// The records of `bytes`, which `send_sealed` sends in any pieces.
+        pub fn seal(&mut self, bytes: &[u8]) -> Vec<u8> {
+            self.stream.conn.writer().write_all(bytes).unwrap();
+            let mut records = Vec::new();
+            while self.stream.conn.wants_write() {
+                self.stream.conn.write_tls(&mut records).unwrap();
+            }
+            records
+        }
+
+        pub fn send_sealed(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            self.stream.sock.write_all(bytes)
+        }
+
+        /// Whether the broker ends the connection within `time`.
+        pub fn ends_within(&mut self, time: Duration) -> bool {
+            self.stream.sock.set_read_timeout(Some(time)).unwrap();
+            loop {
+                match self.stream.read(&mut [0u8; 64]) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(error) => {
+                        return !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        );
+                    }
+                }
+            }
         }
 
         pub fn read(&mut self) -> Option<(u8, Vec<u8>)> {
@@ -3261,5 +3379,126 @@ fn the_tls_connection_limit() {
     drop(held);
     drop(replacement);
     drop(broker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three TLS clients take nothing of what they are sent, and the message of
+/// another needs the room of two of them. One sends a long record meanwhile,
+/// 4 KiB per second: it is not silent, and stays. The two that are closed send
+/// nothing, and 200 bytes of their record per second.
+#[test]
+fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
+    const TOPIC: &str = "atelier/capteur-1/command";
+    const PAUSE: Duration = Duration::from_millis(250);
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-limits-pki-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids = ["silent", "little", "sender", "other", "source"].map(str::to_owned);
+    let pki = tls::pki(&dir, &ids);
+    // 2 MiB for the stored messages: three of `all`, or one and that of `other`.
+    let broker = tls::broker(&pki, "mqttiumd_transit_messages_limit 6M\n");
+    let open = |id: &str, expiry: u32| {
+        let tcp = TcpStream::connect(broker.addr).unwrap();
+        // Small, so that the sockets hold less than what is sent.
+        let socket = socket2::SockRef::from(&tcp);
+        socket.set_recv_buffer_size(65_536).unwrap();
+        let mut client = tls::TlsClient::open_on(tcp, &pki.config).unwrap();
+        client.send(&connect(id, expiry == 0, expiry, None));
+        assert_eq!(client.read().expect("CONNACK").0, 0x20);
+        client
+    };
+    let subscribed = |id: &str, expiry: u32, topic: &str| {
+        let mut client = open(id, expiry);
+        client.send(&subscribe(1, &[(&format!("{TOPIC}/{topic}"), 1)]));
+        assert_eq!(client.read().expect("SUBACK").0, 0x90);
+        client
+    };
+    subscribed("other", 3_600, "other").disconnect();
+    let silent = subscribed("silent", 0, "all");
+    let mut little = subscribed("little", 0, "all");
+    let mut sender = subscribed("sender", 0, "all");
+    let mut source = open("source", 0);
+    for id in 1..=13 {
+        let (topic, length) = if id == 13 {
+            ("other", 1_000_000)
+        } else {
+            ("all", 620_000)
+        };
+        let topic = format!("{TOPIC}/{topic}");
+        source.send(&publish(&topic, 1, false, id, None, &vec![b'x'; length]));
+        assert_eq!(source.read().expect("PUBACK").0, 0x40);
+    }
+
+    let message = publish("atelier/capteur-1/etat", 1, false, 1, None, &[b'x'; 20_000]);
+    let (sent, few) = (sender.seal(&message), little.seal(&message));
+    let (first, rest) = sent.split_at(16 * 1024 + 22);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            std::thread::sleep(PAUSE);
+            let first = open("other", 3_600).read().expect("its message");
+            assert_eq!(first.0, 0x32);
+        });
+        // Four seconds for a record; the silent have two.
+        for (part, few) in first.chunks(first.len().div_ceil(16)).zip(few.chunks(50)) {
+            sender.send_sealed(part).expect("closed while it sends");
+            // This one is closed on the way.
+            let _ = little.send_sealed(few);
+            std::thread::sleep(PAUSE);
+        }
+        other.join().unwrap();
+    });
+    sender.send_sealed(rest).expect("closed while it sends");
+    while sender.read().expect("closed while it sends").0 != 0x40 {}
+    let closed = broker.events().into_iter().filter(|event| {
+        kind(event) == "connection_closed" && detail(event, "code") == "write_room_needed"
+    });
+    assert_eq!(closed.count(), 2, "the two silent clients");
+    drop((silent, little, sender, source, broker));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A TLS record that a client begins has the time of a packet, here with a
+/// Keep Alive of 0. Each of its bytes starts that time again, as without TLS,
+/// so a message of several records passes on a slow link; a record whose bytes
+/// stop ends the connection.
+#[test]
+fn a_tls_record_begun_has_the_time_of_a_packet() {
+    const PAUSE: Duration = Duration::from_millis(500);
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-limits-pki-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pki = tls::pki(&dir, &["capteur-1".to_owned()]);
+    let broker = tls::broker(&pki, "mqttiumd_partial_packet_timeout 2\n");
+    let mut client = tls::TlsClient::open(broker.addr, &pki).unwrap();
+    assert_eq!(client.connect("capteur-1"), 0);
+    // Two records: the second one takes twice the time of a silent packet.
+    let message = publish("atelier/capteur-1/etat", 1, false, 1, None, &[b'x'; 20_000]);
+    let records = client.seal(&message);
+    let (first, second) = records.split_at(16 * 1024 + 22);
+    client.send_sealed(first).unwrap();
+    for piece in second.chunks(second.len().div_ceil(8)) {
+        std::thread::sleep(PAUSE);
+        client.send_sealed(piece).expect("closed while it sends");
+    }
+    assert_eq!(client.read().expect("PUBACK").0, 0x40);
+    let record = client.seal(&PINGREQ);
+    let begun = Instant::now();
+    client.send_sealed(&record[..record.len() - 1]).unwrap();
+    assert!(
+        client.ends_within(Duration::from_secs(8)),
+        "a record that a client never finishes keeps its connection"
+    );
+    assert!(begun.elapsed() > Duration::from_millis(1_900));
+    let closed = broker.wait_event("the closing", Duration::from_secs(5), |event| {
+        kind(event) == "connection_closed"
+    });
+    assert_eq!(detail(&closed, "code"), "partial_packet_timeout");
+    drop((client, broker));
     let _ = std::fs::remove_dir_all(&dir);
 }

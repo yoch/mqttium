@@ -533,6 +533,7 @@ impl Owner {
             rescan_needed: true,
             caught_up: false,
             dirty_during_load: false,
+            unread: super::connections::NOT_UNREAD,
             leased: false,
             attached: true,
         };

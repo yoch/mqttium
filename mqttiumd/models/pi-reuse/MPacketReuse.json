@@ -22,7 +22,8 @@
         "ActiveFrameGuard",
         "FreshFrameDupZero",
         "RecoveredFrameDup",
-        "NoWrongWritten"
+        "NoWrongWritten",
+        "NoUnsentTarget"
       ]
     },
     {
@@ -40,7 +41,8 @@
         "ActiveFrameGuard",
         "FreshFrameDupZero",
         "RecoveredFrameDup",
-        "NoWrongWritten"
+        "NoWrongWritten",
+        "NoUnsentTarget"
       ]
     },
     {
@@ -92,6 +94,21 @@
       "config": "MPacketReuse-mut-old-callback.cfg",
       "expect": "violation",
       "invariant": "NoWrongWritten"
+    },
+    {
+      "config": "MPacketReuse-mut-boxed-frame.cfg",
+      "expect": "violation",
+      "invariant": "NoUnsentTarget"
+    },
+    {
+      "config": "MPacketReuse-mut-given-up-frame.cfg",
+      "expect": "violation",
+      "invariant": "NoUnsentTarget"
+    },
+    {
+      "config": "MPacketReuse-mut-former-frame.cfg",
+      "expect": "violation",
+      "invariant": "NoUnsentTarget"
     }
   ]
 }

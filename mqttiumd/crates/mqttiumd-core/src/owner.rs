@@ -148,11 +148,10 @@ pub struct OwnerConfig {
     pub session_qos2_exchanges: NonZeroU32,
     /// The account charged for the exchanges this owner holds.
     pub account: AccountId,
-    /// What the publications that this owner is admitting or acknowledging
-    /// may count: each its payload, its topic and its properties, until its
-    /// QoS 1 acknowledgement ends its exchange or until it awaits its PUBREL,
-    /// which holds an exchange and no byte. What a command costs in the store
-    /// is its payload (`Costs::payload_bytes`).
+    /// What the publications that this owner is admitting may count: each its
+    /// payload, its topic and its properties, until the store has answered.
+    /// The exchange then holds its place and no byte. What a command costs in
+    /// the store is its payload (`Costs::payload_bytes`).
     pub payload_bytes: PayloadBytes,
     /// What the messages on their way to the receivers may count: those
     /// published at QoS 0, each its payload once and a part for each of its
@@ -551,6 +550,8 @@ struct InFlight {
 /// The token of an operation for which no deadline is armed. Deadline
 /// counters start at 1 and only grow, so no armed deadline has it.
 const NO_DEADLINE: DeadlineToken = DeadlineToken::new(0);
+/// How many sessions `Owner::reads_may_wait` looks at.
+const UNREAD_LOOK: usize = 16;
 
 impl InFlight {
     /// The deadline armed for its result, if one is.
@@ -2948,6 +2949,18 @@ impl Owner {
         self.page_reads_wait = wait;
     }
 
+    /// Whether a session may wait for the room of messages that are written: it
+    /// has something to read, and between two steps no read in flight, though
+    /// its window is not full. A report that a message was written may be left
+    /// unread otherwise, until the adapter has another reason to look. Past
+    /// `UNREAD_LOOK` such sessions, one of them is said to wait.
+    #[must_use]
+    pub fn reads_may_wait(&self) -> bool {
+        let mut unread = self.pubsub.connections.unread();
+        unread.len() > UNREAD_LOOK
+            || unread.any(|c| self.pubsub.active(c.generation) < usize::from(c.receive_maximum))
+    }
+
     /// Whether the last step handed its input back because the read of
     /// stored work it selected was not admitted
     /// (`Self::set_page_reads_admitted`), or found no room for its page
@@ -4651,8 +4664,7 @@ impl Owner {
         }
         let fenced = self.receipts.enabled
             && self.receipts.control_available()
-            && (!self.release_retry_slots.is_empty()
-                || self.pubsub.has_control_work(self.message_now));
+            && (!self.release_retry_slots.is_empty() || self.has_control_work());
         if !fenced && self.release_requested_slots.is_empty() {
             return Ok(None);
         }
@@ -5224,16 +5236,20 @@ impl Owner {
         operation: OperationId,
         reply: &StoreReply,
     ) -> Result<Change, Stop> {
-        let known: Option<&Finished> = match self.finished_by_op.as_ref() {
+        let mut known: Option<&Finished> = match self.finished_by_op.as_ref() {
             Some(index) => index.get(&operation).map(|(item, _)| item),
             None => self
                 .finished
                 .iter()
                 .filter(|item| item.operation == operation)
                 .last(),
+        };
+        let of_a_delivery;
+        if known.is_none() {
+            of_a_delivery = self.pubsub.known(operation);
+            known = of_a_delivery.as_ref();
         }
-        .or_else(|| self.pubsub.known(operation))
-        .or_else(|| {
+        let known = known.or_else(|| {
             self.slots
                 .values()
                 .filter_map(|slot| slot.admission.as_ref())
@@ -5795,7 +5811,7 @@ impl Owner {
                 self.apply_pubsub(change, input_ref)?;
                 self.queue_input_applied(input_ref);
                 // What the store released may let a refused Will in
-                // (record 0071); with no Will waiting, one flag is read.
+                // (record 0071); with no such Will, two fields are read.
                 if self.will_waits_for_stored() && Self::returns_stored(input_ref) {
                     self.will_stored_released();
                 }
@@ -6027,6 +6043,7 @@ impl Owner {
                     return Err(STALE);
                 }
                 self.store_returned(slot, &admission);
+                self.return_payload(slot)?;
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
                 held.admission = Some(admission);
@@ -6055,6 +6072,7 @@ impl Owner {
                 }
                 if let Some(admission) = &admission {
                     self.store_returned(slot, admission);
+                    self.return_payload(slot)?;
                 }
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
@@ -6235,23 +6253,26 @@ impl Owner {
         Ok(())
     }
 
-    /// The exchange at `index` now awaits the PUBREL of its client. Its
-    /// publication is committed and no longer in this process: the lease
-    /// keeps the exchange and returns the bytes of the payload, as the
-    /// lease of an exchange recovered from the store holds none (record
-    /// 0061).
+    /// The exchange at `index` now awaits the PUBREL of its client.
     fn await_pubrel(&mut self, index: usize) -> Result<(), CoreFault> {
-        let lease = self.slots[index].lease;
-        let kept = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
-        let lease = self
-            .leases
-            .lighten(lease, kept)
-            .ok_or(CoreFault::StalePlan)?;
+        self.return_payload(index)?;
         self.unindex_slot_state(index);
-        let held = &mut self.slots[index];
-        held.lease = lease;
-        held.state = SlotState::AwaitPubrel;
+        self.slots[index].state = SlotState::AwaitPubrel;
         self.index_slot_state(index);
+        Ok(())
+    }
+
+    /// The store answered the publication of the exchange at `index`, which is
+    /// no longer in this process. The lease keeps the exchange and returns all
+    /// its bytes, as the lease of an exchange recovered from the store
+    /// holds none (record 0061): the answer may wait for a client that reads
+    /// nothing, and the publications of the others need the room meanwhile.
+    fn return_payload(&mut self, index: usize) -> Result<(), CoreFault> {
+        let kept = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
+        let held = &mut self.slots[index];
+        held.lease = (self.leases)
+            .lighten(held.lease, kept)
+            .ok_or(CoreFault::StalePlan)?;
         Ok(())
     }
 

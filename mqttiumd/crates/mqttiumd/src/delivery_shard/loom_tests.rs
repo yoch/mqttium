@@ -512,3 +512,45 @@ fn loom_inline_lease_completed_conservation() {
 fn loom_inline_lease_completed_clear_mutant_fails() {
     completed_conservation(true);
 }
+
+/// Harness 4a (`CurrentAccess`): the rules set before a message are known to
+/// the shard that has taken it.
+///
+/// Bounds: 2 threads (coordinator + shard), one replacement of the rules,
+/// one message, for which a flag stands. The coordinator sets the rules,
+/// then sends the message. The shard takes the message, then looks at the
+/// rules (`DeliveryShardWorker::take_access`). With `looks_first`, it looks
+/// before it takes the message.
+fn rules_before_a_message(looks_first: bool) {
+    let rules = || std::sync::Arc::new(mqttiumd_contract::access::AllowAll);
+    model(move || {
+        let access = SyncArc::new(CurrentAccess::new(rules(), 0));
+        let lane = SyncArc::new(SyncAtomicBool::new(false));
+        let (set, sent) = (SyncArc::clone(&access), SyncArc::clone(&lane));
+        let coordinator = loom::thread::spawn(move || {
+            set.set(rules(), 1);
+            sent.store(true, SyncOrdering::Release);
+        });
+        let early = looks_first.then(|| access.other_than(0));
+        let taken = lane.load(SyncOrdering::Acquire);
+        let found = early.unwrap_or_else(|| access.other_than(0));
+        if taken {
+            let revision = found.map(|(_, revision)| revision);
+            assert_eq!(revision, Some(1), "the rules before the message are missed");
+        }
+        coordinator.join().unwrap();
+    });
+}
+
+#[test]
+fn loom_access_rules_before_a_message_are_known() {
+    rules_before_a_message(false);
+}
+
+/// Harness 4b (mutant of 4a): the shard looks at the rules, then takes the
+/// message.
+#[test]
+#[should_panic(expected = "the rules before the message are missed")]
+fn loom_access_rules_looked_at_first_mutant_fails() {
+    rules_before_a_message(true);
+}

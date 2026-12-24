@@ -3260,7 +3260,7 @@ pub(super) fn runtime_on_boot<'a>(
     owner.set_message_size_limit(limits.settings.message_size_limit);
     owner.set_queue_limit(limits.settings.max_queued_messages);
     owner.set_retained_in_flight(
-        super::retained_in_flight(limits.in_flight),
+        super::retained_in_flight(limits.in_flight, boot.storage_mode),
         accepting_retained,
     );
     // The direct writer applies a business Persist when the sink accepts it
@@ -3368,6 +3368,7 @@ pub(super) fn runtime_on_boot<'a>(
         peers: PeerTable::new(sessions),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
+        room_wanted: true,
         arriving: Arc::new(net::Arriving::new(limits.settings.arriving_bytes)),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(sessions),
@@ -3528,7 +3529,6 @@ pub(super) fn runtime_on_boot<'a>(
             (epoch, LogicalOwnerId::new(0)),
             capacities.delivery_rows(),
         ),
-        outgoing_bindings: SegmentedMap::with_limit(capacities.delivery_rows()),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,

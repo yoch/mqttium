@@ -46,8 +46,8 @@ metadata reserves its original PI and causal claim identity before loading
 the payload. Availability waits for all modeled claims to be reserved. The
 existing claim is conservatively eligible for DUP=1 on its next generation;
 a fresh occurrence starts with DUP=0 even when it reuses the same PI. `Takeover`
-discards the connection's emission map while keeping durable responsibilities
-and reservations. This is a reconstruction/takeover abstraction, not a SIGKILL
+starts an empty output and keeps durable responsibilities, reservations and
+the frame that each row last emitted, which names the former connection. This is a reconstruction/takeover abstraction, not a SIGKILL
 or SQLite transaction-cut model.
 
 ## Authoritative ACK association
@@ -59,12 +59,19 @@ delivery, claim-operation and frame-effect identities, or copies `NoTarget`.
 `ProcessAck` uses that copy with its original generation and PI. It never
 looks up a replacement occupant for an old associated observation.
 
-`AcceptPublish` collapses production of a PUBLISH effect and its successful
-adapter acceptance. A refused transfer has no model transition: the existing
-bounded Outbox retains its effect and no emission mapping is registered. This
-model checks accepted effects, not the Outbox's separate reservation protocol.
-`AcceptPublish` installs the bounded accepted-emission mapping atomically before
-`WirePublish` can expose the frame to the peer. Consequently an ACK can be
+There is no separate table of the accepted emissions: `AckTarget` computes the
+target from what the owner already holds. The row that holds the PI gives it
+when it waits for an ACK, its last frame was emitted for the live connection,
+that frame has left the owner's box, and the connection did not give it up.
+`EmitPublish` puts the frame in the box. `AcceptPublish` takes it out when the
+output accepts it, and only then can `WirePublish` expose it to the peer. A
+refused transfer has no transition: the frame stays in the box. The box offers
+its frames in the order of their effects, which the model assumes and the
+runtime checks when it looks for a frame. After `CloseConnection` nothing more
+is accepted: `GiveUp` takes a frame out of the box without sending it, and
+`unsentFrom` keeps the first one, so that no frame from there on is a target.
+The model assumes that a closing connection never accepts a frame again.
+Consequently an ACK can be
 associated and processed before `CurrentWrittenCallback`. A local write result
 is not evidence of peer receipt and cannot finish a durable responsibility.
 The `reach-ack-before-written` witness requires the PUBLISH to have been exposed
@@ -75,7 +82,7 @@ Finish reply and one saved frame callback are enough for the bounded adverse
 orderings. The saved copies model a test retaining existing authentic messages;
 they are not a proposed production history table. Replaying a saved input does
 not pass through `DequeueAck` again and cannot change its copied target. A
-`NoTarget` input stays without authority after a later emission becomes mapped.
+`NoTarget` input stays without authority after a later frame becomes a target.
 
 The guarantee deliberately starts at `DequeueAck`. Raw bytes still upstream in
 the reader channel or socket do not yet have a causal association. MQTT PUBACK
@@ -115,7 +122,8 @@ separate system tests.
 | `ReleasedOnlyAfterKnownFinish`, `CreditsExact` | The allocator cannot expose a retained claim's PI and terminal credit is returned exactly once. |
 | `RecoveredClaimsReserved` | A ready owner has reserved the stored claim's original PI before loading its payload. |
 | `NoWrongFinish`, `NoWrongWritten` | A copied ACK or callback cannot affect a different causal occurrence. |
-| `EmissionRegistered`, `ActiveFrameGuard` | Socket-eligible output has its accepted target and a known claim phase. |
+| `EmissionRegistered`, `ActiveFrameGuard` | An accepted frame of the live connection is the target of its PI as long as its row waits for the ACK, and has a known claim phase. |
+| `NoUnsentTarget` | An ACK never gets as target a frame that the live connection did not accept. |
 | `FreshFrameDupZero`, `RecoveredFrameDup` | A fresh first-generation occurrence starts DUP=0; the modeled recovered exchange resumes with DUP=1. |
 
 ## Expected outcomes
@@ -127,15 +135,18 @@ separate system tests.
 | `reach-reuse` | Violate `NoReuseWitness`: a new causal occurrence emits DUP=0 with the known-finished occurrence's PI and different claim/frame identities. This is non-vacuity. |
 | `reach-ack-before-written` | Violate `NoAckBeforeWrittenWitness`: a legitimately observed PUBLISH is acknowledged before the local write callback. |
 | `reach-stale-copy` | Violate `NoStaleCopyWitness`: an old immutable observation copy is ignored after a new occurrence reuses its PI. |
-| `reach-none` | Violate `NoNoneWitness`: an observation frozen without a target stays ignored after a mapping appears. |
+| `reach-none` | Violate `NoNoneWitness`: an observation frozen without a target stays ignored after a target appears. |
 | `reach-recovery-before-payload` | Violate `NoRecoveryBeforePayloadWitness`: readiness includes the recovered PI reservation while its payload is still unloaded. |
 | `mut-early-free` | Violate `ReleasedOnlyAfterKnownFinish`: the allocator considers a FinishPending PI free before the owner applies its terminal result. |
 | `mut-occupied` | Violate `UniqueLivePacket`: ignore an occupied PI held by another pending/unknown claim. |
 | `mut-rebind-copy` | Violate `NoWrongFinish`: rebind an old associated observation to the new occurrence at processing time. |
-| `mut-rebind-none` | Violate `NoWrongFinish`: promote a targetless observation after a new mapping appears. This is the same Rebind mutation with a different boundary case. |
+| `mut-rebind-none` | Violate `NoWrongFinish`: promote a targetless observation after a new target appears. This is the same Rebind mutation with a different boundary case. |
 | `mut-old-callback` | Violate `NoWrongWritten`: ignore a Written callback's old effect identity and update a newer frame. |
+| `mut-boxed-frame` | Violate `NoUnsentTarget`: a frame that waits in the box is a target. |
+| `mut-given-up-frame` | Violate `NoUnsentTarget`: a frame given up on a closing connection is a target. |
+| `mut-former-frame` | Violate `NoUnsentTarget`: a row's frame for the former connection is a target on the new one. |
 
-The last five configurations represent four mutation classes. They must reach
+The last eight configurations represent seven mutation classes. They must reach
 their named invariants; a syntax error, timeout or another failure is not a
 detection. Concrete successfully compiled code mutations are independent
 evidence and are not inferred from these finite specification mutations.
@@ -173,7 +184,7 @@ The owner predicates and named core tests are in
 allocator itself is in
 [`owner/deliveries.rs`](../../crates/mqttiumd-core/src/owner/deliveries.rs).
 The TCP predicates are `Runtime::packet_at`,
-`Runtime::prune_outgoing_binding_key` and `Sink::try_submit`, for
+`Runtime::ack_target` and `Sink::try_submit`, for
 `Effect::EmitPublish`, in
 [`runtime.rs`](../../crates/mqttiumd/src/runtime.rs); reader-channel regression
 tests are in [`runtime_tests.rs`](../../crates/mqttiumd/src/runtime_tests.rs).
@@ -189,18 +200,21 @@ not by an unbounded complexity claim from this tiny domain.
 | `RecoverClaim` | Complete recovery inventories stored outgoing claims before payload loading. | `reach-recovery-before-payload`; `the_complete_small_domain_counts_unknown_finish_and_unloaded_recovered_claims`. |
 | `RecoveryComplete` | Readiness waits for complete metadata, not only loaded payload pages. | Recovery configurations; store test `recovery_reserves_unloaded_claim_and_failed_finish_cannot_free_its_pi`. |
 | `LoadPayload` | Bounded work read supplies data without granting another PI. | Recovery configurations; `the_complete_small_domain_counts_unknown_finish_and_unloaded_recovered_claims`. |
-| `AcceptPublish` | `Sink::try_submit` registers accepted target before the outgoing queue transfer, rolling back refusal. | `reach-ack-before-written`; `a_valid_puback_can_precede_the_local_write_callback_and_duplicates_do_not_finish_twice`. |
+| `EmitPublish` | `Owner::plan_delivery_emit` notes the frame in its row and the effect enters the owner's box. | `mut-boxed-frame`; `a_temporarily_full_output_retries_the_same_durable_publish_without_closing`. |
+| `AcceptPublish` | `Sink::try_submit` accepts the PUBLISH: it leaves the owner's box, which is what makes its delivery the target of an acknowledgement (`Owner::sent_ack_target`). A refused PUBLISH stays in the box. | `reach-ack-before-written`; `a_valid_puback_can_precede_the_local_write_callback_and_duplicates_do_not_finish_twice`. |
+| `CloseConnection` | The runtime decides to close: `Sink::try_submit` gives up every frame of that connection from then on. | `mut-given-up-frame`; `a_puback_names_no_publish_given_up_on_a_closing_connection`. |
+| `GiveUp` | `Sink::unsent` keeps the sequence of the first frame given up, which `Runtime::ack_target` compares with the frame of the target. | `mut-given-up-frame`; `a_puback_names_no_publish_given_up_on_a_closing_connection`. |
 | `WirePublish` | Peer-visible PUBLISH remains distinct from local Written notification. | ACK-before-Written witness; independent raw-wire product reception. |
 | `CurrentWrittenCallback` | Correlated local frame result does not finish the obligation or free its PI. | Safety configurations; `a_valid_puback_can_precede_the_local_write_callback_and_duplicates_do_not_finish_twice`. |
 | `OldWrittenCallback` | Local callback lookup must match the exact effect and connection generation. | `mut-old-callback`; `old_finish_results_and_frame_callbacks_cannot_change_a_reused_slot`. |
 | `QueueRawAck` | Raw reader-channel input has no causal claim identity yet. | Safety configurations; runtime test `a_no_target_puback_observed_before_the_first_claim_cannot_bind_to_it_later`. |
-| `DequeueAck` | `Runtime::packet_at` copies an accepted-emission `PubackTarget`/None before enqueueing owner input. | Rebind/None configurations; runtime test `a_no_target_puback_observed_before_the_first_claim_cannot_bind_to_it_later`. |
+| `DequeueAck` | `Runtime::packet_at` copies the `PubackTarget`/None of `Runtime::ack_target` before enqueueing owner input. | Rebind/None configurations; runtime test `a_no_target_puback_observed_before_the_first_claim_cannot_bind_to_it_later`. |
 | `ReplayObservedCopy` | Reinject an authentic associated observation unchanged. | `reach-stale-copy`, `mut-rebind-copy`; `an_observed_puback_target_cannot_be_rebound_after_identifier_reuse`. |
 | `ProcessAck` | `Owner::plan_observed_puback` validates copied delivery/claim/frame/generation. | Both Rebind configurations; `an_immutable_target_requires_every_causal_identity_and_the_current_connection`, `an_observed_puback_without_a_target_cannot_acquire_a_future_claim`. |
 | `FinishCommit` | Guarded durable Finish can precede terminal-result knowledge. | `a_finish_committed_but_not_known_and_its_resolution_keep_the_identifier_reserved`. |
 | `FinishKnown` | Only application of the correlated known terminal result removes the live slot. | `reach-reuse`, `mut-early-free`; `a_finish_committed_but_not_known_and_its_resolution_keep_the_identifier_reserved`. |
 | `OldFinishCallback` | An already-applied old command result cannot return credit for a newer occupant. | Both safety configurations; `old_finish_results_and_frame_callbacks_cannot_change_a_reused_slot`. |
-| `Takeover` | New generation invalidates emission associations while durable claims retain their PIs. | Recovery safety; `takeover_keeps_claim_and_number_but_replaces_the_connection_and_emission_target`. |
+| `Takeover` | The frame of a row names its connection, so the frames of the former one are no target, while durable claims retain their PIs. | Recovery safety, `mut-former-frame`; `takeover_keeps_claim_and_number_but_replaces_the_connection_and_emission_target`. |
 | `Idle` | No scheduling fairness is assumed. | Every configuration; finite product liveness/pressure reception remains separate. |
 
 The mutation classes correspond to `MUTANT_EARLY_PI_RELEASE`,

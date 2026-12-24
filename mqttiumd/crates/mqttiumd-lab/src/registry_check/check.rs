@@ -211,8 +211,8 @@ fn admission_limits(shadow: &Shadow, profile: &Profile, big: bool) -> &'static s
         });
         return if owed { "permanent" } else { "temporary" };
     }
-    // A lease counts the topic and the payload, and keeps them until the
-    // exchange awaits its PUBREL.
+    // A lease counts the topic and the payload, and keeps them until the store
+    // has answered.
     let carried = |payload: &[u8]| (TOPIC.len() + payload.len()) as u64;
     if carried(payload) > ACCOUNT_BYTES {
         return "permanent";
@@ -220,12 +220,7 @@ fn admission_limits(shadow: &Shadow, profile: &Profile, big: bool) -> &'static s
     let busy: u64 = shadow
         .slots
         .values()
-        .filter(|slot| {
-            matches!(
-                slot.belief,
-                Belief::AdmissionPending { .. } | Belief::AnswerHeld { resent: false, .. }
-            )
-        })
+        .filter(|slot| matches!(slot.belief, Belief::AdmissionPending { .. }))
         .map(|_| carried(PAYLOAD))
         .sum();
     if held >= MAX_EXCHANGES || busy + carried(payload) > ACCOUNT_BYTES {

@@ -84,7 +84,10 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
         // The read owed since the start is made at its throttle.
         clock.advance(Duration::from_millis(100));
         until(runtime, |r| {
-            r.owner.outbox_is_empty() && r.inflight.is_empty() && !r.owner.will_discovery_owed()
+            r.owner.outbox_is_empty()
+                && r.inflight.is_empty()
+                && !r.owner.will_discovery_owed()
+                && !r.owner.will_status().reading
         });
         gate.close();
         for (generation, ..) in &lost {
@@ -92,12 +95,10 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
         }
         until(runtime, |r| r.lifecycle_inflight.len() == 2);
         // The ends, the read of the inventory, then the first Will.
-        for _ in 0..2 {
-            gate.grant();
-            for _ in 0..8 {
-                pump(runtime);
-            }
-        }
+        gate.grant();
+        until(runtime, |r| r.will_reads.is_some());
+        gate.grant();
+        until(runtime, |r| r.owner.will_dispatch().is_some());
         let (first, _) = runtime.owner.will_dispatch().expect("the Will is admitted");
         // Its answer is undecided; the resolution its deadline asks for
         // finds it committed. That answer is kept.

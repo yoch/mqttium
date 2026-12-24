@@ -733,37 +733,15 @@ impl EffectSink for Sink<'_, '_> {
                     {
                         self.error = Some(Failure::plain("events_unavailable"));
                     }
+                    if pubrel.is_some() {
+                        self.unsent(generation, id);
+                    }
                     self.push_terminal(Input::FrameResult {
                         effect: id,
                         connection,
                         progress: FrameProgress::Failed,
                     });
                     return offer.accept_mut(|_| {});
-                };
-                // A PUBREL binds its identifier to its delivery, once its
-                // generation is found usable: a stale one fails above
-                // without taking a binding or waiting for one.
-                let binding = match (*pubrel, frame) {
-                    (Some((delivery, claim)), OutboundFrame::Pubrel { packet_id }) => {
-                        let key = (connection, packet_id);
-                        if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
-                            return offer.refuse(SubmitBlock::InFlightLimit);
-                        }
-                        if self.outgoing_bindings.contains_key(&key) {
-                            self.error = Some(Failure::plain("pubrel_binding_conflict"));
-                            return offer.refuse(SubmitBlock::InFlightLimit);
-                        }
-                        Some((
-                            key,
-                            PubackTarget {
-                                delivery,
-                                claim,
-                                frame: id,
-                            },
-                        ))
-                    }
-                    (None, _) => None,
-                    (Some(_), _) => unreachable!("only PUBREL binds an outgoing occurrence here"),
                 };
                 // The answer of one unit request of a larger SUBSCRIBE or
                 // UNSUBSCRIBE: it is kept for the one acknowledgement of
@@ -908,9 +886,6 @@ impl EffectSink for Sink<'_, '_> {
                 };
                 match sent {
                     Ok(()) => {
-                        if let Some((key, target)) = binding {
-                            self.outgoing_bindings.insert(key, target);
-                        }
                         if kind == FrameKind::Connack {
                             #[cfg(debug_assertions)]
                             if let Some((now, started, span)) = self.budget {
@@ -1109,6 +1084,7 @@ impl EffectSink for Sink<'_, '_> {
                     {
                         self.error = Some(Failure::plain("events_unavailable"));
                     }
+                    self.unsent(generation, id);
                     self.push_terminal(Input::FrameResult {
                         effect: id,
                         connection,
@@ -1145,26 +1121,14 @@ impl EffectSink for Sink<'_, '_> {
                         started: dup,
                     })
                 });
-                let binding_key = (connection, packet_id);
-                let binding = PubackTarget {
-                    delivery,
-                    claim,
-                    frame: id,
+                let written = if self.events.records("frame_written") {
+                    net::WriteReport::Complete
+                } else if *report || write_expiry.is_some() || peer.blocked_output() == Some(id) {
+                    net::WriteReport::Room
+                } else {
+                    net::WriteReport::None
                 };
-                if self.outgoing_bindings.contains_key(&binding_key) {
-                    self.error = Some(Failure::plain("outgoing_binding_conflict"));
-                    return offer.refuse(SubmitBlock::InFlightLimit);
-                }
-                if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
-                    return offer.refuse(SubmitBlock::InFlightLimit);
-                }
-                // Register before the network task can observe this frame.
-                // A rejected queue submission rolls this precise entry back.
-                self.outgoing_bindings.insert(binding_key, binding);
-                let track_written = *report
-                    || write_expiry.is_some()
-                    || peer.blocked_output() == Some(id)
-                    || self.events.records("frame_written");
+                let track_written = written != net::WriteReport::None;
                 let mut sent = Ok(());
                 // The payload moves from the emission into its frame; a
                 // refused frame gives it back (`Lent`).
@@ -1177,11 +1141,7 @@ impl EffectSink for Sink<'_, '_> {
                         correlation: track_written.then_some((id, connection)),
                         bytes: encoded.header,
                         payload,
-                        report: if track_written {
-                            net::WriteReport::Complete
-                        } else {
-                            net::WriteReport::None
-                        },
+                        report: written,
                     }) {
                         Ok(()) => return SubmitResult::Accepted,
                         Err(TrySendError::Full(frame)) => {
@@ -1237,7 +1197,6 @@ impl EffectSink for Sink<'_, '_> {
                         decision
                     }
                     Err(SubmitBlock::TransportBackpressure) => {
-                        self.outgoing_bindings.remove(&binding_key);
                         self.mark_pending_peers.push(generation);
                         if peer.cold_mut().blocked_output.replace(id) != Some(id)
                             && self
@@ -1259,7 +1218,6 @@ impl EffectSink for Sink<'_, '_> {
                         decision
                     }
                     Err(_) => {
-                        self.outgoing_bindings.remove(&binding_key);
                         self.close.push((generation, "outgoing_queue_full"));
                         // The output lane has ended: a failure of the
                         // transport (`Runtime::close_at_transport_end`).
@@ -1274,6 +1232,19 @@ impl EffectSink for Sink<'_, '_> {
 }
 
 impl Sink<'_, '_> {
+    /// The frame `id` of a delivery is given up: its connection closes
+    /// (`Runtime::ack_target`).
+    fn unsent(&mut self, generation: ConnectionGeneration, id: EffectId) {
+        if let Some(cold) = self
+            .peers
+            .get_mut(&generation)
+            .and_then(|peer| peer.cold.as_deref_mut())
+            && cold.closing.is_some()
+        {
+            cold.unsent_from.get_or_insert(id.sequence);
+        }
+    }
+
     /// The effects of `try_submit` that neither the QoS 0/1 publish, the
     /// PUBACK nor the persist path of a plain load reaches: session
     /// lifecycle and will commands, resolutions, closes, receipt

@@ -37,6 +37,8 @@ mod half_close_tests;
 mod loom_tests;
 pub(crate) mod reactor;
 mod tls;
+#[cfg(test)]
+mod turn_tests;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
 pub(crate) use arriving::Arriving;
@@ -79,6 +81,9 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// at 1 Mbit/s may leave it a second without one. The unit tests wait for it
 /// on real sockets: shorter there.
 const SHORT_WRITE_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 250 } else { 2_000 });
+/// The wait before the output that the socket stopped is attempted once more
+/// (`ConnCore::next_attempt`).
+const SOON: Duration = Duration::from_secs(1);
 
 /// How long a transport waits for its peer, and the count it shares with
 /// the others.
@@ -98,6 +103,16 @@ impl TransportLimits {
         write: WRITE_TIMEOUT,
         arriving: None,
     };
+
+    /// Those of a test: the time of a write, and room for every packet.
+    #[cfg(test)]
+    fn writing(write: Duration) -> Self {
+        Self {
+            write,
+            arriving: Some(Arc::new(Arriving::new(u64::MAX))),
+            ..Self::DEFAULT
+        }
+    }
 }
 
 /// When a packet in progress first waited, and when a byte of it last
@@ -139,11 +154,15 @@ pub(crate) struct OutputProgress {
 pub(crate) const READ_BUFFER: usize = 32_768;
 /// Packets or frames one turn may move before other tasks are served.
 pub(crate) const BURST: usize = 64;
-/// Bytes one output turn writes before it ends: 64 frames of 64 KiB cost
-/// one turn 18 ms on the reference x86 host, which every other task of the
-/// thread waited for. The turn reports progress and the reactor runs the
-/// task again while its pass has time.
-const TURN_WRITE_BYTES: usize = 256 * 1024;
+/// Bytes one turn writes before it ends, and bytes it reads: 64 frames of
+/// 64 KiB cost one turn 18 ms on the reference x86 host, which every other
+/// task of the thread waited for. The turn reports progress and the reactor
+/// runs the task again while its pass has time.
+///
+/// One limit for both directions: tasks take their turns one after the other.
+/// If a turn read eight times what a turn writes, a client that reads as fast
+/// as another sends would get one byte in eight.
+const TURN_BYTES: usize = 256 * 1024;
 /// Maximum bytes and frames opportunistically coalesced into one write/TLS record.
 const COALESCE_BYTES: usize = 16_384;
 const MAX_COALESCE_FRAMES: usize = 32;
@@ -439,6 +458,11 @@ impl std::ops::DerefMut for FrameBytes {
 pub enum WriteReport {
     /// Emit neither `WireProgress` nor `Written::Complete` on success.
     None,
+    /// As `Complete`, for a message whose content the core drops once it is
+    /// written: the report wakes the core only if something waits for the room
+    /// it gives back (`ReadyQueue::wanted`). It is read with the next signal
+    /// otherwise.
+    Room,
     /// Emit `Written::Complete` on success, but no separate `WireProgress`.
     Complete,
     /// Emit both `WireProgress` (when correlated) and `Written::Complete`.
@@ -884,6 +908,13 @@ impl ShardInbox {
         self.wake.wake();
     }
 
+    /// Whether the end of a write waits in it.
+    #[cfg(test)]
+    pub fn holds_an_ended_write(&self) -> bool {
+        let queue = self.queue.lock().expect("shard inbox");
+        (queue.iter()).any(|event| matches!(event, ShardIoEvent::Written { .. }))
+    }
+
     pub fn drain_into(&self, out: &mut VecDeque<ShardIoEvent>, limit: usize) -> usize {
         if !self.pending.load(Ordering::Acquire) {
             return 0;
@@ -1234,6 +1265,9 @@ pub(super) struct ConnCore {
     /// `recv` calls on the socket, counted for the tests of the read turn.
     #[cfg(test)]
     socket_reads: AtomicUsize,
+    /// The buffer of the TLS state after each release (`tls::Nothing`).
+    #[cfg(test)]
+    tls_buffers: Mutex<Vec<usize>>,
     /// Results the next TLS `recv` calls give instead of, or before, the
     /// socket's, for the tests of the read turn.
     #[cfg(test)]
@@ -1718,11 +1752,19 @@ impl ConnCore {
         }
     }
 
-    /// At the end of a turn: tells the core what `parser` has read, and when
-    /// the input stops or goes on. Returns whether the next turn reads the
-    /// socket, as `StalledState::input_open` says.
-    fn note_input(&self, parser: &Parser, stalled: Option<&StalledState>) -> bool {
-        (self.received).store(parser.consumed as u64, Ordering::Relaxed);
+    /// The socket gave `count` more bytes of the peer. They count as they
+    /// come, on TLS too: a client that sends a long record slowly is not
+    /// silent.
+    #[inline]
+    fn note_received(&self, count: usize) {
+        let before = self.received.load(Ordering::Relaxed);
+        (self.received).store(before.wrapping_add(count as u64), Ordering::Relaxed);
+    }
+
+    /// At the end of a turn: tells the core when the input stops or goes on.
+    /// Returns whether the next turn reads the socket, as
+    /// `StalledState::input_open` says.
+    fn note_input(&self, stalled: Option<&StalledState>) -> bool {
         let open = stalled.is_none_or(StalledState::input_open);
         let changes = self.input_changes.load(Ordering::Relaxed);
         if open != changes.is_multiple_of(2) {
@@ -1761,6 +1803,18 @@ impl ConnCore {
             general
         };
         advanced + idle
+    }
+
+    /// When a write is attempted again if the socket does not say before that
+    /// it takes more: its peer last took a byte at `advanced`, as far as is
+    /// known, and its last attempt is of `tried`. The system can have room
+    /// for a few bytes more without a word. One attempt soon after the output
+    /// stops takes that room, so that a peer that reads nothing any longer
+    /// does not have its time (`write_limit`) from the end of it.
+    fn next_attempt(&self, advanced: Instant, tried: Instant) -> Instant {
+        let limit = self.write_limit(advanced);
+        let soon = advanced + SOON;
+        if tried < soon { soon.min(limit) } else { limit }
     }
 
     /// The monotonic reading the time of a write is counted on
@@ -1910,6 +1964,8 @@ impl ConnCore {
             #[cfg(test)]
             socket_reads: AtomicUsize::new(0),
             #[cfg(test)]
+            tls_buffers: Mutex::default(),
+            #[cfg(test)]
             scripted_reads: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             scripted_peeks: Mutex::new(VecDeque::new()),
@@ -1999,6 +2055,40 @@ impl ConnCore {
         self.wake.wake();
     }
 
+    /// `mark_active` for reports that only give room back: the connection is
+    /// listed as ready, and the core woken only if something waits for that
+    /// room (`ReadyQueue::wanted`). A connection that is listed already takes
+    /// no wake: whatever listed it woke the core, the core finds it before it
+    /// waits, or this thread still holds it back (`CoreWakeBatch`), and asks
+    /// when it publishes it. So what a connection reports aloud comes from the
+    /// thread that may hold it back: a wake from another one would find no
+    /// connection listed. The core's own `Connection::close` is the exception,
+    /// and the end of the task follows it.
+    #[cfg_attr(test, track_caller)]
+    fn mark_room(&self) {
+        let Some((ready, id)) = self.ready.as_ref() else {
+            return self.mark_active();
+        };
+        if !raise_activity(&self.activity) {
+            return;
+        }
+        if HOLDING_CORE_WAKES.get() {
+            HAS_HELD_WAKES.set(true);
+            CORE_WAKES.with(|cell| {
+                let mut batch = cell.borrow_mut();
+                batch.list(ready, *id);
+                if !(batch.rooms.iter()).any(|(_, wake)| wake.same_as(&self.wake)) {
+                    batch.rooms.push((Arc::clone(ready), self.wake.clone()));
+                }
+            });
+            return;
+        }
+        ready.push(*id);
+        if ready.wanted() {
+            self.wake.wake();
+        }
+    }
+
     #[inline(never)]
     fn buffer_core_wake(&self, push_ready: Option<&(Arc<ReadyQueue>, u64)>) {
         HAS_HELD_WAKES.set(true);
@@ -2007,32 +2097,8 @@ impl ConnCore {
         let own = self.wake.signals_its_owner();
         CORE_WAKES.with(|cell| {
             let mut batch = cell.borrow_mut();
-            let batch = &mut *batch;
             if let Some((ready, id)) = push_ready {
-                match &mut batch.ready {
-                    Some((kept, ids)) if Arc::ptr_eq(kept, ready) => {
-                        ids.push(*id);
-                    }
-                    // The list kept from an earlier pass holds nothing.
-                    Some((kept, ids)) if ids.is_empty() => {
-                        *kept = Arc::clone(ready);
-                        ids.push(*id);
-                    }
-                    None => {
-                        batch.ready = Some((Arc::clone(ready), vec![*id]));
-                    }
-                    Some(_) => {
-                        if let Some((_, ids)) = batch
-                            .extra_ready
-                            .iter_mut()
-                            .find(|(existing, _)| Arc::ptr_eq(existing, ready))
-                        {
-                            ids.push(*id);
-                        } else {
-                            batch.extra_ready.push((Arc::clone(ready), vec![*id]));
-                        }
-                    }
-                }
+                batch.list(ready, *id);
             }
             if !own && !batch.wakes.iter().any(|w| w.same_as(&self.wake)) {
                 batch.wakes.push(self.wake.clone());
@@ -2940,6 +3006,8 @@ impl ConnCore {
             };
             let mut pushed_written = false;
             let mut pushed_progress = false;
+            // Whether one of them wakes the core, whatever waits.
+            let mut wakes = false;
             full_code = None;
             #[cfg(feature = "model-trace")]
             let mut published: Vec<serde_json::Value> = Vec::new();
@@ -2950,8 +3018,9 @@ impl ConnCore {
                 .and_then(|st| st.reports.pop_front())
                 .or_else(|| fresh.next())
             {
+                let room = matches!(report, Report::Room(_));
                 match report {
-                    Report::Written(w) => {
+                    Report::Written(w) | Report::Room(w) => {
                         if state.alive & ALIVE_WRITTEN_RX == 0 {
                             return Err("write_result_queue_full");
                         }
@@ -2959,7 +3028,11 @@ impl ConnCore {
                             stalled
                                 .get_or_insert_with(Default::default)
                                 .reports
-                                .push_front(Report::Written(w));
+                                .push_front(if room {
+                                    Report::Room(w)
+                                } else {
+                                    Report::Written(w)
+                                });
                             full_code = Some("write_result_queue_full");
                             break;
                         }
@@ -2972,6 +3045,8 @@ impl ConnCore {
                         }
                         self.note_capacity(state.written.capacity());
                         pushed_written = true;
+                        // The lane never fills while the core sleeps.
+                        wakes |= !room || state.written.len() >= WRITTEN_SLOTS / 2;
                     }
                     Report::Progress(p) => {
                         if state.alive & ALIVE_PROG_RX == 0 {
@@ -2991,6 +3066,7 @@ impl ConnCore {
                             .get_or_insert_with(Default::default)
                             .push_back(p);
                         pushed_progress = true;
+                        wakes = true;
                     }
                 }
             }
@@ -3039,7 +3115,11 @@ impl ConnCore {
                 }
                 #[cfg(test)]
                 self.changed.notify_one();
-                self.mark_active();
+                if wakes {
+                    self.mark_active();
+                } else {
+                    self.mark_room();
+                }
             }
             if full_code.is_none() {
                 if stalled.as_ref().is_some_and(|s| s.is_empty()) {
@@ -3583,7 +3663,7 @@ impl ConnCore {
         let mut reports: Vec<Report> = Vec::new();
         for report in stalled.into_iter().flat_map(|st| st.reports).chain(retired) {
             match report {
-                Report::Written(w) => {
+                Report::Written(w) | Report::Room(w) => {
                     if let Some(w) = Self::route_written(route, w, &mut shard_events) {
                         reports.push(Report::Written(w));
                     }
@@ -3629,7 +3709,7 @@ impl ConnCore {
             let mut progress = false;
             for report in reports {
                 match report {
-                    Report::Written(w) => {
+                    Report::Written(w) | Report::Room(w) => {
                         if state.alive & ALIVE_WRITTEN_RX == 0 {
                             continue;
                         }
@@ -3877,10 +3957,12 @@ impl From<SyncSender<Write>> for Outbound {
 /// reactors and the core thread. Each peer pushes its generation at most once
 /// per `activity: false -> true` transition, turning core polling from
 /// O(total connections) into O(active connections).
-#[derive(Default)]
 pub(crate) struct ReadyQueue {
-    has_pending: AtomicBool,
-    queue: Mutex<Vec<u64>>,
+    has_pending: crate::sync::AtomicBool,
+    queue: crate::sync::Mutex<Vec<u64>>,
+    /// Whether something waits for the room that written messages give back
+    /// (`want_room`).
+    wanted: crate::sync::AtomicBool,
     /// Tests: the publications that took `queue`'s lock.
     #[cfg(test)]
     publications: AtomicUsize,
@@ -3889,8 +3971,9 @@ pub(crate) struct ReadyQueue {
 impl ReadyQueue {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            has_pending: AtomicBool::new(false),
-            queue: Mutex::new(Vec::new()),
+            has_pending: crate::sync::AtomicBool::new(false),
+            queue: crate::sync::Mutex::new(Vec::new()),
+            wanted: crate::sync::AtomicBool::new(true),
             #[cfg(test)]
             publications: AtomicUsize::new(0),
         })
@@ -3919,6 +4002,27 @@ impl ReadyQueue {
         } else {
             ids.clear();
         }
+    }
+
+    /// Whether something waits for the room of written messages, as the core
+    /// said before it slept: a report of one wakes it then. Read once the
+    /// connection is listed.
+    #[inline]
+    fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::SeqCst)
+    }
+
+    /// The core says, before it sleeps, whether something waits for the room
+    /// of written messages. Returns whether a connection is listed: its
+    /// report may have come before this, and woke nobody.
+    ///
+    /// Under the lock that lists a connection: either this finds it, or its
+    /// transport reads what is said here.
+    pub(crate) fn want_room(&self, wanted: bool) -> bool {
+        self.queue.lock().is_ok_and(|queue| {
+            self.wanted.store(wanted, Ordering::SeqCst);
+            !queue.is_empty()
+        })
     }
 
     /// Tests: the publications that took the lock since the last call.
@@ -3958,6 +4062,31 @@ struct CoreWakeBatch {
     ready: Option<(Arc<ReadyQueue>, Vec<u64>)>,
     extra_ready: Vec<(Arc<ReadyQueue>, Vec<u64>)>,
     wakes: Vec<Wake>,
+    /// Signalled once the IDs are published, if room is wanted then
+    /// (`ConnCore::mark_room`).
+    rooms: Vec<(Arc<ReadyQueue>, Wake)>,
+}
+
+impl CoreWakeBatch {
+    /// The connection `id` is to be published into `ready`.
+    fn list(&mut self, ready: &Arc<ReadyQueue>, id: u64) {
+        match &mut self.ready {
+            Some((kept, ids)) if Arc::ptr_eq(kept, ready) => ids.push(id),
+            // The list kept from an earlier pass holds nothing.
+            Some((kept, ids)) if ids.is_empty() => {
+                *kept = Arc::clone(ready);
+                ids.push(id);
+            }
+            None => self.ready = Some((Arc::clone(ready), vec![id])),
+            Some(_) => {
+                let extra = &mut self.extra_ready;
+                match extra.iter_mut().find(|(kept, _)| Arc::ptr_eq(kept, ready)) {
+                    Some((_, ids)) => ids.push(id),
+                    None => extra.push((Arc::clone(ready), vec![id])),
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -3984,7 +4113,7 @@ pub(super) fn flush_core_wakes() {
 
 #[inline(never)]
 fn flush_core_wakes_slow() {
-    let (extra, wakes) = CORE_WAKES.with(|cell| {
+    let (extra, wakes, rooms) = CORE_WAKES.with(|cell| {
         let mut batch = cell.borrow_mut();
         // The thread's ready list and its array stay for the next pass:
         // no reference count to take and drop per pass.
@@ -3994,6 +4123,7 @@ fn flush_core_wakes_slow() {
         (
             std::mem::take(&mut batch.extra_ready),
             std::mem::take(&mut batch.wakes),
+            std::mem::take(&mut batch.rooms),
         )
     });
     for (ready, mut ids) in extra {
@@ -4001,6 +4131,11 @@ fn flush_core_wakes_slow() {
     }
     for wake in wakes {
         wake.wake();
+    }
+    for (ready, wake) in rooms {
+        if ready.wanted() {
+            wake.wake();
+        }
     }
 }
 
@@ -4048,6 +4183,7 @@ pub(super) fn has_held_core_wakes() -> bool {
             batch.ready.as_ref().is_some_and(|(_, ids)| !ids.is_empty())
                 || !batch.extra_ready.is_empty()
                 || !batch.wakes.is_empty()
+                || !batch.rooms.is_empty()
         })
 }
 
@@ -4237,11 +4373,7 @@ fn open_on(
     ready: Option<(Arc<ReadyQueue>, u64)>,
     is_tls: bool,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
-    let limits = TransportLimits {
-        write: TEST_WRITE_TIMEOUT,
-        arriving: Some(Arc::new(Arriving::new(u64::MAX))),
-        ..TransportLimits::DEFAULT
-    };
+    let limits = TransportLimits::writing(TEST_WRITE_TIMEOUT);
     open_with(pool, stream, wake, ready, is_tls, &limits)
 }
 
@@ -5286,6 +5418,8 @@ fn retryable(error: &io::Error) -> bool {
 
 pub(super) enum Report {
     Written(Written),
+    /// `WriteReport::Room`.
+    Room(Written),
     Progress(WireProgress),
 }
 
@@ -5371,7 +5505,21 @@ fn is_shard_ack(item: &Incoming) -> bool {
 /// Where a parser takes its bytes. Zero means none is available now; the
 /// end of the stream is an error named by the source.
 trait Source {
+    /// The bytes at hand that stand together, without taking them, for a
+    /// packet that begins. Without any, one read asks for more: the time that
+    /// `observed` holds, of the read before, ends with it. Empty: none now.
+    fn ahead(&mut self, observed: &mut Option<FrameObservation>) -> Result<&[u8], &'static str>;
+
+    /// Takes `count` of the bytes `ahead` gave.
+    fn pass(&mut self, count: usize);
+
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str>;
+
+    /// Whether it gave its last zero for the end of the turn, not for want of
+    /// bytes: the client of a packet in progress is not silent (`starved`).
+    fn turn_ends(&self) -> bool {
+        false
+    }
 
     /// Pulls bytes of a packet body that has `filled` of its `total` bytes.
     /// `body.len()` is `filled`, or more when room was zeroed for a read
@@ -5439,26 +5587,13 @@ struct ScratchSource<'a> {
     /// A read of this turn hit `Interrupted` or a one-shot `TimedOut`: read
     /// debt remains owed and the task must retry on the next reactor turn.
     retry: bool,
+    /// The bytes read in this turn, which reads no more from `TURN_BYTES` on.
+    /// The read stays owed and the turn reports progress: the reactor runs the
+    /// task again, though the socket has no new event to give.
+    taken: usize,
 }
 
 impl ScratchSource<'_> {
-    #[inline]
-    fn has_leftover(&self) -> bool {
-        self.leftover
-            .as_ref()
-            .is_some_and(|l| l.start < l.bytes.len())
-    }
-
-    #[inline]
-    fn scratch_slice(&self) -> &[u8] {
-        &self.scratch[self.scratch_start..self.scratch_end]
-    }
-
-    #[inline]
-    fn advance_scratch(&mut self, n: usize) {
-        self.scratch_start += n;
-    }
-
     #[inline]
     fn refill_scratch(&mut self, partial: bool) -> Result<usize, &'static str> {
         self.scratch_start = 0;
@@ -5467,20 +5602,27 @@ impl ScratchSource<'_> {
     }
 
     /// One read into the scratch buffer, or into `direct` for a large body,
-    /// unless an earlier read of this turn was short or needs a retry.
+    /// unless an earlier read of this turn was short or needs a retry, or the
+    /// turn has read its bytes. The last read passes `TURN_BYTES` by less than
+    /// the scratch buffer.
     #[inline]
     fn read(&mut self, partial: bool, direct: Option<&mut [u8]>) -> Result<usize, &'static str> {
-        if self.short || self.retry || !self.may_read {
+        if self.short || self.retry || !self.may_read || self.taken >= TURN_BYTES {
             return Ok(0);
         }
         let into = match direct {
-            Some(into) => into,
+            Some(into) => {
+                let most = (TURN_BYTES - self.taken).max(self.scratch.len());
+                let most = most.min(into.len());
+                &mut into[..most]
+            }
             None => &mut *self.scratch,
         };
         let asked = into.len();
         match read_some(self.core, into, partial)? {
             ReadSome::Bytes(count) => {
                 self.short = count < asked;
+                self.taken += count;
                 Ok(count)
             }
             ReadSome::Drained => {
@@ -5564,6 +5706,7 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome
     match result {
         Ok(0) => Err(if partial { "truncated_packet" } else { "eof" }),
         Ok(count) => {
+            core.note_received(count);
             reactor::note_bytes(count);
             Ok(ReadSome::Bytes(count))
         }
@@ -5578,6 +5721,32 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome
 }
 
 impl Source for ScratchSource<'_> {
+    #[inline]
+    fn ahead(&mut self, observed: &mut Option<FrameObservation>) -> Result<&[u8], &'static str> {
+        if self.leftover.is_none()
+            && self.scratch_start == self.scratch_end
+            && self.refill_scratch(false)? > 0
+        {
+            *observed = None;
+        }
+        Ok(match self.leftover.as_deref() {
+            Some(left) => &left.bytes[left.start..],
+            None => &self.scratch[self.scratch_start..self.scratch_end],
+        })
+    }
+
+    #[inline]
+    fn pass(&mut self, count: usize) {
+        let Some(left) = self.leftover.as_deref_mut() else {
+            self.scratch_start += count;
+            return;
+        };
+        left.start += count;
+        if left.start == left.bytes.len() {
+            *self.leftover = None;
+        }
+    }
+
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
         if let Some(left) = self.leftover.as_mut()
             && left.start < left.bytes.len()
@@ -5607,6 +5776,10 @@ impl Source for ScratchSource<'_> {
             .copy_from_slice(&self.scratch[self.scratch_start..self.scratch_start + count]);
         self.scratch_start += count;
         Ok(count)
+    }
+
+    fn turn_ends(&self) -> bool {
+        self.taken >= TURN_BYTES && !self.short
     }
 
     /// Bytes already in the leftover or the scratch buffer are appended to
@@ -5838,71 +6011,48 @@ impl Parser {
                 .is_none_or(|c| c.ended || c.refused.is_none())
     }
 
-    /// Zero-copy fast path for complete packets sitting contiguously in the
-    /// reactor scratch buffer: avoids byte-by-byte header pulls, zero-filling
-    /// `FrameBytes`, and allocating `PartialParse`.
-    fn packet_from_scratch(
+    /// The next packet, or none until more bytes come. One that is whole in
+    /// the bytes at hand is taken at once: its header is read in one look, and
+    /// nothing is kept for a packet in progress.
+    fn packet(
         &mut self,
-        source: &mut ScratchSource<'_>,
+        source: &mut impl Source,
         clock: &BrokerClock,
         observed: &mut Option<FrameObservation>,
     ) -> Result<Option<Incoming>, &'static str> {
-        if self.partial.is_none()
-            && self.cold.as_ref().is_none_or(|c| c.refused.is_none())
-            && !source.has_leftover()
-        {
-            if source.scratch_slice().is_empty() {
-                if source.refill_scratch(false)? == 0 {
-                    return Ok(None);
-                }
-                // A fresh socket read invalidates any previous batch timestamp.
-                *observed = None;
+        if self.partial.is_none() && self.cold.as_ref().is_none_or(|c| c.refused.is_none()) {
+            let ahead = source.ahead(observed)?;
+            if ahead.is_empty() {
+                return Ok(None);
             }
-            let avail = source.scratch_slice();
-            match codec::header(&avail[..avail.len().min(5)], MAX_PACKET_BYTES) {
-                Ok(Some(header)) => {
-                    let total = header.encoded_len + header.remaining;
-                    if avail.len() >= total {
-                        let mut body = FrameBytes::try_with_capacity(header.remaining)
-                            .map_err(|_| "allocation_failed")?;
-                        body.extend_from_slice(&avail[header.encoded_len..total]);
-                        source.advance_scratch(total);
-                        self.consumed = self.consumed.wrapping_add(total);
-                        #[cfg(feature = "mutants")]
-                        {
-                            let rest = source.scratch_slice().len();
-                            if rest > 0 && crate::mutant::drop_concatenated_tail() {
-                                source.advance_scratch(rest);
-                                self.consumed = self.consumed.wrapping_add(rest);
-                            }
-                        }
-                        let observed = *observed.get_or_insert_with(|| clock.now());
-                        return Ok(Some(Incoming::Packet {
-                            first: header.first,
-                            body,
-                            observed,
-                        }));
-                    }
-                }
-                Ok(None) => {}
-                Err(error) if error.kind() == ErrorKind::Oversized => {
-                    let skip = avail.len().min(5);
-                    source.advance_scratch(skip);
-                    self.consumed = self.consumed.wrapping_add(skip);
-                    return Ok(Some(self.refuse("packet_too_large")));
-                }
-                Err(_) => {
-                    let skip = avail.len().min(5);
-                    source.advance_scratch(skip);
-                    self.consumed = self.consumed.wrapping_add(skip);
-                    return Ok(Some(self.refuse("malformed_header")));
-                }
+            // A header that is refused is so below.
+            if let Ok(Some(header)) = codec::header(&ahead[..ahead.len().min(5)], MAX_PACKET_BYTES)
+                && ahead.len() >= header.encoded_len + header.remaining
+            {
+                let total = header.encoded_len + header.remaining;
+                let mut body = FrameBytes::try_with_capacity(header.remaining)
+                    .map_err(|_| "allocation_failed")?;
+                body.extend_from_slice(&ahead[header.encoded_len..total]);
+                #[cfg(feature = "mutants")]
+                let total = if ahead.len() > total && crate::mutant::drop_concatenated_tail() {
+                    ahead.len()
+                } else {
+                    total
+                };
+                source.pass(total);
+                self.consumed = self.consumed.wrapping_add(total);
+                return Ok(Some(Incoming::Packet {
+                    first: header.first,
+                    body,
+                    observed: *observed.get_or_insert_with(|| clock.now()),
+                }));
             }
         }
-        self.packet(source, clock, observed)
+        self.packet_in_parts(source, clock, observed)
     }
 
-    fn packet(
+    /// A packet that is not whole in the bytes at hand, taken as they come.
+    fn packet_in_parts(
         &mut self,
         source: &mut impl Source,
         clock: &BrokerClock,
@@ -5956,7 +6106,7 @@ impl Parser {
             let next = &mut state.prefix[plen..plen + 1];
             let partial = plen > 0 || state.wait.is_some();
             if source.pull(next, partial)? == 0 {
-                if plen > 0 {
+                if plen > 0 && !source.turn_ends() {
                     return starved(&mut state.wait, self.consumed, self.time);
                 }
                 return Ok(None);
@@ -5985,6 +6135,9 @@ impl Parser {
                     && crate::mutant::lose_split_byte()
                 {
                     state.offset += 1;
+                }
+                if source.turn_ends() {
+                    return Ok(None);
                 }
                 return starved(&mut state.wait, self.consumed, self.time);
             }
@@ -6113,17 +6266,21 @@ struct Active {
     offset: usize,
     /// When the peer last took a byte of it; its beginning, before the first.
     advanced: Instant,
+    /// Its last attempt; its beginning, before the first.
+    tried: Instant,
     /// Every byte left in time; only the receipts remain.
     written: bool,
 }
 
 impl Active {
     fn new(frame: Write) -> Self {
+        let now = Instant::now();
         Self {
             frame,
             batch: Vec::new(),
             offset: 0,
-            advanced: Instant::now(),
+            advanced: now,
+            tried: now,
             written: false,
         }
     }
@@ -6241,6 +6398,7 @@ fn write_attempt(
             Err(_) => return Err(WriteFailure::Failed("write_io")),
         };
         let now = now();
+        active.tried = now;
         if attempt == Attempt::Advanced {
             active.advanced = now;
         }
@@ -6380,15 +6538,15 @@ impl Task {
         false
     }
 
-    /// The earliest instant at which a turn fires a timer of the task: the
-    /// limit of an unfinished frame and, while none of its bytes has left,
-    /// its message expiry (`write_attempt`), the wait of refused
-    /// receipts (`ConnCore::flush_reports`) and, while the input turn
-    /// reaches the parser, the partial packet's (`Parser::packet`).
+    /// The earliest instant at which a turn fires a timer of the task: the next
+    /// attempt of an unfinished frame, at its limit at the latest, and, while
+    /// none of its bytes has left, its message expiry (`write_attempt`), the
+    /// wait of refused receipts (`ConnCore::flush_reports`) and, while the
+    /// input turn reaches the parser, the partial packet's (`Parser::packet`).
     fn deadline(&self, input_open: bool) -> Option<Instant> {
         let unfinished = self.active.as_ref().filter(|active| !active.written);
         let write = unfinished.map(|active| {
-            let limit = self.core.write_limit(active.advanced);
+            let limit = self.core.next_attempt(active.advanced, active.tried);
             let expiry = (active.offset == 0)
                 .then(|| active.frame.expiry.as_deref().copied())
                 .flatten()
@@ -6428,8 +6586,13 @@ impl Task {
         {
             reports.push(Report::Progress(WireProgress { effect, connection }));
         }
-        if report != WriteReport::None {
-            reports.push(Report::Written(Written::Complete { correlation, bytes }));
+        let written = Written::Complete { correlation, bytes };
+        match report {
+            WriteReport::None => {}
+            WriteReport::Room => reports.push(Report::Room(written)),
+            WriteReport::Complete | WriteReport::CompleteAndWireProgress => {
+                reports.push(Report::Written(written));
+            }
         }
     }
 
@@ -6438,7 +6601,7 @@ impl Task {
         let mut written = 0usize;
         scratch.reports_batch.clear();
         for _ in 0..BURST {
-            if written >= TURN_WRITE_BYTES {
+            if written >= TURN_BYTES {
                 break;
             }
             if self.active.is_none() {
@@ -6877,13 +7040,14 @@ impl Task {
             may_read: self.read_owed,
             drained: false,
             retry: false,
+            taken: 0,
         };
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
             let before = self.parser.consumed;
-            let parsed =
-                self.parser
-                    .packet_from_scratch(&mut source, self.clock.as_ref(), &mut observed);
+            let parsed = self
+                .parser
+                .packet(&mut source, self.clock.as_ref(), &mut observed);
             match parsed {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
@@ -7042,7 +7206,7 @@ impl Driven for Task {
             && self.stalled.is_none()
             && self.parser.is_idle()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
-        let input_open = self.core.note_input(&self.parser, self.stalled.as_deref()) && !input_held;
+        let input_open = self.core.note_input(self.stalled.as_deref()) && !input_held;
         Ok(Turn {
             progress,
             deadline: self.deadline(input_open),
@@ -7074,7 +7238,8 @@ impl Driven for Task {
                 let unwritten = act.retire_written(&mut written);
                 #[cfg(feature = "model-trace")]
                 retired.extend(written.iter().filter_map(|report| match report {
-                    Report::Written(Written::Complete { correlation, .. }) => {
+                    Report::Written(Written::Complete { correlation, .. })
+                    | Report::Room(Written::Complete { correlation, .. }) => {
                         Some(frame_id(*correlation))
                     }
                     _ => None,
@@ -9365,6 +9530,47 @@ mod tests {
         );
     }
 
+    /// The system can take a last few bytes of a client that reads nothing
+    /// any longer, and says nothing of it. The attempt made for them soon
+    /// after the output stopped starts the time again, not the one at the
+    /// limit. A connection closed after that does not wait.
+    #[test]
+    fn the_last_bytes_the_system_takes_start_the_time_again_soon_not_at_the_limit() {
+        for closed in [false, true] {
+            let (server, _peer) = socket_pair();
+            let limits = TransportLimits::writing(10 * SOON);
+            let pool = Reactors::shared().unwrap();
+            let (_, connection) =
+                open_with(pool, server, Wake::new(), None, false, &limits).unwrap();
+            let mut task = manual_task(&connection);
+            let mut scratch = ReactorScratch::new();
+            connection
+                .try_send_outgoing(tracked(1, &[0x30, 4, 0, 1, b't', 1]))
+                .unwrap();
+            let turn = refused_at(&connection, &mut task, &mut scratch, Instant::now()).unwrap();
+            let soon = task.active.as_ref().unwrap().advanced + SOON;
+            assert_eq!(turn.deadline, Some(soon));
+            connection.script_writes(&[ScriptedWrite::AtMost(1), ScriptedWrite::WouldBlock]);
+            connection.set_write_clock(&[soon]);
+            let turn = task.turn(&mut scratch).unwrap();
+            assert_eq!(turn.deadline, Some(soon + SOON));
+            let turn = refused_at(&connection, &mut task, &mut scratch, soon + SOON).unwrap();
+            let limit = soon + 10 * SOON;
+            assert_eq!(turn.deadline, Some(limit));
+            let ends = if closed {
+                connection.arm_flush();
+                soon + SOON
+            } else {
+                assert!(refused_at(&connection, &mut task, &mut scratch, limit - NS).is_ok());
+                limit
+            };
+            assert_eq!(
+                refused_at(&connection, &mut task, &mut scratch, ends),
+                Err("write_timeout")
+            );
+        }
+    }
+
     /// Once the core began its closing flush, a write in progress has the
     /// short time without a byte, still renewed by each byte.
     #[test]
@@ -10635,6 +10841,17 @@ mod tests {
     struct Held(std::collections::VecDeque<u8>);
 
     impl Source for Held {
+        fn ahead(
+            &mut self,
+            _observed: &mut Option<FrameObservation>,
+        ) -> Result<&[u8], &'static str> {
+            Ok(self.0.make_contiguous())
+        }
+
+        fn pass(&mut self, count: usize) {
+            self.0.drain(..count);
+        }
+
         fn pull(&mut self, into: &mut [u8], _partial: bool) -> Result<usize, &'static str> {
             let count = into.len().min(self.0.len());
             for (slot, byte) in into.iter_mut().zip(self.0.drain(..count)) {
@@ -11490,6 +11707,98 @@ mod tests {
         conn2.close();
         finish(&mut conn1);
         finish(&mut conn2);
+    }
+
+    /// The report of a message that only gives room back lists its connection,
+    /// and wakes the core only if room is wanted when the connection is listed,
+    /// or once half of its lane is full. Whatever comes after one that woke
+    /// nobody wakes the core as always.
+    #[test]
+    fn a_report_of_room_wakes_the_core_only_if_room_is_wanted() {
+        let pool = Reactors::new(1).unwrap();
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let (stream, _peer) = socket_pair();
+        let mut connection = spawn_plain_ready_on(
+            &pool,
+            stream,
+            system(),
+            wake.clone(),
+            (Arc::clone(&ready), 1),
+        );
+        wait_task_rests(&connection, "initial");
+        let core = Arc::clone(&connection.core);
+        let write = |reports: usize| {
+            let mut fresh: Vec<Report> = (0..reports)
+                .map(|_| {
+                    Report::Room(Written::Complete {
+                        correlation: None,
+                        bytes: 1,
+                    })
+                })
+                .collect();
+            core.flush_reports(&mut fresh, &mut None).unwrap();
+        };
+        // What a pass of the core does: the connections listed.
+        let visit = |connection: &Connection| {
+            let mut ids = Vec::new();
+            ready.drain_into(&mut ids);
+            connection.take_activity();
+            connection.drain_written(&mut Vec::new(), WRITTEN_SLOTS);
+            wake.take_pending();
+            ids
+        };
+        visit(&connection);
+
+        assert!(!ready.want_room(false));
+        write(1);
+        assert!(!wake.is_pending(), "nothing waits for the room");
+        assert!(ready.want_room(true), "the core finds it before it sleeps");
+        assert_eq!(visit(&connection), [1]);
+
+        write(1);
+        assert!(wake.is_pending(), "something waits for the room");
+        assert_eq!(visit(&connection), [1]);
+
+        ready.want_room(false);
+        write(1);
+        core.mark_active();
+        assert!(wake.is_pending(), "a packet comes after the report");
+        assert_eq!(visit(&connection), [1]);
+
+        // Held back with others of its pass, it reads what is wanted when the
+        // connection is listed.
+        let hold = hold_core_wakes();
+        write(1);
+        ready.want_room(true);
+        assert!(!wake.is_pending());
+        drop(hold);
+        assert!(
+            wake.is_pending(),
+            "room was wanted before the end of the pass"
+        );
+        assert_eq!(visit(&connection), [1]);
+        ready.want_room(false);
+        let hold = hold_core_wakes();
+        write(1);
+        drop(hold);
+        assert!(!wake.is_pending());
+        let hold = hold_core_wakes();
+        write(1);
+        core.mark_active();
+        write(1);
+        drop(hold);
+        assert!(wake.is_pending(), "a packet came with the reports");
+        assert_eq!(visit(&connection), [1]);
+
+        write(WRITTEN_SLOTS / 2 - 1);
+        assert!(!wake.is_pending());
+        write(2);
+        assert!(wake.is_pending(), "half of the lane is full");
+        assert_eq!(visit(&connection), [1]);
+
+        connection.close();
+        finish(&mut connection);
     }
 
     /// The single-owner pass holds the coordinator's publications as a

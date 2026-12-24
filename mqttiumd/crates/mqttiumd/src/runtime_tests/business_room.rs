@@ -161,9 +161,9 @@ fn publish_id(body: &[u8]) -> (u16, Option<u8>) {
     )
 }
 
-/// Major C: the outgoing binding limit fences the acknowledgement that
-/// would free a binding. In the 16-connection profile, in an effect box of
-/// sixteen places, a subscriber with a Receive Maximum of 256 holds
+/// Major C: a delivery past those a subscriber holds must not fence the
+/// acknowledgement that frees one. In the 16-connection profile, in an
+/// effect box of sixteen places, a subscriber with a Receive Maximum of 256 holds
 /// `HELD` QoS 1 deliveries awaiting PUBACK, then a publication past them
 /// is queued for it. Another connection's PINGRESPs fill the box until one
 /// of its PINGREQs waits. The subscriber acknowledges its first delivery:
@@ -222,7 +222,7 @@ fn a_delivery_past_the_bindings_does_not_fence_the_acknowledgement_that_frees_on
             .outbox()
             .pending()
             .any(|effect| matches!(effect.effect(), Effect::EmitPublish { .. }))
-            && runtime.outgoing_bindings.len() <= HELD
+            && runtime.awaited_acks().len() <= HELD
             && Instant::now() < deadline
         {
             round(runtime, Instant::now());
@@ -235,7 +235,7 @@ fn a_delivery_past_the_bindings_does_not_fence_the_acknowledgement_that_frees_on
             pings += 1;
         }
         let filled = !runtime.deferred_inputs.is_empty();
-        let bindings = runtime.outgoing_bindings.len();
+        let bindings = runtime.awaited_acks().len();
         let [high, low] = first.expect("a first delivery").to_be_bytes();
         runtime.packet(subscriber, 0x40, vec![high, low]).unwrap();
         let mut last = 0;
@@ -255,7 +255,7 @@ fn a_delivery_past_the_bindings_does_not_fence_the_acknowledgement_that_frees_on
         }
         let report = format!(
             "{mode:?}: last publication {last}, {pingresps} of {pings} PINGRESPs (box filled: {filled}); {bindings} bindings at the PUBACK, {} now, bound {}; {} effects in the box, {} deferred; {}",
-            runtime.outgoing_bindings.len(),
+            runtime.awaited_acks().len(),
             runtime.limits.outgoing_bindings,
             runtime.owner.outbox().len(),
             runtime.deferred_inputs.len(),
@@ -306,17 +306,16 @@ fn publications_of(frames: &[(u8, Vec<u8>)]) -> Vec<(u16, Option<u8>)> {
         .collect()
 }
 
-/// The binding table is never what refuses a delivery: it holds a binding
-/// per delivery row of the owner. With three connections, each
+/// No acknowledgement is lost for want of room. With three connections, each
 /// subscribed with a Receive Maximum of 256, one of them publishing 256
 /// QoS 1 messages, every connection holds 256 deliveries awaiting PUBACK:
-/// every delivery was emitted and bound. A 257th
-/// publication waits in the core for a window, not at the table. One
-/// subscriber leaves and comes back: its generation's bindings retire with
-/// its connection, the new generation rebinds the 256 it is sent again.
+/// every delivery was emitted and its identifier names it. A 257th
+/// publication waits in the core for a window. One subscriber leaves and
+/// comes back: no identifier names a delivery on its former connection, and
+/// the 256 it is sent again are named on the new one.
 /// Its PUBACK of one then lets the 257th through.
 #[test]
-fn the_binding_table_holds_every_connections_window() {
+fn every_connections_window_awaits_its_acknowledgements() {
     use mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
     let window = usize::from(MAX_OUTGOING_WINDOW);
     with_settling_store_exchanges(
@@ -324,7 +323,6 @@ fn the_binding_table_holds_every_connections_window() {
         crate::writer::StorageMode::Durable,
         4 * MAX_OUTGOING_WINDOW as u32,
         |runtime, _| {
-            assert_eq!(runtime.limits.outgoing_bindings, ROWS);
             let mut clients = Vec::new();
             for name in [&b"window-a"[..], b"window-b", b"window-publisher"] {
                 clients.push(super::page_admission::subscriber(
@@ -357,7 +355,7 @@ fn the_binding_table_holds_every_connections_window() {
                     publications_of(&frames[index]).len()
                 );
             }
-            assert_eq!(runtime.outgoing_bindings.len(), 3 * window);
+            assert_eq!(runtime.awaited_acks().len(), 3 * window);
             // A publication past every window waits in the core.
             let [high, low] = (window as u16 + 1).to_be_bytes();
             runtime
@@ -371,8 +369,8 @@ fn the_binding_table_holds_every_connections_window() {
                 "{}",
                 runtime.rest_report()
             );
-            assert_eq!(runtime.outgoing_bindings.len(), 3 * window);
-            // B leaves; its bindings retire with its connection.
+            assert_eq!(runtime.awaited_acks().len(), 3 * window);
+            // B leaves: nothing more is awaited on its connection.
             let (old_b, client_b) = clients.remove(1);
             runtime.close(old_b, "test_close").unwrap();
             drop(client_b);
@@ -381,14 +379,14 @@ fn the_binding_table_holds_every_connections_window() {
             }
             assert!(
                 runtime
-                    .outgoing_bindings
-                    .keys()
+                    .awaited_acks()
+                    .iter()
                     .all(|(connection, _)| connection.generation != old_b),
-                "the closed generation's bindings retired"
+                "the closed generation awaits nothing"
             );
-            assert_eq!(runtime.outgoing_bindings.len(), 2 * window);
-            // B comes back: its 256 deliveries are sent again and bound to
-            // its new generation, within the bound.
+            assert_eq!(runtime.awaited_acks().len(), 2 * window);
+            // B comes back: its 256 deliveries are sent again and awaited
+            // on its new generation.
             let (new_b, mut client_b) = peer(runtime);
             let connect = codec::Connect {
                 keep_alive: 0,
@@ -403,11 +401,11 @@ fn the_binding_table_holds_every_connections_window() {
                 publications_of(f).len() >= window
             });
             assert!(resent, "{} sent again", publications_of(&again).len());
-            assert_eq!(runtime.outgoing_bindings.len(), 3 * window);
+            assert_eq!(runtime.awaited_acks().len(), 3 * window);
             assert_eq!(
                 runtime
-                    .outgoing_bindings
-                    .keys()
+                    .awaited_acks()
+                    .iter()
                     .filter(|(connection, _)| connection.generation == new_b)
                     .count(),
                 window
@@ -423,7 +421,6 @@ fn the_binding_table_holds_every_connections_window() {
                     .any(|(_, payload)| *payload == Some(2))
             });
             assert!(through, "{}", runtime.rest_report());
-            assert!(runtime.outgoing_bindings.len() <= runtime.limits.outgoing_bindings);
         },
     );
 }
@@ -713,7 +710,7 @@ fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(
             assert!(
                 fresh,
                 "{} bindings, bound {}; {} effects in the box; {}",
-                runtime.outgoing_bindings.len(),
+                runtime.awaited_acks().len(),
                 runtime.limits.outgoing_bindings,
                 runtime.owner.outbox().len(),
                 runtime.rest_report()

@@ -423,7 +423,7 @@ fn with_runtime_at(
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
     owner.set_retained_in_flight(
-        retained_in_flight(Limits::BOUNDED.in_flight),
+        retained_in_flight(Limits::BOUNDED.in_flight, boot.storage_mode),
         PAYLOAD_BYTES.with(std::cell::Cell::get),
     );
     if shards != 0 {
@@ -489,6 +489,7 @@ fn with_runtime_at(
         peers: PeerTable::new(16),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
+        room_wanted: true,
         arriving: Arc::new(net::Arriving::new(u64::MAX)),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(16),
@@ -633,7 +634,6 @@ fn with_runtime_at(
         deferred_ack_used: false,
         retained_output: Default::default(),
         frames: ScopedSeqMap::new(),
-        outgoing_bindings: SegmentedMap::default(),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,
@@ -2413,10 +2413,8 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
                 vec![0, 1, b't', 0, 1, 5, 2, 0, 0, 0, 60, b'v'],
             )
             .unwrap();
-        until_without_socket_receipts(runtime, |r| {
-            r.outgoing_bindings.contains_key(&(connection, identifier))
-        });
-        let target = runtime.outgoing_bindings[&(connection, identifier)];
+        until_without_socket_receipts(runtime, |r| r.ack_target(connection, identifier).is_some());
+        let target = runtime.ack_target(connection, identifier).unwrap();
         let (header, body) = read_frame(&mut receiver);
         assert_eq!(header, 0x32);
         assert_eq!(&body[3..5], &[0, 1]);
@@ -2544,10 +2542,8 @@ fn a_publish_that_may_have_left_is_sent_again_after_its_lifetime() {
             )
             .unwrap();
         let identifier = OutboundPacketId::new(1).unwrap();
-        until_without_socket_receipts(runtime, |r| {
-            r.outgoing_bindings.contains_key(&(connection, identifier))
-        });
-        let target = runtime.outgoing_bindings[&(connection, identifier)];
+        until_without_socket_receipts(runtime, |r| r.ack_target(connection, identifier).is_some());
+        let target = runtime.ack_target(connection, identifier).unwrap();
         let (header, sent) = read_frame(&mut receiver);
         assert_eq!((header, sent.last()), (0x32, Some(&b'v')));
 
@@ -4230,6 +4226,79 @@ fn a_peer_reuses_qos1_identifier_before_the_old_internal_written_receipt() {
     });
 }
 
+/// A PUBLISH offered while its connection closes is given up. Until the core
+/// has applied that failure its delivery still waits for an acknowledgement,
+/// and a PUBACK read meanwhile, which can only be about an earlier use of the
+/// identifier, does not name it.
+#[test]
+fn a_puback_names_no_publish_given_up_on_a_closing_connection() {
+    with_runtime(8, |runtime, _| {
+        let (target, mut receiver) = peer(runtime);
+        runtime
+            .connect(target, connect_packet(b"given-up-target"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut receiver).0, 0x20);
+        runtime
+            .packet(target, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, |r| {
+            r.inflight.is_empty() && r.inputs.is_empty() && r.frames.is_empty()
+        });
+        assert_eq!(read_frame(&mut receiver).0, 0x90);
+        let connection = ConnectionKey {
+            session: runtime.peers[&target].session.unwrap(),
+            generation: target,
+        };
+        let (source, mut publisher) = peer(runtime);
+        runtime
+            .connect(source, connect_packet(b"given-up-source"))
+            .unwrap();
+        until(runtime, |r| {
+            r.session_requests.is_empty() && r.frames.is_empty()
+        });
+        assert_eq!(read_frame(&mut publisher).0, 0x20);
+
+        let (blocked, _queued) = full_output();
+        let _original = std::mem::replace(
+            &mut runtime.peers.get_mut(&target).unwrap().io.outgoing,
+            blocked.into(),
+        );
+        runtime.packet(source, 0x32, publish_body(1)).unwrap();
+        until(runtime, |r| {
+            r.owner
+                .outbox()
+                .pending()
+                .any(|effect| matches!(effect.effect(), Effect::EmitPublish { .. }))
+        });
+        let identifier = OutboundPacketId::new(1).unwrap();
+        assert_eq!(runtime.owner.sent_ack_target(connection, identifier), None);
+        runtime
+            .peers
+            .get_mut(&target)
+            .unwrap()
+            .set_closing(("test_end", crate::mono::now()));
+        runtime.dispatch().unwrap();
+        assert!(
+            runtime.terminal_inputs.iter().any(|input| matches!(
+                input,
+                Input::FrameResult {
+                    progress: FrameProgress::Failed,
+                    ..
+                }
+            )),
+            "the PUBLISH was given up, and the core does not know it yet"
+        );
+        assert!(
+            runtime
+                .owner
+                .sent_ack_target(connection, identifier)
+                .is_some()
+        );
+        assert_eq!(runtime.ack_target(connection, identifier), None);
+    });
+}
+
 #[test]
 fn a_temporarily_full_output_retries_the_same_durable_publish_without_closing() {
     finish_retained_durable_publish(false);
@@ -4238,6 +4307,26 @@ fn a_temporarily_full_output_retries_the_same_durable_publish_without_closing() 
 #[test]
 fn a_publish_retained_before_enqueue_reports_failure_and_resumes_the_same_claim() {
     finish_retained_durable_publish(true);
+}
+
+/// An output queue with no room left, and its reader.
+fn full_output() -> (
+    std::sync::mpsc::SyncSender<net::Write>,
+    std::sync::mpsc::Receiver<net::Write>,
+) {
+    let (blocked, queued) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+    for _ in 0..net::OUTPUT_SLOTS {
+        blocked
+            .try_send(net::Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
+                payload: None,
+                report: net::WriteReport::Complete,
+            })
+            .unwrap();
+    }
+    (blocked, queued)
 }
 
 fn finish_retained_durable_publish(close_before_enqueue: bool) {
@@ -4262,18 +4351,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut publisher).0, 0x20);
-        let (blocked, queued) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
-        for _ in 0..net::OUTPUT_SLOTS {
-            blocked
-                .try_send(net::Write {
-                    expiry: None,
-                    correlation: None,
-                    bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
-                    payload: None,
-                    report: net::WriteReport::Complete,
-                })
-                .unwrap();
-        }
+        let (blocked, queued) = full_output();
         let original = std::mem::replace(
             &mut runtime.peers.get_mut(&target).unwrap().io.outgoing,
             blocked.into(),
@@ -4304,9 +4382,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
         let before = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
         assert_eq!(before.outbound[delivery].claim, *claim);
         assert!(
-            !runtime
-                .outgoing_bindings
-                .contains_key(&(*connection, *packet_id)),
+            !runtime.ack_target(*connection, *packet_id).is_some(),
             "full_publish_left_a_provisional_binding"
         );
         assert!(!runtime.frames.contains_key(effect));
@@ -4327,11 +4403,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
             publication,
             "publish_retry_changed_the_owned_effect"
         );
-        assert!(
-            !runtime
-                .outgoing_bindings
-                .contains_key(&(*connection, *packet_id))
-        );
+        assert!(!runtime.ack_target(*connection, *packet_id).is_some());
         let blocked_state = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
         assert_eq!(blocked_state.outbound, before.outbound);
         assert_eq!(blocked_state.obligations, before.obligations);
@@ -4400,9 +4472,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
             runtime.dispatch().unwrap();
             (target, receiver, *connection)
         };
-        until(runtime, |r| {
-            r.outgoing_bindings.contains_key(&(active, *packet_id))
-        });
+        until(runtime, |r| r.ack_target(active, *packet_id).is_some());
         assert!(
             runtime
                 .owner
@@ -4410,7 +4480,7 @@ fn finish_retained_durable_publish(close_before_enqueue: bool) {
                 .pending()
                 .all(|pending| pending.id() != *effect)
         );
-        let expected = runtime.outgoing_bindings[&(active, *packet_id)];
+        let expected = runtime.ack_target(active, *packet_id).unwrap();
         assert_eq!((expected.delivery, expected.claim), (*delivery, *claim));
         assert_eq!(expected.frame == *effect, !close_before_enqueue);
         let (first, body) = read_frame(&mut receiver);
@@ -7928,10 +7998,8 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
         // can publish either WireProgress or Written. The peer can still ACK.
         runtime.peers[&subscriber].io.pause_wire_progress(true);
         runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
-        until_without_socket_receipts(runtime, |r| {
-            r.outgoing_bindings.contains_key(&(connection, identifier))
-        });
-        let first_target = runtime.outgoing_bindings[&(connection, identifier)];
+        until_without_socket_receipts(runtime, |r| r.ack_target(connection, identifier).is_some());
+        let first_target = runtime.ack_target(connection, identifier).unwrap();
         let (first, body) = read_frame(&mut receiver);
         assert_eq!(first, 0x32);
         assert_eq!(&body[3..5], &[0, 1]);
@@ -7983,11 +8051,10 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
         );
         runtime.packet(publisher, 0x32, publish_body(2)).unwrap();
         until_without_socket_receipts(runtime, |r| {
-            r.outgoing_bindings
-                .get(&(connection, identifier))
-                .is_some_and(|target| *target != first_target)
+            r.ack_target(connection, identifier)
+                .is_some_and(|target| target != first_target)
         });
-        let second_target = runtime.outgoing_bindings[&(connection, identifier)];
+        let second_target = runtime.ack_target(connection, identifier).unwrap();
         assert_ne!(second_target.delivery, first_target.delivery);
         assert_ne!(second_target.claim, first_target.claim);
         assert_ne!(second_target.frame, first_target.frame);
@@ -8060,7 +8127,7 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
                 && final_state.obligations.is_empty()
                 && final_state.payloads.is_empty()
         );
-        assert!(runtime.outgoing_bindings.is_empty());
+        assert!(runtime.awaited_acks().is_empty());
     });
 }
 
@@ -11752,11 +11819,9 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             initial[2] = b'a';
             runtime.packet(publisher, 0x32, initial).unwrap();
             until_without_socket_receipts(runtime, |state| {
-                state
-                    .outgoing_bindings
-                    .contains_key(&(old_connection, first_id))
+                state.ack_target(old_connection, first_id).is_some()
             });
-            let old_target = runtime.outgoing_bindings[&(old_connection, first_id)];
+            let old_target = runtime.ack_target(old_connection, first_id).unwrap();
             let (first, body) = read_frame(&mut receiver_a);
             assert_eq!(first, 0x32);
             assert_eq!(body, [0, 1, b'a', 0, 1, 0, b'v']);
@@ -11882,8 +11947,8 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             assert_eq!(runtime.writer_input_count(), 1);
             until(runtime, |state| {
                 state
-                    .outgoing_bindings
-                    .keys()
+                    .awaited_acks()
+                    .iter()
                     .any(|(key, _)| key.generation == subscriber)
             });
             // The order and content of the output are what is asserted;
@@ -11931,13 +11996,13 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                 session,
             };
             until(runtime, |state| {
-                state.outgoing_bindings.contains_key(&(current, first_id))
+                state.ack_target(current, first_id).is_some()
             });
             assert_eq!(
                 read_frame(&mut receiver),
                 (0x3a, vec![0, 1, b'a', 0, 1, 0, b'v'])
             );
-            let new_target = runtime.outgoing_bindings[&(current, first_id)];
+            let new_target = runtime.ack_target(current, first_id).unwrap();
             assert_eq!(
                 (old_target.delivery, old_target.claim),
                 (new_target.delivery, new_target.claim)
@@ -12074,7 +12139,10 @@ fn direct_runtime<'a>(
     .unwrap();
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
-    owner.set_retained_in_flight(retained_in_flight(limits.in_flight), 4 << 20);
+    owner.set_retained_in_flight(
+        retained_in_flight(limits.in_flight, boot.storage_mode),
+        4 << 20,
+    );
     owner.enable_inline_claims();
     let mut runtime = Runtime {
         progress: 0,
@@ -12135,6 +12203,7 @@ fn direct_runtime<'a>(
         peers: PeerTable::new(16),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
+        room_wanted: true,
         arriving: Arc::new(net::Arriving::new(u64::MAX)),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(16),
@@ -12279,7 +12348,6 @@ fn direct_runtime<'a>(
         deferred_ack_used: false,
         retained_output: Default::default(),
         frames: ScopedSeqMap::new(),
-        outgoing_bindings: SegmentedMap::default(),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,
@@ -12612,6 +12680,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 mod accepting_room;
 #[path = "runtime_tests/admitted_open_deadline.rs"]
 mod admitted_open_deadline;
+#[path = "runtime_tests/answers_ahead_of_older_ones.rs"]
+mod answers_ahead_of_older_ones;
 #[path = "runtime_tests/boot_timer_stop.rs"]
 mod boot_timer_stop;
 #[path = "runtime_tests/business_room.rs"]
@@ -12846,6 +12916,8 @@ mod will_fanout_reconnect;
 mod will_retained_reconnect;
 #[path = "runtime_tests/writer_budget.rs"]
 mod writer_budget;
+#[path = "runtime_tests/written_room.rs"]
+mod written_room;
 // --- L17 slice D ---
 #[path = "runtime_tests/assigned_client_id.rs"]
 mod assigned_client_id;
@@ -12941,6 +13013,9 @@ mod connect_take_settle;
 
 #[path = "runtime_tests/closed_collection.rs"]
 mod closed_collection;
+
+#[path = "runtime_tests/page_behind_an_end.rs"]
+mod page_behind_an_end;
 
 #[path = "runtime_tests/will_behind_subscription.rs"]
 mod will_behind_subscription;

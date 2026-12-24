@@ -26,7 +26,6 @@ _MESSAGES = frozenset(
         "Attach",
         "Detach",
         "Retire",
-        "Access",
         "Qos0Hold",
         "NotifyDirty",
         "DirtyBarrier",

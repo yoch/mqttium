@@ -21,10 +21,10 @@
       },
       "excludes": "Excludes returning Response Information in a successful CONNACK when the client explicitly requested zero.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "59a348183c51309e2b5c5e34cec02237b7c4ffd931a32e52abdc565b5050f94c",
-        "mutant": "a5defae6fb876ec8320df663a04393ce73863e56829993a1d7a692c05370f028"
+        "mutant": "5c8f61f731f890f782ceb0fce4256cd562833d0ffb3e1567fff7157e3423b1b0"
       }
     },
     {
@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a helper with longer messages, which the test does not call."
+        "note": "Re-read at the stated commit: the planted defect is unchanged; the owner of the test counts the topic of a publication beside its payload and has room for as many publications as before."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "904b158bf",
-        "witness": "5dbc0bdbbdd64d880f001788745419a3edbfab5189f5dde1586b4a18fde1c291",
+        "by": "independent review, bytes of a publication",
+        "at": "bf3089a47",
+        "witness": "e091222a0d7bf1079fabffa685f8c362ddba46f59ed6f60852a2a13ae04c7ca2",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -181,10 +181,10 @@
       },
       "excludes": "Excludes emitting a reserved code for either the refused filter or the overlength filter in a mixed 3.1.1 SUBACK.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "ae75d8f18cc4821fecccd9e9e421c8a7423051b284a2fa1716c08d7e3ee64071",
-        "mutant": "5b93e9c2aeaf4047b46dab62309d876214bcd1f835b6c1a3524923037752bb09"
+        "mutant": "90089a58fd68ec1f0601e3ff394c2351a408e7c48067a946ccdf9cfd5d4bf4ed"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -215,10 +215,10 @@
       },
       "excludes": "Excludes a CONNACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (38 and 57).",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "eaa24fc0b",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "fb448f5288b912b78db2cd40b9ed78b7254c0e36bfb7f206cd295daaeca859e0",
-        "mutant": "2f325c40cc6892f77e7d88b309e831ed2caeb7e463917a35ecbeade724746cec"
+        "mutant": "6db9a07d8f77112653419d5cadaa3a47a4b2e85c7486682d74d12f1b9734d0fc"
       }
     },
     {
@@ -243,10 +243,10 @@
       },
       "excludes": "Excludes a CONNACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (36 and 55).",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "eaa24fc0b",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "18822c46ade3bb30d087ce469c6ac1b7b1e8d0fcc7d58a458be3d047bd056f97",
-        "mutant": "f773331b09cc6da1029a1a8bf6267137d0d180d1c9c390a10e77cde04f47400d"
+        "mutant": "d54ce346b76b76e4a139614fb2c51cd932da4f8a80684c10e3d218c789673a34"
       }
     },
     {
@@ -270,10 +270,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "ffb72c338208d87440454d920eef1bb001a435dfc112ba60ca3f063357aea460",
-        "mutant": "66d1e09f61c96d0248a6a504c0950b179d4379fc20c2d6daa9f150e0f5f152a6"
+        "mutant": "f287bb7324ba754268a183d0d1487b986e7b90db3203d5dec8dc6658b28568a2"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -298,10 +298,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "52534aeef01f43ba8feee2e34ad34b1dd5b50b6e5103dafe4478ae525918c75d",
-        "mutant": "769bb482dc85af1e634354380cb81c6520491f2efdbfe380f836d923e0cd01c3"
+        "mutant": "821c6a15d7e7ead4902ed53ea2c32fe1ef662ba500cc660b7ed646d966d45b10"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -326,10 +326,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "5a004ad71be0d6518fbdad4a1693e25dc5d9267b6328e25156fb867a9401e81a",
-        "mutant": "696ab148e2cf8ab812df9a42872faf2d3caa997b422f976b301e34b975cd3d77"
+        "mutant": "4718509a0b1c7cc807cd3ae26eb31480afaf3367a4a5ae06c673742da7448bba"
       },
       "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
@@ -354,10 +354,10 @@
         "source": "audit:certify-wave11 (b8aa7503)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "b4303ccb3051313d0fff67499934660a19dbcd223f274e1bc27868946275c13f",
-        "mutant": "3d4659ba04ce97f3246820cda392ea3a7f037947402c9d0498f31600cdb04d09"
+        "mutant": "6a6482214eadb6c78506389c25eb09197b2c1d96c145dd85341f90b888f0e085"
       },
       "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
@@ -383,10 +383,10 @@
       },
       "excludes": "Excludes a SUBACK that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (39 and 57).",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "eaa24fc0b",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "6eab167c8df4d7d6ce62ea60f8b4a84f88b3126ef8f6fd40e70351b19a8fda8e",
-        "mutant": "941d37c74fe139e10b42074f4ff1407ee7d0a0a651f5ac128e05afa5eb405388"
+        "mutant": "a9ed9805b5846ce0effc3e240ccc105a677771cd0939604bd57bd0fc318b1059"
       }
     },
     {
@@ -411,10 +411,10 @@
       },
       "excludes": "Excludes a SUBACK that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37 and 55).",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "eaa24fc0b",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "87f6fed0bd5ae98b81131746ebc5b1395e23f964074d3276203f4a285fedb296",
-        "mutant": "dbf78001e920bfc88d91bb96aac478ef31377345dfcbc9f1fca43b69303778b6"
+        "mutant": "8a0d577dcd90baebbaeb0c19680eace5a760a4d66fd984e8a315644745eb7419"
       }
     },
     {
@@ -439,10 +439,10 @@
       },
       "excludes": "Excludes a DISCONNECT that a Reason String takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (37).",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "eaa24fc0b",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "c812c2b51782db6731230f29e5b5192360006c8a692a652f3f390d0dfbfda537",
-        "mutant": "f4b3346fa77d565b1f57c2c914aab0b7b279e2cbe82f78030a94c35e27de8b66"
+        "mutant": "f789e825a24959b6d18d59f3fdcd68598090ad82c26b73c5239feae27c4510ec"
       }
     },
     {
@@ -467,10 +467,10 @@
       },
       "excludes": "Excludes a DISCONNECT that a User Property takes past the client's Maximum Packet Size, at 24 bytes and on both sides of the size at which the property fits (35).",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "eaa24fc0b",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "e0c201edf7ce5c9b42ba95c85481f02d7420e561fa175d7d3c3d696dce1c4523",
-        "mutant": "10228b1fa1a306c16d3f9d96714d931801411952db8d003252214fcaa82ba052"
+        "mutant": "abaf88c533bd072e99c39170aabd1fb06149822f394a49373e4e3d7ce9c67b2e"
       }
     },
     {
@@ -1533,10 +1533,10 @@
         "source": "audit:certify-wave10 (217423fa)"
       },
       "reviewed": {
-        "by": "independent review, QoS 0 order",
-        "at": "81212936c",
+        "by": "independent review, the count of the send window",
+        "at": "637f9a565",
         "witness": "23e10bafc3744189d2158dc66fc61246a15512b424188de46513de95ab925e61",
-        "mutant": "74f9dd776c788cc48c0b576ae0d8e347c7d1f2a73af0b59e4bb33acbe4decaf4"
+        "mutant": "7037a4eb32cae1f14620a1743350a800a0c0694c0cef75e281156e7dd17e3436"
       },
       "excludes": "Excludes withholding PUBACK or failing to deliver the incoming QoS 1 publication at zero send quota, and withholding PINGRESP while that quota remains zero."
     },
@@ -2980,9 +2980,9 @@
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
       "reviewed": {
-        "by": "independent review, wave13",
-        "at": "80e8e6d9",
-        "witness": "0fdd6b7d694462df3c6202f2afdd56d2c2ad56b37d3889ceacf0a25fe5de3308",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "fc25b0ce43da9900c660369bf97ffda36299fa0100d86f837144d560d1782ede",
         "mutant": "2232a8e243e53cee6bff3c2ab70bfd6d20eed6b9f451f780e1434f19f4037aaf"
       },
       "excludes": "Excludes conflating composed and decomposed \u00e9, or U+0378 and literal U+FFFD, when matching Topic Names against Topic Filters, with each subscriber receiving only its byte-exact spelling."
@@ -3008,9 +3008,9 @@
         "source": "audit:certify-wave13 (80e8e6d9)"
       },
       "reviewed": {
-        "by": "independent review, wave13",
-        "at": "80e8e6d9",
-        "witness": "edd81f88318c08bf42358e5e9dabb093f1e66480df19b94bb934c8886039cad1",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "a9765247fcd2b2fb0c96b1595df4a5f41fcd7efe7f53ca5f7a66849c810d4d4a",
         "mutant": "c3716a99009c4d48cec663ea5c6f55a671fed6048501544a5fe3e0db8cd275c4"
       },
       "excludes": "Excludes conflating composed and decomposed \u00e9, or U+0378 and literal U+FFFD, when matching Topic Names against Topic Filters, with each subscriber receiving only its byte-exact spelling."
@@ -3036,9 +3036,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "0c644c21fbc7c3ef76fa778c2ae15e269ea4dd278a79722fcfa3f9113dd26eb6",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "d495bb957626b34dd4c7b31c30acfcab81c4ce9c40db0f92e9a7198dc24f354a",
         "mutant": "e1209f3dedc1b016d225dca17d84fed66b1c3f8cb83cf35f15b2a0248d1e7813"
       },
       "excludes": "Excludes stripping leading or interior U+FEFF from the tested Topic Names or Topic Filters during matching, or from the forwarded Topic Name."
@@ -3064,9 +3064,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "373db253a1f0a35be555797e708d0a7ee879ea55d056f2b367d4d697fe17f650",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "c08c9eff103568f290d58f1e44c286adc9c5bb6b1d4a0e556548b6bde7a7f429",
         "mutant": "ad632ab2366680238a844f9228da27abc77972f94aedc7bdfd97c5ca42f4e861"
       },
       "excludes": "Excludes keeping the connection open or returning a complete acknowledgement for identifier zero on SUBSCRIBE, UNSUBSCRIBE, QoS 1 PUBLISH, or QoS 2 PUBLISH."
@@ -3093,9 +3093,9 @@
       },
       "excludes": "A broker that processes a PINGREQ carrying an illegal payload as an ordinary PINGREQ and keeps the connection open would fail this.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "9804e4de6703fdbb95f33659d1d4f6491a9f50a58ef5fac27c0bd051f09309fa",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "79760fcaf6a7955b1a42c0d163fb31ed3babcda43127bc1a527038c0e82af671",
         "mutant": "007acea5ede7756738c4043a07b79dfae11b98b4c5d48a375871cd64a74d64c4"
       }
     },
@@ -3122,9 +3122,9 @@
       },
       "excludes": "Excludes publishing the Will while the connection is alive or omitting it after connection loss in the scoped zero-Will-Delay, zero-Session-Expiry case.",
       "reviewed": {
-        "by": "independent review, line of the Wills",
-        "at": "97f38669a",
-        "witness": "edcfc2e0ad2acc9f54639a2e879e7912b9abdf8285d4d522a7ddc7995e6750b9",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "51f8c211ccfb7409957e99b5bcf87c1e613685739412b8ace22941f224f223b1",
         "mutant": "5f70a1ead7945c461872aec42957cb11bdc56f60fc1fd861c77ea3b08985b9cb"
       },
       "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here."
@@ -3151,9 +3151,9 @@
       },
       "excludes": "Excludes leaving the previously observed Will in the persistent session after normal DISCONNECT or publishing it on that disconnect or the subsequent loss of the resumed Will-less connection.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "01e7d409539f8c9f9bbbe8c65b1f5c0a51ac1e449848cd1c9216fa81fd9fff97",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "7a5bcffb4f9b2e704388f7fa118e670f72a90c67b0e5f9a37a05d2622a493cd6",
         "mutant": "d68548314e73a397a07b61a88cb7fdfa791b53f0a1f3d2d152c563f95d6216f1"
       }
     },
@@ -3840,10 +3840,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "fbaed5691da646c45a9d66ad283585e0f12cc24f27340be95ad028f7ca8ea3cc",
-        "mutant": "10673afbbd19830e08263b427ecac589d57461eb3d5fc9e20d2aaa3b93d4a890"
+        "mutant": "571b2bef8b147e11d2c1b747406114bce34a17baccaa6b46e8251b17a7f304e0"
       },
       "excludes": "Excludes answering SUBSCRIBE with SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
     },
@@ -3868,10 +3868,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "8e93b1d0098eb736e4b104125f105d14ca2fb5c0e9a1363192377f371d6aac8b",
-        "mutant": "370d2fa3f22b81324fd45ef0e53ab53b61929bffd51ac22e3d37b12446c78e37"
+        "mutant": "53f2f3eee51f96011d0356049340669138d613e20d7be3a1cdea36a0bc9d3998"
       },
       "excludes": "Excludes answering UNSUBSCRIBE with UNSUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
     },
@@ -3896,10 +3896,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "34cd7ddf462fa4f45692bfe98ac193252d29c19df54bc939e3d41d340cc8d626",
-        "mutant": "f7aa2d6b9e9d59de56ba8edc80d800d2907c229cb2735faf62aa5743559b5224"
+        "mutant": "ce96abce704714b6c6a87c2d3d04f63c43d988e064d391cf5943146eff9ac493"
       },
       "excludes": "Excludes keeping the connection open or returning a complete SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter, or when the sole filter contains a surrogate."
     },
@@ -3924,10 +3924,10 @@
         "source": "audit:certify-wave16 (f5aeefca)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "68ef4c06aebfc3e42bdb54f5dd9e2b3fc3626dbded1cf955c7e09a18add8a37a",
-        "mutant": "bb2ca15b809709122ba4a131ee7c03a96a9752cbe9c074acc4d9d640ab802898"
+        "mutant": "b1095424f2e7943e2e66d818d3c94aaadd58cee061793463f4e2dc80dc32df21"
       },
       "excludes": "Excludes acknowledging an UNSUBSCRIBE with malformed UTF-8 (0xFF in its sole or second filter, or a surrogate in its sole one), or with a padding byte between two valid filters, while accepting the contiguous control."
     },
@@ -4077,10 +4077,10 @@
       },
       "excludes": "Excludes granting an MQTT 5 shared subscription with the No Local bit set.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "5b64236e1a59f73f5cf80c7ad4d9eeee639497bf9bd578f5054aafae3e92108a",
-        "mutant": "4a84bb08d9353fd36b5fb8fd6ed5c8b4c2a750cf58d559ea6b5d7ef864320516"
+        "mutant": "3ab05bec6ec7accfebaa4e0c272de1d91ce778624b4260a4a8983b36b494745d"
       }
     },
     {
@@ -4492,10 +4492,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "ce5c839fb172bd65995d8555137c93581db6c53e850b4514e4d1e26a494af046",
-        "mutant": "49c540d1430b9335f0763d437a4859d1a111fabdc5c9655f16a7ae2cb5a2d10a"
+        "mutant": "87a377839224f65d273b91431fea3c4a82da7a09c6501960be45bce9d6728129"
       },
       "excludes": "Excludes a Reason String that takes PUBREL over the negotiated cap, including a 39-byte PUBREL at cap 38, while permitting it at 39."
     },
@@ -4520,10 +4520,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "995033a0cd592bb8cf37cabb5acbf27014712a11785038ea7f7d3a2b1ed8f1a3",
-        "mutant": "2dcbd04ccb205800b481abff62d16bd98aba41bb5aeb1fc39c7af74590ec9518"
+        "mutant": "343b938b1edd1372ceabbb9d469f0d0ff552faee0e5b4c5c8e72daf9efb30a6b"
       },
       "excludes": "Excludes a User Property that takes PUBREL over the negotiated cap, including a 37-byte PUBREL at cap 36, while permitting it at 37."
     },
@@ -4548,10 +4548,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "8d4d5f04224db2cb10c83c77c4f3cd5089ba879dcfc945b62f4507ad6967bc06",
-        "mutant": "e7d78e7b9f174cc4f1b552132ba400f45f668d25d1115a990ade3a13b233c752"
+        "mutant": "7afdd2a6ab656e18791a44ac12bde30aa81d9c53a751f773c2e039e265f877ae"
       },
       "excludes": "Excludes an oversized Reason String on either successful or 0x92 PUBCOMP, including the 38/39-byte boundary."
     },
@@ -4576,10 +4576,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "ac7919be887b361612c4d4ab4fa4f61eea3ae1d22a0155c365c98721eed918f1",
-        "mutant": "110839815b84eb86c5fe97862894597eea8716836ab9dad1818a24a0a4e8a67c"
+        "mutant": "30c7783be76849764558b7d235ab6c8b78572950d42366f3c46c1fc30b646acb"
       },
       "excludes": "Excludes an oversized User Property on either successful or 0x92 PUBCOMP, including the 36/37-byte boundary."
     },
@@ -4604,10 +4604,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "e18b4919fbb25b996e43c777a7baee13d0553feb0752a81bfd32ba9b8d559982",
-        "mutant": "8a9880e6af8fb7dff3daedde71589bce7f33bc5e5963fb227e6f23a0af1081e7"
+        "mutant": "eb982dde42cf86499958e32f8c446a3ec2757c7634f6b79fb6b1df8f777be78f"
       },
       "excludes": "Excludes a Reason String that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 38/39-byte boundary check."
     },
@@ -4632,10 +4632,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "4b9ef426d8ce9d07af0e562286c334ec1a54ae824218058599764df74c15d3c3",
-        "mutant": "81460aca1781eb94d81fff2ae4070384cba42989867e696222892d86d5156d43"
+        "mutant": "6d64bcdd01aa4d22758944158c554221ff8edb5cabba1653201a81b85f399077"
       },
       "excludes": "Excludes a User Property that takes a successful or 0x11 UNSUBACK over the client\u2019s cap, counting the trailing reason code in the 36/37-byte boundary check."
     },
@@ -4661,9 +4661,9 @@
       },
       "excludes": "Excludes publishing a Will Retain 0 Will live and then replaying it to a later subscriber before the marker.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "191f610d06664a02023b9bb28061991b6f779fdcc3ffadecfcc5db2a11ddc0b1",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "56923aa02f6ac19acabd9ccf99ad8ac9ee4031027cc33b1d0e72126b7300acb4",
         "mutant": "8408e02e43bb1211dcd8a9d8c7300bdde3a6f01900308ae61062cf21c1fdee5e"
       }
     },
@@ -4689,9 +4689,9 @@
       },
       "excludes": "Excludes publishing an MQTT 3.1.1 Will Retain 0 Will live and then replaying it to a later subscriber before the marker.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "eab49fa9a97ad182f1e47f132f8e43abbf6c3fd3b58d708190276d921dbe0b41",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "e67b899b86e27601dd889b243e0e89d43d256c1ed5af640f35e23b303639f2f0",
         "mutant": "0361d1066e285747a9427e1da8303dd3d8a679fb2a453e82453cca4596b1e619"
       }
     },
@@ -4717,9 +4717,9 @@
       },
       "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe.",
       "reviewed": {
-        "by": "independent review, l17-r1",
-        "at": "883d6a99",
-        "witness": "71cd9a837356b9cff7610dac57f5c34bb67a1fbf4e1403b9cfea0d627a1d4093",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "5c42ac20f5e2b5ad201fac244791e249afeb957e1e2201efc7f8a09881882071",
         "mutant": "9fa1562284bd7d600bd9a388a845e30e3c92b79979495208bb1b58a10fba61d2"
       }
     },
@@ -5804,9 +5804,9 @@
       },
       "excludes": "Excludes treating any nonzero DISCONNECT flag nibble as normal or closing silently without sending Malformed Packet reason 0x81.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "3627bbcd0d054e40db62e58c2c1521abb788fd3ecf1a156589b11f73d601ca79",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "0f5fd58fd3100658b9b087de4a1171c70cc736196bb7ad65f4a09a30562eaba0",
         "mutant": "1267df2b404d43e30c9c5fbf77d5e49b2d9ebd18617064e2f9869b583c378edd"
       },
       "reference": {
@@ -5838,9 +5838,9 @@
       },
       "excludes": "Excludes leaving the connection open or treating any nonzero DISCONNECT flag nibble as a normal disconnect that suppresses the Will.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "e7a9f1e2d183a91822af5dd01ec8baa74fcb9e6cda07e78cc078c4143d78509c",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "b4d75112baad1af9fb03ba56eadfa1cf2f17e4cf58645d2e47b6ff54449bfdb1",
         "mutant": "b5a0ada6e3e0f31f73120220a30c218d4820c3168c5ee61561e0920886d24777"
       }
     },
@@ -6518,10 +6518,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "a71ced53dc3bbe582ac09d287807b10c66c1a7fddcf962cd008d23253a1c1e8b",
-        "mutant": "ebe9790ea2e74628e3cd685fa08c1c81904eaabf98b14e0479ab1a34b8002846"
+        "mutant": "7da2d1a375685fe2a4bebabeb3e63c1bb8283c5ba3d7d6550ec23cce058ce900"
       },
       "excludes": "Excludes accepting reserved-bit masks 0x40, 0x80, or 0xC0 on a sole or second filter, or classifying one with a DISCONNECT reason other than Malformed Packet."
     },
@@ -6575,10 +6575,10 @@
       },
       "excludes": "Excludes losing, changing, or reordering payload bytes when an MQTT 3.1.1 PUBLISH body arrives across three TCP writes.",
       "reviewed": {
-        "by": "independent review, one time of the broker",
-        "at": "a730b6ebb5fd",
+        "by": "independent review, a packet whole at hand",
+        "at": "637f9a565",
         "witness": "c517909b19bfd687a5531199c96db1e464ca1e4b7ac47c16621c7a14ff1582c3",
-        "mutant": "b9d20f6af4204c449c0a3e595e5bb2786b7006f0148fd1f8f395d9e63171e6eb"
+        "mutant": "8389d36d3827c2e78209fc90e8f7ea0da86d05ce88115db24bfb2ecde6eaa727"
       }
     },
     {
@@ -6603,9 +6603,9 @@
       },
       "excludes": "Excludes retaining the confirmed Will in the surviving session after DISCONNECT 0x00 or publishing it then or when the resumed Will-less connection is lost.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "6a1123e0049775e49ad81f5b73945a4416684ea899c154ce1123f998b1b069f0",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "8f446586b8eb2902cfa9fad4cedc8e0a2e217948514ca6ad331e227cf85a2adc",
         "mutant": "d440e45302724ae1e62b0368e074a4af61dd463dee858dd2bf7ab10a0993361a"
       }
     },
@@ -6888,13 +6888,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Re-read at the stated commit: the test is unchanged; the planted defect does the same in the function that reads one filter."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "9d4561121280f414f3278a0e6e3b93f04ef28144e5703cedcec138aa4cb7c39a",
-        "mutant": "13344395bdbc93b89745103a04ac400b73b1e9eac091e2222b99a3ae519df660"
+        "mutant": "5c39244e3e2195f7802ea89c438cc52bf45765518fa5980f11cbe4556a17deef"
       },
       "excludes": "Excludes replaying only one of two wildcard matches, replaying a superseded value, or including the seeded nonmatching topic in the observed RH=0 replay."
     },
@@ -6917,13 +6917,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave13 (80e8e6d9)",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Re-read at the stated commit: the test is unchanged; the planted defect does the same in the function that reads one filter."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "5949184140bf5a51dc70b3a36ace9b4ab0e943fc1d8b4fd4c786d4322d391ea8",
-        "mutant": "e9f8bec424e79d662a1b3cf4e40087b06aa2e64f992f2cb11c085db7ddabd964"
+        "mutant": "daa23b87be4319e1ac5520abbd579c4ec38b615f065db2d6d453c00be0bf5c8d"
       },
       "excludes": "Excludes omitting either retained topic/payload pair on a new overlapping RH=1 wildcard subscription or replaying either pair before the live marker when that subscription is repeated."
     },
@@ -6946,13 +6946,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Re-read at the stated commit: the test is unchanged; the planted defect does the same in the function that reads one filter."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "19f66f2517b3741de786fbb53aad5efdc6b84705838ef35803ce4ef4f77a46ef",
-        "mutant": "650b6c727c83c8a4d93c5c4e303d56dad98ee5664e83409aba993508026876d0"
+        "mutant": "7bd9c669e6d01cbe7913c2a7b8dae38c6652ebf800ff5691a51cd56530b9c9ee"
       },
       "excludes": "Excludes replaying the superseded payload on the overwritten topic or omitting either latest retained value when a new wildcard subscription matches both topics."
     },
@@ -7033,13 +7033,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "The Will the mutant keeps is an armed Will of a session without a connection, which the store's reader refuses to read; the witness counts that as a Will not shown gone. It is the only cause of the refusal: a reader that admits it finds one Will stored, and the same assertion fails."
+        "note": "The defect leaves the armed Will of a session without a connection in the store. The store's own reader refuses such a store, so the witness counts the rows of the Wills themselves: one is still stored after the DISCONNECT, and the assertion says so."
       },
       "excludes": "Excludes leaving the Will in the surviving session after DISCONNECT 0x00 or publishing it when that session later resumes without a Will and loses its connection.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "5d3657a03f58e2f6d95fa39e17ecc2badb84bbe8fad59ddeb283ff3f57a37385",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "25980d54f7513944c5038df3c80fe85956ef383e974aadf0ed0f23b053a497c1",
         "mutant": "842d5a9050aaadd85493066c6bf8d973e5ffaef97dbfef36484c8011522dac1c"
       }
     },
@@ -7065,9 +7065,9 @@
       },
       "excludes": "Excludes retaining the published Will in session state before resumption or publishing it a second time across resumption and loss.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "a6054f649231ef9e75e0239af0303cb598a5d71a9af90076df73252914cf6f8b",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "2c182fe2407d50b55b5fa3cbc0b43d0b48b9e967bcbcbb6dd2f65aee9aff8532",
         "mutant": "46f7c8a128a5a973ab811bd886c370594d51db04db90b278a703b0dbe96a5260"
       }
     },
@@ -7092,9 +7092,9 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "4ce2cc784bd756b8338f80b92c0423fd3fbc254d2773fe373fd6c771a45ffeeb",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "32a490e2c0d3f0992e44164cd4333ac8c096af009f596f266d5b971835e9973c",
         "mutant": "18fcfa65962c7eee263dc6bf59b84bc395b2b243fada672d6d47b2b2429f8066"
       },
       "excludes": "Excludes stripping leading or interior U+FEFF during matching or forwarding, with separate subscribers for the marked and plain spellings and byte-exact delivery checks."
@@ -7121,9 +7121,9 @@
       },
       "excludes": "Excludes losing either of two concurrently registered Wills or associating one with the wrong session, as each connection loss must publish only its own Will topic.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "4d80d99495abe6366a1cdd6fd1d3ab6fba8eb3b53cf74be9ed6541e20f711f2a",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "e0d83e1676828da9dcb815042046147bf3ff49bd906c07a032b77c361da1b16e",
         "mutant": "748be45f0f2f02648430be37fca6bf4bca1741e2fcafcc5666ad04c9a336cd99"
       }
     },
@@ -7149,9 +7149,9 @@
       },
       "excludes": "Excludes publishing an MQTT 5 Will with Will Retain 1 only to current subscribers, leaving a later matching subscriber without the Will payload.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "27d624a4b6a7d4238783d3872b3af9d2ece87f2b9f622ce927f38f7b8d0a8f93",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "85c0417482de08b85182e3a9d5edb0e167d5eedd16b97fcafbf68bbb961655e7",
         "mutant": "3422c8502fc7cb66b3c6cb2eee3ed905f523597ab764efdd9952876f6bd8e445"
       }
     },
@@ -7177,9 +7177,9 @@
       },
       "excludes": "Excludes publishing an MQTT 3.1.1 Will with Will Retain 1 only to current subscribers, leaving a later matching subscriber without the Will payload.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "9708c135c5ba8aeca2c7f1a35a46fedf4516bf20bd40b73757d92693602762d2",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "15e731d3390470b2a20cd5dc809a7334eaea090abb6c02e5e87ec133df20af8b",
         "mutant": "1270152ded4b431d436d207eff827445ea33664452b6615d7b4d818e875b1bbe"
       }
     },
@@ -7261,10 +7261,10 @@
       },
       "excludes": "Excludes forwarding a client\u2019s own matching QoS 0 publication back to it through its No Local subscription.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "4acc8a06656bc21a874f7c10b92242799f8dcaaab53eb7ebc6cc922e03807686",
-        "mutant": "9545ec28225319124e47e7de739866fafe6c473cb47850f16497c9b97e8de739"
+        "mutant": "1af03f09d0580ae58b0707d15aa0722fe5cf6e84d6ccaa2651a662cd48e06dcb"
       }
     },
     {
@@ -7435,10 +7435,10 @@
       },
       "excludes": "Excludes including Session Expiry Interval in the broker\u2019s DISCONNECT for malformed SUBSCRIBE options.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "cc30f5396797053e4e18cc3ea903c9e6e02759186b7cbea04902307901547bbd",
-        "mutant": "1243deffab53fd8598832367424d5195c5e934b0cbd2f78490385cedddc23da2"
+        "mutant": "95cb5f39a44d8393dfc02e202e80a778148980f31ed421ad10ebfd855436217f"
       }
     },
     {
@@ -7463,10 +7463,10 @@
       },
       "excludes": "Excludes losing or reversing either of two MQTT 5 QoS 0 PUBLISH packets sent in a single TCP write.",
       "reviewed": {
-        "by": "independent review, one time of the broker",
-        "at": "a730b6ebb5fd",
+        "by": "independent review, a packet whole at hand",
+        "at": "637f9a565",
         "witness": "6dc808b47a05a800f578a41777e4872789e27656191e55b7fd9adb01bddb9b12",
-        "mutant": "9b02325de38e5c7a97713688134f22210a9476655f5cde1366ccbd77bae8d7b9"
+        "mutant": "04e52eaa7db7072f3c5596178cd0e612734d33f12e1f2ee3c2257c42a9dc2077"
       }
     },
     {
@@ -7750,10 +7750,10 @@
       },
       "excludes": "A broker that sends a PINGRESP after its DISCONNECT for malformed subscription options would fail this.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "4004b68b2d44024998ae8aecec367de9dc246ea046ee129949188cca54aa314f",
-        "mutant": "d6cc63defd430675ffc9778f9b57410d1d4e0ff777afa1b05e3400e6c9fed0a3"
+        "mutant": "80503969e2c18f56d0ab4687a31c3a86738e732fb931853f4cf039f8c934841d"
       }
     },
     {
@@ -7890,10 +7890,10 @@
       },
       "excludes": "Excludes deleting a held wildcard for a nonidentical literal or vice versa, and continuing to route after an exact removal of either filter.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "bd87e18aeeb32250756412f08cde36fd7053a7aa10cd61ecfb944d87a145d012",
-        "mutant": "a6b183ba3cfd0eee2fd2adc9dcd9a4652b1e8fcaa59c10324defa67367daa419"
+        "mutant": "9db3b19314cb3445fa421b6e7957e3753f70fbab4ef83e3df92bf77c4f417d60"
       }
     },
     {
@@ -7918,10 +7918,10 @@
       },
       "excludes": "Excludes treating a literal and a wildcard as interchangeable on UNSUBSCRIBE in either direction, or continuing to route after an exact removal.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, filters read as they are served",
+        "at": "bf3089a47",
         "witness": "65d70bb22e5a1cd430f036c9bb4ff63399ea96aa806318cd8eb1055294ad17f8",
-        "mutant": "f2c50f22ea50bd50cf648051a9b8cc74cbc44f0e1c78f1ed6744e309413a8f37"
+        "mutant": "beac855af1f3f3f7aec3d6ca36311c27380fc216836245cd6130c7c9dff93a7c"
       }
     },
     {
@@ -8546,13 +8546,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "The Will the mutant keeps is an armed Will of a session without a connection, which the store's reader refuses to read; the witness counts that as a Will not shown gone. It is the only cause of the refusal: a reader that admits it finds one Will stored, and the same assertion fails."
+        "note": "The defect leaves the armed Will of a session without a connection in the store. The store's own reader refuses such a store, so the witness counts the rows of the Wills themselves: one is still stored after the DISCONNECT, and the assertion says so."
       },
       "excludes": "Excludes leaving the Will stored in the persistent session after DISCONNECT, even if a later reconnect would clear it before publication.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "6452389afb657839ebdfd8a7ab2ec5e44bc9451143089569d993b00dc7e1f8ce",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "43e064c7e5a7b5485b3158ab09a02274e314695efa314c44344d7a4092b676e6",
         "mutant": "4b4d07e6d8e1adb9c10b3addf92ca573a84f4d2c8899109b4fdc43ec74670e0f"
       }
     },
@@ -8578,9 +8578,9 @@
       },
       "excludes": "Excludes retaining the published Will in the persistent 3.1.1 session before resumption or publishing it again after resumption and loss.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "632736896b4cfdc0f023d6ef4fe6d0f0e848c562392a5e0ada207f46e5af034b",
+        "by": "independent review, the rows of the Wills",
+        "at": "bdda198b4",
+        "witness": "d7854d8f309227caed25c970751e67b0b26565a295eef94824e95e1e4131b0e8",
         "mutant": "79563ded499d6af4501c79ef18d16f5c5337e5a1a96510e07d5e80ce3f735b48"
       }
     },

@@ -99,7 +99,7 @@ pub(super) fn write_completion() -> (&'static str, u32) {
     wake_site(
         "src/net.rs",
         include_str!("../net.rs"),
-        "            if pushed_written || pushed_progress {\n                moved = true;\n                if let Some(st) = stalled.as_mut() {\n                    st.stalled_since = None;\n                }\n                #[cfg(test)]\n                self.changed.notify_one();\n                self.mark_active();",
+        "            if pushed_written || pushed_progress {\n                moved = true;\n                if let Some(st) = stalled.as_mut() {\n                    st.stalled_since = None;\n                }\n                #[cfg(test)]\n                self.changed.notify_one();\n                if wakes {\n                    self.mark_active();",
         "self.mark_active();",
     )
 }
@@ -207,7 +207,7 @@ pub(super) fn released_from_a_wait(
         let before = runtime.progress;
         runtime.turn_at(now).unwrap();
         let idle = runtime.progress == before;
-        let end = runtime.after_pass(idle, true, now);
+        let end = super::page_admission::pass_end(runtime, idle, now);
         let Some(until) = end.wait_until() else {
             continue;
         };
@@ -282,7 +282,7 @@ pub(super) fn released_from_a_wait(
             let before = runtime.progress;
             runtime.turn_at(now).unwrap();
             let idle = runtime.progress == before;
-            let end = runtime.after_pass(idle, true, now);
+            let end = super::page_admission::pass_end(runtime, idle, now);
             if !standing(runtime) {
                 break None;
             }

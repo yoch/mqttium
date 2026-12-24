@@ -549,6 +549,16 @@ impl Owner {
     pub(super) fn session_is_changing(&self, session: SessionId) -> bool {
         (self.lifecycle.iter()).any(|f| Self::target_session(&f.command.action) == Some(session))
     }
+    /// Whether the store may have ended `session` before this owner knows it:
+    /// an operation on it has no answer yet or, on a shard, which asks for
+    /// none and is told of an end once it is done, it has no connection.
+    pub(super) fn session_may_have_ended(&self, session: SessionId) -> bool {
+        if self.lifecycle_enabled {
+            self.session_is_changing(session)
+        } else {
+            self.connection_of(session).is_none()
+        }
+    }
     #[must_use]
     pub fn lifecycle_dispatch(&self) -> Option<(OperationId, DeadlineToken)> {
         self.lifecycle

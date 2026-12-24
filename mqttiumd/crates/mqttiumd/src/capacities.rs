@@ -63,10 +63,20 @@ impl Capacities {
         self.sessions * crate::receiving::MAXIMUM as u32
     }
 
+    /// The exchange slots of the store: those of the owner, and one for each
+    /// message the store may hold, which it takes from its claim until its
+    /// client has acknowledged it. So neither the messages that clients leave
+    /// unacknowledged nor the exchanges they leave open take the slots of the
+    /// others.
+    #[must_use]
+    pub const fn stored_exchange_slots(&self) -> u64 {
+        self.exchange_slots() as u64 + self.stored_messages as u64
+    }
+
     /// The rows of an owner's delivery table: every message the store admits,
     /// since a recovery reads every stored delivery, those of absent
-    /// sessions included. It is also the bound of the outgoing
-    /// bindings (`Limits::outgoing_bindings`).
+    /// sessions included. It is also the bound of a delivery shard's
+    /// outgoing bindings (`Limits::outgoing_bindings`).
     #[inline]
     #[must_use]
     pub const fn delivery_rows(&self) -> usize {
@@ -311,7 +321,7 @@ mod tests {
         let store = crate::writer::run_limits(1 << 20, &small);
         assert_eq!(
             (store.max_sessions, store.exchange_slots.get()),
-            (3, 3 * crate::receiving::MAXIMUM as u64)
+            (3, 3 * crate::receiving::MAXIMUM as u64 + 16)
         );
         assert_eq!(
             (store.max_subscriptions, store.max_subscriptions_per_session),

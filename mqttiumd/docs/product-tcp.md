@@ -112,8 +112,8 @@ in its `restart_required` record.
 | `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer. Keep it longer than `mqttiumd_credit_timeout`: the end of a connection may wait that long for what its client sent before it |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance, or on a TLS listener from the start of its handshake, to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`); also how long the end of a connection waits, without progress, for the packets received before it | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept, and gives up sooner what a client sent just before it left |
-| `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole; on TLS, each record. When unfinished packets hold more than their third of `mqttiumd_transit_messages_limit`, the largest have 5 s in all, counted from the first moment no more of their bytes were there to read (`packet_room_needed`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
-| `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 2 s at most once the broker has decided to close the connection, or the client has ended its input. It can be closed sooner when others need the memory it holds (`write_room_needed`, see `mqttiumd_transit_messages_limit`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
+| `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole. On TLS, a record a client has started has the same time, whatever its Keep Alive, 0 included; one that brings nothing to a packet does not start the time of that packet again. When unfinished packets hold more than their third of `mqttiumd_transit_messages_limit`, the largest have 5 s in all, counted from the first moment no more of their bytes were there to read (`packet_room_needed`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
+| `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 2 s at most once the broker has decided to close the connection, or the client has ended its input: in MQTT 5, a device that comes back when its link has just been cut can wait as long for its CONNACK. It can be closed sooner when others need the memory it holds (`write_room_needed`, see `mqttiumd_transit_messages_limit`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
 | `mqttiumd_tls_handshake_timeout` | Time a client of a TLS listener may take to send its first TLS record, from the accept, and then time its handshake may take, from the place it is given (`mqttiumd_tls_max_handshakes`); past either `tls_handshake_deadline` closes it. The wait for a place, between the two, is the broker's and is not counted | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a silent connection, or a handshake place for a client that never finishes, longer; lowering frees them sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the same place there: otherwise the start and `check-config` refuse the configuration |
 | `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next clients of that listener wait, accepted, for a place | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait for a place. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
@@ -898,17 +898,22 @@ outgoing delivery table of 65,536 entries: one
 entry for every reference the durable account admits. A restart gives an entry
 to each stored delivery already claimed for its client; those still queued stay
 in the store until their session has room to send them.
-The outgoing identifier bindings (a PUBREL's packet identifier bound to its
-delivery until PUBCOMP) are bounded by that table: 65,536 per owner, the
-coordinator and each delivery shard alike, whatever `--max-connections`, since
-each binding names a distinct live delivery row. They are not the PUBLISH
-window: PUBRELs a resumed session is sent again take no place of the new
+A delivery shard binds the packet identifier of each QoS 1 or 2 PUBLISH and each
+PUBREL it sends to its delivery, until the client has answered it: at most
+65,536 bindings in each shard, whatever `--max-connections`, since each names a
+distinct live delivery. The coordinator has none: its own table finds the
+delivery by its packet identifier. A binding is not a place of the PUBLISH
+window: PUBRELs a resumed session is sent again take none of the new
 connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
 a volatile queue of 32,768 entries. The memory of both is that of
 `mqttiumd_transit_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
-account has 65,536 references and 32,768 exchange slots, and the memory
-`mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
+account has 65,536 references, 98,304 exchange slots and the memory
+`mqttiumd_stored_messages_limit` gives the stored messages. The slots are eight
+for each session, for incoming QoS 2, and one for each message the store may
+hold, which an outgoing QoS 1 or 2 message takes until its client has
+acknowledged it: what some clients leave unacknowledged takes no slot of the
+others. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
 eight announced by the broker is the incoming limit. QoS 0 uses no such slot.
 
@@ -921,7 +926,7 @@ recorded. Separate
 reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
 never in the owner reactor. A packet that has begun to arrive has 60 seconds
 without a byte of it (`mqttiumd_partial_packet_timeout`), again after each
-byte, or 5 seconds in all when it is among the largest and unfinished packets
+byte, as a TLS record has, or 5 seconds in all when it is among the largest and unfinished packets
 hold more than their third of `mqttiumd_transit_messages_limit`
 (`packet_room_needed`); a packet counts there from 4 KiB of room. No socket is
 left unread to make room. CONNECT has 3 seconds from the accept
@@ -1712,14 +1717,16 @@ negative PUBACK reasons keep the existing durable terminal behavior.
 
 The TCP adapter freezes a PUBACK's full occurrence target, or explicit absence
 of target, after dequeuing and decoding the reader-channel packet and before
-enqueueing the owner input. Accepted emission metadata is registered before
-the socket writer can send the frame, so a legitimate early PUBACK does not
-wait for the local Written callback. Already associated observations, store
-results, write callbacks and connection generations cannot migrate to a later
-occupant of the same resource number. Bytes still in the earlier reader
-channel/socket are outside this observation boundary. Arbitrary identical
-wire ACKs first observed after reuse carry no internal claim identity; the
-broker cannot promise to distinguish them as old packets.
+enqueueing the owner input. The target is the owner's live delivery that holds
+the identifier on that connection, once the connection's output has accepted
+its PUBLISH or PUBREL: a legitimate early PUBACK does not wait for the local
+Written callback, and a frame that was not sent is no target. Already
+associated observations, store results, write callbacks and connection
+generations cannot migrate to a later occupant of the same resource number.
+Bytes still in the earlier reader channel/socket are outside this observation
+boundary. Arbitrary identical wire ACKs first observed after reuse carry no
+internal claim identity; the broker cannot promise to distinguish them as old
+packets.
 
 The autonomous finite reception uses normal mqttium/Paho public clients and a
 separate bounded TCP observer, requiring at least 65537 numbered outgoing QoS 1
@@ -1890,9 +1897,14 @@ QoS1/2 retained changes, complete live fanout, reference/account updates and
 receipt are one admission transaction. QoS2 changes at admission before PUBREC;
 PUBREL only releases its inbound marker. Retained QoS0 uses its own durable
 operation without a Packet Identifier, acknowledgement, inbound slot or Receive
-Maximum credit. Up to 256 of its commands are held at once, within their quarter
-of the room of the messages being accepted, and at most half of the commands
-that the store is given at once are theirs. None waits for another, nor does a
+Maximum credit. As many of its commands are held at once as one commit takes
+(64 with `durable`, 256 with `log` or `volatile`), within their quarter of the
+room of the messages being accepted, and at most half of the commands that the
+store is given at once are theirs. The message of another client, once it is
+given to the store, is thus behind those of one commit at most, however long the
+flow is. Before that it may wait in one line with all the packets that have no
+room yet, also behind the retained ones: a QoS1/2 PUBLISH does while any session
+opens or ends, or a subscription changes. None waits for another, nor does a
 SUBSCRIBE wait for them, even if the outcome of one is uncertain. The values
 keep their order on each topic. One that the store refused without executing it
 is issued again, once the later ones of its topic are answered and no

@@ -76,7 +76,7 @@ impl Runtime<'_> {
         );
         let _ = writeln!(out, "timers {:?}", self.timers.keys().collect::<Vec<_>>());
         let _ = writeln!(out, "bindings {:?}", self.cached_bindings);
-        let _ = writeln!(out, "outgoing_bindings {:?}", self.outgoing_bindings);
+        let _ = writeln!(out, "awaited_acks {:?}", self.awaited_acks());
         let _ = writeln!(out, "inflight {:?}", self.inflight);
         let _ = writeln!(out, "terminal_effects {:?}", self.terminal_effects);
         let _ = writeln!(out, "queued_work {:?}", self.queued_work_sessions);

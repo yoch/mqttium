@@ -482,3 +482,83 @@ fn a_start_records_what_the_stored_messages_may_take() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Two deliveries of one session under one packet identifier: a PUBACK would
+/// name either. The stored table refuses them, and the start does not count
+/// on it: it refuses a store whose table has lost that rule.
+#[test]
+fn a_session_with_two_deliveries_under_one_identifier_refuses_the_start() {
+    for mode in ["durable", "log", "volatile"] {
+        for same in [false, true] {
+            let dir = temp_dir(&format!("identifier-{mode}-{same}"));
+            let db = dir.join("store.sqlite");
+            let args = limited(&db, mode, "4M");
+            let mut broker = Broker::start(&args);
+            let mut subscriber = TcpStream::connect(broker.client.peer_addr().unwrap()).unwrap();
+            (subscriber.set_read_timeout(Some(Duration::from_secs(20)))).unwrap();
+            subscriber
+                .write_all(b"\x10\x0d\0\x04MQTT\x04\0\0\0\0\x01s")
+                .unwrap();
+            let mut connack = [0; 4];
+            subscriber.read_exact(&mut connack).unwrap();
+            assert_eq!(connack, [0x20, 2, 0, 0]);
+            subscriber
+                .write_all(&[0x82, 6, 0, 1, 0, 1, b't', 1])
+                .unwrap();
+            let mut suback = [0; 5];
+            subscriber.read_exact(&mut suback).unwrap();
+            assert_eq!(suback, [0x90, 3, 0, 1, 1]);
+            for identifier in [1, 2] {
+                broker
+                    .client
+                    .write_all(&[0x32, 6, 0, 1, b't', 0, identifier, b'm'])
+                    .unwrap();
+                let mut publish = [0; 8];
+                subscriber.read_exact(&mut publish).unwrap();
+                assert_eq!(publish, [0x32, 6, 0, 1, b't', 0, identifier, b'm']);
+                let mut puback = [0; 4];
+                broker.client.read_exact(&mut puback).unwrap();
+                assert_eq!(puback, [0x40, 2, 0, identifier]);
+            }
+            broker.stop();
+
+            let stored = rusqlite::Connection::open(&db).unwrap();
+            let one = "UPDATE outbound SET packet_id = 1";
+            let refused = stored.execute(one, []).unwrap_err().to_string();
+            assert!(refused.contains("UNIQUE"), "{mode}: {refused}");
+            stored
+                .execute_batch(
+                    "BEGIN;
+                     CREATE TABLE altered (
+                         publication BLOB NOT NULL,
+                         idx INTEGER NOT NULL,
+                         target BLOB NOT NULL,
+                         target_revision BLOB NOT NULL,
+                         packet_id INTEGER NOT NULL,
+                         claim BLOB NOT NULL,
+                         PRIMARY KEY (publication, idx)
+                     ) STRICT, WITHOUT ROWID;
+                     INSERT INTO altered SELECT publication, idx, target, target_revision,
+                                                packet_id, claim FROM outbound;
+                     DROP TABLE outbound;
+                     ALTER TABLE altered RENAME TO outbound;
+                     COMMIT",
+                )
+                .unwrap();
+            if same {
+                assert_eq!(stored.execute(one, []).unwrap(), 2, "{mode}");
+            }
+            stored.close().unwrap();
+
+            if same {
+                let (code, stderr) = start(&args.iter().map(String::as_str).collect::<Vec<_>>());
+                assert_eq!(code, 2, "{mode}: {stderr}");
+                let refused = details(&db, "startup_or_runtime_refused");
+                assert_eq!(refused["code"], "core_fault", "{mode}: {refused}");
+            } else {
+                Broker::start(&args).stop();
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}

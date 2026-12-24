@@ -3,7 +3,7 @@ pub(super) use super::connections::Connection;
 use super::connections::{Connections, Read};
 pub(super) use super::deliveries::Delivery;
 use super::deliveries::{
-    CLIENT_BYTES, CLIENT_MOST, Deliveries, Holder, Phase, REPORT_BYTES, Room, Sent,
+    CLIENT_BYTES, CLIENT_MOST, ClaimAnswers, Deliveries, Holder, Phase, REPORT_BYTES, Room, Sent,
     SessionDeliveries,
 };
 use super::*;
@@ -1403,7 +1403,7 @@ impl State {
         self.deliveries.slot_of(id)
     }
 
-    fn active(&self, generation: ConnectionGeneration) -> usize {
+    pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
         self.deliveries.active(generation)
     }
 
@@ -1471,10 +1471,6 @@ impl State {
         self.deliveries.evict_expired(now, evicted);
     }
 
-    pub(super) fn has_control_work(&self, now: Option<MessageTime>) -> bool {
-        self.deliveries.has_control_work(now)
-    }
-
     pub(super) fn close_work(&self) -> u64 {
         if self.connections.is_empty() {
             0
@@ -1540,7 +1536,7 @@ impl State {
             || self.deliveries.deadline_is_live(token)
     }
 
-    pub(super) fn known(&self, operation: OperationId) -> Option<&Finished> {
+    pub(super) fn known(&self, operation: OperationId) -> Option<Finished> {
         self.deliveries.known_claim_result(operation)
     }
 
@@ -1658,6 +1654,7 @@ impl Owner {
         let sd = self.pubsub.deliveries.session(session);
         if self.receipts.control_available()
             && !self.pubsub.deliveries.control_candidates().is_empty()
+            && !self.session_is_changing(session)
             && sd.is_some_and(|sd| {
                 sd.all.iter().any(|idx| {
                     self.pubsub
@@ -2898,6 +2895,7 @@ impl Owner {
             rescan_needed: false,
             caught_up: false,
             dirty_during_load: false,
+            unread: super::connections::NOT_UNREAD,
             leased: false,
             attached: !self.delegated_deliveries,
         };
@@ -2965,16 +2963,8 @@ impl Owner {
         })
     }
 
-    /// The row of the delivery `delivery` while it is live: what a
-    /// binding of its packet identifier, or its frame waiting in the box,
-    /// stands for. For checks.
-    #[must_use]
-    pub fn live_delivery_row(&self, delivery: DeliveryId) -> Option<usize> {
-        self.pubsub.deliveries.slot_of(delivery)
-    }
-
     /// The packet identifiers of the outgoing deliveries `session` holds:
-    /// those a binding of one of its connections can name.
+    /// those an acknowledgement of its client can name.
     pub fn outgoing_packet_ids(
         &self,
         session: SessionId,
@@ -2987,19 +2977,31 @@ impl Owner {
             .filter_map(|index| deliveries.row(index).claim.map(|claim| claim.packet_id))
     }
 
-    /// The packet identifier of the outgoing delivery whose frame is
-    /// `frame`, if it is one's.
+    /// What an acknowledgement of `packet_id` read now on `connection` names:
+    /// the delivery whose PUBLISH or PUBREL an adapter accepted for that
+    /// connection, and that still waits for one. A frame that waits in the
+    /// box was not sent: nothing the peer said can be about it.
     #[must_use]
-    pub fn outgoing_packet_id_of(&self, frame: EffectId) -> Option<OutboundPacketId> {
-        let deliveries = &self.pubsub.deliveries;
-        deliveries
-            .slot_by_frame(frame)
-            .and_then(|index| deliveries.row(index).claim)
-            .map(|claim| claim.packet_id)
+    pub fn sent_ack_target(
+        &self,
+        connection: ConnectionKey,
+        packet_id: OutboundPacketId,
+    ) -> Option<PubackTarget> {
+        self.outgoing_ack_target(connection, packet_id, |delivery, _| {
+            delivery.qos != Qos::AtMostOnce && matches!(delivery.phase, Phase::AwaitPuback)
+        })
+        .filter(|target| !self.outbox.holds(target.frame))
     }
 
-    /// Fused check used by runtime outgoing-binding pruning: verifies in a
-    /// single lookup whether `(connection, packet_id)` still resolves to
+    /// The outgoing deliveries whose PUBLISH or PUBREL was emitted and that
+    /// are not over.
+    #[must_use]
+    pub fn emitted_deliveries(&self) -> usize {
+        self.pubsub.deliveries.frames()
+    }
+
+    /// Fused check used by a delivery shard's outgoing-binding pruning: verifies
+    /// in a single lookup whether `(connection, packet_id)` still resolves to
     /// `target` for either QoS 1 PUBACK or QoS 2 PUBREC.
     #[must_use]
     pub fn outgoing_binding_is_live(
@@ -3513,26 +3515,36 @@ impl Owner {
         count
     }
 
+    /// The expired messages to remove now, which no connection ever sent. Those
+    /// of a session with an operation in flight wait for its answer: the store
+    /// may have ended the session, and removed them with it. At most
+    /// `MAX_CONCURRENT_SESSION_OPENS` (16) sessions have one.
+    fn removals_due(&self) -> impl Iterator<Item = (usize, &Delivery)> {
+        let deliveries = &self.pubsub.deliveries;
+        let candidates = deliveries.control_candidates().iter();
+        candidates
+            .map(|&slot| (slot, deliveries.row(slot)))
+            .filter(|(_, d)| {
+                d.control_ready(self.message_now) && !self.session_is_changing(d.target)
+            })
+    }
+
+    /// Whether a wake would find a message to remove.
+    pub(super) fn has_control_work(&self) -> bool {
+        self.removals_due().next().is_some()
+    }
+
     pub(super) fn plan_pubsub_control_work(
         &self,
         session: Option<SessionId>,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
-        if !self.receipts.control_available()
-            || self.pubsub.deliveries.control_candidates().is_empty()
-        {
+        if !self.receipts.control_available() {
             return Ok(None);
         }
         let Some((slot, d)) = self
-            .pubsub
-            .deliveries
-            .control_candidates()
-            .iter()
-            .map(|&slot| (slot, self.pubsub.deliveries.row(slot)))
-            .filter(|(_, d)| {
-                session.is_none_or(|session| d.target == session)
-                    && d.control_ready(self.message_now)
-            })
+            .removals_due()
+            .filter(|(_, d)| session.is_none_or(|session| d.target == session))
             .min_by_key(|(_, d)| d.id)
         else {
             return Ok(None);
@@ -4480,15 +4492,23 @@ impl Owner {
                         finished: done,
                     })));
                 }
+                // The store no longer has the message: it expired, or a policy
+                // reload removed it, and the answer to that comes after this
+                // one, or the page that showed the message came after that
+                // answer. The client did nothing wrong: the message leaves
+                // the memory.
+                //
+                // A store that refused a message which it still holds would
+                // contradict the owner, and nothing here would tell. The
+                // message would wait for the next connection, which reads all
+                // of them again, and so would each one that is given its
+                // Packet Identifier until then. The event `store_result` shows
+                // each refusal.
                 if reason == RejectReason::PreconditionFailed
                     && matches!(
                         d.phase,
                         Phase::ClaimPending(_) | Phase::ConsumePending(_, _)
                     )
-                    && d.expiry().is_some_and(|expiry| {
-                        self.message_now
-                            .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
-                    })
                 {
                     return Ok(Some(changed(Change::Finished {
                         slot,
@@ -4518,13 +4538,24 @@ impl Owner {
                     })));
                 }
                 if matches!(d.phase, Phase::ExpirePending(_)) {
-                    if reason != RejectReason::Fenced {
-                        return Err(IMPOSSIBLE);
-                    }
-                    return Ok(Some(changed(Change::RetryDeferred {
-                        slot,
-                        finished: done,
-                    })));
+                    // The end of its session may have gone before it in the
+                    // store, and be read after it. The message went with the
+                    // session then: a policy reload and the removal of expired
+                    // messages leave alone those that are claimed.
+                    let gone = reason == RejectReason::PreconditionFailed
+                        && self.session_may_have_ended(d.target);
+                    let change = match reason {
+                        RejectReason::Fenced => Change::RetryDeferred {
+                            slot,
+                            finished: done,
+                        },
+                        _ if gone => Change::Finished {
+                            slot,
+                            finished: done,
+                        },
+                        _ => return Err(IMPOSSIBLE),
+                    };
+                    return Ok(Some(changed(change)));
                 }
                 // A fenced command was certainly not applied, and says
                 // nothing of what a client did: no connection is closed. A
@@ -5966,9 +5997,7 @@ impl Owner {
                 };
                 if let Some(connection) = held_for {
                     self.pubsub.deliveries.mutate(slot, |d| {
-                        d.phase =
-                            Phase::Qos0Ready(alloc::boxed::Box::new(finished.clone()), connection);
-                        d.claim_result = Some(alloc::boxed::Box::new(finished));
+                        d.phase = Phase::Qos0Ready(alloc::boxed::Box::new(finished), connection);
                         d.frame = None;
                     });
                 } else if emission.is_none() {
@@ -5976,8 +6005,7 @@ impl Owner {
                     self.pubsub.deliveries.remove(slot);
                 } else {
                     self.pubsub.deliveries.mutate(slot, |d| {
-                        d.phase = Phase::Qos0Writing(alloc::boxed::Box::new(finished.clone()));
-                        d.claim_result = Some(alloc::boxed::Box::new(finished));
+                        d.phase = Phase::Qos0Writing(alloc::boxed::Box::new(finished));
                         d.frame = emission;
                     });
                 }
@@ -6221,7 +6249,7 @@ impl Owner {
                     return Err(stale);
                 }
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.claim_result = Some(alloc::boxed::Box::new(finished));
+                    d.claim_answers = ClaimAnswers::of(finished);
                     d.phase = Phase::AwaitPuback;
                     if let Some(sent) = emission {
                         d.window = Some(sent.connection.generation);
@@ -6321,11 +6349,8 @@ impl Owner {
                     let row = self.pubsub.deliveries.row(slot);
                     (row.target, row.cursor(), row.claim.map(|c| c.packet_id))
                 };
-                let claim_result = self.pubsub.deliveries.row(slot).claim_result.clone();
-                if let Some(known) = claim_result
-                    && known.operation != finished.operation
-                {
-                    self.remember_finished(*known)?;
+                if let Some(claimed) = self.pubsub.deliveries.row(slot).claim_result() {
+                    self.remember_finished(claimed)?;
                 }
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);

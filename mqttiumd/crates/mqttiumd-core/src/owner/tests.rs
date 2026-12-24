@@ -2007,7 +2007,7 @@ fn qos1_reused_identifier_precedes_the_old_puback_write_receipt() {
     let mut world = World::connected();
     let first = world.submit(qos1_publish(7, 11, false));
     let old_ack = qos1_commit(&mut world, &first, 11);
-    assert_eq!(used(&world), (14, 1));
+    assert_eq!(used(&world), (0, 1));
     assert_eq!(
         world.phase(7),
         None,
@@ -2022,7 +2022,7 @@ fn qos1_reused_identifier_precedes_the_old_puback_write_receipt() {
         first.facts, second.facts,
         "equal bytes and DUP still form a new publication"
     );
-    assert_eq!(used(&world), (28, 2));
+    assert_eq!(used(&world), (14, 2));
     world.applied(written(&old_ack));
     assert_eq!(
         used(&world),
@@ -2034,7 +2034,7 @@ fn qos1_reused_identifier_precedes_the_old_puback_write_receipt() {
     let new_ack = qos1_commit(&mut world, &second, 12);
     assert_ne!(old_ack.0, new_ack.0);
     absorbed(&mut world, written(&old_ack));
-    assert_eq!(used(&world), (14, 1));
+    assert_eq!(used(&world), (0, 1));
     world.applied(written(&new_ack));
     assert_eq!(used(&world), (0, 0));
     assert!(world.owner.slots.is_empty());
@@ -2065,7 +2065,7 @@ fn qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does() {
         connection.generation = ConnectionGeneration::new(11);
     }
     absorbed(&mut world, wrong);
-    assert_eq!(used(&world), (14, 1));
+    assert_eq!(used(&world), (0, 1));
     world.applied(written(&ack));
     assert_eq!(used(&world), (0, 0));
     absorbed(&mut world, written(&ack));
@@ -2111,7 +2111,7 @@ fn qos1_refusal_uses_a_puback_reason_and_retains_its_credit_until_terminal() {
                 pubrel: None,
             }
         );
-        assert_eq!(used(&world), (14, 1));
+        assert_eq!(used(&world), (0, 1));
         world.applied(written(&effects[0]));
         assert_eq!(used(&world), (0, 0));
         let next = world.submit(qos1_publish(7, 2, true));
@@ -2201,11 +2201,11 @@ fn qos1_ack_slots_are_bounded_and_a_matching_receipt_reclaims_exactly_one() {
     ));
     assert_eq!(world.snapshot(), before);
     world.applied(written(&first_ack));
-    assert_eq!(used(&world), (14, 1));
+    assert_eq!(used(&world), (0, 1));
     let third = world.submit(qos1_publish(7, 3, false));
     assert_ne!(second.operation, third.operation);
     absorbed(&mut world, written(&first_ack));
-    assert_eq!(used(&world), (28, 2));
+    assert_eq!(used(&world), (14, 2));
     world.applied(written(&second_ack));
     assert_eq!(used(&world), (14, 1));
     assert_eq!(world.in_flight(7).operation, third.operation);
@@ -2325,7 +2325,7 @@ fn qos1_and_qos2_share_active_packet_identifiers_but_not_old_frame_receipts() {
     let qos1 = world.submit(qos1_publish(7, 20, false));
     let new_ack = qos1_commit(&mut world, &qos1, 20);
     absorbed(&mut world, written(&old_comp));
-    assert_eq!(used(&world), (14, 1));
+    assert_eq!(used(&world), (0, 1));
     world.applied(written(&new_ack));
     assert_eq!(used(&world), (0, 0));
 }
@@ -2374,7 +2374,7 @@ fn qos1_retained_puback_keeps_its_frozen_publish_occurrence_after_pi_reuse() {
         "late adapter acceptance cannot infer the reused PI's new order"
     );
     assert_eq!(world.owner.slots.len(), 2);
-    assert_eq!(used(&world), (28, 2));
+    assert_eq!(used(&world), (14, 2));
 }
 
 fn qos1_pending_world() -> World {
@@ -3632,9 +3632,8 @@ fn a_session_holds_a_bounded_number_of_exchanges_across_its_connections() {
     assert_eq!(used(&world), (0, 3));
 }
 
-/// Record 0061: an exchange holds the bytes of its payload until it
-/// awaits its PUBREL, by each way it gets there; an answer sent again
-/// changes nothing of its lease.
+/// Record 0061: an exchange holds the bytes of its payload until the store
+/// has answered; an answer sent again changes nothing of its lease.
 #[test]
 fn an_exchange_that_awaits_its_pubrel_holds_no_payload() {
     // Its answer was held behind an earlier one, then left.
@@ -3643,7 +3642,7 @@ fn an_exchange_that_awaits_its_pubrel_holds_no_payload() {
     let later = world.submit(ordered(CONN, 8, Qos::ExactlyOnce, 2));
     assert_eq!(used(&world), (34, 2));
     assert!(world.sent(committed(&later)).is_empty());
-    assert_eq!(used(&world), (34, 2), "a held answer keeps its payload");
+    assert_eq!(used(&world), (17, 2), "a held answer holds no payload");
     world.applied(committed(&earlier));
     assert_eq!(
         answered(&world.drain()),
@@ -3669,6 +3668,23 @@ fn an_exchange_that_awaits_its_pubrel_holds_no_payload() {
     assert_eq!(world.phase(8), AWAIT);
     // The admission still pending keeps its seven bytes.
     assert_eq!(used(&world), (17, 2));
+}
+
+/// The PUBACK of a publication, accepted or refused, may wait for a client
+/// that reads nothing: its exchange holds a place then, and no payload.
+#[test]
+fn an_exchange_whose_puback_is_not_written_holds_no_payload() {
+    for answer in [committed, rejected] {
+        let mut world = World::connected();
+        let flight = world.submit(ordered(CONN, 7, Qos::AtLeastOnce, 1));
+        assert_eq!(used(&world), (17, 1));
+        world.applied(answer(&flight));
+        let puback = world.drain();
+        assert_eq!(kinds(&puback), ["EmitPuback"]);
+        assert_eq!(used(&world), (0, 1));
+        world.applied(written(&puback[0]));
+        assert_eq!(used(&world), (0, 0));
+    }
 }
 
 /// Only publications of the same connection precede one another: an
@@ -3963,12 +3979,6 @@ fn a_publication_counts_its_topic_and_its_properties() {
             operation,
             reply: StoreReply::Outcome(refused),
         });
-        // An exchange at QoS 1 ends once its PUBACK is written.
-        for sent in world.drain() {
-            if answer_of(qos) == "PUBACK" && kinds(core::slice::from_ref(&sent)) == ["EmitPuback"] {
-                world.applied(written(&sent));
-            }
-        }
         world.applied(input);
     }
 }
@@ -8208,6 +8218,80 @@ fn product_pubsub_unknown_claim_and_finish_resolve_the_original_operation() {
     });
     assert!(world.drain().is_empty());
     assert_eq!(world.sent(work_available()), ["LoadWork"]);
+}
+
+/// The operation that claimed or consumed a delivery ended, and the delivery is
+/// still held: each effect that asked for its answer may bring one more, which
+/// agrees with the first or is a fault. The same once the delivery is gone.
+#[test]
+fn a_late_answer_about_a_delivery_still_held_is_judged() {
+    for qos in [Qos::AtLeastOnce, Qos::AtMostOnce] {
+        for resolved in [false, true] {
+            let mut world = product_world();
+            world.applied(product_settings(CONN, 1));
+            let mut item = work_item(0);
+            item.qos = qos;
+            load_work(&mut world, &[item], None);
+            let first = pubsub_flight(&mut world, work_available());
+            let mut asked = vec![first];
+            if resolved {
+                world.applied(deadline(first.deadline));
+                let (effect, Effect::ResolveAndFence { operation }) = world.drain()[0] else {
+                    panic!("a resolution")
+                };
+                assert_eq!(operation, first.operation);
+                asked.push(Flight { effect, ..first });
+            }
+            world.applied(committed(&first));
+            let sent = world.drain();
+            assert_eq!(sent.len(), 1, "one PUBLISH");
+            let contradiction = CoreFault::ContradictoryOutcome {
+                operation: first.operation,
+            };
+            let another = CommitFacts::RetainedQos0Stored {
+                publication: work_item(0).delivery.publication,
+            };
+            let judged = |world: &mut World| {
+                for flight in &asked {
+                    faulted(world, rejected(flight), contradiction);
+                    faulted(
+                        world,
+                        mismatch(flight),
+                        CoreFault::RecipeMismatch {
+                            operation: first.operation,
+                        },
+                    );
+                    let other = StoreOutcome::Committed(another);
+                    faulted(world, result(flight, other), contradiction);
+                    world.applied(committed(flight));
+                }
+                // An effect that asked for no answer about it.
+                let effect = EffectId {
+                    sequence: EffectSeq::new(1),
+                    ..first.effect
+                };
+                world.applied(rejected(&Flight { effect, ..first }));
+                assert!(world.drain().is_empty());
+            };
+            judged(&mut world);
+            if let (effect, Effect::EmitQos0 { connection, .. }) = sent[0] {
+                world.applied(Input::FrameResult {
+                    effect,
+                    connection,
+                    progress: FrameProgress::Written {
+                        confirmed: 4,
+                        total: 4,
+                    },
+                });
+            } else {
+                let finish = pubsub_flight(&mut world, outgoing_puback(CONN, 1, 0));
+                judged(&mut world);
+                world.applied(committed(&finish));
+            }
+            let _ = world.drain();
+            judged(&mut world);
+        }
+    }
 }
 
 #[test]

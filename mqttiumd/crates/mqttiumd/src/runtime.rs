@@ -22,9 +22,9 @@ use mqttiumd_contract::flat_map::{ScopedSeqMap, SegmentedMap, SegmentedSet};
 #[cfg(test)]
 use mqttiumd_contract::ids::DeadlineToken;
 use mqttiumd_contract::ids::{
-    AccountId, ConnectionGeneration, ConnectionKey, DeliveryId, EffectId, LogicalDuration,
-    LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId, Revision, RunEpoch,
-    SessionId, StoreIncarnation,
+    AccountId, ConnectionGeneration, ConnectionKey, DeliveryId, EffectId, EffectSeq,
+    LogicalDuration, LogicalOwnerId, LogicalTime, OperationId, OperationSeq, OutboundPacketId,
+    Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
@@ -90,10 +90,12 @@ pub(super) const fn page_quota(in_flight: usize) -> usize {
         WRITER_INPUTS - 1
     }
 }
-/// The retained messages at QoS 0 with the writer at once: half of its
-/// commands, the rest is for the others (`Owner::set_retained_in_flight`).
-const fn retained_in_flight(in_flight: usize) -> usize {
-    in_flight / 2
+/// The retained messages at QoS 0 with the writer at once: as many as one
+/// commit takes, since the command of another client is executed behind them,
+/// and half of the writer's commands at most, the rest is for the others
+/// (`Owner::set_retained_in_flight`).
+fn retained_in_flight(in_flight: usize, store: crate::writer::StorageMode) -> usize {
+    crate::writer::commit_group(store).min(in_flight / 2)
 }
 const DEADLINE_INPUTS: usize = 4;
 /// The core's continuations at a time (`Reserved::Continuation`): its
@@ -297,7 +299,8 @@ pub(crate) enum Runnable {
     /// A message-expiry page or a session-expiry batch can go on, or a
     /// policy reload's step can act (`Runtime::reload_immediate_work`).
     ScanLeft,
-    /// The pass made progress and left work.
+    /// The pass made progress and left work, or a report came that woke
+    /// nobody (`Runtime::tell_if_room_waits`).
     Progress,
     /// An input no attempt refused since the last productive pass.
     Untried,
@@ -349,11 +352,6 @@ pub(super) enum Reserved {
     /// The answer of a business `Persist`, of a business resolution or of
     /// a Will read: a place of the writer's reply storage.
     Reply,
-    /// An outgoing packet identifier bound to its delivery: not reserved,
-    /// bounded. Each binding, and each PUBLISH or PUBREL frame waiting in
-    /// the box, names a distinct live delivery row of the owner, whose
-    /// table has `Capacities::delivery_rows` rows at most.
-    Bindings,
     /// A continuation of the core: not reserved, bounded. It takes no
     /// ordinary place (`ordinary_room`); the core runs one QoS 0
     /// continuation and one release wake at a time, each with one
@@ -363,12 +361,7 @@ pub(super) enum Reserved {
 
 #[cfg(test)]
 impl Reserved {
-    const ALL: [Self; 4] = [
-        Self::Persist,
-        Self::Reply,
-        Self::Bindings,
-        Self::Continuation,
-    ];
+    const ALL: [Self; 3] = [Self::Persist, Self::Reply, Self::Continuation];
 }
 
 /// One quota of a `Reserved` resource: the effects queued in the box that
@@ -498,13 +491,10 @@ pub struct Limits {
     ordinary_inputs: usize,
     /// Effects the core may hold between two dispatches.
     effect_box: usize,
-    /// Outgoing packet identifiers in flight: the rows of an owner's
-    /// delivery table (`Capacities::delivery_rows`). Each binding, and each PUBLISH
-    /// or PUBREL waiting in the box, names a distinct live delivery row of
-    /// the owner that emitted it: a connection's window does not bound
-    /// them, since the PUBRELs sent again on a resumed session take no
-    /// place of the new connection's PUBLISH window. The table never
-    /// refuses a binding (`Runtime::check_reservations`).
+    /// The outgoing packet identifiers in flight that a delivery shard may
+    /// hold: the rows of its owner's delivery table
+    /// (`Capacities::delivery_rows`). Without shards that table is the only
+    /// record of them (`Owner::sent_ack_target`).
     pub(crate) outgoing_bindings: usize,
     pub(crate) timers: usize,
     /// Concurrent business commands/work reads allowed in flight to the writer.
@@ -765,6 +755,9 @@ struct CloseFacts {
 /// Idle and steady-state peers keep `cold == None` (zero heap bytes).
 #[derive(Default)]
 struct PeerCold {
+    /// The first PUBLISH or PUBREL of a delivery offered while the connection
+    /// was closing: it was not sent, nor is any after it (`Sink::try_submit`).
+    unsent_from: Option<EffectSeq>,
     opened_by_foreign: Option<OperationId>,
     /// The end of the peer's input, decided while the core applies the
     /// inputs queued before it (`Runtime::on_input_ended`): the facts the
@@ -2213,6 +2206,8 @@ struct Runtime<'a> {
     peers: PeerTable,
     topic_cache: codec::TopicCache,
     ready_peers: Arc<net::ReadyQueue>,
+    /// What `ready_peers` was last told (`net::ReadyQueue::want_room`).
+    room_wanted: bool,
     /// The packets in progress of every connection.
     arriving: Arc<net::Arriving>,
     ready_raw: Vec<u64>,
@@ -2370,8 +2365,9 @@ struct Runtime<'a> {
     /// outstanding.
     #[cfg(test)]
     hold_receipts_collected: bool,
-    /// A test holds the next Will page back from the lanes
-    /// (`held_results`): the read stays outstanding in the owner.
+    /// A test holds the next page with a Will back from the lanes
+    /// (`held_results`): the read stays outstanding in the owner. An empty
+    /// page passes: the first read of a run may come just before the Will.
     #[cfg(test)]
     hold_will_page: bool,
     /// A test holds the answer of this connection's Will barrier back
@@ -2473,10 +2469,10 @@ struct Runtime<'a> {
     cached_bindings: SegmentedMap<SessionId, ConnectionGeneration>,
     bindings_dirty: bool,
     /// The sessions whose binding may differ from the one cached: those
-    /// the owner bound or unbound (`learn_rebound`) and those that entered
+    /// the owner bound or unbound (`Owner::take_rebound`) and those that entered
     /// or left the cache, since the bindings were last refreshed.
     rebound: Vec<SessionId>,
-    /// The buffer of `learn_rebound`, empty between two calls.
+    /// The buffer of `refresh_bindings`, empty between two calls.
     scratch_rebound: Vec<ConnectionKey>,
     timers_dirty: bool,
     receipt_pressure_blocked: bool,
@@ -2506,7 +2502,6 @@ struct Runtime<'a> {
     deferred_ack_used: bool,
     retained_output: crate::retained_output::RetainedOutput,
     frames: ScopedSeqMap<EffectId, PendingFrame>,
-    outgoing_bindings: SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     puback_observation: u64,
     #[cfg(feature = "test-hooks")]
     copied_puback: Option<CopiedPuback>,
@@ -3321,8 +3316,28 @@ impl Runtime<'_> {
         if let Some(runnable) = self.pass_runnable(idle, accepts_drained) {
             return PassEnd::Again(runnable);
         }
+        if self.tell_if_room_waits() {
+            return PassEnd::Again(Runnable::Progress);
+        }
         self.settle_wait(now);
         PassEnd::WaitUntil(self.wait_end(now))
+    }
+
+    /// Before a wait: tells the transports whether something waits for what a
+    /// written message gives back. Its report ends the wait only then
+    /// (`net::WriteReport::Room`). Returns whether one may have come before
+    /// they were told, for another pass.
+    ///
+    /// It gives back two things: the bytes of its content, which a read of
+    /// stored messages waits for, and its place among `frames`, which an
+    /// effect waits for in the box or in `retained_output`. An input that the
+    /// core refused waits for one of these effects, or for something else.
+    pub(super) fn tell_if_room_waits(&mut self) -> bool {
+        let wanted = self.owner.reads_may_wait()
+            || !self.owner.outbox_is_empty()
+            || !self.retained_output.is_empty();
+        let told = std::mem::replace(&mut self.room_wanted, wanted);
+        told != wanted && self.ready_peers.want_room(wanted) && wanted
     }
 
     /// How a pass of the served loop ends (`runtime/start.rs`; the
@@ -3990,63 +4005,6 @@ impl Runtime<'_> {
                         total: LIFECYCLE_IN_FLIGHT,
                     },
                 ]
-            }
-            Reserved::Bindings => {
-                // Each binding and each PUBLISH or PUBREL frame waiting in
-                // the box names a distinct delivery, live in the owner's
-                // table (whose deliveries a delivery shard holds, with
-                // shards, the coordinator does not see).
-                let mut rows: BTreeMap<DeliveryId, &str> = BTreeMap::new();
-                let mut queued = 0;
-                for effect in self.owner.outbox().pending() {
-                    let (connection, delivery) = match effect.effect() {
-                        Effect::EmitPublish {
-                            connection,
-                            delivery,
-                            ..
-                        }
-                        | Effect::EmitFrame {
-                            connection,
-                            pubrel: Some((delivery, _)),
-                            ..
-                        } => (connection, *delivery),
-                        _ => continue,
-                    };
-                    if !self.peers.contains_key(&connection.generation) {
-                        continue;
-                    }
-                    queued += 1;
-                    if let Some(earlier) = rows.insert(delivery, "a frame in the box") {
-                        panic!("{earlier} and a frame in the box name {delivery:?}");
-                    }
-                }
-                for ((connection, packet_id), target) in self.outgoing_bindings.iter() {
-                    assert!(
-                        self.peers.contains_key(&connection.generation),
-                        "a binding of {:?}, no longer a peer",
-                        connection.generation
-                    );
-                    if let Some(earlier) = rows.insert(target.delivery, "a binding") {
-                        panic!(
-                            "{earlier} and the binding of {packet_id:?} name {:?}",
-                            target.delivery
-                        );
-                    }
-                }
-                if self.shards.is_none() {
-                    for delivery in rows.keys() {
-                        assert!(
-                            self.owner.live_delivery_row(*delivery).is_some(),
-                            "a binding or frame of {delivery:?}, no live delivery"
-                        );
-                    }
-                }
-                vec![Quota {
-                    name: "binding table",
-                    queued,
-                    held: self.outgoing_bindings.len(),
-                    total: self.limits.outgoing_bindings,
-                }]
             }
             Reserved::Continuation => vec![Quota {
                 name: "continuations",
@@ -7801,12 +7759,6 @@ impl Runtime<'_> {
             }
         }
         let origin = self.origin();
-        if let Some(session) = self.peers.get(&generation).and_then(|peer| peer.session) {
-            self.drop_outgoing_bindings(ConnectionKey {
-                session,
-                generation,
-            });
-        }
         if let Some(mut peer) = self.peers.remove(&generation) {
             if let Some(on) = self.listeners.get_mut(peer.listener.index()) {
                 on.open = on.open.saturating_sub(1);
@@ -8478,7 +8430,7 @@ impl Runtime<'_> {
             owner.bindings,
             self.work_reads.len(),
             ready,
-            self.outgoing_bindings.len(),
+            self.owner.emitted_deliveries(),
             self.session_requests.len()
                 + self.lifecycle_inflight.len()
                 + self.closing_inputs.len()
@@ -8593,13 +8545,6 @@ impl Runtime<'_> {
         self.read_line.leave(retired);
         self.owner
             .set_page_reads_wait(self.read_line.waits_for_room());
-        #[cfg(test)]
-        assert!(
-            self.outgoing_bindings
-                .iter()
-                .all(|((connection, _), _)| connection.session != retired),
-            "an outgoing binding outlived its session"
-        );
         // A turn waits in the lane only while its flag is set.
         if self.queued_work_sessions.remove(&retired) {
             note_end_visited(self.inputs.total());
@@ -8832,7 +8777,9 @@ impl Runtime<'_> {
                     continue;
                 }
                 #[cfg(test)]
-                if self.hold_will_page && matches!(input, Input::WillPage { .. }) {
+                if self.hold_will_page
+                    && matches!(input, Input::WillPage { items, .. } if !items.is_empty())
+                {
                     self.hold_will_page = false;
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
@@ -9071,7 +9018,6 @@ impl Runtime<'_> {
                                 + self.will_connects.len()
                                 + self.ack_inputs.len(),
                             frames: &mut self.frames,
-                            outgoing_bindings: &mut self.outgoing_bindings,
                             shards_active,
                             shard_attach_ready: &mut self.sink_attach_ready,
                             shard_suback_ready: &mut self.sink_suback_ready,
@@ -9326,15 +9272,6 @@ impl Runtime<'_> {
                     self.session_cardinality_dirty = true;
                     if facts.may_change_bindings {
                         self.bindings_dirty = true;
-                    }
-                    match facts.outgoing_binding_prune {
-                        OutgoingPrune::None => {}
-                        OutgoingPrune::Key(key) => self.prune_outgoing_binding_key(key),
-                        OutgoingPrune::Unbound => {
-                            self.learn_rebound();
-                            #[cfg(test)]
-                            self.check_outgoing_bindings();
-                        }
                     }
                     // A terminal result is consumed only after the exact input was
                     // applied. The timers whose deadline ended are dropped at the
@@ -9700,20 +9637,10 @@ impl Runtime<'_> {
                 facts.observed_puback = target.map(|target| (conn, pi, rsn, target));
                 facts.fast_batch_step = true;
                 facts.ready_work = Some((conn.session, false));
-                if !self.outgoing_bindings.is_empty() {
-                    facts.outgoing_binding_prune = OutgoingPrune::Key((conn, pi));
-                }
             }
-            Input::ObservedQos2Ack {
-                connection,
-                packet_id,
-                ..
-            } => {
+            Input::ObservedQos2Ack { connection, .. } => {
                 facts.fast_batch_step = true;
                 facts.ready_work = Some((connection.session, false));
-                if !self.outgoing_bindings.is_empty() {
-                    facts.outgoing_binding_prune = OutgoingPrune::Key((*connection, *packet_id));
-                }
             }
             Input::Packet {
                 connection, packet, ..
@@ -9747,9 +9674,6 @@ impl Runtime<'_> {
                     InboundPacket::ConnectResume { client_id } => {
                         facts.may_change_bindings = true;
                         facts.may_change_timers = !self.timers.is_empty();
-                        if !self.outgoing_bindings.is_empty() {
-                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                        }
                         facts.ready_work = self
                             .sessions
                             .get(client_id.as_slice())
@@ -9761,19 +9685,15 @@ impl Runtime<'_> {
                 }
             }
             Input::FrameResult {
-                effect,
                 connection,
                 progress,
+                ..
             } => {
                 facts.ready_work = Some((connection.session, false));
                 facts.returns_credit = true;
                 if matches!(progress, FrameProgress::Written { .. }) {
                     facts.fast_batch_step = true;
                     facts.zero_effect_step = !self.owner.has_held_answers();
-                } else if !self.outgoing_bindings.is_empty()
-                    && let Some(packet_id) = self.owner.outgoing_packet_id_of(*effect)
-                {
-                    facts.outgoing_binding_prune = OutgoingPrune::Key((*connection, packet_id));
                 }
             }
             _ => return self.classify_other_input(slot, facts),
@@ -9923,7 +9843,6 @@ impl Runtime<'_> {
             Input::WorkAvailable { session } if self.shards.is_none() => (None, Some(*session)),
             _ => (None, None),
         };
-        let has_outgoing_bindings = !self.outgoing_bindings.is_empty();
         let has_timers = !self.timers.is_empty();
         match &*input {
             Input::StoreResult {
@@ -9937,34 +9856,12 @@ impl Runtime<'_> {
                             facts.fast_batch_step = true;
                         }
                         CommitFacts::DeliveryFinished {
-                            delivery,
-                            target,
-                            packet_id,
-                            ..
+                            delivery, target, ..
                         } => {
                             facts.finish = Some((*operation, *delivery));
                             facts.fast_batch_step = true;
                             facts.zero_effect_step = true;
                             facts.ready_work = Some((*target, false));
-                            if has_outgoing_bindings {
-                                facts.outgoing_binding_prune =
-                                    match self.owner.connection_of(*target) {
-                                        Some(generation) => OutgoingPrune::Key((
-                                            ConnectionKey {
-                                                session: *target,
-                                                generation,
-                                            },
-                                            *packet_id,
-                                        )),
-                                        None => {
-                                            // Its bindings go with the
-                                            // connection it had, while the
-                                            // owner still holds the row.
-                                            self.learn_rebound();
-                                            OutgoingPrune::None
-                                        }
-                                    };
-                            }
                         }
                         CommitFacts::DeliveryClaimed { target, .. }
                         | CommitFacts::DeliveryConsumed { target, .. } => {
@@ -9972,34 +9869,11 @@ impl Runtime<'_> {
                                 matches!(commit, CommitFacts::DeliveryClaimed { .. });
                             facts.ready_work = Some((*target, false));
                         }
-                        CommitFacts::DeliveryPubrelReady {
-                            target, packet_id, ..
-                        }
-                        | CommitFacts::DeliveryExpired {
-                            target, packet_id, ..
-                        } => {
+                        CommitFacts::DeliveryPubrelReady { target, .. }
+                        | CommitFacts::DeliveryExpired { target, .. } => {
                             facts.fast_batch_step =
                                 matches!(commit, CommitFacts::DeliveryPubrelReady { .. });
                             facts.ready_work = Some((*target, false));
-                            if has_outgoing_bindings {
-                                facts.outgoing_binding_prune =
-                                    match self.owner.connection_of(*target) {
-                                        Some(generation) => OutgoingPrune::Key((
-                                            ConnectionKey {
-                                                session: *target,
-                                                generation,
-                                            },
-                                            *packet_id,
-                                        )),
-                                        None => {
-                                            // Its bindings go with the
-                                            // connection it had, while the
-                                            // owner still holds the row.
-                                            self.learn_rebound();
-                                            OutgoingPrune::None
-                                        }
-                                    };
-                            }
                         }
                         CommitFacts::InboundReleased { .. } => {
                             facts.fast_batch_step = true;
@@ -10037,9 +9911,6 @@ impl Runtime<'_> {
                         CommitFacts::SessionLifecycle(_) => {
                             facts.lifecycle_answered = true;
                             facts.may_change_bindings = true;
-                            if has_outgoing_bindings {
-                                facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                            }
                             let action = self.owner.lifecycle_action_of(*operation);
                             facts.will_progress =
                                 matches!(action, Some(SessionAction::EndWill { .. }));
@@ -10059,9 +9930,6 @@ impl Runtime<'_> {
                     },
                     StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)) => {
                         facts.was_rejected_certain = true;
-                        if has_outgoing_bindings {
-                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                        }
                         if self.owner.lifecycle_operation_is_live(*operation) {
                             facts.lifecycle_result = Some(*operation);
                             facts.lifecycle_answered = true;
@@ -10072,11 +9940,7 @@ impl Runtime<'_> {
                             }
                         }
                     }
-                    _ => {
-                        if has_outgoing_bindings {
-                            facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                        }
-                    }
+                    _ => {}
                 }
             }
             Input::WorkAvailable { session } | Input::WorkPage { session, .. } => {
@@ -10122,9 +9986,6 @@ impl Runtime<'_> {
                 facts.returns_credit = true;
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
-                if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                }
             }
             Input::OpenSessionWillAt { connection, .. }
             | Input::OpenSession { connection, .. }
@@ -10133,9 +9994,6 @@ impl Runtime<'_> {
                 facts.fast_batch_step = true;
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
-                if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                }
                 facts.previous_lifecycle = self.owner.lifecycle_op_for_connection(*connection);
             }
             Input::SessionEstablished {
@@ -10145,9 +10003,6 @@ impl Runtime<'_> {
             } => {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
-                if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                }
                 if connection.is_some() {
                     facts.ready_work = Some((*session, true));
                 }
@@ -10155,9 +10010,6 @@ impl Runtime<'_> {
             Input::ExpireSession { .. } | Input::RevokeSession { .. } => {
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
-                if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                }
             }
             Input::Recovery { .. } => {
                 facts.may_raise_lifecycle = true;
@@ -10165,9 +10017,6 @@ impl Runtime<'_> {
                 facts.unbounded_work = true;
                 facts.may_change_bindings = true;
                 facts.may_change_timers = has_timers;
-                if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                }
             }
             Input::MessagesExpired { .. } => {
                 // Bounded by its own batch (the core refuses a larger
@@ -10175,15 +10024,9 @@ impl Runtime<'_> {
                 // be handed back for ever. So is a recovery.
                 facts.unbounded_work = true;
                 facts.may_change_timers = has_timers;
-                if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                }
             }
             Input::ConnectionSettings { .. } => {
                 facts.may_change_timers = has_timers;
-                if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                }
             }
             Input::Deadline { token, .. } => {
                 facts.may_raise_lifecycle = true;
@@ -10191,9 +10034,6 @@ impl Runtime<'_> {
                 // may go.
                 facts.returns_credit = self.owner.retained_kept_until(*token);
                 facts.may_change_timers = has_timers;
-                if has_outgoing_bindings {
-                    facts.outgoing_binding_prune = OutgoingPrune::Unbound;
-                }
             }
             // Classified on the data plane (`classify_input`): never
             // handed here. A kind moved out of the in-line classification
@@ -10844,14 +10684,6 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-    #[inline]
-    fn prune_outgoing_binding_key(&mut self, key: (ConnectionKey, OutboundPacketId)) {
-        if let Some(&target) = self.outgoing_bindings.get(&key)
-            && !self.owner.outgoing_binding_is_live(key.0, key.1, target)
-        {
-            self.outgoing_bindings.remove(&key);
-        }
-    }
     /// Queues the receipt maintenance owed once it is due
     /// (`maintenance_due`): under high-throughput traffic, receipts
     /// accumulate up to one full `MAX_COLLECTION_ROWS` sweep or one tick
@@ -10910,7 +10742,12 @@ impl Runtime<'_> {
     /// the owner has attached, up to now: only those of the sessions bound,
     /// unbound, opened or ended since the last call are read again.
     fn refresh_bindings(&mut self) {
-        self.learn_rebound();
+        self.owner.take_rebound(&mut self.scratch_rebound);
+        self.rebound.extend(
+            self.scratch_rebound
+                .drain(..)
+                .map(|connection| connection.session),
+        );
         for session in self.rebound.drain(..) {
             note_end_visited(1);
             match self.owner.connection_of(session) {
@@ -10946,79 +10783,6 @@ impl Runtime<'_> {
             attached,
             "a binding is cached for a session the owner has not attached"
         );
-    }
-
-    /// Reads which connections the owner bound or unbound since the last
-    /// call; the outgoing bindings of those it unbound go.
-    fn learn_rebound(&mut self) {
-        let mut learned = std::mem::take(&mut self.scratch_rebound);
-        self.owner.take_rebound(&mut learned);
-        for connection in learned.drain(..) {
-            self.rebound.push(connection.session);
-            if self.owner.connection_of(connection.session) != Some(connection.generation) {
-                self.drop_outgoing_bindings(connection);
-            }
-        }
-        self.scratch_rebound = learned;
-    }
-
-    /// The binding of `frame`, sent as `effect` and of which no byte left,
-    /// goes.
-    fn unbind_unsent(&mut self, effect: EffectId, frame: &PendingFrame) {
-        if let Some(packet_id) = frame.packet_id.and_then(OutboundPacketId::new) {
-            let key = (frame.connection, packet_id);
-            if self
-                .outgoing_bindings
-                .get(&key)
-                .is_some_and(|bound| bound.frame == effect)
-            {
-                self.outgoing_bindings.remove(&key);
-            }
-        }
-        #[cfg(test)]
-        assert!(
-            self.outgoing_bindings
-                .values()
-                .all(|bound| bound.frame != effect),
-            "the binding of a frame is under its connection and identifier"
-        );
-    }
-
-    /// The outgoing bindings of `connection` go: those of the deliveries
-    /// its session holds.
-    fn drop_outgoing_bindings(&mut self, connection: ConnectionKey) {
-        if self.outgoing_bindings.is_empty() || !self.peers.contains_key(&connection.generation) {
-            // Those of a transport gone went with it (`finish_close`).
-            return;
-        }
-        if self.owner.session_client(connection.session).is_some() {
-            for packet_id in self.owner.outgoing_packet_ids(connection.session) {
-                note_end_visited(1);
-                self.outgoing_bindings.remove(&(connection, packet_id));
-            }
-        } else {
-            // Its session ended under an open transport, and its deliveries
-            // with it.
-            note_end_visited(self.outgoing_bindings.len());
-            self.outgoing_bindings
-                .retain(|(bound, _), _| *bound != connection);
-        }
-    }
-
-    /// Every outgoing binding stands for a delivery its connection still
-    /// waits for (tests, after each step that may unbind a connection).
-    #[cfg(test)]
-    fn check_outgoing_bindings(&self) {
-        for ((connection, packet_id), target) in self.outgoing_bindings.iter() {
-            assert!(
-                self.owner
-                    .outgoing_binding_is_live(*connection, *packet_id, *target),
-                "the binding of packet {} of session {} on connection {} outlived it",
-                packet_id.get(),
-                connection.session.get(),
-                connection.generation.get()
-            );
-        }
     }
 
     fn dispatch(&mut self) -> Result<(), Failure> {
@@ -11113,7 +10877,6 @@ impl Runtime<'_> {
                 + self.will_connects.len()
                 + self.ack_inputs.len(),
             frames: &mut self.frames,
-            outgoing_bindings: &mut self.outgoing_bindings,
             shards_active,
             shard_attach_ready: &mut self.sink_attach_ready,
             shard_suback_ready: &mut self.sink_suback_ready,
@@ -12648,8 +12411,8 @@ impl Runtime<'_> {
     /// message selected under it.
     fn swap_access(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         self.owner.set_access(policy.clone());
-        if let Some(shards) = self.shards.as_mut() {
-            shards.set_access(&policy, self.owner.access_revision());
+        if let Some(shards) = &self.shards {
+            shards.set_access(policy.clone(), self.owner.access_revision());
         }
         self.access = policy;
     }
@@ -13790,6 +13553,54 @@ impl Runtime<'_> {
         self.close(generation, code)
     }
 
+    /// The deliveries that an acknowledgement read now would name (tests).
+    #[cfg(test)]
+    fn awaited_acks(&self) -> Vec<(ConnectionKey, OutboundPacketId)> {
+        self.peers
+            .iter()
+            .filter_map(|(&generation, peer)| {
+                let session = peer.session?;
+                Some(ConnectionKey {
+                    session,
+                    generation,
+                })
+            })
+            .flat_map(|connection| {
+                self.owner
+                    .outgoing_packet_ids(connection.session)
+                    .filter(move |&packet_id| self.ack_target(connection, packet_id).is_some())
+                    .map(move |packet_id| (connection, packet_id))
+            })
+            .collect()
+    }
+
+    /// The delivery that an acknowledgement read now names
+    /// (`Owner::sent_ack_target`), unless its frame was given up.
+    fn ack_target(
+        &self,
+        connection: ConnectionKey,
+        packet_id: OutboundPacketId,
+    ) -> Option<PubackTarget> {
+        let target = self.owner.sent_ack_target(connection, packet_id)?;
+        #[cfg(feature = "test-hooks")]
+        if self
+            .emission_barriers
+            .iter()
+            .any(|held| held.effect.id() == target.frame)
+        {
+            return None;
+        }
+        let unsent_from = self
+            .peers
+            .get(&connection.generation)?
+            .cold
+            .as_deref()
+            .and_then(|cold| cold.unsent_from);
+        unsent_from
+            .is_none_or(|first| target.frame.sequence < first)
+            .then_some(target)
+    }
+
     fn packet_at(
         &mut self,
         generation: ConnectionGeneration,
@@ -14271,10 +14082,7 @@ impl Runtime<'_> {
                     // This is the authoritative observation boundary: decoded
                     // bytes have left the reader channel, but this input has
                     // not entered either owner queue. Missing means finalNone.
-                    let target = self
-                        .outgoing_bindings
-                        .get(&(connection, packet_id))
-                        .copied();
+                    let target = self.ack_target(connection, packet_id);
                     self.puback_observation = self
                         .puback_observation
                         .checked_add(1)
@@ -14327,10 +14135,7 @@ impl Runtime<'_> {
                         session,
                         generation,
                     };
-                    let target = self
-                        .outgoing_bindings
-                        .get(&(connection, packet_id))
-                        .copied();
+                    let target = self.ack_target(connection, packet_id);
                     return self.queue(Input::ObservedQos2Ack {
                         connection,
                         kind,
@@ -15502,7 +15307,6 @@ impl Runtime<'_> {
                             if pending.connection != connection {
                                 return Err(Failure::plain("frame_connection_mismatch"));
                             }
-                            self.unbind_unsent(effect, &pending);
                             self.events
                                 .emit(
                                     "message_transmission_not_started",
@@ -16192,17 +15996,6 @@ struct HeldEmission {
     since: Instant,
     released: bool,
 }
-#[derive(Default)]
-enum OutgoingPrune {
-    #[default]
-    None,
-    Key((ConnectionKey, OutboundPacketId)),
-    /// Those of the connections the step unbound. No other binding ends
-    /// with a step that names no packet identifier: a claim whose frame
-    /// left the writer ends with its acknowledgement, its frame's result
-    /// or its connection only.
-    Unbound,
-}
 /// What the step loop reads of the input it steps, classified once before
 /// the step: by `Runtime::classify_input` on the data plane (a packet, a
 /// frame result, an observed acknowledgement), by
@@ -16219,7 +16012,6 @@ struct StepFacts {
     may_raise_lifecycle: bool,
     business: Option<ConnectionGeneration>,
     ready_work: Option<(SessionId, bool)>,
-    outgoing_binding_prune: OutgoingPrune,
     observed_puback: Option<(ConnectionKey, OutboundPacketId, u8, PubackTarget)>,
     fast_batch_step: bool,
     zero_effect_step: bool,
@@ -16287,7 +16079,6 @@ struct Sink<'a, 'b> {
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
-    outgoing_bindings: &'a mut SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     shards_active: bool,
     shard_attach_ready: &'a mut Vec<ConnectionKey>,
     shard_suback_ready: &'a mut Vec<SessionId>,
