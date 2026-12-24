@@ -482,7 +482,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a non-zero Will Delay is refused by the profile. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. A non-zero Will Delay Interval is refused, so that branch does not exist."
       },
       {
@@ -4117,7 +4117,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Core level. Certified by the native witness `a_refused_qos2_publish_identifier_can_start_a_new_admission` (design 5): after a negative PUBREC(7) for each current refusal reason is written, a PUBLISH with identifier 7 on the same connection, DUP clear and DUP set, is a fresh admission (a new operation) whose commit is answered by a successful PUBREC; its mutant (`conformance/mutants/MQTT-4.3.3-9.mutant`, the refused exchange kept) fails at `conformance-assert: second-use-admitted`. The reasons tried are 0x97 and 0x83, those of an admission the store refuses (`AckReason::refusing`). 0x87 refuses a PUBLISH before any admission. 0x80 is left out because this broker never sends it in a PUBREC: `AckReason` has no such value. The receive-credit test stays as complementary evidence. Previous note: After a refusing PUBREC the identifier is free and its receive credit returned."
       },
       {

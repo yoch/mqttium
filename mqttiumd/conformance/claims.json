@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; of the helpers it calls, one names the new commands, which it refuses."
+        "note": "Re-read at the stated commit: the planted defect is unchanged; the set-up of the test names a limit for the messages on their way out, which it does not reach."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c1c7b5a0f",
-        "witness": "9f7d6fb0d773c2096dd722a00a43dbde2f0c3e5d3e2076212f33051fd255cc78",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "4cd97530a2590b92604335368ae2a5b56e70834f7f97e7d51a1188fdffe9a35f",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -2769,12 +2769,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c408fafa2",
-        "witness": "398b869950e3ec45d8c8cf26763016fb1c30982a64e27e6ec64f4c290c15fcb5",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "96a8113ad67d6b16a893366b1c6744f4d3e84469e2b7752eabf12e25b8b9a759",
         "mutant": "d2b8a9e4a3413d10924d7aba5bb79fed74564b0d0acf9df400994a90a78c4543"
       },
       "excludes": "Excludes replaying a confirmed retained message to a Retain Handling 2 subscriber before the subsequent live-delivery marker."
@@ -2797,12 +2797,13 @@
       "mutant_does": "An empty retained PUBLISH leaves the retained message",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "a81930272",
-        "witness": "27fd41a48f45acdf452fcd091109b0a879d5e433fb6c695aa1a51b6788702fdc",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "c07cdfddfbaf3d43be8c12dc28b0e355d5b4ae6630e9a5284ae33658a7b4adc9",
         "mutant": "275a17438d26622fc95cfb7edc6a8e6dfecbe4e004ca744ab44e2c159856b600"
       },
       "excludes": "Excludes suppressing live delivery of the empty publication, keeping the old retained row, or replaying it to a fresh subscriber before or after restart."
@@ -2825,12 +2826,13 @@
       "mutant_does": "An empty retained PUBLISH leaves the retained message",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "a81930272",
-        "witness": "9cdb8e316bdb6536da7612ad53c5cd1f56cc3698a4bc88c18f425d20f6de14c9",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "a6988104fca3db036001b6cdc0074170fc285b325863f3dd65e32f0805e1af21",
         "mutant": "beea9553e0fcf642e711087421a9cc0cc3a44f5e98b93aaaba2dbd08f1ab599f"
       },
       "excludes": "Excludes omitting the empty retained publication for the existing subscriber or replaying the old or empty value to the later subscriber before its marker."
@@ -2854,12 +2856,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c408fafa2",
-        "witness": "277b4746b15735d72bb2e2dded5d969b133d154a4af0dac4a4886ad8081e00ec",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "8ad7b258743e2b91ad076dc044e3e52f154ebcbda8e41c9d12341a6502977e35",
         "mutant": "12e100c1e90507bee1fe65c30996fdf8524962a040c24cff3068a0af29f15d27"
       },
       "excludes": "A broker that caps retained replay at QoS 1 or always replays at the subscriber\u2019s QoS 2 grant would fail one of the two stored-QoS cases."
@@ -2882,13 +2884,14 @@
       "mutant_does": "Every outgoing MQTT 3.1.1 PUBLISH is written with RETAIN 0",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "excludes": "Excludes clearing RETAIN on the QoS 1 replay of a known retained payload to a newly subscribed client.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "3d4ff3978379c1b037f135731322309deef2ef2252f6bc026b97d83fee47fe50",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "fc77fb84873b80e07bf03ddec237925969716e6509c8463e85b8cf069611a5fe",
         "mutant": "aa2161aa7e5c36065ee94890aca0de9bc778e992784c1800c9231fdbed4d71ab"
       }
     },
@@ -2914,12 +2917,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c408fafa2",
-        "witness": "86013ab6ec56577fe19ffdf026f50937d9977db7232e6b862d00832bed4bf193",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "5a42ff60bb3a7b323494847b54f8727129ccd3c777e450a82a2f2c48ebdf3c4a",
         "mutant": "571dbcfcb0448ef2525a6c5bcc3ffb232329ee4044e4927f972c38877c62a5ef"
       },
       "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held."
@@ -2946,12 +2949,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c408fafa2",
-        "witness": "bc5a271c5799f2667fd0882b3766559136727075a9302eef393f76d643cffec0",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "d1848e9352f4b608e67b2ece43ddad9d3168122038a6c4a20f8d1fd7de0bb3d1",
         "mutant": "0520295ba9e42d61f2cc8577273a74442346b1b493d60ba8c3c28337fb91136e"
       },
       "excludes": "Excludes omitting either matching retained publication or replaying it at the old QoS 1 grant after the identical wildcard filter is replaced at QoS 0."
@@ -3114,9 +3117,16 @@
       "mutant_does": "A connection closed without DISCONNECT does not publish its Will",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test is unchanged. A lost connection still carries no decision on its Will, so the planted defect decides it: the end of the session then deletes the Will where it should make it due, and no page of Wills finds it. Covers a QoS 1 Will without RETAIN after the client closes its socket."
       },
       "excludes": "Excludes publishing the Will while the connection is alive or omitting it after connection loss in the scoped zero-Will-Delay, zero-Session-Expiry case.",
+      "reviewed": {
+        "by": "independent review, line of the Wills",
+        "at": "97f38669a",
+        "witness": "edcfc2e0ad2acc9f54639a2e879e7912b9abdf8285d4d522a7ddc7995e6750b9",
+        "mutant": "5f70a1ead7945c461872aec42957cb11bdc56f60fc1fd861c77ea3b08985b9cb"
+      },
       "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here."
     },
     {
@@ -4731,12 +4741,13 @@
       "mutant_does": "A non-retained QoS 1/2 PUBLISH is admitted as retained",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, one time of the broker",
-        "at": "a730b6ebb5fd",
-        "witness": "5e02f65dac90ba93593c2f111ba518dda41156658f40d0cf6e73471f214ac377",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "6417e776a39b4f0fdb92d3b62321f63d269f6fbbed2cd1a52e0339a6a2568a72",
         "mutant": "8dfb380f2673f0662ee78660106503295ab42734586aab5cab2cb3d166ed307b"
       },
       "excludes": "Excludes replacing or removing the seeded retained value with a RETAIN=0 publication, and creating a retained row or replay for that publication on a previously empty topic."
@@ -4759,12 +4770,13 @@
       "mutant_does": "A non-retained QoS 1/2 PUBLISH is admitted as retained",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, one time of the broker",
-        "at": "a730b6ebb5fd",
-        "witness": "76277c17eb82c860c5e963ed8b8e80a5fd5dfcf87db80b0107ad8e6c23d1b8c2",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "99804838e45b22d76f6c01a9bc7838314776e7e395d69f4d84118f2d8df0196a",
         "mutant": "abcbf14d1798bbe2aa03d7e7d738b8d11d0966b94ad757bbbb291e97093831ae"
       },
       "excludes": "Excludes losing the old retained value after a RETAIN=0 publication or storing and replaying the ordinary publication on a previously empty topic."
@@ -4787,13 +4799,14 @@
       "mutant_does": "Every outgoing QoS 2 PUBLISH has DUP 1",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "excludes": "Excludes sending the first delivery of the known QoS 2 payload with DUP set or the wrong QoS and verifies the resulting exchange uses its wire identifier.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "08be006ac4ee3372b98f0f484cfc73395e46e8e2997ab0247093211b72812a66",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "9f04796d716a8e73a33952f45d2b728fef3b262ff3ac8b5ef8c52428a8d971ea",
         "mutant": "28d260338d5ef1872b7ef572d41b9afb3bdcaa4582baeaf0ffdb0110c8089615"
       }
     },
@@ -5057,12 +5070,13 @@
       "mutant_does": "Every outgoing QoS 1 PUBLISH has DUP 1",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave13 (80e8e6d9)"
+        "source": "audit:certify-wave13 (80e8e6d9)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "ff02d0f27a80db9fc97f6dd72a5457b6389e1a20500302a0c5a9ae15f5107a15",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "461b32283d40bb96edf3ccfea849ef5c49c1e435fb0002fc031d998a5e8a1a96",
         "mutant": "07c5f236421bc13805f94a8a764232e0c5c3201bce5a99645d45f4a42a9984de"
       },
       "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
@@ -5085,12 +5099,13 @@
       "mutant_does": "Every outgoing 3.1.1 QoS 1 PUBLISH has DUP 1",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave13 (80e8e6d9)"
+        "source": "audit:certify-wave13 (80e8e6d9)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "66f6fe80b24305778feaa58235ee430927e3090ea5193f26bee3ceabb76c25b7",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "82e41a2f87c6a8225995a65349c9aa47600a0ac04c073c68f402cea7e97f10da",
         "mutant": "77f68858df10b8a04887b9273d2e6e62cd2b45637c30334aed1a183f84eda803"
       },
       "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
@@ -5169,13 +5184,14 @@
       "mutant_does": "A QoS 0 retained PUBLISH is admitted as a plain QoS 0 one",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "excludes": "Excludes replaying the previously confirmed retained value through the marker after a QoS 0 retained publication on the same topic.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "b8f52f7c191723f87e2e0fe5bd325c3f24433b97668770794cb18b6936ffdad1",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "03b7c121931ab350825e0eac32d2ed6cf10292941659c6f480b123b352db7a62",
         "mutant": "c7ba623a957ef2839c8fbf345155412762ea9807cffba04c45162278b574a146"
       }
     },
@@ -5197,7 +5213,8 @@
       "mutant_does": "A live 3.1.1 delivery keeps the RETAIN the core mask left",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave13 (80e8e6d9)"
+        "source": "audit:certify-wave13 (80e8e6d9)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -5206,9 +5223,9 @@
         "note": "Mosquitto 2.1.4 forwards the live retained publication with RETAIN 1 to a level-4 client on a subscription made at level 5 with Retain As Published; the statement requires RETAIN 0 on a 3.1.1 established subscription."
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "fa5656c70c9bf54f654135ee641d0415b15bfc688a5a219ef160b16a413f2162",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "5a1f0d5e12da736f8f143275794254dc65d124e80b06349c64ccf10868cdda1d",
         "mutant": "a829681e74ddcdc6cc9e70d50309e8b6b519253c13f6f090e41984e8cc5bb2f6"
       },
       "excludes": "Excludes setting outgoing RETAIN on either offline-queued or live deliveries after a level-4 client resumes a level-5 Retain As Published subscription, for both incoming RETAIN values."
@@ -5231,12 +5248,13 @@
       "mutant_does": "Neither the core mask nor the 3.1.1 writer clears a live RETAIN",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "4b604093e4e7d9882401fb70a96eb539dc3a7a8a0d896733432bcf577761e02a",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "d6f193f1e2f0685001d4d57bb0cdcc477ee1b9818c73cbc8a1efd9dadf21f892",
         "mutant": "af0b16f88e8e4e45b280d8ee917c39dc26e51a6e02f09f3d54a860f451140298"
       },
       "excludes": "Excludes setting outgoing RETAIN on a live delivery through an established subscription for either incoming RETAIN value."
@@ -6613,12 +6631,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c408fafa2",
-        "witness": "ea85c6bbd67149e52e8b2386cb42180b43236b9ebb4f4e0bd96e47c46fd20b6a",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "f910ab1f2e3005b9acf1a8d0d00aacc6924f6b353d8a5760e854c20faa96c26c",
         "mutant": "e909e13b13bffea2af6665983a1b3eaaaa6a7a9bb03237c35ebe9631392d7c8e"
       },
       "excludes": "Excludes omitting the retained replay at Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held."
@@ -6645,12 +6663,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2",
-        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages."
+        "note": "Covers a retained replay stored whole by its SUBSCRIBE, not one that comes in pages. Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c408fafa2",
-        "witness": "a67b5c75174038b8e439d76066a646b07ddbe7ce1707032964476f26b3373de1",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "c4455449345168ae85052f45ecb1a8d77bc3f9a4a20d9fc33645772d55beb5af",
         "mutant": "05c5410b76331ae54f272f40fa6788f6951c2f88fb130dc676ff9747819a2db7"
       },
       "excludes": "Excludes omitting either retained topic and payload when the identical wildcard filter is subscribed again with Retain Handling 0 and QoS 0."
@@ -6869,12 +6887,13 @@
       "mutant_does": "Retain Handling 0 is read as 2",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "e74b4ffaeb4f8cdad343be02864a10c6286ad17659e86d93654671cb298e0343",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "9d4561121280f414f3278a0e6e3b93f04ef28144e5703cedcec138aa4cb7c39a",
         "mutant": "13344395bdbc93b89745103a04ac400b73b1e9eac091e2222b99a3ae519df660"
       },
       "excludes": "Excludes replaying only one of two wildcard matches, replaying a superseded value, or including the seeded nonmatching topic in the observed RH=0 replay."
@@ -6897,12 +6916,13 @@
       "mutant_does": "Retain Handling 1 is read as 0",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave13 (80e8e6d9)"
+        "source": "audit:certify-wave13 (80e8e6d9)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "5ebac5d53bbe548e61a445f34500cdba1320bdeb0b9789b319cdf1c7a060a487",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "5949184140bf5a51dc70b3a36ace9b4ab0e943fc1d8b4fd4c786d4322d391ea8",
         "mutant": "e9f8bec424e79d662a1b3cf4e40087b06aa2e64f992f2cb11c085db7ddabd964"
       },
       "excludes": "Excludes omitting either retained topic/payload pair on a new overlapping RH=1 wildcard subscription or replaying either pair before the live marker when that subscription is repeated."
@@ -6925,12 +6945,13 @@
       "mutant_does": "A 3.1.1 subscription gets no retained replay",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "4903167ec663dfde4cdc7b2c69d134acd3fb762601a06f63927991879e85962d",
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "19f66f2517b3741de786fbb53aad5efdc6b84705838ef35803ce4ef4f77a46ef",
         "mutant": "650b6c727c83c8a4d93c5c4e303d56dad98ee5664e83409aba993508026876d0"
       },
       "excludes": "Excludes replaying the superseded payload on the overwritten topic or omitting either latest retained value when a new wildcard subscription matches both topics."
@@ -6953,13 +6974,14 @@
       "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained row in SQLite",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Re-read at the stated commit: the test is unchanged and the test file has a new helper, which it does not call; the planted defect follows the store it changes, and the empty value is still stored."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c408fafa2",
-        "witness": "16be80fcb4241e0279f7261ba234c0660a0747f9b166007544fdfa482b4b53aa",
-        "mutant": "98c4a167a50a79b560316a978dca1ef3be1c3ac7e7e288a84036ce254827688e"
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "aa44fee0d3183e1045328d9f9e6270a2bf7d253b613ad1e5ecb9714a9fae1a33",
+        "mutant": "2b470c46d0d842193e938438b4af267204f968dee66d0afc8d00c1d83fe15b8d"
       },
       "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
@@ -6981,13 +7003,14 @@
       "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained row in SQLite",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Re-read at the stated commit: the test is unchanged and the test file has a new helper, which it does not call; the planted defect follows the store it changes, and the empty value is still stored."
       },
       "reviewed": {
-        "by": "independent review, replay pages",
-        "at": "c408fafa2",
-        "witness": "1ebc04e426cd71cd9adac8b94922f72780e98411edf072bfa9f07765cbe45198",
-        "mutant": "3971c09297c1ab34b402359d2c3d047571dec48e6c4e039ee05cd4f8699ee6d8"
+        "by": "independent review, share of the memory",
+        "at": "3f8aea755",
+        "witness": "8b8523a14ea9aae2d91e971b2befe4ea6bf2412bd53b7cc418fd08072bedaa5f",
+        "mutant": "5c3667771b99889a2a6026b2143642d1c4a4986e96ded25fd9a3937cb26de965"
       },
       "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
