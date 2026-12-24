@@ -8127,6 +8127,80 @@ fn product_pubsub_unknown_claim_and_finish_resolve_the_original_operation() {
     assert_eq!(world.sent(work_available()), ["LoadWork"]);
 }
 
+/// The operation that claimed or consumed a delivery ended, and the delivery is
+/// still held: each effect that asked for its answer may bring one more, which
+/// agrees with the first or is a fault. The same once the delivery is gone.
+#[test]
+fn a_late_answer_about_a_delivery_still_held_is_judged() {
+    for qos in [Qos::AtLeastOnce, Qos::AtMostOnce] {
+        for resolved in [false, true] {
+            let mut world = product_world();
+            world.applied(product_settings(CONN, 1));
+            let mut item = work_item(0);
+            item.qos = qos;
+            load_work(&mut world, &[item], None);
+            let first = pubsub_flight(&mut world, work_available());
+            let mut asked = vec![first];
+            if resolved {
+                world.applied(deadline(first.deadline));
+                let (effect, Effect::ResolveAndFence { operation }) = world.drain()[0] else {
+                    panic!("a resolution")
+                };
+                assert_eq!(operation, first.operation);
+                asked.push(Flight { effect, ..first });
+            }
+            world.applied(committed(&first));
+            let sent = world.drain();
+            assert_eq!(sent.len(), 1, "one PUBLISH");
+            let contradiction = CoreFault::ContradictoryOutcome {
+                operation: first.operation,
+            };
+            let another = CommitFacts::RetainedQos0Stored {
+                publication: work_item(0).delivery.publication,
+            };
+            let judged = |world: &mut World| {
+                for flight in &asked {
+                    faulted(world, rejected(flight), contradiction);
+                    faulted(
+                        world,
+                        mismatch(flight),
+                        CoreFault::RecipeMismatch {
+                            operation: first.operation,
+                        },
+                    );
+                    let other = StoreOutcome::Committed(another);
+                    faulted(world, result(flight, other), contradiction);
+                    world.applied(committed(flight));
+                }
+                // An effect that asked for no answer about it.
+                let effect = EffectId {
+                    sequence: EffectSeq::new(1),
+                    ..first.effect
+                };
+                world.applied(rejected(&Flight { effect, ..first }));
+                assert!(world.drain().is_empty());
+            };
+            judged(&mut world);
+            if let (effect, Effect::EmitQos0 { connection, .. }) = sent[0] {
+                world.applied(Input::FrameResult {
+                    effect,
+                    connection,
+                    progress: FrameProgress::Written {
+                        confirmed: 4,
+                        total: 4,
+                    },
+                });
+            } else {
+                let finish = pubsub_flight(&mut world, outgoing_puback(CONN, 1, 0));
+                judged(&mut world);
+                world.applied(committed(&finish));
+            }
+            let _ = world.drain();
+            judged(&mut world);
+        }
+    }
+}
+
 #[test]
 fn product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window() {
     let mut world = product_world_of(4);
