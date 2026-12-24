@@ -72,6 +72,7 @@ expect untouched A
 
 /// The end of a run: the coordinator's stop path stops the writer, which
 /// takes `Stop` in its first pass and publishes `Stopped` as it exits.
+#[cfg(feature = "model-trace")]
 const STOP: &str = "
 stop-run
 writer
@@ -131,6 +132,10 @@ check-reconciled
 
 /// R1b: A's CONNECT deadline passes before the resolution is published;
 /// the resolution, applied, puts A's session in the coordinator's cache.
+/// The run ends with the first read of the Wills in the writer's lane. The
+/// writer serves it before `Stop` and nobody takes its page: a Will on it
+/// would still be stored, and owed at the next start
+/// (`a_stop_during_the_read_of_a_will_leaves_it_to_the_next_start`).
 fn r1b_schedule() -> String {
     schedule(
         "r1b-lost-open-answer-past-connect-deadline",
@@ -146,7 +151,7 @@ coord
 check-reconciled
 check-live r1-a
 ",
-        STOP,
+        STOP_AFTER_REQUEST,
     )
 }
 
@@ -288,7 +293,8 @@ check-reconciled # no open left undecided
 check-live r1-a # session of r1-a live at revision 1
 stop-run # stop path exit ok
 writer # again
-writer # exit ok; 2 unread by the coordinator
+writer # again
+writer # exit ok; 3 unread by the coordinator
 poll # the stop wait polls again
 expect closed A # closed, nothing received
 expect closed B # closed, nothing received
