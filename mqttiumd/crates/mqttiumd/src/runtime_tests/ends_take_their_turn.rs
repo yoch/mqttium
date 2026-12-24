@@ -87,11 +87,17 @@ fn wire(qos: Qos, id: u8, payload: u8) -> Vec<u8> {
 /// The end of `generation`, which waits, has waited for its whole limit: its
 /// next visit gives up what is before it. No test has to beat a short limit.
 pub(super) fn at_its_limit(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
-    let long_ago = crate::mono::now().checked_sub(CAPACITY_WAIT * 2);
+    // Its limit is the start of the broker: the index of the deadlines, which
+    // holds none from before it, moves with it.
+    let started = runtime.started;
+    let since = started - runtime.peer_deadlines.bounds.credit;
     let peer = runtime.peers.get_mut(&generation).unwrap();
     let wait = peer.cold_mut().end_wait.as_mut();
-    wait.expect("its end waits").since = long_ago;
-    runtime.progress_at.line = long_ago.unwrap();
+    wait.expect("its end waits").since = Some(since);
+    runtime.progress_at.line = since;
+    (runtime.peer_deadlines).forget(generation, peer, started);
+    peer.armed = 0;
+    (runtime.peer_deadlines).arm(generation, peer, started, runtime.progress_at);
     runtime.pending_peers.insert(generation);
 }
 
