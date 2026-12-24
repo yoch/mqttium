@@ -1,0 +1,685 @@
+{
+  "module": "MArrivingRoom.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The memory of the packets that have arrived and that the core has not admitted yet: one account, one line for those that lack room, and what is done in a shortage, when neither the free room nor the store can serve the first in the line. That one goes past the limit, one connection at a time and two of the longest packets at most, and a client that holds room in vain is closed once it has had its time. With QoS 2 clients whose PUBREL is behind a packet that waits, clients that read no answer before their send returns, silent ones, and connections that end.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {
+    "WhoWaitsIsServed": [
+      "MArrivingRoom-reach-a-pubrel-behind-a-small-publish.cfg",
+      "MArrivingRoom-reach-a-circle-of-blocked-senders.cfg"
+    ],
+    "NobodyHoldsInVain": [
+      "MArrivingRoom-reach-an-overdue-client-is-kept.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MArrivingRoom-repaired-flows.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-blocked-senders.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-a-silent-client.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "NobodyHoldsInVain",
+      "disabled_actions": {
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-small-packets.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-longer-and-longer.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-ends.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-ends-in-the-line.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-more-under-way-than-places.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-the-wait-of-a-turn.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "TheWaitOfATurnIsBounded",
+      "disabled_actions": {
+        "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Rest": "some client sends for ever; tested in repaired-small-packets"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-nobody-pauses.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain",
+        "TheOthersPassABoundedPart"
+      ],
+      "property": "WhoSendsIsAdmitted",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-nobody-pauses-behind-a-pubrel.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain",
+        "TheOthersPassABoundedPart"
+      ],
+      "property": "WhoSendsIsAdmitted",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-two-that-never-pause.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-long-pubrels.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain",
+        "TheOthersPassABoundedPart"
+      ],
+      "property": "WhoSendsIsAdmitted",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-long-pubrels-in-a-full-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain",
+        "TheOthersPassABoundedPart"
+      ],
+      "property": "WhoSendsIsAdmitted",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-the-room-comes-as-the-packet-grows.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhoHasRoomCanEnd",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-what-waits-for-its-client-is-the-stores.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-nobody-goes-past-the-limit.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-turn-only-for-a-pubrel.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-turn-only-for-a-pubrel-flows.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-two-turns-at-once.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WithinTheLimit",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-turn-ends-above-the-limit.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheWorstSum",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-turn-lasts-until-it-has-moved.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsClosedInVain",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-turn-asks-in-the-line.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-two-packets-in-vain-close-at-once.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsWronged",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-time-runs-while-the-store-has-them.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsWronged",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-time-runs-in-the-line.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsWronged",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-time-begins-again-at-each-shortage.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "NobodyHoldsInVain",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-time-begins-again-at-each-wait.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneTimeForEachRoom",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-the-end-of-its-time-closes-it.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsWronged",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-the-new-first-is-not-looked-at.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsMissed",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-wait-for-a-client-asks-no-look.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsMissed",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-an-end-keeps-the-room.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AllTheRoomComesBack",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-whoever-fits-passes.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheOthersPassABoundedPart",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-whoever-fits-passes-for-ever.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoSendsIsAdmitted",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-short-pubrel-asks.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsClosedInVain",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-long-pubrel-does-not-ask.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WithinTheLimit",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-long-pubrel-gives-a-new-time.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneTimeForEachRoom",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MArrivingRoom-reach-a-pubrel-behind-a-small-publish.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPubrelBehindASmallPublishWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-a-circle-of-blocked-senders.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCircleOfBlockedSendersWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-a-turn-of-two-packets.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTurnOfTwoPacketsWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-an-honest-client-is-closed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHonestClientIsClosedWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-an-overdue-client-is-kept.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOverdueClientIsKeptWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-a-long-pubrel-in-a-full-room.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLongPubrelInAFullRoomWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-a-client-of-both-kinds-is-closed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHonestClientIsClosedWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-the-others-fill-it-again.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOthersFillItAgainWitness"
+    }
+  ]
+}
