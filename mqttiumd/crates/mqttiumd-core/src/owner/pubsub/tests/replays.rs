@@ -970,6 +970,23 @@ fn a_page_waits_for_the_room_of_the_shard() {
     assert!(!owner.replaying(TARGET));
 }
 
+/// A session comes back in the middle of a replay, whose next page waits until
+/// the shard is told of the connection: the attach wakes it.
+#[test]
+fn a_page_waits_for_the_attach_of_its_connection() {
+    let mut owner = with_shards();
+    let connection = CONNECTION;
+    apply(&mut owner, Input::ConnectionClosed { connection });
+    let generation = ConnectionGeneration::new(11);
+    resume(&mut owner, generation);
+    assert!(asks(&mut owner, None).is_none());
+    owner.shard_attached(ConnectionKey {
+        session: TARGET,
+        generation,
+    });
+    assert!(asks(&mut owner, None).is_some());
+}
+
 /// The shard of a session is told when a replay starts, so that the live
 /// messages at QoS 0 wait, and when it ends: the copies that a read begun
 /// before did not show may be there. A page between the two tells it nothing.

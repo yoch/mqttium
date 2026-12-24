@@ -1046,7 +1046,8 @@ outcome never grants a new attempt on another connection.
 A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path, at
 once. Its command stores the value, and one copy for each absent session. A
 Will at QoS 0 does the same once its command is committed: a crash cannot send
-it twice.
+it twice. With delivery shards, a session that comes back counts as absent
+until its CONNACK is queued: its copy then comes before the live messages.
 
 ### The order of QoS 0 messages, and what may be lost
 

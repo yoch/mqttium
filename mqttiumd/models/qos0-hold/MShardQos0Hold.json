@@ -3,7 +3,7 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The rule of MQos0Hold when the deliveries of a session belong to a shard: the coordinator tells the shard, in one queue, that a row was stored at QoS 0 and whether a command that may store one is open, in the step that applies the answer and without waiting for the SUBACK; the attach carries that question only; the shard ends the hold from what it has read and sent. Nobody tells the revision of a row: the reads have to pass that of the store at the first page of a read begun after the row was told. A copy read before its hold arrives, a session without connection, a lost connection, a restart, a refused command, a command fenced and issued again, a Will that commits after a row given later, a page that has the row before its answer is known, a row told between two pages, a replay stream that stops the reads.",
+  "summary": "The rule of MQos0Hold when the deliveries of a session belong to a shard: the coordinator tells the shard, in one queue, that a row was stored at QoS 0 and whether a command that may store one is open, in the step that applies the answer and without waiting for the SUBACK; the attach carries that question only; a message with RETAIN accepted before it, while the connection is already open, is stored, so that no live message goes to a shard that does not know its connection; the shard ends the hold from what it has read and sent. Nobody tells the revision of a row: the reads have to pass that of the store at the first page of a read begun after the row was told. A copy read before its hold arrives, a session without connection, a lost connection, a restart, a refused command, a command fenced and issued again, a Will that commits after a row given later, a page that has the row before its answer is known, a row told between two pages, a replay stream that stops the reads.",
   "issues": [
     648
   ],
@@ -12,7 +12,9 @@
     "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay_pages.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs"
   ],
   "replays": [
     {
@@ -50,6 +52,14 @@
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
       "test": "a_page_that_brings_the_row_opens_the_lane"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+      "test": "a_message_beside_a_return_is_stored_or_sent_and_never_both"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
+      "test": "a_message_served_with_the_answer_to_a_connect_reaches_the_session"
     }
   ],
   "mutant_actions": {},
@@ -64,7 +74,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Disconnect": "tested in repaired-cut",
@@ -86,7 +97,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Disconnect": "tested in repaired-cut",
@@ -105,7 +117,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Disconnect": "tested in repaired-cut",
@@ -123,7 +136,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Disconnect": "tested in repaired-cut",
@@ -143,7 +157,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Disconnect": "tested in repaired-cut",
@@ -163,7 +178,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Disconnect": "tested in repaired-cut",
@@ -182,7 +198,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Disconnect": "tested in repaired-cut",
@@ -201,7 +218,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Refuse": "tested in repaired-stored",
@@ -219,7 +237,8 @@
         "InOrder",
         "EveryRowIsRead",
         "HeldByAHold",
-        "BoundIsAfterTheRows"
+        "BoundIsAfterTheRows",
+        "AttachGoesFirst"
       ],
       "disabled_actions": {
         "Refuse": "tested in repaired-stored",
@@ -340,6 +359,22 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
           "test": "a_qos0_message_waits_for_the_second_issue_of_a_fenced_one"
+        }
+      ]
+    },
+    {
+      "config": "MShardQos0Hold-mut-live-before-the-attach.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AttachGoesFirst",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_message_beside_a_return_is_stored_or_sent_and_never_both"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
+          "test": "a_message_served_with_the_answer_to_a_connect_reaches_the_session"
         }
       ]
     },

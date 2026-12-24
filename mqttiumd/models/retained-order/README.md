@@ -78,9 +78,11 @@ the writer has taken it.
 
 One client reads topic 1. With `Client = "subscribes"` it is connected and
 subscribes at any time. With `Client = "returns"` it is away with its
-subscription and comes back at any time. With `Client = "wanders"` it
-subscribes, then goes and comes back as often as it likes, when nothing is on
-its way to it, which it would lose. With `Client = "repeats"` it is subscribed
+subscription and comes back at any time: with delivery shards, once its shard
+is told of its connection (`AttachGoesFirst` of `models/qos0-hold`). With
+`Client = "wanders"` it subscribes, then goes and comes back as often as it
+likes, when nothing is on its way to it, which it would lose. With
+`Client = "repeats"` it is subscribed
 and sends its SUBSCRIBE again at any time, and with `Client = "rests"` only when
 nothing waits in its lane. A connected client gets a message at once,
 by the lane, before the commit; the copies of a client that is away are written

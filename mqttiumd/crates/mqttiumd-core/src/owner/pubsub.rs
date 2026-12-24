@@ -415,11 +415,11 @@ struct Lost {
 }
 
 /// While a session is connected, the messages published at QoS 0 reach it
-/// by the lane of its connection only. Connected means its settings are
-/// installed (`Owner::settled_connection`). The store holds one for it in
-/// two cases: a message committed while it was not connected, and a copy of
-/// a retained value that its SUBSCRIBE gave it. Both are older than every
-/// message that enters the lane afterwards, and a client keeps the last
+/// by the lane of its connection only. Connected means that whoever sends to
+/// its connection knows it (`Owner::settled_connection`). The store holds one
+/// for it in two cases: a message committed while it was not connected, and a
+/// copy of a retained value that its SUBSCRIBE gave it. Both are older than
+/// every message that enters the lane afterwards, and a client keeps the last
 /// value it reads (MQTT-4.6.0-5 of MQTT 5, MQTT-4.6.0-6 of 3.1.1): the lane
 /// stays closed until the reads have passed these rows and no message to be
 /// sent at QoS 0 waits among those read. The revision of their commit is not
@@ -1864,10 +1864,10 @@ impl Owner {
         // Dropped for more receivers than an admission takes, the message
         // still gives its topic its value.
         let selected = self.select_qos0(source, topic, live, draft)?;
-        // A connected receiver, that is one whose settings are installed,
-        // gets the message by its lane, at once, as any published at QoS 0:
-        // it keeps its order with them. The store keeps the value, and a
-        // copy for each of the others (record 0032).
+        // A connected receiver (`settled_connection`) gets the message by its
+        // lane, at once, as any published at QoS 0: it keeps its order with
+        // them. The store keeps the value, and a copy for each of the others
+        // (record 0032).
         let mut lanes = alloc::vec::Vec::new();
         let mut absent = alloc::vec::Vec::new();
         for target in selected.iter().flat_map(|selected| selected.iter()) {
@@ -2262,7 +2262,7 @@ impl Owner {
         let targets = selected.iter().map(|target| super::DelegatedQos0Target {
             target: target.session,
             connection: self
-                .connection_of(target.session)
+                .settled_connection(target.session)
                 .map(|generation| ConnectionKey {
                     session: target.session,
                     generation,
@@ -2786,6 +2786,7 @@ impl Owner {
             caught_up: false,
             dirty_during_load: false,
             leased: false,
+            attached: !self.delegated_deliveries,
         };
         if let Some(index) = index {
             let current = self.pubsub.connections.as_slice()[index];
@@ -5094,10 +5095,15 @@ impl Owner {
             .collect()
     }
 
-    /// The connection of `session` whose settings are installed, if any.
+    /// The connection of `session` that a message may be sent to at once, if
+    /// any: its settings are installed, and whoever sends to it knows it
+    /// (`Connection::attached`). Without one the session is away: what the
+    /// store may keep for it is stored.
     pub(super) fn settled_connection(&self, session: SessionId) -> Option<ConnectionGeneration> {
-        self.connection_of(session)
-            .filter(|generation| self.pubsub.connection(*generation).is_some())
+        self.connection_of(session).filter(|generation| {
+            (self.pubsub.connection(*generation))
+                .is_some_and(|index| self.pubsub.connections.as_slice()[index].attached)
+        })
     }
 
     /// Hands the scan owed to `session` (`State::discovery_owed`) to its

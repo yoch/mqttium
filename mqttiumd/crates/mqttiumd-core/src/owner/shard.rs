@@ -223,6 +223,17 @@ impl Owner {
         self.delegated_deliveries = true;
     }
 
+    /// The next message to the delivery shard of `connection` attaches it. A
+    /// message accepted before is stored for the session, as while it is away,
+    /// and the shard reads it; one accepted from now on comes behind the
+    /// attach. It is so until the connection is closed here, which the shard
+    /// is told first: what comes in between is lost with the connection. A copy
+    /// stored then could be read, and consumed, for the one that ends.
+    pub fn shard_attached(&mut self, connection: ConnectionKey) {
+        self.pubsub.connections.attach(connection.generation);
+        self.hand_discovery_owed(connection.session);
+    }
+
     /// Applies `input` with an external `InlineClaimOracle`, without immediate
     /// sink dispatch.
     pub fn step_with_oracle(
@@ -515,6 +526,7 @@ impl Owner {
             caught_up: false,
             dirty_during_load: false,
             leased: false,
+            attached: true,
         };
         if let Some(cidx) = self.pubsub.connection(connection) {
             self.pubsub.connections.replace(cidx, settings)?;
@@ -1326,6 +1338,13 @@ mod tests {
                 ),
                 (StepOutcome::Applied { .. }, _)
             ));
+        }
+        for (session, generation) in [(2, 20), (3, 30)] {
+            let connection = ConnectionKey {
+                session: SessionId::new(session),
+                generation: ConnectionGeneration::new(generation),
+            };
+            coord.shard_attached(connection);
         }
         let limits = coord.shard_limits().unwrap();
         let mut shard1 = Owner::new_delivery_shard(test_config(), box1, limits).unwrap();

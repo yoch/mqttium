@@ -157,6 +157,53 @@ fn a_session_that_returns_in_a_flow_reads_it_in_order() {
     }
 }
 
+/// A session comes back, and messages are served in the turn that applies the
+/// answer to its CONNECT, before its CONNACK is queued and its delivery shard
+/// knows its connection. It reads them once, and those that follow: those of
+/// each QoS in order (MQTT-4.6.0-5).
+#[test]
+fn a_message_served_with_the_answer_to_a_connect_reaches_the_session() {
+    both_modes(|mode, runtime, _| {
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+        let (publisher, _publishing) = client(runtime, b"publisher", 100);
+        subscribe(runtime, subscriber, TOPIC, 1);
+        settle(runtime);
+        assert_eq!(read_frame(&mut subscribed).0, 0x90);
+        leave(runtime, subscriber);
+        let (back, mut subscribed) = peer(runtime);
+        let connect = codec::Connect {
+            keep_alive: 0,
+            receive_maximum: 8,
+            ..connect_packet(b"subscriber")
+        };
+        runtime.connect(back, connect).unwrap();
+        let (mut zero, mut one) = (String::new(), String::new());
+        let mut bodies = b'a'..=b'z';
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.session_requests.is_empty() {
+            assert!(Instant::now() < deadline, "{mode}: no answer");
+            runtime.writer_results().unwrap();
+            runtime.connections().unwrap();
+            if !runtime.control_inputs.is_empty() {
+                for header in [KEPT, 0x32, KEPT] {
+                    let body = bodies.next().expect("a few answers");
+                    publish(runtime, publisher, header, TOPIC, body);
+                    let sent = if header == KEPT { &mut zero } else { &mut one };
+                    sent.push(char::from(body));
+                }
+            }
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+        }
+        assert!(!one.is_empty(), "{mode}: no turn with an answer");
+        publish(runtime, publisher, PLAIN, TOPIC, b'!');
+        zero.push('!');
+        let read = payloads(runtime, &mut subscribed, zero.len() + one.len(), true);
+        let read: (String, String) = read.chars().partition(|body| !one.contains(*body));
+        assert_eq!(read, (zero, one), "{mode}");
+    });
+}
+
 /// A SUBSCRIBE goes to the store behind a retained message, which is then
 /// fenced: the store gives its client the previous value. The second issue
 /// brings it the new one, or the clear, which is no answer to a SUBSCRIBE and
