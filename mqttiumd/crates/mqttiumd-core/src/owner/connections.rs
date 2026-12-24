@@ -3,7 +3,10 @@
 use super::pubsub::carried_bytes;
 use crate::contract::capacity::{AllocationFailed, BoundedVec};
 use crate::contract::flat_map::{ScopedSeqMap, SegmentedMap};
-use crate::contract::ids::{ConnectionGeneration, EffectId, PublicationId, SessionId};
+use crate::contract::ids::{
+    ConnectionGeneration, DeliveryId, EffectId, LogicalOwnerId, PublicationId, PublicationSeq,
+    Revision, RunEpoch, SessionId, StoreIncarnation,
+};
 use crate::contract::pubsub::{WORK_PAGE_LIMIT, WorkCursor, WorkItem};
 use crate::contract::step::CoreFault;
 use alloc::collections::BTreeMap;
@@ -118,6 +121,23 @@ pub(super) struct Read {
 /// exact place: before by both, it is before.
 fn read_may_hold(done: WorkCursor, after: Option<WorkCursor>) -> bool {
     after.is_none_or(|after| done >= after || done.delivery >= after.delivery)
+}
+
+/// The place before every row of `order_rev`.
+fn before_all_of(order_rev: Revision) -> WorkCursor {
+    let publication = PublicationId::new(
+        StoreIncarnation::new(0),
+        RunEpoch::new(0),
+        LogicalOwnerId::new(0),
+        PublicationSeq::new(0),
+    );
+    WorkCursor {
+        order_rev,
+        delivery: DeliveryId {
+            publication,
+            index: 0,
+        },
+    }
 }
 
 /// Per-connection outgoing delivery settings and catch-up flags.
@@ -434,13 +454,21 @@ impl Connections {
         }
     }
 
-    /// The next read of `generation` starts after `before` at the latest: rows
-    /// that follow it lost their content.
+    /// The next read of `generation` starts with the revision of `before` at the
+    /// latest: rows that follow it lost their content.
+    ///
+    /// With all of that revision: the copies of one SUBSCRIBE share theirs, and
+    /// `before` can be below its place in the store, where rows that memory
+    /// puts before it follow it. The end of any of them voids the page
+    /// (`read_may_hold`), or it would bring the message back. Pages count again
+    /// at the latest when all that was sent has ended: nothing is sent past the
+    /// first content that is missing.
     pub(super) fn read_again(
         &mut self,
         generation: ConnectionGeneration,
         before: Option<WorkCursor>,
     ) {
+        let before = before.map(|row| before_all_of(row.order_rev));
         let known = self
             .after_of(generation)
             .or_else(|| self.known_through_of(generation))

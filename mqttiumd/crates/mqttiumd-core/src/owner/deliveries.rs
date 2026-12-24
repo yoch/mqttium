@@ -896,12 +896,6 @@ impl Deliveries {
         below || visited()
     }
 
-    pub(super) fn has_control_work(&self, now: Option<MessageTime>) -> bool {
-        self.control_candidates
-            .iter()
-            .any(|&idx| self.rows[idx].control_ready(now))
-    }
-
     pub(super) fn retired_flights(&self) -> usize {
         self.retired
             .iter()

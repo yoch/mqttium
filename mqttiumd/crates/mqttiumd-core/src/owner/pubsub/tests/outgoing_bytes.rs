@@ -1360,7 +1360,7 @@ fn a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges() {
         assert!(apply(&mut owner, Input::WorkAvailable { session: TARGET }).is_empty());
         assert_eq!(owner.evict_unsendable_payloads(one), 0);
     }
-    // One acknowledgement, one read, from the third message.
+    // One acknowledgement, one read, with the revision of the second message.
     let acked = apply(
         &mut owner,
         Input::Packet {
@@ -1375,8 +1375,8 @@ fn a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges() {
     let (sent, read) = run(&mut owner, acked);
     assert!(sent.is_empty());
     let (read, after) = read.expect("the acknowledgement opens a read");
-    assert_eq!(after, Some(store[1].cursor()));
-    let loaded = page(&mut owner, read, &store[2..]);
+    assert_eq!(after.map(|row| row.order_rev), Some(store[1].order_rev));
+    let loaded = page(&mut owner, read, &store[1..]);
     let (sent, read) = run(&mut owner, loaded);
     assert_eq!((sent.len(), read), (1, None));
     let third = owner.pubsub.delivery(store[2].delivery).unwrap();
@@ -1460,7 +1460,7 @@ fn a_stored_qos0_message_behind_a_full_window_gives_its_content_back() {
         },
     );
     let (read, after) = run(&mut owner, acked).1.expect("a read");
-    assert_eq!(after, Some(store[0].cursor()));
+    assert_eq!(after.map(|row| row.order_rev), Some(store[0].order_rev));
     let loaded = page(&mut owner, read, &store[1..]);
     // The three are sent: the second waits for its PUBACK, the others left.
     assert_eq!(run(&mut owner, loaded).0.len(), 1);
@@ -1805,7 +1805,9 @@ fn a_message_finds_room_again_whatever_waits_behind_it() {
                 },
             },
         );
-        last = deliver(&mut owner, acked, &store, &mut arrived);
+        // What has ended is no longer stored.
+        let stored = &store[arrived.len()..];
+        last = deliver(&mut owner, acked, stored, &mut arrived);
     }
     assert_eq!(arrived, [0, 1, 2, 3]);
 }
@@ -1855,7 +1857,8 @@ fn a_page_takes_the_content_that_waits_behind_a_message_without_it() {
     assert_eq!(owner.pubsub.loaded_bytes(), one);
     let (sent, read) = run(&mut owner, Vec::new());
     let (read, after) = read.expect("the others are read again");
-    assert_eq!((sent.len(), after), (1, Some(store[0].cursor())));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(after.map(|row| row.order_rev), Some(store[0].order_rev));
     let loaded = page(&mut owner, read, &store[1..]);
     assert_eq!(run(&mut owner, loaded).0.len(), 3);
 }
