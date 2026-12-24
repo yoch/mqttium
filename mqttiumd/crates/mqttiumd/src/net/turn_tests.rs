@@ -117,11 +117,12 @@ fn a_turn_that_reads_is_no_longer_than_one_that_writes() {
 }
 
 /// The rule holds inside a packet too, whose room is as large as what has
-/// arrived of it; and its client is not silent while its bytes wait.
+/// arrived of it; and its client is not silent while its bytes wait. The packet
+/// is the longest that the broker takes.
 #[test]
 fn a_message_longer_than_a_turn_arrives_whole() {
-    let turns = read_in_turns(1, 2 * 1024 * 1024 - 1);
-    assert!(turns >= 7, "{turns} turns for 2 MiB");
+    let turns = read_in_turns(1, MAX_PACKET_BYTES);
+    assert!(turns >= 4, "{turns} turns for {MAX_PACKET_BYTES} bytes");
 }
 
 /// The bytes that a turn leaves are all in the socket: the peer sends no more,
