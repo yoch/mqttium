@@ -1327,6 +1327,9 @@ empty replacement; older-format files remain historical inputs until a
 separate migration is supplied. Invalid/over-budget current files also refuse
 readiness without resetting partial recovery.
 
+What the store writes stays in the directory of its database, its temporary
+files included.
+
 Publication metadata is collected after its final marker/obligation reference;
 a zero-target admission does not archive payload. Live command-result retirement
 removes the cumulative receipt ceiling described below. Outgoing QoS 1 numbers
