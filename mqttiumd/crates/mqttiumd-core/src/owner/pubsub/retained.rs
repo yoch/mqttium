@@ -313,7 +313,7 @@ impl RetainedList {
             .map(|older| older.targets.len())
             .sum::<usize>();
         entry.flight().map_or(0, |flight| flight.targets.len())
-            + ended.min(super::routing::MAX_TARGETS)
+            + ended.min(super::routing::DEFAULT_TARGETS)
     }
 
     /// `flight` was submitted, for the first time or again in its place.

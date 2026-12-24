@@ -96,18 +96,22 @@ pub const MAX_TRANSITION_SLOTS: usize = 2;
 const MAX_TRANSITION_EFFECTS: usize = 3;
 
 /// The work a turn grants an ordinary input of an owner that holds `sessions`
-/// and `routes` at most: the most any input is charged there, a recovery page
-/// and a sweep of expired messages aside, which are granted without bound. An
-/// input charged more would be refused for ever, since no turn grants more.
+/// and `routes` at most, for messages to `receivers` at most: the most any input
+/// is charged there, a recovery page and a sweep of expired messages aside,
+/// which are granted without bound. An input charged more would be refused for
+/// ever, since no turn grants more.
 /// The most is charged to the page of a Will: itself, the pub/sub tables,
 /// the sessions, the selection of its receivers and the page's own work
 /// (`Owner::cost`). A PUBLISH that closes its connection adds less to the
 /// same selection. What an input carries is charged whatever the bounds of
-/// the owner: the receivers of one message, in the selection, cover it.
+/// the owner: 1,024 receivers, in every grant, cover it.
 #[must_use]
-pub const fn turn_work(sessions: u32, routes: u32) -> WorkUnits {
+pub const fn turn_work(sessions: u32, routes: u32, receivers: u32) -> WorkUnits {
     WorkUnits::new(
-        1 + (16 + 32) + 32 + routing::max_selection_work(sessions, routes) + will::PAGE_WORK,
+        1 + (16 + 32)
+            + 32
+            + routing::max_selection_work(sessions, routes, receivers)
+            + will::PAGE_WORK,
     )
 }
 

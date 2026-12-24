@@ -487,7 +487,7 @@ impl Owner {
                 intent.spec.topic.as_slice(),
                 // The Will is published at the QoS its client asked for.
                 intent.spec.qos,
-                max_targets.min(super::routing::MAX_TARGETS as u32),
+                max_targets,
             ) {
                 Ok(selected) => selected,
                 Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),

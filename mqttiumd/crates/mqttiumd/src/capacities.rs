@@ -86,7 +86,7 @@ impl Capacities {
     /// The work the core may do for one input under these capacities.
     #[must_use]
     pub const fn turn_work(&self) -> mqttiumd_contract::capacity::WorkUnits {
-        mqttiumd_core::owner::turn_work(self.sessions, self.subscriptions)
+        mqttiumd_core::owner::turn_work(self.sessions, self.subscriptions, self.receivers)
     }
 }
 
@@ -307,7 +307,7 @@ mod tests {
             ..Applied::DEFAULT
         });
         assert_eq!(limits.outgoing_bindings, 16);
-        assert_eq!(limits.turn_work, mqttiumd_core::owner::turn_work(3, 5));
+        assert_eq!(limits.turn_work, mqttiumd_core::owner::turn_work(3, 5, 4));
         let store = crate::writer::run_limits(1 << 20, &small);
         assert_eq!(
             (store.max_sessions, store.exchange_slots.get()),
