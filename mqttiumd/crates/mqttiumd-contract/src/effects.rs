@@ -1005,7 +1005,7 @@ impl ControlCounts {
             Effect::LoadWills { .. } => (false, false, true, false, true),
             Effect::Persist { command } => match command.recipe.get() {
                 crate::command::Recipe::SessionLifecycle(_) => (false, true, false, true, false),
-                crate::command::Recipe::WillPublication(_) => (false, false, true, true, false),
+                recipe if recipe.is_will() => (false, false, true, true, false),
                 _ => (false, false, false, false, true),
             },
             Effect::ResolveAndFence { .. } => (false, false, false, false, true),
@@ -1609,7 +1609,7 @@ impl Outbox {
             let Some(effect) = self.pop_front_tracked() else {
                 break;
             };
-            let lifecycle_persist = matches!(effect.effect(), Effect::Persist {command} if matches!(command.recipe.get(), crate::command::Recipe::WillPublication(_)));
+            let lifecycle_persist = matches!(effect.effect(), Effect::Persist {command} if command.recipe.get().is_will());
             let lifecycle_resolve = !waiting
                 && matches!(effect.effect(), Effect::ResolveAndFence {operation} if flight.is_some_and(|(current,_)| *operation == current));
             let lifecycle_deadline = !waiting

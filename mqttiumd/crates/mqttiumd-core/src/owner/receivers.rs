@@ -1,0 +1,82 @@
+//! The receivers of a stored message, as its command names them.
+use super::routing::Selected;
+use super::{IMPOSSIBLE, Owner, Stop};
+use crate::contract::capacity::{AllocationFailed, CapacityNeed, Resource, WakeCondition};
+use crate::contract::command::{DeliveryCause, RecipeError, Target};
+use crate::contract::ids::{DeliveryId, PublicationId};
+use crate::contract::retained::RetainMask;
+use crate::contract::wide::{MIN_WIDE_TARGETS, WideTarget, WideTargets};
+
+/// The copies of `publication` for `selected`, one by one: at most
+/// `MIN_WIDE_TARGETS - 1`, see [`packed`].
+pub(super) fn listed<'a>(
+    publication: PublicationId,
+    selected: impl Iterator<Item = &'a Selected>,
+) -> impl Iterator<Item = Target> {
+    selected.zip(0..).map(move |(target, index)| Target {
+        session: target.session,
+        session_revision: target.revision,
+        delivery: DeliveryId { publication, index },
+        effective_qos: target.qos,
+        cause: DeliveryCause::LiveExact,
+    })
+}
+
+/// The RETAIN flags of the copies that [`listed`] names.
+pub(super) fn flags<'a>(
+    count: usize,
+    mut selected: impl Iterator<Item = &'a Selected>,
+) -> Result<RetainMask, Stop> {
+    RetainMask::from_predicate(count, |_| selected.next().is_some_and(|target| target.rap))
+        .map_err(|_| IMPOSSIBLE)
+}
+
+/// The same receivers in the packed form of the wide kinds, when they are too
+/// many for the others. `retain` says that the message was published with
+/// RETAIN, a flag its copies have when the subscription asks for it.
+pub(super) fn packed<'a>(
+    count: usize,
+    selected: impl Iterator<Item = &'a Selected>,
+    retain: bool,
+) -> Result<Option<WideTargets>, Stop> {
+    if count < MIN_WIDE_TARGETS {
+        return Ok(None);
+    }
+    let targets = selected.map(|target| WideTarget {
+        session: target.session,
+        session_revision: target.revision,
+        effective_qos: target.qos,
+        retain: retain && target.rap,
+    });
+    match WideTargets::pack(targets) {
+        Ok(targets) => Ok(Some(targets)),
+        Err(RecipeError::AllocationFailed) => Err(Stop::from(AllocationFailed)),
+        Err(_) => Err(IMPOSSIBLE),
+    }
+}
+
+/// Wide commands of messages in flight at most: one that is written, and one
+/// behind it. Each keeps the list of its receivers until its answer.
+const MAX_WIDE_COMMANDS: usize = 2;
+
+impl Owner {
+    /// Whether a message to `MIN_WIDE_TARGETS` receivers or more waits for the
+    /// answer to one before it. A Will is not counted: there is one at a time.
+    #[must_use]
+    pub fn wide_commands_full(&self) -> bool {
+        self.wide_admissions + self.pubsub.retained.wide() >= MAX_WIDE_COMMANDS
+    }
+
+    /// Refuses a message to `count` receivers that has to wait for one of the
+    /// wide commands in flight.
+    pub(super) fn room_for_receivers(&self, count: usize) -> Result<(), Stop> {
+        if count < MIN_WIDE_TARGETS || !self.wide_commands_full() {
+            return Ok(());
+        }
+        Err(Stop::Need(CapacityNeed {
+            resource: Resource::References,
+            amount: count as u64,
+            wake: WakeCondition::ResourceReleased,
+        }))
+    }
+}

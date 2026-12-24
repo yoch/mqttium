@@ -1,11 +1,11 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 287c0cd5..110cc27b 100644
+index 7e81f9c0..3416ca79 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3331,6 +3331,21 @@ impl Owner {
-             };
-             list.try_push(target).map_err(|_| IMPOSSIBLE)?;
-         }
+@@ -4329,6 +4329,21 @@ impl Owner {
+             exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
+             receipt_slots: ReceiptSlots::new(1),
+         };
 +        // MUTANT ack-before-ownership-2: the acknowledgement of a QoS 2
 +        // PUBLISH leaves when the admission is planned, before the store owns it.
 +        if qos == Qos::ExactlyOnce {
@@ -21,6 +21,6 @@ index 287c0cd5..110cc27b 100644
 +                Some(publish_origin.1),
 +            )?;
 +        }
-         let admission = AdmitPublication {
-             operation,
-             request,
+         let mut inline_claims = InlineClaimPlans::None;
+         let dirty_targets;
+         let recipe = if let Some(packed) = receivers::packed(targets, selected.iter(), *retain)? {

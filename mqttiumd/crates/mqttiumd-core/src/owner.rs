@@ -31,7 +31,7 @@ use crate::contract::capacity::{
 };
 use crate::contract::command::{
     AdmitPublication, ClaimedPublication, Command, Costs, DeliveryCause, FrozenRecipe, InlineClaim,
-    MultiClaimedPublication, PayloadRef, Recipe, RecipeError, ReleaseInbound, Source, Target,
+    MultiClaimedPublication, PayloadRef, Recipe, RecipeError, ReleaseInbound, Source,
 };
 use crate::contract::effects::{
     CloseReason, CreateRefused, DispatchReport, Effect, EffectReservation, EffectSink, FactRank,
@@ -53,6 +53,7 @@ use crate::contract::packet::{
     AckReason, InboundPacket, OutboundFrame, PubackReason, Qos, SharedBytes,
 };
 use crate::contract::step::{CoreFault, Exhaustion, Progress, StepOutcome, TurnGrant};
+use crate::contract::wide::{MIN_WIDE_TARGETS, WideAdmit, WideMessage};
 use crate::credits::{Credits, ReleaseOutcome};
 use crate::filter_hash::FilterKey;
 use crate::leases::{LeaseRefused, LeaseTable};
@@ -66,6 +67,7 @@ mod filter_tree;
 mod pubsub;
 mod queue_bound;
 mod receipts;
+mod receivers;
 mod recovery_index;
 mod replays;
 mod routing;
@@ -96,18 +98,22 @@ pub const MAX_TRANSITION_SLOTS: usize = 2;
 const MAX_TRANSITION_EFFECTS: usize = 3;
 
 /// The work a turn grants an ordinary input of an owner that holds `sessions`
-/// and `routes` at most: the most any input is charged there, a recovery page
-/// and a sweep of expired messages aside, which are granted without bound. An
-/// input charged more would be refused for ever, since no turn grants more.
+/// and `routes` at most, for messages to `receivers` at most: the most any input
+/// is charged there, a recovery page and a sweep of expired messages aside,
+/// which are granted without bound. An input charged more would be refused for
+/// ever, since no turn grants more.
 /// The most is charged to the page of a Will: itself, the pub/sub tables,
 /// the sessions, the selection of its receivers and the page's own work
 /// (`Owner::cost`). A PUBLISH that closes its connection adds less to the
 /// same selection. What an input carries is charged whatever the bounds of
-/// the owner: the receivers of one message, in the selection, cover it.
+/// the owner: 1,024 receivers, in every grant, cover it.
 #[must_use]
-pub const fn turn_work(sessions: u32, routes: u32) -> WorkUnits {
+pub const fn turn_work(sessions: u32, routes: u32, receivers: u32) -> WorkUnits {
     WorkUnits::new(
-        1 + (16 + 32) + 32 + routing::max_selection_work(sessions, routes) + will::PAGE_WORK,
+        1 + (16 + 32)
+            + 32
+            + routing::max_selection_work(sessions, routes, receivers)
+            + will::PAGE_WORK,
     )
 }
 
@@ -1599,6 +1605,9 @@ pub struct Owner {
     last_finished_delivery: Option<(SessionId, Option<OutboundPacketId>)>,
     non_inline_targets_by_op:
         ScopedSeqMap<OperationId, (PublicationId, alloc::vec::Vec<SessionId>)>,
+    /// How many of them have too many targets for the listed kinds
+    /// (`Self::wide_commands_full`).
+    wide_admissions: usize,
     /// The per-session bound on queued messages (`queue_bound.rs`).
     queue: queue_bound::QueueBound,
     message_now: Option<MessageTime>,
@@ -1899,6 +1908,7 @@ impl Owner {
             last_delegated_qos0: None,
             last_finished_delivery: None,
             non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            wide_admissions: 0,
             queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
             message_now: None,
             release_continuation: None,
@@ -4097,10 +4107,8 @@ impl Owner {
         let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
             return Err(IMPOSSIBLE);
         };
-        let business = !matches!(
-            recipe.get(),
-            Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-        );
+        let business =
+            !matches!(recipe.get(), Recipe::SessionLifecycle(_)) && !recipe.get().is_will();
         // A business answer is admitted before its `Persist` exists
         // (`ReplyRoom`); a lifecycle or Will one was by its caller
         // (`PersistRoom`).
@@ -4289,8 +4297,7 @@ impl Owner {
             .unwrap_or(u64::MAX)
             .checked_add(u64::from(*retain && !payload.is_empty()))
             .ok_or(IMPOSSIBLE)?;
-        let mut list =
-            crate::contract::command::TargetVec::with_capacity(targets).map_err(Stop::from)?;
+        self.room_for_receivers(targets)?;
 
         let generation = draw(&mut draft.counters.generation, next_generation)?;
         let exchange = ExchangeId {
@@ -4323,102 +4330,122 @@ impl Owner {
             owner,
             draw(&mut draft.counters.payload, PayloadSeq::checked_next)?,
         );
-        for (index, selected) in selected.iter().enumerate() {
-            let target = Target {
-                session: selected.session,
-                session_revision: selected.revision,
-                delivery: DeliveryId {
-                    publication,
-                    index: u32::try_from(index).map_err(|_| IMPOSSIBLE)?,
-                },
-                effective_qos: selected.qos,
-                cause: DeliveryCause::LiveExact,
-            };
-            list.try_push(target).map_err(|_| IMPOSSIBLE)?;
-        }
-        let admission = AdmitPublication {
-            operation,
-            request,
-            publication,
-            source: Source {
-                session: source.id,
-                session_revision: source.revision,
-                packet_id,
-                exchange,
-            },
-            route_revision,
-            qos,
-            retain: *retain,
-            topic: topic.clone(),
-            payload: PayloadRef {
-                id: payload_id,
-                length: PayloadBytes::new(length),
-            },
-            costs: Costs {
-                payload_bytes: PayloadBytes::new(length),
-                references: References::new(references),
-                exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
-                receipt_slots: ReceiptSlots::new(1),
-            },
-            targets: list,
+        let source_of = Source {
+            session: source.id,
+            session_revision: source.revision,
+            packet_id,
+            exchange,
+        };
+        let payload_ref = PayloadRef {
+            id: payload_id,
+            length: PayloadBytes::new(length),
+        };
+        let costs = Costs {
+            payload_bytes: PayloadBytes::new(length),
+            references: References::new(references),
+            exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
+            receipt_slots: ReceiptSlots::new(1),
         };
         let mut inline_claims = InlineClaimPlans::None;
         let dirty_targets;
-        let recipe = if *retain || expiry.is_some() {
-            let retain_targets = if *retain {
-                let mut iter = selected.iter();
-                crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
-                    iter.next().is_some_and(|target| target.rap)
-                })
-                .map_err(|_| IMPOSSIBLE)?
-            } else {
-                crate::contract::retained::RetainMask::EMPTY
-            };
-            let retained = crate::contract::retained::RetainedPublication {
-                admission,
-                retain_targets,
+        let recipe = if let Some(packed) = receivers::packed(targets, selected.iter(), *retain)? {
+            // No copy is claimed with the message: every receiver reads its
+            // own from the store.
+            let admission = WideAdmit {
+                operation,
+                request,
+                publication,
+                source: source_of,
+                route_revision,
+                qos,
+                retain: *retain,
+                message: WideMessage {
+                    topic: topic.clone(),
+                    payload: payload_ref,
+                    costs,
+                    targets: packed,
+                },
             };
             dirty_targets = Self::sessions_of(&selected);
             if let Some(expiry) = expiry {
                 Recipe::ExpiringPublication(crate::contract::command::ExpiringPublication {
-                    admission: crate::contract::command::ExpiringAdmission::Qos12(retained),
+                    admission: crate::contract::command::ExpiringAdmission::WideQos12(admission),
                     expiry: *expiry,
                 })
             } else {
-                Recipe::RetainedPublication(retained)
+                Recipe::WideAdmit(admission)
             }
         } else {
-            (inline_claims, dirty_targets) = if self.delegated_deliveries {
-                if targets > 0
-                    && self.inline_claims_globally_allowed()
-                    && let Some(oracle_ref) = oracle.as_deref_mut()
-                {
-                    self.delegated_claims(&selected, length, oracle_ref)
+            let mut list =
+                crate::contract::command::TargetVec::with_capacity(targets).map_err(Stop::from)?;
+            for target in receivers::listed(publication, selected.iter()) {
+                list.try_push(target).map_err(|_| IMPOSSIBLE)?;
+            }
+            let admission = AdmitPublication {
+                operation,
+                request,
+                publication,
+                source: source_of,
+                route_revision,
+                qos,
+                retain: *retain,
+                topic: topic.clone(),
+                payload: payload_ref,
+                costs,
+                targets: list,
+            };
+            if *retain || expiry.is_some() {
+                let retain_targets = if *retain {
+                    receivers::flags(targets, selected.iter())?
                 } else {
-                    (InlineClaimPlans::None, Self::sessions_of(&selected))
+                    crate::contract::retained::RetainMask::EMPTY
+                };
+                let retained = crate::contract::retained::RetainedPublication {
+                    admission,
+                    retain_targets,
+                };
+                dirty_targets = Self::sessions_of(&selected);
+                if let Some(expiry) = expiry {
+                    Recipe::ExpiringPublication(crate::contract::command::ExpiringPublication {
+                        admission: crate::contract::command::ExpiringAdmission::Qos12(retained),
+                        expiry: *expiry,
+                    })
+                } else {
+                    Recipe::RetainedPublication(retained)
                 }
             } else {
-                self.local_claims(
-                    &selected,
-                    pubsub::carried_bytes(topic, payload, properties.as_deref()),
-                )
-            };
-            match &inline_claims {
-                InlineClaimPlans::None => Recipe::AdmitPublication(admission),
-                InlineClaimPlans::One(only) => Recipe::ClaimedPublication(ClaimedPublication {
-                    admission,
-                    claim: only.claim(),
-                }),
-                InlineClaimPlans::Many(plans) => match Self::claims_of(plans) {
-                    Ok(claims) => Recipe::MultiClaimedPublication(MultiClaimedPublication {
-                        admission,
-                        claims,
-                    }),
-                    Err(stop) => {
-                        Self::roll_back_claims(oracle, &inline_claims);
-                        return Err(stop);
+                (inline_claims, dirty_targets) = if self.delegated_deliveries {
+                    if targets > 0
+                        && self.inline_claims_globally_allowed()
+                        && let Some(oracle_ref) = oracle.as_deref_mut()
+                    {
+                        self.delegated_claims(&selected, length, oracle_ref)
+                    } else {
+                        (InlineClaimPlans::None, Self::sessions_of(&selected))
                     }
-                },
+                } else {
+                    self.local_claims(
+                        &selected,
+                        pubsub::carried_bytes(topic, payload, properties.as_deref()),
+                    )
+                };
+                match &inline_claims {
+                    InlineClaimPlans::None => Recipe::AdmitPublication(admission),
+                    InlineClaimPlans::One(only) => Recipe::ClaimedPublication(ClaimedPublication {
+                        admission,
+                        claim: only.claim(),
+                    }),
+                    InlineClaimPlans::Many(plans) => match Self::claims_of(plans) {
+                        Ok(claims) => Recipe::MultiClaimedPublication(MultiClaimedPublication {
+                            admission,
+                            claims,
+                        }),
+                        Err(stop) => {
+                            Self::roll_back_claims(oracle, &inline_claims);
+                            return Err(stop);
+                        }
+                    },
+                }
             }
         };
         let recipe = if let Some(props) = properties {
@@ -5732,6 +5759,7 @@ impl Owner {
         if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
+            self.wide_admissions -= usize::from(targets.len() >= MIN_WIDE_TARGETS);
             self.pubsub
                 .close_stored(publication, targets.iter().copied());
             for target in targets {
@@ -6000,6 +6028,7 @@ impl Owner {
                     }
                     self.pubsub
                         .open_stored(publication, dirty_targets.iter().copied());
+                    self.wide_admissions += usize::from(dirty_targets.len() >= MIN_WIDE_TARGETS);
                     self.non_inline_targets_by_op
                         .insert(op, (publication, dirty_targets));
                 }
@@ -6520,3 +6549,5 @@ mod release_wake;
 mod route_work;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wide_commands;

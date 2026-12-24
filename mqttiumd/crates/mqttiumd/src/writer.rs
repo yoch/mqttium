@@ -2434,9 +2434,7 @@ impl WriterLoop {
                 };
                 match next_req {
                     Ok(ControlRequest::Lifecycle(effect, permit))
-                        if idx == 0
-                            && group > 1
-                            && matches!(effect.effect(), Effect::Persist { .. }) =>
+                        if idx == 0 && group > 1 && joins_a_group(effect.effect()) =>
                     {
                         let mut lc_batch: Vec<(EffectId, mqttiumd_contract::command::Command)> =
                             Vec::new();
@@ -2462,7 +2460,7 @@ impl WriterLoop {
                                     will_questions.push(question);
                                 }
                                 Ok(ControlRequest::Lifecycle(more, permit))
-                                    if matches!(more.effect(), Effect::Persist { .. }) =>
+                                    if joins_a_group(more.effect()) =>
                                 {
                                     if let (eid, Effect::Persist { command }) = more.into_parts() {
                                         lc_batch.push((eid, command));
@@ -2671,7 +2669,14 @@ impl WriterLoop {
             let mut other: Option<NonGroupItem> = None;
             let mut coord_closed = false;
             let lane_count = lanes.len();
-            if lane_count == 1 {
+            if lanes[0].pending.is_empty()
+                && let Some(Request::Effect(effect)) =
+                    rx_buf.pop_front_if(|request| is_wide_request(request))
+            {
+                // Found behind others in the last pass, whose answers have
+                // left since.
+                other = Some((0, Ok(effect.into_parts())));
+            } else if lane_count == 1 {
                 if rx_buf.len() < group {
                     let want = group - rx_buf.len();
                     let (_, disconnected) = lanes[0].rx.drain_into_deque(rx_buf, want);
@@ -2691,9 +2696,17 @@ impl WriterLoop {
                         }
                         continue;
                     };
+                    if is_wide_request(&request)
+                        && !(members.is_empty() && deferred_reads.is_empty())
+                    {
+                        rx_buf.push_front(request);
+                        break;
+                    }
                     match request {
                         Request::Effect(effect) => match effect.into_parts() {
-                            (effect, Effect::Persist { command }) if group > 1 => {
+                            (effect, Effect::Persist { command })
+                                if group > 1 && !command.recipe.get().is_wide() =>
+                            {
                                 members.push(Member {
                                     owner_idx: 0,
                                     effect,
@@ -2797,8 +2810,17 @@ impl WriterLoop {
                     && other.is_none()
                 {
                     match lanes[0].rx.try_recv() {
+                        Ok(request)
+                            if is_wide_request(&request)
+                                && !(members.is_empty() && deferred_reads.is_empty()) =>
+                        {
+                            rx_buf.push_front(request);
+                            break;
+                        }
                         Ok(Request::Effect(effect)) => match effect.into_parts() {
-                            (effect, Effect::Persist { command }) if group > 1 => {
+                            (effect, Effect::Persist { command })
+                                if group > 1 && !command.recipe.get().is_wide() =>
+                            {
                                 members.push(Member {
                                     owner_idx: 0,
                                     effect,
@@ -2926,6 +2948,19 @@ impl WriterLoop {
         }
         WriterTurn::Again
     }
+}
+
+/// Whether `effect` is committed with those around it. A command that names
+/// its receivers in the packed form is long: it is committed alone, once the
+/// answers to what came before it have left.
+fn joins_a_group(effect: &Effect) -> bool {
+    matches!(effect, Effect::Persist { command } if !command.recipe.get().is_wide())
+}
+
+/// Whether `request` is a command that [`joins_a_group`] keeps alone.
+fn is_wide_request(request: &Request) -> bool {
+    matches!(request, Request::Effect(effect)
+        if matches!(effect.effect(), Effect::Persist { command } if command.recipe.get().is_wide()))
 }
 
 /// Single-threaded synchronous store engine for `--storage-mode volatile`
@@ -3089,11 +3124,10 @@ impl DirectWriter {
             }
         };
         let command_kind = CommandKind::of(command.recipe.get());
-        let is_will = matches!(command.recipe.get(), Recipe::WillPublication(_));
-        let needs_result_record = matches!(
-            command.recipe.get(),
-            Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-        ) || self.events.records("store_result");
+        let is_will = command.recipe.get().is_will();
+        let needs_result_record = is_will
+            || matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
+            || self.events.records("store_result");
         let is_all_inline_claimed = match command.recipe.get().inner_publication() {
             Recipe::ClaimedPublication(claimed) => claimed.admission.targets.len() <= 1,
             Recipe::MultiClaimedPublication(claimed) => {
@@ -3648,6 +3682,7 @@ fn business_response(
 /// recipe after the store took it.
 fn has_targets(recipe: &Recipe) -> bool {
     matches!(recipe, Recipe::WillPublication(_))
+        || recipe.wide().is_some()
         || recipe.admission().is_some()
         || recipe.retained_qos0().is_some()
         || recipe.replay_subscriptions().is_some()
@@ -3689,6 +3724,8 @@ fn push_targets_of(recipe: &Recipe, out: &mut Vec<SessionId>) {
     }
     if let Recipe::WillPublication(a) = recipe {
         out.extend(a.targets.as_slice().iter().map(|t| t.session));
+    } else if let Some(wide) = recipe.wide() {
+        out.extend(wide.message().targets.iter().map(|t| t.session));
     } else if let Some(a) = recipe.admission() {
         out.extend(a.targets.as_slice().iter().map(|t| t.session));
     } else if let Some(a) = recipe.retained_qos0() {
@@ -3764,37 +3801,48 @@ fn record_result(
                         },
                     })
                 }),
-                SessionAction::EndWill { guard, publish, .. } => events.emit_with("will_decided", || {
-                    json!({
-                        "operation": operation(id),
-                        "will": guard.opened_by.map(operation),
-                        "details": {
-                            "publish": publish,
-                            "session": guard.session.get().to_string(),
-                            "authority": "durable_end_commit",
-                        },
+                SessionAction::EndWill { guard, publish, .. } => {
+                    events.emit_with("will_decided", || {
+                        json!({
+                            "operation": operation(id),
+                            "will": guard.opened_by.map(operation),
+                            "details": {
+                                "publish": publish,
+                                "session": guard.session.get().to_string(),
+                                "authority": "durable_end_commit",
+                            },
+                        })
                     })
-                }),
+                }
                 _ => Ok(()),
             },
             (
-                Recipe::WillPublication(value),
+                recipe @ (Recipe::WillPublication(_) | Recipe::WideWill(_)),
                 StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished {
                     will,
                     publication,
                 })),
-            ) => events.emit_with("will_admitted", || {
-                json!({
-                    "operation": operation(id),
-                    "will": operation(will),
-                    "details": {
-                        "publication": format!("{}/{}/{}/{}",publication.incarnation().get(),publication.epoch().get(),publication.owner().get(),publication.sequence().get()),
-                        "targets": value.targets.len(),
-                        "retained": value.live_retain.is_some(),
-                        "authority": "durable_admission_commit",
-                    },
+            ) => {
+                let (targets, retained) = match recipe {
+                    Recipe::WillPublication(value) => {
+                        (value.targets.len(), value.live_retain.is_some())
+                    }
+                    Recipe::WideWill(value) => (value.message.targets.len(), value.retain),
+                    _ => (0, false),
+                };
+                events.emit_with("will_admitted", || {
+                    json!({
+                        "operation": operation(id),
+                        "will": operation(will),
+                        "details": {
+                            "publication": format!("{}/{}/{}/{}",publication.incarnation().get(),publication.epoch().get(),publication.owner().get(),publication.sequence().get()),
+                            "targets": targets,
+                            "retained": retained,
+                            "authority": "durable_admission_commit",
+                        },
+                    })
                 })
-            }),
+            }
             _ => Ok(()),
         };
         if written.is_err() {
@@ -6132,6 +6180,12 @@ fn recipe_identity_highwater(recipe: &Recipe) -> Result<(u64, u64), Failure> {
         return Ok((
             value.publication.sequence().get(),
             value.payload.id.sequence().get(),
+        ));
+    }
+    if let Some(wide) = recipe.wide() {
+        return Ok((
+            wide.publication().sequence().get(),
+            wide.message().payload.id.sequence().get(),
         ));
     }
     if let Some(a) = recipe.admission() {

@@ -506,11 +506,18 @@ fn a_dirty_volatile_snapshot_is_taken_at_its_deadline_and_a_clean_store_sleeps()
 // not show: fairness between owners over time, under any other schedule,
 // or with real threads.
 
-use mqttiumd_contract::command::{Command, FrozenRecipe};
-use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId, OperationSeq};
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::command::{Command, Costs, FrozenRecipe, PayloadRef, Source};
+use mqttiumd_contract::ids::{
+    EffectSeq, ExchangeGeneration, ExchangeId, InboundPacketId, LogicalOwnerId, OperationSeq,
+    PayloadId, PayloadSeq, PublicationId, PublicationSeq, RequestId, RequestSeq, Revision,
+};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::session::{SessionChange, SessionGuard, SessionLifecycle};
+use mqttiumd_contract::wide::{
+    MIN_WIDE_TARGETS, WideAdmit, WideMessage, WideTarget, WideTargets, WideWill,
+};
 use mqttiumd_contract::will::WillSpec;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -632,6 +639,43 @@ impl Observed {
     }
 }
 
+/// The payload of the messages of `wide_message`.
+fn one_byte() -> SharedBytes {
+    SharedBytes::copy_from(b"p", 1).unwrap()
+}
+
+/// The first message of the owner of `operation`, to one receiver more than
+/// the listed kinds hold.
+fn wide_message(operation: OperationId) -> (PublicationId, WideMessage) {
+    let (incarnation, epoch, owner) = (
+        operation.incarnation(),
+        operation.epoch(),
+        operation.owner(),
+    );
+    let targets = (2..).take(MIN_WIDE_TARGETS).map(|session| WideTarget {
+        session: SessionId::new(session),
+        session_revision: Revision::new(1),
+        effective_qos: Qos::AtLeastOnce,
+        retain: false,
+    });
+    let message = WideMessage {
+        topic: SharedBytes::copy_from(b"a", 1).unwrap(),
+        payload: PayloadRef {
+            id: PayloadId::new(incarnation, epoch, owner, PayloadSeq::new(1)),
+            length: PayloadBytes::new(1),
+        },
+        costs: Costs {
+            payload_bytes: PayloadBytes::new(1),
+            references: References::new(MIN_WIDE_TARGETS as u64),
+            exchange_slots: ExchangeSlots::ZERO,
+            receipt_slots: ReceiptSlots::new(1),
+        },
+        targets: WideTargets::pack(targets).unwrap(),
+    };
+    let publication = PublicationId::new(incarnation, epoch, owner, PublicationSeq::new(1));
+    (publication, message)
+}
+
 /// A stepped writer with two shard lanes and what the test saw of it.
 struct GroupRun {
     dir: PathBuf,
@@ -649,11 +693,15 @@ struct GroupRun {
 
 impl GroupRun {
     fn new(name: &str, mutant: Option<WriterMutant>) -> Self {
+        Self::with_shards(name, mutant, 2)
+    }
+
+    fn with_shards(name: &str, mutant: Option<WriterMutant>, shard_lanes: usize) -> Self {
         let dir = directory(name);
-        let (mut writer, start) = stepped(&dir, false, 2);
+        let (mut writer, start) = stepped(&dir, false, shard_lanes);
         let writer_loop = start.boot().expect("the store opens");
         let boot = writer.boot.try_recv().unwrap().unwrap();
-        assert_eq!(writer_loop.lanes.len(), 3, "the coordinator and two shards");
+        assert_eq!(writer_loop.lanes.len(), 1 + shard_lanes);
         assert_eq!(writer_loop.group, GROUP, "the durable store's group");
         let shards = Rc::new(writer.take_shard_handles());
         let writer = Rc::new(writer);
@@ -687,52 +735,98 @@ impl GroupRun {
         }
     }
 
+    /// The next operation of `owner`.
+    fn operation(&self, owner: usize) -> OperationId {
+        OperationId::new(
+            self.boot.grant.incarnation(),
+            self.boot.grant.epoch(),
+            LogicalOwnerId::new(owner as u64),
+            OperationSeq::new(self.submitted[owner].len() as u64 + 1),
+        )
+    }
+
+    /// Submits the command `recipe`, of the operation `Self::operation`, on
+    /// `owner`'s request lane.
+    fn send(&mut self, owner: usize, recipe: Recipe, payload: Option<SharedBytes>) -> OperationId {
+        let operation = recipe.operation();
+        let command = Command {
+            recipe: FrozenRecipe::freeze(recipe).unwrap(),
+            payload,
+        };
+        let request = Request::Effect(OwnedEffect::new(
+            EffectId {
+                epoch: operation.epoch(),
+                owner: operation.owner(),
+                sequence: EffectSeq::new(operation.sequence().get()),
+            },
+            Effect::Persist { command },
+        ));
+        let sent = if owner == 0 {
+            self.writer.sender.try_send(request)
+        } else {
+            self.shards[owner - 1].sender.try_send(request)
+        };
+        assert!(
+            sent.is_ok(),
+            "owner {owner}'s request lane takes the request"
+        );
+        self.submitted[owner].push(operation);
+        operation
+    }
+
     /// Submits `count` session opens on `owner`'s request lane.
     fn submit(&mut self, owner: usize, count: usize) -> Vec<OperationId> {
-        let (incarnation, epoch) = (self.boot.grant.incarnation(), self.boot.grant.epoch());
         let mut operations = Vec::with_capacity(count);
         for _ in 0..count {
-            let seq = self.submitted[owner].len() as u64 + 1;
-            let owner_id = LogicalOwnerId::new(owner as u64);
-            let operation = OperationId::new(incarnation, epoch, owner_id, OperationSeq::new(seq));
-            let client = format!("group-{owner}-{seq}");
-            let command = Command {
-                recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
-                    operation,
-                    action: SessionAction::OpenWillAt {
-                        owner: None,
-                        client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
-                        expected: None,
-                        clean_start: true,
-                        expiry: SessionExpiry::OnDisconnect,
-                        now: 0,
-                        will: None,
-                    },
-                }))
-                .unwrap(),
-                payload: None,
-            };
-            let request = Request::Effect(OwnedEffect::new(
-                EffectId {
-                    epoch,
-                    owner: owner_id,
-                    sequence: EffectSeq::new(seq),
+            let operation = self.operation(owner);
+            let client = format!("group-{owner}-{}", operation.sequence().get());
+            let open = Recipe::SessionLifecycle(SessionLifecycle {
+                operation,
+                action: SessionAction::OpenWillAt {
+                    owner: None,
+                    client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
+                    expected: None,
+                    clean_start: true,
+                    expiry: SessionExpiry::OnDisconnect,
+                    now: 0,
+                    will: None,
                 },
-                Effect::Persist { command },
-            ));
-            let sent = if owner == 0 {
-                self.writer.sender.try_send(request)
-            } else {
-                self.shards[owner - 1].sender.try_send(request)
-            };
-            assert!(
-                sent.is_ok(),
-                "owner {owner}'s request lane takes the request"
-            );
-            self.submitted[owner].push(operation);
-            operations.push(operation);
+            });
+            operations.push(self.send(owner, open, None));
         }
         operations
+    }
+
+    /// Submits a publication to more receivers than the listed kinds hold,
+    /// from the coordinator. The store has none of its sessions and refuses it.
+    fn submit_wide(&mut self) -> OperationId {
+        let operation = self.operation(0);
+        let (publication, message) = wide_message(operation);
+        let (incarnation, epoch, owner) = (
+            operation.incarnation(),
+            operation.epoch(),
+            operation.owner(),
+        );
+        let session = SessionId::new(1);
+        let wide = WideAdmit {
+            operation,
+            request: RequestId::new(incarnation, epoch, owner, RequestSeq::new(1)),
+            publication,
+            source: Source {
+                session,
+                session_revision: Revision::new(1),
+                packet_id: InboundPacketId::new(1).unwrap(),
+                exchange: ExchangeId {
+                    session,
+                    generation: ExchangeGeneration::new(1),
+                },
+            },
+            route_revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            retain: false,
+            message,
+        };
+        self.send(0, Recipe::WideAdmit(wide), Some(one_byte()))
     }
 
     /// One writer pass, then the answers the owners can see after it. A
@@ -844,6 +938,62 @@ fn r3_sees_an_answer_published_before_its_commit() {
             .any(|w| w.contains("of group 0 (owner 1) BeforeCommit(0)")),
         "the early answer of the first member was not seen: {wrong:#?}"
     );
+}
+
+/// A publication to more receivers than the listed kinds hold takes long. It
+/// joins no group: what came before it is committed and its answers leave,
+/// the next pass commits the publication alone, and the one after that what
+/// came behind it.
+#[test]
+fn a_wide_commit_is_alone() {
+    for shard_lanes in [0, 2] {
+        let mut run = GroupRun::with_shards("wide-alone", None, shard_lanes);
+        let mut first = Vec::new();
+        for shard in 1..=shard_lanes {
+            first.push((shard, run.submit(shard, 1)[0]));
+        }
+        first.extend(run.submit(0, 2).into_iter().map(|before| (0, before)));
+        let wide = run.submit_wide();
+        let mut second: Vec<_> = run
+            .submit(0, 2)
+            .into_iter()
+            .map(|after| (0, after))
+            .collect();
+        assert!(matches!(run.turn(), WriterTurn::Again));
+        // A shard that keeps sending does not hold the publication back.
+        for shard in (1..=shard_lanes).rev() {
+            second.insert(0, (shard, run.submit(shard, 1)[0]));
+        }
+        assert!(matches!(run.turn(), WriterTurn::Again));
+        assert!(matches!(run.turn(), WriterTurn::Again));
+        assert!(matches!(
+            run.turn(),
+            WriterTurn::Wait { stalled: false, .. }
+        ));
+        let observed = run.observed.borrow();
+        let mut groups = observed.formed.clone();
+        // Which shard goes first is the rotation's, not this test's.
+        groups.iter_mut().for_each(|group| group.sort_unstable());
+        second.sort_unstable();
+        first.sort_unstable();
+        assert_eq!(groups, [first.clone(), second.clone()], "{shard_lanes}");
+        for answer in &observed.answers {
+            let of =
+                |group: &[(usize, OperationId)]| group.contains(&(answer.owner, answer.operation));
+            // It leaves at the start of the pass that follows its commit: that
+            // of the publication, before the next group is committed.
+            let seen = if of(&first) {
+                Seen::AfterPass(2)
+            } else if answer.operation == wide {
+                Seen::BeforeCommit(1)
+            } else {
+                assert!(of(&second), "{answer:?}");
+                Seen::AfterPass(4)
+            };
+            assert_eq!(answer.seen, seen, "{answer:?}");
+        }
+        assert_eq!(observed.answers.len(), first.len() + 1 + second.len());
+    }
 }
 
 /// Both shard lanes could fill the group alone and the coordinator queued
@@ -1418,6 +1568,77 @@ fn a_question_about_a_will_does_not_divide_the_commit_of_the_session_commands() 
     assert_eq!(groups, [Some(3), Some(2)], "one commit for each group");
     drop(writer_loop);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A Will to more receivers than the listed kinds hold, among session
+/// commands of one pass: those before it are committed together and answered,
+/// then it is committed alone, then those behind it.
+#[test]
+fn a_wide_will_waits_for_the_answers_before_it() {
+    let dir = directory("wide-will");
+    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let will = OperationId::new(
+        boot.grant.incarnation(),
+        boot.grant.epoch(),
+        LogicalOwnerId::new(0),
+        OperationSeq::new(3),
+    );
+    let (publication, message) = wide_message(will);
+    let command = Command {
+        recipe: FrozenRecipe::freeze(Recipe::WideWill(WideWill {
+            operation: will,
+            will: OperationId::new(
+                will.incarnation(),
+                will.epoch(),
+                will.owner(),
+                OperationSeq::new(1),
+            ),
+            publication,
+            route_revision: Revision::new(1),
+            retain: false,
+            message,
+        }))
+        .unwrap(),
+        payload: Some(one_byte()),
+    };
+    let will = ControlRequest::Lifecycle(
+        OwnedEffect::new(
+            EffectId {
+                epoch: will.epoch(),
+                owner: will.owner(),
+                sequence: EffectSeq::new(3),
+            },
+            Effect::Persist { command },
+        ),
+        crate::writer::ReplyPermit::none(),
+    );
+    let mut requests: Vec<_> = [1, 2, 4, 5]
+        .map(|seq| lifecycle_open(&boot, seq, format!("wide-will-{seq}").as_bytes()))
+        .into();
+    requests.insert(2, will);
+    for request in requests {
+        assert!(writer.control_sender.try_send(request).is_ok());
+    }
+    let _ = until_wait(&mut writer_loop);
+    let answered: Vec<u64> = writer
+        .control_receiver
+        .try_iter()
+        .map(|reply| match reply {
+            ControlResponse::Lifecycle { operation, .. } => operation.sequence().get(),
+            _ => panic!("the answer of a session command or of the Will"),
+        })
+        .collect();
+    assert_eq!(answered, [1, 2, 3, 4, 5]);
+    let groups: Vec<_> = std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["kind"] == "store_group")
+        .map(|row| row["details"]["commands"].as_u64().unwrap())
+        .collect();
+    assert_eq!(groups, [2, 2]);
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A pass that stops on its control budget with a request still queued

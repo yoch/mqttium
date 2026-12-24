@@ -6,7 +6,9 @@ use crate::filter_hash::FilterHash;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-pub(super) const MAX_TARGETS: usize = 1_024;
+/// The receivers of one message unless the configuration says more. Every grant
+/// covers the choice of as many (`max_selection_work`).
+pub(super) const DEFAULT_TARGETS: usize = 1_024;
 const INLINE_TARGETS: usize = 8;
 
 /// The work a selection is charged (`Owner::selection_work`): per target,
@@ -18,10 +20,16 @@ const WILDCARD_WORK: u64 = 2;
 const READ_CHECK_WORK: u64 = 4;
 const TABLE_WORK: u64 = 16;
 /// The most a selection is charged by an owner that holds `sessions` and
-/// `routes` at most: every subscription is a wildcard filter the access rules
-/// do not cover, and every session has one.
-pub(super) const fn max_selection_work(sessions: u32, routes: u32) -> u64 {
-    MAX_TARGETS as u64 * WILDCARD_TARGET_WORK
+/// `routes` at most, for a message to `receivers` at most: every subscription
+/// is a wildcard filter the access rules do not cover, and every session has
+/// one.
+pub(super) const fn max_selection_work(sessions: u32, routes: u32, receivers: u32) -> u64 {
+    let targets = if receivers as usize > DEFAULT_TARGETS {
+        receivers as u64
+    } else {
+        DEFAULT_TARGETS as u64
+    };
+    targets * WILDCARD_TARGET_WORK
         + routes as u64 * WILDCARD_WORK
         + sessions as u64 * READ_CHECK_WORK
         + TABLE_WORK
@@ -400,9 +408,7 @@ impl RouteIndex {
         maximum: u32,
         selected: &mut Selection,
     ) -> Result<(), Refusal> {
-        let limit = usize::try_from(maximum)
-            .unwrap_or(usize::MAX)
-            .min(MAX_TARGETS);
+        let limit = usize::try_from(maximum).unwrap_or(usize::MAX);
         let mut wide_positions: Option<BTreeMap<SessionId, usize>> = None;
         let mut read_rights = ReadRights::default();
         let mut refusal: Option<Refusal> = None;
@@ -557,9 +563,7 @@ mod reference {
     ) -> Result<Selection, Refusal> {
         let mut selected = Selection::empty();
         let mut wide_positions: Option<BTreeMap<SessionId, usize>> = None;
-        let limit = usize::try_from(maximum)
-            .unwrap_or(usize::MAX)
-            .min(MAX_TARGETS);
+        let limit = usize::try_from(maximum).unwrap_or(usize::MAX);
         for route in routes {
             if !crate::contract::topic::matches(route.topic.as_slice(), topic) {
                 continue;
@@ -976,9 +980,7 @@ impl Owner {
         // O(T log T) canonical sort (ADR 0051).
         let targets = self
             .limits
-            .map_or(0, |limits| {
-                u64::from(limits.max_targets).min(MAX_TARGETS as u64)
-            })
+            .map_or(0, |limits| u64::from(limits.max_targets))
             .min(capacity_of(self.routes.capacity()));
         let wildcard_work =
             capacity_of(self.route_index.wildcard_count()).saturating_mul(WILDCARD_WORK);
@@ -2182,9 +2184,15 @@ mod tests {
         }
     }
 
+    /// The limit alone bounds a selection, above the default too.
     #[test]
-    fn wide_fanout_1024_targets_selects_in_canonical_order() {
-        let count = MAX_TARGETS;
+    fn a_selection_takes_as_many_receivers_as_its_limit() {
+        for count in [DEFAULT_TARGETS, DEFAULT_TARGETS + 1] {
+            selects_in_canonical_order(count);
+        }
+    }
+
+    fn selects_in_canonical_order(count: usize) {
         let mut sessions = Vec::with_capacity(count);
         let mut session_by_id = SegmentedMap::default();
         let mut routes = Vec::with_capacity(count);
@@ -2212,10 +2220,10 @@ mod tests {
                 SessionId::new(9999),
                 b"fanout/topic",
                 Qos::AtLeastOnce,
-                MAX_TARGETS as u32,
+                count as u32,
             )
             .unwrap();
-        assert_eq!(selected.len(), MAX_TARGETS);
+        assert_eq!(selected.len(), count);
         let ids: Vec<u64> = selected.iter().map(|s| s.session.get()).collect();
         let expected: Vec<u64> = (1..=count as u64).collect();
         assert_eq!(ids, expected);
@@ -2229,7 +2237,7 @@ mod tests {
                     SessionId::new(9999),
                     b"fanout/topic",
                     Qos::AtLeastOnce,
-                    (MAX_TARGETS - 1) as u32,
+                    (count - 1) as u32,
                 )
                 .err(),
             Some(Refusal::Capacity)
@@ -2242,14 +2250,18 @@ mod tests {
     /// would be refused for ever, as no turn grants more. The routing term
     /// is the largest: with `MAX_SUBSCRIPTIONS` filters the access rules do
     /// not cover, two units per wildcard filter, four per session for its
-    /// read check, eight per target at `MAX_TARGETS` (sixteen with wildcard
-    /// filters) and sixteen for the route table.
+    /// read check, eight per target (sixteen with wildcard filters) for the most
+    /// receivers a message may have, and sixteen for the route table.
     #[test]
     fn a_publication_at_the_largest_bounds_fits_the_runtime_turn_grant() {
         use core::fmt::Write;
         let subscriptions = crate::contract::pubsub::MAX_SUBSCRIPTIONS;
-        let turn = turn_work(4_096, subscriptions as u32);
-        for (last_level, per_filter, per_target) in [("x", 0, 8), ("+", 2, 16)] {
+        for (receivers, last_level, per_filter, per_target) in [
+            (DEFAULT_TARGETS, "x", 0, 8),
+            (DEFAULT_TARGETS, "+", 2, 16),
+            (4 * DEFAULT_TARGETS, "+", 2, 16),
+        ] {
+            let turn = turn_work(4_096, subscriptions as u32, receivers as u32);
             let routes: Vec<Route> = (0..subscriptions)
                 .map(|n| {
                     let mut topic = alloc::string::String::new();
@@ -2258,7 +2270,7 @@ mod tests {
                 })
                 .collect();
             let mut owner = bounded_owner(&routes, 2);
-            owner.limits.as_mut().unwrap().max_targets = MAX_TARGETS as u32;
+            owner.limits.as_mut().unwrap().max_targets = receivers as u32;
             owner.set_access(rules(b"w/", &[], None));
             connect_source(&mut owner, 1, 1);
             owner.lifecycle_enabled = true;
@@ -2268,7 +2280,7 @@ mod tests {
                 owner.routing_work_bound(&publish()),
                 per_filter * subscriptions as u64
                     + 4 * owner.sessions.len() as u64
-                    + per_target * MAX_TARGETS as u64
+                    + per_target * receivers as u64
                     + 16,
                 "w/N/{last_level}"
             );

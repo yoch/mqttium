@@ -726,6 +726,11 @@ impl Recipe {
             _ => None,
         }
     }
+    /// Whether this is the publication of a Will, whatever its form.
+    #[must_use]
+    pub const fn is_will(&self) -> bool {
+        matches!(self, Self::WillPublication(_) | Self::WideWill(_))
+    }
     /// Unwraps an `AnnotatedPublication` envelope to its inner publication recipe.
     #[must_use]
     pub fn inner_publication(&self) -> &Self {

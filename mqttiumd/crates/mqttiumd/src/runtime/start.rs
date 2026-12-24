@@ -3419,7 +3419,7 @@ pub(super) fn runtime_on_boot<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_receipt: None,
+        deferred_wait: None,
         others_went: false,
         progress_at: peer_deadlines::Progress {
             credit: crate::mono::now(),

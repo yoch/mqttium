@@ -407,10 +407,10 @@ impl Owner {
             .take(draft.effects.count)
             .flatten()
             .filter(|effect| match effect.effect() {
-                Effect::Persist { command } => !matches!(
-                    command.recipe.get(),
-                    Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-                ),
+                Effect::Persist { command } => {
+                    let recipe = command.recipe.get();
+                    !matches!(recipe, Recipe::SessionLifecycle(_)) && !recipe.is_will()
+                }
                 Effect::LoadWills { .. } | Effect::ResolveAndFence { .. } => true,
                 _ => false,
             })
@@ -471,10 +471,9 @@ impl Owner {
             .filter(|effect| {
                 matches!(
                     effect.effect(),
-                    Effect::Persist { command } if matches!(
-                        command.recipe.get(),
-                        Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-                    )
+                    Effect::Persist { command }
+                        if matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
+                            || command.recipe.get().is_will()
                 )
             })
             .count();

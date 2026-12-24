@@ -211,6 +211,9 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
             .iter()
             .map(|target| target.target.get())
             .collect(),
+        CoordToShard::Stored { receivers } => {
+            receivers.iter().map(|(session, _)| session.get()).collect()
+        }
         #[cfg(test)]
         CoordToShard::Test(_) => Vec::new(),
         CoordToShard::MessagesExpired { deliveries } => {
@@ -224,7 +227,8 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
         CoordToShard::Detach { .. } => "Detach",
         CoordToShard::Retire { .. } => "Retire",
         CoordToShard::Qos0Hold { .. } => "Qos0Hold",
-        CoordToShard::NotifyDirty { .. } => "NotifyDirty",
+        // For each of its receivers, the same event.
+        CoordToShard::NotifyDirty { .. } | CoordToShard::Stored { .. } => "NotifyDirty",
         CoordToShard::ReplayRoom { .. } => "ReplayRoom",
         CoordToShard::DirtyBarrier { .. } => "DirtyBarrier",
         CoordToShard::InlineCommitted { .. } => "InlineCommitted",

@@ -537,7 +537,7 @@ fn with_runtime_at(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_receipt: None,
+        deferred_wait: None,
         others_went: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
@@ -12251,7 +12251,7 @@ fn direct_runtime<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_receipt: None,
+        deferred_wait: None,
         others_went: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
@@ -12879,6 +12879,8 @@ mod startup_stop;
 mod stop_progress;
 #[path = "runtime_tests/stop_wake.rs"]
 mod stop_wake;
+#[path = "runtime_tests/stored_receivers.rs"]
+mod stored_receivers;
 #[path = "runtime_tests/takeover_framed.rs"]
 mod takeover_framed;
 #[path = "runtime_tests/takeover_lane.rs"]
