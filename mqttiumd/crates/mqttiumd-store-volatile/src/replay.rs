@@ -258,7 +258,6 @@ struct Copies {
     rows: Vec<(PublicationId, VPublication, Qos)>,
     costs: Accounts,
     above_qos0: u32,
-    published_at_qos0: u32,
 }
 
 /// The clock of a SUBSCRIBE that carries one.
@@ -444,7 +443,6 @@ impl VolatileStore {
             }
             copies.costs.publication_bytes += source.own_bytes();
             copies.above_qos0 += u32::from(*qos != Qos::AtMostOnce);
-            copies.published_at_qos0 += u32::from(source.qos == Qos::AtMostOnce);
             let copy = VPublication {
                 operation,
                 retained_version: Some(*version),
@@ -566,7 +564,7 @@ impl VolatileStore {
             session: update.session,
             route_revision: self.route_revision,
             replayed: copies.above_qos0,
-            replayed_qos0: copies.published_at_qos0,
+            replayed_qos0: copies.rows.len() as u32 - copies.above_qos0,
             cutoff_rev: in_pages.then_some(revision),
         };
         self.queue(copies, session, revision);

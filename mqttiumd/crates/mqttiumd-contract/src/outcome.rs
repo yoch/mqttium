@@ -41,9 +41,8 @@ pub enum CommitFacts {
         /// `session` (the per-session queue bound counts them); 0 without
         /// a replay.
         replayed: u32,
-        /// The copies of messages published at QoS 0, which the live messages
-        /// of QoS 0 wait for. A copy that only its subscription brings down
-        /// to QoS 0 is in neither count.
+        /// Its copies at QoS 0, whatever the QoS their message was published
+        /// at: the live messages of QoS 0 wait for them.
         replayed_qos0: u32,
         /// The revision of this commit when its retained messages come in
         /// pages (`ReplayPage`): the cut-off of the replay of each filter it

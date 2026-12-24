@@ -442,9 +442,9 @@ pub fn thirty_two_topics_and_ordered_options<S: DurableStore>(
     assert_eq!(state.accounts.references.get(), 64);
 }
 
-/// The answer to a SUBSCRIBE counts its copies at QoS 1 or 2 and those of
-/// messages published at QoS 0, and its receipt gives the same counts. A copy
-/// that its subscription brings down to QoS 0 is in neither.
+/// The answer to a SUBSCRIBE counts its copies at QoS 1 or 2 and those at
+/// QoS 0, whatever the QoS their message was published at, and its receipt
+/// gives the same counts.
 pub fn a_subscription_counts_its_copies_by_qos<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
@@ -460,9 +460,9 @@ pub fn a_subscription_counts_its_copies_by_qos<S: DurableStore>(
         (&[(b"a/#", Qos::AtLeastOnce, 0)], (2, 1)),
         (
             &[(b"a/#", Qos::ExactlyOnce, 0), (b"a/2", Qos::AtMostOnce, 0)],
-            (2, 1),
+            (2, 2),
         ),
-        (&[(b"a/#", Qos::AtMostOnce, 0)], (0, 1)),
+        (&[(b"a/#", Qos::AtMostOnce, 0)], (0, 3)),
         (&[(b"b", Qos::AtMostOnce, 0)], (0, 0)),
         (&[(b"a/#", Qos::AtMostOnce, 2 << 4)], (0, 0)),
     ];
