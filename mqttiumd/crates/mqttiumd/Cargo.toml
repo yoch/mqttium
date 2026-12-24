@@ -46,6 +46,8 @@ bench-stats = []
 
 # The segments of a client in the wire tests.
 [dev-dependencies]
+# Alters the file of a store as no run does.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
 socket2 = { version = "=0.6.0", features = ["all"] }
 
 [target.'cfg(loom)'.dev-dependencies]
