@@ -43,9 +43,11 @@ fn a_flow_of_retained_messages_shares_its_commits() {
             }
             assert_eq!(runtime.inflight.len(), count);
             assert_eq!(runtime.deferred_inputs.len(), 1);
+            // A frame reported written lets the one that waits be tried again,
+            // in the place of this message in the pass: it may take another.
             publish(runtime, subscriber, 0x32, OTHER, 1);
-            pump(runtime);
-            assert_eq!(runtime.inflight.len(), count + 1);
+            until(runtime, |r| r.inflight.len() == count + 1);
+            assert_eq!(runtime.deferred_inputs.len(), 1);
             let all: String = (b'a'..last).map(char::from).collect();
             assert_eq!(payloads(runtime, &mut subscribed, count, true), all);
             let before = gate.commits.load(Ordering::Acquire);
