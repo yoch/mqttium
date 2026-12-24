@@ -255,7 +255,7 @@ reads nothing. The broker then has at most 256 KiB and one message more being
 written for it than the system keeps: together, about twice what the system
 keeps. Measured with messages of 64 KiB for a client that never reads, on the
 machine of the broker, with the default buffers and two I/O threads, this was
-256 KiB with a steady 50 MiB/s, and 1,600 to 2,048 KiB after bursts of 64
+256 KiB with a steady 50 MiB/s, and 512 to 2,048 KiB after bursts of 64
 messages at once. The system kept 2.6 to 4.1 MiB in the first case.
 
 That limit is also what a client can get in one turn of the broker, in which a
