@@ -7,7 +7,17 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/page_admission.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+    "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime/turns.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/combined_charging.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/page_admission.rs",
+    "mqttiumd/crates/mqttiumd/tests/limits_wire.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {
     "TheLineEmpties": [
@@ -552,40 +562,64 @@
       "expect": "liveness",
       "property": "SomebodyReads",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "a_first_reader_that_leaves_restarts_nothing"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-one-left-unread-is-silent.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheSilentAreClosedFirst",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/combined_charging.rs",
+          "test": "direct_a_client_left_unread_is_not_the_silent_one"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "one_that_was_left_unread_is_not_silent"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/combined_charging.rs",
+          "test": "threaded_a_client_left_unread_is_not_the_silent_one"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-one-that-sends-is-silent.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheSilentAreClosedFirst",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/combined_charging.rs",
+          "test": "direct_a_client_that_sends_slowly_is_not_the_silent_one"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "one_that_sends_is_not_silent"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/combined_charging.rs",
+          "test": "threaded_a_client_that_sends_slowly_is_not_the_silent_one"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-a-stop-counts-only-at-the-end.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheSilentAreClosedFirst",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "one_that_was_left_unread_is_not_silent"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-one-left-unread-is-spared.cfg",
@@ -593,10 +627,12 @@
       "expect": "liveness",
       "property": "WhoWaitsReads",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "one_left_unread_is_closed_when_nothing_else_does_it"
+        }
+      ]
     },
     {
       "config": "MReadRoom-repaired-replies.cfg",
@@ -640,10 +676,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "EveryReplyLeaves",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "the_report_of_an_answer_is_not_that_of_a_message"
+        }
+      ]
     },
     {
       "config": "MReadRoom-repaired-pages-of-three.cfg",
@@ -724,10 +762,12 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/limits_wire.rs",
+          "test": "a_store_as_full_as_its_limit_is_delivered"
+        }
+      ],
       "fixed_by": "36aae1cf8"
     },
     {
@@ -775,10 +815,16 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_message_finds_room_again_whatever_waits_behind_it"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_stored_qos0_message_behind_a_full_window_gives_its_content_back"
+        }
+      ],
       "fixed_by": "010e9cd11"
     },
     {
@@ -786,200 +832,248 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_read_takes_the_room_of_its_page_before_it_is_asked_for"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-room-after-the-read.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WithinThePart",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_read_takes_the_room_of_its_page_before_it_is_asked_for"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-empty-page-goes-behind.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrderOfArrival",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/page_admission.rs",
+          "test": "direct_a_message_longer_than_a_page_keeps_its_place"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/page_admission.rs",
+          "test": "threaded_a_message_longer_than_a_page_keeps_its_place"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-empty-page-goes-first.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrderOfArrival",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/turns.rs",
+          "test": "two_empty_pages_leave_their_sessions_in_order"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-same-bound-again.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "OneEmptyPage",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_message_longer_than_a_page_is_read_alone"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-any-room-is-enough.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WithinThePart",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_read_takes_the_room_of_its_page_before_it_is_asked_for"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-claim-passes-the-line.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrderOfArrival",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_claim_of_a_shard_does_not_wait_for_room"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "no_message_is_claimed_while_a_read_waits"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-a-claim-forgets-the-bound.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "OneClientKeepsLittle",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_client_that_holds_enough_is_given_no_claimed_content"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-dropped-answer-keeps-the-room.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "RoomIsForARead",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_page_holds_its_room_after_its_connection"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-content-leaves-at-the-acknowledgement.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_written_message_gives_its_content_back"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-waiting-content-stays.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingIsHeldInVain",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-content-behind-a-gap-stays.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_page_takes_the_content_that_waits_behind_a_message_without_it"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-full-window-stays-in-line.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "OnlyWhoCanSendWaits",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-opened-window-asks-nothing.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsForgotten",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "an_acknowledgement_that_opens_the_window_names_its_session"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-written-content-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+          "test": "a_read_without_room_waits_for_the_write_that_gives_it_back"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-page-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+          "test": "a_page_that_comes_lets_the_next_session_read"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-end-of-connection-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+          "test": "a_connection_that_ends_lets_the_next_session_read"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-only-the-first-look-sees-them.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "the_time_of_each_begins_when_it_has_something_to_write"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-the-others-are-not-awaited.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheSilentAreClosedFirst",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "those_that_advance_wait_until_each_has_had_its_time"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-a-time-stays-for-the-next-content.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsClosedBeforeItsTime",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "one_that_has_written_all_it_had_has_its_time_again"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-a-time-starts-again-while-nobody-reads.cfg",
@@ -987,10 +1081,12 @@
       "expect": "liveness",
       "property": "WhoWaitsReads",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "those_that_advance_are_closed_when_nothing_else_does_it"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-new-content-while-a-read-waits.cfg",
@@ -998,90 +1094,112 @@
       "expect": "liveness",
       "property": "WhoWaitsReads",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_claim_of_a_shard_does_not_wait_for_room"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "no_message_is_claimed_while_a_read_waits"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-no-bound-for-a-client.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "OneClientKeepsLittle",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_client_that_holds_enough_is_read_for_once_it_wrote"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-the-bound-counts-what-cannot-be-sent.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyStopsItself",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_client_is_read_for_whatever_waits_behind_the_message_it_lacks"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-the-bound-forgets-what-waits-for-the-window.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "OneClientKeepsLittle",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "what_waits_for_the_window_counts_for_a_client"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-room-returns-with-the-connection.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WithinThePart",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_page_holds_its_room_after_its_connection"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-an-ended-read-ends-the-next-one.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsForgotten",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/turns.rs",
+          "test": "a_place_is_that_of_one_connection"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-an-ended-read-keeps-its-place.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "InOrderOfArrival",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/turns.rs",
+          "test": "a_place_is_that_of_one_connection"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-a-page-keeps-what-cannot-be-sent.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingIsHeldInVain",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "nothing_that_cannot_be_sent_stays_while_a_read_waits"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-an-end-keeps-what-cannot-be-sent.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingIsHeldInVain",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "nothing_that_cannot_be_sent_stays_while_a_read_waits"
+        }
+      ]
     },
     {
       "config": "MReadRoom-repaired-operations.cfg",
@@ -1118,20 +1236,32 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingIsHeldInVain",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "nothing_that_cannot_be_sent_stays_while_a_read_waits"
+        }
+      ]
     },
     {
       "config": "MReadRoom-mut-a-refused-claim-waits-as-a-read.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NothingHoldsTheLine",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/page_admission.rs",
+          "test": "a_claim_without_room_for_its_answer_is_not_a_read_refused"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/combined_charging.rs",
+          "test": "direct_a_claim_refused_for_its_answer_is_made_again"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/combined_charging.rs",
+          "test": "threaded_a_claim_refused_for_its_answer_is_made_again"
+        }
+      ]
     },
     {
       "config": "MReadRoom-reach-two-empty-pages.cfg",

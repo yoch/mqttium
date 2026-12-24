@@ -327,8 +327,8 @@ the core; in the broker those of the line are in `runtime/turns.rs`,
 `delivery_shard/fence_tests.rs` and `runtime_tests/page_admission.rs`, those of
 the slow clients in `runtime/room.rs`, that of a claim made again in
 `runtime_tests/combined_charging.rs`, and that of the table in
-`tests/limits_wire.rs`. A guard is pending until the test named beside it has
-been seen to fail with its defect.
+`tests/limits_wire.rs`. Each guard names the tests that were seen to fail with
+its defect in the code.
 
 | Model action | Rule | Code | Replay |
 | - | - | - | - |

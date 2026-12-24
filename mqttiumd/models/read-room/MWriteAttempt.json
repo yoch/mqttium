@@ -7,7 +7,10 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/net.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime/room.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -37,10 +40,12 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "WhoReadsIsNotClosed",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "an_old_try_closes_nobody"
+        }
+      ],
       "fixed_by": "d8f5e95d1"
     },
     {
@@ -48,10 +53,12 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "WhoReadsIsNotClosed",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "a_client_is_judged_by_the_try_that_the_network_makes"
+        }
+      ],
       "fixed_by": "d8f5e95d1"
     },
     {
@@ -59,30 +66,36 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhoReadsIsNotClosed",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net.rs",
+          "test": "the_attempt_that_judges_spares_a_client_that_takes_bytes"
+        }
+      ]
     },
     {
       "config": "MWriteAttempt-mut-the-lowest-is-asked-first.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ASilentOneIsAskedSoon",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "a_silent_one_is_asked_before_one_that_was_spared"
+        }
+      ]
     },
     {
       "config": "MWriteAttempt-mut-a-time-starts-again-at-each-look.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ASilentOneIsAskedSoon",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "those_that_hardly_advance_are_closed_first"
+        }
+      ]
     },
     {
       "config": "MWriteAttempt-mut-a-spared-client-is-awaited.cfg",
@@ -90,10 +103,12 @@
       "expect": "liveness",
       "property": "TheSilentAreClosed",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-23",
-        "reason": "The test that the README names has not been seen to fail with this defect yet."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime/room.rs",
+          "test": "a_client_is_judged_by_the_try_that_the_network_makes"
+        }
+      ]
     },
     {
       "config": "MWriteAttempt-reach-a-reader-asked-to-end.cfg",
