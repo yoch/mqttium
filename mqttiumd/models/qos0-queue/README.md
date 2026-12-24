@@ -76,6 +76,10 @@ here, in one step.
   connected meanwhile, and what is sent to it then is lost, as any message at
   QoS 0. So is a row whose removal the store was asked for before the mark, to
   send it: here that is one step.
+- A reader granted QoS 1 or 2. It gets the messages at these QoS from its
+  session, and only those at QoS 0 from the queue. That a message which an
+  answer lets leave goes out before the next answer is handled is tested, not
+  modelled (`a_message_that_waits_leaves_between_two_answers_of_one_commit`).
 - What `qos0-hold` proves of the lane and its reads: each is one step here.
 - The copies that a SUBSCRIBE brings can pass live messages that have not left:
   the known gap of `qos0-hold`. A message that waits in a queue has not left.
