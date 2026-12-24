@@ -290,7 +290,8 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `StartCollect` | Owner starting a bounded `CollectReceipts` pass whenever consumed receipts remain at the front (`MReceiptWindow`). | see the sidecar's `replays` |
 | `FinishCollect` | Store writer completing the in-flight `CollectReceipts` pass and popping its confirmed prefix (`MReceiptWindow`). | see the sidecar's `replays` |
 | `WillPutOff` | `Owner::plan_will_page` on a Will that finds no receipt (`WillDeferredReason::ReceiptCapacity`) (`MReceiptWindow`). | see the sidecar's `replays` |
-| `AdmitWill` | `Owner::will_receipts_released`, the read it owes, then `Owner::plan_will_page`; the other continuations leave it the last receipt (`receipts::State::free`) (`MReceiptWindow`). | see the sidecar's `replays` |
+| `AdmitWill` | `Owner::will_receipts_released`, the read that goes on where the pass waits (`Change::Wait`), then `Owner::plan_will_page`; the other continuations leave it the last receipt (`receipts::State::free`) (`MReceiptWindow`). | see the sidecar's `replays` |
+| `AdmitWillBehind` | The pass over the Wills that went on behind the one put off: only the defect `receipt-to-the-next-will` has it (`MReceiptWindow`). | see the sidecar's `replays` |
 | `SessionAsks` | a CONNECT, a DISCONNECT, a lost connection or an expiry, waiting in the runtime's `LifecycleQueue` | see the sidecar's `replays` |
 | `WillIsDue` | a pending Will whose delay is over: `Owner::will_discovery_owed` | see the sidecar's `replays` |
 | `SubscriptionComes` | a SUBSCRIBE or UNSUBSCRIBE that cannot go yet: `Runtime::defer`, which notes when it waits for the others and not for another change (`others_went`) | see the sidecar's `replays` |

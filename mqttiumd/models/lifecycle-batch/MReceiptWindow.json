@@ -3,7 +3,7 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The owner's receipt window and the parts of the two kinds of new work (records 0027 and 0069): of the 3,584 positions of new work, a part is held for session opens alone and one for publications and subscriptions alone. While collection continues whenever consumed receipts remain, every waiting open, every waiting publication and every Will put off for want of a receipt passes, though neither deliveries, nor opens, nor publications ever stop: the other continuations leave the last receipt to that Will; no continuation lacks a receipt of its 512, and the window of 4,096 is never passed.",
+  "summary": "The owner's receipt window and the parts of the two kinds of new work (records 0027 and 0069): of the 3,584 positions of new work, a part is held for session opens alone and one for publications and subscriptions alone. While collection continues whenever consumed receipts remain, every waiting open, every waiting publication and every Will put off for want of a receipt passes, though neither deliveries, nor opens, nor publications ever stop: the other continuations leave the last receipt to that Will, and the pass over the Wills waits before it, so that no other takes it; no continuation lacks a receipt of its 512, and the window of 4,096 is never passed.",
   "issues": [
     648
   ],
@@ -41,9 +41,15 @@
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
       "test": "a_will_put_off_for_a_receipt_gets_the_next_one"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+      "test": "a_will_put_off_for_a_receipt_goes_before_those_that_follow"
     }
   ],
-  "mutant_actions": {},
+  "mutant_actions": {
+    "AdmitWillBehind": "receipt-to-the-next-will only: the pass goes on with the Wills behind the one put off"
+  },
   "witnesses": {
     "EveryOpenPasses": [
       "MReceiptWindow-reach-full-open-wait.cfg"
@@ -150,6 +156,19 @@
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
           "test": "a_will_put_off_for_a_receipt_gets_the_next_one"
+        }
+      ]
+    },
+    {
+      "config": "MReceiptWindow-mut-receipt-to-the-next-will.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWillPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+          "test": "a_will_put_off_for_a_receipt_goes_before_those_that_follow"
         }
       ]
     },

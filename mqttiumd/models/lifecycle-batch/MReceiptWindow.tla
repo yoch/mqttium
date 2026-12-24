@@ -18,7 +18,8 @@
 (* - collection keeps running whenever consumed receipts remain at the     *)
 (*   front of the window;                                                  *)
 (* - while a Will, itself a continuation, was put off for want of a        *)
-(*   receipt, the other continuations leave the last one free.             *)
+(*   receipt, the other continuations leave the last one free, and no Will *)
+(*   behind it is read: the pass over them waits before that one.          *)
 (*                                                                         *)
 (* Proves under writer fairness, deliveries that never stop and opens that *)
 (* never stop:                                                             *)
@@ -45,7 +46,8 @@ Mutations == {
     "no-business-reserve",
     "reserve-on-total",
     "reserve-from-continuations",
-    "receipt-not-kept"
+    "receipt-not-kept",
+    "receipt-to-the-next-will"
 }
 
 D == W - C
@@ -66,7 +68,7 @@ VARIABLES
     sawFullOpenPassed,  \* Reach witness: tracked open arrived at full window with R opens held, then passed
     pubAtFull,          \* The same two for the tracked publication and its P
     sawFullPubPassed,
-    willWaiting         \* BOOLEAN: a Will was put off for want of a receipt
+    willWaiting         \* BOOLEAN: the tracked Will was put off for want of a receipt
 
 vars == << entries, collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
@@ -233,6 +235,15 @@ AdmitWill ==
     /\ willWaiting' = FALSE
     /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
 
+\* 13. Clients go on leaving, and there is always another Will behind the one put off. Read
+\*     before it, as the pass that went on did, it takes the receipt kept.
+AdmitWillBehind ==
+    /\ Mutation = "receipt-to-the-next-will"
+    /\ willWaiting
+    /\ Free("control") > 0
+    /\ entries' = Append(entries, [cls |-> "control", consumed |-> FALSE])
+    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
+
 Next ==
     \/ AdmitDelivery
     \/ AdmitBusiness
@@ -247,6 +258,7 @@ Next ==
     \/ FinishCollect
     \/ WillPutOff
     \/ AdmitWill
+    \/ AdmitWillBehind
 
 Spec == Init /\ [][Next]_vars
 
@@ -254,7 +266,8 @@ Spec == Init /\ [][Next]_vars
 \* and weak fairness of AdmitOpen, AdmitPublication and AdmitWill (admitted only once a
 \* receipt of their kind stays free). An open or a publication that has passed may be followed by
 \* another at once: neither kind ever stops.
-\* Deliveries (AdmitDelivery) and business traffic (AdmitBusiness) are completely unfair.
+\* Deliveries (AdmitDelivery), business traffic (AdmitBusiness) and the Wills behind the one put
+\* off (AdmitWillBehind) are completely unfair.
 FairWriter ==
     /\ WF_vars(WriterConsumeFront)
     /\ WF_vars(StartCollect)
@@ -308,7 +321,8 @@ EveryOpenPasses ==
 EveryPublicationPasses ==
     pubWaiting ~> ~pubWaiting
 
-\* So does every Will that was put off, even while deliveries never stop.
+\* So does every Will that was put off, even while deliveries never stop and clients go on
+\* leaving.
 EveryWillPasses ==
     willWaiting ~> ~willWaiting
 
