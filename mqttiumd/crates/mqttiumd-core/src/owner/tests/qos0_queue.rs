@@ -177,6 +177,11 @@ fn weight(length: usize) -> u64 {
     2 * (pubsub::RECEIVER_BYTES + TOPIC.len() as u64) + length as u64
 }
 
+/// What a message at QoS 1 of `length` bytes on `topic` counts for its exchange.
+fn held(topic: &[u8], length: usize) -> u64 {
+    (topic.len() + length) as u64
+}
+
 /// The message at QoS 0 leaves after the one at QoS 1, once the commit of that
 /// one is known. A message on another topic does not wait.
 #[test]
@@ -301,7 +306,7 @@ fn a_will_that_waits_takes_the_room_of_the_oldest() {
         (weight(1), &[&b"a"[..], b"w"][..]),
         (weight(1) - 1, &[b"a"]),
     ] {
-        let mut world = readers_with(1 + room);
+        let mut world = readers_with(held(TOPIC, 1) + room);
         let first = given(&mut world, 1, b"a");
         if room == weight(1) {
             let said = live(&mut world, CONN, 1, TOPIC, b"b");
@@ -630,7 +635,7 @@ fn a_reader_that_comes_back_waits_for_every_open_message() {
 fn the_oldest_message_that_waits_gives_its_room() {
     use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
     let lost = [(None, 2, CapacityExceeded)];
-    let mut world = readers_with(1 + 2 * weight(2));
+    let mut world = readers_with(held(TOPIC, 1) + 2 * weight(2));
     let first = given(&mut world, 1, b"a");
     for (order, text) in [(1, b"b1"), (2, b"b2")] {
         let said = live(&mut world, CONN, order, TOPIC, text);
@@ -652,7 +657,7 @@ fn the_oldest_message_that_waits_gives_its_room() {
 /// has not left: it has the only room. The step that gives it back says so.
 #[test]
 fn a_message_refused_for_the_room_of_one_that_waits_goes_after_it() {
-    let mut world = readers_with(1);
+    let mut world = readers_with(held(TOPIC, 1));
     let first = given(&mut world, 1, b"a");
     assert!(!world.owner.queued_qos0_leaves());
     world.applied(committed(&first));
@@ -727,7 +732,7 @@ fn a_committed_message_that_waits_counts_once() {
 #[test]
 fn a_message_longer_than_the_room_is_lost_alone() {
     use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
-    let mut world = readers_with(1 + weight(1));
+    let mut world = readers_with(held(TOPIC, 1) + weight(1));
     let first = given(&mut world, 1, b"a");
     let said = live(&mut world, CONN, 1, TOPIC, b"longer");
     assert_eq!(both(&said), nothing());
@@ -743,7 +748,7 @@ fn a_long_message_takes_the_room_of_those_on_another_topic() {
     use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
     let long = [b'l'; 8];
     // This one for two readers, and nothing beside it.
-    let mut world = readers_with(2 + weight(long.len()));
+    let mut world = readers_with(held(TOPIC, 1) + held(OTHER, 1) + weight(long.len()));
     let first = given(&mut world, 1, b"a");
     let mut other = publish_with(CONN, 2, Qos::AtLeastOnce, b"o");
     if let Input::Packet {
