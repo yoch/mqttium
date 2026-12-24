@@ -3076,11 +3076,10 @@ impl DirectWriter {
             }
         };
         let command_kind = CommandKind::of(command.recipe.get());
-        let is_will = matches!(command.recipe.get(), Recipe::WillPublication(_));
-        let needs_result_record = matches!(
-            command.recipe.get(),
-            Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-        ) || self.events.records("store_result");
+        let is_will = command.recipe.get().is_will();
+        let needs_result_record = is_will
+            || matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
+            || self.events.records("store_result");
         let is_all_inline_claimed = match command.recipe.get().inner_publication() {
             Recipe::ClaimedPublication(claimed) => claimed.admission.targets.len() <= 1,
             Recipe::MultiClaimedPublication(claimed) => {
@@ -3635,6 +3634,7 @@ fn business_response(
 /// recipe after the store took it.
 fn has_targets(recipe: &Recipe) -> bool {
     matches!(recipe, Recipe::WillPublication(_))
+        || recipe.wide().is_some()
         || recipe.admission().is_some()
         || recipe.retained_qos0().is_some()
         || recipe.replay_subscriptions().is_some()
@@ -3676,6 +3676,8 @@ fn push_targets_of(recipe: &Recipe, out: &mut Vec<SessionId>) {
     }
     if let Recipe::WillPublication(a) = recipe {
         out.extend(a.targets.as_slice().iter().map(|t| t.session));
+    } else if let Some(wide) = recipe.wide() {
+        out.extend(wide.message().targets.iter().map(|t| t.session));
     } else if let Some(a) = recipe.admission() {
         out.extend(a.targets.as_slice().iter().map(|t| t.session));
     } else if let Some(a) = recipe.retained_qos0() {
@@ -3751,37 +3753,48 @@ fn record_result(
                         },
                     })
                 }),
-                SessionAction::EndWill { guard, publish, .. } => events.emit_with("will_decided", || {
-                    json!({
-                        "operation": operation(id),
-                        "will": guard.opened_by.map(operation),
-                        "details": {
-                            "publish": publish,
-                            "session": guard.session.get().to_string(),
-                            "authority": "durable_end_commit",
-                        },
+                SessionAction::EndWill { guard, publish, .. } => {
+                    events.emit_with("will_decided", || {
+                        json!({
+                            "operation": operation(id),
+                            "will": guard.opened_by.map(operation),
+                            "details": {
+                                "publish": publish,
+                                "session": guard.session.get().to_string(),
+                                "authority": "durable_end_commit",
+                            },
+                        })
                     })
-                }),
+                }
                 _ => Ok(()),
             },
             (
-                Recipe::WillPublication(value),
+                recipe @ (Recipe::WillPublication(_) | Recipe::WideWill(_)),
                 StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished {
                     will,
                     publication,
                 })),
-            ) => events.emit_with("will_admitted", || {
-                json!({
-                    "operation": operation(id),
-                    "will": operation(will),
-                    "details": {
-                        "publication": format!("{}/{}/{}/{}",publication.incarnation().get(),publication.epoch().get(),publication.owner().get(),publication.sequence().get()),
-                        "targets": value.targets.len(),
-                        "retained": value.live_retain.is_some(),
-                        "authority": "durable_admission_commit",
-                    },
+            ) => {
+                let (targets, retained) = match recipe {
+                    Recipe::WillPublication(value) => {
+                        (value.targets.len(), value.live_retain.is_some())
+                    }
+                    Recipe::WideWill(value) => (value.message.targets.len(), value.retain),
+                    _ => (0, false),
+                };
+                events.emit_with("will_admitted", || {
+                    json!({
+                        "operation": operation(id),
+                        "will": operation(will),
+                        "details": {
+                            "publication": format!("{}/{}/{}/{}",publication.incarnation().get(),publication.epoch().get(),publication.owner().get(),publication.sequence().get()),
+                            "targets": targets,
+                            "retained": retained,
+                            "authority": "durable_admission_commit",
+                        },
+                    })
                 })
-            }),
+            }
             _ => Ok(()),
         };
         if written.is_err() {
@@ -6119,6 +6132,12 @@ fn recipe_identity_highwater(recipe: &Recipe) -> Result<(u64, u64), Failure> {
         return Ok((
             value.publication.sequence().get(),
             value.payload.id.sequence().get(),
+        ));
+    }
+    if let Some(wide) = recipe.wide() {
+        return Ok((
+            wide.publication().sequence().get(),
+            wide.message().payload.id.sequence().get(),
         ));
     }
     if let Some(a) = recipe.admission() {

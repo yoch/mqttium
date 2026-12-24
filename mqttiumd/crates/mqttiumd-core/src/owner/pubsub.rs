@@ -18,6 +18,7 @@ use crate::contract::pubsub::{
     PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkCursor,
     WorkItem,
 };
+use crate::contract::wide::WideRetainedQos0;
 use alloc::collections::{BTreeSet, BinaryHeap, VecDeque};
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -2054,61 +2055,71 @@ impl Owner {
             self.id,
             draw(&mut draft.counters.payload, PayloadSeq::checked_next)?,
         );
-        let mut targets = BoundedVec::with_capacity(selected.len())?;
-        for (index, target) in selected.iter().enumerate() {
-            targets
-                .try_push(Target {
-                    session: target.session,
-                    session_revision: target.revision,
-                    delivery: DeliveryId {
-                        publication,
-                        index: u32::try_from(index).map_err(|_| IMPOSSIBLE)?,
-                    },
-                    effective_qos: Qos::AtMostOnce,
-                    cause: DeliveryCause::LiveExact,
-                })
-                .map_err(|_| IMPOSSIBLE)?;
-        }
-        let mut rap_iter = selected.iter();
-        let retain_targets =
-            crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
-                rap_iter.next().is_some_and(|target| target.rap)
-            })
-            .map_err(|_| IMPOSSIBLE)?;
-        let retained = crate::contract::retained::RetainedQos0 {
-            operation,
-            request,
-            publication,
-            session: source.id,
-            session_revision: source.revision,
-            connection: generation,
-            ingress_order,
-            route_revision: self.route_revision.ok_or(IMPOSSIBLE)?,
-            topic: topic.clone(),
-            payload: PayloadRef {
-                id: payload_id,
-                length: PayloadBytes::new(payload.len() as u64),
-            },
-            costs: Costs {
-                payload_bytes: PayloadBytes::new(payload.len() as u64),
-                references: References::new(
-                    (selected.len() as u64)
-                        .checked_add(u64::from(!payload.is_empty()))
-                        .ok_or(IMPOSSIBLE)?,
-                ),
-                exchange_slots: ExchangeSlots::ZERO,
-                receipt_slots: ReceiptSlots::new(1),
-            },
-            targets,
-            retain_targets,
+        let route_revision = self.route_revision.ok_or(IMPOSSIBLE)?;
+        let payload_ref = PayloadRef {
+            id: payload_id,
+            length: PayloadBytes::new(payload.len() as u64),
         };
-        let recipe = if let Some(expiry) = expiry {
-            Recipe::ExpiringPublication(crate::contract::command::ExpiringPublication {
-                admission: crate::contract::command::ExpiringAdmission::Qos0(retained),
-                expiry: *expiry,
-            })
+        let costs = Costs {
+            payload_bytes: payload_ref.length,
+            references: References::new(selected.len() as u64 + u64::from(!payload.is_empty())),
+            exchange_slots: ExchangeSlots::ZERO,
+            receipt_slots: ReceiptSlots::new(1),
+        };
+        let packed = super::receivers::packed(selected.len(), selected.iter(), true)?;
+        let recipe = if let Some(targets) = packed {
+            let retained = WideRetainedQos0 {
+                operation,
+                request,
+                publication,
+                session: source.id,
+                session_revision: source.revision,
+                connection: generation,
+                ingress_order,
+                route_revision,
+                message: WideMessage {
+                    topic: topic.clone(),
+                    payload: payload_ref,
+                    costs,
+                    targets,
+                },
+            };
+            if let Some(expiry) = expiry {
+                Recipe::ExpiringPublication(crate::contract::command::ExpiringPublication {
+                    admission: crate::contract::command::ExpiringAdmission::WideQos0(retained),
+                    expiry: *expiry,
+                })
+            } else {
+                Recipe::WideRetainedQos0(retained)
+            }
         } else {
-            Recipe::RetainedQos0(retained)
+            let mut targets = BoundedVec::with_capacity(selected.len())?;
+            for target in super::receivers::listed(publication, selected.iter()) {
+                targets.try_push(target).map_err(|_| IMPOSSIBLE)?;
+            }
+            let retained = crate::contract::retained::RetainedQos0 {
+                operation,
+                request,
+                publication,
+                session: source.id,
+                session_revision: source.revision,
+                connection: generation,
+                ingress_order,
+                route_revision,
+                topic: topic.clone(),
+                payload: payload_ref,
+                costs,
+                targets,
+                retain_targets: super::receivers::flags(selected.len(), selected.iter())?,
+            };
+            if let Some(expiry) = expiry {
+                Recipe::ExpiringPublication(crate::contract::command::ExpiringPublication {
+                    admission: crate::contract::command::ExpiringAdmission::Qos0(retained),
+                    expiry: *expiry,
+                })
+            } else {
+                Recipe::RetainedQos0(retained)
+            }
         };
         let recipe = if let Some(props) = properties {
             Recipe::AnnotatedPublication(crate::contract::command::AnnotatedPublication {
@@ -5419,7 +5430,10 @@ impl Owner {
             if self.survives(session, revision) {
                 self.hold_qos0(session, stored);
                 if !stored {
-                    self.push_ready_target_once(session);
+                    // A command names a session once, and nothing else of the
+                    // step does: a search among the names is of no use.
+                    self.push_inline_ready_target(session);
+                    self.last_step_may_unblock_work = true;
                 }
             }
         }

@@ -47,6 +47,8 @@ fn recipe_touches_routes(recipe: &Recipe) -> bool {
         | Recipe::MultiClaimedPublication(_)
         | Recipe::RetainedPublication(_)
         | Recipe::RetainedQos0(_)
+        | Recipe::WideAdmit(_)
+        | Recipe::WideRetainedQos0(_)
         | Recipe::ExpiringPublication(_)
         | Recipe::UpdateSubscriptions(_)
         | Recipe::ReplaySubscriptions(_)
@@ -475,10 +477,8 @@ impl EffectSink for Sink<'_, '_> {
                 decision
             }
             Effect::Persist { command }
-                if matches!(
-                    command.recipe.get(),
-                    Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-                ) =>
+                if matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
+                    || command.recipe.get().is_will() =>
             {
                 offer.submit_with(|effect| self.submit_cold(effect))
             }
@@ -1410,10 +1410,8 @@ impl Sink<'_, '_> {
                 SubmitResult::Accepted
             }
             Effect::Persist { command }
-                if matches!(
-                    command.recipe.get(),
-                    Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-                ) =>
+                if matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
+                    || command.recipe.get().is_will() =>
             {
                 let conflicts_with_route_ops = !self.inflight_route_ops.is_empty()
                     && match command.recipe.get() {
@@ -1421,7 +1419,7 @@ impl Sink<'_, '_> {
                         // publications. The owner keeps it behind those
                         // of its box; this alone keeps it behind those
                         // submitted and not answered.
-                        Recipe::WillPublication(_) => true,
+                        Recipe::WillPublication(_) | Recipe::WideWill(_) => true,
                         Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
                             SessionAction::Close { .. }
                             | SessionAction::EndWill {

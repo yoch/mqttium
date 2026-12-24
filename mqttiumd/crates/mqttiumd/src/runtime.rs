@@ -16531,6 +16531,15 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
                 "payload_bytes": value.payload.length.get(),
             })
         }
+        Recipe::WideWill(value) => {
+            json!({
+                "will": operation_text(value.will),
+                "publication": format!("{:?}",value.publication),
+                "destinations": value.message.targets.len(),
+                "topic_bytes": value.message.topic.len(),
+                "payload_bytes": value.message.payload.length.get(),
+            })
+        }
         Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
             SessionAction::Open {
                 expected,
