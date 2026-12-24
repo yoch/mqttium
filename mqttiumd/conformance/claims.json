@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the planted defect is unchanged; the set-up of the test names a limit for the messages on their way out, which it does not reach."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a helper with longer messages, which the test does not call."
       },
       "reviewed": {
         "by": "independent review, share of the memory",
-        "at": "3f8aea755",
-        "witness": "4cd97530a2590b92604335368ae2a5b56e70834f7f97e7d51a1188fdffe9a35f",
+        "at": "904b158bf",
+        "witness": "5dbc0bdbbdd64d880f001788745419a3edbfab5189f5dde1586b4a18fde1c291",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
