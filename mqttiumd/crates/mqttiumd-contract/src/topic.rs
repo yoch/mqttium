@@ -4,9 +4,9 @@
 /// MQTT.
 pub const MAX_TOPIC_BYTES: usize = u16::MAX as usize;
 
-/// The most `/` of a topic name and of a filter, as in Mosquitto. The filters
-/// with a wildcard are a tree of one node for each level, that the core walks
-/// by recursion; a retained replay visits each level of the topics it meets.
+/// The most `/` of a topic name and of a filter, as in Mosquitto. The core
+/// walks the tree of the filters with a wildcard by recursion, no deeper than
+/// their levels; a retained replay visits each level of the topics it meets.
 pub const MAX_SEPARATORS: usize = 200;
 
 /// Shared subscriptions belong to a separate unsupported profile.

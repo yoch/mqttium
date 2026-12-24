@@ -1,8 +1,8 @@
 //! Indexed per-destination routing projection, shared by durable and volatile
 //! admission (ADR 0051).
+use super::filter_tree::FilterTree;
 use super::*;
 use crate::filter_hash::FilterHash;
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
@@ -133,82 +133,6 @@ impl<'a> Iterator for SelectionIter<'a> {
     }
 }
 
-#[derive(Debug, Default)]
-struct TrieNode {
-    children: BTreeMap<Box<[u8]>, TrieNode>,
-    plus: Option<Box<TrieNode>>,
-    terminal: Vec<usize>,
-    multi_wildcard: Vec<usize>,
-}
-
-impl TrieNode {
-    /// The routes of `filter`, on a path made where it is missing.
-    fn bucket(&mut self, filter: &[u8]) -> &mut Vec<usize> {
-        let mut node = self;
-        for level in filter.split(|&b| b == b'/') {
-            if level == b"#" {
-                return &mut node.multi_wildcard;
-            } else if level == b"+" {
-                node = node
-                    .plus
-                    .get_or_insert_with(|| Box::new(TrieNode::default()));
-            } else {
-                if !node.children.contains_key(level) {
-                    node.children.insert(Box::from(level), TrieNode::default());
-                }
-                node = node.children.get_mut(level).expect("inserted");
-            }
-        }
-        &mut node.terminal
-    }
-
-    /// Removes the nodes of the path `levels` that lead to no route.
-    /// Returns whether this one is such a node.
-    fn prune(&mut self, levels: &mut dyn Iterator<Item = &[u8]>) -> bool {
-        if let Some(level) = levels.next() {
-            if level == b"+" {
-                if self.plus.as_mut().is_some_and(|node| node.prune(levels)) {
-                    self.plus = None;
-                }
-            } else if self
-                .children
-                .get_mut(level)
-                .is_some_and(|node| node.prune(levels))
-            {
-                self.children.remove(level);
-            }
-        }
-        self.children.is_empty()
-            && self.plus.is_none()
-            && self.terminal.is_empty()
-            && self.multi_wildcard.is_empty()
-    }
-
-    fn visit<'a, F>(&'a self, levels: &[&[u8]], depth: usize, dollar_topic: bool, f: &mut F)
-    where
-        F: FnMut(&'a [usize]),
-    {
-        if !(depth == 0 && dollar_topic) && !self.multi_wildcard.is_empty() {
-            f(&self.multi_wildcard);
-        }
-        if depth == levels.len() {
-            if !self.terminal.is_empty() {
-                f(&self.terminal);
-            }
-            return;
-        }
-        let level = levels[depth];
-        if let Some(child) = self.children.get(level) {
-            child.visit(levels, depth + 1, dollar_topic, f);
-        }
-        if !(depth == 0 && dollar_topic)
-            && let Some(plus) = &self.plus
-        {
-            plus.visit(levels, depth + 1, dollar_topic, f);
-        }
-    }
-}
-
 /// The routes of the exact filters of one hash. The filter is compared in
 /// full: one that shares the hash of another has its own routes.
 #[derive(Debug)]
@@ -312,15 +236,15 @@ impl ReadRights {
     }
 }
 
-/// Deterministic hash-indexed exact-map + wildcard trie pointing at indices in
-/// `Owner::routes`.
+/// Deterministic hash-indexed exact-map + tree of the wildcard filters
+/// pointing at indices in `Owner::routes`.
 #[derive(Debug)]
 pub(super) struct RouteIndex {
     /// Under the hash of their filter by `key`; only looked up, never
     /// walked, so that nothing depends on the key.
     exact: SegmentedMap<FilterHash, ExactBucket>,
     key: FilterKey,
-    wildcard: TrieNode,
+    wildcard: FilterTree,
     wildcard_count: usize,
     /// Where each route of the table stands among the routes of its filter:
     /// a removal finds its own entry, however many share the filter.
@@ -348,7 +272,7 @@ impl RouteIndex {
         Self {
             exact: SegmentedMap::with_limit(max_routes),
             key,
-            wildcard: TrieNode::default(),
+            wildcard: FilterTree::default(),
             wildcard_count: 0,
             places: Vec::new(),
             access: Access::default(),
@@ -370,17 +294,23 @@ impl RouteIndex {
         self.wildcard_count
     }
 
-    /// The routes of `filter`, made where it is missing.
-    fn bucket(&mut self, filter: &SharedBytes) -> &mut Vec<usize> {
+    /// Lets `edit` change the routes of `filter`, none if the index does not
+    /// hold it. The index then holds it if it has a route.
+    fn edit<R>(&mut self, filter: &SharedBytes, edit: impl FnOnce(&mut Vec<usize>) -> R) -> R {
         let bytes = filter.as_slice();
         if has_wildcard(bytes) {
-            return self.wildcard.bucket(bytes);
+            return self.wildcard.edit(bytes, edit);
         }
-        self.exact
-            .get_or_insert_with(self.key.hash(bytes), || {
-                ExactBucket::Single(filter.clone(), Vec::with_capacity(1))
-            })
-            .bucket(filter)
+        let hash = self.key.hash(bytes);
+        let entry = self.exact.get_or_insert_with(hash, || {
+            ExactBucket::Single(filter.clone(), Vec::with_capacity(1))
+        });
+        let routes = entry.bucket(filter);
+        let result = edit(routes);
+        if routes.is_empty() && entry.prune() {
+            self.exact.remove(&hash);
+        }
+        result
     }
 
     /// Adds the route the table just took at its end.
@@ -388,9 +318,10 @@ impl RouteIndex {
         self.uncovered += usize::from(!route.fully_covered);
         self.wildcard_count += usize::from(has_wildcard(route.topic.as_slice()));
         let index = self.places.len();
-        let bucket = self.bucket(&route.topic);
-        let place = bucket.len();
-        bucket.push(index);
+        let place = self.edit(&route.topic, |bucket| {
+            bucket.push(index);
+            bucket.len() - 1
+        });
         self.places.push(place);
     }
 
@@ -401,34 +332,21 @@ impl RouteIndex {
         self.uncovered -= usize::from(!routes[index].fully_covered);
         self.wildcard_count -= usize::from(has_wildcard(filter.as_slice()));
         let place = self.places[index];
-        let bucket = self.bucket(filter);
-        bucket.swap_remove(place);
-        if bucket.is_empty() {
-            self.prune(filter.as_slice());
-        } else {
+        let moved = self.edit(filter, |bucket| {
+            bucket.swap_remove(place);
             // The room of a crowd that left is given back.
             if bucket.len() < bucket.capacity() / 4 {
                 bucket.shrink_to(2 * bucket.len());
             }
-            if let Some(&moved) = bucket.get(place) {
-                self.places[moved] = place;
-            }
+            bucket.get(place).copied()
+        });
+        if let Some(moved) = moved {
+            self.places[moved] = place;
         }
         self.places.swap_remove(index);
         if let Some(&place) = self.places.get(index) {
-            self.bucket(&routes[routes.len() - 1].topic)[place] = index;
-        }
-    }
-
-    /// Removes what the index keeps for `filter`, which has no route left.
-    fn prune(&mut self, filter: &[u8]) {
-        if has_wildcard(filter) {
-            self.wildcard.prune(&mut filter.split(|&b| b == b'/'));
-            return;
-        }
-        let hash = self.key.hash(filter);
-        if self.exact.get_mut(&hash).is_some_and(ExactBucket::prune) {
-            self.exact.remove(&hash);
+            let last = &routes[routes.len() - 1].topic;
+            self.edit(last, |bucket| bucket[place] = index);
         }
     }
 
@@ -593,9 +511,7 @@ impl RouteIndex {
                 Some(v) => v.as_slice(),
                 None => &stack_levels[..level_count],
             };
-            let dollar_topic = topic.starts_with(b"$");
-            self.wildcard
-                .visit(levels, 0, dollar_topic, &mut apply_bucket);
+            self.wildcard.visit(levels, &mut apply_bucket);
         }
         if let Some(err) = refusal {
             return Err(err);
@@ -1078,7 +994,6 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::topic::MAX_SEPARATORS;
 
     impl Default for RouteIndex {
         fn default() -> Self {
@@ -1128,18 +1043,10 @@ mod tests {
         /// the tree, in the order of the table, and the counts. Each route
         /// stands where `places` says.
         pub(in crate::owner) fn listed(&self) -> (BTreeMap<Vec<u8>, Vec<usize>>, [usize; 3]) {
-            fn walk(node: &TrieNode, path: &[u8], all: &mut Vec<(Vec<u8>, Vec<usize>)>) {
-                all.push((path.to_vec(), node.terminal.clone()));
-                all.push(([path, b"#"].concat(), node.multi_wildcard.clone()));
-                if let Some(plus) = &node.plus {
-                    walk(plus, &[path, b"+/"].concat(), all);
-                }
-                for (level, child) in &node.children {
-                    walk(child, &[path, level, b"/"].concat(), all);
-                }
-            }
             let mut all = Vec::new();
-            walk(&self.wildcard, b"tree:", &mut all);
+            for (filter, routes) in self.wildcard.listed() {
+                all.push(([b"tree:", &filter[..]].concat(), routes));
+            }
             for (_, bucket) in self.exact.iter() {
                 let entries = match bucket {
                     ExactBucket::Single(topic, routes) => alloc::vec![(topic, routes)],
@@ -1286,8 +1193,10 @@ mod tests {
                 index.swap_remove(&routes, 0);
                 routes.swap_remove(0);
             }
-            assert_eq!(index.bucket(&bytes(filter)).as_slice(), [0]);
-            assert!(index.bucket(&bytes(filter)).capacity() <= 8);
+            index.edit(&bytes(filter), |bucket| {
+                assert_eq!(bucket.as_slice(), [0]);
+                assert!(bucket.capacity() <= 8);
+            });
         }
     }
 
@@ -2325,32 +2234,6 @@ mod tests {
             );
             assert_eq!(admitted_targets(&drain(&mut owner)), 1);
         }
-    }
-
-    /// The filters with a wildcard are walked, pruned and freed by recursion,
-    /// one call for each level: the deepest filter takes little of the 2 MiB
-    /// a thread has.
-    #[test]
-    fn the_deepest_filter_takes_little_of_the_stack() {
-        let walked = std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(|| {
-                let deepest = |level| alloc::vec![level; MAX_SEPARATORS + 1].join("/");
-                for level in ["a", "+"] {
-                    let filter = ["+", &deepest(level)[2..]].join("/");
-                    let topic = deepest("a");
-                    let levels: Vec<&[u8]> = topic.as_bytes().split(|&b| b == b'/').collect();
-                    let mut trie = TrieNode::default();
-                    trie.bucket(filter.as_bytes()).push(1);
-                    let mut met: Vec<usize> = Vec::new();
-                    trie.visit(&levels, 0, false, &mut |routes| met.extend(routes));
-                    assert_eq!(met, [1]);
-                    trie.bucket(filter.as_bytes()).clear();
-                    assert!(trie.prune(&mut filter.as_bytes().split(|&b| b == b'/')));
-                    trie.bucket(filter.as_bytes()).push(1);
-                }
-            });
-        walked.unwrap().join().unwrap();
     }
 
     #[test]
