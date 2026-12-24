@@ -56,18 +56,19 @@ fn is_pubrel(first: u8) -> bool {
 }
 
 /// The end of a connection whose room others need.
-pub(super) const ROOM_NEEDED: &str = "packet_room_needed";
+pub(crate) const ROOM_NEEDED: &str = "packet_room_needed";
 /// That of a connection whose CONNECT finds no room (`room::Connects`).
 const NO_CONNECT_ROOM: &str = "connect_room_full";
 
-/// What the client must do before the core takes more of its packets.
+/// What must come before the core takes more of the packets of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Owes {
-    /// Nothing: they wait for the broker, or do not wait.
+    /// Nothing that the client does: they wait for the broker, or do not wait.
     Nothing = 0,
-    /// Send a PUBREL.
+    /// A PUBREL of the client.
     Pubrel = 1,
-    /// Read its answers.
+    /// An answer must leave: the client must read if its socket takes no more
+    /// (`Intake::refused`).
     Reading = 2,
 }
 
@@ -91,6 +92,9 @@ pub(super) struct Intake {
     /// What its client owes (`Owes`, two bits), below the instant from which it
     /// does (`epoch_mark`). Written by the core alone.
     owes: AtomicU64,
+    /// The last output turn has left some of a write, and the socket takes no
+    /// more until the client reads. Written by the transport alone.
+    refused: AtomicBool,
     /// The next packet waits for room. Written by the transport alone.
     in_line: AtomicBool,
     /// The core has opened its session.
@@ -113,6 +117,7 @@ impl Intake {
             whole: AtomicU32::new(0),
             unread: AtomicU32::new(0),
             owes: AtomicU64::new(0),
+            refused: AtomicBool::new(false),
             in_line: AtomicBool::new(false),
             open: AtomicBool::new(false),
             connect: Mutex::new(None),
@@ -164,7 +169,8 @@ impl Holder for ConnCore {
             room: intake.given.load(Ordering::Relaxed) as usize,
             whole,
             unread,
-            stuck: !intake.owes(Owes::Nothing),
+            stuck: intake.owes(Owes::Pubrel)
+                || intake.owes(Owes::Reading) && intake.refused.load(Ordering::Relaxed),
             came: intake.came.load(Ordering::Relaxed),
         }
     }
@@ -541,8 +547,9 @@ impl ConnCore {
     }
 
     /// Others need the room that the connection holds: its input ends. What it
-    /// sent before is taken as at any end of an input, unless that waits for
-    /// its client: the connection then ends at once.
+    /// sent before is taken as at any end of an input, which never waits for its
+    /// client then (`Runtime::end_at_limit`). The connection ends at once if any
+    /// of that waits for its client already, or if its input has ended.
     pub(super) fn end_input_for_room(
         self: &Arc<Self>,
         parser: &mut Parser,
@@ -550,7 +557,7 @@ impl ConnCore {
         stalled: &mut Option<Box<StalledState>>,
         failure: &'static str,
     ) -> Result<bool, &'static str> {
-        if !self.intake.owes(Owes::Nothing) {
+        if parser.input_ended() || self.held().waits_for_client() {
             return Err(ROOM_NEEDED);
         }
         batch.clear();
@@ -573,6 +580,20 @@ impl ConnCore {
             room.leave(self, Instant::now(), |core| {
                 core.intake.read.store(0, Ordering::Relaxed);
                 core.intake.given.store(0, Ordering::Relaxed);
+            });
+        }
+    }
+
+    /// At the end of an output turn: whether it `leaves` some of a write. For a
+    /// client that reads there is nothing to note.
+    #[inline]
+    pub(super) fn note_output(self: &Arc<Self>, leaves: bool) {
+        let intake = &self.intake;
+        if intake.refused.load(Ordering::Relaxed) != leaves
+            && let Some(room) = &intake.room
+        {
+            room.settle(self, Instant::now, |core| {
+                core.intake.refused.store(leaves, Ordering::Relaxed);
             });
         }
     }

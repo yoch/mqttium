@@ -1353,12 +1353,6 @@ impl Task {
     }
 
     fn input_turn(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
-        if self.machine.parser.input_ended() {
-            let probe = std::mem::take(&mut self.machine.read_owed);
-            return self
-                .core
-                .ended_input_turn(&mut self.stalled, probe, "tls_read_io");
-        }
         let reads = self.core.reads(&mut self.machine.parser.reading);
         if reads == Reads::Over {
             self.machine.read_owed = false;
@@ -1369,6 +1363,12 @@ impl Task {
                 &mut self.stalled,
                 "tls_read_io",
             );
+        }
+        if self.machine.parser.input_ended() {
+            let probe = std::mem::take(&mut self.machine.read_owed);
+            return self
+                .core
+                .ended_input_turn(&mut self.stalled, probe, "tls_read_io");
         }
         // A partial packet or a record at its deadline is judged only after a
         // read (`net::Task::input_turn`).
@@ -1630,7 +1630,9 @@ impl Task {
             self.machine.control_pending = None;
         }
         // A control output that waits keeps the frames behind it.
-        if (self.machine.output.is_some() || self.machine.control_pending.is_some()) && !held {
+        let waits = self.machine.output.is_some() || self.machine.control_pending.is_some();
+        self.core.note_output(waits && !held);
+        if waits && !held {
             self.core.give_room()?;
         }
         progress |= self.input_turn(scratch)?;
@@ -1769,7 +1771,7 @@ impl Driven for Task {
 pub(super) mod tests {
     use super::*;
     use crate::net::intake_tests::whole;
-    use crate::net::room::{Holder, OWN};
+    use crate::net::room::{Holder, OWN, Verdict};
     use crate::security::{HANDSHAKE_TIMEOUT, Security, TlsFiles};
     use crate::session_time::testing::{system, ticks_of};
     use std::net::TcpListener;
@@ -3564,6 +3566,45 @@ pub(super) mod tests {
         assert!(task.machine.buffer > BUFFER_OWN);
         let buffer = task.machine.buffer - BUFFER_OWN;
         takes_of(&room, &connection, packet.len() + buffer);
+    }
+
+    /// The room knows a client whose socket takes no more, as long as it takes no
+    /// more. It ends the connection at once then, as when its input has ended.
+    #[test]
+    fn a_client_that_does_not_read_ends_at_once_for_room_as_one_that_sends_no_more() {
+        for ended in [false, true] {
+            let pki = pki();
+            let limits = TransportLimits {
+                room: Some(Arc::new(InputRoom::new(50_000, PACKET_ROOM))),
+                ..TransportLimits::DEFAULT
+            };
+            let (mut task, connection, mut client, mut scratch) = direct_with(&pki, &limits);
+            connection.open_input(0);
+            let packet = sealed(&mut client, &whole(4_000));
+            takes(&mut task, &client, &mut scratch, &packet);
+            connection.settle_input(0, Owes::Reading);
+            assert!(!task.core.held().stuck);
+            if ended {
+                client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+                task.readable(true);
+                while task.turn(&mut scratch).unwrap().progress {}
+                assert!(connection.input_ended());
+            } else {
+                connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
+                connection.try_send_outgoing(pingresp()).unwrap();
+                task.turn(&mut scratch).unwrap();
+                assert!(task.core.held().stuck);
+                // It reads.
+                while task.turn(&mut scratch).unwrap().progress {}
+                assert!(!task.core.held().stuck);
+                connection.script_writes(&[super::ScriptedWrite::WouldBlock; 2]);
+                connection.try_send_outgoing(pingresp()).unwrap();
+                task.turn(&mut scratch).unwrap();
+            }
+            task.core.tell(Verdict::Over);
+            let end = task.turn(&mut scratch);
+            assert_eq!(end.err(), Some(crate::net::ROOM_NEEDED), "{ended}");
+        }
     }
 
     /// Without room, a record that has begun is read no further than what the

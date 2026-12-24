@@ -3,7 +3,7 @@
 
 use super::intake::ROOM_NEEDED;
 use super::room::{Held, Holder, OWN, Verdict};
-use super::tests::{input_ended, manual_task, socket_pair};
+use super::tests::{input_ended, manual_task, socket_pair, tracked};
 use super::*;
 use crate::session_time::testing::system;
 use std::thread;
@@ -366,19 +366,50 @@ fn a_silent_client_ends_when_others_need_its_room() {
 
 /// The end of a connection whose room others need comes behind the packets that
 /// it sent, which the store takes; but at once if these wait for its client,
-/// whose lane may stay full for ever.
+/// whose lane may stay full for ever, if a long answer does, or if its input has
+/// ended.
 #[test]
 fn an_end_for_room_comes_behind_what_the_store_takes() {
-    for owed in [Owes::Nothing, Owes::Pubrel, Owes::Reading] {
+    // What the core waits for, whether the socket takes what is written, the
+    // long answers, and whether the input has ended.
+    for (owed, takes, unread, ended, at_once) in [
+        (Owes::Nothing, true, 0, false, false),
+        (Owes::Nothing, false, 0, false, false),
+        (Owes::Reading, true, 0, false, false),
+        (Owes::Reading, false, 0, false, true),
+        (Owes::Pubrel, true, 0, false, true),
+        (Owes::Nothing, true, 500, false, true),
+        (Owes::Nothing, true, 0, true, true),
+    ] {
         let (limits, room) = limits(50_000);
         let mut side = Side::new(&limits);
-        let packets = INPUT_SLOTS + 1;
+        let packets = if ended {
+            INPUT_SLOTS - 1
+        } else {
+            INPUT_SLOTS + 1
+        };
         side.sends(&whole(1_000).repeat(packets));
-        side.sends(&announced(3_000, 2_100));
+        if ended {
+            side.peer.shutdown(std::net::Shutdown::Write).unwrap();
+            side.task.readable(true);
+            side.runs();
+        } else {
+            side.sends(&announced(3_000, 2_100));
+        }
         assert_eq!(side.connection.queued_incoming(), INPUT_SLOTS);
-        side.connection.settle_input(0, owed);
+        side.connection.settle_answers(0, unread, owed);
+        if !takes {
+            // Its one attempt of each turn from now on.
+            let refusals = [ScriptedWrite::WouldBlock; 16];
+            side.connection.script_writes(&refusals);
+            let answer = tracked(1, &[0x40, 2, 0, 1]);
+            side.connection.try_send_outgoing(answer).unwrap();
+            side.runs();
+        }
+        let waits = owed == Owes::Pubrel || owed == Owes::Reading && !takes;
+        assert_eq!(side.holds().stuck, waits);
         side.task.core.tell(Verdict::Over);
-        if owed != Owes::Nothing {
+        if at_once {
             let ended = side.task.turn(&mut side.scratch);
             assert_eq!(ended.err(), Some(ROOM_NEEDED));
         } else {

@@ -48,7 +48,7 @@ mod tls;
 mod turn_tests;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
-pub(crate) use intake::{Owes, connect_own, counted};
+pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
 
 use intake::Reads;
 use reactor::{Driven, Link, Reactors, Turn};
@@ -5980,7 +5980,7 @@ fn input_end(code: &'static str) -> bool {
         "eof"
             | "truncated_packet"
             | "partial_packet_timeout"
-            | intake::ROOM_NEEDED
+            | ROOM_NEEDED
             | "tls_eof"
             | "tls_close_notify"
     )
@@ -7069,12 +7069,6 @@ impl Task {
     }
 
     fn input_turn(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
-        if self.parser.input_ended() {
-            let probe = std::mem::take(&mut self.read_owed);
-            return self
-                .core
-                .ended_input_turn(&mut self.stalled, probe, "read_io");
-        }
         let reads = self.core.reads(&mut self.parser.reading);
         if reads == Reads::Over {
             self.leftover = None;
@@ -7085,6 +7079,12 @@ impl Task {
                 &mut self.stalled,
                 "read_io",
             );
+        }
+        if self.parser.input_ended() {
+            let probe = std::mem::take(&mut self.read_owed);
+            return self
+                .core
+                .ended_input_turn(&mut self.stalled, probe, "read_io");
         }
         // A partial packet at its deadline is judged only after a read: the
         // rest may be in the socket with no readiness reported to this turn
@@ -7291,7 +7291,9 @@ impl Driven for Task {
                     .map_or(0, |active| active.batch.len().max(1));
                 let held = self.has_stalled_reports();
                 self.watermark.advance(&self.core, in_progress, held);
-                if in_progress > 0 && !held {
+                let leaves = in_progress > 0 && !held;
+                self.core.note_output(leaves);
+                if leaves {
                     self.core.give_room()?;
                 }
             }
@@ -9357,7 +9359,7 @@ mod tests {
     const NS: Duration = Duration::from_nanos(1);
 
     /// A frame of `bytes`, correlated `sequence`, reported complete.
-    fn tracked(sequence: u64, bytes: &[u8]) -> Write {
+    pub(super) fn tracked(sequence: u64, bytes: &[u8]) -> Write {
         Write {
             correlation: correlation(sequence),
             bytes: FrameBytes::from_slice(bytes),

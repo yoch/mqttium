@@ -160,10 +160,11 @@ impl Runtime<'_> {
         }
     }
 
-    /// What only its client can do, and that the packets of `generation` wait
-    /// for: to read, when its output is full and the next packet is owed an
-    /// answer; or to send a PUBREL, when its eight places all wait for one and
-    /// a publication waits for a place.
+    /// What the packets of `generation` wait for besides the store: a PUBREL,
+    /// when its eight places all wait for one and a publication waits for a
+    /// place; or an answer that must leave, either for such a place or because
+    /// its output is full and the next packet is owed an answer. Of the last, the
+    /// transport alone knows whether its client has to read.
     #[cold]
     fn owed_by_its_client(&self, generation: ConnectionGeneration) -> Owes {
         let Some(peer) = self.peers.get(&generation) else {
@@ -172,16 +173,21 @@ impl Runtime<'_> {
         let Some(cold) = peer.cold.as_deref() else {
             return Owes::Nothing;
         };
+        let deferred = cold.deferred_publish.is_some();
+        let window = peer.receiving.as_ref();
+        if deferred && window.is_some_and(|window| window.all_wait_for_remote_pubrel()) {
+            return Owes::Pubrel;
+        }
         let next = cold.held_packet.as_ref().map(|&(first, ..)| first);
         // A long SUBSCRIBE, all served, keeps its answer until it can leave.
         let answered = (cold.requests.as_ref())
             .is_some_and(|requests| !requests.awaiting && requests.left.is_read(&requests.body));
         let full = (cold.blocked_output.is_some() || answered) && peer.output_awaited();
-        if full || next.is_some_and(|first| self.answer_held(generation, first, 0, &mut None)) {
-            return Owes::Reading;
+        let held = || next.is_some_and(|first| self.answer_held(generation, first, 0, &mut None));
+        if deferred || full || held() {
+            Owes::Reading
+        } else {
+            Owes::Nothing
         }
-        let window = cold.deferred_publish.is_some()
-            && (peer.receiving.as_ref()).is_some_and(|window| window.all_wait_for_remote_pubrel());
-        if window { Owes::Pubrel } else { Owes::Nothing }
     }
 }

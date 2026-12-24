@@ -231,15 +231,19 @@ Known limit: a client of MQTT 3.1.1 with more than eight messages at QoS 2 under
 way, whose PUBREL comes in a longer record, may lose its connection though it
 does all it can, when such clients alone fill the part. So may another client
 beside them with more than eight at QoS 2 under way, whatever its records. So may
-a client that reads slowly the answer to a SUBSCRIBE of more than about 2,000
-filters while others wait for room: what it reads gives it no time. The session
-of each is kept.
+a client that reads slowly while others wait for room, since what it reads gives
+it no time: one that has not read the whole answer to a SUBSCRIBE of more than
+about 2,000 filters, or one of MQTT 3.1.1 with more than eight messages under way,
+whose socket does not take their acknowledgements. The session of each is kept.
 
 While a client waits, one that holds room and whose packets the broker cannot
 take without it, because one or its TLS record is not whole or it owes a PUBREL
-or does not read its answers, has 5 seconds, and 1 second more for each 32 KiB
-that it sends. So has one whose long answer has not left.
-Then its connection ends (`packet_room_needed`). The time that a client waits
+or does not read, so that an answer cannot leave before them, has 5 seconds, and
+1 second more for each 32 KiB that it sends. So has one whose long answer has not
+left. Then its connection ends (`packet_room_needed`): at once, and all its room
+comes back; or, if only its last packet was not whole, once the broker has taken
+the packets before it. It waits for nothing of that client then, for 5 seconds at
+most after the last of them that it takes. The time that a client waits
 for room itself is not counted, there or in `mqttiumd_partial_packet_timeout`.
 When what the broker can store by itself would not be enough for the first that
 waits, that one goes past the part, one connection at a time and for two packets

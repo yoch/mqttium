@@ -7471,7 +7471,7 @@ impl Runtime<'_> {
     /// the answers to others, the bytes that the client took since the limit
     /// was last read are progress: it gets that time again, as long as these
     /// answers are being written. The limit of a write ends a client that
-    /// takes nothing.
+    /// takes nothing. An end for room gives no such time: others wait for it.
     fn end_at_limit(&mut self, generation: ConnectionGeneration, now: Instant) -> bool {
         let (line, credit) = (self.progress_at.line, self.limits.settings.bounds.credit);
         let Some((peer, cold, wait)) = self.peers.get(&generation).and_then(|peer| {
@@ -7484,7 +7484,9 @@ impl Runtime<'_> {
             return false;
         }
         let taken = peer.io.output_progress().taken;
-        let reads = wait.since.is_some()
+        let mut ends = cold.input_end.iter().chain(&wait.input);
+        let reads = ends.all(|end| end.code != net::ROOM_NEEDED)
+            && wait.since.is_some()
             && cold.deferred_publish.is_some()
             && taken > wait.taken
             && self.window_releases(generation).next().is_some();

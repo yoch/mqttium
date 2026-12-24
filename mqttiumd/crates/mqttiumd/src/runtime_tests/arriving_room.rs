@@ -1,5 +1,6 @@
 //! The room of the packets that arrive, from the core's side: what it admits
 //! goes back, and what waits for its client alone is told as soon as it does.
+use super::ends_take_their_turn::{at_its_limit, end_wait};
 use super::*;
 
 /// The packet of `first` and `body`, as a client writes it.
@@ -56,6 +57,38 @@ pub(super) fn connected_for(
     until(runtime, |r| r.session_requests.is_empty());
     assert_eq!(read_frame(&mut client).0, 0x20);
     (generation, client)
+}
+
+/// A frame that no command of the core counts.
+fn frame(bytes: Vec<u8>) -> net::Write {
+    net::Write {
+        expiry: None,
+        correlation: None,
+        bytes: net::FrameBytes::from(bytes),
+        payload: None,
+        report: net::WriteReport::None,
+    }
+}
+
+/// `UNREAD` messages for a client that does not read them. They are more than
+/// what its socket takes.
+const UNREAD: usize = 8;
+fn fill_output(runtime: &Runtime<'_>, generation: ConnectionGeneration) {
+    for _ in 0..UNREAD {
+        let unread = frame(message(0, 0, 1_000_000));
+        runtime.peers[&generation]
+            .io
+            .try_send_outgoing(unread)
+            .unwrap();
+    }
+}
+
+/// Its client reads them.
+#[track_caller]
+fn read_unread(runtime: &mut Runtime<'_>, client: &mut TcpStream) {
+    for _ in 0..UNREAD {
+        assert_eq!(served_frame(runtime, client).0, 0x30);
+    }
 }
 
 /// Waits for the transports, the core doing nothing meanwhile.
@@ -155,6 +188,68 @@ fn the_last_pubrec_wakes_the_first_in_the_line() {
     });
 }
 
+/// So does a client that does not read, long before its output is full: the
+/// answer that frees one of its eight places cannot leave, whether the others
+/// wait for the same or for its PUBREL.
+#[test]
+fn an_answer_that_cannot_leave_wakes_the_first_in_the_line() {
+    for pubrels in [0, 7] {
+        with_runtime(128, |runtime, _| {
+            let room = small_room(runtime);
+            let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
+            let (_, mut waiter) = connected(runtime, b"waits", codec::Version::V311);
+            for id in 1..=pubrels {
+                holder.write_all(&message(2, id, 1)).unwrap();
+                assert_eq!(served_frame(runtime, &mut holder), (0x50, vec![0, id]));
+            }
+            fill_output(runtime, holds);
+            let mut burst: Vec<u8> = (pubrels + 1..=8).flat_map(|id| message(1, id, 1)).collect();
+            burst.extend(message(1, 9, 45_000));
+            holder.write_all(&burst).unwrap();
+            until_read(|| runtime.peers[&holds].io.held_input() > 45_000);
+            waiter.write_all(&message(1, 1, 40_000)).unwrap();
+            until_read(|| room.is_short());
+            assert_eq!(served_frame(runtime, &mut waiter), (0x40, vec![0, 1]));
+            assert!(runtime.peers[&holds].deferred_publish().is_some());
+            // It reads again, and its ninth message is admitted.
+            read_unread(runtime, &mut holder);
+            for id in pubrels + 1..=9 {
+                assert_eq!(served_frame(runtime, &mut holder), (0x40, vec![0, id]));
+            }
+            until(runtime, |_| room.count() == 0);
+        });
+    }
+}
+
+/// An end that waits for a place gets its time again when its client has taken
+/// some bytes, as the answers that free one may be among the next. An end for
+/// room does not: others wait for it.
+#[test]
+fn an_end_for_room_gives_no_new_time_to_a_client_that_reads() {
+    for code in ["eof", net::ROOM_NEEDED] {
+        with_runtime(128, |runtime, _| {
+            let (ends, mut client) = connected(runtime, b"ends", codec::Version::V311);
+            fill_output(runtime, ends);
+            let burst: Vec<u8> = (1..=9).flat_map(|id| message(1, id, 1)).collect();
+            client.write_all(&burst).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            until(runtime, |r| {
+                r.peers[&ends].deferred_publish().is_some()
+                    && r.window_releases(ends).count() == 8
+                    && r.peers[&ends].io.output_progress().taken > 0
+                    && end_wait(r, ends).is_some_and(|wait| wait.input.is_some())
+            });
+            let cold = runtime.peers.get_mut(&ends).unwrap().cold_mut();
+            let wait = cold.end_wait.as_mut().unwrap();
+            wait.taken = 0;
+            wait.input.as_mut().unwrap().code = code;
+            at_its_limit(runtime, ends);
+            let over = runtime.end_at_limit(ends, Instant::now());
+            assert_eq!(over, code == net::ROOM_NEEDED, "{code}");
+        });
+    }
+}
+
 /// A client whose output is full keeps the room of the message that is owed the
 /// next answer: the first of those that wait is told, and goes past the limit.
 #[test]
@@ -163,20 +258,18 @@ fn an_output_that_becomes_full_wakes_the_first_in_the_line() {
         let room = small_room(runtime);
         let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
         let (waits, mut waiter) = connected(runtime, b"waits", codec::Version::V311);
-        // The output lane of the client has no room: a full substitute.
-        let (full, _queued) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
-        for _ in 0..net::OUTPUT_SLOTS {
-            full.try_send(net::Write {
-                expiry: None,
-                correlation: None,
-                bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
-                payload: None,
-                report: net::WriteReport::Complete,
-            })
-            .unwrap();
+        fill_output(runtime, holds);
+        // Then its lane, once the socket takes nothing more of it.
+        let (mut pings, mut quiet) = (0, 0);
+        while quiet < 3 {
+            let before = pings;
+            let io = &runtime.peers[&holds].io;
+            while io.try_send_outgoing(frame(vec![0xd0, 0])).is_ok() {
+                pings += 1;
+            }
+            quiet = if pings == before { quiet + 1 } else { 0 };
+            thread::sleep(Duration::from_millis(10));
         }
-        let output = &mut runtime.peers.get_mut(&holds).unwrap().io.outgoing;
-        let original = std::mem::replace(output, full.into());
         holder.write_all(&message(1, 1, 1)).unwrap();
         until(runtime, |r| r.peers[&holds].blocked_output().is_some());
         holder.write_all(&message(1, 2, 45_000)).unwrap();
@@ -187,7 +280,10 @@ fn an_output_that_becomes_full_wakes_the_first_in_the_line() {
         assert_eq!(served_frame(runtime, &mut waiter), (0x40, vec![0, 1]));
         assert!(runtime.peers[&holds].io.held_input() > 45_000);
         // It reads again, and its message is admitted.
-        runtime.peers.get_mut(&holds).unwrap().io.outgoing = original;
+        read_unread(runtime, &mut holder);
+        for _ in 0..pings {
+            assert_eq!(served_frame(runtime, &mut holder).0, 0xd0);
+        }
         for id in 1..=2 {
             assert_eq!(served_frame(runtime, &mut holder), (0x40, vec![0, id]));
         }

@@ -1519,6 +1519,34 @@ fn many_clients_read_their_messages_within_the_limit() {
     }
 }
 
+/// How many clients have lost their connection to the room of the others.
+fn closed_for_room(broker: &Broker) -> usize {
+    broker.count(|e| e.to_string().contains("packet_room_needed"))
+}
+
+/// Sets its flag at the end, a panic included: the other clients of the test wait
+/// for it.
+struct Passed<'a>(&'a AtomicU64);
+impl Drop for Passed<'_> {
+    fn drop(&mut self) {
+        self.0.store(1, Ordering::Relaxed);
+    }
+}
+
+/// `message` gets through at least three times, and until a client has lost its
+/// connection to the room of the others: the first ones may come before the
+/// broker has read enough to lack room.
+fn gets_through(broker: &Broker, mut message: impl FnMut()) {
+    let start = Instant::now();
+    for passed in 1.. {
+        message();
+        if passed >= 3 && closed_for_room(broker) > 0 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(90), "nobody closed");
+    }
+}
+
 /// Clients that owe eight PUBRELs and go on with twelve messages of 64 KiB: the
 /// broker cannot take these, and they need more than the part of the packets that
 /// arrive, 4 MiB here. Another client gets its own messages through, as those
@@ -1539,14 +1567,14 @@ fn clients_that_owe_their_pubrels_leave_the_room_to_the_others() {
     let (begun, passed) = (AtomicU64::new(0), AtomicU64::new(0));
     let took = growth(&broker, SILENT + 1, |n| {
         if n == SILENT {
+            let _passed = Passed(&passed);
             reaches(&begun, SILENT as u64);
             let (mut other, _) = Client::session(broker.addr, "other", true, 0);
-            for id in 1..=3 {
-                other.send(&publish("others", 1, false, id, None, &long));
+            gets_through(&broker, || {
+                other.send(&publish("others", 1, false, 1, None, &long));
                 let answer = other.read_within(KEEPS * SILENT as u32);
                 assert!(matches!(answer, Read1::Packet(0x40, _)), "{answer:?}");
-            }
-            passed.store(1, Ordering::Relaxed);
+            });
             return;
         }
         let mut silent = Client::open(broker.addr, &format!("silent{n}"));
@@ -1571,7 +1599,7 @@ fn clients_that_owe_their_pubrels_leave_the_room_to_the_others() {
         begun.fetch_add(1, Ordering::Relaxed);
         reaches(&passed, 1);
     });
-    let closed = broker.count(|e| e.to_string().contains("packet_room_needed"));
+    let closed = closed_for_room(&broker);
     assert!((1..=SILENT).contains(&closed), "{closed} closed");
     assert!(took <= 16, "{took} MiB");
 }
@@ -1618,9 +1646,92 @@ fn clients_that_read_no_long_answer_leave_the_room_to_the_others() {
         });
         assert!(sent.count() < 100, "the broker took them all");
     });
-    let closed = broker.count(|e| e.to_string().contains("packet_room_needed"));
+    let closed = closed_for_room(&broker);
     assert_eq!(closed, SILENT);
     assert!(took <= 12, "{took} MiB");
+}
+
+/// Clients of MQTT 3.1.1 without a Keep Alive that read a few bytes from time to
+/// time: their sockets take no more of what they are sent, messages for some and
+/// long answers for the others, and the answers to their eight messages under way
+/// wait behind it. The broker cannot take what they go on sending, which is more
+/// than the part of the packets that arrive, 4 MiB here. Another client gets its
+/// own messages through, as those that read too little lose their connection.
+#[test]
+fn clients_that_read_too_little_leave_the_room_to_the_others() {
+    // Six have messages to read, two have answers.
+    const SLOW: usize = 8;
+    let broker = Broker::configured(
+        "mqttiumd_transit_messages_limit 12M\nmqttiumd_max_topic_bytes 1\n",
+        &["--storage-mode", "volatile"],
+    );
+    let publish = |first: u8, topic: u8, id: &[u8], length: usize| {
+        let mut body = [&[0, 1, topic][..], id].concat();
+        body.resize(body.len() + length, b'p');
+        packet(first, &body)
+    };
+    // As in the test before.
+    let filters = b"\0\x02aa\0".repeat(200_000);
+    let subscribe = packet(0x82, &[&b"\0\x01"[..], &filters].concat());
+    let [ready, begun, passed] = [(); 3].map(|()| AtomicU64::new(0));
+    let took = growth(&broker, SLOW + 1, |n| {
+        let mut client = Client::open(broker.addr, &format!("client{n}"));
+        let mut connect = b"\0\x04MQTT\x04\x02\0\0".to_vec();
+        field(client.name.as_bytes(), &mut connect);
+        if n == SLOW {
+            let _passed = Passed(&passed);
+            client.send(&packet(0x10, &connect));
+            assert_eq!(client.expect(0x20), [0, 0]);
+            reaches(&ready, SLOW as u64);
+            // The system takes 1.7 MiB for a socket that nobody reads.
+            for _ in 0..20 {
+                client.send(&publish(0x30, b'd', &[], 256 << 10));
+            }
+            client.send(&[0xc0, 0]);
+            client.expect(0xd0);
+            ready.fetch_add(1, Ordering::Relaxed);
+            reaches(&begun, SLOW as u64);
+            gets_through(&broker, || {
+                client.send(&publish(0x32, b'o', &[0, 1], (1 << 20) - 16));
+                let answer = client.read_within(Duration::from_secs(60));
+                assert!(matches!(answer, Read1::Packet(0x40, _)), "{answer:?}");
+            });
+            return;
+        }
+        let socket = socket2::SockRef::from(&client.writer);
+        socket.set_recv_buffer_size(4 << 10).unwrap();
+        client.send(&packet(0x10, &connect));
+        assert_eq!(client.expect(0x20), [0, 0]);
+        if n < 6 {
+            client.send(&packet(0x82, b"\0\x01\0\x01d\0"));
+            assert_eq!(client.expect(0x90), [0, 1, 0]);
+        }
+        ready.fetch_add(1, Ordering::Relaxed);
+        reaches(&ready, SLOW as u64 + 1);
+        if n >= 6 {
+            for _ in 0..16 {
+                client.send(&subscribe);
+            }
+        }
+        for id in 1..=8 {
+            client.send(&publish(0x32, b's', &[0, id], 1));
+        }
+        // Its system holds what the broker does not read.
+        for id in 9..=20 {
+            client.send(&publish(0x32, b's', &[0, id], 64 << 10));
+        }
+        begun.fetch_add(1, Ordering::Relaxed);
+        let mut some = [0; 1_024];
+        while passed.load(Ordering::Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(250));
+            if !matches!((&client.writer).read(&mut some), Ok(1..)) {
+                break;
+            }
+        }
+    });
+    let closed = closed_for_room(&broker);
+    assert!((1..=SLOW).contains(&closed), "{closed} closed");
+    assert!(took <= 20, "{took} MiB");
 }
 
 /// `mqttiumd_max_receivers` 2: a third subscriber of one filter is refused; a
@@ -3669,11 +3780,12 @@ fn tls_records_never_ended_leave_the_room_to_the_others() {
     // The longest packet, but for a few bytes.
     let long = publish(topic, 1, false, 1, None, &vec![b'l'; (1 << 20) - 64]);
     let start = Instant::now();
-    other.send(&long);
-    assert_eq!(other.read().expect("PUBACK").0, 0x40);
-    elapsed(start, "the message of the other client");
-    let closed = broker
-        .count(|e| kind(e) == "connection_closed" && detail(e, "code") == "packet_room_needed");
+    gets_through(&broker, || {
+        other.send(&long);
+        assert_eq!(other.read().expect("PUBACK").0, 0x40);
+    });
+    elapsed(start, "the messages of the other client");
+    let closed = closed_for_room(&broker);
     assert!((1..=SILENT).contains(&closed), "{closed} closed");
     drop((clients, other, broker));
     let _ = std::fs::remove_dir_all(&dir);
