@@ -68,6 +68,9 @@ pub(super) struct Machine {
     short_rests: bool,
     /// The records of the peer, as far as the socket was read.
     records: Records,
+    /// When the wait for more bytes of the record begun started: once every
+    /// byte available was read, and again after each read that brings some.
+    record_since: Option<Instant>,
     /// The TLS state may have more than the 4 KiB its buffer starts with: a
     /// read found some of a record in it (`Task::release_buffer`).
     buffer_grown: bool,
@@ -96,6 +99,7 @@ impl Machine {
             tls_failed: false,
             eof_reported: false,
             records: Records::default(),
+            record_since: None,
             buffer_grown: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             place: None,
@@ -116,6 +120,35 @@ impl Machine {
     pub fn with_partial_timeout(mut self, timeout: Duration) -> Self {
         self.parser = Parser::with_partial_timeout(timeout);
         self
+    }
+
+    /// The instant at which the record begun times out, or the packet in
+    /// progress. While a record is begun, only its own bytes can come: they
+    /// have the time of a packet, and that of the packet is judged once the
+    /// record is whole, or before if its room is needed.
+    fn input_deadline(&self) -> Option<Instant> {
+        let packet = self.parser.deadline();
+        let Some(since) = self.record_since else {
+            return packet;
+        };
+        let time = self.parser.time;
+        let record = since + Duration::from_millis(u64::from(time.timeout_ms));
+        earliest([Some(record), packet.filter(|_| time.hurried)])
+    }
+
+    /// Why the input ends, if what a turn found no more bytes of has waited too
+    /// long: the record begun, or else the packet in progress, as the parser
+    /// said (`late`).
+    fn waited(&mut self, late: Option<&'static str>) -> Option<&'static str> {
+        if self.records.between() {
+            return late;
+        }
+        let since = *self.record_since.get_or_insert_with(Instant::now);
+        let time = self.parser.time;
+        if since.elapsed() >= Duration::from_millis(u64::from(time.timeout_ms)) {
+            return Some("partial_packet_timeout");
+        }
+        late.filter(|_| time.hurried)
     }
 
     /// This machine, its handshake given `timeout`.
@@ -1221,14 +1254,10 @@ impl Task {
                 .core
                 .ended_input_turn(&mut self.stalled, probe, "tls_read_io");
         }
-        // A partial packet at its deadline is judged only after a read
-        // (`net::Task::input_turn`).
+        // A partial packet or a record at its deadline is judged only after a
+        // read (`net::Task::input_turn`).
         if !self.machine.read_owed
-            && self
-                .machine
-                .parser
-                .deadline()
-                .is_some_and(|at| at <= Instant::now())
+            && (self.machine.input_deadline()).is_some_and(|at| at <= Instant::now())
         {
             self.machine.read_owed = true;
         }
@@ -1271,7 +1300,9 @@ impl Task {
         // and the task may rest without a confirming EAGAIN; otherwise the
         // next turn reads again.
         let mut short = false;
+        let mut late = None;
         while scratch.incoming_batch.len() < limit {
+            late = None;
             let parsed = self.machine.parser.packet(
                 &mut Plaintext(&mut self.state),
                 self.clock.as_ref(),
@@ -1287,6 +1318,8 @@ impl Task {
                     continue;
                 }
                 Ok(None) => {}
+                // Judged after the last read of the turn (`Machine::waited`).
+                Err(code @ ("partial_packet_timeout" | "packet_room_needed")) => late = Some(code),
                 Err(code) => {
                     parse_err = Some(code);
                     break;
@@ -1320,6 +1353,7 @@ impl Task {
                 }
                 Ok(CipherRead::Bytes { count: 0, .. }) => {}
                 Ok(CipherRead::Bytes { short: less, .. }) => {
+                    self.machine.record_since = None;
                     short = less;
                     observed = None;
                     progressed = true;
@@ -1341,6 +1375,9 @@ impl Task {
             }
             self.machine.eof_reported = true;
             progressed = true;
+        }
+        if reading && !self.machine.read_owed && parse_err.is_none() {
+            parse_err = self.machine.waited(late);
         }
         self.release_buffer();
         if heard_packet {
@@ -1369,6 +1406,7 @@ impl Task {
         if let Some(code) = parse_err.filter(|code| input_end(code) && !self.machine.tls_failed) {
             parse_err = None;
             self.machine.read_owed = false;
+            self.machine.record_since = None;
             scratch.incoming_batch.extend(self.machine.parser.end(code));
             progressed = true;
             ended = true;
@@ -1492,7 +1530,8 @@ impl Task {
     /// ciphertext has left, its message expiry (`output_turn`), the control
     /// output's (`active_turn`), the wait of refused receipts
     /// (`ConnCore::flush_reports`) and, while the input turn reaches the
-    /// parser, the partial packet's (`Parser::packet`).
+    /// parser, that of the record begun or of the partial packet
+    /// (`Machine::input_deadline`).
     fn deadline(&self, input_open: bool) -> Option<Instant> {
         let output = self.machine.output.as_ref().map(|encoded| {
             let limit = self.core.write_limit(encoded.advanced);
@@ -1508,7 +1547,7 @@ impl Task {
                 .control_pending
                 .map(|advanced| self.core.write_limit(advanced)),
             self.stalled.as_ref().and_then(|s| s.reports_deadline()),
-            input_open.then(|| self.machine.parser.deadline()).flatten(),
+            input_open.then(|| self.machine.input_deadline()).flatten(),
         ])
     }
 }
@@ -3149,6 +3188,132 @@ pub(super) mod tests {
         }
         whole(&connection, &bytes[header..]);
         assert_eq!(task.core.arriving.as_ref().unwrap().held(), (0, 0));
+    }
+
+    /// Runs `task` on the bytes that `client` sends, until it has read them.
+    fn takes(
+        task: &mut Task,
+        client: &rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        scratch: &mut ReactorScratch,
+        bytes: &[u8],
+    ) -> Option<Instant> {
+        let before = task.core.received.load(Ordering::Relaxed);
+        (&client.sock).write_all(bytes).unwrap();
+        let end = Instant::now() + SET_UP;
+        loop {
+            assert!(Instant::now() < end, "{} bytes sent, not read", bytes.len());
+            task.readable(false);
+            let deadline = task.turn(scratch).unwrap().deadline;
+            let read = task.core.received.load(Ordering::Relaxed) - before;
+            if read == bytes.len() as u64 && !task.machine.read_owed {
+                return deadline;
+            }
+        }
+    }
+
+    /// The code of the end of its input that `task` told the core.
+    fn input_ended(connection: &Connection) -> Option<&'static str> {
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, 8);
+        incoming.iter().find_map(|item| match item {
+            Incoming::InputEnded { code } => Some(*code),
+            _ => None,
+        })
+    }
+
+    /// A record that a client begins has the time of a packet, 60 s without a
+    /// byte, though no packet shows before it is whole: each of its bytes
+    /// starts it again, and it is judged once those that came were read.
+    #[test]
+    fn a_record_begun_has_the_time_of_a_packet() {
+        for must_drain in [false, true] {
+            has_the_time_of_a_packet(must_drain);
+        }
+    }
+
+    /// `must_drain`: each read is followed by one that finds nothing.
+    fn has_the_time_of_a_packet(must_drain: bool) {
+        const NEARLY: Duration = Duration::from_secs(50);
+        let waited = |task: &mut Task, time| {
+            *task.machine.record_since.as_mut().unwrap() -= time;
+        };
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        task.readable(must_drain);
+        let record = sealed(&mut client, &[0xc0, 0]);
+        let start = Instant::now();
+        for byte in &record[..3] {
+            let deadline = takes(&mut task, &client, &mut scratch, &[*byte]);
+            assert!(deadline.unwrap() >= start + PARTIAL_PACKET_TIMEOUT);
+            waited(&mut task, NEARLY);
+            let deadline = task.turn(&mut scratch).unwrap().deadline;
+            assert!(deadline.unwrap() < Instant::now() + Duration::from_secs(11));
+        }
+        // Read late, a byte that came still counts.
+        waited(&mut task, NEARLY);
+        takes(&mut task, &client, &mut scratch, &record[3..4]);
+        assert_eq!(input_ended(&connection), None);
+        waited(&mut task, PARTIAL_PACKET_TIMEOUT);
+        task.turn(&mut scratch).unwrap();
+        assert_eq!(input_ended(&connection), Some("partial_packet_timeout"));
+
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        let record = sealed(&mut client, &[0xc0, 0]);
+        let (last, begun) = record.split_last().unwrap();
+        takes(&mut task, &client, &mut scratch, begun);
+        waited(&mut task, NEARLY);
+        assert_eq!(takes(&mut task, &client, &mut scratch, &[*last]), None);
+        assert_eq!(connection.queued_incoming(), 1, "the PINGREQ");
+    }
+
+    /// A record that brings nothing to the packet in progress, here a new key,
+    /// does not start its time again: once the record is whole, the packet
+    /// ends if its own time is over, and not before.
+    #[test]
+    fn a_record_that_brings_nothing_leaves_the_packet_its_time() {
+        for (waited, ends) in [(50, false), (61, true)] {
+            let pki = pki();
+            let (mut task, connection, mut client, mut scratch) = direct(&pki);
+            let packet = sealed(&mut client, &[0x30, 9, 0]);
+            let deadline = takes(&mut task, &client, &mut scratch, &packet).unwrap();
+            client.conn.refresh_traffic_keys().unwrap();
+            let mut key = Vec::new();
+            while client.conn.wants_write() {
+                client.conn.write_tls(&mut key).unwrap();
+            }
+            let (last, begun) = key.split_last().unwrap();
+            takes(&mut task, &client, &mut scratch, begun);
+            let partial = task.machine.parser.partial.as_mut().unwrap();
+            let time = &mut partial.wait.as_mut().unwrap().time;
+            time.advanced -= Duration::from_secs(waited);
+            let during = task.turn(&mut scratch).unwrap().deadline;
+            assert!(during.unwrap() >= deadline, "the record has its own time");
+            assert_eq!(input_ended(&connection), None, "{waited} s");
+            takes(&mut task, &client, &mut scratch, &[*last]);
+            let code = ends.then_some("partial_packet_timeout");
+            assert_eq!(input_ended(&connection), code, "{waited} s");
+        }
+    }
+
+    /// A packet whose rest came in time and is read late completes on TLS too,
+    /// whether its room is needed or not.
+    #[test]
+    fn an_encrypted_packet_read_late_completes() {
+        for hurried in [false, true] {
+            let pki = pki();
+            let (mut task, connection, mut client, mut scratch) = direct(&pki);
+            let first = sealed(&mut client, &[0x30, 4, 0]);
+            takes(&mut task, &client, &mut scratch, &first);
+            let partial = task.machine.parser.partial.as_mut().unwrap();
+            let time = &mut partial.wait.as_mut().unwrap().time;
+            time.began -= 2 * PARTIAL_PACKET_TIMEOUT;
+            time.advanced -= 2 * PARTIAL_PACKET_TIMEOUT;
+            task.core.hurried.store(hurried, Ordering::Relaxed);
+            let rest = sealed(&mut client, &[1, b't', b'x']);
+            takes(&mut task, &client, &mut scratch, &rest);
+            assert_eq!(connection.queued_incoming(), 1, "hurried: {hurried}");
+            assert_eq!(input_ended(&connection), None);
+        }
     }
 
     /// A frame with an hour of message expiry left, correlated `sequence`:

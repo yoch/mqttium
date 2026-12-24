@@ -2860,6 +2860,23 @@ mod tls {
             self.stream.sock.write_all(bytes)
         }
 
+        /// Whether the broker ends the connection within `time`.
+        pub fn ends_within(&mut self, time: Duration) -> bool {
+            self.stream.sock.set_read_timeout(Some(time)).unwrap();
+            loop {
+                match self.stream.read(&mut [0u8; 64]) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(error) => {
+                        return !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        );
+                    }
+                }
+            }
+        }
+
         pub fn read(&mut self) -> Option<(u8, Vec<u8>)> {
             let mut first = [0u8; 1];
             self.stream.read_exact(&mut first).ok()?;
@@ -3299,5 +3316,48 @@ fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
     });
     assert_eq!(closed.count(), 2, "the two silent clients");
     drop((silent, little, sender, source, broker));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A TLS record that a client begins has the time of a packet, here with a
+/// Keep Alive of 0. Each of its bytes starts that time again, as without TLS,
+/// so a message of several records passes on a slow link; a record whose bytes
+/// stop ends the connection.
+#[test]
+fn a_tls_record_begun_has_the_time_of_a_packet() {
+    const PAUSE: Duration = Duration::from_millis(500);
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-limits-pki-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pki = tls::pki(&dir, &["capteur-1".to_owned()]);
+    let broker = tls::broker(&pki, "mqttiumd_partial_packet_timeout 2\n");
+    let mut client = tls::TlsClient::open(broker.addr, &pki).unwrap();
+    assert_eq!(client.connect("capteur-1"), 0);
+    // Two records: the second one takes twice the time of a silent packet.
+    let message = publish("atelier/capteur-1/etat", 1, false, 1, None, &[b'x'; 20_000]);
+    let records = client.seal(&message);
+    let (first, second) = records.split_at(16 * 1024 + 22);
+    client.send_sealed(first).unwrap();
+    for piece in second.chunks(second.len().div_ceil(8)) {
+        std::thread::sleep(PAUSE);
+        client.send_sealed(piece).expect("closed while it sends");
+    }
+    assert_eq!(client.read().expect("PUBACK").0, 0x40);
+    let record = client.seal(&PINGREQ);
+    let begun = Instant::now();
+    client.send_sealed(&record[..record.len() - 1]).unwrap();
+    assert!(
+        client.ends_within(Duration::from_secs(8)),
+        "a record that a client never finishes keeps its connection"
+    );
+    assert!(begun.elapsed() > Duration::from_millis(1_900));
+    let closed = broker.wait_event("the closing", Duration::from_secs(5), |event| {
+        kind(event) == "connection_closed"
+    });
+    assert_eq!(detail(&closed, "code"), "partial_packet_timeout");
+    drop((client, broker));
     let _ = std::fs::remove_dir_all(&dir);
 }
