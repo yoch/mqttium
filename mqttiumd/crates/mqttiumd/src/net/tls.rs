@@ -163,6 +163,19 @@ impl Machine {
 struct Plaintext<'a>(&'a mut ServerConnection);
 
 impl Source for Plaintext<'_> {
+    /// The first of the records opened: a turn reads the socket itself, and
+    /// ends the time of the read before.
+    fn ahead(&mut self, _observed: &mut Option<FrameObservation>) -> Result<&[u8], &'static str> {
+        match self.0.reader().into_first_chunk() {
+            Ok(bytes) => plain_ended(Ok(bytes.len()), false).map(|_| bytes),
+            Err(error) => plain_ended(Err(error), false).map(|_| &[][..]),
+        }
+    }
+
+    fn pass(&mut self, count: usize) {
+        self.0.reader().consume(count);
+    }
+
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
         read_plain(self.0, into, partial)
     }
@@ -3314,6 +3327,54 @@ pub(super) mod tests {
             assert_eq!(connection.queued_incoming(), 1, "hurried: {hurried}");
             assert_eq!(input_ended(&connection), None);
         }
+    }
+
+    /// A packet cut anywhere between two records completes, and the one that
+    /// follows it in the second is read behind it. One that is whole in a
+    /// record is never in progress.
+    #[test]
+    fn a_packet_cut_anywhere_between_two_records_completes() {
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        let mut packet = vec![0x30, 0xc8, 1, 0, 1, b't'];
+        packet.extend(0..197);
+        let next = [0xc0, 0];
+        for cut in 1..packet.len() {
+            let (first, rest) = packet.split_at(cut);
+            let first = sealed(&mut client, first);
+            takes(&mut task, &client, &mut scratch, &first);
+            assert_eq!(connection.queued_incoming(), 0, "cut at {cut}");
+            let rest = sealed(&mut client, &[rest, &next].concat());
+            takes(&mut task, &client, &mut scratch, &rest);
+            let mut incoming = VecDeque::new();
+            connection.drain_incoming(&mut incoming, 8);
+            let packets: Vec<_> = (incoming.iter())
+                .map(|item| match item {
+                    Incoming::Packet { first, body, .. } => (*first, &body[..]),
+                    _ => panic!("cut at {cut}: no packet"),
+                })
+                .collect();
+            assert_eq!(
+                packets,
+                [(0x30, &packet[3..]), (0xc0, &packet[..0])],
+                "cut at {cut}"
+            );
+        }
+        let whole = sealed(&mut client, &packet);
+        client.sock.write_all(&whole).unwrap();
+        let mut parser = Parser::default();
+        let clock = shared_clock();
+        let taken = loop {
+            task.readable(false);
+            task.read_ciphertext(READ_CHUNK, false).unwrap();
+            let mut plaintext = Plaintext(&mut task.state);
+            let taken = parser.packet(&mut plaintext, &clock, &mut None).unwrap();
+            assert!(!parser.begun);
+            if let Some(taken) = taken {
+                break taken;
+            }
+        };
+        assert!(matches!(taken, Incoming::Packet { body, .. } if body[..] == packet[3..]));
     }
 
     /// A frame with an hour of message expiry left, correlated `sequence`:
