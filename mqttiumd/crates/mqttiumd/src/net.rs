@@ -1180,6 +1180,12 @@ impl OutgoingHandle {
     pub fn mark_closing(&self) {
         self.core.mark_closing();
     }
+
+    /// `Connection::mark_leaving` was said.
+    #[inline]
+    pub fn is_leaving(&self) -> bool {
+        self.core.is_leaving()
+    }
 }
 
 /// Single shared allocation holding all cross-thread connection state: socket,
@@ -1212,6 +1218,8 @@ pub(super) struct ConnCore {
     hurried: crate::sync::AtomicBool,
     pub(super) cancelled: AtomicBool,
     closing: AtomicBool,
+    /// Its client no longer reads, and the connection is to end.
+    leaving: AtomicBool,
     outgoing_waiter: AtomicBool,
     /// The coordinator offered a frame to the full output queue: the next
     /// take that leaves a place signals it (`mark_active`), whether or not
@@ -1907,6 +1915,7 @@ impl ConnCore {
             hurried: crate::sync::AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
             outgoing_waiter: AtomicBool::new(false),
             coordinator_waiter: AtomicBool::new(false),
             activity: crate::sync::AtomicBool::new(initial_activity),
@@ -2018,6 +2027,16 @@ impl ConnCore {
     #[inline]
     pub(super) fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn is_leaving(&self) -> bool {
+        self.leaving.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn mark_leaving(&self) {
+        self.leaving.store(true, Ordering::Release);
     }
 
     #[inline]
@@ -5261,6 +5280,17 @@ impl Connection {
         OutgoingHandle {
             core: self.core.clone(),
         }
+    }
+
+    /// The client no longer reads: the delivery shard of its session, which
+    /// still knows the connection, is to take no stored message for it.
+    pub fn mark_leaving(&self) {
+        self.core.mark_leaving();
+    }
+
+    /// `mark_leaving` was said.
+    pub fn is_leaving(&self) -> bool {
+        self.core.is_leaving()
     }
 
     /// Marks the connection closing so routed delivery shards stop enqueueing

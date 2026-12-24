@@ -8,7 +8,7 @@ use super::page_admission::served;
 use super::qos0_beside_commands::{
     AT_LEAST_ONCE, DISCONNECT, World, passes, passing, with_held_store_on,
 };
-use super::qos0_order::{KEPT, TOPIC, client, payloads, publish, quiet, settle, subscribe};
+use super::qos0_order::{KEPT, PLAIN, TOPIC, client, payloads, publish, quiet, settle, subscribe};
 use super::*;
 use mqttiumd_contract::packet::Qos;
 use std::net::Shutdown;
@@ -718,6 +718,16 @@ fn reads_nothing(
     runtime: &mut Runtime<'_>,
 ) -> (ConnectionGeneration, TcpStream, impl Sized + use<>) {
     let (generation, mut sender) = passes(runtime, with_will(b"sender"));
+    let output = blocks_output(runtime, generation, &mut sender);
+    (generation, sender, output)
+}
+
+/// What `reads_nothing` does to the client `sender` on `generation`.
+fn blocks_output(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    sender: &mut TcpStream,
+) -> impl Sized + use<> {
     let (full, queued) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
     for _ in 0..net::OUTPUT_SLOTS {
         full.try_send(net::Write {
@@ -735,7 +745,203 @@ fn reads_nothing(
     );
     sender.write_all(&[0xc0, 0]).unwrap();
     until(runtime, |r| r.peers[&generation].blocked_output().is_some());
-    (generation, sender, (queued, output))
+    (queued, output)
+}
+
+/// A session that stays, whose connection ends and waits: it counts as absent.
+/// What is published for it at QoS 1, or with RETAIN, is stored, and the next
+/// connection gets it before what is live. The one that ends takes none of it,
+/// though its shard still knows it.
+#[test]
+fn a_message_sent_while_the_end_waits_is_kept() {
+    with_runtimes(|runtime, _| {
+        limit(runtime, Duration::from_secs(3600));
+        let mut other = reads_all(runtime);
+        let (publisher, _publishing) = client(runtime, b"publisher", 100);
+        let (generation, mut reader) = client(runtime, b"stays", 8);
+        subscribe(runtime, generation, TOPIC, 0);
+        assert_eq!(served_frame(runtime, &mut reader).0, 0x90);
+        let _output = blocks_output(runtime, generation, &mut reader);
+        // Its PUBACK has no room: the end waits.
+        let message = [0x32, 7, 0, 1, b'u', 0, 1, 0, b'q'];
+        ends_with(runtime, generation, &reader, &message);
+        until(runtime, |r| end_wait(r, generation).is_some());
+        for (header, body) in [(0x32, b'a'), (PLAIN, b'x'), (KEPT, b'b')] {
+            publish(runtime, publisher, header, TOPIC, body);
+            settle(runtime);
+            quiet(runtime);
+        }
+        assert_eq!(payloads(runtime, &mut other, 3, false), "axb");
+        assert!(end_wait(runtime, generation).is_some(), "it waits still");
+        limit(runtime, CAPACITY_WAIT);
+        at_its_limit(runtime, generation);
+        until(runtime, |r| !r.peers.contains_key(&generation));
+        settle(runtime);
+        let (_, mut back) = client(runtime, b"stays", 8);
+        publish(runtime, publisher, PLAIN, TOPIC, b'c');
+        assert_eq!(payloads(runtime, &mut back, 3, false), "abc");
+    });
+}
+
+/// A client of the session `stays`, over TLS if `tls`.
+fn stays(
+    runtime: &mut Runtime<'_>,
+    directory: &Path,
+    tls: bool,
+) -> (ConnectionGeneration, TcpStream) {
+    if !tls {
+        return client(runtime, b"stays", 8);
+    }
+    let (generation, mut secured) = tls_test_peer(runtime, directory);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        ..connect_packet(b"stays")
+    };
+    runtime.connect(generation, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut secured).0, 0x20);
+    (generation, secured.into_parts().1)
+}
+
+/// The transport of `generation` fails, which the runtime has not read yet.
+fn resets(runtime: &Runtime<'_>, generation: ConnectionGeneration, socket: TcpStream) {
+    socket2::SockRef::from(&socket)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(socket);
+    let deadline = Instant::now() + PATIENCE;
+    while !runtime.peers[&generation].io.is_finished() {
+        assert!(Instant::now() < deadline, "set-up: no failure");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The next connection of `stays` gets `a`, which was kept, then `b`.
+fn has_kept(runtime: &mut Runtime<'_>, publisher: ConnectionGeneration) {
+    settle(runtime);
+    let (_, mut back) = client(runtime, b"stays", 8);
+    publish(runtime, publisher, PLAIN, TOPIC, b'b');
+    assert_eq!(payloads(runtime, &mut back, 2, false), "ab");
+}
+
+/// A session that stays, whose transport failed, or whose client ended its side
+/// while the broker can still write to it. What was queued before that end is
+/// read is taken after, and kept.
+#[test]
+fn a_message_queued_when_a_connection_ends_is_kept() {
+    for (tls, fails) in [(false, true), (true, true), (false, false)] {
+        with_runtimes(|runtime, directory| {
+            println!("tls {tls}, the transport fails {fails}");
+            let (publisher, _publishing) = client(runtime, b"publisher", 100);
+            let (generation, reader) = stays(runtime, directory, tls);
+            subscribe(runtime, generation, TOPIC, 0);
+            settle(runtime);
+            quiet(runtime);
+            let _reader = if fails {
+                resets(runtime, generation, reader);
+                None
+            } else {
+                ends_with(runtime, generation, &reader, &[]);
+                Some(reader)
+            };
+            publish(runtime, publisher, 0x32, TOPIC, b'a');
+            runtime.connections().unwrap();
+            until(runtime, |r| !r.peers.contains_key(&generation));
+            has_kept(runtime, publisher);
+        });
+    }
+}
+
+/// Over TLS a connection whose write failed is closed with the end of its
+/// input, which may come later. What is published in between is kept. So it is if
+/// the write fails before the core knows the connection: the session opens all
+/// the same, for a client that no longer reads.
+#[test]
+fn a_message_sent_after_a_failed_write_is_kept() {
+    for known in [true, false] {
+        with_runtimes(|runtime, directory| {
+            let (publisher, _publishing) = client(runtime, b"publisher", 100);
+            let (first, before) = stays(runtime, directory, false);
+            subscribe(runtime, first, TOPIC, 0);
+            settle(runtime);
+            quiet(runtime);
+            resets(runtime, first, before);
+            until(runtime, |r| !r.peers.contains_key(&first));
+            settle(runtime);
+            let (generation, reader) = tls_test_peer(runtime, directory);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                ..connect_packet(b"stays")
+            };
+            runtime.connect(generation, connect).unwrap();
+            let settings = (!known).then(|| late_settings::taken(runtime));
+            until(runtime, |r| match r.will_connects.get(&generation) {
+                Some(waiting) => waiting.answered,
+                None => r.session_requests.is_empty(),
+            });
+            quiet(runtime);
+            runtime.peers[&generation]
+                .io
+                .publish_written_for_test(net::Written::Failed {
+                    correlation: None,
+                    code: "write_io",
+                });
+            runtime.connections().unwrap();
+            assert!(runtime.peers[&generation].io.is_leaving(), "set-up");
+            if let Some(settings) = settings {
+                runtime.queue(settings).unwrap();
+            }
+            until(runtime, |r| r.session_requests.is_empty());
+            let session = runtime.owner.session_for_connection(generation);
+            assert!(session.is_some(), "known {known}: no session");
+            settle(runtime);
+            quiet(runtime);
+            publish(runtime, publisher, 0x32, TOPIC, b'a');
+            settle(runtime);
+            assert!(runtime.peers.contains_key(&generation), "closed too soon");
+            resets(runtime, generation, reader.into_parts().1);
+            until(runtime, |r| !r.peers.contains_key(&generation));
+            has_kept(runtime, publisher);
+        });
+    }
+}
+
+/// A SUBSCRIBE with more retained messages than one page has, and maybe an
+/// UNSUBSCRIBE behind it: what is left to copy when the connection ends does not
+/// hold the end. The next connection gets the rest.
+#[test]
+fn retained_messages_still_to_copy_do_not_hold_the_end() {
+    for unsubscribes in [true, false] {
+        with_runtimes(|runtime, directory| {
+            limit(runtime, Duration::from_secs(3600));
+            let (publisher, _publishing) = client(runtime, b"publisher", 100);
+            for topic in b'0'..=b'~' {
+                publish(runtime, publisher, KEPT, topic, b'r');
+                settle(runtime);
+            }
+            let (generation, reader) = client(runtime, b"stays", 8);
+            let mut sent = vec![0x82, 7, 0, 1, 0, 0, 1, b'#', 0];
+            if unsubscribes {
+                sent.extend([0xa2, 6, 0, 2, 0, 0, 1, b'#']);
+            }
+            ends_with(runtime, generation, &reader, &sent);
+            let details = closed(runtime, directory, generation);
+            assert_eq!(details["code"], "eof");
+            assert!(details.get("not_taken").is_none(), "{details}");
+            settle(runtime);
+            let (_, mut back) = client(runtime, b"stays", 8);
+            if !unsubscribes {
+                publish(runtime, publisher, PLAIN, TOPIC, b'z');
+                let mut read = String::new();
+                while !read.ends_with('z') {
+                    let next = payloads(runtime, &mut back, 1, false);
+                    assert_eq!(next.len(), 1, "after {read}");
+                    read += &next;
+                }
+                assert!(read.len() > 1, "nothing is left of the replay");
+            }
+        });
+    }
 }
 
 /// The end of the input, or a DISCONNECT, is next: it does not wait for the

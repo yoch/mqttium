@@ -33,9 +33,17 @@ here, in one step.
   (`mut-return-asks-for-no-command`), until their rows were sent.
 - **A copy belongs to a connection** and ends with it. It does not go to the
   next one, where it would come behind newer rows
-  (`mut-copy-follows-the-session`). A command given to the store once the
-  connection has ended has a row, so that a session that stays gets it
-  (`mut-absent-reader-gets-a-copy`).
+  (`mut-copy-follows-the-session`).
+- **A connection is marked as soon as its end begins**, before the wait for what
+  its client had sent and for its shard. From then on the reader counts as
+  absent: a command has a row, which a session that stays gets
+  (`mut-absent-reader-gets-a-copy`). The shard still knows the connection, and
+  may read that row before it hears of the end. A marked connection takes no row
+  (`mut-marked-connection-takes-a-row`), not even one that was read before the
+  mark, for an earlier absence (`mut-mark-seen-with-the-rows-only`): the shard
+  looks at the mark for each row. The mark is that of a connection, not of a
+  session, and is set before the next command is planned. So whoever finds a row
+  given to the store since sees the mark.
 - **The oldest message gives its place**: in the queue the oldest at QoS 0, in
   the lane the oldest whatever it is. The last value sent is the last one
   published (`mut-newest-is-dropped`).
@@ -64,9 +72,10 @@ here, in one step.
   gives way as a message at QoS 0 does.
 - A restart: the queues and the copies end with the process, and so do all the
   connections. The rows stay, as for a reader that is absent.
-- The time between the loss of a transport and the end of its connection in the
-  coordinator, which the shard is told first. The reader passes for connected
-  meanwhile, and what is sent to it then is lost, as any message at QoS 0.
+- The time between the loss of a transport and the mark. The reader passes for
+  connected meanwhile, and what is sent to it then is lost, as any message at
+  QoS 0. So is a row whose removal the store was asked for before the mark, to
+  send it: here that is one step.
 - What `qos0-hold` proves of the lane and its reads: each is one step here.
 - The copies that a SUBSCRIBE brings can pass live messages that have not left:
   the known gap of `qos0-hold`. A message that waits in a queue has not left.
@@ -85,12 +94,13 @@ The queue is `owner/qos0_queue.rs`.
 | `Reconnect` | A takeover, or a new connection of the publisher, with a Clean Start or not. | `a_message_waits_for_those_of_an_earlier_connection_of_its_publisher`, `a_message_comes_after_those_of_the_connection_before` |
 | `Commit` | The store takes the commands in the order of its ordinary lane. | `a_message_at_qos0_comes_after_the_one_before_it` |
 | `Answer` | The coordinator applies the answer of a command (`Owner::plan_queue_answer`): what leaves the queue goes to the lanes (`Owner::plan_queue_leave`); for a row, the hold (`Owner::stored_qos0_known`), then the request to read. | `a_message_known_early_waits_for_the_one_before_it`, `a_refused_message_leaves_its_queue` |
+| `Mark` | The end of a connection begins (`Runtime::end_waits`): the coordinator marks it (`Owner::connection_leaves`), and its shared state. | `a_message_sent_while_the_end_waits_is_kept` |
 | `Leave` | The connection of the reader ends in the coordinator (`Owner::plan_closed_qos0`), once its shard has let it go. | `only_an_absent_reader_has_a_row` |
 | `Return` | The settings of the new connection are installed (`Owner::hand_discovery_owed`): it asks whether a command that owes it a row is open (`Owner::stored_qos0_open`). | `a_reader_that_comes_back_gets_its_row_first`, `a_reader_that_comes_back_waits_for_every_open_message` |
 | `Take` | The shard takes the next message of the queue (`DeliveryShardWorker::handle_coord_message`). | `a_message_at_qos0_comes_after_the_one_before_it` |
 | `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_copy_ends_with_the_connection_of_its_reader` |
 | `ReadRows` | A read of the rows starts (`Owner::plan_work`). | `a_reader_that_comes_back_gets_its_row_first` |
-| `SendRow` | A row is consumed and sent (`Owner::plan_qos0_consumed`). | `a_reader_that_comes_back_gets_all_in_order` |
+| `SendRow` | A row is consumed, unless the connection is marked, which a shard looks at before each turn of work, and sent (`Owner::plan_work`, `Owner::plan_qos0_consumed`). | `a_reader_that_comes_back_gets_all_in_order` |
 | `Done` | Nothing is left to do. | none |
 
 Of `MQos0Room`:
@@ -109,18 +119,22 @@ Of `MQos0Room`:
 | - | - | - |
 | `repaired-queue` | Four messages, two at QoS 0, the publisher on two connections, commands refused, an answer that comes late, a queue and a lane that fill | every invariant and no deadlock |
 | `repaired-reader` | Three messages, commands refused, and a reader that leaves and comes back | the same |
+| `repaired-reader-twice` | Two messages, one at QoS 0, commands refused, and a reader that leaves and comes back twice | the same |
 | `repaired-reader-with-room` | Four messages, the same reader, and room for all of them | the same |
 | `repaired-others` | Four messages, one at QoS 0 and one of another publisher, and the same reader | the same |
 | `mut-wait-tied-to-the-connection` | A message at QoS 0 waits only for those of its own connection | `InOrder` violated |
 | `mut-second-command-before-the-first` | A command leaves when its commit is known, even if it is not first | `InOrder` violated |
 | `mut-copy-follows-the-session` | A copy goes to the next connection of the reader | `InOrder` violated |
 | `mut-return-asks-for-no-command` | A reader that comes back does not ask for the open commands | `InOrder` violated |
-| `mut-absent-reader-gets-a-copy` | A reader whose connection has ended still gets copies | `NoCommandIsLost` violated |
+| `mut-absent-reader-gets-a-copy` | A reader whose connection is marked still gets copies | `NoCommandIsLost` violated |
+| `mut-marked-connection-takes-a-row` | The shard sends the rows it has read to a marked connection | `NoCommandIsLost` violated |
+| `mut-mark-seen-with-the-rows-only` | The shard looks at the mark when it reads the rows, and not when it sends them | `NoCommandIsLost` violated |
 | `mut-newest-is-dropped` | A full queue drops the message that arrives | `TheNewestIsSent` violated |
 | `mut-late-reader-gets-a-row` | A connected reader gets a row if something waits for it | `InOrder` violated |
 | `reach-wait-across-connections` | A message of the second connection waits for one of the first | reached |
 | `reach-known-command-waits` | A command waits with its answer known | reached |
 | `reach-row-open-at-the-return` | The reader is back before the store has its row | reached |
+| `reach-row-kept-for-the-next` | The shard has read a row for a marked connection, and leaves it | reached |
 | `reach-row-sent-before-its-answer` | A row is sent before the coordinator has handled its answer | reached |
 | `reach-copy-without-its-connection` | A copy reaches the shard after its connection ended | reached |
 | `reach-copy-is-dropped` | A full lane drops the copy of a command | reached |

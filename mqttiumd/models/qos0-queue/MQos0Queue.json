@@ -27,6 +27,7 @@
         "TheNewestIsSent"
       ],
       "disabled_actions": {
+        "Mark": "tested in repaired-reader",
         "Leave": "tested in repaired-reader",
         "Return": "tested in repaired-reader",
         "ReadRows": "tested in repaired-reader",
@@ -35,6 +36,21 @@
     },
     {
       "config": "MQos0Queue-repaired-reader.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "NoCommandIsLost",
+        "NothingIsDroppedWithRoom",
+        "TheNewestIsSent"
+      ],
+      "disabled_actions": {
+        "Reconnect": "tested in repaired-queue"
+      }
+    },
+    {
+      "config": "MQos0Queue-repaired-reader-twice.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -143,6 +159,30 @@
       ]
     },
     {
+      "config": "MQos0Queue-mut-marked-connection-takes-a-row.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCommandIsLost",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_connection_that_no_longer_reads_takes_no_row"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-mark-seen-with-the-rows-only.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCommandIsLost",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_row_read_before_the_mark_is_not_taken"
+        }
+      ]
+    },
+    {
       "config": "MQos0Queue-mut-newest-is-dropped.cfg",
       "kind": "guard",
       "expect": "violation",
@@ -183,6 +223,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoRowIsOpenAtTheReturnWitness"
+    },
+    {
+      "config": "MQos0Queue-reach-row-kept-for-the-next.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowIsKeptWitness"
     },
     {
       "config": "MQos0Queue-reach-row-sent-before-its-answer.cfg",

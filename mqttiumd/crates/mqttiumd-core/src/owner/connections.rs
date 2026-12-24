@@ -160,8 +160,11 @@ pub(super) struct Connection {
     /// (`Owner::shard_lease_published`).
     pub(super) leased: bool,
     /// Whether the owner that sends to this connection knows it: this one, or
-    /// the delivery shard that was told of it (`Owner::shard_attached`).
+    /// the delivery shard that was told of it (`Owner::shard_attached`). Not
+    /// once its client no longer reads.
     pub(super) attached: bool,
+    /// Its client no longer reads (`Owner::connection_leaves`).
+    pub(super) leaves: bool,
 }
 
 /// See `Connection::unread`.
@@ -338,8 +341,22 @@ impl Connections {
 
     pub(super) fn attach(&mut self, generation: ConnectionGeneration) {
         if let Some(index) = self.index_of(generation) {
-            self.rows.as_mut_slice()[index].attached = true;
+            let connection = &mut self.rows.as_mut_slice()[index];
+            connection.attached = !connection.leaves;
         }
+    }
+
+    pub(super) fn leave(&mut self, generation: ConnectionGeneration) {
+        if let Some(index) = self.index_of(generation) {
+            let connection = &mut self.rows.as_mut_slice()[index];
+            connection.attached = false;
+            connection.leaves = true;
+        }
+    }
+
+    pub(super) fn leaves(&self, generation: ConnectionGeneration) -> bool {
+        self.index_of(generation)
+            .is_some_and(|index| self.rows.as_slice()[index].leaves)
     }
 
     /// Nothing is to be read after the last page of `generation`.

@@ -6801,6 +6801,7 @@ impl Runtime<'_> {
         facts: CloseFacts,
         replace: bool,
     ) -> Option<CloseFacts> {
+        self.no_longer_reads(generation);
         let cold = self.peers.get_mut(&generation)?.cold_mut();
         match cold.closing {
             Some(latched) if !replace => Some(latched),
@@ -6808,6 +6809,20 @@ impl Runtime<'_> {
                 cold.closing = Some(facts);
                 Some(facts)
             }
+        }
+    }
+
+    /// The end of `generation` begins, by a decision to close it, by the end of
+    /// its client's input or of its transport, or by a write that failed.
+    /// Whatever that end waits for (`end_waits`), what is published from now on
+    /// is for its session, as if it were away (`Owner::connection_leaves`). The
+    /// shard, which hears of the end later, sees the mark on the connection. A
+    /// CONNECT is still answered, for what its client sent behind it: the step
+    /// that gives the core the settings then gives it the mark too.
+    fn no_longer_reads(&mut self, generation: ConnectionGeneration) {
+        if let Some(peer) = self.peers.get(&generation) {
+            peer.io.mark_leaving();
+            self.owner.connection_leaves(generation);
         }
     }
 
@@ -7261,6 +7276,7 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
     ) -> Result<(), Failure> {
+        self.no_longer_reads(generation);
         self.take_up_decoded_prefix(generation)?;
         if let Some(cold) = self
             .peers
@@ -7319,7 +7335,7 @@ impl Runtime<'_> {
             end.decided = crate::mono::now();
             peer.cold_mut().input_end = Some(end);
         }
-        self.abandon_unanswered_at_end(generation);
+        self.end_begins(generation);
         self.drain_inputs()?;
         if !closing(self) && self.end_waits(generation, Some(end)) {
             return Ok(());
@@ -7406,6 +7422,9 @@ impl Runtime<'_> {
     #[cold]
     #[inline(never)]
     fn input_end_turn(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+        if (self.peers.get(&generation)).is_some_and(|peer| peer.io.input_ended()) {
+            self.no_longer_reads(generation);
+        }
         let in_line = self.deferred_by_conn.contains_key(&generation);
         let progress = self.progress_at;
         let Some(peer) = self.peers.get_mut(&generation) else {
@@ -7557,13 +7576,15 @@ impl Runtime<'_> {
     }
 
     /// The end of a connection's input, or of its transport, reserved
-    /// before the inputs already queued are applied (record 0076): for a
+    /// before the inputs already queued are applied (record 0076): what they
+    /// publish is kept for its session (`no_longer_reads`), and for a
     /// CONNECT not yet answered it is the first terminal decision of the
     /// work not yet submitted for it, which lets it go at once
     /// (`abandon_pending_connect`). That final drain still applies what
     /// was admitted before the end; an open submitted already stays for
     /// the reconciliation of its close.
-    fn abandon_unanswered_at_end(&mut self, generation: ConnectionGeneration) {
+    fn end_begins(&mut self, generation: ConnectionGeneration) {
+        self.no_longer_reads(generation);
         if self
             .peers
             .get(&generation)
@@ -10127,6 +10148,11 @@ impl Runtime<'_> {
         if let Some(connection) = facts.opening {
             self.bind_session_request(connection, facts.previous_lifecycle);
         }
+        if let Some(connection) = facts.settings
+            && (self.peers.get(&connection)).is_some_and(|peer| peer.io.is_leaving())
+        {
+            self.owner.connection_leaves(connection);
+        }
         // If the core had no place for the connection, it is closed instead.
         if let Some(connection) = facts.settings
             && (self.will_connects.get(&connection)).is_some_and(|waiting| waiting.answered)
@@ -12680,8 +12706,7 @@ impl Runtime<'_> {
 
     /// Whether nothing more may be submitted for the CONNECT of
     /// `generation`: its connection is gone, closing or retiring, or, not
-    /// yet answered, the end of its input is reserved
-    /// (`abandon_unanswered_at_end`).
+    /// yet answered, the end of its input is reserved (`end_begins`).
     fn connect_ended(&self, generation: ConnectionGeneration) -> bool {
         self.peer_terminal(generation)
             || self.peers.get(&generation).is_some_and(|peer| {
@@ -14532,7 +14557,7 @@ impl Runtime<'_> {
                                             stopped_early = true;
                                             break;
                                         }
-                                        self.abandon_unanswered_at_end(generation);
+                                        self.end_begins(generation);
                                         self.drain_inputs()?;
                                         self.close_at_transport_end(generation, code)?;
                                         stopped_early = true;
@@ -14562,7 +14587,7 @@ impl Runtime<'_> {
                                         input_ended = true;
                                         tls_close = Some(code);
                                     } else {
-                                        self.abandon_unanswered_at_end(generation);
+                                        self.end_begins(generation);
                                         self.drain_inputs()?;
                                         self.close_at_transport_end(generation, code)?;
                                     }
@@ -14845,7 +14870,7 @@ impl Runtime<'_> {
                                         tls_close = Some(code);
                                         break;
                                     }
-                                    self.abandon_unanswered_at_end(generation);
+                                    self.end_begins(generation);
                                     self.drain_inputs()?;
                                     self.close_at_transport_end(generation, code)?;
                                     break;
@@ -14866,7 +14891,7 @@ impl Runtime<'_> {
                                         tls_close = Some(code);
                                         break;
                                     }
-                                    self.abandon_unanswered_at_end(generation);
+                                    self.end_begins(generation);
                                     self.drain_inputs()?;
                                     self.close_at_transport_end(generation, code)?;
                                     break;
@@ -14950,7 +14975,7 @@ impl Runtime<'_> {
                                 .is_some_and(|peer| peer.closing().is_some()))
                     {
                         self.take_up_before_transport_end(generation)?;
-                        self.abandon_unanswered_at_end(generation);
+                        self.end_begins(generation);
                         // The two queue observations may race even though they come
                         // from one TLS task. Apply the frame facts while the exact
                         // generation still owns its exchange.
@@ -15449,11 +15474,13 @@ impl Runtime<'_> {
                             #[cfg(feature = "model-trace")]
                             self.trace_collect(effect, connection, "Failed");
                         }
+                        self.no_longer_reads(generation);
                         tls_close.get_or_insert(code);
                     }
                 }
             }
             if status == net::DrainStatus::Disconnected {
+                self.no_longer_reads(generation);
                 if tls {
                     let reason = self
                         .peers

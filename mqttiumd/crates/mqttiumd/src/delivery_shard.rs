@@ -4120,6 +4120,15 @@ impl DeliveryShardWorker {
                 _ => None,
             };
             let admitted = reader.is_some_and(|session| self.page_read_admitted(session));
+            // Only such a step takes a stored message for its connection. One
+            // stored because the client no longer reads is found by a step
+            // that sees it here: the coordinator said so before it gave the
+            // message to the store.
+            if let Some(held) = reader.and_then(|session| self.sessions.get(&session))
+                && held.outgoing.is_leaving()
+            {
+                self.owner.connection_leaves(held.generation);
+            }
 
             let mut close_notices = Vec::new();
             let mut sink = ShardSink {

@@ -377,6 +377,123 @@ fn only_an_absent_reader_has_a_row() {
     }
 }
 
+/// A reader whose client no longer reads counts as absent before its connection
+/// ends: a message at QoS 1 has a row for it, and one at QoS 0 is not sent.
+/// What was given to the store before is a copy, which goes with the
+/// connection. The word of the shard that it knows the connection may come
+/// after, and changes nothing.
+#[test]
+fn a_reader_that_no_longer_reads_counts_as_absent() {
+    let mut world = readers();
+    let before = given(&mut world, 1, b"a");
+    let leaving = ConnectionGeneration::new(12);
+    world.owner.connection_leaves(leaving);
+    world.owner.pubsub.connections.attach(leaving);
+    world.applied(publish_with(CONN, 2, Qos::AtLeastOnce, b"b"));
+    let effects = world.drain();
+    let Effect::Persist { command } = &effects[0].1 else {
+        panic!("{effects:?}")
+    };
+    let Recipe::AdmitPublication(admit) = command.recipe.get() else {
+        panic!("an admission")
+    };
+    let rows = admit.targets.as_slice().iter();
+    let rows: Vec<_> = rows.map(|target| target.session.get()).collect();
+    assert_eq!(rows, [3], "the session on the connection that leaves");
+    let sent = answered(&mut world, committed(&before));
+    assert_eq!(both(&sent), [vec![&b"a"[..]], vec![]]);
+    let sent = live(&mut world, CONN, 1, OTHER, b"c");
+    assert_eq!(both(&sent), nothing(), "its only reader leaves");
+}
+
+/// The row of a message at QoS 1 for the session on 11 and 13.
+fn row(text: &[u8]) -> crate::contract::pubsub::WorkItem {
+    crate::contract::pubsub::WorkItem {
+        target: SessionId::new(2),
+        target_revision: Revision::new(12),
+        qos: Qos::AtMostOnce,
+        payload: bytes(text),
+        ..work_item(1)
+    }
+}
+
+/// The read `page` of the session on 11 finds `row`.
+fn finds(world: &mut World, page: EffectId, row: &crate::contract::pubsub::WorkItem) {
+    world.applied(Input::WorkPage {
+        effect: page,
+        session: SessionId::new(2),
+        items: BoundedVec::from_slice(core::slice::from_ref(row), 8).unwrap(),
+        next: None,
+        left_out: 0,
+        frontier: None,
+        read_rev: Revision::new(99),
+    });
+}
+
+/// The connection 11, which leaves, takes nothing, whatever turn it is given;
+/// the next one of the session gets `row`.
+fn is_for_the_next_connection(world: &mut World, row: &crate::contract::pubsub::WorkItem) {
+    let session = SessionId::new(2);
+    for _ in 0..3 {
+        assert!(!world.owner.has_ready_work(session));
+        world.applied(Input::WorkAvailable { session });
+        let effects = run_volatile(world);
+        assert!(!kinds(&effects).contains(&"Persist"), "{effects:?}");
+        assert!(read(&effects, 11).is_empty());
+    }
+    close(world, 11);
+    begin(world, 13, b"p1-b");
+    // It is in memory still, or read again.
+    let (mut sent, mut stored) = (Vec::new(), true);
+    for _ in 0..4 {
+        world.applied(Input::WorkAvailable { session });
+        let effects = run_volatile(world);
+        sent.extend(read(&effects, 13).into_iter().map(<[u8]>::to_vec));
+        let page = (effects.iter()).find(|(_, effect)| matches!(effect, Effect::LoadWork { .. }));
+        match page {
+            Some(&(page, _)) if stored => finds(world, page, row),
+            Some(&(page, _)) => nothing_stored(world, session, page),
+            None if kinds(&effects).contains(&"Persist") => {
+                stored = false;
+                world.applied(committed(&flight_of(&effects)));
+            }
+            None => {}
+        }
+    }
+    assert_eq!(sent, [b"a"]);
+}
+
+/// A read that was under way when the client was seen to read no more finds a
+/// row stored since.
+#[test]
+fn a_connection_that_no_longer_reads_takes_no_row() {
+    let session = SessionId::new(2);
+    let mut world = readers();
+    world.owner.read_from_the_start(session);
+    let page = work_turn(&mut world, session).expect("a read");
+    let _ = world.drain();
+    world.owner.connection_leaves(ConnectionGeneration::new(11));
+    let message = given(&mut world, 1, b"a");
+    let _ = answered(&mut world, committed(&message));
+    finds(&mut world, page, &row(b"a"));
+    is_for_the_next_connection(&mut world, &row(b"a"));
+}
+
+/// A row of an earlier absence was read already, and not taken yet.
+#[test]
+fn a_row_read_before_the_mark_is_not_taken() {
+    let session = SessionId::new(2);
+    let mut world = readers();
+    world.owner.read_from_the_start(session);
+    let page = work_turn(&mut world, session).expect("a read");
+    let _ = world.drain();
+    finds(&mut world, page, &row(b"a"));
+    let _ = world.drain();
+    assert!(world.owner.has_ready_work(session));
+    world.owner.connection_leaves(ConnectionGeneration::new(11));
+    is_for_the_next_connection(&mut world, &row(b"a"));
+}
+
 /// The copy of a reader ends with the connection it had when the message was
 /// given to the store: it does not go to the next one.
 #[test]

@@ -19,6 +19,13 @@
 (* closed until the rows were sent. A full lane drops its oldest message, *)
 (* and a full queue its oldest one at QoS 0.                              *)
 (*                                                                         *)
+(* A connection ends in two steps. The coordinator sees first that its    *)
+(* client no longer reads, and marks it: from then on the reader counts as *)
+(* absent. The connection ends once the shard and the coordinator have let *)
+(* it go. Until then the shard still knows it, and may read a row that the *)
+(* reader is to get when it is back: it sends no row to a marked           *)
+(* connection.                                                             *)
+(*                                                                         *)
 (* The shard has the lane, and reads the rows itself: it can find one whose*)
 (* answer the coordinator has not handled. What the coordinator tells it   *)
 (* goes by one queue, in order. Without shards that queue is empty between *)
@@ -26,7 +33,8 @@
 (*                                                                         *)
 (* What MQos0Hold and MShardQos0Hold prove is taken here in one step: the  *)
 (* lane is closed for the rows that the shard was told of, or that a       *)
-(* command open at the attach may bring, and opens when they were sent.    *)
+(* command open at the attach may bring, and opens when they were sent. For*)
+(* one that was sent before, a read finds nothing.                         *)
 (*                                                                         *)
 (* One reader, one topic, one publisher. The commands of all the publishers*)
 (* go to the store in their order, and so do the answers. A command of     *)
@@ -44,7 +52,7 @@ CONSTANTS
     AllowRefusal,   \* BOOLEAN: the store may refuse a command
     AllowUnknown,   \* BOOLEAN: the answer of one command may come after later ones
     AllowReturn,    \* BOOLEAN: the publisher has a second connection
-    AllowLeave,     \* BOOLEAN: the reader leaves once, and comes back
+    Leaves,         \* how many times the reader leaves, and comes back
     Mutation        \* "none", or the one rule left out
 
 Mutations == {
@@ -55,7 +63,9 @@ Mutations == {
     "return-asks-for-no-command",
     "absent-reader-gets-a-copy",
     "newest-is-dropped",
-    "late-reader-gets-a-row"
+    "late-reader-gets-a-row",
+    "marked-connection-takes-a-row",
+    "mark-seen-with-the-rows-only"
 }
 
 Items == 1..N
@@ -75,7 +85,8 @@ VARIABLES
     unknown,        \* the command whose answer came after a later one, if any
     pconn,          \* the connection of the publisher
     rconn,          \* that of the reader
-    gone,           \* the client of the reader has left it
+    marked,         \* the coordinator has seen that its client no longer reads
+    gone,           \* it has ended
     \* The store
     store,          \* [Items -> "none", "open", "stored" or "refused"]
     rows,           \* the rows of the reader, in the order of their commits
@@ -90,10 +101,10 @@ VARIABLES
     sent,
     wrong,          \* one was sent twice, or after a later one of its publisher
     dropped,        \* what a full lane or a full queue dropped
-    missed          \* the messages received while the client had left
+    missed          \* the messages received once the connection was marked
 
-coordVars == <<next, kind, from, target, for, queue, known, unknown, pconn, rconn, gone,
-               missed>>
+coordVars == <<next, kind, from, target, for, queue, known, unknown, pconn, rconn, marked,
+               gone, missed>>
 storeVars == <<store, rows>>
 shardVars == <<here, hold, lane, owed, table>>
 outVars == <<sent, wrong, dropped>>
@@ -104,7 +115,7 @@ Init ==
     /\ next = 1 /\ kind = [i \in Items |-> "none"] /\ from = [i \in Items |-> 0]
     /\ target = [i \in Items |-> "none"] /\ for = [i \in Items |-> 0]
     /\ queue = <<>> /\ known = {} /\ unknown = {}
-    /\ pconn = 1 /\ rconn = 1 /\ gone = FALSE
+    /\ pconn = 1 /\ rconn = 1 /\ marked = FALSE /\ gone = FALSE
     /\ store = [i \in Items |-> "none"] /\ rows = <<>>
     /\ chan = <<>> /\ here = 1 /\ hold = {} /\ lane = <<>>
     /\ owed = FALSE /\ table = <<>>
@@ -160,7 +171,7 @@ Give(s) ==
 \* The coordinator receives
 
 Count(k) == Cardinality({i \in Items : kind[i] = k})
-Connected == ~gone \/ Mutation = "absent-reader-gets-a-copy"
+Connected == ~marked \/ Mutation = "absent-reader-gets-a-copy"
 
 \* The command `i` is given to the store: a copy for a connected reader, a row for an absent
 \* one.
@@ -170,7 +181,7 @@ Submit(i) ==
     IN /\ target' = [target EXCEPT ![i] = IF copy THEN "copy" ELSE "row"]
        /\ for' = [for EXCEPT ![i] = IF copy THEN rconn ELSE 0]
        /\ store' = [store EXCEPT ![i] = "open"]
-       /\ missed' = IF gone THEN missed \cup {i} ELSE missed
+       /\ missed' = IF marked THEN missed \cup {i} ELSE missed
 
 Receive(k) ==
     /\ next <= N /\ next' = next + 1
@@ -181,14 +192,14 @@ ReceiveCommand ==
        \/ Count("other") < Others /\ Receive("other")
     /\ Submit(next)
     /\ queue' = IF Connected THEN Append(queue, next) ELSE queue
-    /\ UNCHANGED <<known, unknown, pconn, rconn, gone, rows, chan, shardVars, outVars>>
+    /\ UNCHANGED <<known, unknown, pconn, rconn, marked, gone, rows, chan, shardVars, outVars>>
 
 \* A message at QoS 0. The oldest one that waits gives its place.
 ReceiveLive ==
     /\ Count("live") < Lives /\ Receive("live")
     /\ target' = [target EXCEPT ![next] = IF Connected THEN "live" ELSE "none"]
     /\ for' = [for EXCEPT ![next] = IF Connected THEN rconn ELSE 0]
-    /\ missed' = IF gone THEN missed \cup {next} ELSE missed
+    /\ missed' = IF marked THEN missed \cup {next} ELSE missed
     /\ LET ahead == \E i \in Range(queue) : /\ Client(kind[i]) = 1
                                             /\ Mutation = "wait-tied-to-the-connection"
                                                => from[i] = pconn
@@ -201,13 +212,14 @@ ReceiveLive ==
              ELSE /\ queue' = IF full THEN Without(Append(queue, next), out)
                               ELSE Append(queue, next)
                   /\ UNCHANGED chan
-    /\ UNCHANGED <<known, unknown, pconn, rconn, gone, storeVars, shardVars, sent, wrong>>
+    /\ UNCHANGED <<known, unknown, pconn, rconn, marked, gone, storeVars, shardVars, sent,
+                   wrong>>
 
 \* The publisher has a new connection.
 Reconnect ==
     /\ AllowReturn /\ pconn = 1 /\ pconn' = 2
-    /\ UNCHANGED <<next, kind, from, target, for, queue, known, unknown, rconn, gone,
-                   missed, storeVars, chan, shardVars, outVars>>
+    /\ UNCHANGED <<next, kind, from, target, for, queue, known, unknown, rconn,
+                   marked, gone, missed, storeVars, chan, shardVars, outVars>>
 
 -----------------------------------------------------------------------------
 \* The store
@@ -242,36 +254,47 @@ Answer ==
               /\ passed # {} => AllowUnknown /\ Cardinality(unknown') = 1
               /\ known' = k /\ queue' = rest
               /\ Tell(told \o (IF row /\ stored THEN <<Read>> ELSE <<>>))
-    /\ UNCHANGED <<next, kind, from, target, for, pconn, rconn, gone, missed, storeVars, shardVars,
-                   outVars>>
+    /\ UNCHANGED <<next, kind, from, target, for, pconn, rconn, marked, gone, missed, storeVars,
+                   shardVars, outVars>>
 
 -----------------------------------------------------------------------------
 \* The reader
 
-\* Its connection has ended, for the shard and for the coordinator.
+\* The coordinator sees that the client no longer reads. The mark is one flag that the shard
+\* sees too, without its queue.
+Mark ==
+    /\ rconn <= Leaves /\ ~marked
+    /\ marked' = TRUE
+    /\ UNCHANGED <<next, kind, from, target, for, queue, known, unknown, pconn, rconn, gone,
+                   missed, storeVars, chan, shardVars, outVars>>
+
+\* Its connection ends, for the shard and for the coordinator.
 Leave ==
-    /\ AllowLeave /\ rconn = 1 /\ ~gone
+    /\ marked /\ ~gone
     /\ gone' = TRUE
     /\ Tell(<<Detach>>)
-    /\ UNCHANGED <<next, kind, from, target, for, queue, known, unknown, pconn, rconn,
+    /\ UNCHANGED <<next, kind, from, target, for, queue, known, unknown, pconn, rconn, marked,
                    missed, storeVars, shardVars, outVars>>
 
-\* It comes back, the shard having let the first connection go. The shard is told of the
+\* It comes back, the shard having let the connection before go. The shard is told of the
 \* rows that a command without its answer may still bring.
 Return ==
-    /\ gone /\ here = 0
-    /\ rconn' = 2 /\ gone' = FALSE
+    /\ gone /\ here = 0 /\ \A m \in Range(chan) : m.type \notin {"attach", "detach"}
+    /\ rconn' = rconn + 1 /\ marked' = FALSE /\ gone' = FALSE
     /\ LET open == {i \in Items : target[i] = "row" /\ i \notin known}
-       IN Tell(<<Attach(2, IF Mutation = "return-asks-for-no-command" THEN {} ELSE open)>>)
+       IN Tell(<<Attach(rconn + 1, IF Mutation = "return-asks-for-no-command" THEN {} ELSE open)>>)
     /\ UNCHANGED <<next, kind, from, target, for, queue, known, unknown, pconn, missed,
                    storeVars, shardVars, outVars>>
 
 -----------------------------------------------------------------------------
 \* The shard
 
+\* What is written to a marked connection may still be received, or not.
 Send(i) ==
-    /\ sent' = sent \cup {i}
-    /\ wrong' = (wrong \/ i \in sent \/ \E j \in sent : j > i /\ Client(kind[i]) = Client(kind[j]))
+    \/ /\ sent' = sent \cup {i}
+       /\ wrong' = (wrong \/ i \in sent
+                          \/ \E j \in sent : j > i /\ Client(kind[i]) = Client(kind[j]))
+    \/ marked /\ UNCHANGED <<sent, wrong>>
 
 \* A full lane drops its oldest message.
 InLane(i) ==
@@ -299,7 +322,7 @@ Take ==
                  /\ owed' = (here # 0)
                  /\ UNCHANGED <<here, hold, lane, table, outVars>>
             [] m.type = "attach" ->
-                 /\ here' = m.for /\ hold' = hold \cup m.awaits
+                 /\ here' = m.for /\ hold' = hold \cup (m.awaits \ sent)
                  /\ owed' = TRUE
                  /\ UNCHANGED <<lane, table, outVars>>
             [] m.type = "detach" ->
@@ -316,11 +339,14 @@ Drain ==
 \* It finds every row that is committed, whether the coordinator knows it or not.
 ReadRows ==
     /\ owed /\ table = <<>>
-    /\ owed' = FALSE /\ table' = rows
+    /\ owed' = FALSE
+    /\ table' = IF marked /\ Mutation = "mark-seen-with-the-rows-only" THEN <<>> ELSE rows
     /\ UNCHANGED <<coordVars, storeVars, chan, here, hold, lane, outVars>>
 
+\* It looks at the mark for each row.
 SendRow ==
     /\ table # <<>>
+    /\ ~marked \/ Mutation \in {"marked-connection-takes-a-row", "mark-seen-with-the-rows-only"}
     /\ LET i == Head(table)
        IN Send(i) /\ rows' = Without(rows, i) /\ hold' = hold \ {i}
     /\ table' = Tail(table)
@@ -328,7 +354,7 @@ SendRow ==
 
 -----------------------------------------------------------------------------
 Terminal ==
-    /\ next > N /\ ~gone /\ queue = <<>> /\ chan = <<>> /\ rows = <<>>
+    /\ next > N /\ ~marked /\ queue = <<>> /\ chan = <<>> /\ rows = <<>>
     /\ \A i \in Items : store[i] # "none" => i \in known
     /\ hold = {} /\ lane = <<>> /\ ~owed /\ table = <<>>
 
@@ -336,7 +362,7 @@ Done == Terminal /\ UNCHANGED vars
 
 Next ==
     \/ ReceiveCommand \/ ReceiveLive \/ Reconnect \/ Commit \/ Answer
-    \/ Leave \/ Return \/ Take \/ Drain \/ ReadRows \/ SendRow \/ Done
+    \/ Mark \/ Leave \/ Return \/ Take \/ Drain \/ ReadRows \/ SendRow \/ Done
 
 Spec == Init /\ [][Next]_vars
 
@@ -346,11 +372,12 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ next \in 1..(N + 1) /\ kind \in [Items -> {"none", "live"} \cup Commands]
-    /\ from \in [Items -> 0..2] /\ for \in [Items -> 0..2]
+    /\ from \in [Items -> 0..2] /\ for \in [Items -> 0..(Leaves + 1)]
     /\ target \in [Items -> {"none", "live", "copy", "row"}]
     /\ store \in [Items -> {"none", "open", "stored", "refused"}]
-    /\ pconn \in 1..2 /\ rconn \in 1..2 /\ here \in 0..2
-    /\ gone \in BOOLEAN /\ owed \in BOOLEAN /\ wrong \in BOOLEAN
+    /\ pconn \in 1..2 /\ rconn \in 1..(Leaves + 1) /\ here \in 0..(Leaves + 1)
+    /\ marked \in BOOLEAN /\ gone \in BOOLEAN /\ (gone => marked)
+    /\ owed \in BOOLEAN /\ wrong \in BOOLEAN
     /\ Range(queue) \cup Range(rows) \cup Range(lane) \cup Range(table) \subseteq Items
     /\ known \cup unknown \cup hold \cup sent \cup missed \cup dropped \subseteq Items
     /\ Len(lane) <= LaneMax
@@ -358,8 +385,8 @@ TypeOK ==
 \* What one client publishes is sent in the order of its reception, each once.
 InOrder == ~wrong
 
-\* A command that the store committed reaches the reader, unless its lane was full, or the
-\* connection that the reader had when it was given to the store ended before.
+\* A command that the store committed reaches the reader, unless its lane was full, or it was
+\* given to the store before the connection that the reader then had was marked.
 NoCommandIsLost ==
     Terminal => \A i \in Items :
         kind[i] \in Commands /\ store[i] = "stored" /\ i \notin sent
@@ -398,5 +425,8 @@ NoCopyIsDroppedWitness == ~\E i \in dropped : target[i] = "copy"
 NoCopyWithoutItsConnectionWitness ==
     ~(here = 2 /\ chan # <<>> /\ Head(chan).type = "live" /\ Head(chan).for = 1
       /\ target[Head(chan).item] = "copy")
+
+\* The shard has read a row for a marked connection, and leaves it for the next one.
+NoRowIsKeptWitness == ~(marked /\ here # 0 /\ table # <<>>)
 
 =============================================================================

@@ -1446,10 +1446,12 @@ impl State {
     }
 
     /// Whether one more QoS 0 delivery of `session` may be consumed for
-    /// `generation` (record 0063).
+    /// `generation` (record 0063). None once its client no longer reads: the
+    /// next connection gets them.
     fn qos0_consume_room(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         self.deliveries
             .qos0_consumed_below(session, generation, QOS0_CONSUMED_WINDOW)
+            && !self.connections.leaves(generation)
     }
 
     fn next_send(
@@ -1872,7 +1874,8 @@ impl Owner {
             || self.replaying(session)
     }
 
-    /// Whether nothing keeps the lane of `session` closed any more.
+    /// Whether nothing keeps the lane of `session` closed any more. That of a
+    /// connection that leaves stays closed (`Owner::connection_leaves`).
     fn qos0_hold_ends(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         !self.pubsub.qos0_holds.is_empty()
             && self.pubsub.qos0_holds.get(&session).is_some_and(|hold| {
@@ -1885,6 +1888,22 @@ impl Owner {
                                 self.message_now,
                             ))
             })
+            && !self.pubsub.connections.leaves(generation)
+    }
+
+    /// The client of `generation` no longer reads, and the connection is to
+    /// end. From now on its session is away: what the store may keep for it is
+    /// stored, for the next connection. This one takes no stored message to be
+    /// sent at QoS 0 any more, which would be lost with it, and its lane is
+    /// closed: no later message passes one that is stored. The owner that plans
+    /// the commands is told first, before the shard of the session can find
+    /// such a message (`models/qos0-queue`).
+    pub fn connection_leaves(&mut self, generation: ConnectionGeneration) {
+        let connections = &mut self.pubsub.connections;
+        if connections.index_of(generation).is_some() && !connections.leaves(generation) {
+            connections.leave(generation);
+            self.pubsub.volatile.hold(generation);
+        }
     }
 
     /// The continuation that serves the lane of `generation` once open, if
@@ -2967,6 +2986,7 @@ impl Owner {
             unread: super::connections::NOT_UNREAD,
             leased: false,
             attached: !self.delegated_deliveries,
+            leaves: false,
         };
         if let Some(index) = index {
             let current = self.pubsub.connections.as_slice()[index];
@@ -5166,9 +5186,9 @@ impl Owner {
     }
 
     /// The connection of `session` that a message may be sent to at once, if
-    /// any: its settings are installed, and whoever sends to it knows it
-    /// (`Connection::attached`). Without one the session is away: what the
-    /// store may keep for it is stored.
+    /// any: its settings are installed, whoever sends to it knows it
+    /// (`Connection::attached`), and its client still reads. Without one the
+    /// session is away: what the store may keep for it is stored.
     pub(super) fn settled_connection(&self, session: SessionId) -> Option<ConnectionGeneration> {
         self.connection_of(session).filter(|generation| {
             (self.pubsub.connection(*generation))
