@@ -12,10 +12,11 @@ fn queued(runtime: &Runtime<'_>) -> bool {
         .any(|input| matches!(input, Input::DiscoverWills))
 }
 
-/// A session that closes leaves a Will inventory read owed; the last read
-/// was 40 ms ago, so the wait ends 100 ms after it, not at the tick, and
-/// the read is queued at that instant, not a nanosecond before. Once read,
-/// nothing is owed and the coordinator rests.
+/// A session that ends without a Will leaves a read of the Will inventory
+/// owed, for a Will put off that may go now; the last read was 40 ms ago,
+/// so the wait ends 100 ms after it, not at the tick, and the read is queued
+/// at that instant, not a nanosecond before. Once read, nothing is owed and
+/// the coordinator rests.
 #[test]
 fn an_owed_will_discovery_ends_the_wait_at_its_throttle() {
     with_runtime(128, |runtime, _| {
@@ -25,12 +26,7 @@ fn an_owed_will_discovery_ends_the_wait_at_its_throttle() {
         let (generation, mut client) = peer(runtime);
         let connect = codec::Connect {
             keep_alive: 0,
-            will: Some(mqttiumd_contract::will::WillSpec {
-                retain: false,
-                qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
-                topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
-                payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
-            }),
+            expiry: SessionExpiry::OnDisconnect,
             ..connect_packet(b"discovery-owed")
         };
         runtime.connect(generation, connect).unwrap();

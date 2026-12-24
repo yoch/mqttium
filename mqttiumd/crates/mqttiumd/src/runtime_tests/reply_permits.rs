@@ -522,17 +522,16 @@ pub(super) fn will_decided(runtime: &Runtime<'_>) -> bool {
     !status.reading && !status.admission_pending && status.deferred.is_none()
 }
 
-/// The Persist major: Will and session Persists share the sixteen Persist
-/// permits, and a refused Will Persist must not fence the answers that
-/// return them. In an effect box of sixteen places, the page of a Will read
-/// while no lifecycle was in flight is taken up after sixteen distinct
+/// A Will that waits for the opens in flight must not fence the answers
+/// that end them. In an effect box of sixteen places, the page of a Will
+/// read while no lifecycle was in flight is taken up after sixteen distinct
 /// opens whose answers are refused (`REFUSED`): they hold every Persist
 /// permit. A connection whose output queue is full then fills the box with
 /// PINGRESPs until its next PINGREQ is refused for an effect slot. The
 /// refusals of the answers end: each needs places for its session change,
 /// which only the PINGRESPs hold. Then only the wire capacity is released:
 /// every open must be answered by its CONNACK and the Will decided.
-fn a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(mode: Mode) {
+fn a_will_that_waits_does_not_fence_the_answers_it_waits_for(mode: Mode) {
     with_mode(mode, |runtime| {
         let renewed = runtime.owner.renew_box(
             &mut runtime._authority,
@@ -584,12 +583,13 @@ fn a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(mode
         io.hold_output(true);
         while io.try_send_outgoing(unreported()).is_ok() {}
         let mut pings = 0;
-        while runtime.deferred_inputs.is_empty() && pings < 64 {
+        // The Will's page waits in the line; a PINGREQ then waits behind it.
+        while runtime.deferred_inputs.len() < 2 && pings < 64 {
             runtime.packet(wire, 0xc0, Vec::new()).unwrap();
             round(runtime, Instant::now());
             pings += 1;
         }
-        let filled = !runtime.deferred_inputs.is_empty();
+        let filled = runtime.deferred_inputs.len() == 2;
         REFUSED.with(|r| r.set(false));
         runtime.force_result_slots = None;
         for _ in 0..16 {
@@ -643,11 +643,11 @@ fn a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(mode
 }
 
 #[test]
-fn direct_a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit() {
-    a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(Mode::Direct);
+fn direct_a_will_that_waits_does_not_fence_the_answers_it_waits_for() {
+    a_will_that_waits_does_not_fence_the_answers_it_waits_for(Mode::Direct);
 }
 
 #[test]
-fn threaded_a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit() {
-    a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(Mode::Threaded);
+fn threaded_a_will_that_waits_does_not_fence_the_answers_it_waits_for() {
+    a_will_that_waits_does_not_fence_the_answers_it_waits_for(Mode::Threaded);
 }

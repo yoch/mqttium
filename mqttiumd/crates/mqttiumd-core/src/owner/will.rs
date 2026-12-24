@@ -73,6 +73,9 @@ pub(super) struct State {
     /// deadline), cleared when such a read begins. With no cursor either,
     /// nothing is read: an idle owner reads no inventory.
     pub(super) rescan: bool,
+    /// A Will became Pending since the last read from the inventory's
+    /// start: the read owed finds one (`Owner::will_read_at_once`).
+    pub(super) due: bool,
     /// The one deadline at which the deferred Wills are read again: after
     /// a fence (record 0071) or a decided refusal, one resolution delay
     /// later, never at once.
@@ -107,6 +110,7 @@ impl State {
             flight: None,
             deferred: None,
             rescan: true,
+            due: false,
             retry: None,
             fanout: false,
             receipts: false,
@@ -227,23 +231,28 @@ impl Owner {
     }
     /// Whether a read of the Will inventory is owed and the owner would
     /// start it now (`plan_will_discover`): no read and no admission of a
-    /// Will in flight, no session lifecycle operation and no subscription
-    /// change pending. A request for one meanwhile changes nothing.
+    /// Will in flight, and no subscription change pending. The session
+    /// lifecycle operations neither hold it nor wait for it. A request for
+    /// one meanwhile changes nothing.
     #[must_use]
     pub fn will_discovery_startable(&self) -> bool {
         !self.wills.gated
             && self.wills.owed()
             && self.wills.read.is_none()
             && self.wills.flight.is_none()
-            && self.lifecycle.is_empty()
             && !self.pubsub.control_pending()
     }
-    /// Whether the read owed goes on with the pass under way: it finds none
-    /// of the Wills already put off, and nothing is gained by waiting. (A
-    /// Will that waits for a retained message is read again from its place.)
+    /// Whether nothing is gained by waiting before the read owed: a Will
+    /// came due since the last pass over them began, or the pass under way
+    /// goes on. Otherwise it may find only Wills already put off. A Will
+    /// that waits for a retained message is read again from its place, once
+    /// that message is done.
     #[must_use]
-    pub fn will_pass_goes_on(&self) -> bool {
-        self.wills.after.is_some() && !self.wills.held
+    pub fn will_read_at_once(&self) -> bool {
+        if self.wills.held {
+            return self.pubsub.retained.is_none();
+        }
+        self.wills.due || self.wills.after.is_some()
     }
     /// Holds (`true`) or releases the planning of Will publications while
     /// a policy reload is under way: a Will is judged under the policy in
@@ -263,12 +272,6 @@ impl Owner {
     #[must_use]
     pub fn retained_will_first(&self) -> bool {
         self.wills.held || self.wills.flight.as_ref().is_some_and(|will| will.retain)
-    }
-    /// Whether the command a retained Will waited for is done: its turn has
-    /// come, and it is read again now.
-    #[must_use]
-    pub fn retained_will_read_due(&self) -> bool {
-        self.wills.held && self.pubsub.retained.is_none()
     }
     /// Whether a subscription change waits for a Will: one planned and not
     /// decided. The command of a Will names the routes, and the two reach
@@ -354,13 +357,7 @@ impl Owner {
         self.wills.stored
     }
     pub(super) fn plan_will_discover(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
-        if self.wills.gated
-            || self.wills.read.is_some()
-            || self.wills.flight.is_some()
-            || !self.wills.owed()
-            || !self.lifecycle.is_empty()
-            || self.pubsub.control_pending()
-        {
+        if !self.will_discovery_startable() {
             return Ok(super::Change::Nothing);
         }
         // The page's room is admitted before the read exists (`ReplyRoom`).
@@ -759,6 +756,7 @@ impl Owner {
             Change::Scan(read) => {
                 if read.after.is_none() {
                     self.wills.rescan = false;
+                    self.wills.due = false;
                     self.wills.fanout = false;
                     self.wills.receipts = false;
                     self.wills.stored = false;

@@ -139,7 +139,9 @@ impl Runtime<'_> {
             | DeadlineSource::SessionExpiry
             | DeadlineSource::Tick => None,
             DeadlineSource::Maintenance => self.last_maintenance_flush.checked_add(IDLE_TICK),
-            DeadlineSource::WillDiscovery if self.will_read_prompt() => Some(self.last_will_scan),
+            DeadlineSource::WillDiscovery if self.owner.will_read_at_once() => {
+                Some(self.last_will_scan)
+            }
             DeadlineSource::WillDiscovery => {
                 self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
             }
@@ -213,10 +215,7 @@ impl Runtime<'_> {
         {
             return None;
         }
-        // A CONNECT waiting for its Will has the read asked for at once
-        // after a lifecycle answer (`discover_work_at`), and a retained
-        // Will once the command it waited for is done.
-        if self.will_read_prompt() {
+        if self.owner.will_read_at_once() {
             return Some(self.last_will_scan);
         }
         self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
@@ -436,7 +435,7 @@ impl Runtime<'_> {
         {
             owed.push((
                 DeadlineSource::WillDiscovery,
-                if self.will_read_prompt() {
+                if self.owner.will_read_at_once() {
                     self.last_will_scan
                 } else {
                     self.last_will_scan + Duration::from_millis(100)

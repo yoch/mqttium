@@ -1,58 +1,75 @@
-//! An owed read of the Will inventory, with no CONNECT waiting for its
-//! Will, against a lifecycle kept live by overlapping opens of unrelated
-//! clients: each new open joins the live flights before the older one
-//! finishes, so the lifecycle is never empty. The read needs an empty
-//! lifecycle and nothing raises the drain barrier for it: this pins the
-//! limit as the owner has it today.
+//! A Will and the lifecycle operations of unrelated clients. Its read needs
+//! no route and starts beside them. Its command names the routes: it is
+//! planned once those that move them are answered, and no other joins them.
 
 use super::*;
+use crate::contract::packet::Qos;
+use crate::contract::will::{WillIntent, WillSpec, WillState};
 
-/// The steps given to the owed read: an open admitted beside the live one,
-/// the older one answered, the read asked for.
-const STEPS: u64 = 16;
-
-#[test]
-fn an_owed_will_read_waits_while_unrelated_opens_overlap() {
-    let mut owner = world(64);
-    assert!(owner.will_discovery_owed(), "no read owed at start-up");
-    // The first open, live.
-    let mut live = persist(&apply(&mut owner, open_input(1, &[1], EXPIRY)));
-    let mut live_session = 1;
-    let mut started = None;
-    for step in 2..=STEPS + 1 {
-        // An unrelated client's open joins the live flight.
-        let joined = admitted(&mut owner, open_input(step, &[step as u8], EXPIRY))
-            .expect("a disjoint open joins the live flight");
-        let next = persist(&joined);
-        // The older open is answered: the lifecycle still holds the new one.
-        assert!(matches!(
-            answer(&mut owner, live, committed(opened(live_session, EXPIRY, 0))),
-            StepOutcome::Applied { .. }
-        ));
-        live = next;
-        live_session = step;
-        // The runtime asks for the owed read.
-        let asked = owner.step_checked(Input::DiscoverWills, TURN);
-        let read = drain(&mut owner);
-        if matches!(asked, StepOutcome::Applied { .. })
-            && read
-                .iter()
-                .any(|(_, effect)| matches!(effect, Effect::LoadWills { .. }))
-        {
-            started = Some(step - 1);
-            break;
-        }
-        assert_eq!(owner.lifecycle_count(), 1);
+/// The Will of a client whose connection was lost, read from the inventory.
+fn page(owner: &mut Owner) -> Input {
+    let load = apply(owner, Input::DiscoverWills);
+    let [(effect, Effect::LoadWills { .. })] = load.as_slice() else {
+        panic!("no read of the inventory: {load:?}");
+    };
+    let due = WillIntent {
+        id: OperationId::new(
+            owner.incarnation,
+            owner.epoch,
+            owner.id,
+            OperationSeq::new(9),
+        ),
+        session: SessionId::new(99),
+        client_id: bytes(b"lost"),
+        owner: None,
+        spec: WillSpec {
+            retain: false,
+            qos: Qos::AtLeastOnce,
+            topic: bytes(b"atelier/presence/status"),
+            payload: bytes(b"offline"),
+        },
+        state: WillState::Pending,
+    };
+    Input::WillPage {
+        effect: *effect,
+        items: BoundedVec::from_slice(&[due], 1).expect("one"),
+        next: None,
     }
-    assert_eq!(
-        started, None,
-        "the owed Will read started beside live flights within {STEPS} overlapping opens"
+}
+
+/// Lifecycle operations overlap for ever, each admitted before the one ahead
+/// is answered. The read starts beside them, and the Will goes after those in
+/// flight when its page came: no other joins them meanwhile.
+#[test]
+fn an_owed_will_goes_while_unrelated_opens_overlap() {
+    let mut owner = world(64);
+    let opened_by = open_session(&mut owner, 1, EXPIRY);
+    let detached = detach_session(&mut owner, 1, opened_by);
+    let first = persist(&apply(&mut owner, open_input(2, &[2], EXPIRY)));
+    let page = page(&mut owner);
+    // The end of a session may move the routes.
+    let second = persist(&apply(&mut owner, expire_input(1, opened_by, detached)));
+    let _ = answer(&mut owner, first, committed(opened(2, EXPIRY, 0)));
+    drain(&mut owner);
+    let StepOutcome::NeedCapacity { input, need, .. } = owner.step_checked(page, TURN) else {
+        panic!("the Will was planned beside the end of a session");
+    };
+    assert_eq!(need.wake, WakeCondition::ResultDelivered);
+    // The adapter keeps the page as a packet that waits for the routes.
+    owner.set_lifecycle_barrier(true);
+    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_none());
+    let _ = answer(&mut owner, second, committed(closed(1, 1)));
+    let planned = apply(&mut owner, input);
+    assert!(
+        planned
+            .iter()
+            .any(|(_, effect)| matches!(effect, Effect::Persist { command }
+                if matches!(command.recipe.get(), Recipe::WillPublication(_)))),
+        "{planned:?}"
     );
-    // Once the lifecycle empties the read can start: only the live flights
-    // held it back.
-    assert!(matches!(
-        answer(&mut owner, live, committed(opened(live_session, EXPIRY, 0))),
-        StepOutcome::Applied { .. }
-    ));
-    assert!(owner.will_discovery_startable());
+    // Nor does one join them while a packet waits for that Will.
+    assert_eq!(owner.lifecycle_count(), 0);
+    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_none());
+    owner.set_lifecycle_barrier(false);
+    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_some());
 }

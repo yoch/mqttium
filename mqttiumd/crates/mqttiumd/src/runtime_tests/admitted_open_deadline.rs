@@ -3039,7 +3039,7 @@ fn tls_input_ended(
 /// still owed (the waiter pending, a retry scheduled): past the retry's
 /// instant the pump sends nothing again. Otherwise the barrier's answer,
 /// read past the budget, advances nothing.
-fn abandon_leaves_the_will_indexes(retry: bool) {
+fn abandon_leaves_the_will_waiters(retry: bool) {
     with_runtime(128, |runtime, directory| {
         let label = if retry { "will retry" } else { "will answer" };
         let client_id = b"input-end-barrier";
@@ -3065,7 +3065,7 @@ fn abandon_leaves_the_will_indexes(retry: bool) {
                 })
                 .unwrap();
             assert!(
-                runtime.will_pending_connects.contains(&successor),
+                awaits_its_will(runtime, successor),
                 "{label}: the waiter is not pending"
             );
         }
@@ -3074,9 +3074,7 @@ fn abandon_leaves_the_will_indexes(retry: bool) {
         let (at_hold, release) = runtime.peers[&successor].io.wire_pause().hold_finish();
         let pause = tls_input_ended(runtime, &clock, label, successor, &mut client);
         assert!(
-            !runtime.will_connects.contains_key(&successor)
-                && !runtime.will_pending_connects.contains(&successor)
-                && !runtime.will_connect_waits(),
+            !runtime.will_connects.contains_key(&successor),
             "{label}: the retiring connection still waits for its Will"
         );
         if retry {
@@ -3132,15 +3130,15 @@ fn abandon_leaves_the_will_indexes(retry: bool) {
 /// Model `MConnectBudget`, guards `mut-skip-will-answer` (and the earlier
 /// `answer-unguarded`): the barrier's answer of a retiring takeover.
 #[test]
-fn abandon_on_input_end_leaves_the_will_indexes_at_once() {
-    abandon_leaves_the_will_indexes(false);
+fn abandon_on_input_end_leaves_the_will_waiters_at_once() {
+    abandon_leaves_the_will_waiters(false);
 }
 
 /// Model `MConnectBudget`, guard `mut-skip-will-retry`: the due retry of
 /// a retiring takeover's barrier.
 #[test]
 fn abandon_on_input_end_drops_a_due_will_retry() {
-    abandon_leaves_the_will_indexes(true);
+    abandon_leaves_the_will_waiters(true);
 }
 
 /// The reload's held set (model guard `mut-skip-held`): a TLS takeover

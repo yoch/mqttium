@@ -342,7 +342,6 @@ fn a_will_put_off_holds_no_session_command_among_subscriptions_without_pause() {
             until(runtime, |r| !r.owner.will_status().reading);
             // The pace of the passes, for as long as the test.
             runtime.last_will_scan = crate::mono::now() + Duration::from_secs(3600);
-            runtime.lifecycle_answered_since_scan = false;
             let connect = connect_packet(b"newcomer");
             runtime.connect(*newcomer, connect).unwrap();
         },
