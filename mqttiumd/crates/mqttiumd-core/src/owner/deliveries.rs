@@ -296,9 +296,11 @@ pub(super) struct SessionDeliveries {
     pub(super) unsent: UnorderedIndexSet,
     pub(super) busy: u16,
     pub(super) queued: u16,
+    /// The newest connection that one of the rows held was sent on, how many
+    /// were, and how many on those before it.
     sent_gen: Option<ConnectionGeneration>,
     sent_count: u16,
-    sent_mixed: u16,
+    sent_before: u16,
     used_pi_mask: [u64; PI_BITMAP_WORDS],
     pi_collisions: u16,
     /// The greatest `order_rev` of a row held for the session. Never
@@ -324,7 +326,7 @@ impl Default for SessionDeliveries {
             queued: 0,
             sent_gen: None,
             sent_count: 0,
-            sent_mixed: 0,
+            sent_before: 0,
             used_pi_mask: [0; PI_BITMAP_WORDS],
             pi_collisions: 0,
             max_order_rev: NO_ORDER_REV,
@@ -341,7 +343,7 @@ impl SessionDeliveries {
         &self,
         generation: ConnectionGeneration,
     ) -> &UnorderedIndexSet {
-        if self.sent_mixed == 0 && (self.sent_count == 0 || self.sent_gen == Some(generation)) {
+        if self.sent_before == 0 && (self.sent_count == 0 || self.sent_gen == Some(generation)) {
             &self.unsent
         } else {
             &self.all
@@ -376,24 +378,26 @@ impl SessionDeliveries {
     }
 
     fn add_sent(&mut self, generation: ConnectionGeneration) {
+        if self.sent_gen < Some(generation) {
+            // Each of the others is sent again, or ends: none is left then.
+            self.sent_before = self.sent_before.saturating_add(self.sent_count);
+            (self.sent_gen, self.sent_count) = (Some(generation), 0);
+        }
         if self.sent_gen == Some(generation) {
             self.sent_count = self.sent_count.saturating_add(1);
-        } else if self.sent_count == 0 && self.sent_mixed == 0 {
-            self.sent_gen = Some(generation);
-            self.sent_count = 1;
         } else {
-            self.sent_mixed = self.sent_mixed.saturating_add(1);
+            self.sent_before = self.sent_before.saturating_add(1);
         }
     }
 
     fn sub_sent(&mut self, generation: ConnectionGeneration) {
-        if self.sent_gen == Some(generation) && self.sent_count > 0 {
-            self.sent_count -= 1;
-            if self.sent_count == 0 && self.sent_mixed == 0 {
-                self.sent_gen = None;
-            }
+        if self.sent_gen == Some(generation) {
+            self.sent_count = self.sent_count.saturating_sub(1);
         } else {
-            self.sent_mixed = self.sent_mixed.saturating_sub(1);
+            self.sent_before = self.sent_before.saturating_sub(1);
+        }
+        if self.sent_count == 0 && self.sent_before == 0 {
+            self.sent_gen = None;
         }
     }
 
@@ -403,21 +407,19 @@ impl SessionDeliveries {
         generation: ConnectionGeneration,
         deliveries: &BoundedSlab<Delivery>,
     ) -> usize {
-        if self.sent_mixed == 0 {
-            if self.sent_gen == Some(generation) {
-                usize::from(self.sent_count)
-            } else {
-                0
-            }
+        if self.sent_gen == Some(generation) {
+            usize::from(self.sent_count)
+        } else if self.sent_before == 0 {
+            0
         } else {
-            self.sent_on_mixed(generation, deliveries)
+            self.sent_on_former(generation, deliveries)
         }
     }
 
-    /// Sends on several generations at once: only across a takeover.
+    /// Sends on a connection that is not the newest: only across a takeover.
     #[cold]
     #[inline(never)]
-    fn sent_on_mixed(
+    fn sent_on_former(
         &self,
         generation: ConnectionGeneration,
         deliveries: &BoundedSlab<Delivery>,
@@ -2110,7 +2112,7 @@ mod tests {
                 && self.busy == 0
                 && self.queued == 0
                 && self.sent_count == 0
-                && self.sent_mixed == 0
+                && self.sent_before == 0
                 && self.used_pi_mask == [0u64; PI_BITMAP_WORDS]
                 && self.pi_collisions == 0
                 && self.loaded == 0
@@ -2133,6 +2135,11 @@ mod tests {
                 .into_iter()
                 .map(|g| (g, self.sent_on(g, deliveries)))
                 .collect();
+            for &(generation, count) in &sent {
+                assert_eq!(count, self.sent_on_former(generation, deliveries));
+            }
+            let newest = sent.last().map(|&(generation, _)| generation);
+            assert!(newest.is_none() || newest <= self.sent_gen, "{self:?}");
             (
                 all,
                 inline_pending,
@@ -2282,6 +2289,46 @@ mod tests {
         let kept = deliveries.index_snapshot();
         deliveries.rebuild_indices();
         assert_eq!(kept, deliveries.index_snapshot());
+    }
+
+    /// Once a session that came back was sent again all that its last
+    /// connection had in flight, only what is not sent yet is looked at, though
+    /// more is sent without a pause.
+    #[test]
+    fn a_session_that_was_sent_all_again_only_looks_at_what_is_not_sent() {
+        let sent_on = |sequence: u64, generation: u64| {
+            let effect = EffectId {
+                epoch: RunEpoch::new(1),
+                owner: LogicalOwnerId::new(0),
+                sequence: EffectSeq::new(sequence),
+            };
+            let key = ConnectionKey {
+                session: TARGET,
+                generation: ConnectionGeneration::new(generation),
+            };
+            Some((effect, key))
+        };
+        let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap(), 8).unwrap();
+        for index in 0..4 {
+            let packet_id = 1 + u16::try_from(index).unwrap();
+            deliveries.push(claimed(index, packet_id)).unwrap();
+        }
+        let slots: Vec<usize> = deliveries.rows.iter().map(|(slot, _)| slot).collect();
+        let looked_at = |deliveries: &Deliveries| {
+            let kept = deliveries.index_snapshot();
+            assert!(!kept.is_empty());
+            let sd = deliveries.session(TARGET).unwrap();
+            sd.waiting_candidates(ConnectionGeneration::new(4)).len()
+        };
+        deliveries.mutate(slots[0], |row| row.frame = sent_on(1, 3));
+        deliveries.mutate(slots[1], |row| row.frame = sent_on(2, 3));
+        assert_eq!(looked_at(&deliveries), 4, "two are to be sent again");
+        deliveries.mutate(slots[0], |row| row.frame = sent_on(3, 4));
+        assert_eq!(looked_at(&deliveries), 4, "one is");
+        deliveries.mutate(slots[1], |row| row.frame = sent_on(4, 4));
+        assert_eq!(looked_at(&deliveries), 2);
+        deliveries.mutate(slots[2], |row| row.frame = sent_on(5, 4));
+        assert_eq!(looked_at(&deliveries), 1);
     }
 
     /// An inline claim that has its place in the window is one row, not two:
