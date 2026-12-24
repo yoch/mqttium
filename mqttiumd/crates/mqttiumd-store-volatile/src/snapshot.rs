@@ -80,8 +80,8 @@ impl VolatileHandle {
         let run = run.into();
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if exists {
-            let (state, stored) = StoredState::read(path, policy.as_ref())?;
-            let mut store = VolatileStore::reopen(state);
+            let (mut store, stored) =
+                StoredState::read(path, policy.as_ref(), |rows| VolatileStore::of_rows(rows))?;
             store.adopt(&run)?;
             let lease = stored.into_lease()?;
             Ok(Self {
@@ -113,8 +113,7 @@ impl VolatileHandle {
         let (Some(path), Some(lease)) = (&self.path, &self.lease) else {
             return Err(OpenError::Read(ReadError::Unavailable));
         };
-        let state = self.store.share_state();
-        state.check().map_err(OpenError::Read)?;
+        let state = self.store.rows().map_err(OpenError::Read)?;
         save_state_atomic(path, &state, self.policy.as_ref(), lease)
     }
 

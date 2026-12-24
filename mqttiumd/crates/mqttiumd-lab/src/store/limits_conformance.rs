@@ -74,7 +74,8 @@ fn filled<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) -> Worl
 }
 
 /// The same with retained messages and a Will, so large that each share of
-/// the budget is in turn the one that a budget is too small for.
+/// the budget is in turn the one that a budget is too small for, and a session
+/// with several filters.
 fn of_every_share<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) -> World<S> {
     let mut w = filled(make);
     for (sequence, topic) in [(4, b"kept/a"), (5, b"kept/b")] {
@@ -87,6 +88,15 @@ fn of_every_share<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S)
     };
     let open = open_command(w.epoch, 6, b"p1-will", None, None, true, Some(will));
     assert!(w.store.apply(&open).committed_now());
+    // One session has more filters than any filter has subscribers.
+    for filter in [b"more/a", b"more/b"] {
+        let route = AdminCommand::AddRoute {
+            topic: filter.to_vec(),
+            session: w.b,
+            qos: Qos::AtLeastOnce,
+        };
+        w.store.admin(route).expect("the filter is added");
+    }
     w
 }
 

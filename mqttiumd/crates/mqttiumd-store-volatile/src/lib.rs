@@ -72,6 +72,7 @@ use mqttiumd_store_api::{
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
+use mqttiumd_store_sqlite::StateRows;
 pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolicy};
 pub use snapshot::VolatileHandle;
 
@@ -841,113 +842,50 @@ impl VolatileStore {
     /// A store of what `state` holds (such as a SQLite snapshot).
     #[must_use]
     pub fn reopen(state: DurableState) -> Self {
+        Self::of_rows(&state).expect("a state in memory gives every row")
+    }
+
+    /// A store of the rows of `state`, which it takes one at a time: they are
+    /// never in memory twice.
+    pub fn of_rows(state: &impl StateRows) -> Result<Self, OpenError> {
+        let meta = state.meta();
         let mut active_sessions = 0usize;
         let mut active_by_client = BTreeMap::new();
         let mut dup_active_client = false;
-        let rows = max_rows(state.limits);
-        let mut sessions = SessionTable::new(state.limits.max_sessions);
-        for (id, row) in state.sessions {
-            let active = row.state == SessionState::Active;
+        let rows = max_rows(meta.limits);
+        let mut sessions = SessionTable::new(meta.limits.max_sessions);
+        state.sessions(|id, row| {
             sessions.insert_record(id, row);
-            if active {
+            if row.state == SessionState::Active {
                 active_sessions += 1;
                 let cid = sessions.get(&id).expect("just inserted").client_id.clone();
                 if active_by_client.insert(cid, id).is_some() {
                     dup_active_client = true;
                 }
             }
-        }
+            Ok(())
+        })?;
         let mut total_routes = 0usize;
+        let mut routes: OrderedMap<Vec<u8>, RouteTargets> = OrderedMap::default();
         let mut routes_by_session: BTreeMap<SessionId, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for (topic, targets) in &state.routes {
-            total_routes = total_routes.saturating_add(targets.len());
-            for t in targets {
-                routes_by_session
-                    .entry(t.session)
-                    .or_default()
-                    .insert(topic.clone());
+        state.routes(|topic, _, target| {
+            total_routes = total_routes.saturating_add(1);
+            if let Some(targets) = routes.get_mut(topic) {
+                targets.push(*target);
+            } else {
+                routes.insert(topic.to_vec(), RouteTargets::from_iter([*target]));
             }
-        }
-        let mut publications = ScopedSharedMap::new();
-        let mut publication_order = PublicationOrder::default();
-        let mut publications_by_payload: ScopedSeqMap<PayloadId, u32> =
-            ScopedSeqMap::with_limit(rows);
-        let mut expiring_publications = 0usize;
-        for (id, row) in state.publications {
-            let topic = SharedBytes::copy_from(&row.topic, row.topic.len())
-                .expect("in-memory topic fits its own length");
-            *publications_by_payload.get_or_insert_default(row.payload) += 1;
-            if row.expiry.is_some() {
-                expiring_publications += 1;
-            }
-            publication_order.insert(id);
-            publications.insert(
-                id,
-                VPublication {
-                    expiry: row.expiry.map(Box::new),
-                    properties: row.properties,
-                    retained_version: row.retained_version,
-                    operation: row.operation,
-                    source: row.source,
-                    topic,
-                    qos: row.qos,
-                    retain: row.retain,
-                    payload: row.payload,
-                },
-            );
-        }
-        let mut payloads = ScopedSharedMap::new();
-        for (id, row) in state.payloads {
-            payloads.insert(
-                id,
-                VPayload {
-                    bytes: row.bytes,
-                    references: row.references,
-                },
-            );
-        }
-        let mut obligations = ScopedSharedMap::new();
-        let mut obligations_by_target: SegmentedMap<SessionId, SessionObligations> =
-            SegmentedMap::with_limit(state.limits.max_sessions);
-        let mut obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet> =
-            ScopedSeqMap::with_limit(rows);
-        for (delivery, row) in state.obligations {
-            obligations_by_target
-                .get_or_insert_default(row.target)
-                .insert(row.place(delivery));
-            publication_order.insert(delivery.publication);
-            obligations_by_pub
-                .get_or_insert_default(delivery.publication)
-                .insert(u64::from(delivery.index));
-            obligations.insert(delivery, row);
-        }
-        let mut inbound_by_pub: ScopedSeqMap<PublicationId, u32> = ScopedSeqMap::with_limit(rows);
-        for row in state.inbound.values() {
-            *inbound_by_pub.get_or_insert_default(row.publication) += 1;
-        }
-        let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
-        let mut outbound = ScopedSharedMap::new();
-        for (delivery, row) in state.outbound {
-            outbound_by_target_pi.insert((row.target, row.packet_id));
-            outbound.insert(delivery, row);
-        }
-        let mut retained = RetainedTrie::default();
-        for (topic, row) in state.retained {
-            let of = publications.get(&row.publication);
-            match of.map(|of: &VPublication| &of.topic) {
-                Some(shared) if shared.as_slice() == topic => {
-                    retained.insert_shared(shared.clone(), row);
-                }
-                _ => {
-                    retained.insert(&topic, row);
-                }
-            }
-        }
+            routes_by_session
+                .entry(target.session)
+                .or_default()
+                .insert(topic.to_vec());
+            Ok(())
+        })?;
         let mut witnesses: BTreeMap<ReceiptOrigin, OriginWitness> = BTreeMap::new();
         let mut open_receipts = OpenReceipts::default();
         let mut all_receipts_valid = true;
         let mut operations = OriginOpTable::new();
-        for (op, record) in state.operations {
+        state.operations(|op, record| {
             // Counted only: a stop is heard at the step that follows.
             let _ = mqttiumd_store_api::progress::advance();
             if witness::is_open_will_recipe(&record.recipe) {
@@ -972,44 +910,141 @@ impl VolatileStore {
             operations.insert(
                 op,
                 VOperation {
-                    recipe: VRecipe::Raw(std::sync::Arc::from(record.recipe)),
+                    recipe: VRecipe::Raw(std::sync::Arc::from(record.recipe.as_slice())),
                     decision: record.decision,
                     cached_bounds,
                     canonical_len,
                 },
             );
-        }
-        let hot_frontier = state
-            .receipt_frontiers
-            .iter()
-            .next_back()
-            .map(|(o, c)| (*o, *c));
+            Ok(())
+        })?;
+        let mut fences = OrderedMap::default();
+        state.fences(|id| {
+            fences.insert(id, ());
+            Ok(())
+        })?;
+        let mut publications = ScopedSharedMap::new();
+        let mut publication_order = PublicationOrder::default();
+        let mut publications_by_payload: ScopedSeqMap<PayloadId, u32> =
+            ScopedSeqMap::with_limit(rows);
+        let mut expiring_publications = 0usize;
+        state.publications(|id, row| {
+            let topic = SharedBytes::copy_from(&row.topic, row.topic.len())
+                .expect("in-memory topic fits its own length");
+            *publications_by_payload.get_or_insert_default(row.payload) += 1;
+            if row.expiry.is_some() {
+                expiring_publications += 1;
+            }
+            publication_order.insert(id);
+            publications.insert(
+                id,
+                VPublication {
+                    expiry: row.expiry.map(Box::new),
+                    properties: row.properties.clone(),
+                    retained_version: row.retained_version,
+                    operation: row.operation,
+                    source: row.source,
+                    topic,
+                    qos: row.qos,
+                    retain: row.retain,
+                    payload: row.payload,
+                },
+            );
+            Ok(())
+        })?;
+        let mut payloads = ScopedSharedMap::new();
+        state.payloads(|id, row| {
+            payloads.insert(
+                id,
+                VPayload {
+                    bytes: row.bytes.clone(),
+                    references: row.references,
+                },
+            );
+            Ok(())
+        })?;
+        let mut obligations = ScopedSharedMap::new();
+        let mut obligations_by_target: SegmentedMap<SessionId, SessionObligations> =
+            SegmentedMap::with_limit(meta.limits.max_sessions);
+        let mut obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet> =
+            ScopedSeqMap::with_limit(rows);
+        state.obligations(|delivery, row| {
+            obligations_by_target
+                .get_or_insert_default(row.target)
+                .insert(row.place(delivery));
+            publication_order.insert(delivery.publication);
+            obligations_by_pub
+                .get_or_insert_default(delivery.publication)
+                .insert(u64::from(delivery.index));
+            obligations.insert(delivery, *row);
+            Ok(())
+        })?;
+        let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
+        let mut outbound = ScopedSharedMap::new();
+        state.outbound(|delivery, row| {
+            outbound_by_target_pi.insert((row.target, row.packet_id));
+            outbound.insert(delivery, *row);
+            Ok(())
+        })?;
+        let mut inbound = OrderedMap::default();
+        let mut inbound_by_pub: ScopedSeqMap<PublicationId, u32> = ScopedSeqMap::with_limit(rows);
+        state.inbound(|session, packet, row| {
+            *inbound_by_pub.get_or_insert_default(row.publication) += 1;
+            inbound.insert((session, packet), *row);
+            Ok(())
+        })?;
+        let mut streams = Streams::default();
+        state.replay_streams(|session, filter, row| {
+            let filter = SharedBytes::copy_from(filter, filter.len()).expect("its own length");
+            streams.insert(session, filter, row.clone());
+            Ok(())
+        })?;
+        let mut receipt_frontiers = BTreeMap::new();
+        state.receipt_frontiers(|closure| {
+            receipt_frontiers.insert(closure.origin, *closure);
+            Ok(())
+        })?;
+        let mut retained = RetainedTrie::default();
+        state.retained(|topic, row| {
+            let of = publications.get(&row.publication);
+            match of.map(|of: &VPublication| &of.topic) {
+                Some(shared) if shared.as_slice() == topic => {
+                    retained.insert_shared(shared.clone(), row.clone());
+                }
+                _ => {
+                    retained.insert(topic, row.clone());
+                }
+            }
+            Ok(())
+        })?;
+        let mut wills = Wills::default();
+        state.wills(|_, intent| {
+            wills.insert(intent.clone());
+            Ok(())
+        })?;
+        let hot_frontier = receipt_frontiers.iter().next_back().map(|(o, c)| (*o, *c));
         let mut store = Self {
-            ledger: state.ledger,
-            collected_through: state.collected_through,
-            revision: state.revision,
-            limits: state.limits,
-            accounts: state.accounts,
-            next_session: state.next_session,
-            session_clock: state.session_clock,
-            route_revision: state.route_revision,
+            ledger: meta.ledger,
+            collected_through: meta.collected_through,
+            revision: meta.revision,
+            limits: meta.limits,
+            accounts: meta.accounts,
+            next_session: meta.next_session,
+            session_clock: meta.session_clock,
+            route_revision: meta.route_revision,
             sessions,
-            routes: state
-                .routes
-                .into_iter()
-                .map(|(topic, targets)| (topic, targets.into_iter().collect()))
-                .collect(),
+            routes,
             operations,
-            fences: state.fences.into_iter().map(|id| (id, ())).collect(),
-            receipt_frontiers: state.receipt_frontiers,
+            fences,
+            receipt_frontiers,
             hot_frontier,
             retained,
-            streams: Streams::new(state.replay_streams),
-            wills: Wills::new(state.wills),
+            streams,
+            wills,
             publications,
             payloads,
             obligations,
-            inbound: state.inbound.into_iter().collect(),
+            inbound,
             outbound,
             inline_live: ScopedSharedMap::new(),
             active_sessions,
@@ -1046,7 +1081,7 @@ impl VolatileStore {
         {
             store.validated = true;
         }
-        store
+        Ok(store)
     }
 
     /// Sets whether the medium accepts writes.

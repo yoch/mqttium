@@ -28,7 +28,7 @@ use mqttiumd_store_api::{
     RecoveryRefused, Resolved, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
     WorkPage, will_content,
 };
-use mqttiumd_store_sqlite::{StoredState, acquire_writer_lock, save_state_atomic};
+use mqttiumd_store_sqlite::{SqliteStore, StoredState, acquire_writer_lock, save_state_atomic};
 
 use super::*;
 use crate::tables::{VRecipe, VSession};
@@ -468,22 +468,32 @@ impl Furnished {
     }
 }
 
-/// Whether the image of `view`, written at `path` without its check, opens:
-/// its file is read, then every page of its recovery.
-fn opens(view: &StateView, path: &Path) -> bool {
+/// What the opening of the image of `view`, written at `path` without its
+/// check, answers: its file is read, then every page of its recovery. `None`
+/// if the tables of the file refuse a row: there is no image to open.
+fn opens(view: &StateView, path: &Path) -> Option<Result<(), ReadError>> {
     let lease = acquire_writer_lock(path).unwrap();
     let written = save_state_atomic(path, view, None, &lease);
     drop(lease);
-    let Ok((state, _)) = written.and_then(|()| StoredState::read(path, None)) else {
-        return false;
-    };
-    let store = VolatileStore::reopen(state);
+    written.is_ok().then(|| opening(view, path))
+}
+
+fn opening(view: &StateView, path: &Path) -> Result<(), ReadError> {
+    let read = StoredState::read(path, None, |rows| VolatileStore::of_rows(rows))
+        .map(|(store, _)| store)
+        .map_err(|error| error.read_error());
+    // A start of the durable store keeps none of these rows, and refuses the same.
+    let durable =
+        SqliteStore::open_under(path, view.meta().limits, None).map_err(|error| error.read_error());
+    assert_eq!(durable.err(), read.as_ref().err().copied(), "{path:?}");
+    let store = read?;
     let mut cursor = None;
     loop {
         match store.recover_with_budget(cursor, 16, ReadBudget::PAGE) {
-            Ok(page) if page.next.is_none() => return true,
+            Ok(page) if page.next.is_none() => return Ok(()),
             Ok(page) => cursor = page.next,
-            Err(_) => return false,
+            Err(RecoveryRefused::Read(error)) => return Err(error),
+            Err(refused) => panic!("{refused:?}"),
         }
     }
 }
@@ -755,7 +765,8 @@ fn a_state_is_refused_where_the_opening_of_its_image_would_be() {
         let view = furnished.store.share_state();
         let opened = opens(&view, &dir.join(format!("{files}.db")));
         let checked = view.check();
-        if (checked.is_ok(), opened) != (accepted, accepted) {
+        let agree = opened.map_or(checked.is_err(), |opened| opened == checked);
+        if !agree || checked.is_ok() != accepted {
             wrong.push((what, checked, opened));
         }
     };

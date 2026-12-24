@@ -36,15 +36,6 @@ pub(crate) struct Streams {
 }
 
 impl Streams {
-    pub(crate) fn new(rows: BTreeMap<(SessionId, Vec<u8>), ReplayStreamRecord>) -> Self {
-        let mut streams = Self::default();
-        for ((session, filter), row) in rows {
-            let filter = SharedBytes::copy_from(&filter, filter.len()).expect("its own length");
-            streams.insert(session, filter, row);
-        }
-        streams
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }

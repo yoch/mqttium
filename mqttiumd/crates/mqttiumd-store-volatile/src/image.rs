@@ -77,6 +77,14 @@ impl VolatileStore {
             inline_live: self.inline_live.share(),
         }
     }
+
+    /// The state as it is now, to read without a copy, or why an opening of
+    /// its image would refuse it.
+    pub fn rows(&mut self) -> Result<impl StateRows, ReadError> {
+        let view = self.share_state();
+        view.check()?;
+        Ok(view)
+    }
 }
 
 /// A row of a general table, or the inline row that stands for it.

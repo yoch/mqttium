@@ -710,7 +710,7 @@ impl RunLimits {
             wills: compared(now.wills, last.wills),
             ..now
         };
-        let over = held.over_budget(&budget).next();
+        let over = held.accounts.over_budget(&budget).next();
         over.map_or(Ok(()), Err)
     }
 }
@@ -752,31 +752,6 @@ impl Held {
             route_targets: state.routes.values().map(Vec::len).max().unwrap_or(0) as u64,
             accounts: state.accounts,
         }
-    }
-
-    /// What this is over of `budget` and its shares. The share of the messages
-    /// is not compared: those of Wills may stand above it.
-    pub fn over_budget(&self, budget: &Budget) -> impl Iterator<Item = OverLimit> {
-        [
-            (
-                "stored_bytes",
-                self.accounts.stored_bytes(budget),
-                budget.stored,
-            ),
-            (
-                "retained_bytes",
-                self.accounts.retained_share(budget),
-                budget.retained,
-            ),
-            ("will_bytes", self.accounts.will_share(budget), budget.wills),
-        ]
-        .into_iter()
-        .filter(|(_, held, allowed)| held > allowed)
-        .map(|(limit, held, allowed)| OverLimit {
-            limit,
-            held,
-            allowed,
-        })
     }
 }
 
@@ -1119,6 +1094,27 @@ impl Accounts {
             retained_bytes: self.retained_bytes.checked_sub(less.retained_bytes)?,
             exchange_slots: self.exchange_slots.checked_sub(less.exchange_slots)?,
             receipt_slots: self.receipt_slots.checked_sub(less.receipt_slots)?,
+        })
+    }
+
+    /// What this is over of `budget` and its shares. The share of the messages
+    /// is not compared: those of Wills may stand above it.
+    pub fn over_budget(&self, budget: &Budget) -> impl Iterator<Item = OverLimit> {
+        [
+            ("stored_bytes", self.stored_bytes(budget), budget.stored),
+            (
+                "retained_bytes",
+                self.retained_share(budget),
+                budget.retained,
+            ),
+            ("will_bytes", self.will_share(budget), budget.wills),
+        ]
+        .into_iter()
+        .filter(|(_, held, allowed)| held > allowed)
+        .map(|(limit, held, allowed)| OverLimit {
+            limit,
+            held,
+            allowed,
         })
     }
 }
@@ -2389,7 +2385,12 @@ mod tests {
                 allowed,
             });
             let over: Vec<_> = over.collect();
-            assert_eq!(held.over_budget(&limits.budget).collect::<Vec<_>>(), over);
+            assert_eq!(
+                held.accounts
+                    .over_budget(&limits.budget)
+                    .collect::<Vec<_>>(),
+                over
+            );
             assert_eq!(run(limits, false).admit(&last, &held), Err(over[0]));
             assert_eq!(run(limits, true).admit(&last, &held), Ok(()));
             // The last run left the store over the same budget, which is then

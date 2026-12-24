@@ -90,8 +90,9 @@ fn open_under(path: &Path, run: impl Into<RunLimits>) -> Result<SqliteStore, Ove
     let dir = path.parent().expect("a directory");
     let before = every_file(dir);
     match SqliteStore::open_under(path, run, None) {
-        Ok((store, state)) => {
-            assert_eq!(store.snapshot_sizes().expect("the state"), state);
+        Ok((store, session_clock)) => {
+            let state = store.snapshot().expect("the state");
+            assert_eq!(state.session_clock, session_clock);
             Ok(store)
         }
         Err(OpenError::OverLimit(over)) => {

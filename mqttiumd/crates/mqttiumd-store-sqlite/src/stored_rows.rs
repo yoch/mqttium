@@ -1,0 +1,569 @@
+//! The rows of a stored state, given one at a time.
+//!
+//! A start builds the tables of a store in memory from them: a state read
+//! whole first would be in memory twice, and leave its memory in pieces
+//! between the payloads, which stay.
+
+use std::collections::BTreeMap;
+
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Row};
+
+use mqttiumd_contract::command::DeliveryCause;
+use mqttiumd_contract::ids::{
+    DeliveryId, InboundPacketId, OperationId, OutboundPacketId, PayloadId, PublicationId, Revision,
+    SessionId,
+};
+use mqttiumd_contract::packet::{Qos, SharedBytes};
+use mqttiumd_contract::properties::{MAX_CANONICAL_PROPERTY_BYTES, PublishProperties};
+use mqttiumd_contract::receipts::ReceiptClosure;
+use mqttiumd_contract::session::SessionExpiry;
+use mqttiumd_contract::will::WillIntent;
+use mqttiumd_store_api::{
+    DurableState, Held, InboundRecord, InventoryRows, ObligationPhase, ObligationRecord,
+    OperationRecord, OutboundRecord, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
+    ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES,
+    STORED_TOPIC_BYTES, SessionClockAnchor, SessionRecord,
+};
+
+use crate::{
+    Fault, Meta, OpenError, StateMeta, StateRows, Written, blob_exchange, blob_u64,
+    check_row_counts, code_cause, code_inbound_phase, code_obligation_phase, code_qos,
+    code_session_state, decision_of, message_expiry, pubsub, read_meta, reader, receipts, retained,
+    sessions, will,
+};
+
+/// What a read of the whole state takes of each payload.
+pub(crate) trait ReadPayload: Clone {
+    /// The rows, the identity and the references first.
+    const SELECT: &'static str;
+    /// The blobs of a row that a read checks, and the longest each may be.
+    const BLOBS: &'static [(usize, usize)];
+
+    fn read(row: &Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault>;
+}
+
+impl ReadPayload for PayloadRecord {
+    const SELECT: &'static str = "SELECT id, refs, bytes FROM payloads ORDER BY id";
+    const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8), (2, STORED_PAYLOAD_BYTES)];
+
+    fn read(row: &Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault> {
+        let most = budget.max_field_bytes;
+        let bytes = SharedBytes::tail_of(reader::copy_blob(row, 2, most)?, 0, most)
+            .map_err(|_| Fault::Read(ReadError::LimitExceeded))?;
+        Ok(Self { bytes, references })
+    }
+}
+
+/// SQLite finds the length of a value without its pages.
+impl ReadPayload for PayloadSize {
+    const SELECT: &'static str = "SELECT id, refs, length(bytes) FROM payloads ORDER BY id";
+    const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8)];
+
+    fn read(row: &Row<'_>, references: u64, _: ReadBudget) -> Result<Self, Fault> {
+        let length = u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)?;
+        if length > STORED_PAYLOAD_BYTES as u64 {
+            return Err(Fault::Read(ReadError::LimitExceeded));
+        }
+        Ok(Self { length, references })
+    }
+}
+
+/// The rows of a stored state, under the read transaction of its caller. Each
+/// is decoded, and held against the rows it depends on, before it is given.
+pub struct StoredRows<'c> {
+    conn: &'c Connection,
+    meta: Meta,
+    session_clock: Option<SessionClockAnchor>,
+    budget: ReadBudget,
+}
+
+impl std::fmt::Debug for StoredRows<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StoredRows").field(&self.meta()).finish()
+    }
+}
+
+impl<'c> StoredRows<'c> {
+    /// Counts and measures the rows of every table: one that is over a bound
+    /// is refused before any is given.
+    pub(crate) fn measured<P: ReadPayload>(
+        conn: &'c Connection,
+        budget: ReadBudget,
+    ) -> Result<Self, Fault> {
+        let meta = read_meta(conn)?;
+        check_row_counts(conn, &meta)?;
+        reader::snapshot::<P>(conn, &meta, budget)?;
+        message_expiry::validate(conn, InventoryRows::FORMAT.publications(), None)?;
+        Ok(Self {
+            conn,
+            session_clock: sessions::clock(conn)?,
+            meta,
+            budget,
+        })
+    }
+
+    /// Gives each row that `sql` finds to `take`.
+    fn each(&self, sql: &str, mut take: impl FnMut(&Row<'_>) -> Written) -> Written {
+        let mut statement = self.conn.prepare(sql).map_err(Fault::from)?;
+        let mut rows = statement.query([]).map_err(Fault::from)?;
+        while let Some(row) = rows.next().map_err(Fault::from)? {
+            take(row)?;
+        }
+        Ok(())
+    }
+
+    fn payloads_as<P: ReadPayload>(
+        &self,
+        mut write: impl FnMut(PayloadId, &P) -> Written,
+    ) -> Written {
+        self.each(P::SELECT, |row| {
+            let (id, record) = payload(row, self.budget)?;
+            write(id, &record)
+        })
+    }
+
+    /// Reads every row, without the bytes of the payloads, and keeps what the
+    /// limits of a run are compared with.
+    pub(crate) fn held(&self) -> Result<Held, OpenError> {
+        let mut subscriptions = BTreeMap::<SessionId, u64>::new();
+        let (mut sessions, mut route_targets) = (0, 0);
+        self.sessions(|_, _| {
+            sessions += 1;
+            Ok(())
+        })?;
+        self.routes(|_, at, target| {
+            *subscriptions.entry(target.session).or_default() += 1;
+            route_targets = route_targets.max(at as u64 + 1);
+            Ok(())
+        })?;
+        self.operations(|_, _| Ok(()))?;
+        self.fences(|_| Ok(()))?;
+        self.publications(|_, _| Ok(()))?;
+        self.payloads_as(|_, _: &PayloadSize| Ok(()))?;
+        self.obligations(|_, _| Ok(()))?;
+        self.outbound(|_, _| Ok(()))?;
+        self.inbound(|_, _, _| Ok(()))?;
+        self.replay_streams(|_, _, _| Ok(()))?;
+        self.receipt_frontiers(|_| Ok(()))?;
+        self.retained(|_, _| Ok(()))?;
+        self.wills(|_, _| Ok(()))?;
+        Ok(Held {
+            sessions,
+            subscriptions: subscriptions.values().sum(),
+            session_subscriptions: subscriptions.into_values().max().unwrap_or(0),
+            route_targets,
+            accounts: self.meta.accounts,
+        })
+    }
+
+    /// The whole state.
+    pub(crate) fn state<P: ReadPayload>(&self) -> Result<DurableState<P>, OpenError> {
+        let mut state = DurableState {
+            ledger: self.meta.ledger,
+            collected_through: self.meta.collected_through,
+            revision: self.meta.revision,
+            limits: self.meta.limits,
+            accounts: self.meta.accounts,
+            next_session: self.meta.next_session,
+            session_clock: self.session_clock,
+            route_revision: self.meta.route_revision,
+            sessions: BTreeMap::new(),
+            routes: BTreeMap::new(),
+            replay_streams: BTreeMap::new(),
+            operations: BTreeMap::new(),
+            fences: std::collections::BTreeSet::new(),
+            receipt_frontiers: BTreeMap::new(),
+            retained: BTreeMap::new(),
+            wills: BTreeMap::new(),
+            publications: BTreeMap::new(),
+            payloads: BTreeMap::new(),
+            obligations: BTreeMap::new(),
+            inbound: BTreeMap::new(),
+            outbound: BTreeMap::new(),
+        };
+        self.sessions(|id, row| {
+            state.sessions.insert(id, row.clone());
+            Ok(())
+        })?;
+        self.routes(|topic, _, target| {
+            match state.routes.get_mut(topic) {
+                Some(targets) => targets.push(*target),
+                None => drop(state.routes.insert(topic.to_vec(), vec![*target])),
+            }
+            Ok(())
+        })?;
+        self.operations(|id, row| {
+            state.operations.insert(id, row.clone());
+            Ok(())
+        })?;
+        self.fences(|id| {
+            state.fences.insert(id);
+            Ok(())
+        })?;
+        self.publications(|id, row| {
+            state.publications.insert(id, row.clone());
+            Ok(())
+        })?;
+        self.payloads_as(|id, row: &P| {
+            state.payloads.insert(id, row.clone());
+            Ok(())
+        })?;
+        self.obligations(|id, row| {
+            state.obligations.insert(id, *row);
+            Ok(())
+        })?;
+        self.outbound(|id, row| {
+            state.outbound.insert(id, *row);
+            Ok(())
+        })?;
+        self.inbound(|session, packet, row| {
+            state.inbound.insert((session, packet), *row);
+            Ok(())
+        })?;
+        self.replay_streams(|session, filter, row| {
+            (state.replay_streams).insert((session, filter.to_vec()), row.clone());
+            Ok(())
+        })?;
+        self.receipt_frontiers(|row| {
+            state.receipt_frontiers.insert(row.origin, *row);
+            Ok(())
+        })?;
+        self.retained(|topic, row| {
+            state.retained.insert(topic.to_vec(), row.clone());
+            Ok(())
+        })?;
+        self.wills(|id, row| {
+            state.wills.insert(id, row.clone());
+            Ok(())
+        })?;
+        Ok(state)
+    }
+}
+
+impl StateRows for StoredRows<'_> {
+    fn meta(&self) -> StateMeta {
+        StateMeta {
+            ledger: self.meta.ledger,
+            collected_through: self.meta.collected_through,
+            revision: self.meta.revision,
+            limits: self.meta.limits,
+            accounts: self.meta.accounts,
+            next_session: self.meta.next_session,
+            session_clock: self.session_clock,
+            route_revision: self.meta.route_revision,
+        }
+    }
+
+    fn sessions(&self, mut write: impl FnMut(SessionId, &SessionRecord) -> Written) -> Written {
+        let sql = "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, \
+                   deadline, owner FROM sessions ORDER BY id";
+        self.each(sql, |row| {
+            let (id, record) = session(row, &self.meta, self.budget)?;
+            if self.session_clock.is_none() && matches!(record.expiry, SessionExpiry::After(_)) {
+                return Err(Fault::Corrupt.into());
+            }
+            write(id, &record)
+        })
+    }
+
+    fn wills(&self, write: impl FnMut(OperationId, &WillIntent) -> Written) -> Written {
+        will::each(self.conn, &self.meta, self.budget, write)
+    }
+
+    fn routes(&self, mut write: impl FnMut(&[u8], usize, &RouteTarget) -> Written) -> Written {
+        let sql = "SELECT topic, session, qos, options FROM routes ORDER BY topic, position";
+        let (mut topic, mut at) = (Vec::<u8>::new(), 0);
+        self.each(sql, |row| {
+            let (filter, target) = route(row, self.budget)?;
+            if topic == filter {
+                at += 1;
+            } else {
+                topic.clear();
+                topic.extend_from_slice(filter);
+                at = 0;
+            }
+            write(filter, at, &target)
+        })
+    }
+
+    fn operations(
+        &self,
+        mut write: impl FnMut(OperationId, &OperationRecord) -> Written,
+    ) -> Written {
+        let sql = "SELECT id, recipe, decision, publication, exchange, reason, resource, facts \
+                   FROM operations ORDER BY id";
+        self.each(sql, |row| {
+            let (id, record) = operation(row, self.budget)?;
+            write(id, &record)
+        })
+    }
+
+    fn fences(&self, mut write: impl FnMut(OperationId) -> Written) -> Written {
+        self.each("SELECT id FROM fences ORDER BY id", |row| {
+            write(operation_id(row, 0)?)
+        })
+    }
+
+    fn receipt_frontiers(&self, write: impl FnMut(&ReceiptClosure) -> Written) -> Written {
+        let rows = receipts::all_frontiers(self.conn, &self.meta, self.budget)?;
+        rows.values().try_for_each(write)
+    }
+
+    fn publications(
+        &self,
+        mut write: impl FnMut(PublicationId, &PublicationRecord) -> Written,
+    ) -> Written {
+        let sql = "SELECT id, operation, source, topic, qos, retain, payload, retained_version, \
+                   expiry_from, expiry_interval, properties FROM publications ORDER BY id";
+        self.each(sql, |row| {
+            let (id, record) = publication(row, self.budget)?;
+            write(id, &record)
+        })
+    }
+
+    fn retained(&self, mut write: impl FnMut(&[u8], &RetainedRecord) -> Written) -> Written {
+        retained::each(self.conn, |topic, entry| write(topic, &entry.record()))
+    }
+
+    fn payloads(&self, write: impl FnMut(PayloadId, &PayloadRecord) -> Written) -> Written {
+        self.payloads_as(write)
+    }
+
+    fn obligations(
+        &self,
+        mut write: impl FnMut(DeliveryId, &ObligationRecord) -> Written,
+    ) -> Written {
+        let sql = "SELECT o.publication, o.idx, o.target, o.target_revision, o.qos, o.cause, \
+                   o.phase, o.retain, o.order_rev, p.retain, p.retained_version, c.idx \
+                   FROM obligations o LEFT JOIN publications p ON p.id = o.publication \
+                   LEFT JOIN outbound c ON c.publication = o.publication AND c.idx = o.idx \
+                   ORDER BY o.publication, o.idx";
+        self.each(sql, |row| {
+            let (id, record) = obligation(row)?;
+            write(id, &record)
+        })
+    }
+
+    fn replay_streams(
+        &self,
+        mut write: impl FnMut(SessionId, &[u8], &ReplayStreamRecord) -> Written,
+    ) -> Written {
+        let sql = "SELECT session, filter, cutoff_rev, after_topic FROM replay_streams \
+                   ORDER BY session, filter";
+        self.each(sql, |row| {
+            let (session, filter, record) = replay_stream(row)?;
+            write(session, filter, &record)
+        })
+    }
+
+    fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
+        // Its obligation is that of the copy it claims (`message_expiry::validate`).
+        let sql = "SELECT publication, idx, target, target_revision, packet_id, claim \
+                   FROM outbound ORDER BY publication, idx";
+        self.each(sql, |row| {
+            let (id, record) = outbound(row, &self.meta)?;
+            write(id, &record)
+        })
+    }
+
+    fn inbound(
+        &self,
+        mut write: impl FnMut(SessionId, InboundPacketId, &InboundRecord) -> Written,
+    ) -> Written {
+        let sql = "SELECT session, packet_id, exchange, publication, phase FROM inbound \
+                   ORDER BY session, packet_id";
+        self.each(sql, |row| {
+            let (session, packet, record) = inbound(row)?;
+            write(session, packet, &record)
+        })
+    }
+}
+
+fn session_id(row: &Row<'_>, index: usize) -> Result<SessionId, Fault> {
+    SessionId::from_be_slice(reader::borrow_blob(row, index, 8)?).map_err(|_| Fault::Corrupt)
+}
+
+fn operation_id(row: &Row<'_>, index: usize) -> Result<OperationId, Fault> {
+    OperationId::from_be_slice(reader::borrow_blob(row, index, 32)?).map_err(|_| Fault::Corrupt)
+}
+
+fn publication_id(row: &Row<'_>, index: usize) -> Result<PublicationId, Fault> {
+    PublicationId::from_be_slice(reader::borrow_blob(row, index, 32)?).map_err(|_| Fault::Corrupt)
+}
+
+fn optional_publication_id(row: &Row<'_>, index: usize) -> Result<Option<PublicationId>, Fault> {
+    match row.get_ref(index)? {
+        ValueRef::Null => Ok(None),
+        _ => publication_id(row, index).map(Some),
+    }
+}
+
+fn payload_id(row: &Row<'_>, index: usize) -> Result<PayloadId, Fault> {
+    PayloadId::from_be_slice(reader::borrow_blob(row, index, 32)?).map_err(|_| Fault::Corrupt)
+}
+
+fn number(row: &Row<'_>, index: usize) -> Result<u64, Fault> {
+    Ok(blob_u64(reader::borrow_blob(row, index, 8)?)?)
+}
+
+fn flag(row: &Row<'_>, index: usize) -> Result<bool, Fault> {
+    match row.get::<_, i64>(index)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Fault::Corrupt),
+    }
+}
+
+/// The copy that the first two columns name.
+fn delivery_id(row: &Row<'_>) -> Result<DeliveryId, Fault> {
+    Ok(DeliveryId {
+        publication: publication_id(row, 0)?,
+        index: u32::try_from(row.get::<_, i64>(1)?).map_err(|_| Fault::Corrupt)?,
+    })
+}
+
+fn session(
+    row: &Row<'_>,
+    meta: &Meta,
+    budget: ReadBudget,
+) -> Result<(SessionId, SessionRecord), Fault> {
+    let expiry = sessions::decode_expiry(row.get(4)?)?;
+    let opened_by = sessions::attachment(reader::optional_blob(row, 5, 32)?.as_deref(), meta)?;
+    let record = SessionRecord {
+        client_id: reader::copy_blob(row, 1, budget.max_field_bytes)?,
+        revision: Revision::new(number(row, 2)?),
+        state: code_session_state(row.get(3)?)?,
+        expiry,
+        opened_by,
+        detached: sessions::detachment(row, 6, 7, expiry, opened_by, meta)?,
+        owner: sessions::owner(row, 8)?,
+    };
+    Ok((session_id(row, 0)?, record))
+}
+
+fn route<'r>(row: &'r Row<'_>, budget: ReadBudget) -> Result<(&'r [u8], RouteTarget), Fault> {
+    let filter = reader::borrow_blob(row, 0, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
+    pubsub::route_filter(filter)?;
+    let target = RouteTarget {
+        session: session_id(row, 1)?,
+        qos: code_qos(row.get(2)?)?,
+        options: pubsub::route_options(row.get(3)?)?,
+    };
+    Ok((filter, target))
+}
+
+fn operation(row: &Row<'_>, budget: ReadBudget) -> Result<(OperationId, OperationRecord), Fault> {
+    let record = OperationRecord {
+        recipe: reader::copy_blob(row, 1, budget.max_field_bytes)?,
+        decision: decision_of(row, 2)?.decode()?,
+    };
+    Ok((operation_id(row, 0)?, record))
+}
+
+fn publication(
+    row: &Row<'_>,
+    budget: ReadBudget,
+) -> Result<(PublicationId, PublicationRecord), Fault> {
+    let most = MAX_CANONICAL_PROPERTY_BYTES.min(budget.max_field_bytes);
+    let properties = match reader::optional_blob(row, 10, most)? {
+        None => None,
+        Some(raw) => {
+            let parsed = PublishProperties::decode_canonical(&raw).map_err(|_| Fault::Corrupt)?;
+            if parsed.is_empty() {
+                return Err(Fault::Corrupt);
+            }
+            Some(std::sync::Arc::new(parsed))
+        }
+    };
+    let record = PublicationRecord {
+        expiry: message_expiry::decode(row, 8)?,
+        properties,
+        retained_version: optional_publication_id(row, 7)?,
+        operation: operation_id(row, 1)?,
+        source: session_id(row, 2)?,
+        topic: reader::topic_name(row, 3, budget.max_field_bytes)?.to_vec(),
+        qos: code_qos(row.get(4)?)?,
+        retain: flag(row, 5)?,
+        payload: payload_id(row, 6)?,
+    };
+    Ok((publication_id(row, 0)?, record))
+}
+
+fn payload<P: ReadPayload>(row: &Row<'_>, budget: ReadBudget) -> Result<(PayloadId, P), Fault> {
+    let id = payload_id(row, 0)?;
+    let references = number(row, 1)?;
+    Ok((id, P::read(row, references, budget)?))
+}
+
+/// A copy, held against its message, and against its claim when it waits for
+/// a PUBCOMP.
+fn obligation(row: &Row<'_>) -> Result<(DeliveryId, ObligationRecord), Fault> {
+    let id = delivery_id(row)?;
+    let record = ObligationRecord {
+        retain: flag(row, 7)?,
+        target: session_id(row, 2)?,
+        target_revision: Revision::new(number(row, 3)?),
+        qos: code_qos(row.get(4)?)?,
+        cause: code_cause(row.get(5)?)?,
+        phase: code_obligation_phase(row.get(6)?)?,
+        order_rev: Revision::new(number(row, 8)?),
+    };
+    let retained = flag(row, 9)?;
+    let version = optional_publication_id(row, 10)?;
+    let from_message = match record.cause {
+        DeliveryCause::RetainedReplay => {
+            record.retain && version.is_some_and(|version| version != id.publication)
+        }
+        DeliveryCause::LiveExact => version.is_none(),
+    };
+    let claimed = !matches!(row.get_ref(11)?, ValueRef::Null);
+    if (record.retain && !retained)
+        || !from_message
+        || (record.phase == ObligationPhase::AwaitPubcomp
+            && (record.qos != Qos::ExactlyOnce || !claimed))
+    {
+        return Err(Fault::Corrupt);
+    }
+    Ok((id, record))
+}
+
+fn outbound(row: &Row<'_>, meta: &Meta) -> Result<(DeliveryId, OutboundRecord), Fault> {
+    let id = delivery_id(row)?;
+    let record = OutboundRecord {
+        target: session_id(row, 2)?,
+        target_revision: Revision::new(number(row, 3)?),
+        packet_id: u16::try_from(row.get::<_, i64>(4)?)
+            .ok()
+            .and_then(OutboundPacketId::new)
+            .ok_or(Fault::Corrupt)?,
+        claim: operation_id(row, 5)?,
+    };
+    if record.claim.incarnation() != meta.ledger.incarnation() {
+        return Err(Fault::Corrupt);
+    }
+    Ok((id, record))
+}
+
+fn inbound(row: &Row<'_>) -> Result<(SessionId, InboundPacketId, InboundRecord), Fault> {
+    let packet = u16::try_from(row.get::<_, i64>(1)?)
+        .ok()
+        .and_then(InboundPacketId::new)
+        .ok_or(Fault::Corrupt)?;
+    let record = InboundRecord {
+        exchange: blob_exchange(reader::borrow_blob(row, 2, 16)?)?,
+        publication: publication_id(row, 3)?,
+        phase: code_inbound_phase(row.get(4)?)?,
+    };
+    Ok((session_id(row, 0)?, packet, record))
+}
+
+fn replay_stream<'r>(row: &'r Row<'_>) -> Result<(SessionId, &'r [u8], ReplayStreamRecord), Fault> {
+    let filter = reader::borrow_blob(row, 1, STORED_TOPIC_BYTES)?;
+    pubsub::route_filter(filter)?;
+    let record = ReplayStreamRecord {
+        cutoff_rev: Revision::new(number(row, 2)?),
+        after_topic: reader::optional_blob(row, 3, STORED_TOPIC_BYTES)?,
+    };
+    Ok((session_id(row, 0)?, filter, record))
+}

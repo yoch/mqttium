@@ -66,6 +66,7 @@ mod schema;
 mod security;
 mod sessions;
 mod snapshot;
+mod stored_rows;
 mod will;
 
 use std::cell::RefCell;
@@ -103,14 +104,12 @@ use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, Decision, Durability,
-    DurableState, DurableStore, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
-    MAX_CLIENT_ID_BYTES, MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts,
-    OperationRecord, OutboundRecord, OverLimit, PayloadRecord, PayloadSize, PublicationRecord,
-    ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    ReplayStreamRecord, Resolved, RetainedRecord, RouteTarget, RunLimits, STORED_PAYLOAD_BYTES,
-    STORED_TARGETS, STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionRecord,
-    SessionState, Settled, Shares, UnknownCause, WorkPage, client_bytes, exceeds,
-    publication_bytes, will_content,
+    DurableState, DurableStore, ExpiryCursor, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    MessageExpirySweep, ObligationPhase, OpenReceipts, OperationRecord, OverLimit, PayloadRecord,
+    PayloadSize, ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage,
+    RecoveryRefused, Resolved, RetainedRecord, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS,
+    STORED_TOPIC_BYTES, SessionClockAnchor, SessionClockReading, SessionState, Settled, Shares,
+    UnknownCause, WorkPage, client_bytes, exceeds, publication_bytes, will_content,
 };
 
 use mqttiumd_contract::receipts::{
@@ -357,6 +356,8 @@ pub use snapshot::{
     PreparedImage, StateMeta, StateRows, Written, prepare_state_image, prepare_state_image_in,
     remove_state_sidecars, save_state_atomic, sync_parent_dir,
 };
+use stored_rows::ReadPayload;
+pub use stored_rows::StoredRows;
 
 /// Whether this compiled store carries test-only transaction kill points.
 /// The bench checks this before writing a campaign, including when Cargo
@@ -520,6 +521,18 @@ impl From<rusqlite::Error> for OpenError {
 impl From<Corrupt> for OpenError {
     fn from(_: Corrupt) -> Self {
         Self::Corrupt
+    }
+}
+
+impl From<ReadError> for OpenError {
+    fn from(error: ReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl From<Fault> for OpenError {
+    fn from(fault: Fault) -> Self {
+        Self::Read(fault.read_error())
     }
 }
 
@@ -2951,25 +2964,26 @@ pub struct StoredState {
 }
 
 impl StoredState {
-    /// Checks the data set at `path` and reads its whole state.
-    pub fn read(
+    /// Checks the data set at `path` and gives its rows to `build`.
+    pub fn read<T>(
         path: &Path,
         policy: Option<&StoragePolicy>,
-    ) -> Result<(DurableState, Self), OpenError> {
-        Self::read_as(path, policy)
+        build: impl FnOnce(&StoredRows<'_>) -> Result<T, OpenError>,
+    ) -> Result<(T, Self), OpenError> {
+        Self::read_as::<PayloadRecord, T>(path, policy, build)
     }
 
-    fn read_as<P: ReadPayload>(
+    fn read_as<P: ReadPayload, T>(
         path: &Path,
         policy: Option<&StoragePolicy>,
-    ) -> Result<(DurableState<P>, Self), OpenError> {
+        build: impl FnOnce(&StoredRows<'_>) -> Result<T, OpenError>,
+    ) -> Result<(T, Self), OpenError> {
         let (stored, mut conn) = Self::checked(path, policy)?;
         count_steps(&mut conn, STATEMENT_STEPS)?;
         let read = conn.unchecked_transaction()?;
-        let state = read_snapshot(&read, ReadBudget::complete())
-            .map_err(|fault| OpenError::Read(fault.read_error()))?;
+        let built = build(&StoredRows::measured::<P>(&read, ReadBudget::complete())?)?;
         drop(read);
-        Ok((state, stored))
+        Ok((built, stored))
     }
 
     /// Checks the data set at `path`, whose state is not needed.
@@ -3281,20 +3295,24 @@ impl SqliteStore {
 
     /// Opens an existing data set under the limits of this run, which become
     /// its own if they admit what it holds, in the transaction that opens the
-    /// epoch of the run. Its whole state, without the bytes of its payloads,
-    /// is read for that before the file is opened for writing, and returned.
+    /// epoch of the run. Every row, without the bytes of its payloads, is read
+    /// for that before the file is opened for writing. The clock of its
+    /// sessions is returned with it.
     pub fn open_under(
         path: &Path,
         run: impl Into<RunLimits>,
         policy: Option<&StoragePolicy>,
-    ) -> Result<(Self, DurableState<PayloadSize>), OpenError> {
+    ) -> Result<(Self, Option<SessionClockAnchor>), OpenError> {
         let run = run.into();
-        let (state, stored) = StoredState::read_as(path, policy)?;
-        run.admit(&state.limits, &Held::of(&state))
+        let ((meta, held), stored) =
+            StoredState::read_as::<PayloadSize, _>(path, policy, |rows| {
+                Ok((rows.meta(), rows.held()?))
+            })?;
+        run.admit(&meta.limits, &held)
             .map_err(OpenError::OverLimit)?;
         let mut store = stored.open()?;
-        store.next_limits = (state.limits != run.limits).then_some(run.limits);
-        Ok((store, state))
+        store.next_limits = (meta.limits != run.limits).then_some(run.limits);
+        Ok((store, meta.session_clock))
     }
 
     /// Installs a `sqlite3_trace_v2(SQLITE_TRACE_PROFILE)` collector for
@@ -3447,11 +3465,14 @@ impl SqliteStore {
         self.snapshot()
     }
 
-    /// The durable state without the bytes of its payloads, which may be more
-    /// than the memory holds.
-    pub fn snapshot_sizes(&self) -> Result<DurableState<PayloadSize>, ReadError> {
-        self.read_snapshot(ReadBudget::complete())
-            .map_err(|fault| fault.read_error())
+    /// Gives the rows of the durable state to `read`.
+    pub fn read_rows<T>(
+        &self,
+        read: impl FnOnce(&StoredRows<'_>) -> Result<T, OpenError>,
+    ) -> Result<T, OpenError> {
+        let snapshot = self.conn.unchecked_transaction()?;
+        let rows = StoredRows::measured::<PayloadSize>(&snapshot, ReadBudget::complete())?;
+        read(&rows)
     }
 
     /// Closes SQLite while retaining the exclusive writer lease, allowing
@@ -4317,7 +4338,7 @@ impl SqliteStore {
         Ok(RecoveryPage { facts, next })
     }
 
-    fn read_snapshot<P: ReadPayload>(&self, budget: ReadBudget) -> Result<DurableState<P>, Fault> {
+    fn read_snapshot(&self, budget: ReadBudget) -> Result<DurableState, Fault> {
         // One read transaction for the whole state, even on the writer's
         // own connection: a state read in several snapshots is a trap.
         let read = self.conn.unchecked_transaction()?;
@@ -4379,385 +4400,15 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     }
 }
 
-/// What a read of the whole state takes of each payload.
-trait ReadPayload: Sized {
-    /// The rows, the identity and the references first.
-    const SELECT: &'static str;
-    /// The blobs of a row that a read checks, and the longest each may be.
-    const BLOBS: &'static [(usize, usize)];
-
-    fn read(row: &rusqlite::Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault>;
-}
-
-impl ReadPayload for PayloadRecord {
-    const SELECT: &'static str = "SELECT id, refs, bytes FROM payloads";
-    const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8), (2, STORED_PAYLOAD_BYTES)];
-
-    fn read(row: &rusqlite::Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault> {
-        let most = budget.max_field_bytes;
-        let bytes = SharedBytes::tail_of(reader::copy_blob(row, 2, most)?, 0, most)
-            .map_err(|_| Fault::Read(ReadError::LimitExceeded))?;
-        Ok(Self { bytes, references })
-    }
-}
-
-/// SQLite finds the length of a value without its pages.
-impl ReadPayload for PayloadSize {
-    const SELECT: &'static str = "SELECT id, refs, length(bytes) FROM payloads";
-    const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8)];
-
-    fn read(row: &rusqlite::Row<'_>, references: u64, _: ReadBudget) -> Result<Self, Fault> {
-        let length = u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)?;
-        if length > STORED_PAYLOAD_BYTES as u64 {
-            return Err(Fault::Read(ReadError::LimitExceeded));
-        }
-        Ok(Self { length, references })
-    }
-}
-
 /// Every table of the file, decoded, as one `DurableState`. The caller
 /// holds the read transaction.
 fn read_snapshot<P: ReadPayload>(
     conn: &Connection,
     budget: ReadBudget,
 ) -> Result<DurableState<P>, Fault> {
-    {
-        let meta = read_meta(conn)?;
-        check_row_counts(conn, &meta)?;
-        reader::snapshot::<P>(conn, &meta, budget)?;
-        let publications = InventoryRows::FORMAT.publications();
-        message_expiry::validate(conn, publications, None)?;
-        let mut sessions = BTreeMap::new();
-        {
-            let mut statement = conn.prepare(
-                "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline, \
-                 owner FROM sessions",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                sessions.insert(
-                    SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?)
-                        .map_err(|_| Fault::Corrupt)?,
-                    SessionRecord {
-                        client_id: reader::copy_blob(row, 1, budget.max_field_bytes)?,
-                        revision: Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?),
-                        state: code_session_state(row.get(3)?)?,
-                        expiry: sessions::decode_expiry(row.get(4)?)?,
-                        opened_by: sessions::attachment(
-                            reader::optional_blob(row, 5, 32)?.as_deref(),
-                            &meta,
-                        )?,
-                        detached: sessions::detachment(
-                            row,
-                            6,
-                            7,
-                            sessions::decode_expiry(row.get(4)?)?,
-                            sessions::attachment(
-                                reader::optional_blob(row, 5, 32)?.as_deref(),
-                                &meta,
-                            )?,
-                            &meta,
-                        )?,
-                        owner: sessions::owner(row, 8)?,
-                    },
-                );
-            }
-        }
-        let mut routes: BTreeMap<Vec<u8>, Vec<RouteTarget>> = BTreeMap::new();
-        {
-            let mut statement = conn.prepare(
-                "SELECT topic, session, qos, options FROM routes ORDER BY topic, position",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let filter =
-                    reader::borrow_blob(row, 0, STORED_TOPIC_BYTES.min(budget.max_field_bytes))?;
-                pubsub::route_filter(filter)?;
-                let options = pubsub::route_options(row.get(3)?)?;
-                routes
-                    .entry(reader::copy_blob(row, 0, budget.max_field_bytes)?)
-                    .or_default()
-                    .push(RouteTarget {
-                        session: SessionId::from_be_slice(reader::borrow_blob(row, 1, 8)?)
-                            .map_err(|_| Fault::Corrupt)?,
-                        qos: code_qos(row.get(2)?)?,
-                        options,
-                    });
-            }
-        }
-        let mut operations = BTreeMap::new();
-        {
-            let mut statement = conn.prepare(
-                "SELECT id, recipe, decision, publication, exchange, reason, resource, facts \
-                 FROM operations",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                operations.insert(
-                    OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                        .map_err(|_| Fault::Corrupt)?,
-                    OperationRecord {
-                        recipe: reader::copy_blob(row, 1, budget.max_field_bytes)?,
-                        decision: decision_of(row, 2)?.decode()?,
-                    },
-                );
-            }
-        }
-        let mut fences = BTreeSet::new();
-        {
-            let mut statement = conn.prepare("SELECT id FROM fences")?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                fences.insert(
-                    OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                        .map_err(|_| Fault::Corrupt)?,
-                );
-            }
-        }
-        let mut publications = BTreeMap::new();
-        {
-            let mut statement = conn.prepare(
-                "SELECT id, operation, source, topic, qos, retain, payload, retained_version, \
-                 expiry_from, expiry_interval, properties \
-                 FROM publications",
-            )?;
-            let mut rows = statement.query([])?;
-            let max_props = mqttiumd_contract::properties::MAX_CANONICAL_PROPERTY_BYTES;
-            while let Some(row) = rows.next()? {
-                let properties =
-                    match reader::optional_blob(row, 10, max_props.min(budget.max_field_bytes))? {
-                        None => None,
-                        Some(raw) => {
-                            let parsed =
-                                mqttiumd_contract::properties::PublishProperties::decode_canonical(
-                                    &raw,
-                                )
-                                .map_err(|_| Fault::Corrupt)?;
-                            if parsed.is_empty() {
-                                return Err(Fault::Corrupt);
-                            }
-                            Some(std::sync::Arc::new(parsed))
-                        }
-                    };
-                publications.insert(
-                    PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                        .map_err(|_| Fault::Corrupt)?,
-                    PublicationRecord {
-                        expiry: message_expiry::decode(row, 8)?,
-                        properties,
-                        retained_version: reader::optional_blob(row, 7, 32)?
-                            .as_deref()
-                            .map(PublicationId::from_be_slice)
-                            .transpose()
-                            .map_err(|_| Fault::Corrupt)?,
-                        operation: OperationId::from_be_slice(reader::borrow_blob(row, 1, 32)?)
-                            .map_err(|_| Fault::Corrupt)?,
-                        source: SessionId::from_be_slice(reader::borrow_blob(row, 2, 8)?)
-                            .map_err(|_| Fault::Corrupt)?,
-                        topic: {
-                            reader::topic_name(row, 3, budget.max_field_bytes)?;
-                            reader::copy_blob(row, 3, budget.max_field_bytes)?
-                        },
-                        qos: code_qos(row.get(4)?)?,
-                        retain: match row.get::<_, i64>(5)? {
-                            0 => false,
-                            1 => true,
-                            _ => return Err(Fault::Corrupt),
-                        },
-                        payload: PayloadId::from_be_slice(reader::borrow_blob(row, 6, 32)?)
-                            .map_err(|_| Fault::Corrupt)?,
-                    },
-                );
-            }
-        }
-        let mut payloads = BTreeMap::new();
-        {
-            let mut statement = conn.prepare(P::SELECT)?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let id = PayloadId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                let references = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
-                payloads.insert(id, P::read(row, references, budget)?);
-            }
-        }
-        let mut obligations = BTreeMap::new();
-        {
-            let mut statement = conn.prepare(
-                "SELECT publication, idx, target, target_revision, qos, cause, phase, retain, \
-                 order_rev FROM obligations",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let index: i64 = row.get(1)?;
-                obligations.insert(
-                    DeliveryId {
-                        publication: PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                            .map_err(|_| Fault::Corrupt)?,
-                        index: u32::try_from(index).map_err(|_| Fault::Corrupt)?,
-                    },
-                    ObligationRecord {
-                        retain: match row.get::<_, i64>(7)? {
-                            0 => false,
-                            1 => true,
-                            _ => return Err(Fault::Corrupt),
-                        },
-                        target: SessionId::from_be_slice(reader::borrow_blob(row, 2, 8)?)
-                            .map_err(|_| Fault::Corrupt)?,
-                        target_revision: Revision::new(blob_u64(reader::borrow_blob(row, 3, 8)?)?),
-                        qos: code_qos(row.get(4)?)?,
-                        cause: code_cause(row.get(5)?)?,
-                        phase: code_obligation_phase(row.get(6)?)?,
-                        order_rev: Revision::new(blob_u64(reader::borrow_blob(row, 8, 8)?)?),
-                    },
-                );
-            }
-        }
-        for (delivery, record) in &obligations {
-            let publication = publications
-                .get(&delivery.publication)
-                .ok_or(Fault::Corrupt)?;
-            if (record.retain && !publication.retain)
-                || (record.cause == mqttiumd_contract::command::DeliveryCause::RetainedReplay
-                    && (!record.retain
-                        || publication.retained_version.is_none()
-                        || publication.retained_version == Some(delivery.publication)))
-                || (record.cause == mqttiumd_contract::command::DeliveryCause::LiveExact
-                    && publication.retained_version.is_some())
-            {
-                return Err(Fault::Corrupt);
-            }
-        }
-        let mut outbound = BTreeMap::new();
-        {
-            let mut statement = conn.prepare(
-                "SELECT publication,idx,target,target_revision,packet_id,claim \
-                 FROM outbound",
-            )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let delivery = DeliveryId {
-                    publication: PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                        .map_err(|_| Fault::Corrupt)?,
-                    index: u32::try_from(row.get::<_, i64>(1)?).map_err(|_| Fault::Corrupt)?,
-                };
-                let target = SessionId::from_be_slice(reader::borrow_blob(row, 2, 8)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                let target_revision = Revision::new(blob_u64(reader::borrow_blob(row, 3, 8)?)?);
-                let packet_id = u16::try_from(row.get::<_, i64>(4)?)
-                    .ok()
-                    .and_then(OutboundPacketId::new)
-                    .ok_or(Fault::Corrupt)?;
-                let claim = OperationId::from_be_slice(reader::borrow_blob(row, 5, 32)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                let record = OutboundRecord {
-                    target,
-                    target_revision,
-                    packet_id,
-                    claim,
-                };
-                if !obligations
-                    .get(&delivery)
-                    .is_some_and(|obligation: &ObligationRecord| {
-                        obligation.target == target
-                            && obligation.target_revision == target_revision
-                            && obligation.qos != Qos::AtMostOnce
-                    })
-                    || claim.incarnation() != meta.ledger.incarnation()
-                {
-                    return Err(Fault::Corrupt);
-                }
-                outbound.insert(delivery, record);
-            }
-        }
-        if obligations
-            .iter()
-            .any(|(delivery, obligation): (&DeliveryId, &ObligationRecord)| {
-                obligation.phase == ObligationPhase::AwaitPubcomp
-                    && (obligation.qos != Qos::ExactlyOnce || !outbound.contains_key(delivery))
-            })
-        {
-            return Err(Fault::Corrupt);
-        }
-        let mut inbound = BTreeMap::new();
-        {
-            let mut statement = conn
-                .prepare("SELECT session, packet_id, exchange, publication, phase FROM inbound")?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let packet: i64 = row.get(1)?;
-                inbound.insert(
-                    (
-                        SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?)
-                            .map_err(|_| Fault::Corrupt)?,
-                        u16::try_from(packet)
-                            .ok()
-                            .and_then(InboundPacketId::new)
-                            .ok_or(Fault::Corrupt)?,
-                    ),
-                    InboundRecord {
-                        exchange: blob_exchange(reader::borrow_blob(row, 2, 16)?)?,
-                        publication: PublicationId::from_be_slice(reader::borrow_blob(row, 3, 32)?)
-                            .map_err(|_| Fault::Corrupt)?,
-                        phase: code_inbound_phase(row.get(4)?)?,
-                    },
-                );
-            }
-        }
-        let mut replay_streams = BTreeMap::new();
-        {
-            let mut statement = conn
-                .prepare("SELECT session, filter, cutoff_rev, after_topic FROM replay_streams")?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let session = SessionId::from_be_slice(reader::borrow_blob(row, 0, 8)?)
-                    .map_err(|_| Fault::Corrupt)?;
-                let filter = reader::copy_blob(row, 1, STORED_TOPIC_BYTES)?;
-                pubsub::route_filter(&filter)?;
-                replay_streams.insert(
-                    (session, filter),
-                    ReplayStreamRecord {
-                        cutoff_rev: Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?),
-                        after_topic: reader::optional_blob(row, 3, STORED_TOPIC_BYTES)?,
-                    },
-                );
-            }
-        }
-        let session_clock = sessions::clock(conn)?;
-        if session_clock.is_none()
-            && sessions.values().any(|row| {
-                matches!(
-                    row.expiry,
-                    mqttiumd_contract::session::SessionExpiry::After(_)
-                )
-            })
-        {
-            return Err(Fault::Corrupt);
-        }
-        Ok(DurableState {
-            ledger: meta.ledger,
-            collected_through: meta.collected_through,
-            revision: meta.revision,
-            limits: meta.limits,
-            accounts: meta.accounts,
-            next_session: meta.next_session,
-            session_clock,
-            route_revision: meta.route_revision,
-            sessions,
-            routes,
-            replay_streams,
-            operations,
-            fences,
-            receipt_frontiers: receipts::all_frontiers(conn, &meta, budget)?,
-            retained: retained::snapshot(conn)?,
-            wills: will::snapshot(conn, &meta, budget)?,
-            publications,
-            payloads,
-            obligations,
-            inbound,
-            outbound,
-        })
-    }
+    let rows = StoredRows::measured::<P>(conn, budget)?;
+    rows.state()
+        .map_err(|error| Fault::Read(error.read_error()))
 }
 
 impl SqliteStore {

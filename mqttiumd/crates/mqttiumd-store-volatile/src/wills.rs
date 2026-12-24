@@ -18,15 +18,6 @@ pub(crate) struct Wills {
 }
 
 impl Wills {
-    pub(crate) fn new(rows: BTreeMap<OperationId, WillIntent>) -> Self {
-        let mut wills = Self::default();
-        for (id, intent) in rows {
-            wills.note(id, &intent);
-            wills.rows.insert(id, intent);
-        }
-        wills
-    }
-
     fn note(&mut self, id: OperationId, intent: &WillIntent) {
         let client = intent.client_id.as_slice().to_vec();
         *self.by_client.entry(client).or_insert(0) += 1;
@@ -154,7 +145,10 @@ mod tests {
                     assert_eq!(wills.remove(id), None);
                     wills.set_pending(id);
                 }
-                25 => wills = Wills::new(wills.rows().to_btree()),
+                25 => {
+                    let rows = std::mem::take(&mut wills).rows;
+                    rows.values().for_each(|will| wills.insert(will.clone()));
+                }
                 _ => {}
             }
             for after in [None, Some(id)] {

@@ -16,7 +16,7 @@ use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_lab::store::{account_conformance, bounds_conformance, limits_conformance};
 use mqttiumd_lab::store::{replay_conformance, retained_conformance, wide_conformance};
 use mqttiumd_store_api::{
-    AdminCommand, Durability, DurableState, DurableStore, Limits, ReadError, ReceiptLimit,
+    AdminCommand, Budget, Durability, DurableState, DurableStore, Limits, ReadError, ReceiptLimit,
     RunLimits,
 };
 use mqttiumd_store_sqlite::{
@@ -525,6 +525,64 @@ fn a_change_cut_short_is_undone_at_the_next_opening() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// An image cut off in its header or in a row is refused as damaged. Its last
+/// byte is one that no row uses: without it, the image still opens whole. In
+/// each case the file stays as it was.
+#[test]
+fn a_cut_off_image_is_refused_and_kept() {
+    let limits = Limits {
+        budget: Budget::of(1024 * 1024),
+        max_payload_bytes: 16 * 1024,
+        ..fixture_limits()
+    };
+    let mut world = World::prepare(MemoryStore::create(StoreIncarnation::new(1), limits));
+    let payload: Vec<u8> = (0..2_500_u32).flat_map(u32::to_be_bytes).collect();
+    let message = world.admission(1, 7, &payload, &[world.b, world.c]);
+    assert!(world.store.apply(&message).committed_now());
+    let state = world.store.snapshot().expect("the state");
+
+    let dir = temp_dir("cut-off");
+    let path = dir.join("store.sqlite");
+    let lease = acquire_writer_lock(&path).expect("the lock");
+    save_state_atomic(&path, &state, None, &lease).expect("the image is written");
+    drop(lease);
+    let image = std::fs::read(&path).unwrap();
+    let in_a_row = (image.windows(20))
+        .position(|bytes| *bytes == payload[5_000..5_020])
+        .expect("the payload is in the image");
+
+    let log = || {
+        LogStore::open_or_create(&path, StoreIncarnation::new(1), limits, None, true)
+            .map(|store| store.snapshot().expect("the state"))
+    };
+    let volatile = || {
+        VolatileHandle::open_or_create(&path, StoreIncarnation::new(1), limits, None, true)
+            .map(|store| store.snapshot().expect("the state"))
+    };
+    type Open<'a> = &'a dyn Fn() -> Result<DurableState, OpenError>;
+    let modes: [(&str, Open<'_>); 2] = [("volatile", &volatile), ("log", &log)];
+    for (mode, open) in modes {
+        for (length, whole) in [
+            (0, false),
+            (50, false),
+            (in_a_row, false),
+            (image.len() - 1, true),
+        ] {
+            std::fs::write(&path, &image[..length]).unwrap();
+            let opened = open().map_err(|error| error.read_error());
+            let expected = if whole {
+                Ok(&state)
+            } else {
+                Err(&ReadError::InvalidData)
+            };
+            assert_eq!(opened.as_ref(), expected, "{mode}, {length} bytes");
+            let kept = std::fs::read(&path).unwrap();
+            assert!(kept == image[..length], "{mode}, {length} bytes");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -141,22 +141,24 @@ const PENDING: &str =
 /// The Will of one client, by its index.
 const OF_CLIENT: &str = select!("WHERE client_id=?1");
 
-pub(super) fn snapshot(
+/// Gives each Will to `take`, in the order of their identities.
+pub(super) fn each(
     conn: &Connection,
     meta: &Meta,
     budget: ReadBudget,
-) -> Result<BTreeMap<OperationId, WillIntent>, Fault> {
-    let mut statement = conn.prepare_cached(select!("ORDER BY id"))?;
-    let mut rows = statement.query([])?;
-    let mut out = BTreeMap::new();
+    mut take: impl FnMut(OperationId, &WillIntent) -> Written,
+) -> Written {
+    let mut statement = conn
+        .prepare_cached(select!("ORDER BY id"))
+        .map_err(Fault::from)?;
+    let mut rows = statement.query([]).map_err(Fault::from)?;
     let mut meter = reader::Meter::new(budget);
-    while let Some(row) = rows.next()? {
+    while let Some(row) = rows.next().map_err(Fault::from)? {
         let (id, _, _, _, bytes) = metadata(conn, row, meta)?;
-        meter.charge(bytes)?;
-        let intent = build(conn, row, meta, budget)?;
-        out.insert(id, intent);
+        meter.charge(bytes).map_err(Fault::from)?;
+        take(id, &build(conn, row, meta, budget)?)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(super) fn page(
