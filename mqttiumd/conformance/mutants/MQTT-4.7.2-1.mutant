@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-contract/src/topic.rs b/mqttiumd/crates/mqttiumd-contract/src/topic.rs
-index 419d3535..cec15589 100644
+index 47d9a553..95826f90 100644
 --- a/mqttiumd/crates/mqttiumd-contract/src/topic.rs
 +++ b/mqttiumd/crates/mqttiumd-contract/src/topic.rs
-@@ -26,9 +26,7 @@ pub fn valid_filter(filter: &[u8]) -> bool {
+@@ -57,9 +57,7 @@ pub fn valid_name(name: &[u8]) -> bool {
  /// Callers validate stored filters before they become routes.
  #[must_use]
  pub fn matches(filter: &[u8], topic: &[u8]) -> bool {
@@ -13,17 +13,17 @@ index 419d3535..cec15589 100644
      let mut filters = filter.split(|b| *b == b'/');
      let mut topics = topic.split(|b| *b == b'/');
      loop {
-diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-index 324497d5..7251ae4e 100644
---- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-+++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-@@ -396,7 +396,8 @@ impl RouteIndex {
-                 Some(v) => v.as_slice(),
-                 None => &stack_levels[..level_count],
-             };
--            let dollar_topic = topic.starts_with(b"$");
-+            // MUTANT MQTT-4.7.2-1: a wildcard filter matches a $ topic.
-+            let dollar_topic = false;
-             self.wildcard
-                 .visit(levels, 0, dollar_topic, &mut apply_bucket);
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/filter_tree.rs b/mqttiumd/crates/mqttiumd-core/src/owner/filter_tree.rs
+index ec3a80cf..5159cf33 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/filter_tree.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/filter_tree.rs
+@@ -93,7 +93,8 @@ impl FilterTree {
+     {
+         // A wildcard in first place does not match the names that begin
+         // with `$`.
+-        let wildcards = !levels.first().is_some_and(|level| level.starts_with(b"$"));
++        // MUTANT MQTT-4.7.2-1: a wildcard filter matches a $ topic.
++        let wildcards = true;
+         if wildcards && !self.root.multi_wildcard.is_empty() {
+             f(&self.root.multi_wildcard);
          }

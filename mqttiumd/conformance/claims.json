@@ -7946,10 +7946,10 @@
       },
       "excludes": "A broker that forwards $d/t through # or +/t ahead of the ordinary marker would fail this.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, wildcard index",
+        "at": "b6469e87e",
         "witness": "720d32bfd49f58c23fee9ab929403c08bc440b46927d25631f56baebcb8ca0cd",
-        "mutant": "364f6f6ec419b81f4c0b3d9822b0e96f62ed339989e5186c8038b9978a5ffa58"
+        "mutant": "ec78a1276d8b130b234f6f414ab5487c9abebf4ffb67d2c4301764eefab85519"
       }
     },
     {
@@ -7974,10 +7974,10 @@
       },
       "excludes": "A broker that forwards $d/t to the level-4 wildcard subscriber ahead of the ordinary marker would fail this.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, wildcard index",
+        "at": "b6469e87e",
         "witness": "28f96b55ffb1820686a4ab9262878f33904c4b46ceda8ecd773b6bf21eddab2a",
-        "mutant": "fbf028eb3f6da06201a1de5daa0647a19cc5c8db5165d99c2d7564f89e2064bb"
+        "mutant": "5248c1b43ce66524018055f1389b677698f1da565d204fa4c87cc99374bf8563"
       }
     },
     {

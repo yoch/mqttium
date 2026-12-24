@@ -62,6 +62,7 @@ use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 
 mod connections;
 mod deliveries;
+mod filter_tree;
 mod pubsub;
 mod queue_bound;
 mod receipts;
