@@ -597,10 +597,8 @@ impl Owner {
                 expiry: None,
                 properties: None,
             };
-            let bytes = message.bytes(connected.len());
             let client_id = &intent.client_id;
-            let command = (operation, retain);
-            Self::plan_queue_admission(client_id, message, connected, command, bytes, draft);
+            Self::plan_queue_admission(client_id, message, connected, (operation, retain), draft);
         }
         Ok(changed(Change::Submit(Flight {
             will: intent.id,
@@ -689,7 +687,7 @@ impl Owner {
         } else {
             None
         };
-        self.queue_answered(true, operation, !deferred, draft);
+        self.queue_answered(operation, !deferred, draft);
         draft.receipt_consumed = Some(operation);
         Ok(Some(changed(Change::Done {
             finished: Finished::new(operation, flight.in_flight.answers.clone(), phase, facts),

@@ -4497,13 +4497,11 @@ impl Owner {
                 expiry: *expiry,
                 properties: properties.clone(),
             };
-            let held = cost.bytes.get();
             Self::plan_queue_admission(
                 &source.client_id,
                 message,
                 connected,
                 (operation, *retain),
-                held,
                 draft,
             );
         }
@@ -5192,7 +5190,7 @@ impl Owner {
                 };
                 if admission {
                     draft.queue_resolved = Some((operation, true));
-                    self.queue_answered(false, operation, true, draft);
+                    self.queue_answered(operation, true, draft);
                     draft.inline_outcome = self.plan_inline_claim_result(operation, true, draft)?;
                     if self.delegated_deliveries
                         && self.delegated_inline_by_op.contains_key(&operation)
@@ -5213,7 +5211,7 @@ impl Owner {
                 let finished = finished(CommandPhase::RejectedCertain, None);
                 if admission {
                     draft.queue_resolved = Some((operation, false));
-                    self.queue_answered(false, operation, false, draft);
+                    self.queue_answered(operation, false, draft);
                     draft.inline_outcome =
                         self.plan_inline_claim_result(operation, false, draft)?;
                     if self.delegated_deliveries

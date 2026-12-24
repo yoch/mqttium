@@ -718,9 +718,10 @@ fn a_message_refused_for_the_room_of_one_that_waits_goes_after_it() {
     assert_eq!(both(&sent), each(&[b"b"]));
 }
 
-/// A message that is committed and waits for the one before it counts what its
-/// lease held, and once: its exchange is still there until its PUBACK is
-/// written. What waits behind it finds all the rest of the room, and no more.
+/// A message that is committed and waits for the one before it counts each of
+/// its receivers, and once: its exchange is still there until its PUBACK is
+/// written. What waits behind it finds all the rest of the room. Without any,
+/// the committed one gives way, as the oldest.
 #[test]
 fn a_committed_message_that_waits_counts_once() {
     use crate::contract::properties::PublishProperties;
@@ -744,8 +745,11 @@ fn a_committed_message_that_waits_counts_once() {
         });
         (world, two)
     };
-    let held = first_two(1 << 20).0.owner.leases.account().used().bytes;
-    let room = held.get() + 2 * weight(1);
+    // Both leases, each of the heading of a message and its payload.
+    let leases = first_two(1 << 20).0.owner.leases.account().used().bytes;
+    let heading = (leases.get() - 11) / 2;
+    let second = 2 * (pubsub::RECEIVER_BYTES + heading) + 6;
+    let room = heading + 5 + second + 2 * weight(1);
     for (room, lost) in [
         (room, vec![]),
         (room - 1, vec![(None, 2, CapacityExceeded)]),
@@ -759,7 +763,7 @@ fn a_committed_message_that_waits_counts_once() {
         let sent = answered(&mut world, committed(&first));
         let mut all: Vec<&[u8]> = vec![b"first", b"second", b"b", b"c"];
         if !lost.is_empty() {
-            all.remove(2);
+            all.remove(1);
         }
         assert_eq!(both(&sent), each(&all));
     }
@@ -826,8 +830,12 @@ fn two_publishers(accepting: u64) -> World {
 
 /// A retained message at QoS 1 on `TOPIC`, given to the store.
 fn given_state(world: &mut World, connection: u64, text: &[u8]) -> Flight {
+    given_state_as(world, connection, 1, text)
+}
+
+fn given_state_as(world: &mut World, connection: u64, raw: u16, text: &[u8]) -> Flight {
     world.applied(retained(
-        publish_with(connection, 1, Qos::AtLeastOnce, b""),
+        publish_with(connection, raw, Qos::AtLeastOnce, b""),
         text,
     ));
     world.submitted()
@@ -972,6 +980,57 @@ fn a_message_that_drops_what_it_would_wait_for_leaves() {
         let sent = answered(&mut world, committed(&first));
         assert_eq!(both(&sent), each(&[b"on"]), "{retain}");
         assert!(world.owner.qos0_queues.is_settled(), "{retain}");
+    }
+}
+
+/// The answer to `on` is late. What another client publishes after it at QoS 1
+/// is stored, gives back its lease, and waits: from then on it counts each of
+/// its receivers. Without room for the next one the oldest is dropped, and the
+/// journal says so.
+#[test]
+fn a_stored_message_that_waits_counts_its_receivers() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    // The leases of `on` and of one message, and three messages that wait.
+    let mut world = two_publishers(held(TOPIC, 2) + held(TOPIC, 1) + 3 * weight(1));
+    let first = given_state(&mut world, CONN, b"on");
+    for (raw, text) in (1..).zip([b"1", b"2", b"3", b"4", b"5"]) {
+        let next = given_state_as(&mut world, 11, raw, text);
+        let said = answered(&mut world, committed(&next));
+        let lost = [(None, 2, CapacityExceeded)];
+        let lost = &lost[..usize::from(raw > 3)];
+        assert_eq!((both(&said), &losses(&said)[..]), (nothing(), lost));
+    }
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"on", b"3", b"4", b"5"]));
+    assert!(world.owner.qos0_queues.is_settled());
+}
+
+/// A command that is stored without room for its message is the oldest that
+/// waits: it gives way itself, a Will as well, and not the later message of its
+/// client.
+#[test]
+fn a_stored_message_without_room_gives_way_to_a_later_one() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    for is_will in [false, true] {
+        // Two leases, and one message that waits.
+        let mut world = two_publishers(held(TOPIC, 2) + held(TOPIC, 1) + weight(1));
+        let first = given_state(&mut world, 11, b"on");
+        let second = if is_will {
+            close(&mut world, CONN);
+            let (last, _) = will_with(&mut world, Qos::AtLeastOnce, true, b"a");
+            begin(&mut world, 20, b"p1-producer");
+            last
+        } else {
+            given_state(&mut world, CONN, b"a")
+        };
+        let from = if is_will { 20 } else { CONN };
+        assert_eq!(state(&mut world, from, 1, b"b"), nothing());
+        let said = answered(&mut world, committed(&second));
+        let lost = vec![(None, 2, CapacityExceeded)];
+        assert_eq!((both(&said), losses(&said)), (nothing(), lost));
+        let sent = answered(&mut world, committed(&first));
+        assert_eq!(both(&sent), each(&[b"on", b"b"]), "Will {is_will}");
+        assert!(world.owner.qos0_queues.is_settled());
     }
 }
 
