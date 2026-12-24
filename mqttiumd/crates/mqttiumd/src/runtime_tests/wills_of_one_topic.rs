@@ -6,7 +6,6 @@ use super::open_resolution::withheld_will_answer;
 use super::qos0_order::{TOPIC, client, payloads, subscribe};
 use super::*;
 use mqttiumd_contract::packet::Qos;
-use mqttiumd_core::owner::WillDeferredReason;
 
 /// The Wills "a", then "b", come due together.
 struct Wills<'a, 'r> {
@@ -60,22 +59,24 @@ impl Wills<'_, '_> {
         self.runtime.drain_inputs().unwrap();
     }
 
-    /// The first Will goes, and the store does not execute its command: the
-    /// owner is told `outcome`, or the answer of the store without one.
-    fn go_for_nothing(&mut self, outcome: Option<StoreOutcome>) {
-        self.runtime.hold_effects = true;
+    /// The first Will goes, and `answer` comes in place of what the store says
+    /// of it. If it is `fenced`, the store does not execute its command.
+    fn go_unheard(&mut self, fenced: bool, answer: impl FnOnce(StoreReply) -> StoreReply) {
+        self.runtime.hold_effects = fenced;
         self.go();
-        let (effect, operation) = pending_will(self.runtime).expect("the command of the Will");
-        let fence = ControlRequest::Lifecycle(
-            OwnedEffect::new(effect, Effect::ResolveAndFence { operation }),
-            crate::writer::ReplyPermit::none(),
-        );
-        assert!(self.runtime.writer.try_send_control(fence).is_ok());
-        let answer = next_control_reply(self.runtime);
-        assert!(matches!(answer, ControlResponse::Lifecycle { .. }));
-        self.runtime.hold_effects = false;
+        if fenced {
+            let (effect, operation) = pending_will(self.runtime).expect("the command of the Will");
+            let fence = ControlRequest::Lifecycle(
+                OwnedEffect::new(effect, Effect::ResolveAndFence { operation }),
+                crate::writer::ReplyPermit::none(),
+            );
+            assert!(self.runtime.writer.try_send_control(fence).is_ok());
+            let answer = next_control_reply(self.runtime);
+            assert!(matches!(answer, ControlResponse::Lifecycle { .. }));
+            self.runtime.hold_effects = false;
+        }
         let (effect, operation, reply) = withheld_will_answer(self.runtime, |_| true);
-        let reply = outcome.map_or(reply, StoreReply::Outcome);
+        let reply = answer(reply);
         let answer = Input::StoreResult {
             effect,
             operation,
@@ -83,6 +84,22 @@ impl Wills<'_, '_> {
         };
         self.runtime.queue(answer).unwrap();
         self.runtime.drain_inputs().unwrap();
+    }
+
+    /// The outcome of the first Will is unknown, and the second is stored. Then
+    /// the receipt of the first is asked for.
+    fn unknown_until_the_second_is_stored(&mut self, fenced: bool) {
+        self.go_unheard(fenced, |_| {
+            StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+        });
+        let (_, token) = self.runtime.owner.will_dispatch().expect("the first Will");
+        until(self.runtime, |r| {
+            !r.owner.will_discovery_owed()
+                && !r.owner.will_status().reading
+                && r.inflight.is_empty()
+        });
+        self.stored(b"early", "b");
+        self.ends(token);
     }
 
     fn ends(&mut self, token: DeadlineToken) {
@@ -98,10 +115,10 @@ impl Wills<'_, '_> {
         }
     }
 
-    /// A client that subscribes now gets `value`.
-    fn stored(&mut self, value: &str) {
-        let (late, mut reading) = client(self.runtime, b"late", 8);
-        subscribe(self.runtime, late, TOPIC, 0);
+    /// `reader` subscribes now, and gets `value`.
+    fn stored(&mut self, reader: &[u8], value: &str) {
+        let (connection, mut reading) = client(self.runtime, reader, 8);
+        subscribe(self.runtime, connection, TOPIC, 0);
         assert_eq!(payloads(self.runtime, &mut reading, 1, false), value);
     }
 }
@@ -111,42 +128,48 @@ fn everyone_ends_on_the_second_will_of_a_topic() {
     Wills::of_one_topic(|wills| {
         wills.go();
         wills.given("ab");
-        wills.stored("b");
+        wills.stored(b"late", "b");
     });
 }
 
-/// The outcome of the first is unknown, and the store had not executed it. The
-/// second waits for that: the first, sent again, does not come over it.
+/// The answer to the first is lost, and the store has it. The second does not
+/// wait for the receipt; its copies do.
 #[test]
-fn a_will_of_unknown_outcome_does_not_come_back_over_the_next_one() {
+fn everyone_ends_on_the_second_will_when_the_answer_to_the_first_is_lost() {
     Wills::of_one_topic(|wills| {
-        wills.go_for_nothing(Some(StoreOutcome::PendingOrUnknown));
-        until(wills.runtime, |r| {
-            matches!(
-                r.owner.will_status().deferred,
-                Some((_, WillDeferredReason::Topic))
-            )
-        });
-        let (_, token) = wills.runtime.owner.will_dispatch().expect("the first Will");
-        wills.ends(token);
+        wills.unknown_until_the_second_is_stored(false);
         wills.given("ab");
-        wills.stored("b");
+        wills.stored(b"late", "b");
     });
 }
 
-/// The store refuses the first, as for want of room. The second does not wait
-/// for that, and the first comes after it. MQTT gives no order to the messages
-/// of two clients. What a client publishes itself is never replaced so: its
-/// CONNECT waits until the store has its Will no more (`writer::ControlRequest`,
+/// The answer to the first is lost, and the store does not have it. It is sent
+/// again after the second, and stays. MQTT gives no order to the messages of two
+/// clients. What a client publishes itself is never replaced so: its CONNECT
+/// waits until the store has its Will no more (`writer::ControlRequest`,
 /// `WillBarrier`), and the store opens no session before that.
 #[test]
-fn a_refused_will_comes_after_the_next_one_of_its_topic() {
+fn everyone_ends_on_the_first_will_when_it_is_sent_again_after_the_second() {
     Wills::of_one_topic(|wills| {
-        wills.go_for_nothing(None);
+        wills.unknown_until_the_second_is_stored(true);
+        wills.given("b");
+        until(wills.runtime, |r| r.owner.will_retry().is_some());
+        let token = wills.runtime.owner.will_retry().expect("its delay");
+        wills.ends(token);
+        wills.given("a");
+        wills.stored(b"late", "a");
+    });
+}
+
+/// The store refuses the first, as for want of room: the same.
+#[test]
+fn everyone_ends_on_the_first_will_when_it_was_refused_before_the_second() {
+    Wills::of_one_topic(|wills| {
+        wills.go_unheard(true, |refusal| refusal);
         wills.given("b");
         let token = wills.runtime.owner.will_retry().expect("its delay");
         wills.ends(token);
         wills.given("a");
-        wills.stored("a");
+        wills.stored(b"late", "a");
     });
 }

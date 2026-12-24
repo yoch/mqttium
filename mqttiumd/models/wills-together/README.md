@@ -24,9 +24,8 @@ They prove nothing of the Rust code and replace none of its tests.
    receivers in the order of the commands, which is that of the store. Behind a
    Will without a last answer, a copy waits in memory (`models/qos0-queue`).
    Nothing waits before its command.
-4. **An unknown outcome holds its client, and the next retained Will of its
-   topic.** The Will has no other command until its receipt is known. The reads
-   pass over it.
+4. **An unknown outcome holds its client, and nobody else.** The Will has no
+   other command until its receipt is known. The reads pass over it.
 5. **One page at a time.** The next read is asked for once every Will of the
    last page has a first answer, and stands in the line behind what waits
    already, but behind one subscription change at most: publications share a
@@ -69,8 +68,12 @@ So the copy of the message waits in memory for the last answer of the Will
 (`OnlyAWillHoldsACopy`). Its command has gone: it holds nobody, whatever the
 outcome of the Will.
 
-A second retained Will of the topic waits for that answer before its command,
-and is read again then.
+A second retained Will of the topic is as the message: its command goes, its
+copies wait (`mut-will-passes-will`). If the first was not stored, it is sent
+again, after the second, and the value of the older Will stays. It is the same
+when the store refused the first. The store and the receivers agree, unless a
+copy is dropped for want of room. The clients of the two Wills are not the same:
+MQTT gives their messages no order.
 
 If the Wills had a lane of their own, that the writer serves first, a Will could
 pass a message admitted before it (`mut-another-lane`). The list of the owner
@@ -194,7 +197,7 @@ The last column names the tests, and the mutant that each catches.
 | - | - | - | - |
 | `ReadGoes` | 5 | the owner asks for the next page of the Wills that are due | `the_next_page_waits_for_the_first_answers_only`, `the_others_go_beside_a_will_of_unknown_outcome` (`mut-unknown-holds-all`) |
 | `PlanWill` | 1, 3, 4 | `Owner::plan_will_page`: the next Will of the page is admitted, passed over, put off, or ends the page | `a_will_whose_row_is_still_there_has_one_command` (`mut-takes-a-row-again`) |
-| `TakeReply` | 2, 4, 8 | `Owner::plan_will_result`, `Owner::apply_will` | `a_will_that_is_not_stored_is_given_once` (`mut-gives-before-the-answer`); `a_will_of_unknown_outcome_is_not_lost` (`mut-forgets-the-unknown`); `a_message_kept_since_before_a_retained_will_does_not_come_back_over_it` (`mut-old-message-comes-back`) |
+| `TakeReply` | 2, 4, 8 | `Owner::plan_will_result`, `Owner::apply_will` | `a_will_that_is_not_stored_is_given_once` (`mut-gives-before-the-answer`); `a_will_of_unknown_outcome_is_not_lost` (`mut-forgets-the-unknown`); `a_message_kept_since_before_a_retained_will_does_not_come_back_over_it` (`mut-old-message-comes-back`); `everyone_ends_on_the_second_will_when_the_answer_to_the_first_is_lost` (`mut-will-passes-will`) |
 | `Receipts` | 4 | the receipt of a command of unknown outcome is asked for after a delay, or the store fences it | `a_will_of_unknown_outcome_is_not_lost` |
 | `Again` | 3 | a retained message that was fenced is issued again | the tests of `MRetainedOrder` |
 | `Retry` | 8 | the deadline of the Wills put off is over | `a_fenced_will_publication_is_issued_again_after_the_delay_and_published_once` (`mut-forgets-the-refused`) |

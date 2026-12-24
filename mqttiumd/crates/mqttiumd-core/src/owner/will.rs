@@ -19,8 +19,6 @@ pub enum WillDeferredReason {
     Fanout,
     ReceiptCapacity,
     StoreRefusal,
-    /// A retained Will, behind another of its topic whose outcome is unknown.
-    Topic,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WillStatus {
@@ -53,9 +51,6 @@ pub(super) struct Flight {
     /// What choosing its receivers did to the per-session queue bound;
     /// applied with the submission.
     queue: Option<alloc::boxed::Box<super::queue_bound::QueuePlan>>,
-    /// Another retained Will of its topic was put off for it: its last
-    /// answer owes a read of the inventory.
-    awaited: bool,
     /// What had been released when it was planned.
     released: Released,
 }
@@ -89,8 +84,7 @@ pub(super) struct State {
     newer: Option<OperationId>,
     read: Option<Read>,
     /// The Wills without a last answer, in the order of their commands,
-    /// [`MAX_UNANSWERED`] at most. Each holds its topic, if it is retained,
-    /// and its client.
+    /// [`MAX_UNANSWERED`] at most. Each holds its client, and nobody else.
     flights: alloc::vec::Vec<Flight>,
     /// The client of the last one that left them (`State::leaves`), until the
     /// runtime takes it (`Owner::take_freed_client`).
@@ -188,9 +182,6 @@ impl State {
             .find(|flight| flight.in_flight.operation == operation)
             .ok_or(CoreFault::StalePlan)
     }
-    fn retained_on(&self, topic: &SharedBytes) -> Option<&Flight> {
-        (self.flights.iter()).find(|flight| flight.retain && flight.topic == *topic)
-    }
     /// The command `operation` has its last answer, whatever it is: its client
     /// is held no longer, and may wait for that.
     fn leaves(&mut self, operation: OperationId) -> Result<Flight, CoreFault> {
@@ -222,13 +213,6 @@ pub(super) enum Change {
     Wait {
         will: OperationId,
         retry: Option<DeadlineToken>,
-    },
-    /// The Will waits for the last answer of `other`, a retained Will of its
-    /// topic too. The pass goes on after it.
-    Behind {
-        other: OperationId,
-        will: OperationId,
-        next: Option<OperationId>,
     },
     Submit {
         flight: Flight,
@@ -551,17 +535,7 @@ impl Owner {
                 intent.client_id.as_slice(),
                 intent.spec.topic.as_slice(),
             );
-        // Another retained Will of its topic has an unknown outcome. If it was
-        // not stored, it goes again: after this one, the value of the older
-        // Will would stay.
         let retain = intent.spec.retain && !refused;
-        if retain && let Some(other) = self.wills.retained_on(&intent.spec.topic) {
-            return Ok(changed(Change::Behind {
-                other: other.in_flight.operation,
-                will: intent.id,
-                next,
-            }));
-        }
         let max_targets = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
         let mut selected = if refused {
             super::routing::Selection::empty()
@@ -679,7 +653,6 @@ impl Owner {
             topic: intent.spec.topic.clone(),
             retain,
             queue,
-            awaited: false,
             released: self.wills.released,
         };
         Ok(changed(Change::Submit { flight, next }))
@@ -857,13 +830,6 @@ impl Owner {
                     self.wills.retry = retry;
                 }
             }
-            Change::Behind { other, will, next } => {
-                self.wills.read = None;
-                self.wills.go_on(next);
-                self.receipts.will_waits = false;
-                self.wills.deferred = Some((will, WillDeferredReason::Topic));
-                self.wills.of_mut(other)?.awaited = true;
-            }
             Change::Submit { mut flight, next } => {
                 self.wills.read = None;
                 self.wills.go_on(next);
@@ -937,10 +903,6 @@ impl Owner {
                 }
                 if deferred {
                     self.wills.deferred = Some((flight.will, WillDeferredReason::StoreRefusal));
-                }
-                if flight.awaited {
-                    self.wills.rescan = true;
-                    self.wills.due = true;
                 }
                 self.stored_qos0_answered(flight.at_qos0(), !deferred);
                 if !deferred {

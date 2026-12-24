@@ -13,7 +13,8 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/will_unknown_outcome.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/wills_of_one_topic.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -221,6 +222,18 @@
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
           "test": "a_will_of_unknown_outcome_is_not_lost"
+        }
+      ]
+    },
+    {
+      "config": "MWillsTogether-mut-will-passes-will.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wills_of_one_topic.rs",
+          "test": "everyone_ends_on_the_second_will_when_the_answer_to_the_first_is_lost"
         }
       ]
     },

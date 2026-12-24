@@ -1,10 +1,10 @@
 //! The Wills without a last answer (record 0071). One whose outcome is
 //! unknown has no other command until its receipt is known. It holds its
-//! topic, if it is retained, and its client: the other Wills go on.
+//! client, and on its topic only the copies at QoS 0: the other Wills go on.
 
 use super::super::*;
+use super::MAX_UNANSWERED;
 use super::capacity_wake::{CONN, admission, applied, bytes, will, world};
-use super::{MAX_UNANSWERED, WillDeferredReason};
 use crate::contract::ids::LogicalTime;
 use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
 use crate::contract::will::WillIntent;
@@ -225,8 +225,6 @@ fn every_last_answer_of_a_will_frees_its_client() {
 fn a_will_whose_row_is_still_there_has_one_command() {
     let mut stored = three();
     stored.truncate(2);
-    // Not held by the rule of its topic.
-    stored[0].spec.retain = false;
     let stored = &stored[..];
     let mut owner = world();
     Sent::next(&mut owner, stored).unknown(&mut owner);
@@ -267,46 +265,22 @@ fn a_will_of_unknown_outcome_is_not_lost() {
     assert!(!owner.wills.has_flight());
 }
 
-/// Two retained Wills of a topic, and the outcome of the first is unknown: it
-/// may be given after its receipt. The second waits for that, and for nothing
-/// else; a Will of another topic goes meanwhile.
+/// Two retained Wills of a topic, and the outcome of the first is unknown: the
+/// second goes all the same. If the first was not stored, it goes again, after
+/// the second.
 #[test]
-fn a_will_put_off_for_its_topic_is_read_once_it_is_free() {
-    for outcome in [None, Some(FENCED)] {
-        let mut stored = three();
-        stored[1].spec.topic = bytes(PUMP);
-        let mut owner = world();
-        let first = Sent::next(&mut owner, &stored).unknown(&mut owner);
-        let effects = read_on(&mut owner, &stored);
-        assert!(effects.is_empty(), "it goes behind the first: {effects:?}");
-        assert_eq!(
-            owner.will_status().deferred,
-            Some((stored[1].id, WillDeferredReason::Topic))
-        );
-        Sent::next(&mut owner, &stored).stored(&mut owner);
-        assert!(!owner.will_discovery_owed(), "it is read for nothing");
-        first.receipt(
-            &mut owner,
-            outcome.unwrap_or(StoreOutcome::Committed(first.facts)),
-        );
-        assert!(owner.will_discovery_owed(), "the Will put off is forgotten");
-        if outcome.is_none() {
-            stored.remove(0);
-        }
-        Sent::next(&mut owner, &stored).stored(&mut owner);
-    }
-}
-
-/// A Will that is not retained waits for no other of its topic: it leaves no
-/// value there.
-#[test]
-fn a_will_that_is_not_retained_waits_for_no_other_of_its_topic() {
+fn a_retained_will_waits_for_no_other_of_its_topic() {
     let mut stored = three();
     stored[1].spec.topic = bytes(PUMP);
-    stored[1].spec.retain = false;
+    let stored = &stored[..2];
     let mut owner = world();
-    Sent::next(&mut owner, &stored).unknown(&mut owner);
-    Sent::next(&mut owner, &stored);
+    let first = Sent::next(&mut owner, stored).unknown(&mut owner);
+    Sent::next(&mut owner, stored).stored(&mut owner);
+    assert!(!owner.will_discovery_owed(), "it is read for nothing");
+    let again = delay(&first.receipt(&mut owner, FENCED));
+    ends(&mut owner, again);
+    Sent::next(&mut owner, &stored[..1]).stored(&mut owner);
+    assert!(!owner.will_discovery_owed());
 }
 
 /// The Wills of unknown outcome take all the places that there are: no other

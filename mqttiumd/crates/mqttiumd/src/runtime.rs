@@ -10393,7 +10393,6 @@ impl Runtime<'_> {
                 mqttiumd_core::owner::WillDeferredReason::Fanout => "fanout_capacity",
                 mqttiumd_core::owner::WillDeferredReason::ReceiptCapacity => "receipt_capacity",
                 mqttiumd_core::owner::WillDeferredReason::StoreRefusal => "store_refusal",
-                mqttiumd_core::owner::WillDeferredReason::Topic => "topic",
             };
             self.events
                 .emit(

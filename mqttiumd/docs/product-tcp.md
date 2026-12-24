@@ -2150,6 +2150,9 @@ The Wills are read in the order in which their clients connected, in passes over
 those there were when the pass began: newer clients that keep dying do not hold
 back the Will of an older one. A CONNECT that waits for the Will of its ClientID
 asks the store for it once, then again when that Will has gone.
+Between a Will and what other clients publish on its topic, their Wills included,
+no order is promised when the store refused or lost the Will: it is published
+again, after them, and a retained one stays the value of the topic.
 No historical intention row remains after cancellation or admission.
 
 The original Will uses kind 8 actions 5/6 and kind 17 for the admission. The
