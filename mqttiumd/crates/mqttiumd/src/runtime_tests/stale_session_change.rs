@@ -38,9 +38,9 @@ fn release_answer(runtime: &mut Runtime<'_>, operation: OperationId) {
 }
 
 /// G0, an MQTT 5 subscriber, has a tracked PINGRESP written whose receipt
-/// is not collected, and a claim of a delivery the store refuses certainly
-/// (not fenced): the owner closes G0 for the capacity, a closing reply
-/// that only marks G0's flush in the dispatch. A and C open in one
+/// is not collected, and a claim of a delivery that the store refuses for
+/// want of capacity: the owner closes G0 for it, a closing reply that only
+/// marks G0's flush in the dispatch. A and C open in one
 /// lifecycle. The box holds G0's close, then A's session change and
 /// CONNACK; C's answer is queued. One dispatch accepts G0's close and A's
 /// change and stops at the CONNACK. G0's transport writes its frames before
@@ -176,7 +176,9 @@ fn a_session_change_survives_a_closing_flush_that_drains_a_later_one() {
                 effect: claim_effect,
                 operation: claim_operation,
                 reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                    mqttiumd_contract::outcome::RejectReason::PreconditionFailed,
+                    mqttiumd_contract::outcome::RejectReason::CapacityExceeded(
+                        mqttiumd_contract::capacity::Resource::ExchangeSlots,
+                    ),
                 )),
             })
             .unwrap();
