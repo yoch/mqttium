@@ -4,6 +4,7 @@ use super::*;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
 use crate::contract::ids::LogicalTime;
+use crate::contract::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::SubscriptionOptions;
@@ -473,4 +474,67 @@ fn an_unknown_wide_keeps_its_reservations() {
     assert_eq!(owner.wide_admissions, 0);
     assert!(sessions().all(|session| owner.session_claimable(session)));
     assert!(sessions().all(|session| owner.queued_count(session) == Some(1)));
+}
+
+/// The sweep removes the expired copies of a wide message a page at a time,
+/// and the removal of some may be known before the answer to the command that
+/// stored them. Each gives one place back to its receiver, whichever is first.
+#[test]
+fn an_expired_wide_copy_is_released_once() {
+    for answered_first in [true, false] {
+        let mut owner = world(MIN_WIDE_TARGETS);
+        owner.set_queue_limit(4);
+        let kept = applied(&mut owner, publish(1, Qos::AtLeastOnce, false, None));
+        applied(&mut owner, reply(&kept, false));
+        let mut input = publish(2, Qos::ExactlyOnce, false, None);
+        if let Input::Packet {
+            packet: InboundPacket::Publish { expiry, .. },
+            ..
+        } = &mut input
+        {
+            *expiry = Some(MessageExpiry {
+                observed: MessageTime { logical: 0 },
+                interval: 60,
+            });
+        }
+        let expiring = applied(&mut owner, input);
+        let publication = {
+            let (_, command) = command(&expiring);
+            command.recipe.get().wide().expect("wide").publication()
+        };
+        let removed: Vec<_> = (2..)
+            .zip(0..MIN_WIDE_TARGETS as u32)
+            .map(|(session, index)| ExpiredDelivery {
+                delivery: DeliveryId { publication, index },
+                target: SessionId::new(session),
+                payload_len: 1,
+                qos: Qos::ExactlyOnce,
+            })
+            .collect();
+        let counts = |owner: &Owner, count| {
+            (2..)
+                .take(MIN_WIDE_TARGETS)
+                .filter(|session| owner.queued_count(SessionId::new(*session)) == Some(count))
+                .count()
+        };
+        assert_eq!(counts(&owner, 2), MIN_WIDE_TARGETS);
+
+        let (first, second) = removed.split_at(MIN_WIDE_TARGETS / 2);
+        let sweep = |owner: &mut Owner, page: &[ExpiredDelivery]| {
+            let deliveries = BoundedVec::from_slice(page, page.len()).expect("fits");
+            applied(owner, Input::MessagesExpired { deliveries });
+        };
+        if answered_first {
+            applied(&mut owner, reply(&expiring, false));
+        }
+        sweep(&mut owner, first);
+        assert_eq!(counts(&owner, 1), first.len());
+        assert_eq!(counts(&owner, 2), second.len());
+        if !answered_first {
+            applied(&mut owner, reply(&expiring, false));
+        }
+        assert_eq!(counts(&owner, 1), first.len());
+        sweep(&mut owner, second);
+        assert_eq!(counts(&owner, 1), MIN_WIDE_TARGETS);
+    }
 }
