@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The memory of the packets that have arrived and that the core has not admitted yet: one account, one line for those that lack room, and what is done in a shortage, when neither the free room nor the store can serve the first in the line. That one goes past the limit, one connection at a time and two of the longest packets at most, and a client that holds room in vain is closed once it has had its time. With QoS 2 clients whose PUBREL is behind a packet that waits, clients that read no answer before their send returns, silent ones, long answers that nobody reads, and connections that end.",
+  "summary": "The memory of the packets that have arrived and that the core has not admitted yet: one account, one line for those that lack room, and what is done in a shortage, when neither the free room nor the store can serve the first in the line. That one goes past the limit, one connection at a time and two of the longest packets at most, and a client that holds room in vain is closed once it has had its time. With QoS 2 clients whose PUBREL is behind a packet that waits, clients that read no answer before their send returns, silent ones, long answers that nobody reads, clients that do not read what others send to them, and connections that end, at once or behind what the store takes.",
   "issues": [
     648
   ],
@@ -44,11 +44,15 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -72,10 +76,14 @@
       "property": "WhoWaitsIsServed",
       "disabled_actions": {
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -99,7 +107,9 @@
       "property": "NobodyHoldsInVain",
       "disabled_actions": {
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -124,10 +134,14 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -152,10 +166,14 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -177,6 +195,8 @@
       ],
       "property": "WhoWaitsIsServed",
       "disabled_actions": {
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -198,6 +218,10 @@
       ],
       "property": "WhoWaitsIsServed",
       "disabled_actions": {
+        "EndsLater": "nothing is left to the store when a client is closed; tested in repaired-unread-messages",
+        "Gone": "nothing is left to the store when a client is closed; tested in repaired-unread-messages",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -221,11 +245,15 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
-        "Rest": "some client sends for ever; tested in repaired-small-packets"
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
       }
     },
     {
@@ -249,11 +277,16 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
-        "Rest": "some client sends for ever; tested in repaired-small-packets"
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
     {
@@ -277,11 +310,15 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
-        "Rest": "some client sends for ever; tested in repaired-small-packets"
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
       }
     },
     {
@@ -304,7 +341,9 @@
       "disabled_actions": {
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
         "Leave": "no connection ends by itself; tested in repaired-ends",
-        "Rest": "some client sends for ever; tested in repaired-small-packets"
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
       }
     },
     {
@@ -329,11 +368,15 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -359,11 +402,15 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -388,11 +435,15 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -418,11 +469,15 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -448,11 +503,15 @@
       "disabled_actions": {
         "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -479,7 +538,9 @@
         "Commit": "every client sends requests; tested in repaired-behind-long-answers",
         "Fill": "no output is full; tested in repaired-blocked-senders",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-long-answers-than-a-turn"
       }
     },
@@ -506,7 +567,9 @@
       "disabled_actions": {
         "Fill": "no output is full; tested in repaired-blocked-senders",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-long-answers-than-a-turn"
       }
     },
@@ -531,11 +594,70 @@
       "disabled_actions": {
         "Close": "no client is silent; tested in repaired-a-silent-client",
         "Commit": "every client sends requests; tested in repaired-behind-long-answers",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Fill": "no output is full; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
-        "Rest": "some client sends for ever; tested in repaired-small-packets"
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-unread-messages.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "others send to both clients, so it is Takes that answers them; tested in repaired-blocked-senders",
+        "Fill": "no output is full; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-behind-unread-messages.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain",
+        "TheOthersPassABoundedPart"
+      ],
+      "property": "WhoSendsIsAdmitted",
+      "disabled_actions": {
+        "Answer": "the first client is one that others send to, so it is Takes that answers it, and the other reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Fill": "no output is full; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
     {
@@ -830,20 +952,24 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "AllThatIsHeldIsBounded",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test an_unread_answer_keeps_its_room_until_it_has_left was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/arriving_room.rs",
+          "test": "an_unread_answer_keeps_its_room_until_it_has_left"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-an-unread-answer-holds-its-packets.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsWronged",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test a_turn_waits_for_a_request_that_the_store_has_beside_an_unread_answer was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_turn_waits_for_a_request_that_the_store_has_beside_an_unread_answer"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-an-unread-answer-takes-no-time.cfg",
@@ -851,10 +977,42 @@
       "expect": "liveness",
       "property": "WhoWaitsIsServed",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test a_client_that_reads_no_long_answer_is_closed_in_a_shortage was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_client_that_reads_no_long_answer_is_closed_in_a_shortage"
+        }
+      ]
+    },
+    {
+      "config": "MArrivingRoom-mut-what-waits-behind-unread-messages-is-the-stores.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/arriving_room.rs",
+          "test": "an_answer_that_cannot_leave_wakes_the_first_in_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MArrivingRoom-mut-an-end-waits-for-its-client.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs",
+          "test": "an_end_for_room_comes_behind_what_the_store_takes"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/arriving_room.rs",
+          "test": "an_end_for_room_gives_no_new_time_to_a_client_that_reads"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-reach-a-pubrel-behind-a-small-publish.cfg",
@@ -915,6 +1073,18 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoAnswersFillTheRoomWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-packets-behind-unread-messages.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPacketsBehindUnreadMessagesWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-an-end-behind-the-store.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndBehindTheStoreWitness"
     },
     {
       "config": "MArrivingRoom-reach-a-client-that-reads-late-is-closed.cfg",

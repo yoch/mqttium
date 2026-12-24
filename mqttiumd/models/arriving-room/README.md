@@ -24,7 +24,9 @@ It proves nothing of the Rust code and replaces none of its tests.
    will give back, are less than what the first in the line needs. The store
    gives back every whole packet but in two cases, in which only the client
    can: all the places of its connection wait for a PUBREL, or its answers
-   cannot leave because it does not read. It never gives back a long answer
+   cannot leave because it does not read. This second case begins as soon as its
+   socket takes no more, though the store has yet to answer: what others send to
+   it fills the socket too. The store never gives back a long answer
    that has not left, and goes on with the packets beside it. The shortage is
    judged when the account changes, and when a connection enters one of these
    two cases, which moves no byte.
@@ -45,6 +47,11 @@ It proves nothing of the Rust code and replaces none of its tests.
    with a new room, when somebody waits again after nobody did, and when the
    connection leaves the line. The room of an acknowledgement begins nothing.
    Once it is over the client is closed at the next shortage.
+8. **An end does not wait for its client.** When something of the connection
+   waits for the client, it ends at once. If not, its input ends, the packet
+   that was on its way is dropped, and the store takes what came before. All
+   that it holds counts as coming back from then on, so nothing that the client
+   does, or leaves undone, may keep it.
 
 ## Why a turn
 
@@ -111,9 +118,9 @@ packet does, and its room gives no new time either. So for the client that puts
 a short PUBREL in a long record, that PUBREL asks: `LongPubrel` says which
 clients do, whatever the reason. `repaired-long-pubrels` and
 `repaired-long-pubrels-in-a-full-room` hold for them. The case of both kinds
-above needs no properties there: a client of MQTT 3.1.1 can meet it. It is closed
-then. A client beside it that sends at QoS 1, or that has no more messages at
-QoS 2 than its places, is not, and has the room that it asks for
+above needs no properties there: a client of MQTT 3.1.1 can meet it. It is
+closed then. A client beside it that sends at QoS 1, or that has no more
+messages at QoS 2 than its places, is not, and has the room that it asks for
 (`repaired-beside-clients-of-both-kinds`, `repaired-beside-them-at-qos2`). One
 that has more at QoS 2 can be closed too, though its PUBRELs are short
 (`reach-a-client-beside-them-is-closed`).
@@ -140,6 +147,26 @@ Such clients can fill the room alone (`reach-long-answers-fill-the-room`), some
 with one more request in the line, some not. The first ones have their turn,
 then their time. The others have their time. A client behind them has its
 packets admitted (`repaired-behind-long-answers`).
+
+## Messages that a client does not read
+
+A client that publishes at QoS 1 also has subscriptions, and does not read what
+others send to it. Its socket takes no more. Nothing of its own is written to
+its output then: the answers to its packets are held back, each one keeps its
+place, and the packets behind them stay
+(`reach-packets-behind-unread-messages`). The store seems to have them, but each
+answer that it gives stays too. If they counted as the store's, there would be
+no shortage, so no turn, and nobody would be closed: the line would stop for
+ever (`mut-what-waits-behind-unread-messages-is-the-stores`). So the refusal of
+the socket decides, not the number of places that wait.
+
+The cost is that such a connection counts as waiting for its client a little
+early, while the store still has some of its packets.
+
+An end that waits stops the line in the same way, since its room counts as
+coming back (`mut-an-end-waits-for-its-client`). The client may stop reading
+once its input has ended (`reach-an-end-behind-the-store`): the end has its own
+time, and what the client reads makes it no longer.
 
 ## When the others never pause
 
@@ -231,7 +258,11 @@ The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
 | `Fill` | 4 | the output of the client is full | `an_output_that_becomes_full_wakes_the_first_in_the_line`; `packets_that_wait_for_their_client_are_not_those_of_the_store` (`mut-what-waits-for-its-client-is-the-stores`); `a_slow_store_is_no_shortage` |
 | `Answer` | 4 | the client reads an answer, and sends its PUBREL or its next message; a long answer that has left gives its room back | `a_pubrel_behind_a_small_publish_is_read`; `an_unread_answer_keeps_its_room_until_it_has_left` |
 | `Pass`, `Over` | 7 | the time of the client passes, and is over | `a_late_store_uses_nothing_of_the_time_of_a_client` (`mut-a-time-runs-while-the-store-has-them`); `only_the_time_of_a_client_that_can_act_is_used` (the same, `mut-a-time-runs-in-the-line`, `mut-a-time-begins-again-at-each-wait`, `mut-a-time-begins-again-at-each-shortage`); `a_long_pubrel_gives_no_new_time`, `a_long_pubrel_that_waited_gives_no_new_time` (`mut-a-long-pubrel-gives-a-new-time`); `a_client_that_reads_no_long_answer_is_closed_in_a_shortage` (`mut-an-unread-answer-takes-no-time`) |
-| `Close` | 7 | the client is closed | `a_silent_client_is_closed_and_a_slow_one_is_kept`; `a_slow_client_is_kept_without_a_shortage` (`mut-the-end-of-its-time-closes-it`) |
+| `Refuses` | 4 | the socket takes no more, and the transport says so to the room | `an_answer_that_cannot_leave_wakes_the_first_in_the_line` (`mut-what-waits-behind-unread-messages-is-the-stores`); `clients_that_read_too_little_leave_the_room_to_the_others` |
+| `Takes` | 4 | the client has read, and the answers that were held back leave | `an_answer_that_cannot_leave_wakes_the_first_in_the_line` |
+| `Close` | 7, 8 | the client is closed, at once: something waits for it, or the store has nothing of it | `a_silent_client_is_closed_and_a_slow_one_is_kept`; `a_slow_client_is_kept_without_a_shortage` (`mut-the-end-of-its-time-closes-it`) |
+| `EndsLater` | 8 | the client is closed: its input ends, and the store takes what came before | `an_end_for_room_comes_behind_what_the_store_takes` (`mut-an-end-waits-for-its-client`) |
+| `Gone` | 8 | the store has taken it all, or the time of the end is over | `an_end_for_room_gives_no_new_time_to_a_client_that_reads` (`mut-an-end-waits-for-its-client`); `a_client_that_does_not_read_ends_at_once_for_room_as_one_that_sends_no_more` |
 | `Leave` | 3 | the connection ends or is taken over, and gives back all it has, with the room that comes at that moment | `a_connection_that_ends_gives_all_its_room_back` (`mut-an-end-keeps-the-room`) |
 | `Rest` | - | nobody sends any more | - |
 
@@ -267,5 +298,6 @@ The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
   closed for it.
 - PUBRELs that end nothing. In the model each one ends an exchange. One that
   ends nothing takes its room and gives it back, and no time begins with it.
-- The moment when an answer that frees a place is being written. The message of
-  an MQTT 5 client may then wait for that place, behind no PUBREL.
+- Long answers, or messages at QoS 2, of a client that does not read what others
+  send to it either. Each case is here alone.
+- How long an end may take: only that it comes whatever the client does.

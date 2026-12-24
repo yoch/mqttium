@@ -21,15 +21,18 @@
 (*                                                                         *)
 (* The store gives back the room of a whole packet, but for two cases in   *)
 (* which only the client can: all the places of its connection wait for a  *)
-(* PUBREL, or no answer can leave because the client does not read. There  *)
-(* is a shortage when the free room, and what the store alone will give    *)
-(* back, are less than what the first in the line needs. In a shortage:    *)
+(* PUBREL, or no answer can leave because the client does not read, its    *)
+(* answers or what others send to it. There is a shortage when the free    *)
+(* room, and what the store alone will give back, are less than what the   *)
+(* first in the line needs. In a shortage:                                 *)
 (* - the first in the line goes on past the limit, one connection at a     *)
 (*   time: its turn. It reads two of the longest packets at most, and what *)
 (*   it asks for meanwhile is not in the line. The turn ends when the      *)
 (*   account is within the limit again;                                    *)
 (* - a client that has had its time and still holds room in vain is closed.*)
-(*   No time runs for a connection in the line.                            *)
+(*   No time runs for a connection in the line. The connection ends at     *)
+(*   once if something of it waits for its client. If not, its input ends, *)
+(*   and the store takes what came before, for a while at most.            *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -47,6 +50,8 @@ CONSTANTS
                     \* for room
     LongAnswers,    \* those of `Long' that send requests: each is served at once, and has an answer
                     \* that counts 1
+    Flooded,        \* those that others send messages to, more than what is between the broker and
+                    \* the client can hold. They publish at QoS 1
     OneThread,      \* those whose client reads no answer before its send returns
     Silent,         \* those whose client may stop at any moment
     Longest,        \* what the longest packet that is allowed counts
@@ -81,7 +86,9 @@ Mutations == {
     "a-long-pubrel-gives-a-new-time",
     "an-answer-keeps-no-room",
     "an-unread-answer-holds-its-packets",
-    "an-unread-answer-takes-no-time"
+    "an-unread-answer-takes-no-time",
+    "what-waits-behind-unread-messages-is-the-stores",
+    "an-end-waits-for-its-client"
 }
 
 VARIABLES
@@ -97,6 +104,9 @@ VARIABLES
                     \* or its answer waits for the client to read ("answer"), or for the output
                     \* that is "full", or the "pubrel" is to come]
     unread,         \* [Connections -> its long answers that the client has not read]
+    refuses,        \* [Connections -> BOOLEAN: its socket takes no more until the client reads]
+    ending,         \* [Connections -> BOOLEAN: its input has ended for the room that it held, and
+                    \* the store takes what came before]
     line,           \* those that wait for room, the first one first
     count,          \* the room taken
     turn,           \* the connection that goes past the limit, 0 without one
@@ -115,8 +125,9 @@ VARIABLES
 
 turnVars == <<turn, past, moved>>
 timeVars == <<time, waits, excused, passed>>
-vars == <<sent, now, size, given, lane, place, unread, line, count, turnVars, timeVars, look,
-          ended, wronged>>
+outVars == <<refuses, ending>>
+vars == <<sent, now, size, given, lane, place, unread, outVars, line, count, turnVars, timeVars,
+          look, ended, wronged>>
 
 Counts(c, i) == IF c \in Long \/ (c \in Growing /\ i > 2) THEN 2 ELSE 1
 First(c) == [i \in 1..(IF c \in Paced THEN 1 ELSE Flight) |-> Counts(c, i)]
@@ -128,11 +139,13 @@ Next1(c) == IF c \in Once THEN <<>> ELSE <<Counts(c, Flight)>>
 
 Init ==
     /\ Mutation \in Mutations /\ LongAnswers \subseteq Long \ (Qos2 \cup Counted) /\ Own < 2
+    /\ Flooded \subseteq Connections \ (Qos2 \cup LongAnswers)
     /\ sent = [c \in Connections |-> First(c)]
     /\ now = [c \in Connections |-> "none"]
     /\ size = [c \in Connections |-> 0] /\ given = [c \in Connections |-> 0]
     /\ lane = [c \in Connections |-> <<>>] /\ place = [c \in Connections |-> "free"]
     /\ unread = [c \in Connections |-> 0]
+    /\ refuses = [c \in Connections |-> FALSE] /\ ending = [c \in Connections |-> FALSE]
     /\ line = <<>> /\ count = 0 /\ turn = 0 /\ past = 0 /\ moved = FALSE
     /\ time = [c \in Connections |-> "no"] /\ waits = [c \in Connections |-> 0]
     /\ excused = [c \in Connections |-> FALSE] /\ passed = [c \in Connections |-> 0]
@@ -150,16 +163,20 @@ InLane(c, where) ==
 Kept(c) == IF Mutation = "an-answer-keeps-no-room" THEN 0 ELSE unread[c]
 Holds(c) == InLane(c, "room") + given[c] + Kept(c)
 
-\* Its whole packets wait for what its client alone can do.
+\* Its whole packets wait for what its client alone can do. If its socket takes no more, that is so
+\* though the store has yet to answer: no answer will leave.
 Stuck(c) ==
     /\ lane[c] # <<>>
-    /\ place[c] \in {"full", "pubrel"} \/ (place[c] = "answer" /\ c \in Qos2)
+    /\ \/ place[c] \in {"full", "pubrel"} \/ (place[c] = "answer" /\ c \in Qos2)
+       \/ /\ refuses[c] /\ place[c] # "free"
+          /\ Mutation # "what-waits-behind-unread-messages-is-the-stores"
 \* An answer that it has not read holds none of them: the store goes on with these.
 SeemsStuck(c) ==
     Stuck(c) \/ (Mutation = "an-unread-answer-holds-its-packets" /\ unread[c] > 0)
 OfTheStore ==
     Total([c \in Connections |->
-              IF SeemsStuck(c) /\ Mutation # "what-waits-for-its-client-is-the-stores"
+              IF ending[c] THEN Holds(c)
+              ELSE IF SeemsStuck(c) /\ Mutation # "what-waits-for-its-client-is-the-stores"
               THEN 0 ELSE InLane(c, "room")], Connections)
 
 \* What a packet asks for.
@@ -176,9 +193,9 @@ Shortage == Waiting # <<>> /\ count + Asks(Head(Waiting)) > Limit + OfTheStore
 \* A client holds room, the broker reads it, and it alone can give some back: its packets wait for
 \* it, or its answers do.
 CanAct(c) ==
-    \/ now[c] = "room"
-    \/ now[c] # "asks" /\ Stuck(c) /\ InLane(c, "room") > 0
-    \/ now[c] # "asks" /\ Kept(c) > 0 /\ Mutation # "an-unread-answer-takes-no-time"
+    /\ ~ending[c] /\ now[c] # "asks"
+    /\ \/ now[c] = "room" \/ (Stuck(c) /\ InLane(c, "room") > 0)
+       \/ Kept(c) > 0 /\ Mutation # "an-unread-answer-takes-no-time"
 \* Whether its time runs.
 Runs(c) ==
     /\ Waiting # <<>>
@@ -244,7 +261,7 @@ Passes(e) ==
                      THEN 0
                      ELSE IF now[c] = "asks" THEN least(passed[c] + gifts(c), AtMost + 1)
                      ELSE passed[c]]
-AtTheEnd == Looks /\ Times /\ Passes(0)
+AtTheEnd == UNCHANGED outVars /\ Looks /\ Times /\ Passes(0)
 
 \* The turn ends, or not, and the line is `q' but for that. Whoever still asks for room at the end
 \* of its turn goes in the line.
@@ -355,15 +372,15 @@ Admit(c) ==
     /\ AtTheEnd
 
 \* The store has the message. A client that reads has its answer: at QoS 2 the place waits for its
-\* PUBREL, which comes behind all that it has sent before.
+\* PUBREL, which comes behind all that it has sent before. Nothing is read once its input has ended.
+Sends(c, q) == sent' = [sent EXCEPT ![c] = IF ending[c] THEN @ ELSE @ \o q]
 Answered(c) ==
     IF c \in Qos2
-    THEN /\ place' = [place EXCEPT ![c] = "pubrel"]
-         /\ sent' = [sent EXCEPT ![c] = Append(@, Pubrel(c))]
-    ELSE place' = [place EXCEPT ![c] = "free"] /\ sent' = [sent EXCEPT ![c] = @ \o Next1(c)]
+    THEN place' = [place EXCEPT ![c] = "pubrel"] /\ Sends(c, <<Pubrel(c)>>)
+    ELSE place' = [place EXCEPT ![c] = "free"] /\ Sends(c, Next1(c))
 Commit(c) ==
     /\ place[c] = "store"
-    /\ IF c \in OneThread \cup Silent
+    /\ IF refuses[c] \/ c \in (OneThread \cup Silent) \ Flooded
        THEN place' = [place EXCEPT ![c] = "answer"] /\ UNCHANGED sent
        ELSE Answered(c)
     /\ UNCHANGED <<now, size, given, lane, unread, line, count, turnVars, ended, wronged>>
@@ -377,10 +394,10 @@ Reads(c) == c \notin OneThread \/ (sent[c] = <<>> /\ now[c] = "none")
 \* Such a client reads an answer when it wants, or when its send has returned. A long one gives its
 \* room back.
 Answer(c) ==
-    /\ Reads(c) /\ UNCHANGED <<now, size, given, lane, ended, wronged>>
+    /\ Reads(c) /\ ~refuses[c] /\ UNCHANGED <<now, size, given, lane, ended, wronged>>
     /\ IF unread[c] > 0
        THEN /\ unread' = [unread EXCEPT ![c] = @ - 1] /\ count' = count + Kept(c)' - Kept(c)
-            /\ sent' = [sent EXCEPT ![c] = @ \o Next1(c)]
+            /\ Sends(c, Next1(c))
             /\ Turns(IsOver(moved, count'), moved, line) /\ UNCHANGED place
        ELSE /\ place[c] \in {"answer", "full"} /\ Answered(c)
             /\ UNCHANGED <<unread, line, count, turnVars>>
@@ -388,23 +405,36 @@ Answer(c) ==
 
 \* It does not read, and its answers fill what is between it and the broker.
 Fill(c) ==
-    /\ place[c] = "answer" /\ c \notin Qos2 /\ (c \in Silent \/ ~Reads(c))
+    /\ place[c] = "answer" /\ c \notin Qos2 \cup Flooded /\ (c \in Silent \/ ~Reads(c))
     /\ place' = [place EXCEPT ![c] = "full"]
     /\ UNCHANGED <<sent, now, size, given, lane, unread, line, count, turnVars, ended, wronged>>
     /\ AtTheEnd
+
+\* What others send to a client fills its socket, and no answer leaves. This may last though the
+\* client reads a little from time to time. Once it has read enough, the answers leave.
+Refuses(c) ==
+    /\ c \in Flooded /\ ~refuses[c] /\ refuses' = [refuses EXCEPT ![c] = TRUE]
+    /\ UNCHANGED <<sent, now, size, given, lane, place, unread, ending, line, count, turnVars,
+                   ended, wronged>>
+    /\ Looks /\ Times /\ Passes(0)
+Takes(c) ==
+    /\ refuses[c] /\ Reads(c) /\ refuses' = [refuses EXCEPT ![c] = FALSE]
+    /\ IF place[c] = "answer" THEN Answered(c) ELSE UNCHANGED <<sent, place>>
+    /\ UNCHANGED <<now, size, given, lane, unread, ending, line, count, turnVars, ended, wronged>>
+    /\ Looks /\ Times /\ Passes(0)
 
 \* The time of a client passes. One that is silent may act when little of it is left, or never. One
 \* that does all it can acts in time, unless it could not.
 Pass(c) ==
     /\ Runs(c) /\ time[c] = "no" /\ c \in Silent
     /\ time' = [time EXCEPT ![c] = "some"] /\ waits' = [waits EXCEPT ![c] = @ + 1]
-    /\ UNCHANGED <<sent, now, size, given, lane, place, unread, line, count, turnVars, excused,
-                   passed, look, ended, wronged>>
+    /\ UNCHANGED <<sent, now, size, given, lane, place, unread, outVars, line, count, turnVars,
+                   excused, passed, look, ended, wronged>>
 Over(c) ==
     /\ Runs(c) /\ time[c] # "over" /\ (c \in Silent \/ excused[c])
     /\ time' = [time EXCEPT ![c] = "over"]
-    /\ UNCHANGED <<sent, now, size, given, lane, place, unread, line, count, turnVars, waits,
-                   excused, passed, look, ended, wronged>>
+    /\ UNCHANGED <<sent, now, size, given, lane, place, unread, outVars, line, count, turnVars,
+                   waits, excused, passed, look, ended, wronged>>
 
 \* A connection ends, and all that it holds goes back. The client comes back with a new one, which
 \* has no rank. A takeover is the same.
@@ -412,18 +442,37 @@ End(c) ==
     /\ sent' = [sent EXCEPT ![c] = First(c)] /\ now' = [now EXCEPT ![c] = "none"]
     /\ size' = [size EXCEPT ![c] = 0] /\ given' = [given EXCEPT ![c] = 0]
     /\ lane' = [lane EXCEPT ![c] = <<>>] /\ place' = [place EXCEPT ![c] = "free"]
-    /\ unread' = [unread EXCEPT ![c] = 0]
+    /\ unread' = [unread EXCEPT ![c] = 0] /\ refuses' = [refuses EXCEPT ![c] = FALSE]
+    /\ ending' = [ending EXCEPT ![c] = FALSE]
     /\ count' = count - (IF Mutation = "an-end-keeps-the-room" THEN InLane(c, "room") ELSE Holds(c))
     /\ Turns(turn = c \/ IsOver(moved, count'), moved, Without(line, c))
     /\ Looks /\ Times /\ Passes(c)
 Leave(c) == ended < Ends /\ ended' = ended + 1 /\ End(c) /\ UNCHANGED wronged
 
-\* In a shortage, a client that had its time is closed.
-Close(c) ==
+\* In a shortage, a client that had its time is closed. If something waits for it, or if the store
+\* has nothing of it, the connection ends at once.
+IsClosed(c) ==
     /\ time[c] = "over" /\ Runs(c)
     /\ Shortage \/ Mutation = "the-end-of-its-time-closes-it"
-    /\ wronged' = (wronged \/ c \notin Silent \/ ~Shortage)
-    /\ End(c) /\ UNCHANGED ended
+    /\ wronged' = (wronged \/ c \notin Silent \/ ~Shortage) /\ UNCHANGED ended
+WaitsForItsClient(c) == Stuck(c) \/ unread[c] > 0
+AtOnce(c) ==
+    \/ lane[c] = <<>> /\ unread[c] = 0
+    \/ WaitsForItsClient(c) /\ Mutation # "an-end-waits-for-its-client"
+Close(c) == IsClosed(c) /\ AtOnce(c) /\ End(c)
+
+\* Otherwise only the packet that was on its way is dropped, and nothing more is read. Its room
+\* counts as coming back from now on: that must not depend on the client any more.
+EndsLater(c) ==
+    /\ IsClosed(c) /\ ~AtOnce(c) /\ ending' = [ending EXCEPT ![c] = TRUE]
+    /\ sent' = [sent EXCEPT ![c] = <<>>] /\ now' = [now EXCEPT ![c] = "none"]
+    /\ size' = [size EXCEPT ![c] = 0] /\ given' = [given EXCEPT ![c] = 0]
+    /\ count' = count - given[c] /\ UNCHANGED <<lane, place, unread, refuses>>
+    /\ Turns(IsOver(moved, count'), moved, line) /\ Looks /\ Times /\ Passes(0)
+\* The store has taken all of it, or nothing for a while. The client may have stopped to read since.
+Gone(c) ==
+    /\ ending[c] /\ (Mutation = "an-end-waits-for-its-client" => ~WaitsForItsClient(c))
+    /\ End(c) /\ UNCHANGED <<ended, wronged>>
 
 \* Two packets were not enough. The connection waits in its turn as long as some room can move: a
 \* packet arrives, the store has one to admit, or the time of a client runs. It is closed when
@@ -445,14 +494,15 @@ TooMuch(c) ==
 Rest ==
     /\ \A c \in Connections :
         /\ sent[c] = <<>> /\ now[c] = "none" /\ lane[c] = <<>> /\ place[c] = "free"
-        /\ unread[c] = 0
+        /\ unread[c] = 0 /\ ~ending[c]
     /\ UNCHANGED vars
 
 Next ==
     \/ Serve \/ Turn \/ Rest
     \/ \E c \in Connections : \/ Read(c) \/ Arrive(c) \/ Admit(c) \/ Commit(c)
                               \/ Answer(c) \/ Fill(c) \/ Pass(c) \/ Over(c)
-                              \/ Leave(c) \/ Close(c) \/ TooMuch(c)
+                              \/ Refuses(c) \/ Takes(c)
+                              \/ Leave(c) \/ Close(c) \/ EndsLater(c) \/ Gone(c) \/ TooMuch(c)
 
 \* The broker and the store do what they can in the end, and so do the clients that are not
 \* silent. Time that is used stays used, and shortages come and go: strong fairness for these two.
@@ -460,9 +510,10 @@ Fair ==
     /\ WF_vars(Serve \/ Turn)
     /\ \A c \in Connections :
         /\ WF_vars(Read(c)) /\ WF_vars(Admit(c)) /\ WF_vars(Commit(c))
-        /\ WF_vars(Fill(c)) /\ WF_vars(TooMuch(c))
-    /\ \A c \in Silent : SF_vars(Over(c)) /\ SF_vars(Close(c))
-    /\ \A c \in Connections \ Silent : WF_vars(Arrive(c)) /\ WF_vars(Answer(c))
+        /\ WF_vars(Fill(c)) /\ WF_vars(TooMuch(c)) /\ WF_vars(Gone(c))
+    /\ \A c \in Silent : SF_vars(Over(c)) /\ SF_vars(Close(c) \/ EndsLater(c))
+    /\ \A c \in Connections \ Silent :
+        WF_vars(Arrive(c)) /\ WF_vars(Answer(c)) /\ WF_vars(Takes(c))
 Spec == Init /\ [][Next]_vars /\ Fair
 
 -----------------------------------------------------------------------------
@@ -474,7 +525,10 @@ TypeOK ==
     /\ size \in [Connections -> 0..2 \cup {WithProperties}] /\ given \in [Connections -> 0..2]
     /\ place \in [Connections -> {"free", "store", "answer", "full", "pubrel"}]
     /\ time \in [Connections -> {"no", "some", "over"}]
-    /\ \A c \in Connections : (now[c] = "none") = (size[c] = 0)
+    /\ refuses \in [Connections -> BOOLEAN] /\ ending \in [Connections -> BOOLEAN]
+    /\ \A c \in Connections :
+        /\ (now[c] = "none") = (size[c] = 0)
+        /\ ending[c] => sent[c] = <<>> /\ now[c] = "none"
     /\ turn \in Connections \cup {0} /\ (turn = 0) = (past = 0) /\ (moved => turn # 0)
 
 \* Whoever asks for room is in the line once, or goes on in its turn.
@@ -555,6 +609,10 @@ NoOthersFillItAgainWitness ==
     ~(\E c \in Counted : passed[c] > 0 /\ now[c] = "asks" /\ InLane(c, "room") > 0)
 NoAnswersFillTheRoomWitness ==
     ~(Shortage /\ OfTheStore = 0 /\ Total(unread, Connections) >= Limit)
+NoPacketsBehindUnreadMessagesWitness ==
+    ~(Shortage /\ OfTheStore = 0 /\ \E c \in Flooded : place[c] = "store" /\ InLane(c, "room") > 0)
+NoEndBehindTheStoreWitness ==
+    ~(Waiting # <<>> /\ \E c \in Connections : ending[c] /\ InLane(c, "room") > 0 /\ Stuck(c))
 NoTurnOfTwoPacketsWitness == past < 2 * Longest
 NoOverdueClientIsKeptWitness ==
     ~(\E c \in Connections : time[c] = "over" /\ Runs(c) /\ ~Shortage)
