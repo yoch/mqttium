@@ -269,9 +269,9 @@ packet. At QoS 1 or 2 it is loaded beside half of the share at most, and at
 QoS 0 it is sent when no other waits. The journal's `transit_messages_limit`
 record gives what the run obtained: `setting`, `of` and `total_bytes` as above,
 `transit_bytes`, the whole, `arriving_bytes`, the part of the packets that
-arrive, `shares`, the number of shares of the two others, `qos0_bytes` and
-`loaded_bytes`, what each share is, and `accepting_bytes`, the room of the
-messages being accepted.
+arrive, `shares`, the number of shares of each of the two others, `share_bytes`,
+what one share is, and `accepting_bytes`, the room of the messages being
+accepted.
 
 In the `log` mode, what an image of the store takes while it is written is not
 in the limit: until then the messages that end keep their memory, and the rows

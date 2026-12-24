@@ -1719,6 +1719,14 @@
         "max_connections": {
           "$ref": "#/$defs/count_integer"
         },
+        "max_connections_bound": {
+          "enum": [
+            "written",
+            "global_max_clients",
+            "open files",
+            "memory"
+          ]
+        },
         "max_exchange_slots": {
           "$ref": "#/$defs/count_integer"
         },
