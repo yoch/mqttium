@@ -482,6 +482,9 @@ pub enum OpenError {
     /// read: refused from its header, whose version this is, before anything
     /// is replayed or cut.
     UnsupportedLogFormat(u16),
+    /// The log beside this image holds what the image does not: it is taken
+    /// into it first. Refused before anything is written.
+    LogHoldsMore,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
     /// `PRAGMA quick_check` found the file damaged; its first lines.
@@ -3294,9 +3297,21 @@ impl SqliteStore {
         run: impl Into<RunLimits>,
         policy: Option<&StoragePolicy>,
     ) -> Result<(Self, Option<SessionClockAnchor>), OpenError> {
+        Self::open_under_if(path, run, policy, || Ok(()))
+    }
+
+    /// [`open_under`](Self::open_under), unless `admits` refuses it: called
+    /// under the writer's lock, before the file is opened for writing.
+    pub fn open_under_if(
+        path: &Path,
+        run: impl Into<RunLimits>,
+        policy: Option<&StoragePolicy>,
+        admits: impl FnOnce() -> Result<(), OpenError>,
+    ) -> Result<(Self, Option<SessionClockAnchor>), OpenError> {
         let run = run.into();
         let ((meta, held), stored) =
             StoredState::read_as::<PayloadSize, _>(path, policy, |rows| {
+                admits()?;
                 Ok((rows.meta(), rows.held()?))
             })?;
         run.admit(&meta.limits, &held)

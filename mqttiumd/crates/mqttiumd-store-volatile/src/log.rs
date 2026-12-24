@@ -1371,14 +1371,89 @@ impl LogStore {
         policy: Option<StoragePolicy>,
         require_existing: bool,
     ) -> Result<Self, OpenError> {
-        Self::open_with_points(
+        Self::open_for(
             path,
             incarnation,
-            run.into(),
+            &run.into(),
             policy,
             require_existing,
             Points::default(),
         )
+    }
+
+    /// Whether the log beside the image at `path` may hold what the image does
+    /// not. A clean stop leaves a log without a frame, which holds nothing,
+    /// whatever store it is of. Nothing is changed.
+    ///
+    /// Without the lock of the store, the answer is that of a moment: a run
+    /// that lives may write more.
+    pub fn holds_more(path: &Path) -> Result<bool, OpenError> {
+        let wal_path = wal_path_for(path);
+        if !names_nothing(&next_path_for(path)) {
+            return Ok(true);
+        }
+        match named(&wal_path).map_err(OpenError::WriterLock)? {
+            Named::Missing => return Ok(false),
+            Named::File(_) => {}
+            Named::Other => return Ok(true),
+        }
+        let mut file = File::open(&wal_path).map_err(OpenError::WriterLock)?;
+        let len = file.metadata().map_err(OpenError::WriterLock)?.len();
+        Ok(read_wal_header(&file).is_err()
+            || !path.try_exists().map_err(OpenError::WriterLock)?
+            || !remaining_is_all_zero(&mut file, WAL_HEADER_LEN, len)?)
+    }
+
+    /// Refuses a store whose log [`holds_more`](Self::holds_more) than its
+    /// image, to one that opens the image alone and has the lock.
+    pub fn holds_no_more(path: &Path) -> Result<(), OpenError> {
+        if Self::holds_more(path)? {
+            return Err(OpenError::LogHoldsMore);
+        }
+        Ok(())
+    }
+
+    /// Writes what the log beside the image at `path` holds into the image,
+    /// as a start and a clean stop of this store do: the other stores read
+    /// the image alone. `false`: it held nothing. One that holds something and
+    /// that the open refuses is refused here too, as is a store that `run`
+    /// does not hold, and no file is changed.
+    pub fn take_in(
+        path: &Path,
+        run: &RunLimits,
+        policy: Option<&StoragePolicy>,
+    ) -> Result<bool, OpenError> {
+        Self::take_in_with_points(path, run, policy, Points::default())
+    }
+
+    /// [`take_in`](Self::take_in) with a hook at the store points.
+    #[cfg(feature = "log-write-points")]
+    pub fn take_in_with_store_hook(
+        path: &Path,
+        run: &RunLimits,
+        policy: Option<&StoragePolicy>,
+        hook: StoreHook,
+    ) -> Result<bool, OpenError> {
+        Self::take_in_with_points(path, run, policy, Points { hook: Some(hook) })
+    }
+
+    fn take_in_with_points(
+        path: &Path,
+        run: &RunLimits,
+        policy: Option<&StoragePolicy>,
+        points: Points,
+    ) -> Result<bool, OpenError> {
+        if !Self::holds_more(path)? {
+            return Ok(false);
+        }
+        if !path.try_exists().map_err(OpenError::WriterLock)? {
+            return Err(OpenError::Corrupt);
+        }
+        // Never used: the store exists.
+        let incarnation = StoreIncarnation::new(1);
+        // Under the limits it has: the store that opens next takes its own.
+        Self::open_with_points(path, incarnation, run, policy.cloned(), true, points)?.compact()?;
+        Ok(true)
     }
 
     /// [`open_or_create`](Self::open_or_create) with a hook at the store
@@ -1392,10 +1467,10 @@ impl LogStore {
         require_existing: bool,
         hook: StoreHook,
     ) -> Result<Self, OpenError> {
-        Self::open_with_points(
+        Self::open_for(
             path,
             incarnation,
-            run.into(),
+            &run.into(),
             policy,
             require_existing,
             Points { hook: Some(hook) },
@@ -1408,10 +1483,25 @@ impl LogStore {
         self.points.hook = hook;
     }
 
+    fn open_for(
+        path: &Path,
+        incarnation: StoreIncarnation,
+        run: &RunLimits,
+        policy: Option<StoragePolicy>,
+        require_existing: bool,
+        points: Points,
+    ) -> Result<Self, OpenError> {
+        let mut opened =
+            Self::open_with_points(path, incarnation, run, policy, require_existing, points)?;
+        opened.adopt(run)?;
+        Ok(opened)
+    }
+
+    /// Opens a store that `run` holds. One that exists keeps its own limits.
     fn open_with_points(
         path: &Path,
         incarnation: StoreIncarnation,
-        run: RunLimits,
+        run: &RunLimits,
         policy: Option<StoragePolicy>,
         require_existing: bool,
         mut points: Points,
@@ -1526,7 +1616,7 @@ impl LogStore {
             next_path: &next_path,
         };
         let read = read_log(&paths, &mut store, checkpoint_rev, incarnation)?;
-        store.check(&run)?;
+        store.check(run)?;
         // The first write: what a killed `durable` run left in the write-ahead
         // log of its file goes into the file, before that name is removed.
         let lease = checkpoint.into_lease()?;
@@ -1596,7 +1686,7 @@ impl LogStore {
             alloc_len: wal_alloc_len,
         } = segment;
 
-        let mut opened = Self {
+        Ok(Self {
             store,
             path: path.to_path_buf(),
             temp_dir,
@@ -1648,9 +1738,7 @@ impl LogStore {
             #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),
-        };
-        opened.adopt(&run)?;
-        Ok(opened)
+        })
     }
 
     /// Puts the store under the limits of this run. A replay decides the
@@ -1967,6 +2055,11 @@ impl LogStore {
         // not done.
         if self.repair.is_some() {
             self.repair_now()?;
+        }
+        // Frames that wrote nothing, which a crash left before their cut: they
+        // moved no revision, and a clean stop leaves a log without a frame.
+        if self.store.revision == self.wal_base_rev && self.wal_len > WAL_HEADER_LEN {
+            self.rollback_wal_to(WAL_HEADER_LEN);
         }
         // A checkpoint is reported done only once the log holds nothing
         // past its end (a frame that was not committed and whose cut
@@ -4540,6 +4633,65 @@ mod tests {
     };
     use super::{InlineBounds, Path, TAG_REPLAY_IN_PAGES};
     use super::{next_path_for, wal_path_for};
+
+    /// A frame that wrote nothing is cut from the log. A crash between the two
+    /// leaves it: the checkpoint cuts it, though no revision moved.
+    #[test]
+    fn a_checkpoint_leaves_no_frame_that_wrote_nothing() {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-idle-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let incarnation = StoreIncarnation::new(1);
+        let open = || LogStore::open_or_create(&path, incarnation, limits(), None, false).unwrap();
+        let mut store = open();
+        let expected = store.snapshot().unwrap();
+        assert!(!LogStore::holds_more(&path).unwrap());
+        store.prepare_frame(1, |buf| {
+            encode_expire_messages_record(buf, at(1), None, 1);
+        });
+        store.flush_prepared_frame().unwrap();
+        drop(store);
+        assert!(LogStore::holds_more(&path).unwrap());
+        assert!(LogStore::take_in(&path, &limits().into(), None).unwrap());
+        assert!(!LogStore::holds_more(&path).unwrap());
+        assert_eq!(open().snapshot().unwrap(), expected);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The same, when the cut fails: the checkpoint is not done, and a frame
+    /// written after it is not followed by those.
+    #[cfg(feature = "log-write-points")]
+    #[test]
+    fn a_frame_written_after_a_failed_cut_is_the_last_of_its_log() {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-failed-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let incarnation = StoreIncarnation::new(1);
+        let open = || LogStore::open_or_create(&path, incarnation, limits(), None, false);
+        let mut store = open().unwrap();
+        for _ in 0..4 {
+            store.prepare_frame(1, |buf| {
+                encode_expire_messages_record(buf, at(1), None, 1);
+            });
+            store.flush_prepared_frame().unwrap();
+        }
+        store.set_store_hook(Some(Box::new(|point| match point {
+            super::StorePoint::FrameCut => Err(std::io::ErrorKind::Other.into()),
+            _ => Ok(()),
+        })));
+        assert!(store.compact().is_err());
+        store.set_store_hook(None);
+        let client_id = b"after".to_vec();
+        store
+            .admin(AdminCommand::CreateSession { client_id })
+            .unwrap();
+        let expected = store.snapshot().unwrap();
+        drop(store);
+        assert_eq!(open().unwrap().snapshot().unwrap(), expected);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     /// The frame of each of `commands` in a log whose store has `policy`.
     fn frames(

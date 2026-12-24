@@ -5,6 +5,7 @@ use mqttiumd_store_sqlite::{
     PolicyInventory, PolicyMaintenanceError, PolicyTransition, PolicyTransitionPoint,
     SECURE_SCHEMA_VERSION, SqliteStore,
 };
+use mqttiumd_store_volatile::LogStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -265,6 +266,13 @@ fn observe(point: PolicyTransitionPoint, barrier: Option<&(PathBuf, String)>) {
 }
 
 fn execute(options: Options) -> Result<Value, Value> {
+    // A plan, and the backup of an `apply`, are made of the image alone.
+    if !matches!(LogStore::holds_more(&options.db), Ok(false)) {
+        let mut outcome = refusal("store_log_not_in_image");
+        outcome["recovery"] =
+            json!("stop the broker; if it was killed, start it on this store and stop it first");
+        return Err(outcome);
+    }
     let old = load_policy(&options.old, "invalid_old_policy")?;
     let new = load_policy(&options.new, "invalid_new_policy")?;
     match options.action {

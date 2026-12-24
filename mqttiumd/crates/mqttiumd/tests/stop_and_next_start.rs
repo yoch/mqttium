@@ -20,6 +20,9 @@
 //! | finite expiry, cut | would count it from the start | yes: it is counted from the stop |
 //! | finite expiry, DISCONNECT with expiry 0 | would keep the session | yes: it ends |
 //! | never expires, cut | keeps the session | nothing to commit |
+//!
+//! The next start may be in another storage mode: it finds what a start in
+//! the same mode would.
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
@@ -135,6 +138,16 @@ struct Broker {
 
 impl Broker {
     fn start(directory: &Path, label: &str, mode: &[&str]) -> Self {
+        Self::try_start(directory, label, mode)
+            .unwrap_or_else(|refused| panic!("{label}: no readiness line: {refused:?}"))
+    }
+
+    /// The broker, or the status and the text of one that refuses to start.
+    fn try_start(
+        directory: &Path,
+        label: &str,
+        mode: &[&str],
+    ) -> Result<Self, (Option<i32>, String)> {
         let events = directory.join(format!("{label}.jsonl"));
         // An opening waits for the medium, which other suites share.
         let patient = directory.join("patient.conf");
@@ -149,23 +162,29 @@ impl Broker {
             .arg(&events)
             .args(mode)
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let mut ready = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut ready)
             .unwrap();
+        let mut errors = child.stderr.take().unwrap();
         let address = ready
             .strip_prefix("mqttiumd ready ")
             .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|text| text.trim_end_matches(',').parse().ok())
-            .unwrap_or_else(|| panic!("unexpected readiness line: {ready:?}"));
-        Self {
+            .and_then(|text| text.trim_end_matches(',').parse().ok());
+        let Some(address) = address else {
+            let mut text = String::new();
+            errors.read_to_string(&mut text).unwrap();
+            return Err((child.wait().unwrap().code(), text));
+        };
+        std::thread::spawn(move || std::io::copy(&mut errors, &mut std::io::stderr()));
+        Ok(Self {
             child,
             address,
             events,
-        }
+        })
     }
 
     fn records(&self, kind: &str) -> Vec<serde_json::Value> {
@@ -408,4 +427,181 @@ fn a_volatile_stop_leaves_what_the_table_says() {
 #[test]
 fn a_volatile_kill_leaves_what_the_table_says() {
     table("volatile", VOLATILE, Signal::SIGKILL);
+}
+
+/// Nothing writes a snapshot but a stop.
+const SNAPSHOT_AT_STOP: &[&str] = &["--storage-mode", "volatile", "--snapshot-interval", "3600"];
+const MODES: [&[&str]; 3] = [LOG, DURABLE, SNAPSHOT_AT_STOP];
+const SENT: [&str; 4] = ["before a clean stop", "one", "two", "three"];
+
+/// A message at QoS 1, acknowledged.
+fn publish(address: SocketAddr, message: &str) {
+    let (mut publisher, _) = connect(address, "publisher", 0, false);
+    let mut body = Vec::new();
+    text("kept", &mut body);
+    body.extend_from_slice(&[0, 9, 0]);
+    body.extend_from_slice(message.as_bytes());
+    send(&mut publisher, 0x32, &body);
+    let (first, _) = read_frame(&mut publisher).unwrap();
+    assert_eq!(first, 0x40, "PUBACK");
+}
+
+/// The messages that wait for the client that is away. It acknowledges none
+/// but one sent now, which shows that no other comes.
+fn waiting(address: SocketAddr) -> Vec<String> {
+    let (mut away, present) = connect(address, "away", NEVER, false);
+    assert!(present, "its session is kept");
+    publish(address, "last");
+    let mut messages = Vec::new();
+    loop {
+        let (first, body) = read_frame(&mut away).unwrap();
+        assert_eq!(first & 0xf0, 0x30, "a PUBLISH");
+        let id = 2 + "kept".len();
+        // No property.
+        let message = String::from_utf8(body[id + 3..].to_vec()).unwrap();
+        if message == "last" {
+            send(&mut away, 0x40, &body[id..id + 2]);
+            leave(away, &[0xe0, 0]);
+            return messages;
+        }
+        messages.push(message);
+    }
+}
+
+/// A store with the messages of `SENT` for a client that is away, the first
+/// followed by a clean stop, the others by `signal`.
+fn left_by(mode: &[&str], signal: Signal) -> Directory {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let directory = Directory(std::env::temp_dir().join(format!(
+        "mqttiumd-mode-{}-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&directory.0).unwrap();
+    let mut broker = Broker::start(&directory.0, "first", mode);
+    let (mut away, _) = connect(broker.address, "away", NEVER, false);
+    subscribe(&mut away, "kept");
+    leave(away, &[0xe0, 0]);
+    publish(broker.address, SENT[0]);
+    assert!(broker.end(Signal::SIGTERM).success());
+    let mut broker = Broker::start(&directory.0, "second", mode);
+    for message in &SENT[1..] {
+        publish(broker.address, message);
+    }
+    broker.end(signal);
+    directory
+}
+
+/// The start that follows, in each of the other modes, then one in the first
+/// mode again: each finds the messages of `kept`, once.
+fn every_other_mode_finds(mode: &[&str], signal: Signal, kept: &[&str]) {
+    for other in MODES.into_iter().filter(|other| *other != mode) {
+        let directory = left_by(mode, signal);
+        for (label, next) in [("other", other), ("back", mode)] {
+            let mut broker = Broker::start(&directory.0, label, next);
+            assert_eq!(
+                waiting(broker.address),
+                kept,
+                "{mode:?}, {signal}, {next:?}"
+            );
+            assert!(broker.end(Signal::SIGTERM).success());
+        }
+    }
+}
+
+#[test]
+fn a_store_that_the_log_mode_left_is_whole_in_the_other_modes() {
+    every_other_mode_finds(LOG, Signal::SIGKILL, &SENT);
+    every_other_mode_finds(LOG, Signal::SIGTERM, &SENT);
+}
+
+#[test]
+fn a_store_that_the_durable_mode_left_is_whole_in_the_other_modes() {
+    every_other_mode_finds(DURABLE, Signal::SIGKILL, &SENT);
+    every_other_mode_finds(DURABLE, Signal::SIGTERM, &SENT);
+}
+
+/// A kill leaves the last snapshot, whatever the mode of the next start.
+#[test]
+fn a_store_that_the_volatile_mode_left_is_its_last_snapshot_in_the_other_modes() {
+    every_other_mode_finds(SNAPSHOT_AT_STOP, Signal::SIGKILL, &SENT[..1]);
+    every_other_mode_finds(SNAPSHOT_AT_STOP, Signal::SIGTERM, &SENT);
+}
+
+/// A log that the `log` mode refuses is refused in every mode with the same
+/// words, and kept: damaged before its end, of another store, or alone.
+#[test]
+fn a_log_that_is_refused_is_refused_in_every_mode_and_kept() {
+    let directory = left_by(LOG, Signal::SIGKILL);
+    let store = directory.0.join("store.sqlite");
+    let log = directory.0.join("store.sqlite.mlog");
+    let whole = std::fs::read(&log).unwrap();
+    let mut damaged = whole.clone();
+    damaged[60] ^= 1;
+    let foreign = std::fs::read(left_by(LOG, Signal::SIGKILL).0.join("store.sqlite.mlog")).unwrap();
+    for (case, bytes) in [
+        ("damaged", &damaged),
+        ("foreign", &foreign),
+        ("alone", &whole),
+    ] {
+        std::fs::write(&log, bytes).unwrap();
+        if case == "alone" {
+            std::fs::remove_file(&store).unwrap();
+        }
+        let refused = MODES.map(|mode| {
+            let label = format!("{case}-{}", mode[1]);
+            let refused = Broker::try_start(&directory.0, &label, mode).err();
+            let (status, text) = refused.unwrap_or_else(|| panic!("{label} starts"));
+            assert_eq!(status, Some(2), "{label}: {text}");
+            assert!(std::fs::read(&log).unwrap() == *bytes, "{label}: kept");
+            let line = text.lines().find(|line| line.contains("refused"));
+            line.unwrap_or_else(|| panic!("{label}: {text}")).to_owned()
+        });
+        assert_eq!(refused[1], refused[0], "{case}");
+        assert_eq!(refused[2], refused[0], "{case}");
+    }
+}
+
+/// `mqttiumd policy` works on the image alone: it refuses a store whose log
+/// holds more, and not the one of a clean stop.
+#[test]
+fn a_change_of_policy_is_refused_while_the_log_holds_more_than_the_image() {
+    for (signal, code) in [
+        (Signal::SIGKILL, "store_log_not_in_image"),
+        (Signal::SIGTERM, "invalid_old_policy"),
+    ] {
+        let directory = left_by(LOG, signal);
+        let of = |name: &str| {
+            directory
+                .0
+                .join(name)
+                .into_os_string()
+                .into_string()
+                .unwrap()
+        };
+        let (none, store) = (of("none.json"), of("store.sqlite"));
+        for (action, last) in [
+            ("plan", ["--out".to_owned(), of("plan.json")].to_vec()),
+            (
+                "apply",
+                [
+                    "--plan".into(),
+                    none.clone(),
+                    "--backup".into(),
+                    of("backup.sqlite"),
+                ]
+                .to_vec(),
+            ),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+                .args(["policy", action, "--db", &store])
+                .args(["--old-identities", &none, "--new-identities", &none])
+                .args(last)
+                .output()
+                .unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(answer["code"], code, "{action}: {answer}");
+            assert_eq!(output.status.code(), Some(2), "{action}");
+        }
+    }
 }

@@ -1428,6 +1428,22 @@ the last whole snapshot is lost. A periodic snapshot under way at the signal
 is given up and none starts after it, since the last one holds all of it: a
 broker killed during the last one goes back to the snapshot before both.
 
+**Changing the storage mode.** A start in another mode finds what a start in
+the same mode would find, after a clean stop and after a kill. After a kill in
+`log` mode, a start in `durable` mode or in `volatile` mode with snapshots
+first writes a whole image of the store, or two if one was being written: it
+takes that time once, and the memory that `log` mode takes for this store. The
+journal then has `log_checkpoint_saved` with `forced` true. A stop asked for
+meanwhile waits for the image. What a killed run left in a log that `log` mode
+refuses, damaged or of another store, refuses the start in these modes too, and
+the log is kept. A start in these modes while a broker in `log` mode is still
+ending may be refused with `store_log_not_in_image`: start again. `volatile`
+mode without snapshots reads no store.
+
+`mqttiumd policy plan` and `apply` do not write that image. They refuse a
+store that a killed `log` mode left, with `store_log_not_in_image`: start the
+broker on it once and stop it, then run them again.
+
 ## Live receipt retirement
 
 [ADR 0027](decisions/0027-live-receipt-retirement.md) separates result
@@ -1584,7 +1600,7 @@ files, each at the `ops` level and once per occurrence
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
 | `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
 | `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it; or, with `cause: InvalidData`, a state that no start would accept, a defect of the broker with which every attempt fails, while the files keep every acknowledged write): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
-| `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop) |
+| `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop, or that of a start in another mode after a kill in `log` mode) |
 
 The checkpoint of a clean stop that fails is reported as
 `log_checkpoint_failed` with its `cause` and `forced: true`, and the stop

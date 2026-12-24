@@ -6210,6 +6210,10 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
             mqttiumd_store_sqlite::SCHEMA_VERSION | mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION,
         ) => Failure::plain("security_policy_mismatch"),
         OpenError::OverLimit(over) => Failure::over_limit(&over),
+        OpenError::LogHoldsMore => Failure {
+            names: vec![("recovery", "start the broker again".to_owned())],
+            ..Failure::plain("store_log_not_in_image")
+        },
         OpenError::SchemaVersion(version) => Failure::other_format(
             format!("schema {version}"),
             format!(
@@ -6308,6 +6312,41 @@ fn still_starting() -> Result<(), Failure> {
     }
 }
 
+/// Opens the store of the `durable` mode, whose log was taken in. It is looked
+/// at once more, under the lock: a run in `log` mode may have lived at the
+/// first look, and be gone since. (The store of the `volatile` mode does it
+/// by itself.)
+fn open_durable(
+    path: &Path,
+    limits: RunLimits,
+    policy: Option<&mqttiumd_store_sqlite::StoragePolicy>,
+) -> Result<(SqliteStore, Option<SessionClockAnchor>), Failure> {
+    SqliteStore::open_under_if(path, limits, policy, || {
+        mqttiumd_store_volatile::LogStore::holds_no_more(path)
+    })
+    .map_err(database_open_error)
+}
+
+/// Puts into the store what a run of the `log` mode that was killed left in
+/// its log: the other modes do not read it. A stop asked for meanwhile is
+/// heard once the image is written.
+fn take_log_in(
+    path: &Path,
+    limits: &RunLimits,
+    policy: Option<&mqttiumd_store_sqlite::StoragePolicy>,
+    events: Option<&Events>,
+) -> Result<(), Failure> {
+    let taken = mqttiumd_store_volatile::LogStore::take_in(path, limits, policy)
+        .map_err(database_open_error)?;
+    if !taken {
+        return Ok(());
+    }
+    if let Some(events) = events {
+        let _ = events.emit("log_checkpoint_saved", json!({"details":{"forced":true}}));
+    }
+    still_starting()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_store_and_epoch(
     path: &Path,
@@ -6331,9 +6370,9 @@ fn open_store_and_epoch(
             if !exists && require_existing {
                 return Err(Failure::plain("existing_database_missing"));
             }
+            take_log_in(path, &limits, policy.as_ref(), clock_wait.events)?;
             let sqlite = if exists {
-                let (sqlite, clock) = SqliteStore::open_under(path, limits, policy.as_ref())
-                    .map_err(database_open_error)?;
+                let (sqlite, clock) = open_durable(path, limits, policy.as_ref())?;
                 session_clock = Some(clock);
                 sqlite
             } else {
@@ -6401,6 +6440,7 @@ fn open_store_and_epoch(
             if !exists && require_existing {
                 return Err(Failure::plain("existing_database_missing"));
             }
+            take_log_in(path, &limits, policy.as_ref(), clock_wait.events)?;
             let mut random = [0u8; 8];
             getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
             let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
@@ -6835,6 +6875,174 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files of `dir`, with their bytes.
+    fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let paths = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        paths
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect()
+    }
+
+    /// A stop asked for at any step of a start that takes the log in: the
+    /// start ends as stopped or goes on, and the next one finds everything.
+    /// A log that `log` mode refuses is refused in its words in these modes,
+    /// beside a stop too.
+    #[test]
+    fn a_stop_while_the_log_is_taken_in_loses_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-stopped-take-in-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let open = |opening: &Progress, storage_mode| {
+            crate::child_spawns::settle();
+            let limits = limits(STORED_BYTES).into();
+            let (clock, wait) = (Arc::new(SystemClock::new().unwrap()), ClockWait::NONE);
+            bootstrap_bound(
+                opening,
+                &path,
+                clock,
+                false,
+                None,
+                false,
+                storage_mode,
+                limits,
+                wait,
+            )
+        };
+        let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened().get();
+        // The epoch of this run is in its log alone.
+        let (store, _) = open(&Progress::default(), StorageMode::Log).unwrap();
+        let first = last_opened(&store);
+        drop(store);
+        let left = files(&dir);
+        let restore = |left: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>| {
+            for path in files(&dir).keys() {
+                std::fs::remove_file(path).unwrap();
+            }
+            for (path, bytes) in left {
+                std::fs::write(path, bytes).unwrap();
+            }
+        };
+        let snapshot_interval = Some(Duration::from_secs(3600));
+        let volatile = StorageMode::Volatile { snapshot_interval };
+        let mut refusals = Vec::new();
+        for storage_mode in [StorageMode::Log, StorageMode::Durable, volatile] {
+            restore(&left);
+            let whole = Progress::default();
+            drop(open(&whole, storage_mode).unwrap());
+            let mut stopped = 0;
+            let apart = usize::try_from(whole.steps() / 40).unwrap() + 1;
+            for step in (0..=whole.steps()).step_by(apart) {
+                restore(&left);
+                let stop = Arc::new(AtomicBool::new(step == 0));
+                let opening = Progress::until(Arc::clone(&stop));
+                let done = AtomicBool::new(false);
+                let opened = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while opening.steps() < step && !done.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                    });
+                    let opened = open(&opening, storage_mode);
+                    done.store(true, Ordering::Relaxed);
+                    opened.map(|(store, _)| last_opened(&store))
+                });
+                match opened {
+                    Ok(epoch) => assert_eq!(epoch, first + 1),
+                    Err(refused) => {
+                        assert_eq!(refused.code, "startup_cancelled");
+                        stopped += 1;
+                        let (store, _) = open(&Progress::default(), storage_mode).unwrap();
+                        // The stopped run may have opened its own just before.
+                        assert!(last_opened(&store) > first, "stopped at {step}");
+                    }
+                }
+            }
+            assert!(stopped > 0);
+
+            // Of a format that this version does not read.
+            let mut other = left.clone();
+            other.get_mut(&dir.join("store.sqlite.mlog")).unwrap()[4..6].copy_from_slice(&[0, 99]);
+            restore(&other);
+            let refused = open(&Progress::default(), storage_mode).err().unwrap();
+            assert_eq!(refused.code, "store_format_unsupported");
+            let stop = Progress::until(Arc::new(AtomicBool::new(true)));
+            let beside_a_stop = open(&stop, storage_mode).err().unwrap();
+            refusals.push([refused.fields(), beside_a_stop.fields()]);
+            assert!(files(&dir) == other, "a file changed");
+        }
+        assert_eq!(refusals[1], refusals[0]);
+        assert_eq!(refusals[2], refusals[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run in `log` mode that lives when another one looks at its log, and
+    /// is killed before that one has the lock of the store: the start is
+    /// refused, changes no file and says what to do. The next one finds
+    /// everything.
+    #[test]
+    fn a_log_written_after_it_was_looked_at_refuses_the_start() {
+        let snapshot_interval = Some(Duration::from_secs(3600));
+        let volatile = StorageMode::Volatile { snapshot_interval };
+        for (mode, storage_mode) in [("durable", StorageMode::Durable), ("volatile", volatile)] {
+            let dir = std::env::temp_dir().join(format!(
+                "mqttiumd-late-log-{mode}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("store.sqlite");
+            let limits = RunLimits::from(limits(STORED_BYTES));
+            let open = |storage_mode| {
+                crate::child_spawns::settle();
+                let opened = bootstrap_bound(
+                    &Progress::default(),
+                    &path,
+                    Arc::new(SystemClock::new().unwrap()),
+                    false,
+                    None,
+                    false,
+                    storage_mode,
+                    limits,
+                    ClockWait::NONE,
+                );
+                opened.unwrap().0
+            };
+            let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened();
+            // The epoch of this run is in its log alone.
+            let first = last_opened(&open(StorageMode::Log));
+            let before = files(&dir);
+            crate::child_spawns::settle();
+            let refused = if mode == "durable" {
+                open_durable(&path, limits, None).err()
+            } else {
+                let incarnation = StoreIncarnation::new(1);
+                mqttiumd_store_volatile::VolatileHandle::open_or_create(
+                    &path,
+                    incarnation,
+                    limits,
+                    None,
+                    false,
+                )
+                .map_err(database_open_error)
+                .err()
+            };
+            let refused = refused.expect("the log holds more");
+            assert_eq!(refused.code, "store_log_not_in_image", "{mode}");
+            let recovery = ("recovery", "start the broker again".to_owned());
+            assert_eq!(refused.names, [recovery], "{mode}");
+            assert!(files(&dir) == before, "{mode}: a file changed");
+            let next = last_opened(&open(storage_mode));
+            assert_eq!(next.get(), first.get() + 1, "{mode}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A store that holds more than the budget calculated for this run starts,

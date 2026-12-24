@@ -33,8 +33,8 @@ use mqttiumd_store_api::{
     AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
-use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
+use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -595,6 +595,12 @@ fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, O
     }
 }
 
+/// What the broker does before it opens the store at `path` in another mode.
+fn take_in(path: &Path, limits: Limits) -> Result<bool, OpenError> {
+    settle();
+    LogStore::take_in(path, &limits.into(), None)
+}
+
 /// A directory a crash left, and the state it must recover.
 struct Crashed {
     dir: TempDir,
@@ -648,10 +654,42 @@ impl Crashed {
         assert_eq!(again.snapshot().unwrap(), after, "{what}, again");
     }
 
+    /// The broker started in another mode finds the state, once the log is
+    /// taken in, and goes on; then the `log` mode finds what it wrote.
+    fn opens_in_another_mode(&self, what: &str) {
+        for durable in [true, false] {
+            let copy = self.copy("another-mode");
+            take_in(&copy.path, limits()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let more = AdminCommand::CreateSession {
+                client_id: b"in-another-mode".to_vec(),
+            };
+            let after = if durable {
+                let (mut store, _) = SqliteStore::open_under(&copy.path, limits(), None).unwrap();
+                assert_eq!(store.snapshot().unwrap(), self.expected, "{what}, durable");
+                store.admin(more).unwrap();
+                store.snapshot().unwrap()
+            } else {
+                let incarnation = StoreIncarnation::new(9);
+                let mut store =
+                    VolatileHandle::open_or_create(&copy.path, incarnation, limits(), None, true)
+                        .unwrap();
+                assert_eq!(store.snapshot().unwrap(), self.expected, "{what}, volatile");
+                store.admin(more).unwrap();
+                store.save_snapshot().unwrap();
+                store.snapshot().unwrap()
+            };
+            let again = copy.open().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(again.snapshot().unwrap(), after, "{what}, {durable}");
+        }
+    }
+
     /// The open is refused as corrupt and changes no file.
     fn refused(&self, what: &str) {
         let before = self.files();
         let error = self.open().expect_err(what);
+        assert!(matches!(error, OpenError::Corrupt), "{what}: {error:?}");
+        assert_eq!(self.files(), before, "{what}: every file is kept");
+        let error = take_in(&self.path, limits()).expect_err(what);
         assert!(matches!(error, OpenError::Corrupt), "{what}: {error:?}");
         assert_eq!(self.files(), before, "{what}: every file is kept");
     }
@@ -769,6 +807,58 @@ fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_ack
                 }
             }
             copy.recovers(&what);
+        }
+    }
+}
+
+/// The other modes read the image alone: what a crash at any boundary left in
+/// the log is taken into it first. A crash at any step of that leaves a store
+/// that opens whole in the three modes.
+#[test]
+fn a_log_is_taken_into_the_image_whole_whatever_step_is_interrupted() {
+    for point in EARLY.into_iter().chain(LATE) {
+        let crashed = crash_at(point, |_| Vec::new());
+        // At each of the steps, then with none interrupted.
+        for step in 0.. {
+            let copy = crashed.copy("taken");
+            let script = Arc::new(Mutex::new(Script::default()));
+            let mut note = hook(&script);
+            let mut left = step;
+            let taken = catch_unwind(AssertUnwindSafe(|| {
+                settle();
+                let crash = move |at| {
+                    note(at)?;
+                    if left == 0 {
+                        std::panic::panic_any(CRASH);
+                    }
+                    left -= 1;
+                    Ok(())
+                };
+                LogStore::take_in_with_store_hook(
+                    &copy.path,
+                    &limits().into(),
+                    None,
+                    Box::new(crash),
+                )
+            }));
+            let at = script.lock().unwrap().seen.last().copied();
+            let what = format!("{point:?}, taken in up to {at:?} ({step})");
+            let done = match taken {
+                Ok(taken) => {
+                    assert!(taken.unwrap_or_else(|e| panic!("{what}: {e:?}")), "{what}");
+                    assert!(!LogStore::holds_more(&copy.path).unwrap(), "{what}");
+                    true
+                }
+                Err(payload) => {
+                    assert!(is_crash(payload.as_ref()), "{what}");
+                    false
+                }
+            };
+            copy.opens_in_another_mode(&what);
+            copy.recovers(&what);
+            if done {
+                break;
+            }
         }
     }
 }
@@ -3961,6 +4051,9 @@ fn a_store_over_the_limits_of_the_run_is_refused_and_untouched() {
                 if over.limit == "max_sessions" && over.held == sessions as u64),
             "{point:?}: {error:?}"
         );
+        assert_eq!(every_file(&crashed.dir), before, "{point:?}");
+        let error = take_in(&crashed.path, low).expect_err("the store holds more");
+        assert!(matches!(error, OpenError::OverLimit(_)), "{error:?}");
         assert_eq!(every_file(&crashed.dir), before, "{point:?}");
         crashed.recovers(&format!("{point:?}"));
     }
