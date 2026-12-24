@@ -201,14 +201,7 @@ impl Runtime<'_> {
     /// or the owner would discard it: `will_discovery_startable`), while
     /// one is queued, or while the control lane has no room.
     pub(super) fn will_discovery_due(&self) -> Option<Instant> {
-        if !self.will_discovery_startable()
-            || self.control_room() == 0
-            || self
-                .control_inputs
-                .iter()
-                .chain(self.inputs.all())
-                .any(|input| matches!(input, Input::DiscoverWills))
-        {
+        if !self.will_discovery_startable() || self.control_room() == 0 || self.will_read_asked() {
             return None;
         }
         if self.owner.will_read_at_once() {
@@ -417,10 +410,9 @@ impl Runtime<'_> {
             ));
         }
         // The Will discovery: `discover_work_at`.
-        let discovery_queued = self
-            .control_inputs
-            .iter()
+        let discovery_queued = (self.control_inputs.iter())
             .chain(self.inputs.all())
+            .chain(&self.deferred_inputs)
             .any(|input| matches!(input, Input::DiscoverWills));
         if self.will_discovery_startable()
             && !discovery_queued

@@ -42,7 +42,7 @@ pub const LIFECYCLE_OPEN_RESERVE: usize = 4;
 /// the full resolution delay.
 pub const PROMPT_OPEN_RESOLUTIONS: usize = 4;
 
-/// The adapter's room for the answers of lifecycle and Will resolutions
+/// The adapter's room for the answers of lifecycle resolutions
 /// (`ResolveAndFence`), as it stands before a step
 /// (`Owner::set_resolution_room`). The adapter reserves the room of an
 /// answer when it accepts the resolution and returns it once the answer is
@@ -83,16 +83,16 @@ pub(super) fn no_resolution_room() -> Stop {
     })
 }
 
-/// The adapter's room for the `Persist`s of lifecycle and Will operations,
-/// as it stands before a step (`Owner::set_persist_room`). The adapter
+/// The adapter's room for the `Persist`s of lifecycle operations, as it
+/// stands before a step (`Owner::set_persist_room`). The adapter
 /// takes the room of a `Persist`'s answer when it accepts the `Persist`
 /// and returns it once the answer is disposed of; a `Persist` it cannot
 /// admit waits in the box, and with it every control and effect the box
 /// holds behind it, among which the session changes whose answers would
-/// return that room. So a lifecycle or Will `Persist` is emitted only when
+/// return that room. So a lifecycle `Persist` is emitted only when
 /// the room left, less those already waiting in the box, admits it: a
 /// step that finds none is handed back and taken up again once an answer
-/// of a lifecycle or Will operation is disposed of. The room the adapter
+/// of a lifecycle operation is disposed of. The room the adapter
 /// gives for the step that disposes of a `Persist`'s answer includes that
 /// answer's own: a follow-up of the answer (the close of an open whose
 /// connection ended, or of the session a refused takeover left) reuses it.
@@ -145,7 +145,7 @@ pub struct LifecycleRoom {
     pub control_pending: bool,
 }
 
-/// A step whose lifecycle or Will `Persist` finds no room for its answer:
+/// A step whose lifecycle `Persist` finds no room for its answer:
 /// it waits for an answer to be disposed of.
 pub(super) fn no_persist_room() -> Stop {
     no_resolution_room()
@@ -345,9 +345,9 @@ fn waiting() -> Stop {
 }
 
 impl Owner {
-    /// Whether a resolution of `operation`, a lifecycle or Will operation,
-    /// finds room for its answer beside the resolutions of live lifecycle
-    /// and Will operations already waiting in the box (`ResolutionRoom`).
+    /// Whether a resolution of `operation`, a lifecycle operation, finds
+    /// room for its answer beside the resolutions of live lifecycle
+    /// operations already waiting in the box (`ResolutionRoom`).
     pub(super) fn resolution_admitted(&self, operation: OperationId) -> bool {
         let room = &self.resolution_room;
         if room.free == usize::MAX {
@@ -359,11 +359,10 @@ impl Owner {
         let (mut waiting, mut own) = (0usize, 0usize);
         for effect in self.outbox.pending() {
             if let Effect::ResolveAndFence { operation: waits } = effect.effect()
-                && (self.will_operation_is_live(*waits)
-                    || self
-                        .lifecycle
-                        .iter()
-                        .any(|f| f.in_flight.operation == *waits))
+                && self
+                    .lifecycle
+                    .iter()
+                    .any(|f| f.in_flight.operation == *waits)
             {
                 waiting += 1;
                 own += usize::from(*waits == operation);
@@ -407,10 +406,9 @@ impl Owner {
             .take(draft.effects.count)
             .flatten()
             .filter(|effect| match effect.effect() {
-                Effect::Persist { command } => !matches!(
-                    command.recipe.get(),
-                    Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-                ),
+                Effect::Persist { command } => {
+                    !matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
+                }
                 Effect::LoadWills { .. } | Effect::ResolveAndFence { .. } => true,
                 _ => false,
             })
@@ -422,20 +420,19 @@ impl Owner {
     }
 
     /// The resolutions waiting in the box whose answer the adapter's
-    /// business lane does not keep: those of live lifecycle and Will
-    /// operations, answered on its control lane, and those of finished
-    /// operations, which it drops.
+    /// business lane does not keep: those of live lifecycle operations,
+    /// answered on its control lane, and those of finished operations,
+    /// which it drops.
     #[cold]
     fn unkept_resolutions_waiting(&self) -> usize {
         self.outbox
             .pending()
             .filter(|effect| {
                 matches!(effect.effect(), Effect::ResolveAndFence { operation }
-                    if self.will_operation_is_live(*operation)
-                        || self
-                            .lifecycle
-                            .iter()
-                            .any(|f| f.in_flight.operation == *operation)
+                    if self
+                        .lifecycle
+                        .iter()
+                        .any(|f| f.in_flight.operation == *operation)
                         || self.is_finished_operation(*operation))
             })
             .count()
@@ -454,8 +451,8 @@ impl Owner {
             waiting - self.unkept_resolutions_waiting()
         }
     }
-    /// Whether a lifecycle or Will `Persist` finds room for its answer
-    /// beside those already waiting in the box or drafted in this step
+    /// Whether a lifecycle `Persist` finds room for its answer beside
+    /// those already waiting in the box or drafted in this step
     /// (`PersistRoom`).
     pub(super) fn persist_admitted(&self, draft: &Draft) -> bool {
         let free = self.persist_room.free;
@@ -471,10 +468,8 @@ impl Owner {
             .filter(|effect| {
                 matches!(
                     effect.effect(),
-                    Effect::Persist { command } if matches!(
-                        command.recipe.get(),
-                        Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-                    )
+                    Effect::Persist { command }
+                        if matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
                 )
             })
             .count();
@@ -676,10 +671,7 @@ impl Owner {
     /// Whether an operation of `client_id`, on `session` and `connection`
     /// (`None` for a transportless expiry, whose placeholder generation is
     /// no connection), may join the live lifecycle flights (ADR 0069): any
-    /// operation joins an idle lifecycle, unless the drain barrier is
-    /// raised and a Will is being published, for which a subscription
-    /// change waits: it would find the operation in flight once the Will is
-    /// published, and the next Will before it. Otherwise neither it nor a
+    /// operation joins an idle lifecycle. Otherwise neither it nor a
     /// live flight is exclusive, a place is left, no live flight shares its
     /// client, session or connection, and a fresh open fits the sessions
     /// held plus the fresh opens in flight, an uncommitted expiry or close
@@ -689,7 +681,7 @@ impl Owner {
     /// [`LIFECYCLE_OPEN_RESERVE`] kept for opens.
     fn lifecycle_joins(&self, joining: Joining<'_>) -> bool {
         if self.lifecycle.is_empty() {
-            return !(self.lifecycle_barrier && self.will_holds_changes());
+            return true;
         }
         if joining.exclusive
             || self.lifecycle.len() >= MAX_CONCURRENT_SESSION_OPENS

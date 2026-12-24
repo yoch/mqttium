@@ -1065,7 +1065,7 @@ pub enum ControlRequest {
         expected: SessionClockAnchor,
         reading: SessionClockReading,
     },
-    /// A lifecycle or Will command or resolution, with the permit
+    /// A lifecycle command or resolution, with the permit
     /// reserved for its answer, which the answer carries.
     Lifecycle(OwnedEffect, ReplyPermit),
     /// Answered in the order of the control lane and touching no store:

@@ -214,42 +214,6 @@ The runtime tests that replay the progress counterexamples (the sidecar's
 selection changed: they now exercise the barrier and the reserve through the
 plan.
 
-## The turn of a subscription change
-
-`MChangeTurn` is a second, small model: subscription changes, session
-commands and Wills that all come without pause. A change goes to the store
-alone, and the changes that wait are tried again at each answer before any
-other work, so without a turn two clients that subscribe hold every open,
-every end and every Will (`mut-never-gives-way`). The change at the head of
-the line gives way once, to one group of session commands. It then waits for
-that group and for one Will at most, and no session command goes meanwhile:
-the read of the next Will would find it with the store, and that Will would
-pass the change in its turn (`mut-sessions-go-meanwhile`, which needs a flow
-of Wills none of which is put off).
-
-The read of a Will waits for no session command. If it did, clients that
-come and go without pause would hold it for ever
-(`mut-read-needs-no-session`). It holds none either: only a Will that was
-read, and waits for those with the store, has the others wait
-(`mut-session-passes-page`).
-
-The Wills are read in passes, and one that is put off is read again by each.
-Only the start of a pass waits for the delay between two: with that delay
-inside a pass, one Will put off slows all the others
-(`mut-delay-inside-a-pass`). A Will names its receivers and the routes: it
-waits for the change and the session commands ahead of it, and those that
-follow go behind it. The store refuses it otherwise
-(`mut-page-passes-change`, `mut-page-passes-session`,
-`mut-session-passes-will`).
-
-One change at most goes ahead of a Will once its read has started: the store
-answers that read before the change sent after it, and the Will then stands
-before the line. If the changes that come later could pass it, it would never
-leave (`mut-change-passes-page`, `mut-change-passes-page-for-ever`).
-This holds for a writer on its own thread. One that runs in the broker's pass
-answers a change at once and the read at the end of the pass: the changes of
-one pass, whose number is bounded, may go ahead of the Will.
-
 ## Running
 
 From `mqttiumd/`:
@@ -292,18 +256,3 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `WillPutOff` | `Owner::plan_will_page` on a Will that finds no receipt (`WillDeferredReason::ReceiptCapacity`) (`MReceiptWindow`). | see the sidecar's `replays` |
 | `AdmitWill` | `Owner::will_receipts_released`, the read that goes on where the pass waits (`Change::Wait`), then `Owner::plan_will_page`; the other continuations leave it the last receipt (`receipts::State::free`) (`MReceiptWindow`). | see the sidecar's `replays` |
 | `AdmitWillBehind` | The pass over the Wills that went on behind the one put off: only the defect `receipt-to-the-next-will` has it (`MReceiptWindow`). | see the sidecar's `replays` |
-| `SessionAsks` | a CONNECT, a DISCONNECT, a lost connection or an expiry, waiting in the runtime's `LifecycleQueue` | see the sidecar's `replays` |
-| `WillIsDue` | a pending Will whose delay is over: `Owner::will_discovery_owed` | see the sidecar's `replays` |
-| `SubscriptionComes` | a SUBSCRIBE or UNSUBSCRIBE that cannot go yet: `Runtime::defer`, which notes when it waits for the others and not for another change (`others_went`) | see the sidecar's `replays` |
-| `OthersGo` | with no packet deferred, `Runtime::discover_work_at`, then `Runtime::lifecycle_plan` in the same pass | see the sidecar's `replays` |
-| `GivesWay` | `Runtime::change_gives_way`, `Runtime::before_change`, called first by `Runtime::pop_selected_input` when an answer of the store has the deferred packets tried again | see the sidecar's `replays` |
-| `ReadGoes` | `Runtime::before_change`, called for the change at the head of the line whether it gave way or not. No session command goes meanwhile: the lifecycle choice offers none (`External::room`) and `Owner::lifecycle_joins` refuses one | `a_session_end_does_not_pass_a_subscription_that_waits_for_a_will` |
-| `ChangeGoes` | the deferred change admitted by `Owner::plan_pubsub_packet`, which needs an empty lifecycle and no Will (`Owner::will_holds_changes`) | see the sidecar's `replays` |
-| `ChangeAnswered` | the commit of the change applied, then `Runtime::retry_deferred` | see the sidecar's `replays` |
-| `SessionAnswered` | `Owner::plan_session_result`, `Owner::apply_session` | see the sidecar's `replays` |
-| `DelayEnds` | `WILL_DISCOVERY_THROTTLE` since the last read (`last_will_scan`), which `Runtime::will_read_goes` does without inside a pass | see the sidecar's `replays` |
-| `PageComes` | the answer to `LoadWills`, `Input::WillPage` | see the sidecar's `replays` |
-| `PageTaken` | `Owner::plan_will_page`; the page that waits for a change or a session command goes back to the head of the deferred packets (`Runtime::defer_will_page`) | see the sidecar's `replays` |
-| `WillPublished` | the answer to the Will's publication: `Owner::plan_will_result`; `Owner::dispatch` has the session commands behind it | see the sidecar's `replays` |
-| `Store` | the three answers of the store above | see the sidecar's `replays` |
-| `Broker` | the steps the broker takes by itself, for the fairness | see the sidecar's `replays` |

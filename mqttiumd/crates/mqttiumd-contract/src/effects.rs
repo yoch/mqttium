@@ -980,44 +980,42 @@ pub struct DispatchReport {
 struct ControlCounts {
     receipt: u32,
     session: u32,
-    will: u32,
-    /// The lifecycle and Will `Persist`s, of either kind above.
+    /// The lifecycle `Persist`s, counted above too.
     persist: u32,
     /// The other `Persist`s: the store commands of the ordinary lane.
     business_persists: u32,
     /// The effects whose answer the business lane of the store adapter
     /// keeps: the other `Persist`s, the Will reads, and the resolutions
-    /// (a lifecycle or Will resolution counted with them).
+    /// (a lifecycle resolution counted with them).
     replies: u32,
     /// The resolutions, of any operation.
     resolutions: u32,
 }
 
 impl ControlCounts {
-    /// Receipt, session and Will control, whether it is a lifecycle or
-    /// Will `Persist`, and whether its answer is a business reply.
-    fn classify(effect: &Effect) -> (bool, bool, bool, bool, bool) {
+    /// Receipt and session control, whether it is a lifecycle `Persist`,
+    /// and whether its answer is a business reply.
+    fn classify(effect: &Effect) -> (bool, bool, bool, bool) {
         match effect {
-            Effect::CollectReceipts { .. } => (true, false, false, false, false),
+            Effect::CollectReceipts { .. } => (true, false, false, false),
             Effect::CloseConnection { .. }
             | Effect::SessionChanged { .. }
-            | Effect::SessionRefused { .. } => (false, true, false, false, false),
-            Effect::LoadWills { .. } => (false, false, true, false, true),
+            | Effect::SessionRefused { .. } => (false, true, false, false),
             Effect::Persist { command } => match command.recipe.get() {
-                crate::command::Recipe::SessionLifecycle(_) => (false, true, false, true, false),
-                crate::command::Recipe::WillPublication(_) => (false, false, true, true, false),
-                _ => (false, false, false, false, true),
+                crate::command::Recipe::SessionLifecycle(_) => (false, true, true, false),
+                _ => (false, false, false, true),
             },
-            Effect::ResolveAndFence { .. } => (false, false, false, false, true),
-            _ => (false, false, false, false, false),
+            Effect::LoadWills { .. } | Effect::ResolveAndFence { .. } => {
+                (false, false, false, true)
+            }
+            _ => (false, false, false, false),
         }
     }
 
     fn add(&mut self, effect: &Effect) {
-        let (r, s, w, p, b) = Self::classify(effect);
+        let (r, s, p, b) = Self::classify(effect);
         self.receipt += u32::from(r);
         self.session += u32::from(s);
-        self.will += u32::from(w);
         self.persist += u32::from(p);
         self.business_persists += u32::from(!p && matches!(effect, Effect::Persist { .. }));
         self.replies += u32::from(b);
@@ -1025,10 +1023,9 @@ impl ControlCounts {
     }
 
     fn sub(&mut self, effect: &Effect) {
-        let (r, s, w, p, b) = Self::classify(effect);
+        let (r, s, p, b) = Self::classify(effect);
         self.receipt -= u32::from(r);
         self.session -= u32::from(s);
-        self.will -= u32::from(w);
         self.persist -= u32::from(p);
         self.business_persists -= u32::from(!p && matches!(effect, Effect::Persist { .. }));
         self.replies -= u32::from(b);
@@ -1096,14 +1093,8 @@ impl Outbox {
         self.controls.session != 0
     }
 
-    /// Whether the box currently holds any Will publication/load control effect.
-    #[must_use]
-    pub fn has_will_control(&self) -> bool {
-        self.controls.will != 0
-    }
-
-    /// The lifecycle and Will `Persist`s the box holds, not yet accepted
-    /// by an adapter.
+    /// The lifecycle `Persist`s the box holds, not yet accepted by an
+    /// adapter.
     #[must_use]
     pub fn control_persists(&self) -> usize {
         self.controls.persist as usize
@@ -1111,7 +1102,7 @@ impl Outbox {
 
     /// The `Persist`s the box holds, not yet accepted by an adapter, that
     /// travel on the store's ordinary lane: every one but the lifecycle
-    /// and Will `Persist`s. Frames are not counted.
+    /// `Persist`s. Frames are not counted.
     #[must_use]
     pub fn business_persists(&self) -> usize {
         self.controls.business_persists as usize
@@ -1119,8 +1110,8 @@ impl Outbox {
 
     /// The effects the box holds, not yet accepted by an adapter, whose
     /// answer the business lane of the store adapter keeps: business
-    /// `Persist`s, Will reads and resolutions, a lifecycle or Will
-    /// resolution included.
+    /// `Persist`s, Will reads and resolutions, a lifecycle resolution
+    /// included.
     #[must_use]
     pub fn business_replies(&self) -> usize {
         self.controls.replies as usize
@@ -1569,62 +1560,6 @@ impl Outbox {
                 match sink.try_submit(effect) {
                     SubmitResult::Accepted => {
                         accepted += 1;
-                        None
-                    }
-                    SubmitResult::NotSubmitted { effect, reason } => {
-                        blocked = Some(reason);
-                        Some(effect)
-                    }
-                }
-            } else {
-                Some(effect)
-            };
-            if let Some(effect) = restore {
-                let restored = self.push_back_tracked(effect);
-                debug_assert!(restored.is_ok(), "the scanned slot was taken");
-            }
-        }
-        DispatchReport { accepted, blocked }
-    }
-
-    /// Bounded independent Will work also bypasses a blocked network effect.
-    pub fn dispatch_will_controls(
-        &mut self,
-        sink: &mut dyn EffectSink,
-        flight: Option<(OperationId, DeadlineToken)>,
-    ) -> DispatchReport {
-        if self.queue.is_empty() || (flight.is_none() && self.controls.will == 0) {
-            return DispatchReport::default();
-        }
-        let mut waiting = self.controls.will != 0
-            && flight.is_some_and(|(operation, _)| {
-                self.queue.iter().any(|e| {
-                    matches!(e.effect(), Effect::Persist {command} if command.recipe.operation() == operation)
-                })
-            });
-        let mut accepted = 0;
-        let mut blocked = None;
-        let count = self.queue.len();
-        for _ in 0..count {
-            let Some(effect) = self.pop_front_tracked() else {
-                break;
-            };
-            let lifecycle_persist = matches!(effect.effect(), Effect::Persist {command} if matches!(command.recipe.get(), crate::command::Recipe::WillPublication(_)));
-            let lifecycle_resolve = !waiting
-                && matches!(effect.effect(), Effect::ResolveAndFence {operation} if flight.is_some_and(|(current,_)| *operation == current));
-            let lifecycle_deadline = !waiting
-                && matches!(effect.effect(), Effect::ArmDeadline {token,..} if flight.is_some_and(|(_,current)| *token == current));
-            let selected = lifecycle_persist
-                || lifecycle_resolve
-                || lifecycle_deadline
-                || matches!(effect.effect(), Effect::LoadWills { .. });
-            let restore = if selected && blocked.is_none() {
-                match sink.try_submit(effect) {
-                    SubmitResult::Accepted => {
-                        accepted += 1;
-                        if lifecycle_persist {
-                            waiting = false;
-                        }
                         None
                     }
                     SubmitResult::NotSubmitted { effect, reason } => {

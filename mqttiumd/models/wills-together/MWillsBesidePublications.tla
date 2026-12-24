@@ -11,6 +11,10 @@
 (* A publication on the topic of a retained Will waits for the answer of   *)
 (* that Will. If its outcome is unknown, that may last: the publication    *)
 (* waits aside, and not in the line.                                       *)
+(*                                                                         *)
+(* A publication may also lack an exchange that a client keeps as long as  *)
+(* it likes. It holds the line, but a Will takes no exchange: the read     *)
+(* goes past it.                                                           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -20,15 +24,18 @@ CONSTANTS
     Line,      \* the most that wait in the line
     Group,     \* the most commands of one commit
     Unknown,   \* whether the outcome of a Will may be unknown, for ever
+    Keeps,     \* whether a client may keep, for ever, what a publication lacks
     Mutation   \* "none" or the name of a planted defect
 
 ASSUME /\ Page \in Nat /\ Places \in Nat /\ Line \in Nat /\ Unknown \in BOOLEAN
+       /\ Keeps \in BOOLEAN
        /\ Mutation \in {"none", "ReadsBeforeTheAnswers", "TheReadGoesFirst", "TheLineGoesFirst",
-                        "PassesTheLine", "WaitsInTheLine"}
+                        "PassesTheLine", "WaitsInTheLine", "WaitsForTheClient"}
 
 VARIABLES
     lane,     \* "will", "read", "other", or "mine": the publication that is counted
-    line,     \* the same, but a Will; and "topic", behind the Will of unknown outcome
+    line,     \* the same, but a Will; "topic", behind the Will of unknown outcome; and
+              \* "kept", which lacks what a client keeps
     rest,     \* the Wills of the page that have not gone yet; they stand before the line
     stuck,    \* the outcome of a Will is unknown
     aside,    \* a publication waits aside for it
@@ -46,6 +53,8 @@ Mine == IsHere("mine")
 PageGoes == IsHere("read") \/ rest > 0 \/ IsHere("will")
 \* The most publications that go before it.
 Most == Line + 2 * Places
+\* The line waits for a client, and the read of the Wills does not.
+GoesPast == line # <<>> /\ Head(line) = "kept" /\ Mutation # "WaitsForTheClient"
 \* One more, up to one above the bound.
 Up(n, bound) == IF n > bound THEN n ELSE n + 1
 
@@ -70,6 +79,16 @@ OnTheTopic ==
        ELSE aside' = TRUE /\ UNCHANGED line
     /\ UNCHANGED <<lane, rest, stuck, over, under>>
 
+\* One that lacks what a client keeps.
+WaitsForAClient ==
+    /\ Keeps /\ ~IsHere("kept") /\ Len(line) < Line /\ line' = Append(line, "kept")
+    /\ UNCHANGED <<lane, rest, stuck, aside, over, under>>
+\* This may take for ever.
+TheClientGives ==
+    /\ IsHere("kept")
+    /\ line' = [k \in 1..Len(line) |-> IF line[k] = "kept" THEN "other" ELSE line[k]]
+    /\ UNCHANGED <<lane, rest, stuck, aside, over, under>>
+
 \* The next read is asked for once every Will of the last page is answered.
 AsksToRead ==
     /\ ~IsHere("read") /\ rest = 0
@@ -79,9 +98,16 @@ AsksToRead ==
          [] Mutation = "TheLineGoesFirst" ->
                 Place /\ line = <<>> /\ lane' = Append(lane, "read") /\ UNCHANGED line
          [] OTHER ->
-                IF Place /\ line = <<>> THEN lane' = Append(lane, "read") /\ UNCHANGED line
+                IF Place /\ (line = <<>> \/ GoesPast)
+                THEN lane' = Append(lane, "read") /\ UNCHANGED line
                 ELSE line' = Append(line, "read") /\ UNCHANGED lane
     /\ under' = 0 /\ UNCHANGED <<rest, stuck, aside, over>>
+
+\* It stood in the line when the first one came to lack what a client keeps.
+ReadGoesPast ==
+    /\ GoesPast /\ Count(line, "read") > 0 /\ Place
+    /\ lane' = Append(lane, "read") /\ line' = SelectSeq(line, LAMBDA x : x # "read")
+    /\ UNCHANGED <<rest, stuck, aside, over, under>>
 
 \* A place is given to the page first, then to the head of the line.
 PlaceGoes ==
@@ -89,7 +115,7 @@ PlaceGoes ==
     /\ IF rest > 0
        THEN /\ rest' = rest - 1 /\ lane' = Append(lane, "will") /\ UNCHANGED line
             /\ over' = IF Count(line, "mine") > 0 THEN Up(over, Page) ELSE over
-       ELSE /\ line # <<>> /\ Head(line) # "topic"
+       ELSE /\ line # <<>> /\ Head(line) \notin {"topic", "kept"}
             /\ lane' = Append(lane, Head(line)) /\ line' = Tail(line) /\ UNCHANGED <<rest, over>>
     /\ UNCHANGED <<stuck, aside, under>>
 
@@ -116,14 +142,15 @@ Settles == /\ stuck /\ stuck' = FALSE /\ aside' = FALSE
            /\ UNCHANGED <<lane, rest, over, under>>
 
 Next == \/ PublicationComes \/ OnTheTopic \/ AsksToRead \/ PlaceGoes \/ Commit \/ ReadIsServed
-        \/ Settles
-Spec == Init /\ [][Next]_vars /\ WF_vars(AsksToRead) /\ WF_vars(PlaceGoes)
-             /\ WF_vars(Commit) /\ WF_vars(ReadIsServed)
+        \/ Settles \/ WaitsForAClient \/ TheClientGives \/ ReadGoesPast
+Spec == Init /\ [][Next]_vars /\ WF_vars(AsksToRead) /\ WF_vars(ReadGoesPast)
+             /\ WF_vars(PlaceGoes) /\ WF_vars(Commit) /\ WF_vars(ReadIsServed)
 
 ---------------------------------------------------------------------------
 TypeOK == /\ Len(lane) <= Places /\ Len(line) <= Line + 1 /\ rest \in 0..Page
           /\ Count(line, "read") + Count(lane, "read") <= 1
-\* One page at most goes before a publication, wherever it stands in the line.
+\* One page at most goes before a publication, wherever it stands in the line,
+\* unless the line waits for a client.
 APublicationWaitsForOnePage == over <= Page
 \* What goes before a page once its read is asked for: the line and the lane
 \* as they are then, and the lane once more while the page comes back.
@@ -139,5 +166,6 @@ NoMineBehindAPageWitness == ~(line # <<>> /\ rest = Page /\ Mine)
 NoReadBehindOthersWitness == ~(Count(line, "read") > 0 /\ Head(line) # "read")
 NoReadBeforeOthersWitness == ~(\E k \in 1..Len(line) - 1 : line[k] = "read")
 NoLineBesideTheOneAsideWitness == ~(aside /\ Mine /\ Count(line, "mine") > 0)
+NoReadPastTheLineWitness == ~(GoesPast /\ Count(line, "read") > 0 /\ Place)
 NoCommitOfBothWitness == ~(Count(lane, "will") > 0 /\ Count(lane, "mine") > 0 /\ Run(lane) > 1)
 =============================================================================

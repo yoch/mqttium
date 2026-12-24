@@ -1611,11 +1611,11 @@ pub struct Owner {
     /// The store adapter answers a business `Persist` when it accepts it,
     /// before any later input: no deadline runs for it (record 0001).
     persist_answered_on_accept: bool,
-    /// The adapter's room for the answers of lifecycle and Will
-    /// resolutions, as it last said (`set_resolution_room`).
+    /// The adapter's room for the answers of lifecycle resolutions, as it
+    /// last said (`set_resolution_room`).
     resolution_room: ResolutionRoom,
-    /// The adapter's room for the `Persist`s of lifecycle and Will
-    /// operations, as it last said (`set_persist_room`).
+    /// The adapter's room for the `Persist`s of lifecycle operations, as it
+    /// last said (`set_persist_room`).
     persist_room: PersistRoom,
     /// The adapter's room for the answers of its business lane, as it
     /// last said (`set_reply_room`).
@@ -1673,7 +1673,6 @@ pub struct Owner {
     /// steady-state `Owner::dispatch` avoids rotating the entire outbox.
     receipt_priority_dispatched: Option<(EffectId, DeadlineToken)>,
     lifecycle_dispatch_dirty: bool,
-    will_flight_dispatched: Option<(OperationId, DeadlineToken)>,
     /// Reusable effect staging buffer borrowed by `Draft` during a step so the
     /// stack never zero-initializes ~900 bytes of `[Option<OwnedEffect>; 3]`.
     scratch_effects: Option<alloc::boxed::Box<Effects>>,
@@ -1971,7 +1970,6 @@ impl Owner {
             release_continuations_started: false,
             receipt_priority_dispatched: None,
             lifecycle_dispatch_dirty: false,
-            will_flight_dispatched: None,
             scratch_effects: Some(alloc::boxed::Box::new(Effects::empty())),
             outbox,
         })
@@ -1996,18 +1994,18 @@ impl Owner {
         self.open_resolution_delay = delay;
     }
 
-    /// Sets the adapter's room for the answers of lifecycle and Will
-    /// resolutions, before a step that may ask for one: a resolution is
-    /// emitted only with room for its answer, so that none waits in the
-    /// box for room that only later effects of the box can return.
+    /// Sets the adapter's room for the answers of lifecycle resolutions,
+    /// before a step that may ask for one: a resolution is emitted only with
+    /// room for its answer, so that none waits in the box for room that only
+    /// later effects of the box can return.
     pub fn set_resolution_room(&mut self, room: ResolutionRoom) {
         self.resolution_room = room;
     }
 
-    /// Sets the adapter's room for the `Persist`s of lifecycle and Will
-    /// operations, before a step that may emit one: such a `Persist` is
-    /// emitted only with room for its answer, so that none waits in the
-    /// box for room that only later effects of the box can return.
+    /// Sets the adapter's room for the `Persist`s of lifecycle operations,
+    /// before a step that may emit one: such a `Persist` is emitted only with
+    /// room for its answer, so that none waits in the box for room that only
+    /// later effects of the box can return.
     pub fn set_persist_room(&mut self, room: PersistRoom) {
         self.persist_room = room;
     }
@@ -2046,31 +2044,7 @@ impl Owner {
             Some(report)
         });
         let pending_route_admissions = self.has_pending_route_admissions();
-        // A Will in the box goes before the lifecycle operations, on the same
-        // lane: its command names the routes, which one that ends a session
-        // may move. Those that went before it are done (`plan_will_page`).
-        let will = if (self.will_status().reading || self.will_status().admission_pending)
-            && !pending_route_admissions
-        {
-            let flight = self.will_dispatch();
-            if !self.outbox.has_will_control()
-                && (flight.is_none() || self.will_flight_dispatched == flight)
-            {
-                None
-            } else {
-                let report = self.outbox.dispatch_will_controls(sink, flight);
-                if report.blocked.is_none() {
-                    self.will_flight_dispatched = flight;
-                }
-                Some(report)
-            }
-        } else {
-            None
-        };
         let lifecycle = if self.lifecycle_enabled
-            && will
-                .as_ref()
-                .is_none_or(|control| control.blocked.is_none())
             && !(pending_route_admissions && self.lifecycle_mutates_routes())
         {
             if !self.outbox.has_session_control()
@@ -2098,10 +2072,7 @@ impl Owner {
         } else {
             None
         };
-        let blocked = will
-            .as_ref()
-            .and_then(|control| control.blocked)
-            .or_else(|| lifecycle.as_ref().and_then(|control| control.blocked));
+        let blocked = lifecycle.as_ref().and_then(|control| control.blocked);
         let mut report = if blocked.is_some() {
             DispatchReport {
                 accepted: 0,
@@ -2111,9 +2082,6 @@ impl Owner {
             self.outbox.dispatch(sink)
         };
         if let Some(control) = lifecycle {
-            report.accepted += control.accepted;
-        }
-        if let Some(control) = will {
             report.accepted += control.accepted;
         }
         if let Some(priority) = priority {
@@ -2152,7 +2120,6 @@ impl Owner {
             })?;
         self.receipt_priority_dispatched = None;
         self.lifecycle_dispatch_dirty = !self.lifecycle.is_empty();
-        self.will_flight_dispatched = None;
         Ok(())
     }
 
@@ -2428,6 +2395,7 @@ impl Owner {
         self.pending_admissions > 0
             || self.pubsub.retained.any_submitted()
             || self.pubsub.control_pending()
+            || self.wills.awaits_first_answer()
     }
 
     /// Whether the active lifecycle command may remove a session or advance
@@ -2990,7 +2958,7 @@ impl Owner {
     }
 
     /// States, for the run, that the store adapter answers every `Persist`
-    /// of a business command (not a session lifecycle or will command) when
+    /// of a business command (not a session lifecycle command) when
     /// it accepts it, before any later input of this owner. The owner then
     /// arms no deadline for such a `Persist`: none could fire before its
     /// answer. An answer that leaves the outcome unknown arms one.
@@ -4178,13 +4146,9 @@ impl Owner {
         let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
             return Err(IMPOSSIBLE);
         };
-        let business = !matches!(
-            recipe.get(),
-            Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-        );
+        let business = !matches!(recipe.get(), Recipe::SessionLifecycle(_));
         // A business answer is admitted before its `Persist` exists
-        // (`ReplyRoom`); a lifecycle or Will one was by its caller
-        // (`PersistRoom`).
+        // (`ReplyRoom`); a lifecycle one was by its caller (`PersistRoom`).
         if business
             && !self.reply_admitted(draft)
             && !draft.effects.pubrel.is_some_and(|plan| plan.waived)

@@ -3,11 +3,13 @@
   "module": "MWillsBesidePublications.tla",
   "status": "specification",
   "applies_to": "proposed",
-  "summary": "Pages of Wills and publications in one lane of the writer, neither of which ever pauses: the next read is asked for after the answers of the last page and stands in the line behind the publications that wait, so one page at most goes before each of them. With a narrow lane, and a publication that waits aside for a Will of unknown outcome.",
+  "summary": "Pages of Wills and publications in one lane of the writer, neither of which ever pauses: the next read is asked for after the answers of the last page and stands in the line behind the publications that wait, so one page at most goes before each of them. With a narrow lane, and a publication that waits aside for a Will of unknown outcome, and one that holds the line for want of an exchange that a client keeps: the read goes past it.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {
     "EveryPublicationGoes": [
@@ -27,7 +29,10 @@
       "property": "EveryPublicationGoes",
       "disabled_actions": {
         "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
-        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome"
+        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome",
+        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
       }
     },
     {
@@ -42,7 +47,10 @@
       "property": "ThePagesGoOn",
       "disabled_actions": {
         "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
-        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome"
+        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome",
+        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
       }
     },
     {
@@ -55,7 +63,11 @@
         "APageWaitsForABoundedPart"
       ],
       "property": "EveryPublicationGoes",
-      "disabled_actions": {}
+      "disabled_actions": {
+        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
+      }
     },
     {
       "config": "MWillsBesidePublications-repaired-an-unknown-outcome-page.cfg",
@@ -67,7 +79,11 @@
         "APageWaitsForABoundedPart"
       ],
       "property": "ThePagesGoOn",
-      "disabled_actions": {}
+      "disabled_actions": {
+        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
+      }
     },
     {
       "config": "MWillsBesidePublications-repaired-a-narrow-lane.cfg",
@@ -79,6 +95,23 @@
         "APageWaitsForABoundedPart"
       ],
       "property": "EveryPublicationGoes",
+      "disabled_actions": {
+        "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
+        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome",
+        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-repaired-a-client-that-keeps.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "ThePagesGoOn",
       "disabled_actions": {
         "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
         "Settles": "every outcome is known; tested in repaired-an-unknown-outcome"
@@ -99,10 +132,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "APublicationWaitsForOnePage",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "the_read_of_the_wills_waits_in_the_line"
+        }
+      ]
     },
     {
       "config": "MWillsBesidePublications-mut-the-line-goes-first.cfg",
@@ -110,10 +145,12 @@
       "expect": "liveness",
       "property": "ThePagesGoOn",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "a_page_of_wills_goes_before_the_line"
+        }
+      ]
     },
     {
       "config": "MWillsBesidePublications-mut-passes-the-line.cfg",
@@ -121,10 +158,12 @@
       "expect": "liveness",
       "property": "EveryPublicationGoes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "a_publication_does_not_pass_the_line"
+        }
+      ]
     },
     {
       "config": "MWillsBesidePublications-mut-waits-in-the-line.cfg",
@@ -138,6 +177,19 @@
       }
     },
     {
+      "config": "MWillsBesidePublications-mut-waits-for-the-client.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ThePagesGoOn",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "the_read_of_the_wills_goes_past_a_message_that_waits_for_an_exchange"
+        }
+      ]
+    },
+    {
       "config": "MWillsBesidePublications-reach-mine-behind-a-page.cfg",
       "kind": "reach",
       "expect": "violation",
@@ -148,6 +200,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoReadBehindOthersWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-read-past-the-line.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadPastTheLineWitness"
     },
     {
       "config": "MWillsBesidePublications-reach-read-before-others.cfg",

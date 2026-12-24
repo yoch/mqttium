@@ -7,7 +7,11 @@
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -214,20 +218,24 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "ReaderEndsOnTheValue",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+          "test": "a_retained_message_waits_for_a_retained_will_of_its_topic_only"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-waits-for-any-will.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "OnlyItsTopicHoldsAMessage",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+          "test": "a_retained_message_waits_for_a_retained_will_of_its_topic_only"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-asks-only-the-store.cfg",
@@ -244,10 +252,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "ReaderEndsOnTheValue",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs",
+          "test": "a_will_goes_behind_the_publications_before_it"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-takes-a-row-again.cfg",
@@ -264,10 +274,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "ReaderEndsOnTheValue",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
+          "test": "a_message_kept_since_before_a_retained_will_does_not_come_back_over_it"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-forgets-the-refused.cfg",
@@ -275,10 +287,12 @@
       "expect": "liveness",
       "property": "EveryWillComes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will.rs",
+          "test": "a_fenced_will_publication_is_issued_again_after_the_delay_and_published_once"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-forgets-who-waits.cfg",

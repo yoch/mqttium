@@ -121,10 +121,13 @@ struct TurnGate {
     refuses: AtomicBool,
     /// The groups it committed.
     commits: AtomicU64,
+    /// What each of them takes more, in microseconds.
+    longer: AtomicU64,
 }
 
 impl TurnGate {
     fn before_commit(&self, members: &[crate::writer::Member]) {
+        thread::sleep(Duration::from_micros(self.longer.load(Ordering::Acquire)));
         self.commits.fetch_add(1, Ordering::AcqRel);
         let consumes = members
             .iter()
@@ -187,6 +190,12 @@ impl TurnGate {
             assert!(Instant::now() < deadline, "the writer parks at its gate");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Each commit takes `longer` more from now on, as on a slow disk.
+    fn slow_down(&self, longer: Duration) {
+        let longer = u64::try_from(longer.as_micros()).unwrap();
+        self.longer.store(longer, Ordering::Release);
     }
 
     /// Lets the writer run freely again.
@@ -537,8 +546,9 @@ fn with_runtime_at(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_receipt: None,
+        deferred_refusal: None,
         others_went: false,
+        will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
             line: Instant::now(),
@@ -12286,8 +12296,9 @@ fn direct_runtime<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_receipt: None,
+        deferred_refusal: None,
         others_went: false,
+        will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
             line: Instant::now(),

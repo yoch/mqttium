@@ -2,10 +2,12 @@
 
 Three models of the Wills that the broker publishes several at a time: when many
 clients die together, or when the broker starts again with their Wills in the
-store. They are written before their code: `applies_to` is `proposed`, no test
-that they name exists yet, and every guard is pending. They are TLA+ models of
-two or three Wills. They prove nothing of the Rust code and replace none of its
-tests.
+store. They are written before the last part of their code: the owner still reads
+one Will at a time, a page of one, and one command of a Will waits for its
+answer. A model whose `applies_to` is `proposed` has guards that no test
+replays yet: they are pending, and the tests that their rows name are to be
+written. They are TLA+ models of two or three Wills. They prove nothing of the
+Rust code and replace none of its tests.
 
 | Model | Question |
 | - | - |
@@ -27,8 +29,12 @@ tests.
 4. **An unknown outcome holds its topic and its client, and nobody else.** The
    Will has no other command until its receipt is known. The reads pass over it.
 5. **One page at a time.** The next read is asked for once every Will of the
-   last page has a first answer, and stands in the line behind the publications
-   that wait already. Its page goes at the head of the line.
+   last page has a first answer, and stands in the line behind what waits
+   already, but behind one subscription change at most: publications share a
+   commit, each change has its own. Its page goes at the head of the line. So a
+   page waits for three subscription changes at most, however many wait. If the
+   first of the line lacks an exchange, the read goes past the line: a client
+   may keep one as long as it likes, and a Will takes none.
 6. **The order of a page.** The next Will of the pass, then those of the clients
    that wait for theirs, in the order of their CONNECTs, then more of the pass.
    A CONNECT brings its Will forward once.
@@ -108,15 +114,32 @@ that is put off would take one delay for each page
 
 ## Beside the publications
 
-At most one page goes before a publication, wherever it stands in the line
-(`APublicationWaitsForOnePage`): the read is asked for after the answers of the
-last page, and takes its place behind it. This needs no share of the commits for
-the Wills. A page waits for what was in the line and the lane when it was asked
+At most one page goes before a publication, wherever it stands in a line of
+publications (`APublicationWaitsForOnePage`): the read is asked for after the
+answers of the last page, and takes its place behind it. This needs no share of
+the commits for the Wills. A page waits for what was in the line and the lane when it was asked
 for, and for one lane more while it comes back (`APageWaitsForABoundedPart`).
 
 A publication on the topic of a Will of unknown outcome waits aside. In the line
 it would hold all those behind it until the receipt is known
 (`mut-waits-in-the-line`).
+
+## Beside the subscription changes
+
+A subscription change is a commit of its own. A read that stood behind a line of
+them would wait for as many commits, and the clients that come back with it
+(`mut-the-read-goes-last`). So it stands behind one of them at most, and the line
+gives one turn to a change, one to a page. The other half of the same rule: a
+change waits for one page, and for one more for each change that was before it
+(`AChangeWaitsForAPageEach`), and only while Wills are due.
+
+An answer of the store wakes the line: each of those that wait is tried in its
+turn, until one must wait. Some need no command, as a SUBSCRIBE that the broker
+refuses. No answer of the store comes after them. If only those are tried that
+were there at the wake, a read that came since stays alone in the line, until
+their client has read the refusal, or for good if it reads no more
+(`mut-the-tries-are-counted`). So whoever leaves the line lets the next one try,
+whenever it came.
 
 ## Beside the session commands
 
@@ -142,17 +165,21 @@ the read.
 | `TheClientGetsIn`, `WhoTriesGetsIn` | A client that is refused and tries again gets in. |
 | `OwnWillInItsTurn` | With n others before it, the Will of a client that waits is in the page n / (page - 1) + 1 at the latest, while receipts last. |
 | `ThePassKeepsItsOrder` | The Wills of a pass go from the oldest to the newest, but those brought forward and those put off. |
-| `APublicationWaitsForOnePage` | One page at most goes before a publication. |
+| `APublicationWaitsForOnePage` | One page at most goes before a publication that has no subscription change before it. |
 | `APageWaitsForABoundedPart` | The line, and the lane twice, at most go before a page. |
 | `EveryPublicationGoes`, `ThePagesGoOn` | Neither the publications nor the pages stop for the others. |
 | `NoWillIsRefused` | No Will is with the store on routes that have moved since it was planned. |
+| `NobodyIsLeft` | Who waits in the line and is not being tried waits for an answer that wakes the line. |
 | `ChangeGoesAlone` | No session command is with the store beside a change. |
-| `AChangeWaitsForOnePage`, `ASessionWaitsForTwoPages` | How many pages go before a change, and before a session command. |
+| `AChangeWaitsForAPageEach` | A change waits for one page, and for one more for each change that was before it in the line. |
+| `AReadWaitsForOneChange` | A read of the Wills waits for one change of the line at most, however many wait. |
+| `AWillWaitsForThreeCommits` | Three changes at most are stored while a page is waited for: the one with the store already, the one of the line, and the one that goes behind the read. |
+| `ASessionWaitsForTwoPages` | How many pages go before a session command. |
 | `EveryChangeGoes`, `EverySessionGoes` | None of them waits for ever. |
 
 ## Correspondence
 
-The last column names the tests to write, and the mutant that each must catch.
+The last column names the tests, and the mutant that each catches.
 
 `MWillsTogether`:
 
@@ -160,13 +187,13 @@ The last column names the tests to write, and the mutant that each must catch.
 | - | - | - | - |
 | `ReadGoes` | 5 | the owner asks for the next page of the Wills that are due | `the_next_page_waits_for_the_first_answers_only`, `the_others_go_beside_a_will_of_unknown_outcome` (`mut-unknown-holds-all`) |
 | `PlanWill` | 1, 3, 4 | `Owner::plan_will_page`: the next Will of the page is admitted, passed over, put off, or ends the page | `two_retained_wills_of_a_topic_are_given_as_they_are_stored` (`mut-two-on-one-topic`); `a_will_whose_row_is_still_there_has_one_command` (`mut-takes-a-row-again`); `a_will_put_off_for_its_topic_is_read_once_it_is_free` (`mut-forgets-who-waits`) |
-| `TakeReply` | 2, 4, 8 | `Owner::plan_will_result`, `Owner::apply_will` | `a_will_that_is_not_stored_is_given_once` (`mut-gives-before-the-answer`); `a_will_of_unknown_outcome_is_not_lost` (`mut-forgets-the-unknown`); `a_will_ends_an_older_message_of_its_topic` (`mut-old-message-comes-back`) |
+| `TakeReply` | 2, 4, 8 | `Owner::plan_will_result`, `Owner::apply_will` | `a_will_that_is_not_stored_is_given_once` (`mut-gives-before-the-answer`); `a_will_of_unknown_outcome_is_not_lost` (`mut-forgets-the-unknown`); `a_message_kept_since_before_a_retained_will_does_not_come_back_over_it` (`mut-old-message-comes-back`) |
 | `Receipts` | 4 | the receipt of a command of unknown outcome is asked for after a delay, or the store fences it | `a_will_of_unknown_outcome_is_not_lost` |
 | `Again` | 3 | a retained message that was fenced is issued again | the tests of `MRetainedOrder` |
-| `Retry` | 8 | the deadline of the Wills put off is over | `a_will_that_the_store_refuses_is_read_again` (`mut-forgets-the-refused`) |
-| `GroupCommits` | 1 | the writer commits what it finds in the lane; `apply_in_two` may cut it | `a_page_cut_by_two_commits_keeps_its_order` (`mut-another-lane`) |
+| `Retry` | 8 | the deadline of the Wills put off is over | `a_fenced_will_publication_is_issued_again_after_the_delay_and_published_once` (`mut-forgets-the-refused`) |
+| `GroupCommits` | 1 | the writer commits what it finds in the lane; `apply_in_two` may cut it | `a_will_goes_behind_the_publications_before_it` (`mut-another-lane`) |
 | `ServeRead`, `ServeReceipt` | 1 | the store answers a read or a receipt | none |
-| `MessageComes` | 3 | a retained QoS 0 message is admitted, unless `Owner::retained_will_on` finds a Will of its topic | `a_retained_message_waits_for_the_will_of_its_topic` (`mut-message-passes-will`); `a_retained_message_passes_the_wills_of_other_topics` (`mut-waits-for-any-will`) |
+| `MessageComes` | 3 | a retained QoS 0 message is admitted, unless a Will of its topic holds it (`Owner::plan_retained_qos0`) | `a_retained_message_waits_for_a_retained_will_of_its_topic_only` (`mut-message-passes-will`, `mut-waits-for-any-will`) |
 | `ClientAsks` | 7 | the CONNECT is judged: the store has no Will of its client, and the owner holds none | `a_connect_waits_for_the_answer_of_its_will` (`mut-asks-only-the-store`) |
 | `ClientIsRefused` | 7 | the CONNECT has waited too long | `a_client_refused_for_its_will_gets_in_later` |
 | `ClientPublishes` | 7 | the first PUBLISH of the new session | `a_connect_waits_for_the_answer_of_its_will` |
@@ -177,6 +204,7 @@ The last column names the tests to write, and the mutant that each must catch.
 | Model action | Rule | In the code | Replay |
 | - | - | - | - |
 | `PublicationComes` | 5 | a PUBLISH is admitted, or waits in the line of what found no place (`Runtime::retry_deferred`) | `a_publication_waits_for_one_page_of_wills` (`mut-reads-before-the-answers`); `a_publication_does_not_pass_the_line` (`mut-passes-the-line`) |
+| `WaitsForAClient`, `ReadGoesPast`, `TheClientGives` | 5 | a PUBLISH at the head of the line lacks an exchange (`Runtime::head_waits_for_a_client`): the read is not put behind it, or leaves the line (`Runtime::will_read_goes_past`) | `the_read_of_the_wills_goes_past_a_message_that_waits_for_an_exchange` (`mut-waits-for-the-client`) |
 | `OnTheTopic` | 4 | a retained PUBLISH on the topic of a Will of unknown outcome waits aside | `a_publication_behind_an_unknown_will_holds_no_other` (`mut-waits-in-the-line`) |
 | `AsksToRead` | 5 | the next read stands in the line | `the_read_of_the_wills_waits_in_the_line` (`mut-the-read-goes-first`) |
 | `PlaceGoes` | 5 | a place of the lane goes to the page, then to the line (`Runtime::defer_will_page`) | `a_page_of_wills_goes_before_the_line` (`mut-the-line-goes-first`) |
@@ -188,9 +216,10 @@ The last column names the tests to write, and the mutant that each must catch.
 | Model action | Rule | In the code | Replay |
 | - | - | - | - |
 | `ChangeComes`, `SessionAsks` | 9 | a SUBSCRIBE or an UNSUBSCRIBE comes; a session is to open or end | none |
-| `AsksToRead`, `ReadGoes` | 5, 9 | the next read stands in the line, and goes in its turn, once the session commands that may go are handed over | `the_read_of_the_wills_waits_in_the_line` (`mut-the-read-goes-first`); `session_commands_go_before_the_next_read` (`mut-reads-before-the-sessions`) |
-| `PageGoes` | 9 | the page is admitted once no change and no session command is with the store | `a_page_waits_for_the_session_commands` (`mut-page-passes-sessions`); `a_page_waits_for_a_change` (`mut-page-passes-a-change`) |
-| `GivesWay`, `ChangeGoes` | 9 | the change at the head lets the session commands that wait go once, then goes alone (`Runtime::before_change`) | `a_change_lets_the_sessions_go_once` (`mut-never-gives-way`, `mut-always-gives-way`) |
+| `AsksToRead`, `ReadGoes` | 5, 9 | the next read stands in the line behind one change at most (`Runtime::ask_for_wills`), and goes in its turn, once the session commands that may go are handed over | `the_read_of_a_will_waits_for_one_change_of_the_line` (`mut-the-read-goes-last`); `the_read_of_the_wills_waits_in_the_line` (`mut-the-read-goes-first`); `a_session_command_is_handed_over_before_the_read_of_a_will` (`mut-reads-before-the-sessions`) |
+| `PageGoes` | 9 | the page is admitted once no change and no session command is with the store | `a_will_waits_for_the_session_that_ended_while_it_was_read` (`mut-page-passes-sessions`); `a_subscription_during_the_read_of_a_will_refuses_neither_the_will_nor_its_client` (`mut-page-passes-a-change`) |
+| `GivesWay`, `ChangeGoes` | 9 | the change at the head lets the session commands that wait go once, then goes alone (`Runtime::head_lets_others_go`) | `clients_that_subscribe_without_pause_hold_no_open` (`mut-never-gives-way`); `a_subscription_is_not_passed_by_session_commands_without_end` (`mut-always-gives-way`) |
+| `TriesTheRest`, `FirstWaits` | 9 | the line is tried until it is empty or its head must wait (`Runtime::pop_selected_input`, `Runtime::defer`) | `the_read_of_a_will_goes_after_a_packet_that_needs_no_command` (`mut-the-tries-are-counted`) |
 | `SessionsGo` | 9 | session commands go, unless a page or a change waits | `a_page_is_not_passed_by_new_sessions` (`mut-sessions-join-before-the-page`) |
 | `LaneIsServed` | 1 | the writer takes the first command of its lane | none |
 | `SessionIsServed` | 9 | the store answers a session command; one that came behind Wills is held until they are answered | `a_session_command_waits_for_the_wills_before_it` (`mut-session-passes-wills`) |
@@ -212,3 +241,5 @@ The last column names the tests to write, and the mutant that each must catch.
   `MRetainedOrder` (`models/retained-order`).
 - The Will delay interval. A Will is due or not.
 - A lack of receipts beside a lack of places in the lane.
+- A line of publications and subscription changes together. A publication behind
+  changes waits for as many pages as a change in its place would.

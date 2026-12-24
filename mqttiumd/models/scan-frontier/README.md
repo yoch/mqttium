@@ -43,8 +43,10 @@ mutants removing each safety guard.
 ## MWorkCursorFrontier: the order by commit revision
 
 The page of a scan and its cursors in the order `(order_rev, publication,
-idx)`, with a Will whose lane overtakes the ordinary one, the replay stream of
-a SUBSCRIBE, inline claims and a disconnect. It is a specification model.
+idx)`, with a Will that commits before or after the publications around it, the
+replay stream of a SUBSCRIBE, inline claims and a disconnect. The broker commits
+them in the order of their submission, which is one of those. It is a
+specification model.
 
 A Will is one more publication stored for the session. From its submission to
 its answer it counts among the publications that no `known_through` passes
@@ -54,7 +56,7 @@ safe although the comparison is by publication and the order by revision: the
 Will takes the next revision at its commit, so it lies above every row read
 before it. If its publication is the greater one, the cursors stand and a scan
 from them finds it (`reach-will-above-cursor`); if it is the lower one, because
-a later publish overtook it, they are cleared, for a scan more than needed
+a later publish committed before it, they are cleared, for a scan more than needed
 (`reach-crossed-will`). A commit that marks nothing leaves the Will unread
 (`mut-will-commit-marks-nothing`: `NoInvisibleObligation` violated).
 
@@ -82,7 +84,7 @@ python ../tools/formal/run_tlc.py --models-dir models/scan-frontier
 | `Disconnect` | `Owner::apply_draft` (`draft.closed`), `Owner::set_session_connection`, `Owner::keep_discovery_of`, `Connections::discovery_unfinished` | `the_discovery_owed_to_a_connected_session_survives_its_disconnection` |
 | `Rebind` | `Owner::hand_discovery_owed`, `Connections::mark_dirty` | `the_discovery_owed_to_a_session_survives_a_second_resume` |
 | `Done` | quiescent state (no pending work) | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
-| `AdmitWill` | A Will sent on the control lane ahead of or alongside ordinary publications, counted with the publications stored for the session (`pending_non_inline_pubs`) (`MWorkCursorFrontier`). | `a_pending_will_refuses_claims_of_its_receivers_only` |
+| `AdmitWill` | A Will, counted with the publications stored for the session (`pending_non_inline_pubs`) (`MWorkCursorFrontier`). | `a_pending_will_refuses_claims_of_its_receivers_only` |
 | `AdmitLive` | Ordinary-lane non-inline live admission recorded in pending publications (`MWorkCursorFrontier`). | `higher_publication_commit_during_load_preserves_page_cursor_and_known_through` |
 | `AdmitInline` | A caught-up session claims a publication inline (`Owner::plan_inline_claim_target`, `Owner::apply_inline_claim_insert`): its row is in memory before its commit, at the greatest `order_rev` held or read (`MWorkCursorFrontier`). | `a_claim_goes_after_every_row_held` |
 | `AnswerClaim` | The commit of an inline claim is known and nothing is owed; its finish then invalidates an in-flight read unless its key and its identity both put it before the cursor (`MWorkCursorFrontier`). | `a_finish_spares_a_read_only_when_key_and_id_are_before_it` |

@@ -395,8 +395,8 @@ WillReady ==
     /\ will = "none" /\ Client # "stays" /\ will' = "ready"
     /\ UNCHANGED <<flow, faults, client, routes>>
 
-\* It takes another lane than the messages, but goes behind those submitted
-\* before it and before those submitted after: its place is one of the lane.
+\* It takes the lane of the messages: behind those submitted before it, and
+\* before those submitted after.
 WillSend ==
     /\ will = "ready" /\ ~Subscribing
     /\ list = <<>> \/ Mutation # "WillWaits"

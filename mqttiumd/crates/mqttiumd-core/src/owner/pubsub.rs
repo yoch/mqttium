@@ -3437,7 +3437,7 @@ impl Owner {
                 draft,
             );
         }
-        if !self.lifecycle.is_empty() || self.will_holds_changes() {
+        if !self.lifecycle.is_empty() {
             return Err(blocked());
         }
         let (packet_id, subscribing) = match packet {

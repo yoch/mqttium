@@ -30,9 +30,8 @@ it:
    session and nothing planned earlier can still commit one: no publication
    stored for the session, no Will, no SUBSCRIBE or replay page, no copy still
    to send;
-2. nothing planned later commits before it: the ordinary lane is first in,
-   first out, and a Will, whose lane overtakes it, is handed to the store only
-   once every ordinary request is answered.
+2. nothing planned later commits before it: publications, Wills, SUBSCRIBEs
+   and replay pages have one lane, first in, first out.
 
 So every row in memory when the claim is planned has a smaller revision, and
 every row loaded later a greater one. `OneOrder` checks it for each pair.
@@ -90,7 +89,7 @@ holds (`comparison-*`), but a delivery can wait for ever:
 | `mut-claim-read-again` | The other rule, window of one | deadlock |
 | `mut-claim-read-again-by-publication` | The other rule with the place of the window given back, cache of two rows | deadlock |
 | `mut-sends-past-unknown-claim` | A claim whose outcome is unknown holds nothing | `ResentInOriginalOrder` violated |
-| `mut-will-overtakes-claim` | A Will is handed to the store before the ordinary requests are answered | `ResentInOriginalOrder` violated |
+| `mut-will-overtakes-claim` | A Will has a lane of its own, which overtakes the ordinary one | `ResentInOriginalOrder` violated |
 | `mut-claim-under-pending-will` | A claim is planned while a Will is pending | `ResentInOriginalOrder` violated |
 | `mut-claim-behind-open-publication` | A claim is planned while a publication stored for the session is not answered | `ResentInOriginalOrder` violated |
 | `mut-claim-during-replay` | A claim is planned while a replay stream is active | `WireFollowsCommits` violated |
@@ -98,7 +97,7 @@ holds (`comparison-*`), but a delivery can wait for ever:
 | `mut-order-by-publication` | The rows go by publication alone: the copy of a retained value, whose publication is the greater, follows a message committed after its SUBSCRIBE | `WireFollowsCommits` violated |
 | `mut-frontier-of-the-last-replay` | With two replays the store shows the rows up to the cutoff of the last one: a message committed between the two goes before a copy of the first | `WireFollowsCommits` violated |
 | `reach-late-resolution` | An unknown claim, committed, while a later row is loaded and waits for it | reached |
-| `reach-crossed-will` | A Will committed after a publication planned after it | reached |
+| `reach-unknown-will` | A Will and the claim before it, of one commit, whose answers are both lost | reached |
 | `reach-recovered-claim` | An inline claim recovered after a crash is sent again | reached |
 | `reach-evicted-claim` | Two claims sent, the bytes of the first evicted, those of the second kept, when the page that carries the first arrives | reached |
 
@@ -144,10 +143,10 @@ the rule of the product.
 | `PlanSubscribe` | A SUBSCRIBE whose retained values spill to a replay stream; one change of subscriptions at a time | `the_replays_follow_the_subscriptions` (`pubsub/tests/replays.rs`) |
 | `PlanPage` | The replay page of the active stream of the lowest cutoff, one in flight | `no_claim_before_the_last_copy_is_sent`, `a_replay_is_served_after_the_ones_before_it` (`pubsub/tests/replays.rs`) |
 | `CommitGroup` | The writer commits consecutive commands of the ordinary lane in one transaction, one revision each | `varied_groups_equal_their_sequential_application` (SQLite, `tests/group_commit.rs`) |
-| `CommitWill` | The control lane; `Owner::has_pending_route_admissions` keeps the Will back | `a_will_keeps_its_place_in_the_box`; in the runtime, `a_will_waits_for_the_answers_of_the_publications_before_it` |
+| `CommitWill` | Only the defect `will-overtakes-claim` has it: a Will takes its place in the box and in the ordinary lane (`Owner::dispatch`, `Sink::try_submit`), and `CommitGroup` commits it | `a_will_keeps_its_place_in_the_box`; in the runtime, `a_will_goes_behind_the_publications_before_it` |
 | `Answer` | `Owner::plan_inline_claim_result`, `Deliveries::commit_inline_emitted`; a lost answer makes the outcome unknown (`CommandPhase::Indeterminate`) | `inline_claim_commits_emits_rejects_and_handles_toolarge_and_retire` (`pubsub/tests.rs`): the second commit is known before the first, and waits |
 | `Resolve` | `Effect::ResolveAndFence` answered from the receipt, or fenced | `a_claim_of_unknown_outcome_holds_the_claim_after_it`; on a delivery shard, `no_delegated_claim_after_an_unknown_one` (`shard.rs`) |
-| `AnswerWill` | `Owner::stored_targets_committed` | `a_committed_will_marks_only_its_targets` (`will.rs`) |
+| `AnswerWill` | Only the same defect has it: `Answer` takes the answer of a Will (`Owner::stored_targets_committed`) | `a_committed_will_marks_only_its_targets` (`will.rs`) |
 | `BeginRead` | `Owner::plan_work`: a scan is owed and the window has room | `a_claim_without_answer_holds_the_rows_after_it` |
 | `ServeRead` | The store answers `Effect::LoadWork` in commit order, up to the frontier: the lowest cutoff of the active streams | `a_session_is_served_in_the_order_of_the_commits` and, for the frontier, `a_large_replay_comes_in_pages` (the contract of every store) |
 | `ApplyPage` | `Owner::plan_work_page`: a page that does not fit the payload cache waits whole; a row in memory keeps its key | `a_page_in_commit_order_with_falling_ids_is_accepted`, `a_page_that_brings_bytes_back_keeps_the_key` |

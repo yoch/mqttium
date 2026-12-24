@@ -218,6 +218,6 @@ fails with the same defect.
 | `Plain` | `Owner::passes_older`, `RetainedList::passed_by` | `a_second_issue_never_passes_a_later_message_of_its_topic` |
 | `GoAway`, `Return` | the end of a connection and the attach of a session: `Owner::stored_qos0_open`, `RetainedList::owes` | `a_lane_opens_once_every_command_that_owes_a_copy_is_decided`, `whatever_the_faults_a_subscriber_ends_with_the_stored_value` |
 | `ReadRows`, `ReadLane` | the stored copies read, then the lane of the connection opens | `a_session_that_returns_in_a_flow_reads_it_in_order` |
-| `WillReady`, `WillSend` | `Owner::plan_will_page`, `RetainedList::admitted_behind`; its publication goes to the writer's control lane, in the order of submission | `a_retained_will_waits_for_no_retained_message`, `a_retained_message_waits_for_no_retained_will` |
+| `WillReady`, `WillSend` | `Owner::plan_will_page`, `RetainedList::admitted_behind`; its publication goes to the writer by the lane of the messages, in the order of submission | `a_retained_will_waits_for_no_retained_message`, `a_retained_message_waits_for_no_retained_will` |
 | `DeliverPublish`, `ResolveAny` for a Will | `Owner::plan_will_result`, `RetainedList::decided` | `a_message_kept_since_before_a_retained_will_does_not_come_back_over_it`, `a_message_kept_since_before_a_retained_will_waits_for_its_answer` |
 | `WillAgain` | the Will's retry deadline | `a_message_kept_since_before_a_retained_will_does_not_come_back_over_it` |

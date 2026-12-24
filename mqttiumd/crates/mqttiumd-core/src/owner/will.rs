@@ -150,6 +150,12 @@ impl State {
     pub(super) fn has_flight(&self) -> bool {
         self.flight.is_some()
     }
+    /// Whether a Will is with the store, or on its way to it, and nothing
+    /// is known of it yet: its command names the routes.
+    pub(super) fn awaits_first_answer(&self) -> bool {
+        (self.flight.as_ref())
+            .is_some_and(|flight| flight.in_flight.phase == CommandPhase::Submitted)
+    }
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
         self.retry == Some(token)
             || self
@@ -179,7 +185,9 @@ pub(super) enum Change {
     Submit(Flight),
     Await {
         phase: CommandPhase,
-        resolution: Option<(DeadlineToken, EffectId)>,
+        /// The next deadline of its outcome, unless one runs already.
+        deadline: Option<DeadlineToken>,
+        resolution: Option<EffectId>,
     },
     Done {
         finished: Finished,
@@ -253,6 +261,11 @@ impl Owner {
             .filter(|flight| flight.in_flight.operation == operation)
             .map(|flight| &flight.client_id)
     }
+    /// Whether a Will of `client` has a command without a last answer.
+    #[must_use]
+    pub fn holds_will_of(&self, client: &SharedBytes) -> bool {
+        (self.wills.flight.as_ref()).is_some_and(|flight| flight.client_id == *client)
+    }
     /// The read of the Will inventory whose page the owner awaits.
     #[must_use]
     pub fn will_read(&self) -> Option<EffectId> {
@@ -266,10 +279,10 @@ impl Owner {
     }
     /// Whether a read of the Will inventory is owed and the owner would
     /// start it now (`plan_will_discover`): no read and no admission of a
-    /// Will in flight, no subscription change pending, and no Will that
-    /// waits for a receipt. The session
-    /// lifecycle operations neither hold it nor wait for it. A request for
-    /// one meanwhile changes nothing.
+    /// Will in flight, and no Will that waits for a receipt. A subscription
+    /// change and the session lifecycle operations do not hold it: the page
+    /// that it brings waits for them. A request for one meanwhile changes
+    /// nothing.
     #[must_use]
     pub fn will_discovery_startable(&self) -> bool {
         !self.wills.gated
@@ -277,7 +290,6 @@ impl Owner {
             && !self.wills.waits
             && self.wills.read.is_none()
             && self.wills.flight.is_none()
-            && !self.pubsub.control_pending()
     }
     /// Whether nothing is gained by waiting before the read owed: a Will
     /// came due since the last pass over them began, or the pass under way
@@ -295,13 +307,6 @@ impl Owner {
     /// next start, loses none.
     pub fn set_will_gated(&mut self, gated: bool) {
         self.wills.gated = gated;
-    }
-    /// Whether a subscription change waits for a Will: one planned and not
-    /// decided. The command of a Will names the routes, and the two reach
-    /// the store by two lanes: the store would refuse a Will that a change
-    /// went ahead of, and it would wait for its retry deadline.
-    pub(super) fn will_holds_changes(&self) -> bool {
-        self.wills.flight.is_some()
     }
     /// The deadline at which the Wills refused or deferred are read again.
     #[must_use]
@@ -384,7 +389,7 @@ impl Owner {
     /// for want of them.
     #[inline]
     pub(super) fn will_waits_for_stored(&self) -> bool {
-        self.wills.stored || self.wills.flight.is_some()
+        self.wills.stored || self.wills.has_flight()
     }
     pub(super) fn plan_will_discover(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         if !self.will_discovery_startable() {
@@ -451,11 +456,11 @@ impl Owner {
                 retry: None,
             }));
         }
-        // Its command names its receivers and the revision of the routes: it
-        // waits for the subscription change and the lifecycle operations in
-        // flight that may move them. The changes that follow wait for it
-        // (`will_holds_changes`), and those operations go behind it on its
-        // lane (`dispatch`).
+        // Its command names its receivers and the revision of the routes, as
+        // that of a publication does: it waits for the subscription change
+        // and the lifecycle operations in flight that may move them. The
+        // changes that follow are behind it on its lane, and those operations
+        // wait for its first answer (`has_pending_route_admissions`).
         if self.pubsub.control_pending() || self.lifecycle_mutates_routes() {
             return Err(super::pubsub::blocked());
         }
@@ -515,11 +520,6 @@ impl Owner {
         let retain = intent.spec.retain && !refused;
         let connected = self.take_connected(&mut selected, retain);
         let received = selected.len() > 0 || !connected.is_empty();
-        // No room for the answer of its `Persist`: the page waits for an
-        // answer of a lifecycle or Will operation to be disposed of.
-        if !self.persist_admitted(draft) {
-            return Err(super::sessions::no_persist_room());
-        }
         let operation = self.operation(draft)?;
         let publication = PublicationId::new(
             self.incarnation,
@@ -671,8 +671,15 @@ impl Owner {
                 return Ok(Some(super::Change::Nothing));
             }
             (Verdict::Transition(CommandPhase::Indeterminate), _) => {
+                // A store that answers at once has no deadline to pass
+                // until its answer leaves the outcome unknown.
+                let deadline = match flight.in_flight.deadline() {
+                    Some(_) => None,
+                    None => Some(self.arm_deadline(draft)?),
+                };
                 return Ok(Some(changed(Change::Await {
                     phase: CommandPhase::Indeterminate,
+                    deadline,
                     resolution: None,
                 })));
             }
@@ -724,8 +731,8 @@ impl Owner {
         else {
             return Err(IMPOSSIBLE);
         };
-        if !self.resolution_admitted(flight.in_flight.operation) {
-            return Err(super::sessions::no_resolution_room());
+        if !self.reply_admitted(draft) {
+            return Err(super::sessions::no_reply_room());
         }
         let effect = draft.emit(|| Effect::ResolveAndFence {
             operation: flight.in_flight.operation,
@@ -737,7 +744,8 @@ impl Owner {
         })?;
         Ok(Some(changed(Change::Await {
             phase,
-            resolution: Some((deadline, effect)),
+            deadline: Some(deadline),
+            resolution: Some(effect),
         })))
     }
     pub(super) fn apply_will<'o>(
@@ -810,11 +818,17 @@ impl Owner {
                 self.wills.flight = Some(flight);
                 self.wills.deferred = None;
             }
-            Change::Await { phase, resolution } => {
+            Change::Await {
+                phase,
+                deadline,
+                resolution,
+            } => {
                 let flight = self.wills.flight.as_mut().ok_or(CoreFault::StalePlan)?;
                 flight.in_flight.phase = phase;
-                if let Some((deadline, effect)) = resolution {
+                if let Some(deadline) = deadline {
                     flight.in_flight.deadline = deadline;
+                }
+                if let Some(effect) = resolution {
                     let prev =
                         core::mem::replace(&mut flight.in_flight.answers, Answers::new(effect));
                     flight.in_flight.answers = prev.with(effect);
@@ -903,7 +917,7 @@ mod route_wake;
 mod tests {
     use super::*;
     use crate::contract::command::StartupNonce;
-    use crate::contract::effects::SubmitResult;
+    use crate::contract::effects::{SubmitBlock, SubmitResult};
     use crate::contract::ids::LogicalTime;
     use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
     use crate::contract::pubsub::SubscriptionOptions;
@@ -1902,10 +1916,10 @@ mod tests {
         ));
     }
     /// A Will page admits its publication only with room for the answer of
-    /// its `Persist` (`PersistRoom`), beside the lifecycle and Will
-    /// `Persist`s waiting in the box: without it the page is handed back,
-    /// nothing drawn and the read kept, to wait for the disposition of an
-    /// answer.
+    /// its `Persist` (`ReplyRoom`), as a PUBLISH does: without it the page is
+    /// handed back, nothing drawn and the read kept, to wait for the
+    /// disposition of an answer. The room of the session commands
+    /// (`PersistRoom`) is not its own.
     #[test]
     fn a_will_page_waits_for_room_for_the_answer_of_its_persist() {
         let mut owner = world();
@@ -1918,6 +1932,7 @@ mod tests {
         let counters = owner.counters;
         let status = owner.will_status();
         owner.set_persist_room(PersistRoom { free: 0 });
+        owner.set_reply_room(ReplyRoom { free: 0 });
         let outcome = owner.step(page(), TURN);
         let StepOutcome::NeedCapacity { need, .. } = outcome else {
             panic!("{outcome:?}");
@@ -1935,7 +1950,7 @@ mod tests {
             status,
             "will_persist_refusal_lost_the_read"
         );
-        owner.set_persist_room(PersistRoom { free: 1 });
+        owner.set_reply_room(ReplyRoom { free: 1 });
         let effects = apply(&mut owner, page());
         assert!(matches!(
             effects.as_slice(),
@@ -2030,13 +2045,13 @@ mod tests {
             offer: crate::contract::effects::EffectOffer<'o>,
         ) -> crate::contract::effects::SubmitDecision<'o> {
             offer.submit_with(|effect: crate::contract::effects::OwnedEffect| -> crate::contract::effects::SubmitResult {
-            if matches!(effect.effect(), Effect::EmitFrame { .. })
-                || (self.refuse_persist && matches!(effect.effect(), Effect::Persist { .. }))
-            {
-                SubmitResult::NotSubmitted {
-                    effect,
-                    reason: crate::contract::effects::SubmitBlock::QueueFull,
-                }
+            let refusal = match effect.effect() {
+                Effect::EmitFrame { .. } => Some(SubmitBlock::TransportBackpressure),
+                Effect::Persist { .. } if self.refuse_persist => Some(SubmitBlock::QueueFull),
+                _ => None,
+            };
+            if let Some(reason) = refusal {
+                SubmitResult::NotSubmitted { effect, reason }
             } else {
                 self.taken.push(effect.into_parts());
                 SubmitResult::Accepted

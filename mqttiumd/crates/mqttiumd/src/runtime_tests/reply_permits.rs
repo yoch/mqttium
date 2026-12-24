@@ -454,6 +454,25 @@ fn threaded_a_refused_resolution_does_not_fence_the_answers_that_return_its_perm
     a_refused_resolution_does_not_fence_the_answers_that_return_its_permit(Mode::Threaded);
 }
 
+/// `client`, connected: its session ends with its connection. That end
+/// moves the routes, and a Will waits for it.
+pub(super) fn leaving(
+    runtime: &mut Runtime<'_>,
+    client: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, stream) = peer(runtime);
+    let connect = codec::Connect {
+        expiry: SessionExpiry::OnDisconnect,
+        ..connect_packet(client)
+    };
+    runtime.connect(generation, connect).unwrap();
+    assert!(
+        rounds_until(runtime, Instant::now, |r| r.session_requests.is_empty()),
+        "the session did not open"
+    );
+    (generation, stream)
+}
+
 /// The Will of a connection lost, read from the store: its page, held back
 /// from the lanes before any step reads it (`hold_will_page`), and the
 /// Will's client.
@@ -522,11 +541,12 @@ pub(super) fn will_decided(runtime: &Runtime<'_>) -> bool {
     !status.reading && !status.admission_pending && status.deferred.is_none()
 }
 
-/// A Will that waits for the opens in flight must not fence the answers
-/// that end them. In an effect box of sixteen places, the page of a Will
-/// read while no lifecycle was in flight is taken up after sixteen distinct
-/// opens whose answers are refused (`REFUSED`): they hold every Persist
-/// permit. A connection whose output queue is full then fills the box with
+/// A Will that waits for the session commands in flight must not fence the
+/// answers that end them. In an effect box of sixteen places, the page of a
+/// Will read while no lifecycle was in flight is taken up after the end of a
+/// session, which moves the routes, and fifteen distinct opens, whose answers
+/// are refused (`REFUSED`): they hold every Persist permit. A connection whose
+/// output queue is full then fills the box with
 /// PINGRESPs until its next PINGREQ is refused for an effect slot. The
 /// refusals of the answers end: each needs places for its session change,
 /// which only the PINGRESPs hold. Then only the wire capacity is released:
@@ -540,20 +560,18 @@ fn a_will_that_waits_does_not_fence_the_answers_it_waits_for(mode: Mode) {
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
         let (wire, _wire_client) = connected(runtime, b"wire-peer");
+        let (ending, _ending_client) = leaving(runtime, b"persist-0");
         let (page, _will_client) = held_will_page(runtime);
         // Held by the test, within the runtime: its read stays correlated.
         runtime.held_results.push(page);
         runtime.force_result_slots = Some(refused_result);
         REFUSED.with(|r| r.set(true));
+        runtime.close(ending, "test_close").unwrap();
         let mut clients = Vec::new();
-        for index in 0..16 {
+        for index in 1..16 {
             let (generation, client) = peer(runtime);
-            runtime
-                .connect(
-                    generation,
-                    connect_packet(format!("persist-{index}").as_bytes()),
-                )
-                .unwrap();
+            let connect = connect_packet(format!("persist-{index}").as_bytes());
+            runtime.connect(generation, connect).unwrap();
             clients.push(client);
         }
         let retained = rounds_until(runtime, Instant::now, |r| r.control_answers() >= 16);
@@ -570,7 +588,7 @@ fn a_will_that_waits_does_not_fence_the_answers_it_waits_for(mode: Mode) {
             runtime.persist_room(None).free,
             runtime.persist_room(answer).free,
         );
-        // The Will's page is taken up behind the sixteen opens.
+        // The Will's page is taken up behind the sixteen commands.
         let index = runtime
             .held_results
             .iter()
@@ -617,10 +635,7 @@ fn a_will_that_waits_does_not_fence_the_answers_it_waits_for(mode: Mode) {
                 .free(crate::writer::permits::Pool::Persist),
             runtime.control_answers(),
         );
-        assert!(
-            retained,
-            "{mode:?}: the sixteen open answers were not retained"
-        );
+        assert!(retained, "{mode:?}: the sixteen answers were not retained");
         assert_eq!(
             persist_free, 0,
             "{mode:?}: the Persist permits were not all held"

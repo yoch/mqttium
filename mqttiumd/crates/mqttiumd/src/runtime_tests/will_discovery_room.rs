@@ -5,6 +5,7 @@
 //! published once.
 use super::fenced_end::{fence_pending_end, step};
 use super::fenced_will::published;
+use super::open_resolution::withheld_will_answer;
 use super::*;
 use crate::writer::CONTROL_QUEUE;
 use mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
@@ -41,26 +42,12 @@ fn reached(runtime: &mut Runtime<'_>, what: &str, condition: impl Fn(&Runtime<'_
     }
 }
 
-/// The writer's next answer for `operation`, not applied; the others are.
-fn answer_of(runtime: &mut Runtime<'_>, operation: OperationId) -> ControlResponse {
-    loop {
-        let response = next_control_reply(runtime);
-        if matches!(&response, ControlResponse::Lifecycle { operation: answered, .. }
-            if *answered == operation)
-        {
-            return response;
-        }
-        runtime.apply_control_response(response).unwrap();
-        runtime.drain_inputs().unwrap();
-    }
-}
-
 /// Fifteen fenced ends and sixteen opens wait for their deadlines, and so
 /// does a Will whose first answer was undecided. All thirty-two are due in
 /// the pass that reads the Will's resolution, which commits it with another
 /// Will behind it in the inventory: the lane is full when that answer is
 /// applied. The run goes on, and once the operations are over the second
-/// Will is published, once.
+/// Will, which a reload held back until then, is published, once.
 #[test]
 fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed() {
     let gate = Arc::new(TurnGate::default());
@@ -103,37 +90,28 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
         // Its answer is undecided; the resolution its deadline asks for
         // finds it committed. That answer is kept.
         gate.free();
-        let ControlResponse::Lifecycle {
-            effect,
-            operation,
-            permit,
-            ..
-        } = answer_of(runtime, first)
-        else {
-            unreachable!("an answer of the Will");
-        };
+        let (effect, operation, _) = withheld_will_answer(runtime, |_| true);
+        assert_eq!(operation, first);
+        runtime.owner.set_will_gated(true);
         runtime
-            .apply_control_response(ControlResponse::Lifecycle {
+            .queue(Input::StoreResult {
                 effect,
                 operation,
                 reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
-                permit,
             })
             .unwrap();
         runtime.drain_inputs().unwrap();
         let resolution = Duration::from_secs(10);
         clock.advance(resolution);
         runtime.turn_at(clock.now()).unwrap();
-        let committed = answer_of(runtime, first);
+        let (effect, operation, committed) = withheld_will_answer(runtime, |_| true);
+        assert_eq!(operation, first);
         assert!(
             matches!(
                 &committed,
-                ControlResponse::Lifecycle {
-                    reply: StoreReply::Outcome(StoreOutcome::Committed(
-                        CommitFacts::WillPublished { will, .. }
-                    )),
-                    ..
-                } if *will == lost[0].2
+                StoreReply::Outcome(StoreOutcome::Committed(
+                    CommitFacts::WillPublished { will, .. }
+                )) if *will == lost[0].2
             ),
             "the resolution does not find the first Will committed"
         );
@@ -190,7 +168,14 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
         let due = runtime.timers.iter().filter(|(_, at)| *at <= now).count();
         assert!(due >= CONTROL_QUEUE, "{due} deadlines fill the lane");
         assert!(runtime.control_inputs.is_empty());
-        runtime.apply_control_response(committed).unwrap();
+        runtime
+            .queue(Input::StoreResult {
+                effect,
+                operation,
+                reply: committed,
+            })
+            .unwrap();
+        runtime.owner.set_will_gated(false);
         runtime
             .turn_at(now)
             .expect("the read that finds no room is not asked for in this pass");

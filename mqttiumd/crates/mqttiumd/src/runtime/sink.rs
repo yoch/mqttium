@@ -51,7 +51,8 @@ fn recipe_touches_routes(recipe: &Recipe) -> bool {
         | Recipe::ExpiringPublication(_)
         | Recipe::UpdateSubscriptions(_)
         | Recipe::ReplaySubscriptions(_)
-        | Recipe::TimedReplaySubscriptions(_) => true,
+        | Recipe::TimedReplaySubscriptions(_)
+        | Recipe::WillPublication(_) => true,
         _ => false,
     }
 }
@@ -476,10 +477,7 @@ impl EffectSink for Sink<'_, '_> {
                 decision
             }
             Effect::Persist { command }
-                if matches!(
-                    command.recipe.get(),
-                    Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-                ) =>
+                if matches!(command.recipe.get(), Recipe::SessionLifecycle(_)) =>
             {
                 offer.submit_with(|effect| self.submit_cold(effect))
             }
@@ -1248,7 +1246,7 @@ impl Sink<'_, '_> {
 
     /// The effects of `try_submit` that neither the QoS 0/1 publish, the
     /// PUBACK nor the persist path of a plain load reaches: session
-    /// lifecycle and will commands, resolutions, closes, receipt
+    /// lifecycle commands, resolutions, closes, receipt
     /// collections, continuations, reads and journal-only effects.
     #[cold]
     #[inline(never)]
@@ -1382,18 +1380,10 @@ impl Sink<'_, '_> {
                 SubmitResult::Accepted
             }
             Effect::Persist { command }
-                if matches!(
-                    command.recipe.get(),
-                    Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-                ) =>
+                if matches!(command.recipe.get(), Recipe::SessionLifecycle(_)) =>
             {
                 let conflicts_with_route_ops = !self.inflight_route_ops.is_empty()
                     && match command.recipe.get() {
-                        // It goes to the writer by another lane than the
-                        // publications. The owner keeps it behind those
-                        // of its box; this alone keeps it behind those
-                        // submitted and not answered.
-                        Recipe::WillPublication(_) => true,
                         Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
                             SessionAction::Close { .. }
                             | SessionAction::EndWill {
@@ -1466,10 +1456,7 @@ impl Sink<'_, '_> {
                 }
                 self.submit_lifecycle(effect)
             }
-            Effect::ResolveAndFence { operation }
-                if self.lifecycle_ops.contains(operation)
-                    || self.will_operation == Some(*operation) =>
-            {
+            Effect::ResolveAndFence { operation } if self.lifecycle_ops.contains(operation) => {
                 self.submit_lifecycle(effect)
             }
             Effect::ResolveAndFence { .. } if self.outbox_lifecycle_resolves.remove(&id) => {

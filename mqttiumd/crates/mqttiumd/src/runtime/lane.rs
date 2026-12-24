@@ -87,7 +87,8 @@ impl Lane {
         self.queue.remove(index)
     }
 
-    /// Keeps the inputs `keep` accepts, the refused ones still counted.
+    /// Keeps the inputs `keep` accepts, the refused ones still counted. Tests.
+    #[cfg(test)]
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Input) -> bool) {
         let first_refused = self.queue.len() - self.refused.min(self.queue.len());
         let mut index = 0;

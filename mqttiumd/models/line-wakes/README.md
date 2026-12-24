@@ -66,7 +66,7 @@ mutant stands for all of them.
 
 | Model action | In the code | Replay |
 | - | - | - |
-| `TriesTheHead` | the walk of the line from its head (`Runtime::pop_selected_input`, `Runtime::before_change`) | `a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause` (`mut-the-walk-stops-at-the-page`); `a_disconnect_waits_for_what_the_core_put_aside` (`mut-the-packet-that-leaves-tells-nobody`) |
+| `TriesTheHead` | the walk of the line from its head (`Runtime::pop_selected_input`, `Runtime::lifecycle_goes`) | `a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause` (`mut-the-walk-stops-at-the-page`); `a_disconnect_waits_for_what_the_core_put_aside` (`mut-the-packet-that-leaves-tells-nobody`) |
 | `TakesFirst` | `Runtime::writer_results` reads the lane of the Wills and of the session commands | `a_release_that_comes_before_the_refusal_reads_the_will_again` (`mut-a-place-before-the-refusal-is-forgotten`); `an_end_owes_a_read_only_if_it_leaves_a_will` (`mut-the-end-asks-for-no-read`); `a_will_waits_for_the_session_that_ended_while_it_was_read` (`mut-an-answer-wakes-nobody`); `a_receipt_collection_reads_again_a_will_deferred_for_the_receipt_window` (`mut-a-receipt-wakes-nobody`) |
 | `LooksAtTheFirst` | it finds that lane empty, and goes to the other one | `a_release_that_comes_before_the_refusal_reads_the_will_again` |
 | `TakesSecond` | the same function reads the other lane | `an_unsubscribe_reads_again_a_will_deferred_for_its_fanout` (`mut-routes-that-go-wake-nobody`); `a_finished_delivery_reads_again_a_will_refused_for_message_references` (`mut-a-place-wakes-nobody`); `an_end_beside_an_empty_page_keeps_its_read` (`mut-an-end-beside-a-read-is-forgotten`); `a_held_owner_publishes_no_will_until_released` (`mut-a-page-read-before-a-reload-is-lost`) |
@@ -76,7 +76,7 @@ mutant stands for all of them.
 | `BoxEmpties` | what fills the box is handed on | `a_will_without_room_in_the_box_goes_once_it_empties` (`mut-the-box-that-empties-wakes-nobody`) |
 | `Visits` | the visit of a connection that has ended | none |
 | `Settles` | a session whose release is not settled is looked at again | `direct_a_protocol_close_waits_for_a_requested_release` (`mut-a-release-settles-nothing`) |
-| `Plans` | the plan of the session commands | `a_session_end_does_not_pass_a_subscription_that_waits_for_a_will` (`mut-a-held-plan-is-not-made-again`) |
+| `Plans` | the plan of the session commands | `a_page_is_not_passed_by_new_sessions` (`mut-a-held-plan-is-not-made-again`) |
 | `StoreEnds`, `StoreWill`, `StoreReads`, `StoreChanges`, `StoreFrees` | the store does a command, or a read, and answers | none |
 | `Dies`, `ChangeComes`, `ConnectionEnds` | what the clients do | none |
 | `Begins`, `ReloadEnds` | a message goes to the store, the box fills, a reload begins, then ends | none |
@@ -85,7 +85,7 @@ mutant stands for all of them.
 ## What is not here
 
 - The change that lets others go before it, and that passes over several Wills:
-  `MChangeTurn`.
+  `MWillsBesideChanges` (`models/wills-together`).
 - The limit of 5 seconds of an end whose packets do not leave.
 - More than one Will. Each has its own memory of what came back.
 - The bytes and the retained values: here they are one place.

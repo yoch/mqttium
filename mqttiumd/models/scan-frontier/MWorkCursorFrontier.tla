@@ -10,7 +10,7 @@
 (*   filtering o.order_rev <= F, and returning (items, next, frontier);    *)
 (* - plan_work_page strict-order and cursor-progress validation using      *)
 (*   WorkCursor for every session (including non-replay sessions where a   *)
-(*   control-lane will and an ordinary-lane publish invert pub vs rev);    *)
+(*   Will and a publish commit in another order than their identities);    *)
 (* - the four publication-id comparisons that stay by id (mark_dirty_from, *)
 (*   DirtyDuringLoad::Pubs, pending_non_inline_pubs > high.pub, and        *)
 (*   advance_known_through guard), for ordinary publishes and for a Will   *)
@@ -28,7 +28,7 @@ EXTENDS Naturals, FiniteSets, TLC
 
 CONSTANTS
     Page,               \* Max rows returned per WorkPage (1 or 2)
-    AllowWill,          \* BOOLEAN: control-lane will with lower pub committing at higher rev
+    AllowWill,          \* BOOLEAN: a Will, which commits before or after the publishes
     AllowReplay,        \* BOOLEAN: paged SUBSCRIBE stream + ReplayPage at streamCutoff
     AllowDisconnect,    \* BOOLEAN: disconnect/rebind during pagination
     AllowFinish,        \* BOOLEAN: finish loaded delivery during in-flight scan
@@ -51,7 +51,7 @@ Mutations == {
 }
 
 \* Slots represent distinct obligations:
-\*   1 = control-lane will
+\*   1 = a Will
 \*   2 = ordinary live publish A
 \*   3 = ordinary live publish B
 \*   4 = paged retained replay copy (order_rev = streamCutoff)
@@ -175,7 +175,7 @@ Init ==
     /\ pageFatal = FALSE
     /\ didDisconnect = FALSE
 
-\* 1. Admit control-lane Will (allocates next monotonic PublicationId).
+\* 1. Admit a Will (allocates next monotonic PublicationId).
 AdmitWill ==
     /\ AllowWill /\ 1 \notin submitted
     /\ submitted' = submitted \cup {1}
@@ -222,8 +222,8 @@ AdmitInline ==
                        dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
                        pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
-\* 3. Store commits one submitted live or will admission (control-lane will may
-\*    commit after a later-allocated ordinary-lane live publish, inverting pub vs rev).
+\* 3. Store commits one submitted live or will admission, in any order. The broker
+\*    has one lane for them, first in first out: what is safe here is safe there.
 \*    Nothing planned after an inline claim commits before it.
 StoreCommit ==
     \E s \in (submitted \ committed) :
