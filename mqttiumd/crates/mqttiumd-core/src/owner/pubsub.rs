@@ -63,7 +63,7 @@ pub(super) struct RetainedFlight {
     /// matched: on its commit, those that still exist at that revision
     /// owe a scan, and the step names them, also when the commit is known
     /// from a resolution, which names no target.
-    targets: alloc::boxed::Box<[super::routing::Selected]>,
+    pub(super) targets: alloc::boxed::Box<[super::routing::Selected]>,
     /// The retained PUBLISH it stores: a fenced command is issued again
     /// from it (record 0071). Its topic and payload are shared, not copied.
     packet: InboundPacket,
@@ -1989,6 +1989,7 @@ impl Owner {
                 None => absent.push(*target),
             }
         }
+        self.room_for_receivers(absent.len())?;
         let mut flight =
             self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
         let message = LiveMessage {

@@ -7,6 +7,7 @@
 //! value of its topic committed meanwhile ends it instead. Topics have no order
 //! between them.
 use super::*;
+use crate::contract::wide::MIN_WIDE_TARGETS;
 use alloc::boxed::Box;
 
 /// The most commands at once, the fenced ones included.
@@ -28,6 +29,11 @@ enum Mutation {
     /// behind a command at QoS 0: committed, its value is the newer one. It is
     /// never issued again in its place.
     Admission(SharedBytes),
+}
+
+/// 1 when the command of `targets` is wide, or 0.
+fn is_wide(targets: &[super::routing::Selected]) -> usize {
+    usize::from(targets.len() >= MIN_WIDE_TARGETS)
 }
 
 impl Entry {
@@ -92,6 +98,9 @@ pub(in crate::owner) struct RetainedList {
     bytes: u64,
     /// Those of `waiting` whose outcome is unknown.
     unknown: usize,
+    /// Those of `commands` with too many receivers for the listed kinds
+    /// (`Owner::wide_commands_full`).
+    wide: usize,
     /// The clients noted, of all the commands (`RetainedFlight::noted`).
     notes: usize,
     /// The commands that may still store a copy, by session, for the
@@ -131,6 +140,12 @@ impl RetainedList {
     /// Whether a command is with the store or on its way to it.
     pub(in crate::owner) fn any_submitted(&self) -> bool {
         self.commands > self.fenced.len()
+    }
+
+    /// How many commands have too many receivers for the listed kinds, the
+    /// fenced ones included: each keeps the list of its receivers.
+    pub(in crate::owner) fn wide(&self) -> usize {
+        self.wide
     }
 
     /// Whether a message that counts `bytes` is within the bounds.
@@ -320,6 +335,7 @@ impl RetainedList {
     pub(super) fn submitted(&mut self, flight: Box<RetainedFlight>) {
         self.commands += 1;
         self.bytes += flight.bytes();
+        self.wide += is_wide(&flight.targets);
         for target in &flight.targets {
             *self.owed.get_or_insert_with(target.session, || 0) += 1;
         }
@@ -386,6 +402,7 @@ impl RetainedList {
                     older.outdated = true;
                     let targets = core::mem::take(&mut older.targets);
                     older.spared += targets.len();
+                    self.wide -= is_wide(&targets);
                     Self::owes_no_more(&mut self.owed, &targets);
                     spared.extend_from_slice(&targets);
                 }
@@ -448,6 +465,7 @@ impl RetainedList {
     fn leaves(&mut self, flight: &RetainedFlight) {
         self.commands -= 1;
         self.bytes -= flight.bytes();
+        self.wide -= is_wide(&flight.targets);
         self.notes -= flight.noted.len();
         Self::owes_no_more(&mut self.owed, &flight.targets);
     }
@@ -478,6 +496,8 @@ impl RetainedList {
         assert_eq!(self.commands, self.flights().count());
         let bytes = self.flights().map(RetainedFlight::bytes).sum();
         assert_eq!(self.bytes, bytes);
+        let wide = self.flights().map(|flight| is_wide(&flight.targets)).sum();
+        assert_eq!(self.wide, wide);
         let notes = self.flights().map(|flight| flight.noted.len()).sum();
         assert_eq!(self.notes, notes);
         let waiting = self.waiting.iter().filter_map(Entry::flight);

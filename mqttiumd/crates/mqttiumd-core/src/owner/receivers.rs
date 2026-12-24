@@ -1,7 +1,7 @@
 //! The receivers of a stored message, as its command names them.
 use super::routing::Selected;
-use super::{IMPOSSIBLE, Stop};
-use crate::contract::capacity::AllocationFailed;
+use super::{IMPOSSIBLE, Owner, Stop};
+use crate::contract::capacity::{AllocationFailed, CapacityNeed, Resource, WakeCondition};
 use crate::contract::command::{DeliveryCause, RecipeError, Target};
 use crate::contract::ids::{DeliveryId, PublicationId};
 use crate::contract::retained::RetainMask;
@@ -52,5 +52,31 @@ pub(super) fn packed<'a>(
         Ok(targets) => Ok(Some(targets)),
         Err(RecipeError::AllocationFailed) => Err(Stop::from(AllocationFailed)),
         Err(_) => Err(IMPOSSIBLE),
+    }
+}
+
+/// Wide commands of messages in flight at most: one that is written, and one
+/// behind it. Each keeps the list of its receivers until its answer.
+const MAX_WIDE_COMMANDS: usize = 2;
+
+impl Owner {
+    /// Whether a message to `MIN_WIDE_TARGETS` receivers or more waits for the
+    /// answer to one before it. A Will is not counted: there is one at a time.
+    #[must_use]
+    pub fn wide_commands_full(&self) -> bool {
+        self.wide_admissions + self.pubsub.retained.wide() >= MAX_WIDE_COMMANDS
+    }
+
+    /// Refuses a message to `count` receivers that has to wait for one of the
+    /// wide commands in flight.
+    pub(super) fn room_for_receivers(&self, count: usize) -> Result<(), Stop> {
+        if count < MIN_WIDE_TARGETS || !self.wide_commands_full() {
+            return Ok(());
+        }
+        Err(Stop::Need(CapacityNeed {
+            resource: Resource::References,
+            amount: count as u64,
+            wake: WakeCondition::ResourceReleased,
+        }))
     }
 }

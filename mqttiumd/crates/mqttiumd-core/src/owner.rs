@@ -53,7 +53,7 @@ use crate::contract::packet::{
     AckReason, InboundPacket, OutboundFrame, PubackReason, Qos, SharedBytes,
 };
 use crate::contract::step::{CoreFault, Exhaustion, Progress, StepOutcome, TurnGrant};
-use crate::contract::wide::{WideAdmit, WideMessage};
+use crate::contract::wide::{MIN_WIDE_TARGETS, WideAdmit, WideMessage};
 use crate::credits::{Credits, ReleaseOutcome};
 use crate::filter_hash::FilterKey;
 use crate::leases::{LeaseRefused, LeaseTable};
@@ -1603,6 +1603,9 @@ pub struct Owner {
     last_finished_delivery: Option<(SessionId, Option<OutboundPacketId>)>,
     non_inline_targets_by_op:
         ScopedSeqMap<OperationId, (PublicationId, alloc::vec::Vec<SessionId>)>,
+    /// How many of them have too many targets for the listed kinds
+    /// (`Self::wide_commands_full`).
+    wide_admissions: usize,
     /// The per-session bound on queued messages (`queue_bound.rs`).
     queue: queue_bound::QueueBound,
     message_now: Option<MessageTime>,
@@ -1903,6 +1906,7 @@ impl Owner {
             last_delegated_qos0: None,
             last_finished_delivery: None,
             non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            wide_admissions: 0,
             queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
             message_now: None,
             release_continuation: None,
@@ -4276,6 +4280,7 @@ impl Owner {
             .unwrap_or(u64::MAX)
             .checked_add(u64::from(*retain && !payload.is_empty()))
             .ok_or(IMPOSSIBLE)?;
+        self.room_for_receivers(targets)?;
 
         let generation = draw(&mut draft.counters.generation, next_generation)?;
         let exchange = ExchangeId {
@@ -5734,6 +5739,7 @@ impl Owner {
         if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
+            self.wide_admissions -= usize::from(targets.len() >= MIN_WIDE_TARGETS);
             self.pubsub
                 .close_stored(publication, targets.iter().copied());
             for target in targets {
@@ -6002,6 +6008,7 @@ impl Owner {
                     }
                     self.pubsub
                         .open_stored(publication, dirty_targets.iter().copied());
+                    self.wide_admissions += usize::from(dirty_targets.len() >= MIN_WIDE_TARGETS);
                     self.non_inline_targets_by_op
                         .insert(op, (publication, dirty_targets));
                 }

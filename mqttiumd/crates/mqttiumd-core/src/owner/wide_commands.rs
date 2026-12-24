@@ -3,6 +3,7 @@
 use super::*;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
+use crate::contract::ids::LogicalTime;
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::SubscriptionOptions;
@@ -361,4 +362,115 @@ fn a_will_to_1025_receivers_is_a_wide_will() {
             }
         }
     }
+}
+
+/// The answer to a wide publication at QoS 1 or 2.
+fn reply(effects: &[(EffectId, Effect)], unknown: bool) -> Input {
+    let (effect, command) = command(effects);
+    let Some(Wide::Admit(admission)) = command.recipe.get().wide() else {
+        panic!("a wide publication: {command:?}")
+    };
+    let facts = CommitFacts::PublicationAdmitted {
+        publication: admission.publication,
+        exchange: admission.source.exchange,
+    };
+    Input::StoreResult {
+        effect,
+        operation: admission.operation,
+        reply: StoreReply::Outcome(if unknown {
+            StoreOutcome::PendingOrUnknown
+        } else {
+            StoreOutcome::Committed(facts)
+        }),
+    }
+}
+
+/// Two lists of receivers are in memory at most, whatever the kind of the
+/// messages; a message to fewer receivers does not wait for them.
+#[test]
+fn the_third_wide_command_waits_for_an_answer() {
+    let mut owner = world(MIN_WIDE_TARGETS);
+    let waits = |owner: &mut Owner, qos, retain| {
+        let outcome = owner.step_checked(publish(9, qos, retain, None), UNBOUNDED);
+        let StepOutcome::NeedCapacity { need, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(need.resource, Resource::References);
+        assert_eq!(need.wake, WakeCondition::ResourceReleased);
+    };
+    let first = applied(&mut owner, publish(1, Qos::AtLeastOnce, false, None));
+    assert!(!owner.wide_commands_full());
+    let second = applied(&mut owner, publish(2, Qos::AtMostOnce, true, None));
+    assert!(owner.wide_commands_full());
+    waits(&mut owner, Qos::AtLeastOnce, false);
+    waits(&mut owner, Qos::ExactlyOnce, false);
+
+    applied(&mut owner, reply(&first, false));
+    assert!(!owner.wide_commands_full());
+    let third = applied(&mut owner, publish(3, Qos::ExactlyOnce, false, None));
+    assert!(owner.wide_commands_full());
+    let (effect, command) = command(&second);
+    let recipe = command.recipe.get();
+    let publication = recipe.wide().expect("absent receivers").publication();
+    let facts = CommitFacts::RetainedQos0Stored { publication };
+    let answer = Input::StoreResult {
+        effect,
+        operation: recipe.operation(),
+        reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+    };
+    applied(&mut owner, answer);
+    assert!(!owner.wide_commands_full());
+
+    applied(&mut owner, publish(4, Qos::AtLeastOnce, false, None));
+    waits(&mut owner, Qos::AtMostOnce, true);
+    applied(&mut owner, reply(&third, false));
+    applied(&mut owner, publish(5, Qos::AtMostOnce, true, None));
+}
+
+/// While the outcome of a wide command is not known, it may be stored: its
+/// receivers stay counted, and no later message passes it.
+#[test]
+fn an_unknown_wide_keeps_its_reservations() {
+    let mut owner = world(MIN_WIDE_TARGETS);
+    owner.set_queue_limit(4);
+    let sessions = || (2..).map(SessionId::new).take(MIN_WIDE_TARGETS);
+    let reserved = |owner: &Owner| {
+        sessions().all(|session| {
+            owner.queued_count(session) == Some(1) && !owner.session_claimable(session)
+        })
+    };
+    let effects = applied(&mut owner, publish(1, Qos::AtLeastOnce, false, None));
+    let token = effects.iter().find_map(|(_, effect)| match effect {
+        Effect::ArmDeadline { token, .. } => Some(*token),
+        _ => None,
+    });
+    assert!(reserved(&owner));
+    applied(&mut owner, reply(&effects, true));
+    assert!(reserved(&owner));
+    assert_eq!(owner.wide_admissions, 1);
+
+    let due = Input::Deadline {
+        token: token.expect("a deadline for the answer"),
+        now: LogicalTime::new(100),
+    };
+    let asked = applied(&mut owner, due);
+    let resolution = asked
+        .iter()
+        .find_map(|(id, effect)| matches!(effect, Effect::ResolveAndFence { .. }).then_some(*id));
+    assert!(reserved(&owner));
+    let Input::StoreResult {
+        operation, reply, ..
+    } = reply(&effects, false)
+    else {
+        unreachable!("an answer")
+    };
+    let known = Input::StoreResult {
+        effect: resolution.expect("the outcome is asked for"),
+        operation,
+        reply,
+    };
+    applied(&mut owner, known);
+    assert_eq!(owner.wide_admissions, 0);
+    assert!(sessions().all(|session| owner.session_claimable(session)));
+    assert!(sessions().all(|session| owner.queued_count(session) == Some(1)));
 }

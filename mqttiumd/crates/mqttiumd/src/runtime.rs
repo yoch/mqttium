@@ -2087,6 +2087,16 @@ enum Room {
     None,
 }
 
+/// What a packet put aside waits for, when only one thing can bring it.
+enum DeferredWait {
+    /// A receipt: a collection does.
+    Receipt(Park),
+    /// The answer to one of the wide commands in flight
+    /// (`Owner::wide_commands_full`): each try selects its receivers again, and
+    /// they are many.
+    WideCommand,
+}
+
 struct Runtime<'a> {
     /// Counts what a pass achieved: a value taken from a lane, an applied
     /// transition, an effect accepted by an adapter. A pass that leaves it
@@ -2298,9 +2308,9 @@ struct Runtime<'a> {
     /// stop, so a wake costs one failed attempt whatever the number of
     /// packets that wait, and nothing behind the head overtakes it.
     deferred_retries: usize,
-    /// The refusal of the head of `deferred_inputs` for want of a receipt:
-    /// only a collection brings one back, so no other wake grants a retry.
-    deferred_receipt: Option<Park>,
+    /// What the head of `deferred_inputs` waits for, when another wake would
+    /// have it tried again in vain.
+    deferred_wait: Option<DeferredWait>,
     /// What waits for the subscription changes went before the one at the
     /// head of `deferred_inputs`: that one goes next (`change_gives_way`).
     others_went: bool,
@@ -6071,7 +6081,7 @@ impl Runtime<'_> {
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
-        self.deferred_receipt = None;
+        self.deferred_wait = None;
         let front = self.deferred_inputs.front()?;
         if Self::is_route_packet(front) {
             self.deferred_route_packets -= 1;
@@ -6290,8 +6300,11 @@ impl Runtime<'_> {
         retried: bool,
     ) {
         if retried || self.deferred_inputs.is_empty() {
-            self.deferred_receipt =
-                (need.resource == Resource::ReceiptSlots).then(|| self.park(need));
+            self.deferred_wait = match need.resource {
+                Resource::ReceiptSlots => Some(DeferredWait::Receipt(self.park(need))),
+                Resource::References => Some(DeferredWait::WideCommand),
+                _ => None,
+            };
         }
         // A change that waits for the others, not for another change, has
         // let them go before it.
@@ -6316,7 +6329,7 @@ impl Runtime<'_> {
     /// one passes each packet.
     fn defer_will_page(&mut self, page: Input) {
         self.deferred_retries = 0;
-        self.deferred_receipt = None;
+        self.deferred_wait = None;
         self.push_deferred_front(page);
     }
     /// Whether a test keeps every effect in the box (`hold_effects`).
@@ -6635,9 +6648,10 @@ impl Runtime<'_> {
                 .deferred_inputs
                 .front()
                 .is_some_and(Self::is_route_packet))
-            && self
-                .deferred_receipt
-                .is_none_or(|park| self.released(&park))
+            && self.deferred_wait.as_ref().is_none_or(|wait| match wait {
+                DeferredWait::Receipt(park) => self.released(park),
+                DeferredWait::WideCommand => !self.owner.wide_commands_full(),
+            })
         {
             self.deferred_retries = self.deferred_inputs.len();
         }
