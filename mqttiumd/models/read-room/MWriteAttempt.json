@@ -3,14 +3,12 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "Which client is closed as silent while a read of the stored messages has no room. Only a write shows that a client which reads took bytes, as the system tells of it much later. The owner asks for the end of the clients that no write has shown to take bytes since the note, and the network thread, which makes the writes, tries once more when it can and judges by this attempt: one that takes bytes is spared, and the owner sees it. So no client that took bytes since the note is closed as silent, and one that takes nothing any more is closed if there is no room for ever.",
+  "summary": "Which client is closed as silent while a read of the stored messages has no room. Only a write shows that a client which reads took bytes, as the system tells of it much later. Each client has a time to take something. The owner asks for the end of one that no write has shown to take bytes in its time, and the network thread, which makes the writes, tries once more when it can and judges by this attempt: one that takes bytes is spared, and the owner sees it. So no client that took bytes in its time is closed as silent, and one that takes nothing any more is closed if there is no room for ever.",
   "issues": [
     648
   ],
   "tests": [],
-  "mutant_actions": {
-    "OwnerCloses": "the code before: the owner closed the client itself, a little after it had asked for the attempt"
-  },
+  "mutant_actions": {},
   "witnesses": {},
   "configs": [
     {
@@ -19,9 +17,20 @@
       "expect": "pass",
       "invariants": [
         "TypeOK",
-        "WhoReadsIsNotClosed"
+        "WhoReadsIsNotClosed",
+        "ASilentOneIsAskedSoon"
       ],
       "property": "TheSilentAreClosed"
+    },
+    {
+      "config": "MWriteAttempt-repaired-three-clients.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WhoReadsIsNotClosed",
+        "ASilentOneIsAskedSoon"
+      ]
     },
     {
       "config": "MWriteAttempt-released-an-old-attempt-counts.cfg",
@@ -50,6 +59,26 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhoReadsIsNotClosed",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MWriteAttempt-mut-the-lowest-is-asked-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ASilentOneIsAskedSoon",
+      "pending": {
+        "date": "2026-12-23",
+        "reason": "The test that the README names has not been seen to fail with this defect yet."
+      }
+    },
+    {
+      "config": "MWriteAttempt-mut-a-time-starts-again-at-each-look.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ASilentOneIsAskedSoon",
       "pending": {
         "date": "2026-12-23",
         "reason": "The test that the README names has not been seen to fail with this defect yet."
