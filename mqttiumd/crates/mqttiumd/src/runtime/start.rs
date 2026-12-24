@@ -3520,7 +3520,6 @@ pub(super) fn runtime_on_boot<'a>(
             (epoch, LogicalOwnerId::new(0)),
             capacities.delivery_rows(),
         ),
-        outgoing_bindings: SegmentedMap::with_limit(capacities.delivery_rows()),
         puback_observation: 0,
         #[cfg(feature = "test-hooks")]
         copied_puback: None,

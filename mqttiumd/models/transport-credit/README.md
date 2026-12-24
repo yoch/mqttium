@@ -43,8 +43,7 @@ counter, and the model has none:
   `OUTPUT_SLOTS`) is the only bound of the transport on frames in flight;
   `ConnCore::try_send_outgoing` answers Full when it is full. The runtime
   adds bounds that span every connection (`limits.frames`, the two
-  terminal inputs reserved per accepted frame, `limits.outgoing_bindings`
-  in `Sink::try_submit`): their refusal is also a submission that does not
+  terminal inputs reserved per accepted frame, in `Sink::try_submit`): their refusal is also a submission that does not
   happen, and they are not modelled;
 - a turn of the task writes frames and collects their receipts, then
   offers them to the lane in order, under one lock, without blocking

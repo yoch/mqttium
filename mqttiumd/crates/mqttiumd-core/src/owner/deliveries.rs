@@ -7,6 +7,7 @@ use crate::contract::ids::OutboundPacketId;
 use crate::contract::pubsub::{DeliveryClaim, NO_ORDER_REV, WorkCursor};
 use crate::work::{Work, WorkObserver};
 use alloc::collections::{BTreeMap, BTreeSet};
+use core::num::NonZeroU64;
 
 const PI_BITMAP_WORDS: usize = 8;
 /// Number of low outgoing Packet Identifiers indexed in the per-session bitmap.
@@ -81,6 +82,32 @@ pub(super) enum Phase {
     Qos0Writing(alloc::boxed::Box<Finished>),
 }
 
+/// The answers that the store may still give about a claim that this run knows
+/// committed: `Answers`, without the epoch and the owner, those of the claim.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct ClaimAnswers {
+    /// The counter of the effects starts at 1.
+    persist: NonZeroU64,
+    resolutions: Option<alloc::boxed::Box<Resolutions>>,
+}
+
+impl ClaimAnswers {
+    pub(super) fn of(finished: Finished) -> Option<Self> {
+        let Answers {
+            persist,
+            resolutions,
+        } = finished.answers;
+        debug_assert_eq!(
+            (persist.epoch, persist.owner),
+            (finished.operation.epoch(), finished.operation.owner())
+        );
+        Some(Self {
+            persist: NonZeroU64::new(persist.sequence.get())?,
+            resolutions,
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Delivery {
     pub(super) id: DeliveryId,
@@ -99,7 +126,8 @@ pub(super) struct Delivery {
     pub(super) topic: Option<SharedBytes>,
     pub(super) payload: Option<SharedBytes>,
     pub(super) phase: Phase,
-    pub(super) claim_result: Option<alloc::boxed::Box<Finished>>,
+    /// None for a claim that another run made, or that a publication brought.
+    pub(super) claim_answers: Option<ClaimAnswers>,
     /// Send quota reserved for a PUBLISH on this generation. Its PUBREL
     /// retains this reservation through PUBCOMP. A resumed PUBREL has none.
     pub(super) window: Option<ConnectionGeneration>,
@@ -145,6 +173,40 @@ impl Delivery {
             && self
                 .frame
                 .is_none_or(|(_, key)| key.generation != connection)
+    }
+
+    /// Its claim, as an operation that ended (`Owner::plan_late_result`).
+    pub(super) fn claim_result(&self) -> Option<Finished> {
+        let (claim, answers) = (self.claim?, self.claim_answers.clone()?);
+        let persist = EffectId {
+            epoch: claim.operation.epoch(),
+            owner: claim.operation.owner(),
+            sequence: EffectSeq::new(answers.persist.get()),
+        };
+        let facts = CommitFacts::DeliveryClaimed {
+            delivery: self.id,
+            target: self.target,
+            packet_id: claim.packet_id,
+            claim: claim.operation,
+        };
+        Some(Finished::new(
+            claim.operation,
+            Answers {
+                persist,
+                resolutions: answers.resolutions,
+            },
+            CommandPhase::Consumed,
+            Some(facts),
+        ))
+    }
+
+    /// The operation that consumed it, for one at QoS 0 that is not written
+    /// yet.
+    fn consumed(&self) -> Option<&Finished> {
+        match &self.phase {
+            Phase::Qos0Ready(finished, _) | Phase::Qos0Writing(finished) => Some(finished),
+            _ => None,
+        }
     }
 
     pub(super) fn awaits_pubcomp(&self) -> bool {
@@ -270,7 +332,7 @@ impl Delivery {
             } else {
                 Phase::Queued
             },
-            claim_result: None,
+            claim_answers: None,
             window: None,
             frame: None,
             local_write_completed: false,
@@ -573,7 +635,8 @@ pub(super) struct Deliveries {
     by_deadline: SeqMap<DeadlineToken, usize>,
     by_frame: ScopedSeqMap<EffectId, usize>,
     by_claim_op: ScopedSeqMap<OperationId, ClaimSlots>,
-    by_claim_result_op: ScopedSeqMap<OperationId, usize>,
+    /// By `Delivery::consumed`.
+    by_consumed_op: ScopedSeqMap<OperationId, usize>,
     by_target_pi: SegmentedMap<(SessionId, OutboundPacketId), usize>,
     by_session: SegmentedMap<SessionId, SessionDeliveries>,
     by_window: SegmentedMap<ConnectionGeneration, UnorderedIndexSet>,
@@ -605,7 +668,7 @@ impl Deliveries {
             by_deadline: SeqMap::with_limit(limit),
             by_frame: ScopedSeqMap::with_limit(limit),
             by_claim_op: ScopedSeqMap::with_limit(limit),
-            by_claim_result_op: ScopedSeqMap::with_limit(limit),
+            by_consumed_op: ScopedSeqMap::with_limit(limit),
             by_target_pi: SegmentedMap::with_limit(limit),
             by_session: SegmentedMap::with_limit(max_sessions),
             by_window: SegmentedMap::with_limit(max_sessions),
@@ -740,6 +803,11 @@ impl Deliveries {
         self.by_frame.get(&effect).copied()
     }
 
+    /// The rows whose frame was emitted.
+    pub(super) fn frames(&self) -> usize {
+        self.by_frame.len()
+    }
+
     pub(super) fn slots_by_claim_op(&self, op: OperationId) -> Option<&ClaimSlots> {
         self.by_claim_op.get(&op)
     }
@@ -786,11 +854,14 @@ impl Deliveries {
         self.by_deadline.contains_key(&token)
     }
 
-    pub(super) fn known_claim_result(&self, operation: OperationId) -> Option<&Finished> {
-        self.by_claim_result_op
-            .get(&operation)
-            .and_then(|&idx| self.rows.get(idx))
-            .and_then(|d| d.claim_result.as_deref())
+    /// `operation`, if it claimed or consumed a row and is known to have ended.
+    pub(super) fn known_claim_result(&self, operation: OperationId) -> Option<Finished> {
+        if let Some(&index) = self.by_consumed_op.get(&operation) {
+            return self.rows[index].consumed().cloned();
+        }
+        // An operation that claims several is a publication, known by itself.
+        let index = self.slots_by_claim_op(operation)?.iter().next()?;
+        self.rows[index].claim_result()
     }
 
     /// Whether fewer than `limit` QoS 0 rows of `session` are on their way
@@ -862,8 +933,8 @@ impl Deliveries {
                 self.by_target_pi.insert((d.target, claim.packet_id), index);
             }
         }
-        if let Some(res) = d.claim_result.as_deref() {
-            self.by_claim_result_op.insert(res.operation, index);
+        if let Some(consumed) = d.consumed() {
+            self.by_consumed_op.insert(consumed.operation, index);
         }
         if let Some(generation) = d.window {
             self.by_window
@@ -938,8 +1009,8 @@ impl Deliveries {
         } else {
             None
         };
-        if let Some(res) = d.claim_result.as_deref() {
-            self.by_claim_result_op.remove(&res.operation);
+        if let Some(consumed) = d.consumed() {
+            self.by_consumed_op.remove(&consumed.operation);
         }
         if let Some(generation) = d.window
             && let Some(set) = self.by_window.get_mut(&generation)
@@ -1047,7 +1118,7 @@ impl Deliveries {
         let old_target_pi = (!d.retired)
             .then(|| d.claim.map(|c| (d.target, c.packet_id)))
             .flatten();
-        let old_claim_res = d.claim_result.as_deref().map(|r| r.operation);
+        let old_consumed = d.consumed().map(|consumed| consumed.operation);
         let old_window = d.window;
         let old_sent = Self::sent_gen(d).map(|(_, g)| g);
         let old_busy = Self::is_busy_delivery(d);
@@ -1069,7 +1140,7 @@ impl Deliveries {
         let new_target_pi = (!d.retired)
             .then(|| d.claim.map(|c| (d.target, c.packet_id)))
             .flatten();
-        let new_claim_res = d.claim_result.as_deref().map(|r| r.operation);
+        let new_consumed = d.consumed().map(|consumed| consumed.operation);
         let new_window = d.window;
         let new_sent = Self::sent_gen(d).map(|(_, g)| g);
         let new_busy = Self::is_busy_delivery(d);
@@ -1127,12 +1198,12 @@ impl Deliveries {
                 self.by_target_pi.insert(key, index);
             }
         }
-        if old_claim_res != new_claim_res {
-            if let Some(op) = old_claim_res {
-                self.by_claim_result_op.remove(&op);
+        if old_consumed != new_consumed {
+            if let Some(op) = old_consumed {
+                self.by_consumed_op.remove(&op);
             }
-            if let Some(op) = new_claim_res {
-                self.by_claim_result_op.insert(op, index);
+            if let Some(op) = new_consumed {
+                self.by_consumed_op.insert(op, index);
             }
         }
         if old_window != new_window {
@@ -2052,7 +2123,7 @@ mod tests {
             self.by_deadline.clear();
             self.by_frame.clear();
             self.by_claim_op.clear();
-            self.by_claim_result_op.clear();
+            self.by_consumed_op.clear();
             self.by_target_pi.clear();
             // A row that left may have raised it: kept, not found again.
             let kept: alloc::vec::Vec<(SessionId, Revision, (u64, u64, u64))> = self
@@ -2206,7 +2277,7 @@ mod tests {
                 all(self.by_deadline.iter().map(|(&k, &v)| (k, v))),
                 all(self.by_frame.iter().map(|(k, &v)| (k, v))),
                 claim_ops,
-                all(self.by_claim_result_op.iter().map(|(k, &v)| (k, v))),
+                all(self.by_consumed_op.iter().map(|(k, &v)| (k, v))),
                 all(self.by_target_pi.iter().map(|(&k, &v)| (k, v))),
                 sessions,
                 windows,
@@ -2260,7 +2331,7 @@ mod tests {
             topic: None,
             payload: None,
             phase: Phase::AwaitPuback,
-            claim_result: None,
+            claim_answers: None,
             window: None,
             frame: None,
             local_write_completed: false,

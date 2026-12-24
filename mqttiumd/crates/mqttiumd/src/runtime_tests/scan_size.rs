@@ -235,13 +235,13 @@ fn closes_visit_the_results_of_another_connection_once() {
     });
 }
 
-/// Expired messages leave, and a frame that did not start is reported,
-/// among the deliveries another client has not acknowledged.
+/// Expired messages leave among the deliveries another client has not
+/// acknowledged.
 #[test]
-fn an_expiry_and_an_unsent_frame_visit_no_delivery_in_flight() {
+fn an_expiry_visits_no_delivery_in_flight() {
     with_runtime(128, |runtime, _| {
         let _clients = hold_unacknowledged(runtime);
-        let held = runtime.outgoing_bindings.len();
+        let held = runtime.awaited_acks().len();
         assert!(held as u64 > 2 * OWN_ROWS);
         let expiry = visited(runtime, |runtime| {
             runtime.message_expiry_input = Some(Input::MessagesExpired {
@@ -250,27 +250,11 @@ fn an_expiry_and_an_unsent_frame_visit_no_delivery_in_flight() {
             runtime.drain_inputs().unwrap();
             assert!(runtime.message_expiry_input.is_none(), "applied");
         });
-        assert_eq!(runtime.outgoing_bindings.len(), held);
-        let (&key, &target) = runtime.outgoing_bindings.iter().next().unwrap();
-        let frame = PendingFrame {
-            connection: key.0,
-            kind: FrameKind::Publish,
-            packet_id: Some(key.1.get()),
-            receive_serial: None,
-            terminal: None,
-            wire_released: false,
-            was_retained: false,
-            before: FrameLink::NONE,
-        };
-        let unsent = visited(runtime, |runtime| {
-            runtime.unbind_unsent(target.frame, &frame)
-        });
-        assert_eq!(runtime.outgoing_bindings.len(), held - 1);
-        assert!(!runtime.outgoing_bindings.contains_key(&key));
-        println!("rows visited among {held} deliveries in flight: {expiry}, {unsent}");
+        assert_eq!(runtime.awaited_acks().len(), held);
+        println!("rows visited among {held} deliveries in flight: {expiry}");
         assert!(
-            expiry <= OWN_ROWS && unsent <= OWN_ROWS,
-            "an expiry and an unsent frame visited {expiry} and {unsent} rows among {held}"
+            expiry <= OWN_ROWS,
+            "an expiry visited {expiry} rows among {held}"
         );
     });
 }

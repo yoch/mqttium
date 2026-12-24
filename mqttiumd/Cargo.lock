@@ -470,6 +470,7 @@ dependencies = [
  "mqttiumd-store-sqlite",
  "mqttiumd-store-volatile",
  "nix",
+ "rusqlite",
  "rustls",
  "rustls-pemfile",
  "serde",
