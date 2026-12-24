@@ -258,6 +258,29 @@ fn what_waits_is_lost_only_if_it_makes_room() {
     assert_eq!(bytes, limit / 2);
 }
 
+/// A connection that loses all that waited for it is not to be served any
+/// more: it would keep the others from being served.
+#[test]
+fn a_connection_that_loses_all_that_waits_leaves_its_turn() {
+    let mut queue = VolatileQueue::new(512, 16);
+    for (receiver, waits) in [(1, 30_000), (2, 10_000)] {
+        for (order, payload) in [(receiver, 1_000), (receiver + 2, waits)] {
+            let shared = alloc::sync::Arc::new(message(order, 0, payload).into());
+            queue.push_pending(place(&shared, receiver)).unwrap();
+        }
+        queue.promote_front_to_inflight(effect(receiver)).unwrap();
+        queue.park_front_pending().unwrap();
+        queue
+            .remove_inflight(effect(receiver), true, 100_000)
+            .unwrap();
+    }
+    let served = |queue: &VolatileQueue| queue.front_ready().map(|(next, _)| next);
+    assert_eq!(served(&queue), Some(ConnectionGeneration::new(1)));
+    queue.give_way(1, 20_000, 20_000, queue.bytes).unwrap();
+    assert_eq!(served(&queue), Some(ConnectionGeneration::new(2)));
+    check(&queue);
+}
+
 /// The payload that a connection writes stays: the copies that wait for the
 /// others are not lost for a message that needs its room. They are once it has
 /// been written.
@@ -1063,6 +1086,8 @@ fn no_message_is_claimed_while_a_read_waits() {
 #[test]
 fn a_client_is_read_for_whatever_waits_behind_the_message_it_lacks() {
     let mut owner = world();
+    // The two that wait fill half of the room.
+    owner.pubsub.outgoing_limit = 4 * weight(40);
     owner.set_page_reads_wait(true);
     assert!(given(&mut owner, TARGET, 0, 1).is_none());
     owner.set_page_reads_wait(false);
