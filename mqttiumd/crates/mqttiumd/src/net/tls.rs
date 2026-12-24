@@ -2838,12 +2838,13 @@ pub(super) mod tests {
         let record = sealed(&mut client, &[0xc0, 0].repeat(PINGS));
         assert_eq!(record.len(), RECORD_BODY + RECORD_OVERHEAD, "one record");
         let (last, begun) = record.split_last().unwrap();
-        let before = connection.socket_reads();
+        let received = || connection.output_progress().received;
+        let read = received() + begun.len() as u64;
         client.sock.write_all(begun).unwrap();
+        // It has a time to come whole, which the transport waits for.
         within("the record was not read", || {
-            connection.socket_reads() - before > begun.len() / TLS_READ
+            received() == read && connection.core.link.sleeps()
         });
-        rested(&connection, "the transport never rested");
         assert_eq!(released(), [0; 0], "a record that is not whole");
         client.sock.write_all(&[*last]).unwrap();
         let buffers = std::cell::RefCell::new(Vec::new());
