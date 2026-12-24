@@ -99,12 +99,13 @@ struct Queue {
     entries: VecDeque<Entry>,
     /// The place of the next one.
     next: u64,
-    /// What those at QoS 0 count, but for the first if it is leaving.
+    /// What those that may give way count: not a command without its answer,
+    /// nor the first if it is leaving.
     waiting: u64,
 }
 
-/// A queue whose oldest messages at QoS 0 give way. Those that stay before the
-/// next one are put aside once, however many go.
+/// A queue whose oldest messages give way. Those that stay before the next one
+/// are put aside once, however many go.
 struct Giving<'a> {
     source: &'a Source,
     queue: &'a mut Queue,
