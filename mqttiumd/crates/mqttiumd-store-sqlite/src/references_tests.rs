@@ -121,6 +121,15 @@ fn message(ids: Ids, rev: Revision, seq: u64, topic: &[u8], qos: Qos) -> Command
     retained_admission(ids, rev, seq, topic, b"payload", &targets, qos)
 }
 
+/// The message `seq`, not retained, for `targets`.
+fn live(ids: Ids, rev: Revision, seq: u64, targets: &[SessionId]) -> Command {
+    let admission = admission_in(ids.epoch, rev, ids.producer, seq, 7, b"live", targets);
+    altered(&admission, |admit| {
+        admit.qos = Qos::AtLeastOnce;
+        admit.costs.exchange_slots = ExchangeSlots::ZERO;
+    })
+}
+
 #[test]
 fn the_references_of_a_message_are_written_once_for_each_commit() {
     let mut bench = Bench::new("references");
@@ -260,23 +269,7 @@ fn an_acknowledgement_undone_alone_gives_its_reference_back() {
         let mut twins = Twins::new("undone", few);
         let ids = twins.ids;
         let rev = route(&twins.grouped);
-        let live = |seq| {
-            altered(
-                &admission_in(
-                    ids.epoch,
-                    rev,
-                    ids.producer,
-                    seq,
-                    7,
-                    b"live",
-                    &[ids.b, ids.c],
-                ),
-                |admit| {
-                    admit.qos = Qos::AtLeastOnce;
-                    admit.costs.exchange_slots = ExchangeSlots::ZERO;
-                },
-            )
-        };
+        let live = |seq| live(ids, rev, seq, &[ids.b, ids.c]);
         twins.all(&[live(1)]);
         let copies = [(0, ids.b), (1, ids.c)].map(|(index, target)| Sent {
             publication: 1,
@@ -300,6 +293,51 @@ fn an_acknowledgement_undone_alone_gives_its_reference_back() {
             .publications
             .contains_key(&publication_id(ids.epoch, 1));
         assert_eq!(kept, free < 2);
+    }
+}
+
+/// Four counts are kept: the fifth message acknowledged takes the place of
+/// the first, whose count it writes. Undone alone, it gives the place back
+/// with its own reference.
+#[test]
+fn an_acknowledgement_undone_alone_gives_back_the_place_it_took() {
+    for free in [4, 5] {
+        let few = Limits {
+            // The messages and the claims take twelve.
+            receipt_slots: ReceiptLimit {
+                slots: 12 + free,
+                control: 0,
+            },
+            ..limits()
+        };
+        let mut twins = Twins::new("place", few);
+        let ids = twins.ids;
+        let rev = route(&twins.grouped);
+        let messages: Vec<_> = (1..7)
+            .map(|seq| live(ids, rev, seq, &[ids.b, ids.c]))
+            .collect();
+        twins.all(&messages);
+        let copies = (1..7).map(|publication| Sent {
+            publication,
+            index: 0,
+            target: ids.b,
+            packet: publication as u16,
+        });
+        let (claims, ends): (Vec<_>, Vec<_>) = (10..)
+            .zip(copies)
+            .map(|(seq, copy)| {
+                (
+                    copy.claim(ids.epoch, seq),
+                    copy.finish(ids.epoch, seq + 10, seq),
+                )
+            })
+            .unzip();
+        twins.all(&claims);
+        let run = Statements::of(&mut twins.grouped);
+        let committed: Vec<bool> = (0..6).map(|end| end < free).collect();
+        assert_eq!(twins.apply(&ends), committed);
+        // One by each of the last two, and those kept at the commit.
+        assert_eq!(run.take("UPDATE payloads"), 2 + 4);
     }
 }
 
@@ -327,12 +365,7 @@ fn receipts_are_collected_by_range() {
                         .fenced_now
                 );
             } else {
-                let live = admission_in(ids.epoch, rev, ids.producer, seq, 7, b"live", &[]);
-                let live = altered(&live, |admit| {
-                    admit.qos = Qos::AtLeastOnce;
-                    admit.costs.exchange_slots = ExchangeSlots::ZERO;
-                });
-                assert!(store.apply(&live).committed_now());
+                assert!(store.apply(&live(ids, rev, seq, &[])).committed_now());
             }
         }
         closure.through = OperationSeq::new(through);

@@ -118,7 +118,9 @@ impl TargetSessions {
 
     /// Reads up to `most` sessions from `first` to `last`. One that is not
     /// active, or that is damaged, is left out: if it is a target, its own
-    /// reading says what is wrong.
+    /// reading says what is wrong. A page of the file that cannot be read
+    /// stops the message, even with no target in it: a store that has one
+    /// must not go on as if nothing had happened.
     fn read(
         &mut self,
         conn: &Connection,
