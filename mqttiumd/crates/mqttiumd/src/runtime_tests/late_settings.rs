@@ -65,7 +65,7 @@ fn a_client_whose_settings_come_late_gets_what_is_live() {
         let (reader, mut socket) = connected(runtime, no_keep_alive(b"reader"));
         subscribe(runtime, reader, TOPIC, 0);
         settle(runtime);
-        for body in [b'a', b'b', b'c'] {
+        for body in *b"abc" {
             quiet(runtime);
             publish(runtime, publisher, PLAIN, TOPIC, body);
         }
