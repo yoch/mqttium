@@ -133,8 +133,11 @@ fn a_fence_in_the_middle_of_a_flow_keeps_the_last_values() {
             quiet(runtime);
             subscribe(runtime, asking, b'v', 0);
             publish(runtime, publisher, KEPT, b'v', b'e');
-            quiet(runtime);
-            assert!(runtime.deferred_inputs.is_empty(), "{mode} {fenced}");
+            // The message waits for the store to have the SUBSCRIBE, and for
+            // nothing else: the delay of the fenced one is ten seconds.
+            until_within(runtime, Duration::from_secs(5), |r| {
+                r.inputs.is_empty() && r.deferred_inputs.is_empty()
+            });
             assert_eq!(payloads(runtime, &mut asked, 1, true), "e");
             delays_end(runtime);
             settle(runtime);
