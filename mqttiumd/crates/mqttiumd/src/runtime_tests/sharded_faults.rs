@@ -703,3 +703,56 @@ fn a_claim_held_over_a_reconnection_follows_the_message_sent_again() {
         );
     });
 }
+
+/// One client publishes at QoS 1, 0 and 1 on a topic, and the shard of the
+/// readers takes all it is sent for that in one pass: it keeps the order,
+/// between the claims and the messages at QoS 0 as well.
+#[test]
+fn a_shard_keeps_the_order_of_what_it_takes_in_one_pass() {
+    sharded_on(1, |runtime, _| {
+        let (publisher, mut publishing) = connected(runtime, b"order-pub");
+        let readers = [(&b"order-zero"[..], 0), (b"order-one", 1)].map(|(id, qos)| {
+            let (generation, mut socket) = connected(runtime, id);
+            runtime
+                .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', qos])
+                .unwrap();
+            let granted = served_frame(runtime, &mut socket);
+            assert_eq!(granted, (0x90, vec![0, 1, 0, qos]));
+            let session = runtime.peers[&generation].session.unwrap();
+            if qos == 1 {
+                served_until(runtime, |r| {
+                    r.shards.as_ref().unwrap().lease_is_eligible(session)
+                });
+            }
+            (qos, socket)
+        });
+        let (reached, at_hold) = mpsc::sync_channel(1);
+        let (release, held) = mpsc::channel();
+        runtime.shards.as_mut().unwrap().send_for_test(
+            0,
+            ShardTest::Hold {
+                reached,
+                release: held,
+            },
+        );
+        at_hold.recv_timeout(PATIENCE).unwrap();
+        for (header, body) in [
+            (0x32, vec![0, 1, b't', 0, 1, 0, b'1']),
+            (0x30, vec![0, 1, b't', 0, b'2']),
+            (0x32, vec![0, 1, b't', 0, 2, 0, b'3']),
+        ] {
+            runtime.packet(publisher, header, body).unwrap();
+        }
+        for id in [1, 2] {
+            let answer = served_frame(runtime, &mut publishing);
+            assert_eq!(answer, (0x40, vec![0, id]));
+        }
+        served_until(runtime, |r| !r.owner.queued_qos0_ready());
+        pump(runtime);
+        release.send(()).unwrap();
+        for (qos, mut socket) in readers {
+            let sent = [(); 3].map(|()| served_frame(runtime, &mut socket).1.pop().unwrap());
+            assert_eq!(sent, *b"123", "QoS {qos}");
+        }
+    });
+}

@@ -3538,6 +3538,13 @@ impl DeliveryShardWorker {
                 properties,
                 claims,
             } => {
+                // These and the messages at QoS 0 leave in the order they came,
+                // also when one pass takes both.
+                if !self.pending_qos0.is_empty() {
+                    self.take_access();
+                    self.drain_pending_qos0()?;
+                    self.drain_inputs()?;
+                }
                 for claim in claims {
                     self.pending_inline.push_back(PendingInlineItem {
                         claim,
@@ -3547,7 +3554,13 @@ impl DeliveryShardWorker {
                     });
                 }
             }
-            CoordToShard::Qos0Deliver(batch) => self.wait_qos0(batch)?,
+            CoordToShard::Qos0Deliver(batch) => {
+                if !self.pending_inline.is_empty() {
+                    self.take_access();
+                    self.drain_pending_inline()?;
+                }
+                self.wait_qos0(batch)?;
+            }
             CoordToShard::MessagesExpired { deliveries } => {
                 if !deliveries.is_empty()
                     && let Some(bv) = BoundedVec::from_slice(&deliveries, deliveries.len())
