@@ -4,6 +4,7 @@
 //! reads. The rules are those of `models/retained-order`.
 use super::super::fenced_retained::{delays_end, refuse_retained, step_subscribe};
 use super::*;
+use crate::writer::StorageMode;
 
 const OTHER: u8 = b'u';
 
@@ -61,6 +62,49 @@ fn a_flow_of_retained_messages_shares_its_commits() {
             assert_eq!(stored(directory, TOPIC), Some(last));
         },
     );
+}
+
+/// However many commands the store may be given, the retained messages of a
+/// flow take no more than one commit does. The message of another client,
+/// received behind them, is stored by the next one.
+#[test]
+fn a_flow_of_retained_messages_holds_another_client_for_one_commit() {
+    let gated: [fn(Arc<TurnGate>) -> TestWriter; 2] =
+        [TestWriter::DurableGated, TestWriter::LogGated];
+    for (writer, store) in gated
+        .into_iter()
+        .zip([StorageMode::Durable, StorageMode::Log])
+    {
+        let gate = Arc::new(TurnGate::default());
+        with_runtime_layout(
+            128,
+            writer(Arc::clone(&gate)),
+            Hooks::default(),
+            |runtime, _| {
+                let (publisher, _publishing) = client(runtime, b"publisher", 8);
+                let (other, mut answered) = client(runtime, b"other", 8);
+                settle(runtime);
+                quiet(runtime);
+                runtime.set_in_flight_limit(MOST_READS);
+                let most = retained_in_flight(MOST_READS, store);
+                runtime.owner.set_retained_in_flight(most, 1 << 20);
+                gate.close();
+                while runtime.deferred_inputs.is_empty() {
+                    publish(runtime, publisher, KEPT, TOPIC, b'a');
+                    pump(runtime);
+                }
+                publish(runtime, other, 0x32, OTHER, 1);
+                pump(runtime);
+                let before = gate.commits.load(Ordering::Acquire);
+                gate.grant();
+                let commits = gate.commits.load(Ordering::Acquire) - before;
+                assert_eq!(commits, 2, "{store:?}: the flow, then the other client");
+                gate.free();
+                assert_eq!(served_frame(runtime, &mut answered).0, 0x40);
+                settle(runtime);
+            },
+        );
+    }
 }
 
 /// `a` to `d` on two topics, all in flight; one is fenced. Behind a newer

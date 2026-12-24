@@ -1887,9 +1887,14 @@ QoS1/2 retained changes, complete live fanout, reference/account updates and
 receipt are one admission transaction. QoS2 changes at admission before PUBREC;
 PUBREL only releases its inbound marker. Retained QoS0 uses its own durable
 operation without a Packet Identifier, acknowledgement, inbound slot or Receive
-Maximum credit. Up to 256 of its commands are held at once, within their quarter
-of the room of the messages being accepted, and at most half of the commands
-that the store is given at once are theirs. None waits for another, nor does a
+Maximum credit. As many of its commands are held at once as one commit takes
+(64 with `durable`, 256 with `log` or `volatile`), within their quarter of the
+room of the messages being accepted, and at most half of the commands that the
+store is given at once are theirs. The message of another client, once it is
+given to the store, is thus behind those of one commit at most, however long the
+flow is. Before that it may wait in one line with all the packets that have no
+room yet, also behind the retained ones: a QoS1/2 PUBLISH does while any session
+opens or ends, or a subscription changes. None waits for another, nor does a
 SUBSCRIBE wait for them, even if the outcome of one is uncertain. The values
 keep their order on each topic. One that the store refused without executing it
 is issued again, once the later ones of its topic are answered and no
