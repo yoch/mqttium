@@ -2941,7 +2941,7 @@ fn the_rules_of_a_client_apply_to_every_filter_of_a_long_request() {
     assert_eq!((first, connack[1]), (0x20, 0));
 
     let mut names: Vec<String> = (0..20).map(|i| format!("atelier/{i}")).collect();
-    let mut codes = vec![0; 20];
+    let mut codes = [0; 20];
     names[0] = topic.to_owned();
     for i in [2, 9, 19] {
         (names[i], codes[i]) = (format!("other/{i}"), 0x87);
