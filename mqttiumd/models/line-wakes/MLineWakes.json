@@ -1,0 +1,332 @@
+{
+  "module": "MLineWakes.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The page of a Will waits at the head of the line, with a change of subscriptions and the end of a session behind it. The broker looks at them again only when an event tells it to: an answer of the store, a packet that leaves, room in the box. The model takes each step when its flag is set, not when its condition holds, so a wake that is lost shows: nothing goes on any more and somebody waits. One wake is lost in the code of today. A place given back by the store is seen before the refusal of the Will that needed it, and this Will goes at its deadline only. The proposed rule remembers that a place was given back while the command of a Will was under way.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MLineWakes-repaired-a-place.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyIsLeft"
+      ],
+      "disabled_actions": {
+        "BoxEmpties": "the box is never full of other things here",
+        "ReloadEnds": "no reload here",
+        "Settles": "no release that is not settled here"
+      }
+    },
+    {
+      "config": "MLineWakes-repaired-a-receipt.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyIsLeft"
+      ],
+      "disabled_actions": {
+        "ReloadEnds": "no reload here",
+        "Settles": "no release that is not settled here"
+      }
+    },
+    {
+      "config": "MLineWakes-repaired-the-routes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyIsLeft"
+      ],
+      "disabled_actions": {
+        "BoxEmpties": "the box is never full of other things here",
+        "Settles": "no release that is not settled here",
+        "StoreFrees": "nothing that the store or a receiver gives back here"
+      }
+    },
+    {
+      "config": "MLineWakes-repaired-the-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyIsLeft"
+      ],
+      "disabled_actions": {
+        "Begins": "no message, nor reload, nor other thing in the box here",
+        "BoxEmpties": "the box is never full of other things here",
+        "ReloadEnds": "no reload here",
+        "Retry": "no Will is put off here"
+      }
+    },
+    {
+      "config": "MLineWakes-repaired-a-place-in-a-narrow-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyIsLeft"
+      ],
+      "disabled_actions": {
+        "Begins": "no message, nor reload, nor other thing in the box here",
+        "BoxEmpties": "the box is never full of other things here",
+        "ReloadEnds": "no reload here"
+      }
+    },
+    {
+      "config": "MLineWakes-repaired-the-routes-in-a-narrow-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyIsLeft"
+      ],
+      "disabled_actions": {
+        "BoxEmpties": "the box is never full of other things here",
+        "ChangeComes": "no change here",
+        "ReloadEnds": "no reload here",
+        "Settles": "no release that is not settled here",
+        "StoreChanges": "no change here"
+      }
+    },
+    {
+      "config": "MLineWakes-today-goes-at-its-deadline.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "TheWillGoes",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-rule-of-today.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-a-place-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-box-is-not-handed-on-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-end-asks-for-no-read.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-an-end-beside-a-read-is-forgotten.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-answer-of-a-change-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-answer-of-an-end-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-answer-of-a-will-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-packet-that-leaves-tells-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-a-held-plan-is-not-made-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-a-receipt-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-box-that-empties-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-the-walk-stops-at-the-page.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-routes-that-go-wake-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-a-page-read-before-a-reload-is-lost.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-room-that-comes-back-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-mut-a-release-settles-nothing.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MLineWakes-reach-a-release-before-the-refusal.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReleaseBeforeTheRefusalWitness"
+    },
+    {
+      "config": "MLineWakes-reach-a-page-behind-a-change.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageBehindAChangeWitness"
+    },
+    {
+      "config": "MLineWakes-reach-a-page-behind-an-end.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageBehindAnEndWitness"
+    },
+    {
+      "config": "MLineWakes-reach-a-will-behind-a-message.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillBehindAMessageWitness"
+    },
+    {
+      "config": "MLineWakes-reach-an-end-behind-the-line.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndBehindTheLineWitness"
+    },
+    {
+      "config": "MLineWakes-reach-a-wait-for-the-box.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitForTheBoxWitness"
+    },
+    {
+      "config": "MLineWakes-reach-a-page-without-room.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageWithoutRoomWitness"
+    },
+    {
+      "config": "MLineWakes-reach-an-end-unsettled.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndUnsettledWitness"
+    }
+  ]
+}
