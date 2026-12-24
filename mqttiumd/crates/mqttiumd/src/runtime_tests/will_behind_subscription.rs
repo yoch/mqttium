@@ -409,7 +409,8 @@ fn a_client_lost_as_a_subscription_gives_way(own: bool) {
         assert!(renewed.is_ok(), "{renewed:?}");
         let (first, mut receiving) = qos0_order::client(runtime, b"first", 8);
         let (other, mut other_receiving) = qos0_order::client(runtime, b"other", 8);
-        let (leaving, _leaving) = connected(runtime, b"leaving");
+        let ends = SessionExpiry::OnDisconnect;
+        let (leaving, _leaving) = external_release::connected(runtime, b"leaving", ends);
         let (slow, _slow) = qos0_order::client(runtime, b"slow", 8);
         until(runtime, |r| {
             r.frames.is_empty() && !r.owner.will_discovery_owed()
@@ -444,7 +445,8 @@ fn a_client_lost_as_a_subscription_gives_way(own: bool) {
         // grants it.
         runtime.retry_deferred();
         assert_eq!(runtime.owner.outbox().free_slots(), 64 - 17);
-        assert!(runtime.change_gives_way() && runtime.lifecycle.has_candidates());
+        assert!(runtime.change_gives_way(), "{}", runtime.rest_report());
+        assert!(runtime.lifecycle.has_candidates(), "no session end waits");
         runtime.drain_inputs().unwrap();
         assert!(
             (runtime.peers.get(&slow)).is_none_or(|peer| peer.retire_code().is_some()),
