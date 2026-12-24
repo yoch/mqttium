@@ -2025,6 +2025,7 @@ pub(super) mod tests {
         let after = |seconds: u64| mqttiumd_store_api::SessionClockReading {
             domain: [7; 32],
             tick: observed.logical + seconds * 1_000_000_000,
+            civil: 0,
         };
         let fake = Arc::new(crate::session_time::testing::FakeClock::new(after(0)));
         task.clock = ticks_of(fake.clone());
