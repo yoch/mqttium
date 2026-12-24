@@ -6959,8 +6959,7 @@ mod tests {
             std::fs::write(&path, &file).unwrap();
             let refused = SqliteStore::open_under(&path, limits(STORED_BYTES), policy)
                 .map_err(database_open_error)
-                .err()
-                .expect("another schema");
+                .expect_err("another schema");
             assert_eq!(refused.code, "store_format_unsupported");
             let names = [
                 ("format", format!("schema {version}")),
