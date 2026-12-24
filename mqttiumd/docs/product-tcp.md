@@ -1664,6 +1664,23 @@ does not start: the open's recovery must write that image first. The
 error names that directory; both segments are kept, and the next start
 after space is freed recovers every acknowledged write.
 
+A `log` store whose start is refused with `"code":"durable_read"`,
+`"cause":"InvalidData"` and `"phase":"Open"` has a file that is damaged. **Do
+not delete `<db>.mlog` nor `<db>.mlog.next`:** messages that were
+acknowledged may be nowhere else. The refused start changed neither.
+
+1. Stop the broker, copy every file whose name begins with that of the
+   database, and keep the copy. Compare the size of each file with its
+   copy: a log that is cut short can open without an error, and what was
+   acknowledged in the missing part is lost.
+2. Start this version. Those before it also refused some logs whose last
+   record a power cut had cut short, though nothing acknowledged was lost.
+   This version opens them.
+3. If it refuses too, restore a backup. Without one, the last resort is to
+   remove `<db>.mlog` and `<db>.mlog.next`, once they are copied. If the
+   database itself is whole, the broker starts from its last checkpoint. What
+   was acknowledged since is lost.
+
 ## System reception
 
 ```bash
