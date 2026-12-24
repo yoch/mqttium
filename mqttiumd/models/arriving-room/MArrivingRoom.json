@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The memory of the packets that have arrived and that the core has not admitted yet: one account, one line for those that lack room, and what is done in a shortage, when neither the free room nor the store can serve the first in the line. That one goes past the limit, one connection at a time and two of the longest packets at most, and a client that holds room in vain is closed once it has had its time. With QoS 2 clients whose PUBREL is behind a packet that waits, clients that read no answer before their send returns, silent ones, long answers that nobody reads, clients that do not read what others send to them, and connections that end, at once or behind what the store takes.",
+  "summary": "The memory of the packets that have arrived and that the core has not admitted yet: one account, one line for those that lack room, and what is done in a shortage, when neither the free room nor the store can serve the first in the line. That one goes past the limit, one connection at a time and two of the longest packets at most, and a client that holds room in vain is closed once it has had its time. With QoS 2 clients whose PUBREL is behind a packet that waits, clients that read no answer before their send returns, silent ones, long answers that nobody reads, clients that do not read what others send to them, and connections that end, at once or behind what the store takes. A part of the room is a reserve, which short packets have without waiting for the long ones.",
   "issues": [
     648
   ],
@@ -17,6 +17,9 @@
     "WhoWaitsIsServed": [
       "MArrivingRoom-reach-a-pubrel-behind-a-small-publish.cfg",
       "MArrivingRoom-reach-a-circle-of-blocked-senders.cfg"
+    ],
+    "WhoIsShortIsServed": [
+      "MArrivingRoom-reach-a-short-packet-that-waits.cfg"
     ],
     "NobodyHoldsInVain": [
       "MArrivingRoom-reach-an-overdue-client-is-kept.cfg"
@@ -48,12 +51,14 @@
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -79,12 +84,14 @@
         "EndsLater": "no client is silent; tested in repaired-unread-messages",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -107,10 +114,12 @@
       "property": "NobodyHoldsInVain",
       "disabled_actions": {
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -138,11 +147,13 @@
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -170,11 +181,13 @@
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -195,9 +208,11 @@
       ],
       "property": "WhoWaitsIsServed",
       "disabled_actions": {
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -220,9 +235,11 @@
       "disabled_actions": {
         "EndsLater": "nothing is left to the store when a client is closed; tested in repaired-unread-messages",
         "Gone": "nothing is left to the store when a client is closed; tested in repaired-unread-messages",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -249,11 +266,13 @@
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
-        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -281,12 +300,14 @@
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -314,11 +335,13 @@
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
-        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -341,9 +364,11 @@
       "disabled_actions": {
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
-        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -372,12 +397,14 @@
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -406,12 +433,14 @@
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -439,12 +468,14 @@
         "Fill": "every client is at QoS 2: its places wait for a PUBREL; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -473,12 +504,14 @@
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -507,12 +540,14 @@
         "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -538,10 +573,12 @@
         "Commit": "every client sends requests; tested in repaired-behind-long-answers",
         "Fill": "no output is full; tested in repaired-blocked-senders",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-long-answers-than-a-turn"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-long-answers-than-a-turn",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -567,10 +604,12 @@
       "disabled_actions": {
         "Fill": "no output is full; tested in repaired-blocked-senders",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-long-answers-than-a-turn"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-long-answers-than-a-turn",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -598,11 +637,13 @@
         "Fill": "no output is full; tested in repaired-blocked-senders",
         "Gone": "no client is silent; tested in repaired-unread-messages",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Over": "no client is silent; tested in repaired-a-silent-client",
         "Pass": "no client is silent; tested in repaired-a-silent-client",
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
-        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -628,8 +669,10 @@
         "Answer": "others send to both clients, so it is Takes that answers them; tested in repaired-blocked-senders",
         "Fill": "no output is full; tested in repaired-blocked-senders",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
     {
@@ -656,7 +699,179 @@
         "Answer": "the first client is one that others send to, so it is Takes that answers it, and the other reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
         "Fill": "no output is full; tested in repaired-blocked-senders",
         "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-short-packets-beside-slow-ones.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "OnlyWhatGoesOnIsInTheReserve",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoIsShortIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-whoever-waits-leaves-the-reserve.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "OnlyWhatGoesOnIsInTheReserve",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoIsShortIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-silent-ones-in-the-reserve.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "OnlyWhatGoesOnIsInTheReserve",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoIsShortIsServed",
+      "disabled_actions": {
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-long-packets-beside-the-reserve.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "OnlyWhatGoesOnIsInTheReserve",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-short-packets-beside-a-turn.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "OnlyWhatGoesOnIsInTheReserve",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoIsShortIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
       }
     },
@@ -1015,6 +1230,82 @@
       ]
     },
     {
+      "config": "MArrivingRoom-mut-the-reserve-does-not-come-back.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AllTheRoomComesBack",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_full_reserve_serves_short_packets_in_their_order"
+        }
+      ]
+    },
+    {
+      "config": "MArrivingRoom-mut-a-long-packet-enters-the-reserve.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoIsShortIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_short_packet_does_not_wait_for_long_ones"
+        }
+      ]
+    },
+    {
+      "config": "MArrivingRoom-mut-a-short-packet-waits-for-the-long-ones.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoIsShortIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_short_packet_does_not_wait_for_long_ones"
+        }
+      ]
+    },
+    {
+      "config": "MArrivingRoom-mut-whoever-waits-stays-in-the-reserve.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoIsShortIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "whoever_waits_for_a_long_packet_leaves_the_reserve"
+        }
+      ]
+    },
+    {
+      "config": "MArrivingRoom-mut-the-reserve-forgets-what-has-left-it.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WithinTheLimit",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "what_has_left_the_reserve_is_missing_there_until_a_long_packet_ends"
+        }
+      ]
+    },
+    {
+      "config": "MArrivingRoom-mut-a-turn-takes-from-the-reserve.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoIsShortIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_turn_leaves_the_reserve_to_the_short_packets"
+        }
+      ]
+    },
+    {
       "config": "MArrivingRoom-reach-a-pubrel-behind-a-small-publish.cfg",
       "kind": "reach",
       "expect": "violation",
@@ -1091,6 +1382,167 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoHonestClientIsClosedWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-what-has-left-the-reserve.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NothingLeavesTheReserveWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-a-short-packet-beside-a-turn.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoShortPacketBesideATurnWitness"
+    },
+    {
+      "config": "MArrivingRoom-repaired-a-turn-has-one-time.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "OneTimeForATurn"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages"
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-a-turn-has-no-time.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneTimeForATurn",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_turn_has_one_time"
+        }
+      ]
+    },
+    {
+      "config": "MArrivingRoom-repaired-flows-whose-turn-is-late.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "OneTimeForATurn",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-blocked-senders-whose-turn-is-late.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "OneTimeForATurn",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Lend": "the room has no reserve; tested in repaired-short-packets-beside-slow-ones",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
+    },
+    {
+      "config": "MArrivingRoom-reach-a-short-packet-that-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoShortPacketWaitsWitness"
+    },
+    {
+      "config": "MArrivingRoom-repaired-a-short-packet-that-waits.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "OnlyWhatGoesOnIsInTheReserve"
+      ],
+      "property": "WhoIsShortIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "EndsLater": "no client is silent; tested in repaired-unread-messages",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Gone": "no client is silent; tested in repaired-unread-messages",
+        "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places"
+      }
     }
   ]
 }

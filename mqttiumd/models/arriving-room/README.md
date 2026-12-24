@@ -32,13 +32,14 @@ It proves nothing of the Rust code and replaces none of its tests.
    two cases, which moves no byte.
 5. **In a shortage, the first in the line goes on past the limit**, whatever it
    waits for, one connection at a time: its turn. It reads two of the longest
-   packets at most. What it asks for meanwhile belongs to the turn, not to the
-   line. The turn ends when the account is within the limit again. If it still
-   asks for room then, it goes to the end of the line.
-6. **When its two packets are used up, the connection waits in its turn**,
-   before all those of the line. It is closed only when nothing else can give
-   room back: all the room that is held belongs to connections that wait for
-   room, and whose packets and long answers wait for their client.
+   packets at most, in the time of one client. What it asks for meanwhile belongs
+   to the turn, not to the line. The turn ends when the account is within the
+   limit again, or when it holds none of the room any more. If it still asks for
+   room then, it goes to the end of the line.
+6. **When its two packets or its time are used up, the connection waits in its
+   turn**, before all those of the line. It is closed only when nothing else can
+   give room back: all the room that is held belongs to connections that wait
+   for room, and whose packets and long answers wait for their client.
 7. **In a shortage, a client that holds room in vain is closed** once it has
    had its time. The time runs only while somebody waits for room and the
    packets of the client, or its long answers, wait for it. It stops while the
@@ -52,6 +53,14 @@ It proves nothing of the Rust code and replaces none of its tests.
    that was on its way is dropped, and the store takes what came before. All
    that it holds counts as coming back from then on, so nothing that the client
    does, or leaves undone, may keep it.
+9. **A part of the room is a reserve for short packets.** A connection that
+   lacks room, and holds little with its next packet, has it there at once, in
+   the order of the short ones, wherever it is in the line. All that it holds is
+   in the reserve, or nothing of it. Whoever waits leaves the reserve with what
+   only its client gives back: that counts in the rest of the room from then on,
+   past its limit if need be. The reserve is smaller by what has no place there,
+   and nobody's turn lasts longer for it. The time of a client that holds some of the reserve is that
+   of rule 7, and it is closed only when a short packet lacks what it holds.
 
 ## Why a turn
 
@@ -83,6 +92,18 @@ A turn ends when the account is within the limit again, and for no other reason:
   given all their room back before. The connection would then use up its two
   packets within the limit, and be closed though room is free
   (`mut-a-turn-lasts-until-it-has-moved`).
+
+It has one time besides, whatever it is given. The time of a client begins again
+with each packet that has room. One that owes the reading of a long answer, and
+sends a few bytes each time that its own is nearly over, would keep its turn
+until these make two of the longest packets, which is days. All the others that
+hold room are in the line then, where no time runs
+(`mut-a-turn-has-no-time`, `repaired-a-turn-has-one-time`). That time is the one
+of a client that sends what the turn was given, so no client that keeps to the
+slowest rate is late for its second packet. One that waited for the store before
+it sent more may be, and loses nothing by it if it has no more under way than
+its places (`repaired-flows-whose-turn-is-late`,
+`repaired-blocked-senders-whose-turn-is-late`).
 
 ## A PUBREL that waits for room
 
@@ -168,6 +189,41 @@ coming back (`mut-an-end-waits-for-its-client`). The client may stop reading
 once its input has ended (`reach-an-end-behind-the-store`): the end has its own
 time, and what the client reads makes it no longer.
 
+## Short packets
+
+The store may take long for a long packet: a SUBSCRIBE of many filters is served
+in many steps. Nobody is at fault then and there is no shortage, so the line
+stands behind it, and a short packet would wait as long
+(`mut-a-short-packet-waits-for-the-long-ones`). With the reserve it has room
+though the store never takes the long ones
+(`repaired-short-packets-beside-slow-ones`), as long as the reserve is whole.
+
+A connection of the reserve may begin a long packet while its short ones wait
+for a PUBREL. It is not read as long as it waits in the line, so the PUBREL does
+not come, and its place in the reserve would be held for as long
+(`mut-whoever-waits-stays-in-the-reserve`). So it leaves the reserve
+(`repaired-whoever-waits-leaves-the-reserve`):
+
+- what has left it counts still. If the reserve were whole again at once,
+  connections that leave it one after the other would pass any limit
+  (`mut-the-reserve-forgets-what-has-left-it`);
+- it is not among what the store gives back, even once the client has read and
+  the store has it again. The first in the line would wait for it, others would
+  leave the reserve meanwhile, and so on for ever. This takes three connections
+  that leave it one after the other, beside the first in the line: too many
+  states for a configuration, so a test alone shows it
+  (`what_has_left_the_reserve_does_not_hold_the_line`). The cost is a turn given
+  a little early.
+
+What the connection in turn holds past the limit is not missing in the reserve:
+its packets may take long too (`mut-a-turn-takes-from-the-reserve`).
+
+**What the reserve does not give.** While the store keeps the long packets, those
+that have left the reserve may be missing in all of it, and a short packet waits
+then (`reach-a-short-packet-that-waits`). It waits for the long packets, or for
+the turns of those that have left if there are none, and for nothing else
+(`repaired-a-short-packet-that-waits`).
+
 ## When the others never pause
 
 The end of a turn gives the room to all, and the others can fill it again before
@@ -180,6 +236,9 @@ more. This does not go on for ever:
   next puts it behind;
 - each wait ends with a packet that has room, and no more than what the client
   has under way can come before the PUBREL that frees a place.
+
+The reserve changes nothing here: what the short packets take of it was never
+for the one that waits.
 
 So what the others are given while a connection waits is bounded, until one of
 its own packets is admitted (`TheOthersPassABoundedPart`), and one is
@@ -220,23 +279,26 @@ more than two long packets still to send
 | - | - |
 | `OneRankEach` | Whoever asks for room is in the line once, or goes on in its turn. |
 | `WhoHasRoomCanEnd` | A packet that has room has all its room. |
-| `AnEmptyTurnIsOver` | The connection in turn holds room, or asks for some. |
+| `AnEmptyTurnIsOver` | The connection in turn holds some of the room, the reserve not counted. |
 | `AllTheRoomComesBack` | The account is what the connections hold, whatever ended. |
-| `WithinTheLimit` | The limit is passed only by what the connection in turn has read. |
+| `WithinTheLimit` | The limit is passed only by what the connection in turn has read, or had taken out of the reserve. |
 | `TheWorstSum` | The limit is passed by two of the longest packets at most. |
 | `AllThatIsHeldIsBounded` | So is all that the broker has of them, with the long answers that nobody reads. |
+| `OnlyWhatGoesOnIsInTheReserve` | The reserve holds short packets alone, and of a connection that waits only what the store gives back. |
 | `NobodyIsWronged` | When somebody is closed there is a shortage, and it is a client that did nothing in its time, or the connection in turn while no room can come back otherwise. |
 | `NobodyIsClosedInVain` | No client that does all it can is closed. Checked where no client has more messages under way than its place and its turn can bring to an end. |
 | `NobodyElseIsClosedInVain` | Beside clients that have more under way than that, and whose PUBRELs ask for room, no other client is closed so, if it sends at QoS 1, or no more at QoS 2 than its places. |
 | `OneTimeForEachRoom` | However a client goes about it, its packets wait for it no longer than its time for each room that it has while somebody waits. |
+| `OneTimeForATurn` | A client keeps its turn for the time of a turn and that of its last packet, whatever it sends. |
 | `NobodyIsMissed` | What can be done for those that wait is about to be done. |
 | `TheWaitOfATurnIsBounded` | While the connection in turn waits, the room taken only shrinks, and so does the part held outside the line. |
 | `TheOthersPassABoundedPart` | While a connection waits for room, the others are given a bounded part of it until one of its own packets is admitted: for each message that its client has under way, two of the longest packets for each other connection. |
 | `WhoWaitsIsServed` | Whoever asks for room has some in the end, if the store answers. |
+| `WhoIsShortIsServed` | A short packet that waits has room in the end, though the store never takes the long ones (`Slow`), unless what has left the reserve is missing there for as long. |
 | `WhoSendsIsAdmitted` | A client that sends without a pause has its packets admitted for ever, though the others never pause. |
 | `NobodyHoldsInVain` | No client keeps for ever the room of a packet that it does not end while others wait. |
 
-The last three are liveness properties, under weak fairness of what the broker,
+The last four are liveness properties, under weak fairness of what the broker,
 the store and the clients that are not silent do. Fairness is strong for the
 time of a silent client, since what is used of it stays used, and for its end,
 since the shortages come and go.
@@ -252,7 +314,9 @@ The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
 | `Arrive` | 2 | the last byte of the packet comes, and it goes in the lane towards the core; a PUBREL passes the publication that waits for its place (`Peer::overtakes_deferred`) | `a_long_packet_asks_once_for_its_whole_length`; `long_pubrels_in_a_full_room_all_pass` |
 | `Serve` | 3 | the first in the line has room, and its transport is woken | `the_line_goes_on_when_its_first_leaves` (`mut-the-new-first-is-not-looked-at`); `the_line_goes_on_when_its_first_leaves` (`mut-whoever-fits-passes`); `a_long_message_passes_among_short_ones_that_never_pause` (`mut-whoever-fits-passes-for-ever`) |
 | `Turn` | 5 | the first in the line goes past the limit | `clients_blocked_in_their_send_all_go_on` (`mut-nobody-goes-past-the-limit`, `mut-a-turn-only-for-a-pubrel`); `a_long_message_passes_beside_qos2_flows_that_never_pause` (`mut-a-turn-only-for-a-pubrel-flows`); `one_connection_at_a_time_goes_past_the_limit` (`mut-two-turns-at-once`) |
-| `TooMuch` | 6 | the two packets are used up, and no room can move | `a_turn_waits_for_a_long_packet_of_another_client` (`mut-two-packets-in-vain-close-at-once`); `a_turn_waits_for_a_request_that_the_store_has_beside_an_unread_answer` (`mut-an-unread-answer-holds-its-packets`); `one_client_is_closed_when_no_room_can_move` |
+| `Lend` | 9 | the first of the short packets has room in the reserve, and its transport is woken | `a_short_packet_does_not_wait_for_long_ones` (`mut-a-short-packet-waits-for-the-long-ones`, `mut-a-long-packet-enters-the-reserve`); `a_full_reserve_serves_short_packets_in_their_order` (`mut-the-reserve-does-not-come-back`); `whoever_waits_for_a_long_packet_leaves_the_reserve` (`mut-whoever-waits-stays-in-the-reserve`); `what_has_left_the_reserve_is_missing_there_until_a_long_packet_ends` (`mut-the-reserve-forgets-what-has-left-it`); `what_has_left_the_reserve_does_not_hold_the_line`; `a_turn_leaves_the_reserve_to_the_short_packets` (`mut-a-turn-takes-from-the-reserve`) |
+| `Lateness` | 5 | the time of the turn is over | `a_turn_has_one_time` (`mut-a-turn-has-no-time`); `a_slow_client_sends_two_packets_in_its_turn` |
+| `TooMuch` | 6 | the two packets are used up, or the time of the turn, and no room can move | `a_turn_waits_for_a_long_packet_of_another_client` (`mut-two-packets-in-vain-close-at-once`); `a_turn_waits_for_a_request_that_the_store_has_beside_an_unread_answer` (`mut-an-unread-answer-holds-its-packets`); `one_client_is_closed_when_no_room_can_move` |
 | `Admit` | 1, 5 | the core admits the message: its room goes back, but for what the answer to a request keeps | `a_turn_ends_within_the_limit_and_for_no_other_reason` (`mut-a-turn-ends-above-the-limit`, `mut-a-turn-lasts-until-it-has-moved`); `an_unread_answer_keeps_its_room_until_it_has_left` (`mut-an-answer-keeps-no-room`) |
 | `Commit` | 4 | the store has the message, and its answer leaves; a QoS 2 place waits for the PUBREL from there on | `a_connection_that_waits_for_its_client_wakes_the_first_of_the_line`, `the_last_pubrec_wakes_the_first_in_the_line` (`mut-a-wait-for-a-client-asks-no-look`) |
 | `Fill` | 4 | the output of the client is full | `an_output_that_becomes_full_wakes_the_first_in_the_line`; `packets_that_wait_for_their_client_are_not_those_of_the_store` (`mut-what-waits-for-its-client-is-the-stores`); `a_slow_store_is_no_shortage` |
@@ -269,7 +333,8 @@ The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
 ## What is not here
 
 - Durations: how long the time of a client is, and that it is longer for a long
-  packet. A client that does all it can is taken to do it in time.
+  packet. A client that does all it can is taken to do it in time. In most
+  configurations a turn has no time (`Late`).
 - The packets that fit in what a connection has of its own. They take no room,
   and pass whoever waits for some.
 - Eight places, which are one here, and a lane that is full.
@@ -280,9 +345,10 @@ The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
   come before its length is known. Those of a packet that waits for room do not
   move, whatever the store does.
 - The reads under way at the moment when the room lacks. Each thread that reads
-  may pass the limit by one read. A turn must then end when its connection holds
-  nothing and asks for nothing too, though the account is above the limit. In
-  the model it is within the limit at that moment (`AnEmptyTurnIsOver`).
+  may pass the limit by one read.
+- What is read ahead while nobody waits. What a connection has in the reserve
+  goes to the rest of the room then, so that no more is read ahead than there
+  is room for.
 - A PUBLISH at QoS 0, a SUBSCRIBE and an UNSUBSCRIBE with a short answer: the
   store gives their room back as it does that of a PUBLISH at QoS 1 that is
   answered.
