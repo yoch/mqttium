@@ -82,6 +82,7 @@ const BOUNDS: Bounds = Bounds {
     max_packet: net::MAX_PACKET_BYTES,
     max_client_id: crate::writer::MAX_CLIENT,
     max_topic: crate::writer::MAX_TOPIC,
+    max_filters: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
     max_payload: crate::writer::MAX_PAYLOAD,
 };
 

@@ -736,6 +736,13 @@ topic name has the same two bounds: a PUBLISH past one closes the connection
 (0x90), and a CONNECT whose Will is past one is refused (0x90, return code 3 in
 MQTT 3.1.1).
 
+One SUBSCRIBE is served for as many filters as a client may have subscriptions
+(`mqttiumd_max_subscriptions_per_client`, 16,384 by default): the first ones,
+which are granted or refused as in any SUBSCRIBE. Those behind them are refused,
+each with its own code (0x97, 0x80 in MQTT 3.1.1). A filter given several times
+counts each time. If the last one is refused so, the subscription stays as the
+one before made it.
+
 ## Bounds and transport
 
 The executable reports its profile, `tcp-will-pubsub-v1` or

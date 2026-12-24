@@ -638,6 +638,7 @@ const BOUNDS: Bounds = Bounds {
     max_packet: net::MAX_PACKET_BYTES,
     max_client_id: crate::writer::MAX_CLIENT,
     max_topic: crate::writer::MAX_TOPIC,
+    max_filters: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
     max_payload: crate::writer::MAX_PAYLOAD,
 };
 // The announced Maximum Packet Size follows the payload limit.
@@ -12126,6 +12127,7 @@ impl Runtime<'_> {
         Bounds {
             max_client_id: settings.max_client_id_bytes.into(),
             max_topic: settings.max_topic_bytes.into(),
+            max_filters: self.limits.capacities().subscriptions_per_client as usize,
             ..BOUNDS
         }
     }

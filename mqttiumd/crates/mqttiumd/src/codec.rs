@@ -47,6 +47,9 @@ pub struct Bounds {
     pub max_client_id: usize,
     /// Of a topic name, and of a filter of a SUBSCRIBE.
     pub max_topic: usize,
+    /// The filters of a SUBSCRIBE that the core is given: as many as a client
+    /// may subscribe to. The others are refused.
+    pub max_filters: usize,
     pub max_payload: usize,
 }
 
@@ -171,6 +174,8 @@ pub struct FilterRequests {
     pub filters: usize,
     version: Version,
     longest: usize,
+    /// How many more go to the core at most.
+    to_core: usize,
     /// Where the next filter begins in the body.
     at: usize,
 }
@@ -183,8 +188,8 @@ impl FilterRequests {
     }
 
     /// The next unit request, of `MAX_FILTERS` filters at most, none after
-    /// the last. The codes of the filters before it that the profile cannot
-    /// store go to `codes`: those of the request before are there already.
+    /// the last. The codes of the filters before it that the core is not given
+    /// go to `codes`: those of the request before are there already.
     pub fn next_request(
         &mut self,
         body: &[u8],
@@ -197,9 +202,12 @@ impl FilterRequests {
         let mut unit = Vec::with_capacity(MAX_FILTERS);
         while unit.len() < MAX_FILTERS && !input.is_empty() {
             let filter = Filter::read(self.version, self.unsubscribe, &mut input)?;
-            if filter.storable(self.longest) {
+            if self.to_core > 0 && filter.storable(self.longest) {
+                self.to_core -= 1;
                 unit.push(filter);
             } else if unit.is_empty() {
+                // One behind as many as a client may have is answered as one
+                // that no store keeps.
                 codes.push(unstorable(self.version, self.unsubscribe));
             } else {
                 // Read again after the codes of this request.
@@ -226,6 +234,7 @@ impl FilterRequests {
             version,
             unsubscribe,
             longest,
+            to_core,
             at,
             ..
         } = *self;
@@ -236,6 +245,7 @@ impl FilterRequests {
                 .flatten()
         })
         .filter(move |filter| filter.storable(longest))
+        .take(to_core)
         .map(|filter| filter.text)
     }
 }
@@ -1965,11 +1975,12 @@ fn subscribe(
     }
     let outside = props.unsupported;
     // An UNSUBSCRIBE may name a filter longer than a SUBSCRIBE may carry,
-    // stored under a larger bound.
-    let longest = if unsubscribe {
-        MAX_TOPIC_BYTES
+    // stored under a larger bound, and one of the client behind any number of
+    // others.
+    let (longest, to_core) = if unsubscribe {
+        (MAX_TOPIC_BYTES, usize::MAX)
     } else {
-        bounds.max_topic
+        (bounds.max_topic, bounds.max_filters)
     };
     // Every filter is checked before the first is served; the first ones
     // alone are kept, for the ordinary case.
@@ -1979,13 +1990,14 @@ fn subscribe(
         filters: 0,
         version,
         longest,
+        to_core,
         at: input.at,
     };
     let mut unit = Vec::with_capacity(MAX_FILTERS);
     while !input.is_empty() {
         let filter = Filter::read(version, unsubscribe, &mut input)?;
         requests.filters += 1;
-        if unit.len() < MAX_FILTERS && filter.storable(longest) {
+        if unit.len() < MAX_FILTERS.min(to_core) && filter.storable(longest) {
             unit.push(filter);
         }
     }
@@ -3492,6 +3504,47 @@ mod tests {
             ),
             (true, vec![8, 1], vec![1; 9])
         );
+        // As many as a client may have go to the core, whatever they are, and
+        // the others are refused. Each version allows a code that says that the
+        // subscription failed: MQTT-3.8.4-7, and MQTT-3.8.4-5 in 3.1.1.
+        let few = |max_filters| Bounds {
+            max_filters,
+            ..BOUNDS
+        };
+        let request = |max_filters| {
+            split(
+                super::decode(0x82, &too_many, few(max_filters)).unwrap(),
+                &too_many,
+            )
+        };
+        assert_eq!(request(9), (false, vec![8, 1], vec![1; 9]));
+        assert_eq!(
+            request(8),
+            (false, vec![8], [&[1; 8][..], &[0x97]].concat())
+        );
+        assert_eq!(
+            request(3),
+            (false, vec![3], [&[1; 3][..], &[0x97; 6]].concat())
+        );
+        let legacy = [&[0u8, 1][..], &[0, 1, b't', 1].repeat(4)].concat();
+        assert_eq!(
+            split(
+                super::decode_for(Version::V311, 0x82, &legacy, few(3)).unwrap(),
+                &legacy
+            ),
+            (false, vec![3], vec![1, 1, 1, 0x80])
+        );
+        assert!(matches!(
+            super::decode_for(Version::V311, 0x82, &legacy, few(4)),
+            Ok(Packet::Core(_))
+        ));
+        assert_eq!(
+            split(
+                super::decode(0xa2, &unsubscribed, few(3)).unwrap(),
+                &unsubscribed
+            ),
+            (true, vec![8, 1], vec![1; 9])
+        );
         // The one acknowledgement, of any length, in both versions.
         let codes = [0, 1, 2, 0x80, 0, 0, 0, 0, 0x97];
         assert_eq!(
@@ -3631,6 +3684,7 @@ mod tests {
         max_packet: 65_536,
         max_client_id: 1024,
         max_topic: 1024,
+        max_filters: 16_384,
         max_payload: 32_768,
     };
 
