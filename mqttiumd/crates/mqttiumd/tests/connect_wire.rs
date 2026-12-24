@@ -1713,8 +1713,8 @@ fn lasting_connect(level: u8, flags: u8, client_id: &[u8], tail: &[u8]) -> Vec<u
     packet(0x10, &body)
 }
 
-/// A refused CONNECT of a ClientID whose session is stored (Will QoS 2,
-/// Clean Start 0) gets Session Present 0.
+/// A CONNECT with a Will at QoS 2 and Clean Start 0, of a ClientID whose
+/// session is stored, is accepted with Session Present 1.
 fn refusal_with_a_stored_session(level: u8) -> Read1 {
     let broker = Broker::start();
     let stored = lasting_connect(level, 0x00, b"stored", &[]);
