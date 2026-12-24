@@ -2118,6 +2118,13 @@ impl Owner {
             .and_then(|held| held.connection)
     }
 
+    /// Whether the settings of `connection` were applied, and not yet its
+    /// close: before them the owner knows nothing of it.
+    #[must_use]
+    pub fn knows_connection(&self, connection: ConnectionGeneration) -> bool {
+        self.pubsub.connection(connection).is_some()
+    }
+
     /// The session bound to `connection`, if any, in O(log S).
     #[must_use]
     pub fn session_for_connection(&self, connection: ConnectionGeneration) -> Option<SessionId> {

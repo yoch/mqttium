@@ -66,6 +66,7 @@ fn an_unrelated_open_joins_the_groups_of_queued_expiries() {
         runtime
             .connect(newcomer, connect_packet(b"newcomer"))
             .unwrap();
+        settings_applied(runtime);
         let deadline = Instant::now() + PATIENCE;
         while !runtime.will_connects.is_empty() && Instant::now() < deadline {
             runtime.writer_results().unwrap();

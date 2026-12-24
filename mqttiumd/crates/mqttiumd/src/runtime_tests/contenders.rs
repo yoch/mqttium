@@ -237,6 +237,7 @@ fn the_will_barriers_cost_one_lookup_per_pending_connect() {
                 PendingWillConnect {
                     connect,
                     awaiting: false,
+                    answered: false,
                     reported_pending: false,
                     retry_at: Some(now + Duration::from_secs(1)),
                 },

@@ -927,12 +927,38 @@ fn next_control_reply(runtime: &mut Runtime<'_>) -> ControlResponse {
             .recv_timeout(remaining)
             .unwrap();
         if matches!(&response, ControlResponse::WillBarrier { .. }) {
+            settings_applied(runtime);
             runtime.apply_control_response(response).unwrap();
             runtime.drain_inputs().unwrap();
         } else {
             return response;
         }
     }
+}
+
+/// The core is given the connections of the CONNECTs just taken, and nothing
+/// else: a test that reads the answers of the store without a pass has their
+/// sessions opened by those answers. As in a pass, a connection that is gone
+/// is not given.
+fn settings_applied(runtime: &mut Runtime<'_>) {
+    while let Some(at) =
+        (runtime.inputs.iter()).position(|input| matches!(input, Input::ConnectionSettings { .. }))
+    {
+        let settings = runtime.inputs.remove(at).unwrap();
+        if let Input::ConnectionSettings { connection, .. } = &settings
+            && !runtime.connect_ended(*connection)
+        {
+            step_settings(runtime, settings);
+        }
+    }
+}
+
+fn step_settings(runtime: &mut Runtime<'_>, settings: Input) {
+    let grant = TurnGrant {
+        work_limit: runtime.limits.turn_work,
+    };
+    let outcome = runtime.owner.step(settings, grant);
+    assert!(matches!(outcome, StepOutcome::Applied { .. }));
 }
 
 fn pump(runtime: &mut Runtime<'_>) {
@@ -1665,6 +1691,7 @@ fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
             }
             // Collect all 12 WillBarrier replies so all 12 OpenSessionWillAt
             // inputs enter the core together and coalesce into Writer::apply_group.
+            settings_applied(runtime);
             let barrier_deadline = Instant::now() + PATIENCE;
             while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
                 runtime.writer_results().unwrap();
@@ -1724,6 +1751,7 @@ fn a_burst_of_session_opens_with_wills_is_one_group_of_the_durable_store() {
         }
         // Every answer of the Will barrier is collected first, so the opens
         // enter the core together and reach the writer one after the other.
+        settings_applied(runtime);
         let barrier_deadline = Instant::now() + PATIENCE;
         while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
             runtime.writer_results().unwrap();
@@ -1833,6 +1861,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
             runtime
                 .connect(resumed, connect_packet(b"r7-resume"))
                 .unwrap();
+            settings_applied(runtime);
             let barrier_deadline = Instant::now() + PATIENCE;
             while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
                 runtime.writer_results().unwrap();
@@ -5074,6 +5103,7 @@ fn concatenated_subscription_waits_for_connack(known: bool) {
         {
             runtime.writer_results().unwrap();
             runtime.connections().unwrap();
+            settings_applied(runtime);
             thread::sleep(Duration::from_millis(1));
         }
         assert!(runtime.lifecycle.all().any(|waiting| matches!(&waiting.input, Input::OpenSessionWillAt { connection, .. } | Input::OpenSession { connection, .. } | Input::OpenSessionAt {connection,..} if *connection == generation)), "every fresh or known CONNECT reaches the correlated owner lifecycle path");
@@ -12752,6 +12782,8 @@ mod inline_notifications;
 mod input_end_flush;
 #[path = "runtime_tests/journal_refused.rs"]
 mod journal_refused;
+#[path = "runtime_tests/late_settings.rs"]
+mod late_settings;
 #[path = "runtime_tests/lifecycle_batch.rs"]
 mod lifecycle_batch;
 #[path = "runtime_tests/lifecycle_plan.rs"]

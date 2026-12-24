@@ -284,7 +284,16 @@ fn leave(runtime: &mut Runtime<'_>, reader: ConnectionGeneration, socket: &TcpSt
 /// The rest of a replay comes to the next connection of its session: only what
 /// was in flight when the last one ended is sent again.
 fn rest(before: Vec<(u8, Vec<u8>)>, runtime: &mut Runtime<'_>, shards: usize) {
-    let (_, mut socket) = connected(runtime, b"reader");
+    let (_, socket) = connected(runtime, b"reader");
+    rest_to(socket, before, runtime, shards);
+}
+
+fn rest_to(
+    mut socket: TcpStream,
+    before: Vec<(u8, Vec<u8>)>,
+    runtime: &mut Runtime<'_>,
+    shards: usize,
+) {
     let mut seen: BTreeSet<_> = before.into_iter().map(|(_, topic)| topic).collect();
     let mut repeated = 0;
     while seen.len() < MESSAGES {
@@ -316,33 +325,41 @@ fn a_long_replay_goes_on_with_the_next_connection() {
 
 /// The client leaves before the coordinator has read that its shard has room
 /// for the next page. None is asked for a client that is away: it is once its
-/// next connection is there, and nothing else would ask for it.
+/// next connection is there, and nothing else would ask for it. So it is when
+/// the settings of that connection come `late`.
 #[test]
 fn a_page_due_while_the_client_is_away_is_asked_when_it_returns() {
     let _pages = Pages::on();
-    let directory = Directory::new();
-    at(&directory.0, 1, |runtime, _| {
-        let (_, _publishing) = fill(runtime, false);
-        let (reader, mut socket) = connected(runtime, b"reader");
-        subscribe(runtime, reader, 1, REPLAYED);
-        assert_eq!(served_frame(runtime, &mut socket).0, 0x90);
-        let mut notices = Vec::new();
-        let deadline = Instant::now() + PATIENCE;
-        while notices.is_empty() {
-            assert!(Instant::now() < deadline, "the shard gives no room");
-            pump(runtime);
-            let shards = runtime.shards.as_mut().expect("a shard");
-            shards.drain_notices(&mut notices).unwrap();
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let Some(ShardToCoord::ReplayRoom { session }) = notices.pop() else {
-            panic!("the shard says something else");
-        };
-        leave(runtime, reader, &socket);
-        runtime.owner.replay_room_given(session);
-        assert!(!runtime.owner.has_ready_work(session));
-        rest(Vec::new(), runtime, 1);
-    });
+    for late in [false, true] {
+        let directory = Directory::new();
+        at(&directory.0, 1, |runtime, _| {
+            let (_, _publishing) = fill(runtime, false);
+            let (reader, mut socket) = connected(runtime, b"reader");
+            subscribe(runtime, reader, 1, REPLAYED);
+            assert_eq!(served_frame(runtime, &mut socket).0, 0x90);
+            let mut notices = Vec::new();
+            let deadline = Instant::now() + PATIENCE;
+            while notices.is_empty() {
+                assert!(Instant::now() < deadline, "the shard gives no room");
+                pump(runtime);
+                let shards = runtime.shards.as_mut().expect("a shard");
+                shards.drain_notices(&mut notices).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let Some(ShardToCoord::ReplayRoom { session }) = notices.pop() else {
+                panic!("the shard says something else");
+            };
+            leave(runtime, reader, &socket);
+            runtime.owner.replay_room_given(session);
+            assert!(!runtime.owner.has_ready_work(session));
+            let socket = if late {
+                late_settings::connected(runtime, connect_packet(b"reader")).1
+            } else {
+                connected(runtime, b"reader").1
+            };
+            rest_to(socket, Vec::new(), runtime, 1);
+        });
+    }
 }
 
 /// The client leaves before the store has answered its SUBSCRIBE. The shard

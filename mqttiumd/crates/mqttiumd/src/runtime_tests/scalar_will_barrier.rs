@@ -36,6 +36,7 @@ pub(super) fn pending_barrier(
         PendingWillConnect {
             connect,
             awaiting: false,
+            answered: false,
             reported_pending: true,
             retry_at: Some(retry_at),
         },

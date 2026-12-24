@@ -97,6 +97,7 @@ fn detached_subject(runtime: &mut Runtime<'_>) {
 }
 
 fn read_will_checks(runtime: &mut Runtime<'_>) {
+    settings_applied(runtime);
     let deadline = Instant::now() + PATIENCE;
     while runtime.will_connects.values().any(|w| w.awaiting) && Instant::now() < deadline {
         runtime.writer_results().unwrap();
@@ -110,6 +111,7 @@ pub(super) fn group(runtime: &mut Runtime<'_>) -> bool {
     let deadline = Instant::now() + PATIENCE;
     loop {
         runtime.connections().unwrap();
+        settings_applied(runtime);
         runtime.dispatch().unwrap();
         runtime.writer_results().unwrap();
         if runtime.lifecycle_inflight.is_empty()

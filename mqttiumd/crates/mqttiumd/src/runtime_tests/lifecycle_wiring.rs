@@ -20,6 +20,7 @@ fn quiet_connect(client: &[u8]) -> codec::Connect {
 }
 
 fn read_will_checks(runtime: &mut Runtime<'_>) {
+    settings_applied(runtime);
     let deadline = Instant::now() + PATIENCE;
     while runtime.will_connects.values().any(|w| w.awaiting) && Instant::now() < deadline {
         runtime.writer_results().unwrap();

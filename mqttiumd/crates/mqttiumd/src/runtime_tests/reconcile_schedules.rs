@@ -1062,6 +1062,7 @@ fn reconcile_open_waiting_in_the_lifecycle_queue_of_a_removed_user() {
                 crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
         }
         runtime.connect_admitted(again, connect).unwrap();
+        settings_applied(runtime);
         let deadline = Instant::now() + PATIENCE;
         while runtime.lifecycle.is_empty() {
             assert!(
@@ -2226,6 +2227,7 @@ fn open_waiting_at_sighup_waits_for_the_purge(at: OpenAt) {
             .connect_admitted(again, connect_packet(b"narrowed"))
             .unwrap();
         if let OpenAt::LifecycleQueue = at {
+            settings_applied(runtime);
             let deadline = Instant::now() + PATIENCE;
             while runtime.lifecycle.is_empty() {
                 assert!(

@@ -1688,6 +1688,9 @@ struct PendingFrame {
 struct PendingWillConnect {
     connect: codec::Connect,
     awaiting: bool,
+    /// The store answered that nothing keeps the session from opening, and the
+    /// core does not know the connection yet: it awaits its settings.
+    answered: bool,
     reported_pending: bool,
     /// When it asks the store, not before, whether its client still has a
     /// Will. None once it asked, until that Will goes (`will_went`).
@@ -9771,6 +9774,15 @@ impl Runtime<'_> {
                 // Its clock was read by the plan that admitted it
                 // (`lifecycle_plan`): the owner judges it as the choice did.
             }
+            // The core knows a connection from its settings on. Those of a
+            // connection gone or closing are nothing, as its open is: applied
+            // after its close, they would leave a connection that nothing
+            // ends.
+            Input::ConnectionSettings { connection, .. } => {
+                if self.connect_ended(*connection) {
+                    return Ok(false);
+                }
+            }
             Input::SessionEstablished { connection, .. } => {
                 *connection = connection.filter(|g| self.peers.contains_key(g));
             }
@@ -10025,7 +10037,8 @@ impl Runtime<'_> {
                 facts.unbounded_work = true;
                 facts.may_change_timers = has_timers;
             }
-            Input::ConnectionSettings { .. } => {
+            Input::ConnectionSettings { connection, .. } => {
+                facts.settings = Some(*connection);
                 facts.may_change_timers = has_timers;
             }
             Input::Deadline { token, .. } => {
@@ -10100,8 +10113,9 @@ impl Runtime<'_> {
     /// The rest of an applied step of an input outside the data plane
     /// before its dispatch (out of line): whether its lifecycle answer
     /// settled the operation, read before a nested step replaces it; the
-    /// session request an open binds; the maintenance, collection and
-    /// finish its answer reports.
+    /// session request an open binds; the open that awaited the settings of
+    /// its connection; the maintenance, collection and finish its answer
+    /// reports.
     #[inline(never)]
     fn applied_other_then(&mut self, facts: &mut StepFacts) -> Result<(), Failure> {
         if let Some(operation) = facts.lifecycle_result {
@@ -10109,6 +10123,14 @@ impl Runtime<'_> {
         }
         if let Some(connection) = facts.opening {
             self.bind_session_request(connection, facts.previous_lifecycle);
+        }
+        // If the core had no place for the connection, it is closed instead.
+        if let Some(connection) = facts.settings
+            && (self.will_connects.get(&connection)).is_some_and(|waiting| waiting.answered)
+            && self.owner.knows_connection(connection)
+            && let Some(waiting) = self.will_connects.remove(&connection)
+        {
+            self.begin_session_open(connection, waiting.connect)?;
         }
         if facts.wakes_business && self.owner.collection_ready() {
             self.maintenance_needed = true;
@@ -11055,9 +11077,17 @@ impl Runtime<'_> {
                     self.takeover_blocked_by(waiting.connect.client_id.as_slice(), connection)
                         .is_some()
                 });
+                // The open goes ahead of the settings if these still wait in
+                // the ordinary lane: it comes behind them instead
+                // (`applied_other_then`).
+                let known = self.owner.knows_connection(connection);
                 if let Some(waiting) = self.will_connects.get_mut(&connection) {
-                    if !waiting.awaiting {
+                    if !waiting.awaiting || waiting.answered {
                         return Err(Failure::plain("will_barrier_correlation"));
+                    }
+                    if !(pending || blocked || known) {
+                        waiting.answered = true;
+                        return Ok(());
                     }
                     waiting.awaiting = false;
                     if pending || blocked {
@@ -12556,6 +12586,7 @@ impl Runtime<'_> {
             PendingWillConnect {
                 connect,
                 awaiting: false,
+                answered: false,
                 reported_pending: false,
                 retry_at: Some(self.clock_now()),
             },
@@ -13211,6 +13242,7 @@ impl Runtime<'_> {
             PendingWillConnect {
                 connect,
                 awaiting: false,
+                answered: false,
                 reported_pending: false,
                 retry_at: Some(self.clock_now()),
             },
@@ -16036,6 +16068,7 @@ struct StepFacts {
     collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)>,
     will_progress: bool,
     opening: Option<ConnectionGeneration>,
+    settings: Option<ConnectionGeneration>,
     previous_lifecycle: Option<OperationId>,
     lifecycle_result: Option<OperationId>,
     lifecycle_answered: bool,
