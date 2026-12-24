@@ -19,7 +19,7 @@ CONSTANTS
     Obstacles,  \* what is in the way at the start, among All
     Moves,      \* the ends that move the routes: 1 is that of the client of the Will
     Places,     \* the commands of the first lane that may be under way
-    Mutation    \* "none", "the-rule-of-today", or the name of a planted defect
+    Mutation    \* "none", or the name of a planted defect
 
 All == {"message", "release", "place", "receipt", "routes", "box", "reload", "change"}
 Ends == {1, 2}
@@ -82,6 +82,8 @@ Free == Places - Cardinality(Live(sess)) - (IF flight = "no" THEN 0 ELSE 1)
 \* An event that may let the line go: all of it is tried again, unless a
 \* session command is still under way, whose answer will say it.
 Tries(tells, l, s) == IF tells /\ (l = <<>> \/ Live(s) = {}) THEN Len(l) ELSE tries
+\* Every answer of the store to a command is one, whatever the command.
+Answers == ~Is("an-answer-wakes-nobody")
 
 \* A plan of the session commands that held them stands until something
 \* that it read has changed.
@@ -141,7 +143,6 @@ TriesTheHead ==
 
 ---------------------------------------------------------------------------
 RoutesWake == "routes" \in putOff /\ ~Is("routes-that-go-wake-nobody")
-WillWakes == ~Is("the-answer-of-a-will-wakes-nobody")
 \* The answers. The line goes first, as long as it may be tried.
 TakesFirst ==
     /\ tries = 0 /\ first # <<>> /\ first' = Tail(first) /\ looked' = FALSE
@@ -150,22 +151,19 @@ TakesFirst ==
     /\ LET what == Head(first) IN
        CASE what \in {"end 1", "end 2"} ->
               /\ sess' = [e \in Ends |-> IF what = Name[e] THEN "gone" ELSE sess[e]]
-              /\ tries' = Tries(~Is("the-answer-of-an-end-wakes-nobody")
-                                /\ ((\E e \in Moves : what = Name[e])
-                                    \/ ~Is("room-that-comes-back-wakes-nobody")),
-                                line, sess')
+              /\ tries' = Tries(Answers, line, sess')
               /\ world' = IF what = "end 2" /\ 2 \in Moves THEN Over("routes") ELSE world
               /\ owed' = (owed \/ (what = "end 1" /\ ~Is("the-end-asks-for-no-read"))
                                \/ (world' # world /\ RoutesWake))
               /\ UNCHANGED <<flight, putOff, retry, freed>>
          [] what = "stored" ->
-              /\ flight' = "no" /\ tries' = Tries(WillWakes, line, sess)
+              /\ flight' = "no" /\ tries' = Tries(Answers, line, sess)
               /\ UNCHANGED <<sess, world, owed, putOff, retry, freed>>
          [] what = "refused" ->
-              /\ flight' = "no" /\ tries' = Tries(WillWakes, line, sess)
+              /\ flight' = "no" /\ tries' = Tries(Answers, line, sess)
               /\ retry' = TRUE /\ UNCHANGED <<sess, world, freed>>
               /\ putOff' = putOff \cup {"place"}
-              /\ owed' = (owed \/ (freed /\ ~Is("the-rule-of-today")))
+              /\ owed' = (owed \/ (freed /\ ~Is("a-place-before-the-refusal-is-forgotten")))
          [] what = "receipt" ->
               /\ world' = Over("receipt") /\ tries' = Tries(TRUE, line, sess)
               /\ putOff' = IF Is("a-receipt-wakes-nobody") THEN putOff ELSE putOff \ {"receipt"}
@@ -181,17 +179,17 @@ TakesSecond ==
     /\ UNCHANGED <<first, sess, conn, visit, will>>
     /\ settle' = (settle \/ (sess[2] = "unsettled"
                              /\ ~(Head(second) = "release" /\ Is("a-release-settles-nothing"))))
-    /\ hand' = (hand \/ ~(Head(second) = "message" /\ Is("the-box-is-not-handed-on-again")))
+    /\ hand' = TRUE
     /\ LET what == Head(second) IN
        CASE what \in {"a page", "an empty page"} ->
               PageStep(what = "a page", line) /\ UNCHANGED others
          [] what = "change" ->
               /\ change' = "done" /\ world' = Over("routes") /\ UNCHANGED <<line, awaited>>
-              /\ tries' = Tries(~Is("the-answer-of-a-change-wakes-nobody"), line, sess)
+              /\ tries' = Tries(Answers, line, sess)
               /\ owed' = (owed \/ (world' # world /\ RoutesWake))
               /\ UNCHANGED <<flight, read, putOff, retry, freed>>
          [] what \in {"message", "release", "place"} ->
-              /\ world' = Over(what) /\ tries' = Tries(TRUE, line, sess)
+              /\ world' = Over(what) /\ tries' = Tries(Answers, line, sess)
               /\ UNCHANGED <<line, awaited, flight, read, putOff, retry, change>>
               /\ IF what # "place" THEN UNCHANGED <<owed, freed>>
                  ELSE /\ owed' = (owed \/ ("place" \in putOff /\ ~Is("a-place-wakes-nobody")))

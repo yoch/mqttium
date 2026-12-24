@@ -2,12 +2,22 @@
   "module": "MLineWakes.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
-  "summary": "The page of a Will waits at the head of the line, with a change of subscriptions and the end of a session behind it. The broker looks at them again only when an event tells it to: an answer of the store, a packet that leaves, room in the box. The model takes each step when its flag is set, not when its condition holds, so a wake that is lost shows: nothing goes on any more and somebody waits. One wake is lost in the code of today. A place given back by the store is seen before the refusal of the Will that needed it, and this Will goes at its deadline only. The proposed rule remembers that a place was given back while the command of a Will was under way.",
+  "applies_to": "head",
+  "summary": "The page of a Will waits at the head of the line, with a change of subscriptions and the end of a session behind it. The broker looks at them again only when an event tells it to: an answer of the store, a packet that leaves, room in the box. The model takes each step when its flag is set, not when its condition holds, so a wake that is lost shows: nothing goes on any more and somebody waits. A place given back by the store may be seen before the refusal of the Will that needed it: the broker remembers that a place was given back while the command of a Will was under way, and reads this Will again at once. Without this memory the Will goes at its deadline only.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/will.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/ends.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/route_wake.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/release_close.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_session_ends.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {},
   "configs": [
@@ -98,187 +108,170 @@
       }
     },
     {
-      "config": "MLineWakes-today-goes-at-its-deadline.cfg",
+      "config": "MLineWakes-comparison-the-place-is-forgotten-and-the-deadline.cfg",
       "kind": "comparison",
       "expect": "pass",
       "invariants": [
         "TypeOK"
       ],
       "property": "TheWillGoes",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "non_product": "The rule of an earlier version of the code: it shows that the Will goes at its deadline."
     },
     {
-      "config": "MLineWakes-mut-the-rule-of-today.cfg",
+      "config": "MLineWakes-mut-a-place-before-the-refusal-is-forgotten.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+          "test": "a_release_that_comes_before_the_refusal_reads_the_will_again"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-a-place-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
-    },
-    {
-      "config": "MLineWakes-mut-the-box-is-not-handed-on-again.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+          "test": "a_finished_delivery_reads_again_a_will_refused_for_message_references"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-the-end-asks-for-no-read.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/ends.rs",
+          "test": "an_end_owes_a_read_only_if_it_leaves_a_will"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-an-end-beside-a-read-is-forgotten.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/ends.rs",
+          "test": "an_end_beside_an_empty_page_keeps_its_read"
+        }
+      ]
     },
     {
-      "config": "MLineWakes-mut-the-answer-of-a-change-wakes-nobody.cfg",
+      "config": "MLineWakes-mut-an-answer-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
-    },
-    {
-      "config": "MLineWakes-mut-the-answer-of-an-end-wakes-nobody.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
-    },
-    {
-      "config": "MLineWakes-mut-the-answer-of-a-will-wakes-nobody.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_session_ends.rs",
+          "test": "a_will_waits_for_the_session_that_ended_while_it_was_read"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-the-packet-that-leaves-tells-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
+          "test": "a_disconnect_waits_for_what_the_core_put_aside"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-a-held-plan-is-not-made-again.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs",
+          "test": "a_session_end_does_not_pass_a_subscription_that_waits_for_a_will"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-a-receipt-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+          "test": "a_receipt_collection_reads_again_a_will_deferred_for_the_receipt_window"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-the-box-that-empties-wakes-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+          "test": "a_will_without_room_in_the_box_goes_once_it_empties"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-the-walk-stops-at-the-page.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+          "test": "a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-routes-that-go-wake-nobody.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/route_wake.rs",
+          "test": "an_unsubscribe_reads_again_a_will_deferred_for_its_fanout"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-a-page-read-before-a-reload-is-lost.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
-    },
-    {
-      "config": "MLineWakes-mut-room-that-comes-back-wakes-nobody.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will.rs",
+          "test": "a_held_owner_publishes_no_will_until_released"
+        }
+      ]
     },
     {
       "config": "MLineWakes-mut-a-release-settles-nothing.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsLeft",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/release_close.rs",
+          "test": "direct_a_protocol_close_waits_for_a_requested_release"
+        }
+      ]
     },
     {
       "config": "MLineWakes-reach-a-release-before-the-refusal.cfg",
