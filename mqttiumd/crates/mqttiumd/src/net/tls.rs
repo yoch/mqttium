@@ -3236,6 +3236,7 @@ pub(super) mod tests {
     fn a_connection_ended_for_its_room_gets_no_alert_after_a_record_cut_short() {
         let pki = pki();
         let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        connection.set_write_clock(&[Instant::now()]);
         connection.try_send_outgoing(timed(1)).unwrap();
         connection.script_writes(&[
             super::ScriptedWrite::AtMost(5),

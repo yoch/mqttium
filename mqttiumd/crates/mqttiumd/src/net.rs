@@ -9727,6 +9727,7 @@ mod tests {
         let (connection, _peer) = manual_pair();
         let mut task = manual_task(&connection);
         let mut scratch = ReactorScratch::new();
+        connection.set_write_clock(&[Instant::now()]);
         connection.end_for_room(1, 4);
         task.turn(&mut scratch).unwrap();
         connection.try_send_outgoing(tracked(1, &[0; 9])).unwrap();
