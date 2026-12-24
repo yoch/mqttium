@@ -18,6 +18,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS
     Clients,   \* each has one subscription at most
     Places,    \* the most subscriptions that the store takes
+    Room,      \* the most that the owner can hold: the same number in the
+               \* product, more here where the store has to judge alone
     Together,  \* the most changes with the store at the same time
     Asks,      \* how many changes each client sends: it subscribes first,
                \* and does the opposite each time
@@ -25,11 +27,12 @@ CONSTANTS
                \* while the command is still on its way
     Mutation   \* "none" or the name of a planted defect
 
-ASSUME Places \in Nat \ {0} /\ Together \in Nat \ {0}
+ASSUME Places \in Nat \ {0} /\ Room >= Places /\ Together \in Nat \ {0}
 ASSUME Mutation \in {"none", "OnlyThePresentNumber", "NamesTheNumberToCome",
                      "JudgedBeforeTheGroup", "TwoOfOneClient", "LowersTheNumber",
                      "ComparesWithTheNumberHeld", "PublicationGoesBeside",
-                     "ChangePassesAPublication"}
+                     "NeverCloses", "ForgetsThoseInFlight",
+                     "CountsWhatLeaves", "RefusedBesideOneThatLeaves"}
 
 VARIABLES
     left,      \* the changes that each client has still to send
@@ -38,6 +41,7 @@ VARIABLES
     known,     \* the subscriptions, as the owner knows them
     held,      \* their number, as the owner knows it
     flights,   \* the changes without a last answer
+    awaited,   \* something was told to wait for the end of the changes in flight
     issued,    \* the commands issued so far: the identity of the next
     lane,      \* the commands on their way to the store, in order
     subs,      \* the subscriptions, in the store
@@ -45,14 +49,14 @@ VARIABLES
     receipts,  \* what the store has decided of each change
     answers,   \* on their way to the owner
     faults,    \* those that may still happen
-    passed,    \* a change that came after the PUBLISH went before it
+    passed,    \* a change went beside those whose end something waits for
     blamed,    \* a change was refused for no cause of its own
     lost,      \* a publication was refused, or missed a subscriber
     odd        \* the owner took a true answer for a contradiction
 
-owner == <<left, toPublish, line, known, held, flights, issued, passed, odd>>
-store == <<subs, number, receipts, blamed, lost>>
-vars == <<owner, store, lane, answers, faults>>
+owner == <<left, toPublish, line, known, held, flights, awaited, issued, passed, odd>>
+store == <<subs, number, receipts, lost>>
+vars == <<owner, store, blamed, lane, answers, faults>>
 
 Max(a, b) == IF a > b THEN a ELSE b
 Range(s) == {s[i] : i \in 1..Len(s)}
@@ -63,69 +67,95 @@ Publication(to, named) == [op |-> 0, who |-> 0, on |-> FALSE, named |-> named, t
 
 Init ==
     /\ left = [c \in Clients |-> Asks] /\ toPublish = TRUE /\ line = <<>>
-    /\ known = {} /\ held = 0 /\ flights = {} /\ issued = 0 /\ passed = FALSE
+    /\ known = {} /\ held = 0 /\ flights = {} /\ awaited = FALSE
+    /\ issued = 0 /\ passed = FALSE
     /\ lane = <<>> /\ subs = {} /\ number = 0 /\ receipts = {} /\ answers = <<>>
     /\ faults = Faults /\ blamed = FALSE /\ lost = FALSE /\ odd = FALSE
 
 ---------------------------------------------------------------------------
-\* The owner. One change of a client at a time, and only so many in all.
-ChangeMayGo(c) == /\ \/ ~\E f \in flights : f.who = c
-                     \/ Mutation = "TwoOfOneClient"
-                  /\ Cardinality(flights) < Together
+\* The owner. Its room: it counts what the changes in flight add, and never what
+\* they remove, as that may be refused, or be answered later.
+Adding == {f.who : f \in {g \in flights : g.on}}
+Leaving == {f.who : f \in {g \in flights : ~g.on}}
+Counted == CASE Mutation = "ForgetsThoseInFlight" -> known
+             [] Mutation = "CountsWhatLeaves" -> (known \ Leaving) \cup Adding
+             [] OTHER -> known \cup Adding
+Fits(c) == ~Subscribes(c) \/ Cardinality(Counted \cup {c}) <= Room
+\* What does not fit is refused only if nothing in flight may still free a place.
+Refused(c) == ~Fits(c) /\ (flights = {} \/ Mutation = "RefusedBesideOneThatLeaves")
+\* Something waits for the end of the changes in flight: no other joins them.
+Closed == awaited /\ Mutation # "NeverCloses"
+\* One change of a client at a time, and only so many in all.
+Own(c) == (\E f \in flights : f.who = c) /\ Mutation # "TwoOfOneClient"
+ChangeMayGo(c) == /\ ~Own(c) /\ ~Closed
+                  /\ Refused(c) \/ (Fits(c) /\ Cardinality(flights) < Together)
 PublicationMayGo == flights = {} \/ Mutation = "PublicationGoesBeside"
 MayGo(x) == IF x = 0 THEN PublicationMayGo ELSE ChangeMayGo(x)
-\* The packets that wait are tried before new ones.
-\* What cannot go keeps its place, and nothing that waits passes it. A new
-\* change may pass the change of another client, which waits for its own
-\* client only. It never passes a PUBLISH, which waits for every change.
-Settled == IF line = <<>> THEN TRUE ELSE ~MayGo(Head(line))
+\* Whether x, tried now, is told to wait for the end of all the changes in flight.
+\* A change that waits for its own client, or for a place, is not.
+Told(x) == IF x = 0 THEN ~PublicationMayGo ELSE ~Own(x) /\ ~Fits(x) /\ ~Refused(x)
+\* The packets that wait are tried before new ones. What cannot go keeps its
+\* place, and nothing that waits passes it.
+Settled == IF line = <<>> THEN TRUE
+           ELSE ~MayGo(Head(line)) /\ (Told(Head(line)) => awaited)
 Waits(c) == c \in Range(line)
-Passes(c) == ChangeMayGo(c) /\ (~Waits(0) \/ Mutation = "ChangePassesAPublication")
 
 SendChange(c) ==
     LET named == IF Mutation = "NamesTheNumberToCome" THEN held + Cardinality(flights) ELSE held
         x == Change(issued + 1, c, Subscribes(c), named)
     IN /\ lane' = Append(lane, x) /\ flights' = flights \cup {x}
-       /\ issued' = issued + 1
-       /\ left' = [left EXCEPT ![c] = @ - 1]
+       /\ issued' = issued + 1 /\ UNCHANGED blamed
+\* The owner answers the client itself.
+RefuseChange(c) ==
+    /\ blamed' = (blamed \/ Cardinality((known \ Leaving) \cup Adding \cup {c}) <= Room)
+    /\ UNCHANGED <<lane, flights, issued>>
+ChangeGoes(c) == /\ IF Refused(c) THEN RefuseChange(c) ELSE SendChange(c)
+                 /\ left' = [left EXCEPT ![c] = @ - 1]
 SendPublication ==
     /\ lane' = Append(lane, Publication(known, held))
-    /\ UNCHANGED <<left, flights, issued>>
-Sends(x) == IF x = 0 THEN SendPublication ELSE SendChange(x)
+    /\ UNCHANGED <<left, flights, issued, blamed>>
+Goes(x) == IF x = 0 THEN SendPublication ELSE ChangeGoes(x)
 
 \* A packet that comes is tried at once. The packets of a client that has one
 \* in the line are not read.
 ChangeComes(c) ==
     /\ left[c] > 0 /\ ~Waits(c) /\ Settled
-    /\ IF Passes(c)
-       THEN SendChange(c) /\ passed' = (passed \/ Waits(0)) /\ UNCHANGED line
-       ELSE line' = Append(line, c) /\ UNCHANGED <<lane, left, flights, issued, passed>>
+    /\ IF ChangeMayGo(c)
+       THEN ChangeGoes(c) /\ passed' = (passed \/ awaited \/ Waits(0)) /\ UNCHANGED <<line, awaited>>
+       ELSE /\ line' = Append(line, c) /\ awaited' = (awaited \/ Told(c))
+            /\ UNCHANGED <<lane, left, flights, issued, passed, blamed>>
     /\ UNCHANGED <<toPublish, known, held, odd, store, answers, faults>>
 PublicationComes ==
     /\ toPublish /\ toPublish' = FALSE /\ Settled
     /\ IF PublicationMayGo
-       THEN SendPublication /\ UNCHANGED line
-       ELSE line' = Append(line, 0) /\ UNCHANGED <<lane, left, flights, issued>>
+       THEN SendPublication /\ UNCHANGED <<line, awaited>>
+       ELSE line' = Append(line, 0) /\ awaited' = TRUE /\ UNCHANGED <<lane, left, flights, issued, blamed>>
     /\ UNCHANGED <<known, held, passed, odd, store, answers, faults>>
 HeadGoes ==
-    /\ line # <<>> /\ MayGo(Head(line)) /\ Sends(Head(line)) /\ line' = Tail(line)
-    /\ UNCHANGED <<toPublish, known, held, passed, odd, store, answers, faults>>
+    /\ line # <<>> /\ MayGo(Head(line)) /\ Goes(Head(line)) /\ line' = Tail(line)
+    /\ passed' = (passed \/ (awaited /\ Head(line) # 0))
+    /\ UNCHANGED <<toPublish, known, held, awaited, odd, store, answers, faults>>
+HeadIsTold ==
+    /\ line # <<>> /\ ~awaited /\ ~MayGo(Head(line)) /\ Told(Head(line)) /\ awaited' = TRUE
+    /\ UNCHANGED <<left, toPublish, line, known, held, flights, issued, passed, odd,
+                   store, blamed, lane, answers, faults>>
 
 \* The last answer of a change: its own subscription, and the highest number.
 TakeAnswer ==
     /\ answers # <<>> /\ answers' = Tail(answers)
     /\ LET a == Head(answers)
            mine == {f \in flights : f.op = a.op}
-       IN IF mine = {} THEN UNCHANGED <<known, held, flights, odd>>
+       IN IF mine = {} THEN UNCHANGED <<known, held, flights, awaited, odd>>
           ELSE LET f == CHOOSE f \in mine : TRUE
                    base == IF Mutation = "ComparesWithTheNumberHeld" THEN held ELSE f.named
                IN /\ flights' = flights \ mine
+                  /\ awaited' = (awaited /\ flights' # {})
                   /\ IF ~a.ok THEN UNCHANGED <<known, held, odd>>
                      ELSE /\ known' = IF f.on THEN known \cup {f.who} ELSE known \ {f.who}
                           /\ held' = IF Mutation = "LowersTheNumber" THEN a.number
                                      ELSE Max(held, a.number)
                           /\ odd' = (odd \/ a.number <= base)
-    /\ UNCHANGED <<left, toPublish, line, issued, passed, store, lane, faults>>
+    /\ UNCHANGED <<left, toPublish, line, issued, passed, store, blamed, lane, faults>>
 
 ---------------------------------------------------------------------------
 \* The store: each command on what those before it have left, in one commit.
@@ -166,7 +196,7 @@ Commit(k) ==
 CommitOfUnknownOutcome(k) ==
     /\ faults > 0 /\ faults' = faults - 1
     /\ \/ Stores(All(Now, SubSeq(lane, 1, k), subs))
-       \/ UNCHANGED store
+       \/ UNCHANGED <<store, blamed>>
     /\ lane' = SubSeq(lane, k + 1, Len(lane)) /\ UNCHANGED <<owner, answers>>
 \* The receipt of a change is asked for when its answer is late: the command
 \* was lost, or is still on its way.
@@ -181,7 +211,7 @@ Done == /\ \A c \in Clients : left[c] = 0
         /\ ~toPublish /\ line = <<>> /\ lane = <<>> /\ answers = <<>> /\ flights = {}
 Next ==
     \/ \E c \in Clients : ChangeComes(c)
-    \/ PublicationComes \/ HeadGoes \/ TakeAnswer
+    \/ PublicationComes \/ HeadGoes \/ HeadIsTold \/ TakeAnswer
     \/ \E k \in 1..Len(lane) : Commit(k)
     \/ \E k \in 1..Len(lane) : CommitOfUnknownOutcome(k)
     \/ \E f \in flights : Resolve(f)
@@ -190,7 +220,7 @@ Spec == Init /\ [][Next]_vars
 
 ---------------------------------------------------------------------------
 TypeOK ==
-    /\ left \in [Clients -> 0..Asks] /\ toPublish \in BOOLEAN
+    /\ left \in [Clients -> 0..Asks] /\ toPublish \in BOOLEAN /\ (awaited => flights # {})
     /\ known \subseteq Clients /\ subs \subseteq Clients
     /\ held \in Nat /\ held <= number /\ faults \in 0..Faults
     /\ Cardinality(flights) <= Together
@@ -204,7 +234,9 @@ NoPublicationIsLost == ~lost
 NoContradiction == ~odd
 \* Nothing in flight: the owner knows what the store has.
 TheyAgree == flights = {} => known = subs /\ held = number
-NoChangePassesAPublication == ~passed
+NoChangePassesWhatWaits == ~passed
+\* The answer of a change always finds room, in whatever order the answers come.
+TheOwnerHasRoom == Cardinality(known) <= Room
 
 ---------------------------------------------------------------------------
 \* Situations that must be reached.
@@ -216,5 +248,6 @@ NoRefusalInAGroupWitness ==
 NoOlderAnswerWitness == ~(answers # <<>> /\ Head(answers).ok /\ Head(answers).number < held)
 NoPublicationBeforeChangesWitness ==
     ~(Len(lane) >= 3 /\ lane[1].who = 0 /\ lane[2].who # 0 /\ lane[3].who # 0)
+NoChangeWaitsForRoomWitness == ~(line # <<>> /\ Head(line) # 0 /\ awaited /\ Told(Head(line)))
 NoPublicationWaitsWitness == ~(Len(line) >= 2 /\ line[1] = 0)
 =============================================================================

@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Clients that subscribe and clients that publish without pause: a publication waits for the changes that came before it, a change for its turn in the line, and neither is held for ever by a flow of the other.",
+  "summary": "Clients that subscribe and clients that publish without pause: a group of changes closes as soon as something waits for its end, in the line or outside it, and what waits outside goes before the next group. No flow holds another for ever.",
   "issues": [
     648
   ],
@@ -17,6 +17,9 @@
     ],
     "EveryChangeGoes": [
       "MChangesWithoutPause-reach-change-between-publications.cfg"
+    ],
+    "EveryOutsiderGoes": [
+      "MChangesWithoutPause-reach-outsider-before-a-change.cfg"
     ]
   },
   "configs": [
@@ -41,10 +44,32 @@
       "disabled_actions": {}
     },
     {
-      "config": "MChangesWithoutPause-mut-change-passes-a-publication.cfg",
+      "config": "MChangesWithoutPause-repaired-every-outsider.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryOutsiderGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MChangesWithoutPause-mut-never-closes.cfg",
       "kind": "guard",
       "expect": "liveness",
       "property": "EveryPublicationGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesWithoutPause-mut-only-new-ones-stop.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryOutsiderGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
       "pending": {
         "date": "2026-12-24",
         "reason": "the code is not written yet"
@@ -55,6 +80,29 @@
       "kind": "guard",
       "expect": "liveness",
       "property": "EveryChangeGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesWithoutPause-mut-only-the-line-counts.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryOutsiderGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesWithoutPause-mut-the-head-does-not-give-way.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryOutsiderGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
       "pending": {
         "date": "2026-12-24",
         "reason": "the code is not written yet"
@@ -71,6 +119,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoChangeBetweenPublicationsWitness"
+    },
+    {
+      "config": "MChangesWithoutPause-reach-outsider-before-a-change.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoneWaitsOutsideWitness"
     }
   ]
 }
