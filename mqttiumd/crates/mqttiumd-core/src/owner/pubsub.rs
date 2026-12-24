@@ -4492,15 +4492,23 @@ impl Owner {
                         finished: done,
                     })));
                 }
+                // The store no longer has the message: it expired, or a policy
+                // reload removed it, and the answer to that comes after this
+                // one, or the page that showed the message came after that
+                // answer. The client did nothing wrong: the message leaves
+                // the memory.
+                //
+                // A store that refused a message which it still holds would
+                // contradict the owner, and nothing here would tell. The
+                // message would wait for the next connection, which reads all
+                // of them again, and so would each one that is given its
+                // Packet Identifier until then. The event `store_result` shows
+                // each refusal.
                 if reason == RejectReason::PreconditionFailed
                     && matches!(
                         d.phase,
                         Phase::ClaimPending(_) | Phase::ConsumePending(_, _)
                     )
-                    && d.expiry().is_some_and(|expiry| {
-                        self.message_now
-                            .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
-                    })
                 {
                     return Ok(Some(changed(Change::Finished {
                         slot,
@@ -4531,17 +4539,23 @@ impl Owner {
                 }
                 if matches!(d.phase, Phase::ExpirePending(_)) {
                     // The end of its session may have gone before it in the
-                    // store, and be read after it: the message goes with the
-                    // session, or is removed again if that did not end.
-                    let ended = reason == RejectReason::PreconditionFailed
-                        && self.session_is_changing(d.target);
-                    if reason != RejectReason::Fenced && !ended {
-                        return Err(IMPOSSIBLE);
-                    }
-                    return Ok(Some(changed(Change::RetryDeferred {
-                        slot,
-                        finished: done,
-                    })));
+                    // store, and be read after it. The message went with the
+                    // session then: a policy reload and the removal of expired
+                    // messages leave alone those that are claimed.
+                    let gone = reason == RejectReason::PreconditionFailed
+                        && self.session_may_have_ended(d.target);
+                    let change = match reason {
+                        RejectReason::Fenced => Change::RetryDeferred {
+                            slot,
+                            finished: done,
+                        },
+                        _ if gone => Change::Finished {
+                            slot,
+                            finished: done,
+                        },
+                        _ => return Err(IMPOSSIBLE),
+                    };
+                    return Ok(Some(changed(change)));
                 }
                 // A fenced command was certainly not applied, and says
                 // nothing of what a client did: no connection is closed. A

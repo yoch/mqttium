@@ -3236,3 +3236,142 @@ fn a_detached_session_does_not_hold_the_room_of_the_others() {
     );
     socket.close();
 }
+
+/// The command that `worker` asks of the store next, for a delivery.
+fn next_command(
+    worker: &mut DeliveryShardWorker,
+    requests: &crate::wake::LaneReceiver<Request>,
+) -> (EffectId, mqttiumd_contract::command::Command) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let _ = worker.pass().unwrap();
+        for request in requests.try_iter() {
+            if let Request::Effect(effect) = request
+                && let (id, Effect::Persist { command }) = effect.into_parts()
+            {
+                return (id, command);
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    panic!("no command");
+}
+
+/// A shard learns that a session has ended once the store has ended it: until
+/// then it may ask for the removal of a message that went with the session.
+/// The store refuses it, and the broker goes on.
+#[test]
+fn a_shard_whose_session_has_ended_in_the_store_goes_on() {
+    use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
+    use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
+    use mqttiumd_contract::receipts::ReceiptCollectionReply;
+    const SECOND: u64 = 1_000_000_000;
+    let at = |tick| mqttiumd_store_api::SessionClockReading {
+        domain: [1; 32],
+        tick,
+        civil: tick,
+    };
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, control, control_reply),
+    } = harness("session-ended");
+    std::fs::remove_file(&events).unwrap();
+    let clock = Arc::new(crate::session_time::testing::FakeClock::new(at(SECOND)));
+    worker.clock = crate::session_time::testing::ticks_of(clock.clone());
+    worker.begin_registration();
+    worker.drain_inputs().unwrap();
+    worker.dispatch().unwrap();
+    let Ok(ControlRequest::Collect {
+        effect, collection, ..
+    }) = control.try_recv()
+    else {
+        panic!("no registration");
+    };
+    control_reply
+        .send(ControlResponse::Collected {
+            effect,
+            collection,
+            result: Ok(ReceiptCollectionReply::Applied {
+                closure: collection.closure,
+                removed: 0,
+                retained: 0,
+                more: false,
+            }),
+            permit: crate::writer::ReplyPermit::none(),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    worker.drain_inputs().unwrap();
+    assert!(worker.owner.collection_ready());
+
+    // A message is claimed, its client goes before the answer, and it
+    // expires.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let session = SessionId::new(1);
+    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[session]);
+    let mut item = work_item(incarnation, epoch, session, 1, b"late");
+    item.expiry = Some(MessageExpiry {
+        observed: MessageTime { logical: SECOND },
+        interval: 1,
+    });
+    let answer = |effect, operation, outcome| {
+        let answer = Response::Store {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(outcome),
+            targets: Vec::new(),
+        };
+        reply.send(answer).unwrap();
+    };
+    let page = Response::Work {
+        effect: loads[&session],
+        session,
+        result: one_page(&item),
+    };
+    reply.send(page).unwrap();
+    let (effect, claim) = next_command(&mut worker, &requests);
+    let Recipe::ClaimDelivery(claim) = claim.recipe.get() else {
+        panic!("another command: {claim:?}");
+    };
+    commands
+        .send(CoordToShard::Detach {
+            connection: ConnectionKey {
+                session,
+                generation: ConnectionGeneration::new(11),
+            },
+            dirty_seq: 2,
+            completed: Arc::default(),
+        })
+        .unwrap();
+    let _ = worker.pass().unwrap();
+    assert!(worker.owner.connection_of(session).is_none());
+    let done = CommitFacts::DeliveryClaimed {
+        delivery: claim.delivery,
+        target: session,
+        packet_id: claim.packet_id,
+        claim: claim.operation,
+    };
+    answer(effect, claim.operation, StoreOutcome::Committed(done));
+    let _ = worker.pass().unwrap();
+    clock.set(at(3 * SECOND));
+
+    let (effect, removal) = next_command(&mut worker, &requests);
+    let Recipe::ExpireDelivery(removal) = removal.recipe.get() else {
+        panic!("another command: {removal:?}");
+    };
+    let gone = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
+    answer(effect, removal.finish.operation, gone);
+    let pass = worker.pass();
+    assert!(pass.is_ok(), "the shard stops: {pass:?}");
+    assert!(!worker.owner.has_expiring_messages());
+    assert!(requests.try_recv().is_err(), "asked again");
+    commands.send(CoordToShard::Retire { session }).unwrap();
+    let _ = worker.pass().unwrap();
+    socket.close();
+}
