@@ -1086,10 +1086,10 @@
       },
       "excludes": "Excludes replaying B as PUBLISH after its PUBREL was sent and the session resumes across broker restart with PUBCOMP outstanding.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, PUBREL phase",
+        "at": "1acc47d77",
         "witness": "2b4fe6e2564feccb967578ed2aeefed9049c9d3db293038788fddccd2004b590",
-        "mutant": "2f286bcab283efa9331a60f1587aeccbf5eca6b95439108ace76facc04ab0938"
+        "mutant": "00beb496b3591f18fa6e60462ba3631fd03d1b466fef9510bda25bea88b256d4"
       }
     },
     {

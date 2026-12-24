@@ -1,15 +1,29 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs b/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
+index ff8991c92..462a6ce2a 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
+@@ -148,7 +148,9 @@ impl Delivery {
+     }
+ 
+     pub(super) fn awaits_pubcomp(&self) -> bool {
+-        self.claim.is_some_and(|claim| claim.await_pubcomp)
++        // MUTANT MQTT-4.3.3-6: a PUBREL phase restored from the store (no
++        // PUBREC seen by this process) sends its PUBLISH again.
++        self.claim.is_some_and(|claim| claim.await_pubcomp) && self.pubrec_rank.is_some()
+     }
+ 
+     /// Whether its PUBREC came: only a PUBREL is still to be sent.
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 011a7e91..d961fc08 100644
+index 4dbbc99d0..c0c3a7a57 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -2975,7 +2975,9 @@ impl Owner {
+@@ -4079,7 +4079,8 @@ impl Owner {
              session: delivery.target,
              generation,
          };
 -        if claim.await_pubcomp {
-+        // MUTANT MQTT-4.3.3-6: a PUBREL phase restored from the store (no
-+        // PUBREC seen by this process) sends its PUBLISH again.
-+        if claim.await_pubcomp && delivery.pubrec_rank.is_some() {
++        // MUTANT MQTT-4.3.3-6: as in `Delivery::awaits_pubcomp`.
++        if delivery.awaits_pubcomp() {
              let effect = draft.emit(|| Effect::EmitFrame {
                  connection,
                  frame: OutboundFrame::Pubrel {
