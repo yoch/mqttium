@@ -247,6 +247,11 @@ fn a_file_over_a_limit_only_goes_down() {
 }
 
 #[test]
+fn a_retained_will_takes_the_place_of_the_message_of_its_topic() {
+    bounds_conformance::a_retained_will_takes_the_place_of_the_message_of_its_topic(&file_of);
+}
+
+#[test]
 fn a_group_over_a_limit_only_goes_down() {
     limits_conformance::a_group_over_a_limit_only_goes_down(&file_of, &|store, commands| {
         store.apply_group(commands).expect("a group")
