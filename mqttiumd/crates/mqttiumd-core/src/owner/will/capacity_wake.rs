@@ -585,9 +585,25 @@ fn a_released_exchange_reads_again_a_will_refused_for_payload_bytes() {
 #[test]
 fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_inventory() {
     let mut owner = world();
-    let (effect, operation, _) = admission(&read(&mut owner, &[will(9)]));
+    refused_then_published(&mut owner, |other| other.spec.payload = bytes(b""));
+    admitted_at_once(&mut owner, "a retained Will cleared its topic");
+}
+
+/// A Will that is not retained and has no receiver leaves nothing stored: its
+/// own bytes come back.
+#[test]
+fn a_will_published_to_nobody_reads_again_a_will_refused_for_payload_bytes() {
+    let mut owner = world();
+    refused_then_published(&mut owner, |other| other.spec.retain = false);
+    admitted_at_once(&mut owner, "a Will left the store");
+}
+
+/// Will 9 is refused, for the references of the messages; the next one, as
+/// `change` makes it, is published, and the inventory is read to its end.
+fn refused_then_published(owner: &mut Owner, change: impl FnOnce(&mut WillIntent)) {
+    let (effect, operation, _) = admission(&read(owner, &[will(9)]));
     applied(
-        &mut owner,
+        owner,
         Input::StoreResult {
             effect,
             operation,
@@ -598,10 +614,10 @@ fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_invento
     );
     let mut other = will(12);
     other.client_id = bytes(b"another");
-    other.spec.payload = bytes(b"");
-    let (effect, operation, facts) = admission(&read(&mut owner, &[other]));
+    change(&mut other);
+    let (effect, operation, facts) = admission(&read(owner, &[other]));
     applied(
-        &mut owner,
+        owner,
         Input::StoreResult {
             effect,
             operation,
@@ -609,8 +625,7 @@ fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_invento
         },
     );
     // The cursor finds nothing after it.
-    assert!(read(&mut owner, &[]).is_empty());
-    admitted_at_once(&mut owner, "a retained Will cleared its topic");
+    assert!(read(owner, &[]).is_empty());
 }
 
 #[test]
