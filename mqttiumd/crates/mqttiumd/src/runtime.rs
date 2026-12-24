@@ -843,6 +843,9 @@ struct EndWait {
     input: Option<CloseFacts>,
     /// Packets of the connection wait in `Runtime::deferred_inputs`.
     in_line: bool,
+    /// The bytes that the client had taken when its limit was last read
+    /// (`Runtime::end_at_limit`).
+    taken: u64,
 }
 
 impl EndWait {
@@ -7350,7 +7353,6 @@ impl Runtime<'_> {
                 matches!(input, Input::Packet { connection, .. } if *connection == generation)
             });
         let progress = self.progress_at;
-        let credit = self.limits.settings.bounds.credit;
         let Some(peer) = self.peers.get_mut(&generation) else {
             return false;
         };
@@ -7368,6 +7370,7 @@ impl Runtime<'_> {
             return false;
         }
         let now = crate::mono::now();
+        let taken = peer.io.output_progress().taken;
         let cold = peer.cold_mut();
         // A connection that waited for a credit already goes on with that
         // wait: closed for it, it waits no more.
@@ -7378,11 +7381,10 @@ impl Runtime<'_> {
             since: Some(since),
             input: None,
             in_line,
+            taken,
         });
         wait.stands(in_line, progress.line);
-        let at_limit = wait
-            .limit(progress.line, credit)
-            .is_none_or(|limit| now >= limit);
+        let at_limit = self.end_at_limit(generation, now);
         if at_limit {
             self.give_up_before_end(generation);
         }
@@ -7417,7 +7419,6 @@ impl Runtime<'_> {
     fn input_end_turn(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
         let in_line = self.deferred_by_conn.contains_key(&generation);
         let progress = self.progress_at;
-        let credit = self.limits.settings.bounds.credit;
         let Some(peer) = self.peers.get_mut(&generation) else {
             return Ok(());
         };
@@ -7426,6 +7427,7 @@ impl Runtime<'_> {
         }
         let ended = peer.io.input_ended();
         let blocked = peer.lookahead_blocked();
+        let taken = peer.io.output_progress().taken;
         let window_stuck = peer
             .receiving
             .as_ref()
@@ -7441,18 +7443,16 @@ impl Runtime<'_> {
             since: Some(now),
             input: None,
             in_line,
+            taken,
         });
         wait.stands(in_line, progress.line);
         // Nothing of the transport is left to read, or nothing can be.
         let read_on = wait.input.is_none() && !blocked;
-        if wait
-            .limit(progress.line, credit)
-            .is_none_or(|limit| now >= limit)
-        {
-            self.give_up_before_end(generation);
-        } else if window_stuck && !read_on && cold.deferred_publish.is_some() {
+        if window_stuck && !read_on && cold.deferred_publish.is_some() {
             cold.give_up_deferred();
             self.visit_again(generation);
+        } else if self.end_at_limit(generation, now) {
+            self.give_up_before_end(generation);
         }
         let end = self
             .peers
@@ -7464,6 +7464,41 @@ impl Runtime<'_> {
             Some(end) => self.take_input_end(generation, end),
             None => Ok(()),
         }
+    }
+
+    /// Whether the end of `generation` waits for nothing more at `now`
+    /// (`EndWait::limit`). For a publication that waits for its window behind
+    /// the answers to others, the bytes that the client took since the limit
+    /// was last read are progress: it gets that time again, as long as these
+    /// answers are being written. The limit of a write ends a client that
+    /// takes nothing.
+    fn end_at_limit(&mut self, generation: ConnectionGeneration, now: Instant) -> bool {
+        let (line, credit) = (self.progress_at.line, self.limits.settings.bounds.credit);
+        let Some((peer, cold, wait)) = self.peers.get(&generation).and_then(|peer| {
+            let cold = peer.cold.as_deref()?;
+            Some((peer, cold, cold.end_wait.as_ref()?))
+        }) else {
+            return true;
+        };
+        if wait.limit(line, credit).is_some_and(|limit| now < limit) {
+            return false;
+        }
+        let taken = peer.io.output_progress().taken;
+        let reads = wait.since.is_some()
+            && cold.deferred_publish.is_some()
+            && taken > wait.taken
+            && self.window_releases(generation).next().is_some();
+        if reads
+            && let Some(wait) = self
+                .peers
+                .get_mut(&generation)
+                .and_then(|peer| peer.cold.as_deref_mut())
+                .and_then(|cold| cold.end_wait.as_mut())
+        {
+            wait.since = Some(now);
+            wait.taken = taken;
+        }
+        !reads
     }
 
     /// Whether a visit of `generation`, whose end waits, does nothing until a

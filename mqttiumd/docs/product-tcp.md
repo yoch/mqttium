@@ -529,13 +529,15 @@ few milliseconds as a rule.
 An end does not wait for ever. When nothing of the client was taken for the
 time of `mqttiumd_credit_timeout`, 5 s by default, the PUBLISH, SUBSCRIBE and
 UNSUBSCRIBE packets still waiting are given up, and those behind them as well:
-none is taken after an earlier one was given up. A DISCONNECT behind them is
-read all the same, with its own expiry and Will decision. The broker reads
-only some tens of packets behind one that waits, though: a DISCONNECT behind
-more than that is still in the socket when the connection closes, is not read,
-and the Will is published. At QoS 2 the broker
-takes at most eight publications without a PUBREL, whether the client stays or
-not: after the end of the input no PUBREL can come, so the ninth and every
+none is taken after an earlier one was given up. An MQTT 3.1.1 publication that
+waits for the answers to the ones before it has more time: until these answers
+have left, while the client goes on reading. A DISCONNECT behind the packets
+given up is read all the same, with its own expiry and Will decision. The
+broker reads only some tens of packets behind one that waits, though: a
+DISCONNECT behind more than that is still in the socket when the connection
+closes, is not read, and the Will is published. At QoS 2 the broker takes at
+most eight publications without a PUBREL, whether the client stays or not:
+after the end of the input no PUBREL can come, so the ninth and every
 publication at QoS 1 or 2 behind it are given up at once. A client that sends
 its DISCONNECT behind such a ninth publication and leaves its socket open has
 not ended its input: only its Keep Alive closes it. `connection_closed`
