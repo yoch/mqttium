@@ -21,8 +21,8 @@ use mqttiumd_store_api::{
     RetainedRecord,
 };
 
-use crate::tables::VSession;
-use crate::{CommitErr, Ruling, Step, VPublication, VolatileStore, read};
+use crate::tables::{RouteTargets, VSession};
+use crate::{CommitErr, Ruling, Step, VPublication, VolatileStore, read, text_of};
 
 const FAILED: CommitErr = CommitErr::Refused(RejectReason::PreconditionFailed);
 
@@ -36,11 +36,14 @@ pub(crate) struct Streams {
 }
 
 impl Streams {
-    pub(crate) fn new(rows: BTreeMap<(SessionId, Vec<u8>), ReplayStreamRecord>) -> Self {
+    /// Each filter has the text of its row in `routes`.
+    pub(crate) fn new(
+        rows: BTreeMap<(SessionId, Vec<u8>), ReplayStreamRecord>,
+        routes: &OrderedMap<SharedBytes, RouteTargets>,
+    ) -> Self {
         let mut streams = Self::default();
         for ((session, filter), row) in rows {
-            let filter = SharedBytes::copy_from(&filter, filter.len()).expect("its own length");
-            streams.insert(session, filter, row);
+            streams.insert(session, text_of(routes, &filter), row);
         }
         streams
     }
@@ -564,7 +567,8 @@ impl VolatileStore {
         // again when no topic of it is left has nothing to serve.
         for (change, owed) in changes.iter().zip(owed) {
             if owed.is_some() && in_pages {
-                self.streams.start(update.session, &change.topic, revision);
+                let filter = text_of(&self.routes, change.topic.as_slice());
+                self.streams.start(update.session, &filter, revision);
             } else if owed.is_some() || change.granted.is_none() {
                 self.streams.stop(update.session, &change.topic);
             }

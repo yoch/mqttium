@@ -1000,6 +1000,7 @@ impl VolatileStore {
             .iter()
             .next_back()
             .map(|(o, c)| (*o, *c));
+        let streams = Streams::new(state.replay_streams, &routes);
         let mut store = Self {
             ledger: state.ledger,
             collected_through: state.collected_through,
@@ -1016,7 +1017,7 @@ impl VolatileStore {
             receipt_frontiers: state.receipt_frontiers,
             hot_frontier,
             retained,
-            streams: Streams::new(state.replay_streams),
+            streams,
             wills: Wills::new(state.wills),
             publications,
             payloads,
