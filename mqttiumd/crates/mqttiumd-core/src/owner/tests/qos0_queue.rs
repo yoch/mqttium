@@ -922,6 +922,21 @@ fn a_retained_message_known_early_waits_for_the_one_of_another_client() {
     assert_eq!(both(&sent), each(&[b"1", b"2"]));
 }
 
+/// A message may be refused behind an older one of its client that has no answer
+/// yet. The message of another client that waited for it leaves then: it has
+/// nothing to do with the older one, which is not retained.
+#[test]
+fn a_message_refused_behind_another_lets_the_next_of_its_topic_leave() {
+    let mut world = two_publishers(1 << 16);
+    let first = given(&mut world, 1, b"a");
+    let second = given_state_as(&mut world, CONN, 2, b"off");
+    assert_eq!(state(&mut world, 11, 1, b"on"), nothing());
+    let sent = answered(&mut world, rejected(&second));
+    assert_eq!(both(&sent), each(&[b"on"]));
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a"]));
+}
+
 /// A message that waits for the one of another client is the first of its queue,
 /// and gives its room as any other: the last value stays.
 #[test]

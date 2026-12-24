@@ -15,7 +15,8 @@
 (*   is a message at QoS 1 or 2, or a Will.                                *)
 (* Both are the order of reception, so they never block each other. A      *)
 (* command leaves once its commit is known, and one that is refused goes to*)
-(* nobody. Without room the oldest message at QoS 0 of a queue gives way.  *)
+(* nobody. Without room the oldest message of a queue gives way, a command *)
+(* once it has its answer only.                                            *)
 (*                                                                         *)
 (* The answer of a command may be lost. The coordinator asks later what    *)
 (* became of it: it was stored, or it is fenced and will never be. A       *)
@@ -43,7 +44,7 @@ CONSTANTS
     Refuses,        \* BOOLEAN: the store may refuse a command
     Readers,        \* those of the three that are there
     Again,          \* BOOLEAN: "late" had the subscription from the start, and repeats it
-    WaitMax,        \* the messages at QoS 0 that may wait
+    WaitMax,        \* the messages that may wait, but for the commands without their answer
     Ends,           \* the clients whose connection may end. They come back with another one
     Mutation        \* "none", or the one rule left out
 
@@ -60,6 +61,8 @@ Mutations == {
     "a-loss-asks-for-no-look",
     "a-message-that-leaves-asks-for-its-queue",
     "a-command-gives-way",
+    "a-stored-message-keeps-its-place",
+    "an-answer-that-drops-asks-for-no-look",
     "an-end-takes-its-messages",
     "an-order-for-each-connection",
     "a-late-reader-gets-what-waits",
@@ -174,6 +177,22 @@ SomeMayLeave == \E i \in queue : MayLeave(msgs, i, queue, known, dropped)
 \* The step is asked for, unless there is nothing to do.
 Looks(asks) == look' = ((look \/ asks) /\ SomeMayLeave')
 
+\* What counts, for want of room: a command once it has its answer only.
+Counted(q, w, k) == {j \in w : Command(q[j]) => Answered(k[j])}
+\* What may give way: what is leaving does not.
+Soft(q, w, k, d) ==
+    {j \in (IF Mutation = "a-command-gives-way" THEN w ELSE Counted(q, w, k)) :
+        /\ ~MayLeave(q, j, w, k, d)
+        /\ Command(q[j]) => Mutation # "a-stored-message-keeps-its-place"}
+\* The message i waits, and the others have no room for it.
+Full(q, i, w, k, d) ==
+    i \in Soft(q, w, k, d) /\ Cardinality(Counted(q, w, k)) > WaitMax
+\* What gives way for it: the oldest of a queue. The queue that holds the most is chosen by its
+\* bytes: any of them here. One that is too long for the room goes alone.
+GivesWay(q, i, w, k, d) ==
+    LET soft == Soft(q, w, k, d)
+    IN {i} \cup {j \in soft : \A l \in soft : l < j => ~(q[l].p = q[j].p /\ q[l].t = q[j].t)}
+
 -----------------------------------------------------------------------------
 \* What the readers get
 
@@ -211,12 +230,6 @@ SendValue(i) ==
 -----------------------------------------------------------------------------
 \* The coordinator receives
 
-\* What may give way for the message i, which waits too: the oldest at QoS 0 of a queue. The queue
-\* that holds the most is chosen by its bytes: any of them here.
-GivesWay(q, w) ==
-    LET soft == {j \in w : ~Command(q[j]) \/ Mutation = "a-command-gives-way"}
-    IN {j \in soft : \A l \in soft : l < j => ~(q[l].p = q[j].p /\ q[l].t = q[j].t)}
-
 \* A later message for "late" ends the second issue of the older ones: for good, if it is of the
 \* same client. If it is retained and of another one, it may have to go again itself.
 Notes(q, i, yes) ==
@@ -234,8 +247,7 @@ Receive(x) ==
         copies == to # {}
         now == ~Command(x) /\ IsFree(q, i, queue, k, dropped)
         w == IF copies /\ ~now THEN queue \cup {i} ELSE queue
-        soft == {j \in w : ~Command(q[j])}
-        full == Cardinality(soft) > WaitMax /\ i \in soft
+        full == Full(q, i, w, k, dropped)
     IN
     \* The clients are alike: the first message is of the first one.
     /\ i <= N /\ (i = 1 => x.p = 1)
@@ -247,7 +259,8 @@ Receive(x) ==
     /\ IF copies /\ now THEN Send(q, [r \in Readers |-> IF r \in to THEN {i} ELSE {}])
        ELSE UNCHANGED seenBy
     /\ IF full
-       THEN \E out \in GivesWay(q, w) : queue' = w \ {out} /\ dropped' = dropped \cup {out}
+       THEN \E out \in GivesWay(q, i, w, k, dropped) :
+                queue' = w \ {out} /\ dropped' = dropped \cup {out}
        ELSE queue' = w /\ UNCHANGED dropped
     \* A command ends them once it is stored (`Knows').
     /\ Notes(q, i, /\ i \in l
@@ -330,15 +343,21 @@ Knows(i, what) ==
         none == Command(msgs[i]) /\ what = "refused"
         its == IF "acks" \in Readers THEN FromItsSession(k) ELSE {}
         w == Sends(Now, msgs, [r \in Readers |-> IF r = "acks" THEN its ELSE {}], Readers)
-    IN /\ known' = k /\ UNCHANGED <<msgs, dropped>>
-       /\ queue' = IF none /\ Mutation # "a-refused-message-is-sent" THEN queue \ {i} ELSE queue
+        rest == IF none /\ Mutation # "a-refused-message-is-sent" THEN queue \ {i} ELSE queue
+        full == Command(msgs[i]) /\ Full(msgs, i, rest, k, dropped)
+    IN /\ known' = k /\ UNCHANGED msgs
+       /\ IF full
+          THEN \E out \in GivesWay(msgs, i, rest, k, dropped) :
+                   queue' = rest \ {out} /\ dropped' = dropped \cup {out}
+          ELSE queue' = rest /\ UNCHANGED dropped
        /\ last' = w.last /\ seen' = w.seen /\ wrong' = w.wrong
        /\ back' = IF TooSoon(its) THEN w.back \cup {"acks"} ELSE w.back
        /\ IF Command(msgs[i]) /\ ~msgs[i].r /\ what = "stored"
           THEN Notes(msgs, i, i \in forLate \/ Mutation = "an-answer-ends-every-note")
           ELSE UNCHANGED <<noted, had>>
        /\ UNCHANGED <<sub, found, asked, forLate>>
-       /\ Looks(~none \/ Mutation # "a-refusal-asks-for-no-look")
+       /\ Looks(Mutation # (IF none THEN "a-refusal-asks-for-no-look"
+                            ELSE IF full THEN "an-answer-that-drops-asks-for-no-look" ELSE ""))
 
 Answer ==
     /\ Turn /\ answers # <<>> /\ Head(answers)[1] # 0 /\ answers' = Tail(answers)
@@ -441,12 +460,13 @@ TheLastIsStored ==
     Quiet => \A t \in Topics :
         value[t] = MaxOf({i \in Got : msgs[i].r /\ msgs[i].t = t /\ known[i] # "refused"})
 
-\* Every reader ends on the value of the store, unless the copy of that very message gave way, or
+\* Every reader ends on the value of the store, unless its copy of that very message gave way, or
 \* "acks" had it from its session before an older one from memory. "late" does not get a second
 \* issue after a later message of the same client, retained or not.
 EveryReaderEndsOnTheValue ==
     Quiet => \A r \in Readers, t \in Topics :
-        \/ value[t] \in dropped \/ last[r][t] = value[t]
+        \/ last[r][t] = value[t]
+        \/ value[t] \in dropped /\ r \in FromMemory(msgs, value[t], forLate)
         \/ r # "early" /\ t # 1
         \/ r = "late" /\ sub = "no"
         \/ r = "acks" /\ "passed" \in back
@@ -467,7 +487,10 @@ EachIsSent ==
     Quiet => \A i \in Got, r \in Readers :
         r \in FromMemory(msgs, i, forLate) => (i \in seen[r]) = (known[i] # "refused"
                                                                  /\ i \notin dropped)
-NoCommandGivesWay == \A i \in dropped : ~Command(msgs[i])
+NoCommandGivesWay == \A i \in dropped : Command(msgs[i]) => known[i] \notin Undecided
+WhatWaitsHasRoom ==
+    Cardinality({i \in Counted(msgs, queue, known) :
+                     ~MayLeave(msgs, i, queue, known, dropped)}) <= WaitMax
 
 \* What waits, waits for the answer of a command: its own, or that of an older message of its topic
 \* that is linked to it, of the same client or with RETAIN as itself, or by others that wait.
@@ -496,6 +519,7 @@ NoRefusalInTheMiddleWitness ==
 NoFirstGivesWayWitness ==
     ~(\E j \in dropped, i \in queue :
           Holds(j, i) /\ \A l \in 1..(j - 1) : msgs[l].p # msgs[j].p)
+NoStoredCommandGivesWayWitness == \A i \in dropped : ~Command(msgs[i])
 NoSubscribeWhileCopiesWaitWitness == ~(sub = "in" /\ asked /\ queue \ forLate # {})
 NoSecondIssueToTheLateReaderWitness ==
     ~(\E i \in Got : i \notin forLate \cup {found} /\ last["late"][1] = i)

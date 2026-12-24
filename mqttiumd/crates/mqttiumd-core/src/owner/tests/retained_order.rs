@@ -1791,6 +1791,55 @@ fn a_retained_message_waits_for_a_command_without_copies() {
     }
 }
 
+/// A known limit. A receiver at QoS 1 has the messages at QoS 1 from the store
+/// and those at QoS 0 from memory, and neither waits for the other. The answer
+/// to a retained Will at QoS 0 is lost, and another client publishes at QoS 1
+/// meanwhile: the receiver has this message first and ends on the Will, which is
+/// not the stored value (`NothingPassesFromASession`, in the model
+/// `MRetainedValue`).
+#[test]
+fn a_message_at_qos1_passes_a_will_that_waits() {
+    let mut flow = Flow::new();
+    flow.will_with(Qos::AtMostOnce, true, TOPIC, b"will");
+    let will = flow.newest();
+    let done = flow.execute();
+    flow.answer(done, StoreOutcome::PendingOrUnknown);
+    flow.from = 11;
+    flow.one(b"on");
+    flow.run();
+    flow.fire(will);
+    flow.run();
+    let had = flow.frames.iter().filter(|frame| frame.0 == 12);
+    let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
+    assert_eq!(had, [&b"on"[..], b"will"]);
+    assert_eq!(flow.value(), Some(&b"on"[..]));
+}
+
+/// The same limit the other way. A stored message at QoS 1 waits in the store
+/// behind an older one whose answer is lost, and a later one at QoS 0 leaves
+/// from memory (`NeverBack`, in the model `MRetainedValue`, for a receiver at
+/// QoS 1).
+#[test]
+fn a_message_at_qos0_passes_those_at_qos1_that_wait() {
+    let mut flow = Flow::new();
+    assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, b"first"));
+    let first = flow.newest();
+    let done = flow.execute();
+    flow.answer(done, StoreOutcome::PendingOrUnknown);
+    flow.from = 11;
+    flow.one(b"on");
+    flow.commit();
+    flow.read();
+    flow.zero(b"off");
+    flow.run();
+    flow.fire(first);
+    flow.run();
+    let had = flow.frames.iter().filter(|frame| frame.0 == 12);
+    let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
+    assert_eq!(had, [&b"off"[..], b"first", b"on"]);
+    assert_eq!(flow.value(), Some(&b"off"[..]));
+}
+
 /// The copies of a message are for the readers that were there when it was
 /// received. One that subscribes while they wait gets the value of the store,
 /// and no older one after it.

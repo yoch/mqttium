@@ -195,6 +195,18 @@
       ]
     },
     {
+      "config": "MQos0Queue-mut-answer-drops-a-later-message.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheNewestIsSent",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_stored_message_without_room_gives_way_to_a_later_one"
+        }
+      ]
+    },
+    {
       "config": "MQos0Queue-mut-late-reader-gets-a-row.cfg",
       "kind": "guard",
       "expect": "violation",

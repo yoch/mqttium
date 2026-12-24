@@ -46,15 +46,17 @@ here, in one step.
   looks at the mark for each row. The mark is that of a connection, not of a
   session, and is set before the next command is planned. So whoever finds a row
   given to the store since sees the mark.
-- **The oldest message gives its place**: in the queue the oldest at QoS 0, in
-  the lane the oldest whatever it is. The last value sent is the last one
-  published (`mut-newest-is-dropped`).
-- **A message at QoS 1 or 2 keeps its room until it leaves its queue**, which is
-  a later step than that of its answer. One that finds no room is refused, and
-  its client waits. The step that takes a message out of a queue says that it
-  gave room back, as an answer does: if it does not, and no other answer is to
-  come, nobody tries the refused message again
-  (`MQos0Room-mut-leave-wakes-nobody`).
+- **The oldest message gives its place**, in the queue as in the lane, whatever
+  its QoS. The last value sent is the last one published
+  (`mut-newest-is-dropped`).
+- **A command gives its place only once it has its answer.** From then on it
+  counts as the others that wait, and is chosen among them: it goes before a
+  later message of its client (`mut-answer-drops-a-later-message`).
+- **A message at QoS 1 or 2 that finds no room is refused**, and its client
+  waits. What holds the room then is without its answer, or first in its queue
+  and leaving. The step that takes a message out of a queue says that it gave
+  room back, as an answer does: if it does not, and no other answer is to come,
+  nobody tries the refused message again (`MQos0Room-mut-leave-wakes-nobody`).
 
 ## The retained messages of a topic
 
@@ -83,9 +85,15 @@ on `on`, and the store holds `off`.
   (`mut-a-message-given-up-stays-open`). It may have been the first of its
   queue, or in the middle of the order of its topic.
 - **Whatever ends the wait of others asks for the step that serves them**: a
-  refusal (`mut-a-refusal-asks-for-no-look`), a message that gives way
-  (`mut-a-loss-asks-for-no-look`), and one that leaves, for the queues of the
-  other clients as well (`mut-a-message-that-leaves-asks-for-its-queue`).
+  refusal (`mut-a-refusal-asks-for-no-look`), a message that gives way to one
+  that is received (`mut-a-loss-asks-for-no-look`) or to one that is stored
+  (`mut-an-answer-that-drops-asks-for-no-look`), and one that leaves, for the
+  queues of the other clients as well
+  (`mut-a-message-that-leaves-asks-for-its-queue`).
+- **What waits has a bound**, since a lost answer may hold many messages of the
+  other clients. Each counts, but for the commands without their answer: these
+  never give way (`mut-a-command-gives-way`), and all the others may
+  (`mut-a-stored-message-keeps-its-place`).
 - **The end of a publisher changes nothing** for what it had sent
   (`mut-an-end-takes-its-messages`), nor does its next connection
   (`mut-an-order-for-each-connection`).
@@ -106,9 +114,10 @@ answer that does not come, so each wait ends.
 Two limits are kept as counterexamples. Both are of a reader at QoS 1, which
 gets one part of the messages from its session and the other from memory:
 
-- its session does not wait for memory. While `off` waits for a Will without an
-  answer, a later `on` at QoS 1 is stored and sent, and `off` comes after it
-  (`known-limit-a-session-passes-what-waits`). Without such a wait it does not
+- its session does not wait for memory. The answer to an older message is lost,
+  that of a Will or of a message at QoS 1, and `off` waits for it. A later `on`
+  at QoS 1 is stored and sent, and `off` comes after it
+  (`known-limit-a-session-passes-what-waits`). With no lost answer it does not
   happen, since what an answer lets leave goes before the next answer
   (`mut-an-answer-does-not-wait`);
 - memory does not wait for its session. The session holds `on` back while an
@@ -124,17 +133,17 @@ waited for it (`reach-a-value-twice`). It ends on the stored value.
 - One reader and one topic. The queues of two clients or two topics share
   nothing but the lane of the reader and its reads: a message of another
   publisher stands for them.
-- The bytes: the places are counted, not what the messages weigh. In
-  `MQos0Room` a message at QoS 0 has none, since it gives way to one at QoS 1
-  or 2.
+- The bytes: the places are counted, not what the messages weigh. A message at
+  QoS 1 or 2 holds its text until its answer, and counts each of its receivers
+  if it waits after that. In `MQos0Room` a message at QoS 0 has no place, since
+  it gives way to one at QoS 1 or 2.
 - That the step that empties the queues is asked for. `MQos0Room` takes it as
   given that it comes (`FairSpec`).
 - A command that is fenced. It is refused here: its client had no
   acknowledgement, and sends it again.
 - That a Will is stored after the messages that its client sent before it. It
   is a command like the others here, in the order of reception. In `MQos0Room`
-  there is none: no exchange holds its room, so once its commit is known it
-  gives way as a message at QoS 0 does.
+  there is none: no exchange holds its room.
 - A restart: the queues and the copies end with the process, and so do all the
   connections. The rows stay, as for a reader that is absent.
 - The time between the loss of a transport and the mark. The reader passes for
@@ -151,14 +160,12 @@ waited for it (`reach-a-value-twice`). It ends on the stored value.
 
 Of `MRetainedValue`:
 
-- The bytes. The messages at QoS 0 that wait are counted, and the queue whose
-  oldest gives way is any of them, not the one that holds the most. Without
-  room the readers may end on an older value: that of the message that gave way
-  is missing, and the journal has the loss.
+- The bytes. What waits is counted in places, and the queue whose oldest gives
+  way is any of them, not the one that holds the most. Without room the readers
+  may end on an older value: that of the message that gave way is missing, and
+  the journal has the loss.
 - A message that ends the second issue of an older one, then gives way itself:
   the reader gets neither, as in `retained-order`.
-- A Will whose commit is known gives way for want of room, as a message at QoS 0
-  does. Here it stays, as the other commands.
 - The readers that leave, and those that come back: `MQos0Queue` has them. The
   lanes behind the queues are one step.
 - Shared groups, and QoS 2, which is a command as QoS 1 is.
@@ -198,20 +205,20 @@ Of `MQos0Room`:
 | `LeaveQueue` | A message leaves its queue in a step of the continuation (`Owner::plan_queue_leave`), which gives room back (`Owner::queued_qos0_leaves`). | `a_message_refused_for_the_room_of_one_that_waits_goes_after_it` |
 | `Done` | Every message was sent. | none |
 
-Of `MRetainedValue`, whose code is not written yet:
+Of `MRetainedValue`:
 
 | Model action | Code | Replay |
 | - | - | - |
-| `Receive` | A PUBLISH is received, or a Will is published. A retained one takes its place in the order of its topic, and its copies leave at once if nothing holds them back. | `a_retained_message_waits_for_the_one_of_another_client`, `a_retained_message_waits_for_the_retained_will_of_another_client`, `a_retained_message_waits_for_one_that_waits_itself`, `the_first_message_of_a_queue_gives_its_room_while_it_waits`, `the_next_of_a_topic_leaves_when_the_one_before_it_gives_its_room`, `a_message_that_drops_what_it_would_wait_for_leaves` |
+| `Receive` | A PUBLISH is received (`Owner::plan_admission`, `Owner::plan_qos0_packet`, `Owner::plan_retained_qos0`), or a Will is published (`Owner::plan_will_page`). A retained one takes its place in the order of its topic, and its copies leave at once if nothing holds them back (`Owner::waits_in_queue`). | `a_retained_message_waits_for_the_one_of_another_client`, `a_retained_message_waits_for_the_retained_will_of_another_client`, `a_retained_message_waits_for_a_command_without_copies`, `a_retained_message_waits_for_one_that_waits_itself`, `the_first_message_of_a_queue_gives_its_room_while_it_waits`, `the_next_of_a_topic_leaves_when_the_one_before_it_gives_its_room`, `a_message_that_drops_what_it_would_wait_for_leaves` |
 | `Leave` | The first message that nothing holds back goes to the lanes (`Owner::plan_queue_leave`). | `a_retained_message_known_early_waits_for_the_one_of_another_client` |
 | `EndsNow` | The connection of a publisher ends. | `what_waits_leaves_after_the_end_of_its_publisher` |
 | `Serve` | The store commits a group of commands, or fails it whole. | `whoever_publishes_a_receiver_ends_with_the_stored_value` |
-| `Answer` | The coordinator applies an answer (`Owner::plan_queue_answer`). | `a_retained_message_waits_for_the_one_of_another_client`, `a_message_that_waits_leaves_between_two_answers_of_one_commit` |
+| `Answer` | The coordinator applies an answer (`Owner::plan_queue_answer`). A stored message that still waits counts from then on, and what has no room gives way. | `a_retained_message_waits_for_the_one_of_another_client`, `a_message_refused_behind_another_lets_the_next_of_its_topic_leave`, `a_stored_message_that_waits_counts_its_receivers`, `a_message_that_waits_leaves_between_two_answers_of_one_commit` |
 | `Late` | The answer of a command does not come in time, or is lost. | `whoever_publishes_a_receiver_ends_with_the_stored_value` |
 | `Resolve` | The store says what became of the command, and will not execute it later. | `whoever_publishes_a_receiver_ends_with_the_stored_value` |
 | `Outdated` | A fenced message has a newer value after it, and ends. | `whoever_publishes_a_receiver_ends_with_the_stored_value` |
-| `Reissue` | A fenced message is given to the store again, and goes to the readers noted for it. | `a_refused_message_does_not_end_a_second_issue` |
-| `Subscribe` | A SUBSCRIBE is given to the store. What needs the routes waits at the door. | `whatever_the_faults_a_subscriber_ends_with_the_stored_value` |
+| `Reissue` | A fenced message is given to the store again (`Owner::plan_fenced_retained_reissue`), and goes to the readers noted for it (`Owner::plan_noted_subscribers`). | `a_refused_message_does_not_end_a_second_issue`, `a_later_message_ends_the_second_issue_for_its_receivers_only` |
+| `Subscribe` | A SUBSCRIBE is given to the store. What needs the routes waits at the door. | `a_reader_that_subscribes_meanwhile_gets_no_older_copy`, `whatever_the_faults_a_subscriber_ends_with_the_stored_value` |
 | `Subscribed` | Its answer: the stored value is sent, and the reader is noted for the messages that the store did not have. | `a_second_issue_reaches_the_client_that_subscribed_meanwhile`, `whatever_the_faults_a_subscriber_ends_with_the_stored_value` |
 | `Done` | Nothing is left to do. | none |
 
@@ -232,6 +239,7 @@ Of `MRetainedValue`, whose code is not written yet:
 | `mut-marked-connection-takes-a-row` | The shard sends the rows it has read to a marked connection | `NoCommandIsLost` violated |
 | `mut-mark-seen-with-the-rows-only` | The shard looks at the mark when it reads the rows, and not when it sends them | `NoCommandIsLost` violated |
 | `mut-newest-is-dropped` | A full queue drops the message that arrives | `TheNewestIsSent` violated |
+| `mut-answer-drops-a-later-message` | A stored message that finds a full queue drops one that came after it | `TheNewestIsSent` violated |
 | `mut-late-reader-gets-a-row` | A connected reader gets a row if something waits for it | `InOrder` violated |
 | `reach-wait-across-connections` | A message of the second connection waits for one of the first | reached |
 | `reach-known-command-waits` | A command waits with its answer known | reached |
@@ -258,18 +266,20 @@ nothing else is said:
 | `repaired-one-topic` | Two clients, with and without RETAIN, at QoS 0 and 1 | every invariant and no deadlock |
 | `repaired-two-topics` | Two clients and two topics | the same |
 | `repaired-a-will` | Two clients, one that ends and comes back, its Will, and a reader at QoS 1 | the same |
-| `repaired-no-room` | One place for the messages at QoS 0 that wait | the same |
+| `repaired-no-room` | One place for what waits | the same |
+| `repaired-a-will-without-room` | The Will, and one place | the same |
 | `repaired-the-readers` | The three readers | the same |
 | `repaired-a-late-reader` | One client, with and without RETAIN, and a reader that subscribes meanwhile | the same |
 | `repaired-two-lost-answers` | The same with two messages, and two lost answers | the same |
 | `repaired-subscribes-again` | A reader that repeats its SUBSCRIBE | the same |
 | `mut-…` | The rule named above is left out | the invariant of the sidecar is violated |
-| `known-limit-a-session-passes-what-waits` | A reader at QoS 1, and a Will | `NothingPassesFromASession` violated |
+| `known-limit-a-session-passes-what-waits` | A reader at QoS 1, and a Will whose answer is lost | `NothingPassesFromASession` violated |
 | `known-limit-a-session-that-still-waits` | The same, with messages without RETAIN | `NeverBack` violated |
 | `reach-a-wait-for-one-that-waits` | A message waits for one of another client that waits itself | reached |
 | `reach-a-lost-answer` | The answer of a stored message is lost, and that of a later one has come | reached |
 | `reach-a-refusal-in-the-middle` | A refusal between two messages that wait | reached |
 | `reach-the-first-gives-way` | The first of a queue gives way, and another client's waits for it | reached |
+| `reach-a-stored-command-gives-way` | A stored message at QoS 1 gives way | reached |
 | `reach-a-subscribe-while-copies-wait` | A reader is subscribed while older copies wait | reached |
 | `reach-a-second-issue-to-the-late-reader` | It gets a second issue | reached |
 | `reach-a-value-twice` | A reader that repeats its SUBSCRIBE gets an older copy | reached |

@@ -17,7 +17,8 @@
 (* connection of that moment, and ends with it. So each row is older than *)
 (* every message received since the reader is back, and the lane stays     *)
 (* closed until the rows were sent. A full lane drops its oldest message, *)
-(* and a full queue its oldest one at QoS 0.                              *)
+(* and so does a full queue. A command counts there, and may be dropped,  *)
+(* from its answer on.                                                     *)
 (*                                                                         *)
 (* A connection ends in two steps. The coordinator sees first that its    *)
 (* client no longer reads, and marks it: from then on the reader counts as *)
@@ -48,7 +49,7 @@ CONSTANTS
     Lives,          \* the most at QoS 0 among them
     Others,         \* the most of another publisher, by another lane
     LaneMax,        \* the places of the lane of the reader
-    WaitMax,        \* the messages at QoS 0 that may wait in the queue
+    WaitMax,        \* the messages that may wait in the queue, but for the open commands
     AllowRefusal,   \* BOOLEAN: the store may refuse a command
     AllowUnknown,   \* BOOLEAN: the answer of one command may come after later ones
     AllowReturn,    \* BOOLEAN: the publisher has a second connection
@@ -63,6 +64,7 @@ Mutations == {
     "return-asks-for-no-command",
     "absent-reader-gets-a-copy",
     "newest-is-dropped",
+    "answer-drops-a-later-message",
     "late-reader-gets-a-row",
     "marked-connection-takes-a-row",
     "mark-seen-with-the-rows-only"
@@ -194,6 +196,9 @@ ReceiveCommand ==
     /\ queue' = IF Connected THEN Append(queue, next) ELSE queue
     /\ UNCHANGED <<known, unknown, pconn, rconn, marked, gone, rows, chan, shardVars, outVars>>
 
+\* What waits and may give its place: an open command does not.
+MayGive(q, k) == {i \in Range(q) : kind[i] = "live" \/ i \in k}
+
 \* A message at QoS 0. The oldest one that waits gives its place.
 ReceiveLive ==
     /\ Count("live") < Lives /\ Receive("live")
@@ -203,7 +208,7 @@ ReceiveLive ==
     /\ LET ahead == \E i \in Range(queue) : /\ Client(kind[i]) = 1
                                             /\ Mutation = "wait-tied-to-the-connection"
                                                => from[i] = pconn
-           wait == {i \in Range(queue) : kind[i] = "live"}
+           wait == MayGive(queue, known)
            full == Connected /\ ahead /\ Cardinality(wait) >= WaitMax
            out == IF Mutation = "newest-is-dropped" THEN next ELSE MinOf(wait)
        IN /\ dropped' = IF full THEN dropped \cup {out} ELSE dropped
@@ -236,7 +241,8 @@ Commit ==
 
 \* The coordinator handles an answer. It handles those of one lane in their order, but for
 \* one that stays unknown. The shard is told in this order: what leaves the queue, the row of a
-\* command that had no place in it, and that the rows may be read.
+\* command that had no place in it, and that the rows may be read. A command that still waits
+\* counts from now on: the oldest one that waits gives its place, this one too.
 Answer ==
     \E i \in Items \ known :
         /\ store[i] \in {"stored", "refused"}
@@ -250,12 +256,17 @@ Answer ==
                told == Give(Leaving(q, k))
                        \o (IF row /\ ~stored THEN <<Refused(i)>>
                            ELSE IF row /\ i \notin Range(queue) THEN <<Hold(i)>> ELSE <<>>)
+               wait == MayGive(rest, k)
+               full == i \in wait /\ Cardinality(wait) > WaitMax
+               later == IF Mutation = "answer-drops-a-later-message" THEN wait \ {i} ELSE {}
+               out == MinOf(IF later # {} THEN later ELSE wait)
            IN /\ unknown' = unknown \cup passed
               /\ passed # {} => AllowUnknown /\ Cardinality(unknown') = 1
-              /\ known' = k /\ queue' = rest
+              /\ known' = k /\ queue' = IF full THEN Without(rest, out) ELSE rest
+              /\ dropped' = IF full THEN dropped \cup {out} ELSE dropped
               /\ Tell(told \o (IF row /\ stored THEN <<Read>> ELSE <<>>))
     /\ UNCHANGED <<next, kind, from, target, for, pconn, rconn, marked, gone, missed, storeVars,
-                   shardVars, outVars>>
+                   shardVars, sent, wrong>>
 
 -----------------------------------------------------------------------------
 \* The reader
@@ -385,15 +396,15 @@ TypeOK ==
 \* What one client publishes is sent in the order of its reception, each once.
 InOrder == ~wrong
 
-\* A command that the store committed reaches the reader, unless its lane was full, or it was
-\* given to the store before the connection that the reader then had was marked.
+\* A command that the store committed reaches the reader, unless its lane or its queue was full, or
+\* it was given to the store before the connection that the reader then had was marked.
 NoCommandIsLost ==
     Terminal => \A i \in Items :
         kind[i] \in Commands /\ store[i] = "stored" /\ i \notin sent
             => target[i] = "copy" /\ (i \in dropped \/ (for[i] # rconn /\ i \notin missed))
 
 \* Only a full lane or a full queue drops.
-NothingIsDroppedWithRoom == N <= LaneMax /\ Lives <= WaitMax => dropped = {}
+NothingIsDroppedWithRoom == N <= LaneMax /\ N - 1 <= WaitMax => dropped = {}
 
 \* The last message of the publisher is the last value of a reader that stays.
 TheNewestIsSent ==
@@ -418,7 +429,7 @@ NoKnownCommandWaitsWitness == ~\E i \in Range(queue) : i \in known
 \* A row was read and sent before the coordinator handled its answer.
 NoRowSentBeforeItsAnswerWitness == ~\E i \in sent : target[i] = "row" /\ i \notin known
 
-\* A full lane dropped the copy of a command.
+\* A full lane, or a full queue, dropped the copy of a command.
 NoCopyIsDroppedWitness == ~\E i \in dropped : target[i] = "copy"
 
 \* A copy reaches the shard when its connection is no more.
