@@ -1497,14 +1497,15 @@ fn a_small_limit_of_receivers() {
 // -- 1. References -------------------------------------------------------------
 
 /// The message references the messages may hold (57,344, seven eighths of
-/// 65,536): offline QoS 1 obligations hold all but one; a publication to two
-/// online subscribers (QoS 0 and QoS 1) needs two and is refused whole
-/// (PUBACK 0x97, `publication_rejected`), neither subscriber receiving it; the
-/// publication that takes the last reference is accepted, the next refused.
+/// 65,536): offline QoS 1 obligations hold all but one; a publication to three
+/// online subscribers needs two, for those at QoS 1, and is refused whole
+/// (PUBACK 0x97, `publication_rejected`): no subscriber receives it, not even
+/// the one at QoS 0, which holds no reference. The publication that takes the
+/// last reference is accepted, the next refused.
 /// A client is cut there, its Will for one of the held sessions: the Will is
 /// published, and the client comes back. When that session drains its 113
 /// deliveries, exactly 112 references are usable again, and the mixed
-/// publication is then admitted and served to both.
+/// publication is then admitted and served to all three.
 #[test]
 fn references_at_their_limit() {
     let broker = Broker::start(&[]);
@@ -1525,15 +1526,18 @@ fn references_at_their_limit() {
     elapsed(start, "held sessions");
     let (mut zero, _) = Client::session(addr, "mixed-zero", true, 0);
     assert_eq!(zero.subscribe(1, &[("mixed", 0)]), vec![0]);
-    let (mut one, _) = Client::session(addr, "mixed-one", true, 0);
-    assert_eq!(one.subscribe(1, &[("mixed", 1)]), vec![1]);
+    let mut ones = ["mixed-one", "mixed-two"].map(|name| {
+        let (mut client, _) = Client::session(addr, name, true, 0);
+        assert_eq!(client.subscribe(1, &[("mixed", 1)]), vec![1]);
+        client
+    });
     let (mut source, _) = Client::session(addr, "source", true, 0);
     // 56 x 1,023 + 55 = 57,343 references: one left.
     assert_eq!(56 * HELD + 55, REFERENCES / 8 * 7 - 1);
     let most = source.publish1_many("held/most", false, None, &payloads("most", 56));
     assert!(most.iter().all(|&r| r == 0), "held/most: {most:02x?}");
-    let ones = source.publish1_many("held/one", false, None, &payloads("one", 55));
-    assert!(ones.iter().all(|&r| r == 0), "held/one: {ones:02x?}");
+    let last = source.publish1_many("held/one", false, None, &payloads("one", 55));
+    assert!(last.iter().all(|&r| r == 0), "held/one: {last:02x?}");
     elapsed(start, "57,343 references held");
 
     // Two references needed, one left: refused whole.
@@ -1552,7 +1556,9 @@ fn references_at_their_limit() {
         "no certain refusal of the admission"
     );
     zero.silent_for(Duration::from_millis(200));
-    one.silent_for(Duration::from_millis(200));
+    for one in &mut ones {
+        one.silent_for(Duration::from_millis(200));
+    }
     // The last reference, then none.
     assert_eq!(
         source.publish1("held/one", false, 1, None, b"last"),
@@ -1616,17 +1622,15 @@ fn references_at_their_limit() {
         source.publish1("mixed", false, 1, None, b"capacity-restored"),
         0
     );
-    let (z, o) = (zero.next_message(), one.next_message());
-    assert_eq!(
-        (z.payload.as_slice(), z.qos),
-        (&b"capacity-restored"[..], 0)
-    );
-    assert_eq!(
-        (o.payload.as_slice(), o.qos),
-        (&b"capacity-restored"[..], 1)
-    );
-    zero.silent_for(Duration::from_millis(150));
-    one.silent_for(Duration::from_millis(150));
+    let [first, second] = &mut ones;
+    for (reader, qos) in [(&mut zero, 0), (first, 1), (second, 1)] {
+        let value = reader.next_message();
+        assert_eq!(
+            (value.payload.as_slice(), value.qos),
+            (&b"capacity-restored"[..], qos)
+        );
+        reader.silent_for(Duration::from_millis(150));
+    }
     elapsed(start, "references");
 }
 
