@@ -47,7 +47,7 @@ pub(crate) struct StateTables<'a> {
     pub(crate) accounts: &'a Accounts,
     pub(crate) sessions: SessionRows<'a>,
     pub(crate) wills: &'a OrderedMap<OperationId, WillIntent>,
-    pub(crate) routes: &'a OrderedMap<Vec<u8>, RouteTargets>,
+    pub(crate) routes: &'a OrderedMap<SharedBytes, RouteTargets>,
     pub(crate) streams: &'a OrderedMap<(SessionId, SharedBytes), ReplayStreamRecord>,
     /// The receipts and the fences together.
     pub(crate) receipts: usize,
@@ -425,7 +425,7 @@ fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
         if filter.len() > STORED_TOPIC_BYTES {
             return Err(ReadError::LimitExceeded);
         }
-        if !mqttiumd_contract::topic::valid_filter(filter)
+        if !mqttiumd_contract::topic::valid_filter(filter.as_slice())
             || targets.iter().any(|target| {
                 SubscriptionOptions::from_bits(target.options.bits()) != Some(target.options)
             })
@@ -789,7 +789,7 @@ enum FactRef<'a> {
     ),
     Limits,
     Table,
-    Route(&'a [u8], &'a RouteTarget),
+    Route(&'a SharedBytes, &'a RouteTarget),
     Session(SessionId, &'a VSession),
     ReplayStream(SessionId, &'a SharedBytes, Revision),
     Inbound(InboundPacketId, &'a InboundRecord),
@@ -840,8 +840,7 @@ impl FactRef<'_> {
                     .filter(|record| record.state == SessionState::Active)
                     .ok_or(ReadError::InvalidData)?;
                 RecoveredFact::Route {
-                    topic: SharedBytes::copy_from(topic, STORED_TOPIC_BYTES)
-                        .map_err(|_| ReadError::LimitExceeded)?,
+                    topic: topic.clone(),
                     target: target.session,
                     target_revision: session.revision,
                     max_qos: target.qos,
@@ -1057,7 +1056,7 @@ impl RecoveryRows {
         &self,
         store: &'a VolatileStore,
         place: usize,
-    ) -> impl Iterator<Item = (&'a [u8], usize, &'a RouteTarget)> + use<'a> {
+    ) -> impl Iterator<Item = (&'a SharedBytes, usize, &'a RouteTarget)> + use<'a> {
         let (served, topic, target) = &self.next_route;
         let (topic, skip) = match place.checked_sub(*served) {
             Some(past) => (topic.as_slice(), target + past),
@@ -1070,7 +1069,7 @@ impl RecoveryRows {
                 targets
                     .iter()
                     .enumerate()
-                    .map(move |(place, target)| (topic.as_slice(), place, target))
+                    .map(move |(place, target)| (topic, place, target))
             })
             .skip(skip)
     }
@@ -1107,7 +1106,7 @@ impl RecoveryRows {
         }
         if (self.fixed..after_routes).contains(&page.end) {
             let (topic, target, _) = routes.next().ok_or(ReadError::InvalidData)?;
-            self.next_route = (page.end - self.fixed, topic.to_vec(), target);
+            self.next_route = (page.end - self.fixed, topic.as_slice().to_vec(), target);
         }
         Ok(())
     }
@@ -1388,7 +1387,7 @@ pub(crate) fn build_snapshot(
         routes: store
             .routes
             .iter()
-            .map(|(topic, targets)| (topic.clone(), targets.iter().copied().collect()))
+            .map(|(topic, targets)| (topic.as_slice().to_vec(), targets.iter().copied().collect()))
             .collect(),
         replay_streams,
         operations,

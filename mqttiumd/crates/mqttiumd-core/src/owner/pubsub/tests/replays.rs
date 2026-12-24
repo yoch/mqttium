@@ -156,6 +156,38 @@ fn the_replays_follow_the_subscriptions() {
     assert!(!owner.replaying(TARGET));
 }
 
+/// A replay under way holds the text its SUBSCRIBE came with, and lets it go
+/// when it ends, before its subscription or with it.
+#[test]
+fn the_text_of_a_filter_goes_with_its_replay_and_its_route() {
+    for ends_first in [true, false] {
+        let mut owner = replaying(&[]);
+        let filter = bytes(b"a/+");
+        let packet = InboundPacket::Subscribe {
+            packet_id: InboundPacketId::new(1).unwrap(),
+            filters: FilterList::copy_from(&[SubscriptionFilter {
+                filter: filter.clone(),
+                qos: Qos::AtLeastOnce,
+                options: SubscriptionOptions::DEFAULT,
+            }])
+            .unwrap(),
+            denied: 0,
+        };
+        change(&mut owner, packet, Some(5));
+        // The row and the key of its route, and the replay.
+        assert_eq!(filter.holders(), 1 + 2 + 1);
+        if ends_first {
+            let asked = asks(&mut owner, Some(5)).expect("a page");
+            asked.answered(&mut owner, served(0, true));
+            drop(asked);
+            assert!(!owner.replaying(TARGET));
+            assert_eq!(filter.holders(), 1 + 2);
+        }
+        change(&mut owner, unsubscribe(b"a/+"), None);
+        assert_eq!(filter.holders(), 1);
+    }
+}
+
 /// The store may have committed the last copies of a replay before the owner
 /// learns it: the read that follows reaches the end, but it began before them.
 /// Until the answer, no message is claimed with its admission.
@@ -869,6 +901,7 @@ fn a_full_store_refuses_few_pages() {
     while let Some(asked) = asks(&mut owner, Some(5)) {
         let outcome = if asked.page().limit > 1 {
             refusals += 1;
+            assert!(refusals <= 4, "a refused page is asked for again");
             refused(FULL)
         } else {
             copies += 1;

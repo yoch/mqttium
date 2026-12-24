@@ -22,7 +22,7 @@ use mqttiumd_store_api::{
 };
 
 use crate::tables::VSession;
-use crate::{CommitErr, Ruling, Step, VPublication, VolatileStore, read};
+use crate::{CommitErr, Ruling, Step, VPublication, VolatileStore, read, text_of};
 
 const FAILED: CommitErr = CommitErr::Refused(RejectReason::PreconditionFailed);
 
@@ -555,7 +555,8 @@ impl VolatileStore {
         // again when no topic of it is left has nothing to serve.
         for (change, owed) in changes.iter().zip(owed) {
             if owed.is_some() && in_pages {
-                self.streams.start(update.session, &change.topic, revision);
+                let filter = text_of(&self.routes, change.topic.as_slice());
+                self.streams.start(update.session, &filter, revision);
             } else if owed.is_some() || change.granted.is_none() {
                 self.streams.stop(update.session, &change.topic);
             }

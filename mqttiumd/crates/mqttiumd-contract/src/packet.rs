@@ -163,6 +163,15 @@ impl SharedBytes {
         self.as_slice().is_empty()
     }
 
+    /// How many values share the allocation, this one included.
+    #[must_use]
+    pub fn holders(&self) -> usize {
+        match &self.0 {
+            Storage::Whole(bytes) => Arc::strong_count(bytes),
+            Storage::Tail(tail) => Arc::strong_count(tail),
+        }
+    }
+
     /// Whether both values share one allocation.
     #[must_use]
     pub fn shares_storage_with(&self, other: &Self) -> bool {
@@ -459,10 +468,13 @@ mod tests {
         let payload = SharedBytes::copy_from(b"abc", 3).expect("fits");
         let reference = payload.clone();
         assert!(payload.shares_storage_with(&reference));
+        assert_eq!(payload.holders(), 2);
         assert_eq!(reference.as_slice(), b"abc");
         let copy = SharedBytes::copy_from(b"abc", 3).expect("fits");
         assert_eq!(copy, payload);
         assert!(!copy.shares_storage_with(&payload));
+        drop(reference);
+        assert_eq!(payload.holders(), 1);
     }
 
     #[test]
@@ -484,6 +496,10 @@ mod tests {
         write!(shown_copy, "{copy:?}").expect("formats");
         assert_eq!(shown_tail, shown_copy);
         assert!(tail.shares_storage_with(&tail.clone()));
+        let other = tail.clone();
+        assert_eq!(tail.holders(), 2);
+        drop(other);
+        assert_eq!(tail.holders(), 1);
         assert!(!tail.shares_storage_with(&copy));
         let empty = SharedBytes::tail_of(frame, 99, 0).expect("empty");
         assert!(empty.is_empty());
