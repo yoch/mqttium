@@ -1313,16 +1313,19 @@ impl State {
 
     /// Whether nothing more is read for `generation` until it has written some
     /// of what it holds. `wait`: sessions wait for room, or for their turn to
-    /// read; it has no more than the first limit then.
+    /// read; it has no more than the first limit then. What it holds is part of
+    /// what its session has loaded, and is counted only if that is too much.
     fn holds_enough(
         &self,
         session: SessionId,
         generation: ConnectionGeneration,
         wait: bool,
     ) -> bool {
-        let held = self.deliveries.held(session, generation);
         let least = self.connections.page_bytes(generation);
-        held >= CLIENT_BYTES && (wait || !self.takes_more(held, self.taken_bytes(), least))
+        let more =
+            |held| held < CLIENT_BYTES || !wait && self.takes_more(held, self.taken_bytes(), least);
+        !more(self.deliveries.session_bytes(session))
+            && !more(self.deliveries.held(session, generation))
     }
 
     /// The room that the next read of `generation` takes: a page as long as it
@@ -1332,12 +1335,13 @@ impl State {
         if wait {
             return least;
         }
-        let held = self.deliveries.held(session, generation);
         let free = (self.outgoing_limit / 2).saturating_sub(self.taken_bytes());
-        (self.connections.whole_page_bytes(generation))
-            .min(CLIENT_MOST.saturating_sub(held))
-            .min(free)
-            .max(least)
+        let page = self.connections.whole_page_bytes(generation).min(free);
+        let mut left = CLIENT_MOST.saturating_sub(self.deliveries.session_bytes(session));
+        if left < page {
+            left = CLIENT_MOST.saturating_sub(self.deliveries.held(session, generation));
+        }
+        page.min(left).max(least)
     }
 
     pub(super) fn work_bound(&self, input: &Input) -> u64 {
