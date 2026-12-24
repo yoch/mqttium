@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "Who reads next when the memory for the stored messages is short: a read takes its bound in bytes before it leaves, the store stops before the row that would pass it and says what that row counts, and those without room wait in one line in the order in which they began to, a session with an empty page at its rank. A content leaves the memory once it is written, one that cannot be written is given up while the first in the line has no room, and a session whose window is full does not wait: so the first in the line reads in the end whoever acknowledges nothing. A client that takes its bytes too slowly keeps one bound and one message, and has a time of its own to take some while the line waits: it is closed after it if it took nothing, or, once each has had its time, if no read was under way meanwhile. The report of an answer to a client is told apart from that of a message. With and without a threshold below which no report of a write is asked for, with messages claimed with their admission, messages longer than the part, claims under way in the store, and connections that end during a read.",
+  "summary": "Who reads next when the memory for the stored messages is short: a read takes its bound in bytes before it leaves, the store stops before the row that would pass it and says what that row counts, and those without room wait in one line in the order in which they began to, a session with an empty page at its rank. A content leaves the memory once it is written, one that cannot be written is given up while the first in the line has no room, and a session whose window is full does not wait: so the first in the line reads in the end whoever acknowledges nothing. A client that takes its bytes too slowly keeps one bound and one message, and has a time of its own to take some while the line waits: it is closed after it if it took nothing, or, once each has had its time, if no read was under way meanwhile. The report of an answer to a client is told apart from that of a message. With and without a threshold below which no report of a write is asked for, with messages claimed with their admission, messages longer than the part, claims under way in the store, and connections that end during a read. A client gets more than its first bound only while nobody waits and the part stays within its half, so that nobody who takes a message in each of its times is closed for it.",
   "issues": [
     648
   ],
@@ -60,6 +60,7 @@
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -100,6 +101,7 @@
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -139,6 +141,7 @@
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -175,6 +178,7 @@
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -213,6 +217,7 @@
         "GiveUp": "too few messages behind the window; tested in repaired-window",
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -250,6 +255,7 @@
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Over": "no client is slow; tested in repaired-slow-clients",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -289,6 +295,7 @@
         "Drop": "tested in repaired-leave",
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -329,6 +336,7 @@
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -365,6 +373,7 @@
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Close": "no client is slow; tested in repaired-slow-clients",
         "Over": "no client is slow; tested in repaired-slow-clients",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -405,6 +414,7 @@
         "GiveUp": "every message is as long as the bound, so none waits behind the window; tested in repaired-long-messages",
         "Leave": "tested in repaired-leave",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -443,6 +453,7 @@
         "GiveUp": "every message is as long as the bound, so none waits behind the window; tested in repaired-long-messages",
         "Leave": "tested in repaired-leave",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies"
@@ -476,6 +487,7 @@
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Leave": "tested in repaired-leave",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -512,6 +524,7 @@
         "Drop": "a client that is closed has no read under way; tested in repaired-long-messages",
         "GiveUp": "every message is as long as the bound, so none waits behind the window; tested in repaired-long-messages",
         "Leave": "tested in repaired-leave",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -548,6 +561,7 @@
         "ClaimWithoutRoom": "tested in repaired-claims",
         "GiveUp": "too few messages behind the window; tested in repaired-window",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -662,6 +676,7 @@
         "Close": "no client is slow; tested in repaired-slow-clients",
         "GiveUp": "too few messages behind the window; tested in repaired-window",
         "Over": "no client is slow; tested in repaired-slow-clients",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Refuse": "tested in repaired-operations",
         "Resume": "tested in repaired-senders",
         "Send": "tested in repaired-senders",
@@ -712,6 +727,7 @@
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -749,6 +765,7 @@
         "ClaimWithoutRoom": "tested in repaired-claims",
         "Leave": "tested in repaired-leave",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -800,6 +817,7 @@
         "Leave": "tested in repaired-leave",
         "Over": "no client is slow; tested in repaired-slow-clients",
         "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Refuse": "tested in repaired-operations",
         "Report": "tested in repaired-replies",
@@ -1142,6 +1160,224 @@
       ]
     },
     {
+      "config": "MReadRoom-repaired-wider.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst",
+        "WhoTakesInTimeIsNotClosed"
+      ],
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "each client takes a whole message in its time; tested in repaired-long-messages",
+        "Drop": "tested in repaired-long-messages",
+        "GiveUp": "too few messages behind the window; tested in repaired-window",
+        "Leave": "tested in repaired-leave",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Refuse": "tested in repaired-operations",
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
+        "Take": "each client takes a whole message in its time; tested in repaired-long-messages"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-wider-line.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
+      ],
+      "property": "WhoWaitsReads",
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Drop": "tested in repaired-long-messages",
+        "GiveUp": "too few messages behind the window; tested in repaired-window",
+        "Leave": "tested in repaired-leave",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Refuse": "tested in repaired-operations",
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-wider-claims.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst",
+        "WhoTakesInTimeIsNotClosed"
+      ],
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Close": "each client takes a whole message in its time; tested in repaired-long-messages",
+        "Drop": "tested in repaired-long-messages",
+        "GiveUp": "too few messages behind the window; tested in repaired-window",
+        "Leave": "tested in repaired-leave",
+        "Receive": "tested in repaired-replies",
+        "Refuse": "tested in repaired-operations",
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Return": "tested in repaired-leave",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
+        "Take": "each client takes a whole message in its time; tested in repaired-long-messages"
+      }
+    },
+    {
+      "config": "MReadRoom-repaired-wider-leave.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst"
+      ],
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "GiveUp": "too few messages behind the window; tested in repaired-window",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Refuse": "tested in repaired-operations",
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders"
+      }
+    },
+    {
+      "config": "MReadRoom-mut-beyond-the-half.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhoTakesInTimeIsNotClosed",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "what_a_client_holds_past_its_first_limit_leaves_half_of_the_room"
+        }
+      ]
+    },
+    {
+      "config": "MReadRoom-mut-a-read-is-not-cut-to-the-half.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhoTakesInTimeIsNotClosed",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "what_a_client_holds_past_its_first_limit_leaves_half_of_the_room"
+        }
+      ]
+    },
+    {
+      "config": "MReadRoom-comparison-beyond-half-of-the-rest.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "WhoTakesInTimeIsNotClosed",
+      "non_product": "a client has no more than half of what the others leave, a rule that the product does not have: one that took a message in its time is closed"
+    },
+    {
+      "config": "MReadRoom-mut-beyond-the-bound-before-those-that-wait.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrderOfArrival",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_client_does_not_wait_with_the_others_past_its_first_limit"
+        }
+      ]
+    },
+    {
+      "config": "MReadRoom-mut-a-bound-that-moved-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsForgotten",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_client_is_read_for_when_another_one_has_moved_its_limit"
+        }
+      ]
+    },
+    {
+      "config": "MReadRoom-reach-read-beyond-the-bound.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadBeyondTheBoundWitness"
+    },
+    {
+      "config": "MReadRoom-reach-wait-beside-a-wider-client.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitBesideAWiderClientWitness"
+    },
+    {
       "config": "MReadRoom-mut-room-returns-with-the-connection.cfg",
       "kind": "guard",
       "expect": "violation",
@@ -1224,6 +1460,7 @@
       "disabled_actions": {
         "Claim": "tested in repaired-claims",
         "ClaimWithoutRoom": "tested in repaired-claims",
+        "ReadMore": "the first bound is the only one; tested in repaired-wider",
         "Receive": "tested in repaired-replies",
         "Report": "tested in repaired-replies",
         "Resume": "tested in repaired-senders",

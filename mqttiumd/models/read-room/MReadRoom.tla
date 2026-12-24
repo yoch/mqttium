@@ -73,6 +73,9 @@ CONSTANTS
     Limit,          \* the part of the memory
     Threshold,      \* what may be loaded without a report of the writes: 0, or half of it
     Bound,          \* the first bound of a read
+    Wide,           \* what a client may have to take while nobody waits and the part stays within
+                    \* the threshold; Bound: no more than at any other time
+    InTime,         \* TRUE: every client takes a whole message in the time that it has
     Window,         \* most messages written to a client and not acknowledged
     AllowClaims,    \* BOOLEAN: a message may be claimed with its admission
     Leaves,         \* how many connections end; Always: those of the clients that are not slow end
@@ -123,6 +126,11 @@ Mutations == {
     "no-bound-for-a-client",
     "the-bound-counts-what-cannot-be-sent",
     "the-bound-forgets-what-waits-for-the-window",
+    "beyond-the-half",
+    "beyond-half-of-the-rest",
+    "a-read-is-not-cut-to-the-half",
+    "beyond-the-bound-before-those-that-wait",
+    "a-bound-that-moved-wakes-nobody",
     "reads-take-rows-of-the-table"
 }
 
@@ -249,6 +257,19 @@ Waits(q, n) ==
     /\ n < Window \/ Mutation = "full-window-stays-in-line"
     /\ Unwritten(q, n) < Bound \/ Mutation = "no-bound-for-a-client"
 
+\* Beyond its first bound a client is read for, or given the content of a claim, only while
+\* nobody waits, and only within the threshold: there is room for any message beside it. So
+\* what it has more makes nobody wait.
+Has(s) == Unwritten(rows[s], written[s])
+Beyond(s, w) ==
+    /\ Wide > Bound
+    /\ \A i \in 1..Len(line) :
+          line[i] = s \/ Mutation = "beyond-the-bound-before-those-that-wait"
+    /\ CASE Mutation = "beyond-the-half" -> Used + w <= Limit
+         [] Mutation = "beyond-half-of-the-rest" -> Has(s) + w <= Limit - Used
+         [] Mutation = "a-read-is-not-cut-to-the-half" -> Used + want[s] <= Threshold
+         [] OTHER -> Used + w <= Threshold
+
 \* The rows of a session whose contents are not its own to give up: the transport has them,
 \* or their claim is under way.
 Held(s) == 1..given[s] \cup {op[s].at}
@@ -269,12 +290,14 @@ Before(S) == IF S = {} THEN Messages ELSE (CHOOSE x \in S : \A y \in S : x <= y)
 
 \* An idle session with the rows q, n of them written, goes to the end of the line if it
 \* has something to wait for; one in the line that has not leaves it.
+\* With a second bound a session may be idle after an empty page: the bound of its next read
+\* stays what the row left out needs.
 Settle(s, q, n, on) ==
     LET waits == on /\ Waits(q, n)
     IN CASE state[s] = "idle" /\ waits ->
                 /\ state' = [state EXCEPT ![s] = "line"]
                 /\ line' = Append(line, s) /\ rank' = Append(rank, s)
-                /\ want' = [want EXCEPT ![s] = Bound]
+                /\ want' = IF Wide > Bound THEN want ELSE [want EXCEPT ![s] = Bound]
          [] state[s] = "line" /\ ~waits ->
                 /\ state' = [state EXCEPT ![s] = "idle"]
                 /\ line' = Without(line, s) /\ rank' = Without(rank, s)
@@ -307,8 +330,9 @@ CanClaim(s) ==
     /\ ~ToRead(rows[s], written[s]) /\ Len(rows[s]) < Window
     /\ published' = published + 1
 HasRoom(s, w) ==
-    /\ Fits(w) /\ (line = <<>> \/ Mutation = "claim-passes-the-line")
-    /\ Unwritten(rows[s], written[s]) < Bound \/ Mutation = "a-claim-forgets-the-bound"
+    \/ /\ Fits(w) /\ (line = <<>> \/ Mutation = "claim-passes-the-line")
+       /\ Unwritten(rows[s], written[s]) < Bound \/ Mutation = "a-claim-forgets-the-bound"
+    \/ Beyond(s, w) /\ Has(s) >= Bound /\ Has(s) < Wide
 Claim(s, w) ==
     /\ CanClaim(s) /\ HasRoom(s, w)
     /\ rows' = [rows EXCEPT ![s] = Append(@, Row(<<1, w>>, "memory"))]
@@ -348,7 +372,15 @@ LookAgain ==
             \/ /\ line' # <<>>
                /\ line = <<>> \/ Head(line') # Head(line) \/ Fits(want[Head(line)])'
 
-\* The first in the line has room: its read leaves.
+\* A time that began before the first in the line began to wait is over before that one has
+\* waited as long, and begins again. So with InTime each client takes a whole message after it.
+TimesBeginAgain ==
+    IF ~InTime THEN UNCHANGED timeVars
+    ELSE /\ noted' = [s \in Sessions |-> 0] /\ over' = [s \in Sessions |-> FALSE]
+         /\ took' = [s \in Sessions |-> FALSE] /\ sends' = [s \in Sessions |-> "no"]
+         /\ UNCHANGED stopped
+
+\* The first in the line has room: its read leaves. If nobody else waits it may ask for more.
 TakeRoom ==
     /\ look /\ line # <<>>
     /\ LET s == Head(line)
@@ -356,10 +388,28 @@ TakeRoom ==
        IN /\ (Fits(want[s]) \/ late) /\ RowsAreFree
           /\ overtaken' = (overtaken \/ \E i \in 1..Len(line) : First(rank, line[i], s))
           /\ state' = [state EXCEPT ![s] = "asked"] /\ line' = Tail(line)
-          /\ taken' = [taken EXCEPT ![s] = IF late THEN 0 ELSE want[s]]
-    /\ unserved' = FALSE
-    /\ UNCHANGED <<timeVars, replyVars, rows, published, written, after, rank, want, page, again,
-                   old, sessionVars, look, empty>>
+          /\ \E w \in want[s]..(IF Wide > want[s] THEN Wide ELSE want[s]) :
+                /\ w = want[s] \/ Beyond(s, w)
+                /\ taken' = [taken EXCEPT ![s] = IF late THEN 0 ELSE w]
+                /\ want' = [want EXCEPT ![s] = w]
+    /\ unserved' = FALSE /\ TimesBeginAgain
+    /\ UNCHANGED <<replyVars, rows, published, written, after, rank, page, again, old, sessionVars,
+                   look, empty>>
+
+\* One that has its first bound to take is read for all the same. It takes its rank as if it
+\* had waited. No fairness: another one may always come first, and the end of its next write
+\* looks again.
+ReadMore(s) ==
+    /\ connected[s] /\ state[s] = "idle" /\ written[s] < Window /\ ToRead(rows[s], written[s])
+    /\ Has(s) >= Bound /\ Has(s) < Wide
+    /\ \E w \in want[s]..Wide :
+          /\ Beyond(s, w)
+          /\ taken' = [taken EXCEPT ![s] = w] /\ want' = [want EXCEPT ![s] = w]
+    /\ state' = [state EXCEPT ![s] = "asked"] /\ rank' = Append(rank, s)
+    /\ overtaken' = (overtaken \/ line # <<>>) /\ unserved' = FALSE
+    /\ TimesBeginAgain
+    /\ UNCHANGED <<replyVars, rows, published, written, after, line, page, again, old, sessionVars,
+                   look, empty>>
 
 \* The store answers with the rows that the bound allows, and with what the next one
 \* counts. It does not know which of them the owner has already.
@@ -445,7 +495,9 @@ Write(s) ==
                         @ /\ (noted[s] > 1 \/ Mutation = "a-time-stays-for-the-next-content")]
           /\ took' = [took EXCEPT ![s] = noted[s] > 1]
           /\ sends' = [sends EXCEPT ![s] = IF noted[s] > 1 THEN @ ELSE "no"]
-          /\ Settle(s, rows'[s], written'[s], TRUE)
+          /\ IF /\ Mutation = "a-bound-that-moved-wakes-nobody" /\ state[s] = "idle"
+                /\ Has(s) < Wide
+             THEN UNCHANGED lineVars ELSE Settle(s, rows'[s], written'[s], TRUE)
     /\ StillUnserved
     /\ UNCHANGED <<stopped, replyVars, taken, old, connected, left, overtaken>>
     /\ IF Mutation = "written-content-wakes-nobody" THEN UNCHANGED look ELSE LookAgain
@@ -556,7 +608,7 @@ Begin(s) ==
 
 \* A client takes some of a message. No fairness: it may never do it.
 Take(s) ==
-    /\ noted[s] > 0 /\ ~took[s] /\ ~stopped[s] /\ took' = [took EXCEPT ![s] = TRUE]
+    /\ ~InTime /\ noted[s] > 0 /\ ~took[s] /\ ~stopped[s] /\ took' = [took EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<noted, over, stopped, sends, unserved, rows, published, written, after,
                    lineVars, readVars, sessionVars, replyVars, look, overtaken, empty>>
 
@@ -578,9 +630,10 @@ Resume(s) ==
     /\ UNCHANGED <<noted, over, took, sends, unserved, rows, published, written, after, lineVars,
                    readVars, sessionVars, replyVars, look, overtaken, empty>>
 
-\* The time of a client is over. This may come at any moment after the beginning.
+\* The time of a client is over. This may come at any moment after the beginning; with InTime,
+\* once the client has taken a whole message.
 Over(s) ==
-    /\ noted[s] > 0 /\ ~over[s] /\ over' = [over EXCEPT ![s] = TRUE]
+    /\ noted[s] > 0 /\ ~over[s] /\ (InTime => took[s]) /\ over' = [over EXCEPT ![s] = TRUE]
     /\ UNCHANGED <<noted, took, stopped, sends, unserved, rows, published, written, after,
                    lineVars, readVars, sessionVars, replyVars, look, overtaken, empty>>
 
@@ -699,7 +752,8 @@ Next ==
     \/ \E s \in Sessions, k \in Kinds : Publish(s, k)
     \/ \E s \in Sessions, w \in Weights : Claim(s, w) \/ ClaimWithoutRoom(s, w)
     \/ TakeRoom \/ Wait \/ Unserved
-    \/ \E s \in Sessions : \/ Read(s) \/ Apply(s) \/ Write(s) \/ Acknowledge(s) \/ GiveUp(s)
+    \/ \E s \in Sessions : \/ ReadMore(s) \/ Read(s) \/ Apply(s) \/ Write(s)
+                           \/ Acknowledge(s) \/ GiveUp(s)
                            \/ Ask(s) \/ Refuse(s) \/ Answer(s)
                            \/ Receive(s) \/ Report(s)
                            \/ Leave(s) \/ Close(s) \/ Drop(s) \/ Return(s)
@@ -754,12 +808,14 @@ InOrderOfArrival == ~overtaken
 \* After an empty page the next one is not.
 OneEmptyPage == \A s \in Sessions : empty[s] <= 1
 
-\* However slow, a client keeps less than one bound and one read.
+\* However slow, a client keeps less than one bound and one read, or is within the threshold
+\* with all the others.
 Largest == CHOOSE x \in {k[2] : k \in Kinds} \cup {Bound} : \A k \in Kinds : k[2] <= x /\ Bound <= x
 OneClientKeepsLittle ==
     \A s \in Sessions :
         LET S == InARow(rows[s], written[s])
-        IN Weight(s, S) + taken[s] < Bound + Largest
+        IN \/ Weight(s, S) + taken[s] < Bound + Largest
+           \/ Wide > Bound /\ Weight(s, S) + taken[s] <= Threshold
 
 \* Room is taken only for a read under way.
 RoomIsForARead == \A s \in Sessions : taken[s] # 0 => state[s] \in {"asked", "answered"}
@@ -786,6 +842,10 @@ NothingHoldsTheLine ==
 
 \* Whoever may be closed had something to take, has it still, and had its time for it.
 NobodyIsClosedBeforeItsTime == \A s \in Sessions : Late(s) => noted[s] > 0
+
+\* If every client takes a whole message in the time that it has, none is closed.
+WhoTakesInTimeIsNotClosed ==
+    InTime => ~\E s \in Sessions : Lacks /\ NothingToGiveUp /\ Late(s)
 
 \* A client that took or sent something, or was left unread, is closed only if each of those
 \* that have something to take is in one of these two cases, and nobody reads.
@@ -862,6 +922,16 @@ NoCloseForALongMessageWitness ==
 \* A client that the broker left unread, and that took nothing, is closed in the end.
 NoCloseOfOneLeftUnreadWitness ==
     ~\E s \in Sessions : sends[s] = "unread" /\ ~took[s] /\ Late(s) /\ Lacks
+
+\* A client that has its first bound to take is read for.
+NoReadBeyondTheBoundWitness ==
+    ~\E s \in Sessions : state[s] = "asked" /\ Has(s) >= Bound
+
+\* The first in the line has no room, and one client has two first bounds to take.
+NoWaitBesideAWiderClientWitness ==
+    ~\E s \in Sessions : /\ Lacks /\ NothingToGiveUp /\ taken[s] = 0
+                         /\ Has(s) = 2 * Bound
+                         /\ Cardinality(InARow(rows[s], written[s])) = 2
 
 \* A message at QoS 0 is written though the window is full.
 NoQos0WithAFullWindowWitness ==

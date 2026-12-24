@@ -32,10 +32,12 @@ of its tests.
    message finds no place for its answer: that is not the room of the messages.
    It keeps its turn. In the line, it would hold a content that the first one
    lacks, and have no turn to send it.
-8. **No read starts for a client that has one bound to take**, and no claim made
-   inline brings its content. What counts is what is loaded for it, not written,
-   and follows without a gap, with a place in its window or not. One longer
-   message still leaves, alone.
+8. **A client that has its first bound to take is not read for**, and no claim
+   made inline brings its content, unless nobody waits and all that is loaded or
+   may come stays within half of the part. It then gets up to its second bound.
+   It never waits in the line for it: the end of its next write looks again.
+   What counts is what is loaded for it, not written, and follows without a gap,
+   with a place in its window or not. One longer message still leaves, alone.
 9. **When there is nothing to give up, each client that has something to take
    has two seconds for it**, from the moment it is seen to have it. What it had
    then is counted. A client that has taken nothing after its two seconds, not
@@ -196,6 +198,41 @@ as many contents as its window has places, all from live messages
 must go for the same reason: the next connection reads again what was written
 and not acknowledged, and would add it to what was left.
 
+**The second bound.** The first one is 64 KiB in the code, the second 1 MiB.
+With the first one alone a quick client gets one long message at a time, and
+waits for the owner between two. What it gets more must make nobody wait, or
+clients that take what they are given would be closed for it. Beside half of the
+part any message has room (rule 5). So it is enough that no read beyond the
+first bound takes the part past its half: if the first in the line has no room,
+first bounds have been read since, and their clients free them in their time.
+Two simpler rules close a client that took a whole message in each of its times
+(`WhoTakesInTimeIsNotClosed`):
+
+- **what is free in the whole part** (`mut-beyond-the-half`);
+- **half of what the others leave** (`comparison-beyond-half-of-the-rest`), so
+  that something is always left for the next one: one client then takes more
+  than half of the part, or several do together.
+
+So does the right rule if it says only whether the client is read for, and not
+how much the read may bring (`mut-a-read-is-not-cut-to-the-half`).
+
+They all fail in the same way, with a part of 5:
+
+1. a client gets a message of 1 and one of 3 together;
+2. another client waits for a message of 3: there is no room;
+3. the first one takes its message of 1 in its time. It still has 3, more than
+   half, and the message of the other one does not fit beside it;
+4. its time is over, and it is closed.
+
+How much is read beyond the first bound, and whether it is, is left open in the
+model. So the rule holds with any second bound, and with any share of the half.
+
+What a client may have changes when the others take room or give it back. The
+end of a write must look at what the client has now, and not at whether this
+write changes the answer (`mut-a-bound-that-moved-wakes-nobody`): if another one
+gave its room back just before, the client had not enough already, and has not
+enough after. Nobody would look at it again.
+
 **A client that sends.** Many clients read nothing before their own send
 returns. Such a client takes nothing while a long message of its own is on its
 way, or while the broker leaves its socket unread, having no place for what
@@ -294,7 +331,8 @@ had filled refused every read, with all its contents to be read.
 | `TheSilentKeepLittle` | What waits for acknowledgements keeps no more than the threshold. |
 | `InOrderOfArrival` | Nobody takes room before one that has waited longer and waits still. |
 | `OneEmptyPage` | After an empty page the next one is not. |
-| `OneClientKeepsLittle` | However slow, a client keeps less than one bound and one read. |
+| `OneClientKeepsLittle` | However slow, a client keeps less than its first bound and one read, or stays within half of the part with all the others. |
+| `WhoTakesInTimeIsNotClosed` | If every client takes a whole message in the time that it has, none is closed. It is checked with `InTime`, which says so of the clients. |
 | `NothingIsHeldInVain` | While the first in the line waits, nobody holds a content that it cannot send. |
 | `RoomIsForARead` | Room is taken only for a read under way. |
 | `OnlyWhoCanSendWaits` | Who waits is connected and has a place in its window. |
@@ -334,11 +372,12 @@ its defect in the code.
 | - | - | - | - |
 | `Publish` | a stored message makes its session wait | `Connections::mark_dirty_from` | none |
 | `Claim`, `ClaimWithoutRoom` | 3 | an inline claim committed with its admission (`Owner::plan_inline_claim`) | `a_claim_of_a_shard_does_not_wait_for_room`, `no_message_is_claimed_while_a_read_waits` (`mut-claim-passes-the-line`, `mut-new-content-while-a-read-waits`); `a_client_that_holds_enough_is_given_no_claimed_content` (`mut-a-claim-forgets-the-bound`); `what_waits_for_the_window_counts_for_a_client` (`mut-the-bound-forgets-what-waits-for-the-window`) |
+| `ReadMore` | 8 | `Owner::plan_page_read` for a connection that holds its first bound: `State::holds_enough` lets it read (`State::takes_more`), as much as `State::read_bytes` says | `a_client_that_reads_gets_long_stored_messages_in_few_turns`; `what_a_client_holds_past_its_first_limit_leaves_half_of_the_room` (`mut-beyond-the-half`, `mut-a-read-is-not-cut-to-the-half`); `a_client_does_not_wait_with_the_others_past_its_first_limit` (`mut-beyond-the-bound-before-those-that-wait`) |
 | `TakeRoom` | 1, 3, 5 | `Owner::plan_page_read` | `a_read_takes_the_room_of_its_page_before_it_is_asked_for` (`mut-room-after-the-read`, `mut-the-longest-only-alone`, `mut-any-room-is-enough`); `a_client_that_holds_enough_is_read_for_once_it_wrote` (`mut-no-bound-for-a-client`); `a_client_is_read_for_whatever_waits_behind_the_message_it_lacks` (`mut-the-bound-counts-what-cannot-be-sent`); `a_store_as_full_as_its_limit_is_delivered` (`released-rows-of-the-table`) |
 | `Wait` | 3, 6 | `ReadLine::wait`: the first in the line stays refused until the next event | `a_long_message_leaves_before_the_short_ones_that_come_after_it` |
 | `Read` | 1, 2 | `Effect::LoadWork`, whose page stops at its bound in bytes | `a_message_longer_than_a_page_is_read_alone` (`mut-same-bound-again`) |
 | `Apply` | 1, 2, 3 | `Owner::plan_work_page` | `a_message_longer_than_a_page_keeps_its_place` (`mut-empty-page-goes-behind`); `two_empty_pages_leave_their_sessions_in_order` (`mut-empty-page-goes-first`); `a_page_that_comes_lets_the_next_session_read` (`mut-page-wakes-nobody`); `nothing_that_cannot_be_sent_stays_while_a_read_waits` (`mut-a-page-keeps-what-cannot-be-sent`) |
-| `Write` | 4, 7 | the transport has taken the last byte of the PUBLISH: `Deliveries::mark_written`, or `Deliveries::written_through` for one without a report of its own | `a_written_message_gives_its_content_back` (`mut-content-leaves-at-the-acknowledgement`); `a_read_without_room_waits_for_the_write_that_gives_it_back` (`mut-written-content-wakes-nobody`) |
+| `Write` | 4, 7 | the transport has taken the last byte of the PUBLISH: `Deliveries::mark_written`, or `Deliveries::written_through` for one without a report of its own | `a_written_message_gives_its_content_back` (`mut-content-leaves-at-the-acknowledgement`); `a_read_without_room_waits_for_the_write_that_gives_it_back` (`mut-written-content-wakes-nobody`); `a_client_is_read_for_when_another_one_has_moved_its_limit` (`mut-a-bound-that-moved-wakes-nobody`) |
 | `Acknowledge` | 7 | PUBACK, or the end of a QoS 2 exchange | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-full-window-stays-in-line`); `an_acknowledgement_that_opens_the_window_names_its_session` (`mut-opened-window-asks-nothing`) |
 | `GiveUp` | 6 | `Owner::evict_unsendable_payloads`, then `Owner::give_back_unsendable` while the line waits | `a_silent_client_gives_its_room_and_reads_nothing_until_it_acknowledges` (`mut-waiting-content-stays`); `a_page_takes_the_content_that_waits_behind_a_message_without_it` (`mut-content-behind-a-gap-stays`); `a_stored_qos0_message_behind_a_full_window_gives_its_content_back`, `a_message_finds_room_again_whatever_waits_behind_it` (`released-qos0`) |
 | `Begin` | 9 | `RoomNote::see` notes what the transport has got for a connection that holds some room of the stored messages, at the first look that sees something to write (`Noted`) | `the_time_of_each_begins_when_it_has_something_to_write` (`mut-only-the-first-look-sees-them`); `one_that_has_written_all_it_had_has_its_time_again` (`mut-a-time-stays-for-the-next-content`); `one_that_stops_is_silent_in_its_next_time`; `those_that_advance_are_closed_when_nothing_else_does_it` (`mut-a-time-starts-again-while-nobody-reads`) |
@@ -375,6 +414,15 @@ In the code before, `RoomNote::close` ended the connection itself:
 - A read also takes a number of rows, which has its own limit.
 - One content shared by several sessions is counted once for each of them.
 - How many sessions read at once has no bound here but the room.
+- That a client gets more than its first bound when it may. The model lets the
+  broker do without, so it says nothing of the speed.
+- The second bound of one client, 1 MiB. The model has every read that stays
+  within the half, so it has those of any second bound, or of a smaller share.
+- In the configurations with one bound, a session that goes back to the line
+  asks for its first bound again. The code asks for what its last page left out
+  (`Connections::page_bytes`): it has one empty page less.
+- With `InTime` each client takes one message in its time, which is its first
+  bound there. A client slower than that may be closed, as with one bound.
 - Expiry, removals and the frontier of a replay are in `message-expiry`,
   `scan-frontier` and `inline-lease`.
 - The window of a client is the same on each of its connections.
