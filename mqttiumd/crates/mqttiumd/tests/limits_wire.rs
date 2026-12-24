@@ -1242,8 +1242,9 @@ fn with_a_backlog(
         "mqttiumd_transit_messages_limit {}M\nmax_inflight_messages 4\n",
         3 * shards.max(1)
     );
-    let count = shards.to_string();
+    let (count, connections) = (shards.to_string(), CONNECTIONS.to_string());
     let mut extra = vec!["--storage-mode", "durable"];
+    extra.extend(["--max-connections", &connections]);
     if shards > 0 {
         extra.extend(["--delivery-shards", &count]);
     }
