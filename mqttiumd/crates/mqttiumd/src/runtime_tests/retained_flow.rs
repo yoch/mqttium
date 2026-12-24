@@ -87,7 +87,7 @@ fn a_flow_of_retained_messages_holds_another_client_for_one_commit() {
                 let (other, mut answered) = client(runtime, b"other", 8);
                 settle(runtime);
                 quiet(runtime);
-                runtime.limits.in_flight = MOST_READS;
+                runtime.set_in_flight_limit(MOST_READS);
                 let most = retained_in_flight(MOST_READS, store);
                 runtime.owner.set_retained_in_flight(most, 1 << 20);
                 gate.close();
