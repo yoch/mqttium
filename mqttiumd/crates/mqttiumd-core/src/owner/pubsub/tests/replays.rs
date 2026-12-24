@@ -527,6 +527,35 @@ fn live_qos0_waits_for_the_copies() {
     assert!(dropped.is_empty());
 }
 
+/// A session comes back in the middle of a replay, and is owed no read: the
+/// last one stopped at the replay and left nothing behind. Its live messages
+/// wait all the same for the copies to come.
+#[test]
+fn live_qos0_waits_for_the_copies_after_a_return() {
+    let mut owner = claimable(world());
+    let settings = Input::ConnectionSettings {
+        connection: PUBLISHER,
+        receive_maximum: 8,
+        maximum_packet_size: 65_536,
+    };
+    assert!(apply(&mut owner, settings).is_empty());
+    message_clock(&mut owner, 10);
+    change(&mut owner, subscribe(&[(b"a", 0)]), Some(5));
+    let asked = asks(&mut owner, Some(5)).expect("a page");
+    let connection = CONNECTION;
+    assert!(!owner.pubsub.connections.discovery_unfinished(connection));
+    apply(&mut owner, Input::ConnectionClosed { connection });
+    resume(&mut owner, ConnectionGeneration::new(12));
+    let effects = apply(&mut owner, live(1));
+    assert_eq!(sent_and_dropped(&mut owner, effects), (vec![], vec![]));
+    assert!(!owner.has_ready_work(TARGET), "the lane opens");
+    asked.answered(&mut owner, served(0, true));
+    let (read, _) = scan(&mut owner);
+    page(&mut owner, read, &[], None);
+    let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    assert_eq!(sent_and_dropped(&mut owner, effects), (vec![1], vec![]));
+}
+
 /// The store may have committed the SUBSCRIBE of a replay before the owner
 /// learns it. A read that stops at the frontier of this replay has not passed
 /// a row stored at QoS 0 behind it: the live messages wait for the next read.

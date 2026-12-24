@@ -1351,6 +1351,29 @@ fn a_message_beside_a_return_is_stored_or_sent_and_never_both() {
     }
 }
 
+/// With delivery shards, which do not know the list, the coordinator asks them
+/// for no claim for a session that may still get a copy.
+#[test]
+fn a_shard_is_asked_for_no_claim_for_who_may_still_get_a_copy() {
+    let mut flow = Flow::with_shards();
+    flow.world.owner.enable_inline_claims();
+    flow.detach(11);
+    close_wide(&mut flow.world, 11);
+    let _ = flow.world.drain();
+    flow.zero(b"kept");
+    assert!(flow.offer(connect(13, b"p1-b"), None));
+    assert!(flow.offer(product_settings(13, 8), None));
+    flow.attach(2, 13);
+    let live = |flow: &mut Flow| {
+        assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, b"live"));
+        claimed(flow.lane.back().expect("a command").1.recipe.get())
+    };
+    assert_eq!(live(&mut flow), [SessionId::new(3)]);
+    flow.commit();
+    flow.commit();
+    assert_eq!(live(&mut flow), [2, 3].map(SessionId::new));
+}
+
 /// A topic without a subscriber yet, and the SUBSCRIBE of session 3 to it.
 const ASKED: &[u8] = b"p1/asked";
 
@@ -2171,6 +2194,33 @@ fn a_second_issue_leaves_out_who_may_not_get_it_any_more() {
         assert_eq!(flow.value(), Some(&b"left"[..]), "{between:?}");
         assert_eq!((flow.in_flight(), flow.dropped), (0, 0), "{between:?}");
     }
+}
+
+/// The lane of a client that a second issue leaves out opens as it is issued:
+/// nothing owes it a copy any more, and the message may wait long for its
+/// answer.
+#[test]
+fn a_second_issue_opens_the_lane_of_who_it_leaves_out() {
+    let mut flow = Flow::new();
+    asks(&mut flow, 0);
+    flow.commit();
+    close_wide(&mut flow.world, 12);
+    let _ = flow.world.drain();
+    let left = flow.zero(b"left");
+    flow.lane.clear();
+    flow.fire(left);
+    assert!(flow.offer(connect(13, b"p1-c"), None));
+    assert!(flow.offer(product_settings(13, 8), None));
+    assert!(flow.offer(unsubscribe(13, 9, TOPIC), None));
+    flow.commit();
+    assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"live"));
+    flow.read();
+    let had = |flow: &Flow| flow.frames.iter().filter(|frame| frame.0 == 13).count();
+    assert_eq!(had(&flow), 0, "behind the copy it may get");
+    flow.fire(left);
+    assert_eq!(flow.lane.len(), 1);
+    flow.read();
+    assert_eq!(had(&flow), 1);
 }
 
 /// A client that subscribes in the flow of two publishers, goes and comes back,
