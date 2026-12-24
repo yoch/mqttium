@@ -1,0 +1,273 @@
+{
+  "acceptance": 2,
+  "module": "MReadAgain.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "The core gives back the content of messages that it cannot send now, and reads them again while others end. The page of a read and the answer of an end come by two roads, in any order. The place that the core has for a message claimed with its admission is too low, and the copies of one SUBSCRIBE share a revision. Two rules are compared. That of the code: the read begins with the whole revision of the row before, and its page is void for every message that ends meanwhile. A simpler one: the read keeps the identities of the messages that end meanwhile, and its page leaves them out. No message is sent twice, none is skipped, and each one ends. With a start at the place in memory, a message that has ended is sent again. Not modelled: several clients, another connection, expiry, QoS 2, retained replays in several pages.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/page_behind_an_end.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EachOneGoes": [
+      "MReadAgain-reach-an-end-before-the-page.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MReadAgain-repaired-the-whole-revision.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-whole-revision-five.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-whole-revision-copies.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-whole-revision-page-of-one.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-whole-revision-goes-on.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "property": "EachOneGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-comparison-the-page-leaves-out.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "non_product": "A simpler rule, which the code does not have: it is here to compare the two."
+    },
+    {
+      "config": "MReadAgain-comparison-the-page-leaves-out-five.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "non_product": "A simpler rule, which the code does not have: it is here to compare the two."
+    },
+    {
+      "config": "MReadAgain-comparison-the-page-leaves-out-copies.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "non_product": "A simpler rule, which the code does not have: it is here to compare the two."
+    },
+    {
+      "config": "MReadAgain-comparison-the-page-leaves-out-page-of-one.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "non_product": "A simpler rule, which the code does not have: it is here to compare the two."
+    },
+    {
+      "config": "MReadAgain-comparison-the-page-leaves-out-goes-on.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "property": "EachOneGoes",
+      "non_product": "A simpler rule, which the code does not have: it is here to compare the two."
+    },
+    {
+      "config": "MReadAgain-comparison-the-page-leaves-out-beside-a-will.cfg",
+      "kind": "comparison",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh"
+      ],
+      "non_product": "A simpler rule, which the code does not have: it is here to compare the two."
+    },
+    {
+      "config": "MReadAgain-comparison-the-whole-revision-beside-a-will.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "SentOnce",
+      "non_product": "No store of the broker both lets a Will pass the others and answers in any order."
+    },
+    {
+      "config": "MReadAgain-comparison-the-page-leaves-nothing-out.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "SentOnce",
+      "non_product": "A defect of the simpler rule, which the code does not have."
+    },
+    {
+      "config": "MReadAgain-mut-the-place-in-memory.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+          "test": "a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/page_behind_an_end.rs",
+          "test": "an_end_that_passes_a_page_keeps_its_message_ended"
+        }
+      ],
+      "invariant": "SentOnce"
+    },
+    {
+      "config": "MReadAgain-mut-begins-after-the-revision.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+          "test": "a_read_of_messages_of_one_revision_leaves_none_out"
+        }
+      ],
+      "invariant": "NothingIsSkipped"
+    },
+    {
+      "config": "MReadAgain-mut-spares-the-same-revision.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+          "test": "a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+          "test": "a_qos2_message_that_ends_during_the_read_after_it_is_not_sent_again"
+        }
+      ],
+      "invariant": "SentOnce"
+    },
+    {
+      "config": "MReadAgain-mut-compares-no-identity.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
+          "test": "a_finish_spares_a_read_only_when_key_and_id_are_before_it"
+        }
+      ],
+      "invariant": "SentOnce"
+    },
+    {
+      "config": "MReadAgain-mut-a-void-page-is-not-asked-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+          "test": "a_client_that_never_pauses_gets_what_is_read_for_it"
+        }
+      ],
+      "invariant": "NothingIsSkipped"
+    },
+    {
+      "config": "MReadAgain-reach-an-end-before-the-page.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndBeforeThePageWitness"
+    },
+    {
+      "config": "MReadAgain-reach-a-shared-revision.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSharedRevisionWitness"
+    },
+    {
+      "config": "MReadAgain-reach-a-place-too-low.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPlaceTooLowWitness"
+    },
+    {
+      "config": "MReadAgain-reach-a-will-that-passed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillThatPassedWitness"
+    }
+  ]
+}

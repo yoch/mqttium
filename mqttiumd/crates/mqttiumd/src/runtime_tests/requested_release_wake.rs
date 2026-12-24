@@ -4,6 +4,28 @@
 //! and the PUBCOMP follows.
 use super::*;
 
+/// Fills the box of effects with the PINGRESPs of `filler`, stepped on the
+/// owner directly, until a step finds no room. How many there are.
+pub(super) fn fill_the_box(runtime: &mut Runtime<'_>, filler: ConnectionGeneration) -> usize {
+    let mut stepped = 0;
+    loop {
+        let outcome = runtime.owner.step(
+            Input::Packet {
+                connection: filler,
+                ingress_order: 1000 + stepped as u64,
+                packet: InboundPacket::Pingreq,
+            },
+            TurnGrant {
+                work_limit: WorkUnits::new(65536),
+            },
+        );
+        if !matches!(outcome, StepOutcome::Applied { .. }) {
+            return stepped;
+        }
+        stepped += 1;
+    }
+}
+
 #[test]
 fn a_pubrel_recorded_for_want_of_effect_slots_gets_its_pubcomp_once_room_returns() {
     with_runtime(128, |runtime, _| {
@@ -23,27 +45,7 @@ fn a_pubrel_recorded_for_want_of_effect_slots_gets_its_pubcomp_once_room_returns
                 .exchange(session, id)
                 .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel)
         });
-        // The box is filled by another session's PINGRESPs, stepped on the
-        // owner directly, until a step finds no room.
-        let mut order = 1000;
-        let mut stepped = 0;
-        loop {
-            let outcome = runtime.owner.step(
-                Input::Packet {
-                    connection: filler,
-                    ingress_order: order,
-                    packet: InboundPacket::Pingreq,
-                },
-                TurnGrant {
-                    work_limit: WorkUnits::new(65536),
-                },
-            );
-            order += 1;
-            if !matches!(outcome, StepOutcome::Applied { .. }) {
-                break;
-            }
-            stepped += 1;
-        }
+        let stepped = fill_the_box(runtime, filler);
         let filled = runtime.owner.outbox().len();
         runtime.packet(generation, 0x62, vec![0, 1]).unwrap();
         runtime.drain_inputs().unwrap();

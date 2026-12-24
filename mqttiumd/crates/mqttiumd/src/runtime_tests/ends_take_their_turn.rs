@@ -139,6 +139,8 @@ fn leaves_the_line(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) 
 fn put_aside_then(end: impl Fn(&mut World<'_, '_>) -> Option<TcpStream>) {
     with_held_stores(|mut world| {
         let publisher = world.publisher.0;
+        // Only what leaves the line ends its wait: its limit is far away.
+        limit(world.runtime, Duration::from_secs(3600));
         world.runtime.close(world.other.0, "test_close").unwrap();
         world.given();
         world.publishes(AT_LEAST_ONCE, b'a');
