@@ -1,0 +1,60 @@
+{
+  "module": "MQos0Room.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The room of the messages at QoS 1 or 2 that wait in the queues of MQos0Queue. One keeps its place until it leaves its queue, in a later step than that of its answer. One that finds no place is refused, and is tried again only when a step says that it gave something back. Every one is accepted in the end.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryMessageIsAccepted": [
+      "MQos0Room-reach-only-a-queue-can-help.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MQos0Room-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "RoomIsKept"
+      ]
+    },
+    {
+      "config": "MQos0Room-repaired-liveness.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "EveryMessageIsAccepted"
+    },
+    {
+      "config": "MQos0Room-mut-leave-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryMessageIsAccepted",
+      "allow_deadlock": "a liveness mutant: the message that nobody tries again ends in a state without a step",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_message_refused_for_the_room_of_one_that_waits_goes_after_it"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_message_waits_for_the_room_of_the_one_before_it"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Room-reach-only-a-queue-can-help.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitForAQueueWitness"
+    }
+  ]
+}
