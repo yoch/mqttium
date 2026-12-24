@@ -3844,6 +3844,176 @@ fn an_expiry_that_was_not_applied_goes_again_after_its_connection_closed() {
     assert_eq!(owner.pubsub.loaded_bytes(), 0);
 }
 
+/// The collection of receipts among `effects`.
+fn collected(
+    effects: &[(EffectId, Effect)],
+) -> Option<(EffectId, crate::contract::receipts::ReceiptCollection)> {
+    effects.iter().find_map(|(id, effect)| match effect {
+        Effect::CollectReceipts { collection } => Some((*id, *collection)),
+        _ => None,
+    })
+}
+
+/// A message claimed for a connection that closed before the store answered:
+/// it was never sent, and it has expired since.
+fn never_sent_and_expired() -> Owner {
+    use crate::contract::receipts::ReceiptCollectionReply;
+    let mut owner = world();
+    let asked = apply(&mut owner, Input::MaintainReceipts);
+    let (effect, collection) = collected(&asked).expect("the registration");
+    let reply = ReceiptCollectionReply::Applied {
+        closure: collection.closure,
+        removed: 0,
+        retained: 0,
+        more: false,
+    };
+    let registered = Input::ReceiptsCollected {
+        effect,
+        collection,
+        reply,
+    };
+    assert!(apply(&mut owner, registered).is_empty());
+    message_clock(&mut owner, 10);
+    queued(&mut owner, 0);
+    let row = owner.pubsub.deliveries.last_mut().unwrap();
+    row.expiry = Some(Box::new(message_expiry()));
+    let (effect, claim) =
+        message_command(apply(&mut owner, Input::WorkAvailable { session: TARGET }));
+    let closed = Input::ConnectionClosed {
+        connection: CONNECTION,
+    };
+    let _ = apply(&mut owner, closed);
+    assert!(known(&mut owner, effect, &claim).is_empty());
+    message_clock(&mut owner, 12);
+    owner
+}
+
+/// The removal of an expired message that the next wake asks the store for, if
+/// the maintenance asks for a wake.
+fn next_removal(owner: &mut Owner) -> Option<(EffectId, Command)> {
+    let asked = apply(owner, Input::MaintainReceipts);
+    let continuation = asked.iter().find_map(|(_, effect)| match effect {
+        Effect::Continue { continuation } => Some(*continuation),
+        _ => None,
+    })?;
+    let wake = Input::Continue {
+        continuation,
+        budget: WorkUnits::new(64),
+    };
+    Some(message_command(apply(owner, wake)))
+}
+
+/// The end of the session of the subscriber, asked of the store.
+fn session_end(owner: &mut Owner) -> (EffectId, Command) {
+    let guard = crate::contract::session::SessionGuard {
+        session: TARGET,
+        opened_by: None,
+    };
+    message_command(apply(owner, Input::RevokeSession { guard }))
+}
+
+fn outcome(effect: EffectId, command: &Command, outcome: StoreOutcome) -> Input {
+    Input::StoreResult {
+        effect,
+        operation: command.recipe.operation(),
+        reply: StoreReply::Outcome(outcome),
+    }
+}
+
+fn session_ended() -> StoreOutcome {
+    use crate::contract::session::{SessionCancellations, SessionChange};
+    StoreOutcome::Committed(CommitFacts::SessionLifecycle(SessionChange::Closed {
+        session: TARGET,
+        route_revision: Revision::new(0),
+        cancelled: SessionCancellations::default(),
+    }))
+}
+
+/// The store may have ended the session and removed the message with it: it is
+/// asked for nothing more on that message, until its answer is known.
+#[test]
+fn an_expired_message_is_not_removed_while_its_session_ends() {
+    for ends in [true, false] {
+        let mut owner = never_sent_and_expired();
+        let (effect, end) = session_end(&mut owner);
+        assert!(next_removal(&mut owner).is_none(), "ends: {ends}");
+        let unknown = outcome(effect, &end, StoreOutcome::PendingOrUnknown);
+        let _ = apply(&mut owner, unknown);
+        assert!(next_removal(&mut owner).is_none(), "ends: {ends}");
+        if ends {
+            let _ = apply(&mut owner, outcome(effect, &end, session_ended()));
+            assert!(next_removal(&mut owner).is_none());
+            assert!(owner.pubsub.deliveries.is_empty());
+        } else {
+            let refused = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+            let _ = apply(&mut owner, outcome(effect, &end, refused));
+            let (effect, removal) = next_removal(&mut owner).expect("removed after all");
+            let _ = known(&mut owner, effect, &removal);
+            assert!(owner.pubsub.deliveries.is_empty());
+        }
+    }
+}
+
+/// The session that ends holds back neither the expired message of another one,
+/// nor the collection of the receipts.
+#[test]
+fn a_session_that_ends_does_not_hold_back_the_maintenance_of_the_others() {
+    let mut owner = never_sent_and_expired();
+    let other = SessionId::new(2);
+    let first = owner.pubsub.deliveries.row(0);
+    let claim = first.claim;
+    let mut row = Delivery::metadata(
+        WorkCursor::unordered(delivery(1)),
+        other,
+        Revision::new(1),
+        Qos::AtLeastOnce,
+        claim,
+    );
+    row.expiry = Some(Box::new(message_expiry()));
+    row.phase = Phase::ExpireRetry;
+    row.certain_never_started = true;
+    owner.pubsub.deliveries.push(row).unwrap();
+    let _ = session_end(&mut owner);
+    let (_, removal) = next_removal(&mut owner).expect("that of the other session");
+    let Recipe::ExpireDelivery(removed) = removal.recipe.get() else {
+        panic!("another command: {removal:?}");
+    };
+    assert_eq!(removed.finish.target, other);
+    owner.receipts.test_request_sweep();
+    let maintained = apply(&mut owner, Input::MaintainReceipts);
+    assert!(collected(&maintained).is_some(), "{maintained:?}");
+}
+
+/// The end of a session may reach the store before a removal asked for
+/// earlier, and its answer the owner after that of the removal.
+#[test]
+fn a_removal_overtaken_by_the_end_of_its_session_is_no_fault() {
+    let gone = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
+    for ends in [true, false] {
+        let mut owner = never_sent_and_expired();
+        let (removal_effect, removal) = next_removal(&mut owner).expect("a removal");
+        let (effect, end) = session_end(&mut owner);
+        let _ = apply(&mut owner, outcome(removal_effect, &removal, gone));
+        if ends {
+            let _ = apply(&mut owner, outcome(effect, &end, session_ended()));
+            assert!(next_removal(&mut owner).is_none());
+            assert!(owner.pubsub.deliveries.is_empty());
+        } else {
+            let refused = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+            let _ = apply(&mut owner, outcome(effect, &end, refused));
+            assert!(next_removal(&mut owner).is_some(), "forgotten");
+        }
+    }
+    // While its session stays, the store has no reason to refuse it.
+    let mut owner = never_sent_and_expired();
+    let (effect, removal) = next_removal(&mut owner).expect("a removal");
+    let result = owner.step_checked(outcome(effect, &removal, gone), TURN);
+    assert!(
+        !matches!(result, StepOutcome::Applied { .. }),
+        "a contradiction of the store passed over: {result:?}"
+    );
+}
+
 #[test]
 fn message_expiry_complete_write_is_not_certainly_unsent() {
     let mut owner = world();

@@ -1467,10 +1467,6 @@ impl State {
         self.deliveries.evict_expired(now, evicted);
     }
 
-    pub(super) fn has_control_work(&self, now: Option<MessageTime>) -> bool {
-        self.deliveries.has_control_work(now)
-    }
-
     pub(super) fn close_work(&self) -> u64 {
         if self.connections.is_empty() {
             0
@@ -1654,6 +1650,7 @@ impl Owner {
         let sd = self.pubsub.deliveries.session(session);
         if self.receipts.control_available()
             && !self.pubsub.deliveries.control_candidates().is_empty()
+            && !self.session_is_changing(session)
             && sd.is_some_and(|sd| {
                 sd.all.iter().any(|idx| {
                     self.pubsub
@@ -3509,26 +3506,36 @@ impl Owner {
         count
     }
 
+    /// The expired messages to remove now, which no connection ever sent. Those
+    /// of a session with an operation in flight wait for its answer: the store
+    /// may have ended the session, and removed them with it. At most
+    /// `MAX_CONCURRENT_SESSION_OPENS` (16) sessions have one.
+    fn removals_due(&self) -> impl Iterator<Item = (usize, &Delivery)> {
+        let deliveries = &self.pubsub.deliveries;
+        let candidates = deliveries.control_candidates().iter();
+        candidates
+            .map(|&slot| (slot, deliveries.row(slot)))
+            .filter(|(_, d)| {
+                d.control_ready(self.message_now) && !self.session_is_changing(d.target)
+            })
+    }
+
+    /// Whether a wake would find a message to remove.
+    pub(super) fn has_control_work(&self) -> bool {
+        self.removals_due().next().is_some()
+    }
+
     pub(super) fn plan_pubsub_control_work(
         &self,
         session: Option<SessionId>,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
-        if !self.receipts.control_available()
-            || self.pubsub.deliveries.control_candidates().is_empty()
-        {
+        if !self.receipts.control_available() {
             return Ok(None);
         }
         let Some((slot, d)) = self
-            .pubsub
-            .deliveries
-            .control_candidates()
-            .iter()
-            .map(|&slot| (slot, self.pubsub.deliveries.row(slot)))
-            .filter(|(_, d)| {
-                session.is_none_or(|session| d.target == session)
-                    && d.control_ready(self.message_now)
-            })
+            .removals_due()
+            .filter(|(_, d)| session.is_none_or(|session| d.target == session))
             .min_by_key(|(_, d)| d.id)
         else {
             return Ok(None);
@@ -4514,7 +4521,12 @@ impl Owner {
                     })));
                 }
                 if matches!(d.phase, Phase::ExpirePending(_)) {
-                    if reason != RejectReason::Fenced {
+                    // The end of its session may have gone before it in the
+                    // store, and be read after it: the message goes with the
+                    // session, or is removed again if that did not end.
+                    let ended = reason == RejectReason::PreconditionFailed
+                        && self.session_is_changing(d.target);
+                    if reason != RejectReason::Fenced && !ended {
                         return Err(IMPOSSIBLE);
                     }
                     return Ok(Some(changed(Change::RetryDeferred {
