@@ -85,6 +85,24 @@ impl Broker {
         }
     }
 
+    /// What this broker lets the stored messages take, as its journal says at
+    /// the start: `name` is one of the shares of `stored_messages_limit`.
+    fn share(&self, name: &str) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = std::fs::read_to_string(self.dir.join("events.jsonl")).unwrap();
+            let record = events
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|event| event["kind"] == "stored_messages_limit");
+            if let Some(record) = record {
+                return record["details"][name].as_str().unwrap().parse().unwrap();
+            }
+            assert!(Instant::now() < deadline, "no stored_messages_limit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Cleanly stops the broker with SIGINT, keeping `dir` intact for restart.
     fn stop(mut self) -> PathBuf {
         let mut child = self.child.take().expect("a running broker");
@@ -1520,7 +1538,7 @@ fn a_qos0_message_the_store_has_no_room_for_leaves_no_older_value() {
     large.resize(large.len() + 600_000, b'b');
     for (storage, shards) in [("durable", "2"), ("durable", "0"), ("log", "0")] {
         for leaves in [false, true] {
-            // Four ninths of it are for the retained messages.
+            // The retained messages have less than 600,000 bytes of it.
             let broker = Broker::start_with(&[
                 "--storage-mode",
                 storage,
@@ -1565,7 +1583,7 @@ fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
             "--delivery-shards",
             shards,
             "--stored-messages-limit",
-            "1152K",
+            "1M",
         ]);
         let [mut reader, mut publisher, mut later] =
             [&b"reader"[..], b"publisher", b"later"].map(|id| connected(&broker, V5, id));
@@ -1577,10 +1595,11 @@ fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
         subscribe(&mut absent, V5, 1, b"r/#", 0x21, 1);
         absent.send(&packet(0xe0, &[]));
         assert_eq!(absent.read(), Read1::Closed);
-        // Its message takes what "a" leaves of the seven ninths, 917,504
-        // bytes, 1,024 bytes a message besides its topic and its payload, and
-        // the ClientID of its publisher for a retained one.
-        let rest = vec![b'x'; 917_504 - 2 * (1_024 + 3) - 1 - b"publisher".len()];
+        // Its message takes what "a" leaves of the messages' share, 1,024
+        // bytes a message besides its topic and its payload, and the ClientID
+        // of its publisher for a retained one.
+        let taken = 2 * (1_024 + 3) + 1 + b"publisher".len();
+        let rest = vec![b'x'; broker.share("message_bytes") - taken];
         publish(&mut publisher, V5, 2, b"r/f", 1, false, &rest);
         publisher.send(&packet(0x32, b"\0\x03r/f\0\x03\0"));
         let refused = publisher.read();
@@ -1627,13 +1646,14 @@ fn a_will_at_qos0_waits_for_the_room_to_be_retained() {
             "--delivery-shards",
             shards,
             "--stored-messages-limit",
-            "1152K",
+            "1M",
         ]);
         let [mut reader, mut publisher, mut later] =
             [&b"reader"[..], b"publisher", b"later"].map(|id| connected(&broker, V5, id));
         subscribe(&mut reader, V5, 1, b"r/t", 1, 1);
-        // Less than the four ninths of the limit, and more with the Will.
-        publish(&mut publisher, V5, 1, b"r/f", 1, true, &vec![b'x'; 500_000]);
+        // Less than the share of the retained messages, and more with the Will.
+        let most = vec![b'x'; broker.share("retained_bytes") - 20_000];
+        publish(&mut publisher, V5, 1, b"r/f", 1, true, &most);
         let mut will = vec![0];
         bytes_field(b"r/t", &mut will);
         bytes_field(&vec![b'w'; 30_000], &mut will);
