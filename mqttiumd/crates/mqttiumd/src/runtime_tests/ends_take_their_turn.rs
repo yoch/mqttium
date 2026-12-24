@@ -906,6 +906,60 @@ fn a_message_sent_after_a_failed_write_is_kept() {
     }
 }
 
+/// The broker closes the connection of a session that stays, at the notice of a
+/// shard, at a deadline or for a take-over, and finds a packet of the client
+/// that it had not read, which is refused. The refusal is written at once, and
+/// the close goes on at the next visit. What is published in between is kept.
+#[test]
+fn a_message_sent_once_an_unread_packet_was_refused_is_kept() {
+    for way in ["shard", "deadline", "take-over"] {
+        with_runtimes(|runtime, directory| {
+            println!("{way}");
+            let (publisher, _publishing) = client(runtime, b"publisher", 100);
+            let (generation, _reader) = stays(runtime, directory, false);
+            subscribe(runtime, generation, TOPIC, 0);
+            settle(runtime);
+            quiet(runtime);
+            // A SUBSCRIBE without a filter, read by nobody: it waits for room.
+            let unread = (0x82, vec![0, 1, 0].into(), runtime.clock.now());
+            let waiting = runtime.peers.get_mut(&generation).unwrap();
+            waiting.cold_mut().held_packet = Some(unread);
+            let mut next = None;
+            match way {
+                "shard" => runtime.shard_close(generation, "outgoing_packet_limit", None, false),
+                "deadline" => runtime.close_decided(generation, "wire_progress_deadline"),
+                _ => {
+                    let (after, socket) = peer(runtime);
+                    next = Some((after, socket));
+                    let connect = codec::Connect {
+                        keep_alive: 0,
+                        ..connect_packet(b"stays")
+                    };
+                    runtime.connect(after, connect)
+                }
+            }
+            .unwrap();
+            let cold = runtime.peers[&generation].cold.as_deref();
+            let facts = cold.and_then(|cold| cold.closing).expect("set-up: refused");
+            assert!(facts.observed_at.is_none(), "set-up: {}", facts.code);
+            publish(runtime, publisher, 0x32, TOPIC, b'a');
+            runtime.drain_inputs().unwrap();
+            until(runtime, |r| !r.peers.contains_key(&generation));
+            settle(runtime);
+            let mut back = if let Some((after, socket)) = next {
+                until(runtime, |r| {
+                    r.session_requests.is_empty() && r.owner.session_for_connection(after).is_some()
+                });
+                socket
+            } else {
+                client(runtime, b"stays", 8).1
+            };
+            publish(runtime, publisher, PLAIN, TOPIC, b'b');
+            assert_eq!(payloads(runtime, &mut back, 2, false), "ab");
+        });
+    }
+}
+
 /// A SUBSCRIBE with more retained messages than one page has, and maybe an
 /// UNSUBSCRIBE behind it: what is left to copy when the connection ends does not
 /// hold the end. The next connection gets the rest.

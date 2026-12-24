@@ -6880,6 +6880,9 @@ impl Runtime<'_> {
         let Some((packet, decision)) = self.decoded_prefix_decision(generation) else {
             return Ok(PrefixOutcome::Nothing);
         };
+        // Its reply may be written now and the close latched at the next visit:
+        // what is published in between is for the session.
+        self.no_longer_reads(generation);
         // Its ordinary reading, with its refusal while the output writes (a
         // half-close); its decision latched should that reading not decide.
         if self.read_deciding_packet(generation, packet, decision)? {
@@ -7276,7 +7279,6 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
     ) -> Result<(), Failure> {
-        self.no_longer_reads(generation);
         self.take_up_decoded_prefix(generation)?;
         if let Some(cold) = self
             .peers
