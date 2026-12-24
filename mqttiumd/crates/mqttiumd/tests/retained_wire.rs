@@ -1520,7 +1520,7 @@ fn a_qos0_message_the_store_has_no_room_for_leaves_no_older_value() {
     large.resize(large.len() + 600_000, b'b');
     for (storage, shards) in [("durable", "2"), ("durable", "0"), ("log", "0")] {
         for leaves in [false, true] {
-            // Half of it is for the retained messages.
+            // Four ninths of it are for the retained messages.
             let broker = Broker::start_with(&[
                 "--storage-mode",
                 storage,
@@ -1565,7 +1565,7 @@ fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
             "--delivery-shards",
             shards,
             "--stored-messages-limit",
-            "1M",
+            "1152K",
         ]);
         let [mut reader, mut publisher, mut later] =
             [&b"reader"[..], b"publisher", b"later"].map(|id| connected(&broker, V5, id));
@@ -1577,9 +1577,9 @@ fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
         subscribe(&mut absent, V5, 1, b"r/#", 0x21, 1);
         absent.send(&packet(0xe0, &[]));
         assert_eq!(absent.read(), Read1::Closed);
-        // Its message takes what "a" leaves of the seven eighths, 1,024
-        // bytes a message besides its topic and its payload, and the ClientID
-        // of its publisher for a retained one.
+        // Its message takes what "a" leaves of the seven ninths, 917,504
+        // bytes, 1,024 bytes a message besides its topic and its payload, and
+        // the ClientID of its publisher for a retained one.
         let rest = vec![b'x'; 917_504 - 2 * (1_024 + 3) - 1 - b"publisher".len()];
         publish(&mut publisher, V5, 2, b"r/f", 1, false, &rest);
         publisher.send(&packet(0x32, b"\0\x03r/f\0\x03\0"));
@@ -1627,12 +1627,12 @@ fn a_will_at_qos0_waits_for_the_room_to_be_retained() {
             "--delivery-shards",
             shards,
             "--stored-messages-limit",
-            "1M",
+            "1152K",
         ]);
         let [mut reader, mut publisher, mut later] =
             [&b"reader"[..], b"publisher", b"later"].map(|id| connected(&broker, V5, id));
         subscribe(&mut reader, V5, 1, b"r/t", 1, 1);
-        // Less than the half of the limit, and more with the Will.
+        // Less than the four ninths of the limit, and more with the Will.
         publish(&mut publisher, V5, 1, b"r/f", 1, true, &vec![b'x'; 500_000]);
         let mut will = vec![0];
         bytes_field(b"r/t", &mut will);

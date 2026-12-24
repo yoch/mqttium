@@ -67,6 +67,8 @@ impl Broker {
             .arg("--db")
             .arg(dir.join("store.sqlite"))
             .args(["--storage-mode", storage, "--delivery-shards", shards])
+            // A build with `test-hooks` serves 16 where nothing says how many.
+            .args(["--max-connections", "128"])
             .args(["--listen", "127.0.0.1:0", "--event-level", "audit"])
             .arg("--events")
             .arg(dir.join("events.jsonl"))
