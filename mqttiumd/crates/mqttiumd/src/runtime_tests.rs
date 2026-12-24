@@ -12615,6 +12615,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 mod accepting_room;
 #[path = "runtime_tests/admitted_open_deadline.rs"]
 mod admitted_open_deadline;
+#[path = "runtime_tests/answers_ahead_of_older_ones.rs"]
+mod answers_ahead_of_older_ones;
 #[path = "runtime_tests/boot_timer_stop.rs"]
 mod boot_timer_stop;
 #[path = "runtime_tests/business_room.rs"]

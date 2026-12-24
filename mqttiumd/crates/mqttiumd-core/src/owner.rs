@@ -4646,8 +4646,7 @@ impl Owner {
         }
         let fenced = self.receipts.enabled
             && self.receipts.control_available()
-            && (!self.release_retry_slots.is_empty()
-                || self.pubsub.has_control_work(self.message_now));
+            && (!self.release_retry_slots.is_empty() || self.has_control_work());
         if !fenced && self.release_requested_slots.is_empty() {
             return Ok(None);
         }
