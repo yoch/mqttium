@@ -6941,7 +6941,7 @@ mod tests {
     fn a_store_of_the_schema_before_is_refused_with_both_numbers() {
         let policy = mqttiumd_store_sqlite::StoragePolicy {
             fingerprint: [1; 32],
-            owners: BTreeMap::new(),
+            owners: BTreeMap::from([(b"sensor".to_vec(), "alice".to_owned())]),
         };
         for (version, policy) in [(18_u32, None), (19, Some(&policy))] {
             let path = std::env::temp_dir().join(format!(
