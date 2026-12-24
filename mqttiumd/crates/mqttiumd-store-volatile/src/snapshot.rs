@@ -1,5 +1,5 @@
 //! File-backed handle pairing `VolatileStore` with `SqliteStore`'s exclusive
-//! writer lease and atomic Schema-18 / Schema-19 snapshot writer.
+//! writer lease and atomic snapshot writer.
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ use mqttiumd_store_sqlite::{
 use crate::VolatileStore;
 
 /// Owns a `VolatileStore` alongside an optional exclusive `<path>.writer-lock`
-/// lease for periodic or shutdown atomic Schema-18 / Schema-19 snapshots.
+/// lease for periodic or shutdown atomic snapshots.
 ///
 /// Pure in-memory handles created via [`VolatileHandle::in_memory`] never
 /// open, load, lock, or modify any database file on disk.
@@ -108,7 +108,7 @@ impl VolatileHandle {
     }
 
     /// Atomically snapshots the current in-memory state to `self.path` as a
-    /// valid Schema-18 (or Schema-19 when secured) SQLite database.
+    /// valid SQLite database.
     pub fn save_snapshot(&mut self) -> Result<(), OpenError> {
         let (Some(path), Some(lease)) = (&self.path, &self.lease) else {
             return Err(OpenError::Read(ReadError::Unavailable));

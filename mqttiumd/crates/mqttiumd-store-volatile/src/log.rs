@@ -1,6 +1,6 @@
 //! Log-first durable store (`LogStore`): CRC-32C-framed append-only decision
 //! journal (`.mlog`) paired with an indexed in-memory [`VolatileStore`] and
-//! atomic Schema-18 / Schema-19 SQLite checkpoints.
+//! atomic SQLite checkpoints.
 //!
 //! # Architecture
 //! Every durable mutation in `mqttiumd` is already a deterministic, canonical
@@ -16,8 +16,8 @@
 //!    only after `sync_data()` succeeds. On any write/sync failure (or
 //!    `Durability::Failing`), `.mlog` is truncated back to its prior offset
 //!    and RAM remains untouched.
-//! 4. Periodically compacts `.mlog` into an atomic Schema-18 / Schema-19 SQLite
-//!    checkpoint at `<path>`, rotating `<path>.mlog` with `base_revision = R`
+//! 4. Periodically compacts `.mlog` into an atomic SQLite checkpoint at
+//!    `<path>`, rotating `<path>.mlog` with `base_revision = R`
 //!    and `fsync`ing the parent directory.
 //!
 //! Recovery loads the SQLite checkpoint `<path>` (preserving all schema and
@@ -292,7 +292,7 @@ pub const DEFAULT_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
 const WAL_MAGIC: &[u8; 4] = b"MQLG";
 /// The only version that is read or written. A log of another one is refused
 /// (`OpenError::UnsupportedLogFormat`) before anything is changed.
-const WAL_VERSION: u16 = 3;
+pub const WAL_VERSION: u16 = 3;
 /// The header of a log:
 /// `[b"MQLG"][version: u16 BE][flags: u16 BE][incarnation: u64 BE][base_revision: u64 BE]
 /// [footer_key: [u8; 16]][header_crc: u32 BE]`,
@@ -1934,7 +1934,7 @@ impl LogStore {
         &self.store
     }
 
-    /// Checkpoints the full state into the Schema-18 / Schema-19 SQLite
+    /// Checkpoints the full state into the SQLite
     /// database at `<path>` and leaves `<path>.mlog` an empty log rooted at
     /// its revision: completes a rotation in progress, then rotates again if
     /// anything was committed since its base.

@@ -893,10 +893,11 @@ impl Failure {
             names: Vec::new(),
         }
     }
-    /// The store was made by another version, in the format named.
-    fn other_format(format: String) -> Self {
+    /// The store was made by another version, in the format named; this build
+    /// `reads` another one.
+    fn other_format(format: String, reads: String) -> Self {
         Self {
-            names: vec![("format", format)],
+            names: vec![("format", format), ("reads", reads)],
             ..Self::plain("store_format_unsupported")
         }
     }
@@ -6196,8 +6197,18 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
             mqttiumd_store_sqlite::SCHEMA_VERSION | mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION,
         ) => Failure::plain("security_policy_mismatch"),
         OpenError::OverLimit(over) => Failure::over_limit(&over),
-        OpenError::SchemaVersion(version) => Failure::other_format(format!("schema {version}")),
-        OpenError::UnsupportedLogFormat(version) => Failure::other_format(format!("log {version}")),
+        OpenError::SchemaVersion(version) => Failure::other_format(
+            format!("schema {version}"),
+            format!(
+                "schema {} or {}",
+                mqttiumd_store_sqlite::SCHEMA_VERSION,
+                mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION
+            ),
+        ),
+        OpenError::UnsupportedLogFormat(version) => Failure::other_format(
+            format!("log {version}"),
+            format!("log {}", mqttiumd_store_volatile::log::WAL_VERSION),
+        ),
         error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }
@@ -6921,6 +6932,44 @@ mod tests {
         );
         assert_eq!(refused(14), "store_format_unsupported");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Numbers 18 and 19, with pinned certificates, had other columns: a store
+    /// of either is refused by its number beside those this build reads, and
+    /// left as it was.
+    #[test]
+    fn a_store_of_the_schema_before_is_refused_with_both_numbers() {
+        let policy = mqttiumd_store_sqlite::StoragePolicy {
+            fingerprint: [1; 32],
+            owners: BTreeMap::new(),
+        };
+        for (version, policy) in [(18_u32, None), (19, Some(&policy))] {
+            let path = std::env::temp_dir().join(format!(
+                "mqttiumd-schema-before-{}-{}.sqlite",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match policy {
+                Some(policy) => initialize_secured(&path, policy).unwrap(),
+                None => drop(create_store(&path, limits(STORED_BYTES), None).unwrap()),
+            }
+            // `PRAGMA user_version`: four bytes at 60 in the header of the file.
+            let mut file = std::fs::read(&path).unwrap();
+            file[60..64].copy_from_slice(&version.to_be_bytes());
+            std::fs::write(&path, &file).unwrap();
+            let refused = SqliteStore::open_under(&path, limits(STORED_BYTES), policy)
+                .map_err(database_open_error)
+                .err()
+                .expect("another schema");
+            assert_eq!(refused.code, "store_format_unsupported");
+            let names = [
+                ("format", format!("schema {version}")),
+                ("reads", "schema 20 or 21".to_owned()),
+            ];
+            assert_eq!(refused.names, names);
+            assert_eq!(std::fs::read(&path).unwrap(), file, "schema {version}");
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

@@ -419,8 +419,8 @@ fn a_durable_store_larger_than_the_memory_starts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A store of another format is refused by the name of its format, in every
-/// mode, and left as it was.
+/// A store of another format is refused by the name of its format, beside
+/// those this build reads, in every mode, and left as it was.
 #[test]
 fn a_store_of_another_format_is_refused_by_its_name() {
     let dir = temp_dir("format");
@@ -428,7 +428,7 @@ fn a_store_of_another_format_is_refused_by_its_name() {
     Broker::start(&limited(&db, "durable", "4M")).stop();
     // `PRAGMA user_version`: four bytes at 60 in the header of the file.
     let mut file = std::fs::read(&db).unwrap();
-    file[60..64].copy_from_slice(&14_u32.to_be_bytes());
+    file[60..64].copy_from_slice(&18_u32.to_be_bytes());
     std::fs::write(&db, &file).unwrap();
     for mode in ["durable", "log", "volatile"] {
         let args = limited(&db, mode, "4M");
@@ -436,7 +436,11 @@ fn a_store_of_another_format_is_refused_by_its_name() {
         assert_eq!(code, 2, "{mode}: {stderr}");
         assert_eq!(
             details(&db, "startup_or_runtime_refused"),
-            serde_json::json!({ "code": "store_format_unsupported", "format": "schema 14" }),
+            serde_json::json!({
+                "code": "store_format_unsupported",
+                "format": "schema 18",
+                "reads": "schema 20 or 21",
+            }),
             "{mode}"
         );
         assert_eq!(std::fs::read(&db).unwrap(), file, "{mode}");

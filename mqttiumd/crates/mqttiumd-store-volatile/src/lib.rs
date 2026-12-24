@@ -1,5 +1,5 @@
 //! High-throughput indexed in-memory store (`VolatileStore`, ADR 0052) with
-//! optional periodic atomic Schema-18 / Schema-19 SQLite snapshots.
+//! optional periodic atomic SQLite snapshots.
 //!
 //! Preserves 100% of the `DurableStore` contract (including exact guards,
 //! accounting, receipt retirement, retained replay, message expiry, and Will
