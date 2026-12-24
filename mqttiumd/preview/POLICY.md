@@ -76,7 +76,7 @@ Output is one JSON document. Operational causes include `wrong_schema`,
 `non_monotone_policy_change`, `invalid_durable_state`, `capacity_exceeded`,
 `writer_alive`, `backup_failed` and `stale_plan`. `commit_unknown` and
 `readback_failed` require a fresh inspection before reporting success.
-The accepted format is secure schema 21, of any size: what the broker opens can
+The accepted format is secure schema 23, of any size: what the broker opens can
 change its policy.
 
 ## Restore

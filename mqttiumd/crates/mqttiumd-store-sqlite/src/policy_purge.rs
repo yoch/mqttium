@@ -23,12 +23,12 @@ use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, Qu
 macro_rules! page {
     ($where:literal, $limit:literal) => {
         concat!(
-            "SELECT o.publication,o.idx,o.target,s.id,s.owner,s.client_id,p.topic,y.length,\
+            "SELECT o.publication,o.idx,o.target,s.id,s.owner,s.client_id,p.topic,length(y.bytes),\
              c.publication IS NOT NULL,o.qos \
              FROM obligations o \
              LEFT JOIN sessions s ON s.id=o.target \
              LEFT JOIN publications p ON p.id=o.publication \
-             LEFT JOIN payloads y ON y.id=p.payload \
+             LEFT JOIN payloads y ON y.number=p.content AND y.id=p.payload \
              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx ",
             $where,
             " ORDER BY o.publication,o.idx LIMIT ",
@@ -113,7 +113,7 @@ pub(super) fn purge(
             if policy.can_read(owner.as_deref(), client, topic) {
                 continue;
             }
-            let payload_len = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
+            let payload_len = u64::try_from(row.get::<_, i64>(7)?).map_err(|_| Corrupt)?;
             ended.push(ExpiredDelivery {
                 delivery,
                 target,

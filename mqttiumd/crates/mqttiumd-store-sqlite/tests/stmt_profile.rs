@@ -834,11 +834,6 @@ fn retained_hot_paths_avoid_full_retained_scans_and_redundant_reads() {
                 .any(|sql| sql == "SELECT 1 FROM publications WHERE id = ?1"),
             "warm retained overwrite must rely on INSERT PK check instead of SELECT 1 FROM publications"
         );
-        assert!(
-            !map.keys()
-                .any(|sql| sql == "SELECT 1 FROM payloads WHERE id = ?1"),
-            "warm retained overwrite must rely on INSERT PK check instead of SELECT 1 FROM payloads"
-        );
     }
 
     // 2. Warm 0-target retained clear (existing and absent, 128 topics)

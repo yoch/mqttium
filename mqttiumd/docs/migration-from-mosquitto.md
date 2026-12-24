@@ -203,6 +203,7 @@ start.
 | `listener P (BIND): a CONNECT that carries a user name is refused on this listener: it has no password_file and another listener verifies names (an identity is never accepted where it cannot be verified)` | Anonymous access on a listener without a password file, while another listener has one |
 | `listener P (BIND): user names are not verified on this listener scope (no password_file): any client can claim any name, and the rights the access file gives that name` | No listener has a password file, and the access file gives names rights (a `user` section or a `%u` pattern) |
 | `PATH has world readable permissions (mode MODE); to fix this, chmod 0600 it` | A password file or an access file that others can read, or a file of the store that others can read and the broker cannot make 0600 (it is not its owner) |
+| `the temporary files of the store go to a directory of the system: REASON` | The directory of the store cannot be written, or its path is not UTF-8 |
 | `ACLFILE: ACL pattern 'PATTERN' does not contain '%c' or '%u'` | As Mosquitto |
 | `a Mosquitto database was found at PATH and is not read: nothing is imported from it` | `mosquitto.db` (or `persistence_file`) in `persistence_location`, or in the working directory with `persistence true` |
 | `persistent_client_expiration VALUE is read as Ns`; `max_keepalive VALUE is read as N` | A value Mosquitto reads other than it shows |

@@ -70,6 +70,8 @@ struct Twins {
     grouped: SqliteStore,
     alone: SqliteStore,
     ids: Ids,
+    /// How many counts the last group wrote.
+    counts: usize,
     _dir: Dir,
 }
 
@@ -82,6 +84,7 @@ impl Twins {
             grouped,
             alone,
             ids,
+            counts: 0,
             _dir: dir,
         }
     }
@@ -90,7 +93,9 @@ impl Twins {
     /// commands were committed.
     fn apply(&mut self, commands: &[Command]) -> Vec<bool> {
         let group: Vec<&Command> = commands.iter().collect();
+        contents::take_counts();
         let grouped = self.grouped.apply_group(&group).expect("small");
+        self.counts = contents::take_counts();
         let alone: Vec<_> = group.iter().map(|one| self.alone.apply(one)).collect();
         let answers = |applied: &[Applied]| applied.iter().map(Applied::reply).collect::<Vec<_>>();
         assert_eq!(answers(&grouped), answers(&alone));
@@ -155,15 +160,11 @@ fn the_references_of_a_message_are_written_once_for_each_commit() {
     let group: Vec<_> = claims.iter().collect();
     let applied = bench.world.store.apply_group(&group).expect("small");
     assert!(applied.iter().all(Applied::committed_now));
-    let run = Statements::of(&mut bench.world.store);
+    contents::take_counts();
     let group: Vec<_> = finishes.iter().collect();
     let applied = bench.world.store.apply_group(&group).expect("small");
     assert!(applied.iter().all(Applied::committed_now));
-    assert_eq!(
-        run.take("UPDATE payloads"),
-        1,
-        "the payload is written again"
-    );
+    assert_eq!(contents::take_counts(), 1);
     let state = bench.world.store.snapshot().expect("snapshot");
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
 }
@@ -333,11 +334,10 @@ fn an_acknowledgement_undone_alone_gives_back_the_place_it_took() {
             })
             .unzip();
         twins.all(&claims);
-        let run = Statements::of(&mut twins.grouped);
         let committed: Vec<bool> = (0..6).map(|end| end < free).collect();
         assert_eq!(twins.apply(&ends), committed);
         // One by each of the last two, and those kept at the commit.
-        assert_eq!(run.take("UPDATE payloads"), 2 + 4);
+        assert_eq!(twins.counts, 2 + 4);
     }
 }
 
