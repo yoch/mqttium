@@ -7,6 +7,8 @@ use crate::delivery_shard::ShardTest;
 use crate::session_time::testing::FakeClock;
 
 const HELD: SessionExpiry = SessionExpiry::After(600);
+/// The topic of the Wills of `will_connect`.
+const WILL: &[u8] = b"atelier/sensor/status";
 
 /// Opens the session `connect` asks for and returns its connection.
 fn opened(runtime: &mut Runtime<'_>, connect: codec::Connect) -> (ConnectionGeneration, TcpStream) {
@@ -296,6 +298,71 @@ fn a_stop_leaves_the_wills_to_the_next_start() {
             assert_eq!((store.sessions.len(), store.wills.len()), (3, 6));
         },
     );
+}
+
+/// A stop comes while the read of a Will is with the writer, beside the end
+/// of another session. What it finds is dropped: the Will stays owed, and
+/// the next start publishes it, once.
+#[test]
+fn a_stop_during_the_read_of_a_will_leaves_it_to_the_next_start() {
+    let directory = Directory::new();
+    let gate = Arc::new(TurnGate::default());
+    let watcher = || codec::Connect {
+        expiry: HELD,
+        ..connect_packet(b"watcher")
+    };
+    let store =
+        || mqttiumd_store_sqlite::SqliteStore::inspect(&directory.0.join("store.sqlite")).unwrap();
+    let run = |test: &mut dyn FnMut(&mut Runtime<'_>)| {
+        let writer = TestWriter::DurableGated(Arc::clone(&gate));
+        with_runtime_at(
+            &directory.0,
+            128,
+            128,
+            writer,
+            Hooks::default(),
+            |runtime, _| test(runtime),
+        );
+    };
+    run(&mut |runtime| {
+        let (generation, mut receiving) = opened(runtime, watcher());
+        let mut subscribe = vec![0, 1, 0, 0, WILL.len() as u8];
+        subscribe.extend_from_slice(WILL);
+        subscribe.push(1);
+        runtime.packet(generation, 0x82, subscribe).unwrap();
+        assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
+        let (dying, _lost) = open_with_will(runtime, "dying", SessionExpiry::OnDisconnect);
+        let leaving = codec::Connect {
+            expiry: SessionExpiry::OnDisconnect,
+            ..connect_packet(b"leaving")
+        };
+        let (leaving, _left) = opened(runtime, leaving);
+        gate.close();
+        runtime.close(dying, "test_lost").unwrap();
+        until(runtime, |r| r.lifecycle.is_empty());
+        gate.grant();
+        // The end is committed. The writer takes nothing more: neither the
+        // read that follows nor the end of the other session.
+        until(runtime, |r| r.owner.will_status().reading);
+        runtime.close(leaving, "test_lost").unwrap();
+        until(runtime, |r| {
+            r.lifecycle.is_empty() && r.owner.lifecycle_dispatch().is_some()
+        });
+        assert!(runtime.owner.will_status().reading);
+        gate.free();
+        assert_eq!(code(runtime.shutdown_within(PATIENCE)), Ok(()));
+        let left = store();
+        assert_eq!((left.wills.len(), left.publications.len()), (1, 0));
+    });
+    run(&mut |runtime| {
+        let (_, mut receiving) = opened(runtime, watcher());
+        let (first, body) = served_frame(runtime, &mut receiving);
+        assert_eq!(first >> 4, 3, "the Will");
+        assert_eq!(&body[2..2 + WILL.len()], WILL);
+        until(runtime, |r| !r.owner.will_discovery_owed());
+        let left = store();
+        assert_eq!((left.wills.len(), left.publications.len()), (0, 1));
+    });
 }
 
 /// A Will no store took before the stop is tried again ten seconds later:

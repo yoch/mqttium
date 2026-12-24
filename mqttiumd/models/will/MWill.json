@@ -61,6 +61,11 @@
       "invariant": "AcceptedWillNotLost"
     },
     {
+      "config": "MWill-mut-return-drops-due.cfg",
+      "expect": "violation",
+      "invariant": "AcceptedWillNotLost"
+    },
+    {
       "config": "MWill-mut-readmit-lost-result.cfg",
       "expect": "violation",
       "invariant": "AtMostOneAdmission"

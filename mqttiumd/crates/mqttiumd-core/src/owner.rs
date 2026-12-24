@@ -1575,10 +1575,6 @@ pub struct Owner {
     /// The drain barrier (ADR 0069): a route admission waits for the
     /// lifecycle to empty, so nothing joins a live lifecycle.
     lifecycle_barrier: bool,
-    /// A CONNECT waits for its own Will, still stored (ADR 0069): an owed
-    /// read of the Will inventory that could start goes before any
-    /// operation joins an idle lifecycle.
-    will_read_first: bool,
     lifecycle_enabled: bool,
     inline_claim_enabled: bool,
     delegated_deliveries: bool,
@@ -1886,7 +1882,6 @@ impl Owner {
             lifecycle: alloc::vec::Vec::new(),
             fenced_ends: alloc::vec::Vec::new(),
             lifecycle_barrier: false,
-            will_read_first: false,
             lifecycle_enabled: false,
             inline_claim_enabled: false,
             delegated_deliveries: false,
@@ -1980,7 +1975,31 @@ impl Owner {
             Some(report)
         });
         let pending_route_admissions = self.has_pending_route_admissions();
+        // A Will in the box goes before the lifecycle operations, on the same
+        // lane: its command names the routes, which one that ends a session
+        // may move. Those that went before it are done (`plan_will_page`).
+        let will = if (self.will_status().reading || self.will_status().admission_pending)
+            && !pending_route_admissions
+        {
+            let flight = self.will_dispatch();
+            if !self.outbox.has_will_control()
+                && (flight.is_none() || self.will_flight_dispatched == flight)
+            {
+                None
+            } else {
+                let report = self.outbox.dispatch_will_controls(sink, flight);
+                if report.blocked.is_none() {
+                    self.will_flight_dispatched = flight;
+                }
+                Some(report)
+            }
+        } else {
+            None
+        };
         let lifecycle = if self.lifecycle_enabled
+            && will
+                .as_ref()
+                .is_none_or(|control| control.blocked.is_none())
             && !(pending_route_admissions && self.lifecycle_mutates_routes())
         {
             if !self.outbox.has_session_control()
@@ -2008,35 +2027,10 @@ impl Owner {
         } else {
             None
         };
-        let will = if (self.will_status().reading || self.will_status().admission_pending)
-            && !pending_route_admissions
-        {
-            if lifecycle
-                .as_ref()
-                .is_none_or(|control| control.blocked.is_none())
-            {
-                let flight = self.will_dispatch();
-                if !self.outbox.has_will_control()
-                    && (flight.is_none() || self.will_flight_dispatched == flight)
-                {
-                    None
-                } else {
-                    let report = self.outbox.dispatch_will_controls(sink, flight);
-                    if report.blocked.is_none() {
-                        self.will_flight_dispatched = flight;
-                    }
-                    Some(report)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let blocked = lifecycle
+        let blocked = will
             .as_ref()
             .and_then(|control| control.blocked)
-            .or_else(|| will.as_ref().and_then(|control| control.blocked));
+            .or_else(|| lifecycle.as_ref().and_then(|control| control.blocked));
         let mut report = if blocked.is_some() {
             DispatchReport {
                 accepted: 0,

@@ -139,14 +139,16 @@ impl Runtime<'_> {
             | DeadlineSource::Tick
             | DeadlineSource::PageRoom => None,
             DeadlineSource::Maintenance => self.last_maintenance_flush.checked_add(IDLE_TICK),
-            DeadlineSource::WillDiscovery if self.will_read_prompt() => Some(self.last_will_scan),
+            DeadlineSource::WillDiscovery if self.owner.will_read_at_once() => {
+                Some(self.last_will_scan)
+            }
             DeadlineSource::WillDiscovery => {
                 self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
             }
             DeadlineSource::WillBarrier => self
                 .will_connects
                 .values()
-                .map(|pending| pending.retry_at)
+                .filter_map(|pending| pending.retry_at)
                 .min(),
             DeadlineSource::DirectSnapshot => self
                 .writer
@@ -209,9 +211,7 @@ impl Runtime<'_> {
         {
             return None;
         }
-        // A CONNECT waiting for its Will has the read asked for at once
-        // after a lifecycle answer (`discover_work_at`).
-        if self.will_read_prompt() {
+        if self.owner.will_read_at_once() {
             return Some(self.last_will_scan);
         }
         self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
@@ -428,7 +428,7 @@ impl Runtime<'_> {
         {
             owed.push((
                 DeadlineSource::WillDiscovery,
-                if self.will_read_prompt() {
+                if self.owner.will_read_at_once() {
                     self.last_will_scan
                 } else {
                     self.last_will_scan + Duration::from_millis(100)
@@ -440,9 +440,9 @@ impl Runtime<'_> {
         // nothing blocks, of which one the writer's lane refused waits for
         // a place.
         for (connection, pending) in &self.will_connects {
-            if pending.awaiting {
+            let Some(retry_at) = pending.retry_at.filter(|_| !pending.awaiting) else {
                 continue;
-            }
+            };
             let client = pending.connect.client_id.as_slice();
             let open_incumbent = self
                 .live_incumbent(client, *connection)
@@ -450,12 +450,12 @@ impl Runtime<'_> {
             let owed_now = match open_incumbent {
                 Some(not_closing) => not_closing,
                 None => {
-                    !(self.will_barrier_blocked && pending.retry_at <= now)
+                    !(self.will_barrier_blocked && retry_at <= now)
                         && self.takeover_blocked_by(client, *connection).is_none()
                 }
             };
             if owed_now {
-                owed.push((DeadlineSource::WillBarrier, pending.retry_at));
+                owed.push((DeadlineSource::WillBarrier, retry_at));
             }
         }
         // The direct store's snapshot: `DirectWriter::maybe_periodic_snapshot`.

@@ -124,7 +124,7 @@ fn a_refused_will_barrier_waits_quietly_and_goes_on_the_space_signal() {
             runtime
                 .will_connects
                 .values()
-                .all(|pending| pending.retry_at < now),
+                .all(|pending| pending.retry_at.is_none_or(|at| at < now)),
             "a barrier's retry instant is not past"
         );
         let mut passes = 0;

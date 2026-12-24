@@ -593,6 +593,15 @@ impl Owner {
             .find(|f| f.in_flight.operation == operation)
             .map(|flight| &flight.command.action)
     }
+    /// The client of the session that the lifecycle command `operation` opens
+    /// or ends.
+    #[must_use]
+    pub fn lifecycle_client_of(&self, operation: OperationId) -> Option<&SharedBytes> {
+        self.lifecycle
+            .iter()
+            .find(|f| f.in_flight.operation == operation)
+            .map(|flight| &flight.client_id)
+    }
     #[must_use]
     pub fn lifecycle_operation_is_live(&self, operation: OperationId) -> bool {
         self.lifecycle
@@ -619,22 +628,12 @@ impl Owner {
     }
     /// Raises or lowers the drain barrier of the lifecycle, before a step
     /// (ADR 0069): the adapter raises it while a PUBLISH, SUBSCRIBE or
-    /// UNSUBSCRIBE it deferred may wait for the lifecycle to empty, and
-    /// while a CONNECT waits for its own Will, still stored. Raised,
-    /// nothing joins a live lifecycle: it drains, and the packet is
-    /// admitted before a new operation, as with one operation at a time.
+    /// UNSUBSCRIBE, or the page of a Will, it deferred may wait for the
+    /// lifecycle to empty. Raised, nothing joins a live lifecycle: it
+    /// drains, and what waits is admitted before a new operation, as with
+    /// one operation at a time.
     pub fn set_lifecycle_barrier(&mut self, raised: bool) {
         self.lifecycle_barrier = raised;
-    }
-    /// Whether a CONNECT waits for its own Will, still stored, before a
-    /// step (ADR 0069). While it does, an owed read of the Will inventory
-    /// that could start (`will_discovery_startable`) goes first: no
-    /// operation joins the idle lifecycle until the read has started, so
-    /// that the next operation offered cannot take the lifecycle the drain
-    /// emptied before the read is asked for. The read needs nothing the
-    /// lifecycle holds: once it runs, operations join again.
-    pub fn set_will_read_first(&mut self, wanted: bool) {
-        self.will_read_first = wanted;
     }
     /// Whether an operation may leave a fenced end: an end, or an open
     /// whose close follow-up joins the live flights without a new
@@ -667,10 +666,11 @@ impl Owner {
     /// Whether an operation of `client_id`, on `session` and `connection`
     /// (`None` for a transportless expiry, whose placeholder generation is
     /// no connection), may join the live lifecycle flights (ADR 0069): any
-    /// operation joins an idle lifecycle, unless a CONNECT waits for its
-    /// Will and the owed read of the Will inventory could start
-    /// (`set_will_read_first`); otherwise neither it nor a live
-    /// flight is exclusive, a place is left, no live flight shares its
+    /// operation joins an idle lifecycle, unless the drain barrier is
+    /// raised and a Will is being published, for which a subscription
+    /// change waits: it would find the operation in flight once the Will is
+    /// published, and the next Will before it. Otherwise neither it nor a
+    /// live flight is exclusive, a place is left, no live flight shares its
     /// client, session or connection, and a fresh open fits the sessions
     /// held plus the fresh opens in flight, an uncommitted expiry or close
     /// freeing nothing. While the drain barrier is raised, nothing joins a
@@ -679,7 +679,7 @@ impl Owner {
     /// [`LIFECYCLE_OPEN_RESERVE`] kept for opens.
     fn lifecycle_joins(&self, joining: Joining<'_>) -> bool {
         if self.lifecycle.is_empty() {
-            return !(self.will_read_first && self.will_discovery_startable());
+            return !(self.lifecycle_barrier && self.will_holds_changes());
         }
         if joining.exclusive
             || self.lifecycle.len() >= MAX_CONCURRENT_SESSION_OPENS
@@ -687,8 +687,8 @@ impl Owner {
         {
             return false;
         }
-        // The drain barrier: a route admission, or a CONNECT waiting for
-        // its own Will, waits for the lifecycle to empty.
+        // The drain barrier: a route admission, or a Will, waits for the
+        // lifecycle to empty.
         if self.lifecycle_barrier {
             return false;
         }
@@ -2148,19 +2148,20 @@ impl Owner {
                 // An end that publishes the Will, a close, or the session an
                 // open retires may leave a Will Pending: the inventory owes
                 // a read.
-                if matches!(
+                let due = matches!(
                     flight.command.action,
                     SessionAction::EndWill { publish: true, .. }
-                ) || matches!(
-                    change,
-                    SessionChange::Closed { .. }
-                        | SessionChange::Opened {
-                            retired: Some(_),
-                            ..
-                        }
-                ) {
-                    self.wills.rescan = true;
-                }
+                );
+                self.wills.due |= due;
+                self.wills.rescan |= due
+                    || matches!(
+                        change,
+                        SessionChange::Closed { .. }
+                            | SessionChange::Opened {
+                                retired: Some(_),
+                                ..
+                            }
+                    );
                 match change {
                     SessionChange::Opened {
                         session,

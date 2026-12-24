@@ -117,8 +117,6 @@ struct St {
     /// Sessions with a fenced end.
     fenced: u8,
     route: bool,
-    will_waits: bool,
-    will_startable: bool,
     persist: bool,
     control: bool,
     fresh_room: u8,
@@ -151,8 +149,6 @@ enum Ev {
     DropI(u8),
     DropB(u8),
     Route,
-    WillWaits,
-    WillStartable,
     Persist,
     Control,
     FreshRoom,
@@ -196,7 +192,7 @@ struct Violation {
 }
 
 impl St {
-    fn empty(ext: [bool; 5], fresh_room: u8) -> Self {
+    fn empty(ext: [bool; 3], fresh_room: u8) -> Self {
         St {
             i: [Op::default(); Q],
             ni: 0,
@@ -206,10 +202,8 @@ impl St {
             nl: 0,
             fenced: 0,
             route: ext[0],
-            will_waits: ext[1],
-            will_startable: ext[2],
-            persist: ext[3],
-            control: ext[4],
+            persist: ext[1],
+            control: ext[2],
             fresh_room,
             in_writer: false,
             retry: false,
@@ -238,8 +232,6 @@ impl St {
     fn ext(&self) -> External {
         External {
             route_deferred: self.route,
-            will_connect_waits: self.will_waits,
-            will_read_startable: self.will_startable,
             route_retry_ready: self.retry,
             persist_room: self.persist,
             room: P,
@@ -429,8 +421,6 @@ impl St {
         put(self.fenced, 3);
         for b in [
             self.route,
-            self.will_waits,
-            self.will_startable,
             self.persist,
             self.control,
             self.in_writer,
@@ -454,7 +444,7 @@ impl St {
             v
         };
         const KINDS: [Kind; 7] = LIVE_KINDS;
-        let mut s = St::empty([false; 5], 0);
+        let mut s = St::empty([false; 3], 0);
         s.group = take(3);
         s.fresh_room = take(2);
         s.cut = take(2);
@@ -466,8 +456,6 @@ impl St {
         s.in_writer = take(1) != 0;
         s.control = take(1) != 0;
         s.persist = take(1) != 0;
-        s.will_startable = take(1) != 0;
-        s.will_waits = take(1) != 0;
         s.route = take(1) != 0;
         s.fenced = take(3);
         for f in s.live.iter_mut().rev() {
@@ -516,15 +504,13 @@ impl std::fmt::Display for St {
             .join(" ");
         write!(
             f,
-            "I=[{}] B=[{}] live=[{}] fenced={:03b} route={} will_waits={} will_startable={} \
+            "I=[{}] B=[{}] live=[{}] fenced={:03b} route={} \
              persist={} control={} fresh_room={} in_writer={} retry={} bg_next={} cohort_bg={} draining={} group={}",
             ops(self.iq()),
             ops(self.bq()),
             live,
             self.fenced,
             self.route,
-            self.will_waits,
-            self.will_startable,
             self.persist,
             self.control,
             self.fresh_room,
@@ -568,14 +554,9 @@ fn owner_admits(st: &St, e: &Entry<u8, u8, u8>, limits: Limits, live_empty: bool
         return false;
     }
     if n == 0 {
-        return !(st.will_waits && st.will_startable);
+        return true;
     }
-    if e.exclusive
-        || n >= limits.places
-        || flights().any(|f| f.exclusive)
-        || st.route
-        || st.will_waits
-    {
+    if e.exclusive || n >= limits.places || flights().any(|f| f.exclusive) || st.route {
         return false;
     }
     if !e.opens && flights().filter(|f| !f.opens).count() >= limits.places - limits.open_reserve {
@@ -1055,8 +1036,6 @@ fn events(st: &St, cfg: &Cfg) -> Vec<Ev> {
     }
     v.extend([
         Ev::Route,
-        Ev::WillWaits,
-        Ev::WillStartable,
         Ev::Persist,
         Ev::Control,
         Ev::FreshRoom,
@@ -1126,8 +1105,6 @@ fn apply_v(mut st: St, ev: Ev, variant: Variant) -> St {
             st.remove(Class::Background, usize::from(k));
         }
         Ev::Route => st.route = !st.route,
-        Ev::WillWaits => st.will_waits = !st.will_waits,
-        Ev::WillStartable => st.will_startable = !st.will_startable,
         Ev::Persist => st.persist = !st.persist,
         Ev::Control => st.control = !st.control,
         Ev::FreshRoom => st.fresh_room = (st.fresh_room + 1) % 3,
@@ -1272,10 +1249,10 @@ fn seeds(bound: Bound, limits: Limits, mut each: impl FnMut(St)) {
                     if !ext_all && fenced != 0 {
                         continue;
                     }
-                    for ext in 0..32u8 {
-                        let bits = [0, 1, 2, 3, 4].map(|b| ext & (1 << b) != 0);
+                    for ext in 0..8u8 {
+                        let bits = [0, 1, 2].map(|b| ext & (1 << b) != 0);
                         // Without every condition: none raised, room.
-                        if !ext_all && bits != [false, false, false, true, true] {
+                        if !ext_all && bits != [false, true, true] {
                             continue;
                         }
                         for fresh_room in 0..3 {
@@ -1960,7 +1937,7 @@ fn assert_lasso(st: St, cycle: [Ev; 4], class: Class) {
 #[test]
 fn f1_a_close_waits_behind_the_whole_expiry_wave() {
     let c = lasso_cfg();
-    let mut st = St::empty([false, false, false, true, true], 1);
+    let mut st = St::empty([false, true, true], 1);
     st.push(Class::Background, Kind::Expire, 0);
     st.push(Class::Background, Kind::Expire, 1);
     st.push(Class::Interactive, Kind::End, 2);
@@ -1993,7 +1970,7 @@ fn f1_a_close_waits_behind_the_whole_expiry_wave() {
 #[test]
 fn f2_a_stream_of_closes_starves_an_expiry() {
     let c = lasso_cfg();
-    let mut st = St::empty([false, false, false, true, true], 1);
+    let mut st = St::empty([false, true, true], 1);
     st.push(Class::Interactive, Kind::End, 0);
     st.push(Class::Interactive, Kind::End, 1);
     st.push(Class::Background, Kind::Expire, 2);
@@ -2026,7 +2003,7 @@ fn decide(variant: Variant, st: &St) -> Decision {
 }
 
 fn background_cohort(interactive: Kind) -> St {
-    let mut st = St::empty([false, false, false, true, true], 1);
+    let mut st = St::empty([false, true, true], 1);
     st.live[0] = Fl {
         kind: Kind::Expire,
         client: 0,
@@ -2062,7 +2039,7 @@ fn f3_the_writer_line_holds_only_for_an_operation_needing_empty() {
 /// a place kept for opens, waits.
 #[test]
 fn f4_an_interactive_end_at_full_end_places_keeps_an_open_out() {
-    let mut st = St::empty([false, false, false, true, true], 1);
+    let mut st = St::empty([false, true, true], 1);
     st.live[0] = Fl {
         kind: Kind::Expire,
         client: 0,
@@ -2101,7 +2078,7 @@ fn f4_an_interactive_end_at_full_end_places_keeps_an_open_out() {
 #[test]
 fn f5_a_reissued_end_inherits_a_stale_cohort_class() {
     let c = cfg(Variant::Specified, 0);
-    let mut st = St::empty([false, false, false, true, true], 1);
+    let mut st = St::empty([false, true, true], 1);
     st.push(Class::Interactive, Kind::OpenExclusive, 2);
     st.push(Class::Background, Kind::Expire, 1);
     st.turn.bg_next = true;
@@ -2127,14 +2104,14 @@ fn f5_a_reissued_end_inherits_a_stale_cohort_class() {
 #[test]
 fn f6_a_causal_predecessor_is_passed() {
     // The unsettled end is in no class: the open is admitted.
-    let mut st = St::empty([false, false, false, true, true], 1);
+    let mut st = St::empty([false, true, true], 1);
     st.push(Class::Interactive, Kind::OpenResume, 0);
     assert_eq!(
         decide(Variant::Specified, &st),
         Decision::Admit(Class::Interactive, 0)
     );
     // The close of client 2 is passed by its own fresh open.
-    let mut st = St::empty([false, false, false, true, true], 1);
+    let mut st = St::empty([false, true, true], 1);
     st.live[0] = Fl {
         kind: Kind::Expire,
         client: 0,
@@ -2203,8 +2180,6 @@ fn f7_a_scan_reads_the_whole_class() {
     };
     let ext = External {
         route_deferred: false,
-        will_connect_waits: false,
-        will_read_startable: false,
         route_retry_ready: false,
         persist_room: true,
         room: 16,
@@ -2237,7 +2212,7 @@ fn f7_a_scan_reads_the_whole_class() {
 /// waits for it to be empty: the runtime must retry the packet first.
 #[test]
 fn f8_an_idle_lifecycle_admits_with_a_route_packet_deferred() {
-    let mut st = St::empty([true, false, false, true, true], 1);
+    let mut st = St::empty([true, true, true], 1);
     st.push(Class::Background, Kind::Expire, 0);
     assert_eq!(
         decide(Variant::Specified, &st),

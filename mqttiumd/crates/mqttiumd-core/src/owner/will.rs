@@ -38,6 +38,7 @@ struct LiveWill {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Flight {
     will: OperationId,
+    client_id: SharedBytes,
     publication: PublicationId,
     next: Option<OperationId>,
     in_flight: InFlight,
@@ -59,7 +60,14 @@ pub(super) struct Flight {
 }
 #[derive(Debug)]
 pub(super) struct State {
+    /// Where the pass under way goes on: a pass reads the inventory from
+    /// its start, one Will at a time.
     after: Option<OperationId>,
+    /// The first operation of the Wills newer than the pass, none if there
+    /// can be none. The pass ends there and the next one is owed: clients
+    /// that come and go would otherwise keep it going without end, and a
+    /// Will behind it, pending since, would never be read.
+    newer: Option<OperationId>,
     read: Option<Read>,
     flight: Option<Flight>,
     deferred: Option<(OperationId, WillDeferredReason)>,
@@ -68,6 +76,10 @@ pub(super) struct State {
     /// deadline), cleared when such a read begins. With no cursor either,
     /// nothing is read: an idle owner reads no inventory.
     pub(super) rescan: bool,
+    /// A Will became Pending since the last read from the inventory's
+    /// start, or one that waits for a receipt finds one: the read owed is
+    /// not for nothing (`Owner::will_read_at_once`).
+    pub(super) due: bool,
     /// The one deadline at which the deferred Wills are read again: after
     /// a fence (record 0071) or a decided refusal, one resolution delay
     /// later, never at once.
@@ -94,10 +106,12 @@ impl State {
     pub(super) const fn new() -> Self {
         Self {
             after: None,
+            newer: None,
             read: None,
             flight: None,
             deferred: None,
             rescan: true,
+            due: false,
             retry: None,
             fanout: false,
             receipts: false,
@@ -107,6 +121,11 @@ impl State {
     }
     fn owed(&self) -> bool {
         self.rescan || self.after.is_some()
+    }
+    /// The pass goes on after `next`, or ends there.
+    fn go_on(&mut self, next: Option<OperationId>) {
+        self.after = next.filter(|&next| self.newer.is_none_or(|newer| next < newer));
+        self.rescan |= self.after != next;
     }
     pub(super) fn has_flight(&self) -> bool {
         self.flight.is_some()
@@ -188,6 +207,15 @@ impl Owner {
                     .any(|&(target, revision)| target == session && self.survives(target, revision))
         })
     }
+
+    /// The client of the Will that `operation` publishes.
+    #[must_use]
+    pub fn will_client_of(&self, operation: OperationId) -> Option<&SharedBytes> {
+        let flight = self.wills.flight.as_ref();
+        flight
+            .filter(|flight| flight.in_flight.operation == operation)
+            .map(|flight| &flight.client_id)
+    }
     /// The read of the Will inventory whose page the owner awaits.
     #[must_use]
     pub fn will_read(&self) -> Option<EffectId> {
@@ -201,16 +229,23 @@ impl Owner {
     }
     /// Whether a read of the Will inventory is owed and the owner would
     /// start it now (`plan_will_discover`): no read and no admission of a
-    /// Will in flight, no session lifecycle operation and no subscription
-    /// change pending. A request for one meanwhile changes nothing.
+    /// Will in flight, and no subscription change pending. The session
+    /// lifecycle operations neither hold it nor wait for it. A request for
+    /// one meanwhile changes nothing.
     #[must_use]
     pub fn will_discovery_startable(&self) -> bool {
         !self.wills.gated
             && self.wills.owed()
             && self.wills.read.is_none()
             && self.wills.flight.is_none()
-            && self.lifecycle.is_empty()
             && !self.pubsub.control_pending()
+    }
+    /// Whether nothing is gained by waiting before the read owed: a Will
+    /// came due since the last pass over them began, or the pass under way
+    /// goes on. Otherwise it may find only Wills already put off.
+    #[must_use]
+    pub fn will_read_at_once(&self) -> bool {
+        self.wills.due || self.wills.after.is_some()
     }
     /// Holds (`true`) or releases the planning of Will publications while
     /// a policy reload is under way: a Will is judged under the policy in
@@ -221,6 +256,13 @@ impl Owner {
     /// next start, loses none.
     pub fn set_will_gated(&mut self, gated: bool) {
         self.wills.gated = gated;
+    }
+    /// Whether a subscription change waits for a Will: one planned and not
+    /// decided. The command of a Will names the routes, and the two reach
+    /// the store by two lanes: the store would refuse a Will that a change
+    /// went ahead of, and it would wait for its retry deadline.
+    pub(super) fn will_holds_changes(&self) -> bool {
+        self.wills.flight.is_some()
     }
     /// Whether a retained Will on `topic` is in flight.
     pub(super) fn retained_will_on(&self, topic: &SharedBytes) -> bool {
@@ -285,6 +327,7 @@ impl Owner {
     pub(super) fn will_receipts_released(&mut self) {
         if self.wills.receipts {
             self.wills.rescan = true;
+            self.wills.due |= self.receipts.will_available();
         }
     }
     /// A stored delivery ended, or a retained value was cleared or
@@ -303,13 +346,7 @@ impl Owner {
         self.wills.stored
     }
     pub(super) fn plan_will_discover(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
-        if self.wills.gated
-            || self.wills.read.is_some()
-            || self.wills.flight.is_some()
-            || !self.wills.owed()
-            || !self.lifecycle.is_empty()
-            || self.pubsub.control_pending()
-        {
+        if !self.will_discovery_startable() {
             return Ok(super::Change::Nothing);
         }
         // The page's room is admitted before the read exists (`ReplyRoom`).
@@ -372,6 +409,14 @@ impl Owner {
                 again: true,
                 retry: None,
             }));
+        }
+        // Its command names its receivers and the revision of the routes: it
+        // waits for the subscription change and the lifecycle operations in
+        // flight that may move them. The changes that follow wait for it
+        // (`will_holds_changes`), and those operations go behind it on its
+        // lane (`dispatch`).
+        if self.pubsub.control_pending() || self.lifecycle_mutates_routes() {
+            return Err(super::pubsub::blocked());
         }
         // A deferred Will is read again at the retry deadline.
         let mut defer = |reason| -> Result<super::Change, Stop> {
@@ -518,6 +563,7 @@ impl Owner {
             self.plan_submission(operation, recipe, Some(intent.spec.payload.clone()), draft)?;
         Ok(changed(Change::Submit(Flight {
             will: intent.id,
+            client_id: intent.client_id.clone(),
             publication,
             next,
             in_flight,
@@ -685,9 +731,14 @@ impl Owner {
             Change::Scan(read) => {
                 if read.after.is_none() {
                     self.wills.rescan = false;
+                    self.wills.due = false;
                     self.wills.fanout = false;
                     self.wills.receipts = false;
                     self.wills.stored = false;
+                    let (incarnation, epoch) = (self.incarnation, self.epoch);
+                    let next = self.counters.operation;
+                    self.wills.newer =
+                        next.map(|next| OperationId::new(incarnation, epoch, self.id, next));
                 }
                 self.wills.read = Some(read);
             }
@@ -698,11 +749,15 @@ impl Owner {
                 retry,
             } => {
                 self.wills.read = None;
-                self.wills.after = next;
+                self.wills.go_on(next);
                 self.wills.deferred = deferred;
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
                 self.wills.receipts |=
                     matches!(deferred, Some((_, WillDeferredReason::ReceiptCapacity)));
+                // At the end of the pass, every Will has been tried again.
+                if self.wills.receipts || next.is_none() {
+                    self.receipts.will_waits = self.wills.receipts;
+                }
                 self.wills.rescan |= again && next.is_none();
                 if retry.is_some() {
                     self.wills.retry = retry;
@@ -710,6 +765,7 @@ impl Owner {
             }
             Change::Submit(mut flight) => {
                 self.wills.read = None;
+                self.receipts.will_waits = false;
                 // It takes its place among the retained commands: one kept
                 // since before it does not come back over it. One that is not
                 // retained is only a later message of its client.
@@ -761,7 +817,7 @@ impl Owner {
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
-                self.wills.after = flight.next;
+                self.wills.go_on(flight.next);
                 self.wills.deferred =
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
                 if flight.qos0 {
@@ -801,7 +857,11 @@ impl Owner {
 #[cfg(test)]
 mod behind_retained;
 #[cfg(test)]
+mod beside_publications;
+#[cfg(test)]
 mod capacity_wake;
+#[cfg(test)]
+mod passes;
 #[cfg(test)]
 mod route_wake;
 #[cfg(test)]

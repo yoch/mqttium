@@ -3,12 +3,13 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The owner's receipt window and the parts of the two kinds of new work (records 0027 and 0069): of the 3,584 positions of new work, a part is held for session opens alone and one for publications and subscriptions alone. While collection continues whenever consumed receipts remain, every waiting open and every waiting publication passes, though neither deliveries, nor opens, nor publications ever stop; no continuation lacks a receipt of its 512, and the window of 4,096 is never passed.",
+  "summary": "The owner's receipt window and the parts of the two kinds of new work (records 0027 and 0069): of the 3,584 positions of new work, a part is held for session opens alone and one for publications and subscriptions alone. While collection continues whenever consumed receipts remain, every waiting open, every waiting publication and every Will put off for want of a receipt passes, though neither deliveries, nor opens, nor publications ever stop: the other continuations leave the last receipt to that Will; no continuation lacks a receipt of its 512, and the window of 4,096 is never passed.",
   "issues": [
     648
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
     "mqttiumd/crates/mqttiumd-contract/src/receipts.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_plan.rs"
   ],
@@ -36,6 +37,10 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/lifecycle_plan.rs",
       "test": "a_client_connects_while_the_deliveries_hold_every_receipt"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+      "test": "a_will_put_off_for_a_receipt_gets_the_next_one"
     }
   ],
   "mutant_actions": {},
@@ -45,6 +50,9 @@
     ],
     "EveryPublicationPasses": [
       "MReceiptWindow-reach-full-publication-wait.cfg"
+    ],
+    "EveryWillPasses": [
+      "MReceiptWindow-reach-will-put-off.cfg"
     ]
   },
   "configs": [
@@ -73,6 +81,18 @@
       "property": "EveryPublicationPasses"
     },
     {
+      "config": "MReceiptWindow-repaired-wills.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WindowNotPassed",
+        "ContinuationHasReceipt",
+        "PartsHeld"
+      ],
+      "property": "EveryWillPasses"
+    },
+    {
       "config": "MReceiptWindow-reach-full-open-wait.cfg",
       "kind": "reach",
       "expect": "violation",
@@ -83,6 +103,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoFullPublicationWaitWitness"
+    },
+    {
+      "config": "MReceiptWindow-reach-will-put-off.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillPutOffWitness"
     },
     {
       "config": "MReceiptWindow-mut-no-open-reserve.cfg",
@@ -111,6 +137,19 @@
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
           "test": "a_publication_finds_a_receipt_whatever_opens_and_continuations_take"
+        }
+      ]
+    },
+    {
+      "config": "MReceiptWindow-mut-receipt-not-kept.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWillPasses",
+      "allow_deadlock": "Temporal violation check; the runner requires CHECK_DEADLOCK FALSE on liveness counterexamples.",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+          "test": "a_will_put_off_for_a_receipt_gets_the_next_one"
         }
       ]
     },

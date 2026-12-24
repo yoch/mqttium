@@ -16,7 +16,9 @@
 (*   not taken of its part, HeldForOpens and HeldForBusiness, neither the  *)
 (*   other kind nor the continuations may take;                            *)
 (* - collection keeps running whenever consumed receipts remain at the     *)
-(*   front of the window.                                                  *)
+(*   front of the window;                                                  *)
+(* - while a Will, itself a continuation, was put off for want of a        *)
+(*   receipt, the other continuations leave the last one free.             *)
 (*                                                                         *)
 (* Proves under writer fairness, deliveries that never stop and opens that *)
 (* never stop:                                                             *)
@@ -24,7 +26,8 @@
 (* - ContinuationHasReceipt: while fewer than C continuations hold         *)
 (*   receipts, Free("control") > 0 always;                                 *)
 (* - EveryOpenPasses: every waiting session open is eventually admitted;   *)
-(* - EveryPublicationPasses: so is every waiting publication.              *)
+(* - EveryPublicationPasses: so is every waiting publication;              *)
+(* - EveryWillPasses: so is every Will that was put off for a receipt.     *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -41,7 +44,8 @@ Mutations == {
     "no-open-reserve",
     "no-business-reserve",
     "reserve-on-total",
-    "reserve-from-continuations"
+    "reserve-from-continuations",
+    "receipt-not-kept"
 }
 
 D == W - C
@@ -61,9 +65,10 @@ VARIABLES
     waitedAtFull,       \* Witness helper: tracked open waited while Total = W and NOpen >= R
     sawFullOpenPassed,  \* Reach witness: tracked open arrived at full window with R opens held, then passed
     pubAtFull,          \* The same two for the tracked publication and its P
-    sawFullPubPassed
+    sawFullPubPassed,
+    willWaiting         \* BOOLEAN: a Will was put off for want of a receipt
 
-vars == << entries, collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+vars == << entries, collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
 Total == Len(entries)
 CountClass(cls) == Cardinality({i \in 1..Len(entries) : entries[i].cls = cls})
@@ -103,6 +108,10 @@ Free(cls) ==
             ELSE IF cls = "business" THEN NewWork(HeldForBusiness, HeldForOpens)
             ELSE NewWork(HeldForOpens, HeldForBusiness)
 
+\* What the continuations other than a Will can still take.
+FreeToOthers ==
+    SatSub(Free("control"), IF willWaiting /\ Mutation /= "receipt-not-kept" THEN 1 ELSE 0)
+
 ConsumedPrefix ==
     LET lim == Min(B, Len(entries))
         ok == {k \in 1..lim : \A j \in 1..k : entries[j].consumed}
@@ -119,13 +128,14 @@ Init ==
     /\ sawFullOpenPassed = FALSE
     /\ pubAtFull = FALSE
     /\ sawFullPubPassed = FALSE
+    /\ willWaiting = FALSE
 
 \* 1. Delivery continuation (claim, finish, or session end) takes a Control receipt.
 \*    Unbounded and adversarial (no fairness restriction: deliveries never stop).
 AdmitDelivery ==
-    /\ Free("control") > 0
+    /\ FreeToOthers > 0
     /\ entries' = Append(entries, [cls |-> "control", consumed |-> FALSE])
-    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
 \* 2. Other new work (PUBLISH, SUBSCRIBE) takes a Business receipt before the tracked
 \*    publication arrives.
@@ -133,7 +143,7 @@ AdmitBusiness ==
     /\ ~pubWaiting
     /\ Free("business") > 0
     /\ entries' = Append(entries, [cls |-> "business", consumed |-> FALSE])
-    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
 \* 3. Earlier unrelated session open takes an Open receipt before the tracked open arrives.
 \*    Once openWaiting holds, FIFO arrival order prevents younger opens jumping ahead.
@@ -141,14 +151,14 @@ AdmitBackgroundOpen ==
     /\ ~openWaiting
     /\ Free("open") > 0
     /\ entries' = Append(entries, [cls |-> "open", consumed |-> FALSE])
-    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
 \* 4. Tracked session open arrives at the head of the open queue.
 OpenArrives ==
     /\ ~openWaiting
     /\ openWaiting' = TRUE
     /\ waitedAtFull' = (Total = W /\ NOpen >= R)
-    /\ UNCHANGED << entries, collecting, collectCount, pubWaiting, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << entries, collecting, collectCount, pubWaiting, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
 \* 5. Owner admits the waiting tracked open when an Open receipt is free.
 AdmitOpen ==
@@ -158,14 +168,14 @@ AdmitOpen ==
     /\ openWaiting' = FALSE
     /\ sawFullOpenPassed' = (sawFullOpenPassed \/ waitedAtFull)
     /\ waitedAtFull' = FALSE
-    /\ UNCHANGED << collecting, collectCount, pubWaiting, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << collecting, collectCount, pubWaiting, pubAtFull, sawFullPubPassed, willWaiting >>
 
 \* 6. Tracked publication arrives, and passes once a Business receipt is free.
 PublicationArrives ==
     /\ ~pubWaiting
     /\ pubWaiting' = TRUE
     /\ pubAtFull' = (Total = W /\ NBiz >= P)
-    /\ UNCHANGED << entries, collecting, collectCount, openWaiting, waitedAtFull, sawFullOpenPassed, sawFullPubPassed >>
+    /\ UNCHANGED << entries, collecting, collectCount, openWaiting, waitedAtFull, sawFullOpenPassed, sawFullPubPassed, willWaiting >>
 
 AdmitPublication ==
     /\ pubWaiting
@@ -174,14 +184,14 @@ AdmitPublication ==
     /\ pubWaiting' = FALSE
     /\ sawFullPubPassed' = (sawFullPubPassed \/ pubAtFull)
     /\ pubAtFull' = FALSE
-    /\ UNCHANGED << collecting, collectCount, openWaiting, waitedAtFull, sawFullOpenPassed >>
+    /\ UNCHANGED << collecting, collectCount, openWaiting, waitedAtFull, sawFullOpenPassed, willWaiting >>
 
 \* 7. Store writer replies and consumes the oldest unconsumed receipt in entries.
 WriterConsumeFront ==
     /\ \E i \in 1..Len(entries) : ~entries[i].consumed
     /\ LET idx == MinSet({i \in 1..Len(entries) : ~entries[i].consumed})
        IN entries' = [entries EXCEPT ![idx].consumed = TRUE]
-    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
 \* 8. Store writer consumes a later receipt out of order, leaving an unresolved hole ahead of it.
 WriterConsumeLater ==
@@ -189,7 +199,7 @@ WriterConsumeLater ==
         /\ ~entries[i].consumed
         /\ \E j \in 1..(i - 1) : ~entries[j].consumed
         /\ entries' = [entries EXCEPT ![i].consumed = TRUE]
-    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
 \* 9. Owner starts one bounded CollectReceipts pass while consumed receipts remain at the front.
 StartCollect ==
@@ -197,7 +207,7 @@ StartCollect ==
     /\ ConsumedPrefix > 0
     /\ collecting' = TRUE
     /\ collectCount' = ConsumedPrefix
-    /\ UNCHANGED << entries, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << entries, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
 
 \* 10. Store writer completes the in-flight collection and pops its confirmed prefix.
 FinishCollect ==
@@ -205,7 +215,23 @@ FinishCollect ==
     /\ entries' = SubSeq(entries, collectCount + 1, Len(entries))
     /\ collecting' = FALSE
     /\ collectCount' = 0
-    /\ UNCHANGED << openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+    /\ UNCHANGED << openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed, willWaiting >>
+
+\* 11. The Will that is read finds no receipt: it is put off. One that finds one is a
+\*     continuation as the others are.
+WillPutOff ==
+    /\ ~willWaiting
+    /\ Free("control") = 0
+    /\ willWaiting' = TRUE
+    /\ UNCHANGED << entries, collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
+
+\* 12. It is read again once a collection has given a receipt back, and goes if one is left.
+AdmitWill ==
+    /\ willWaiting
+    /\ Free("control") > 0
+    /\ entries' = Append(entries, [cls |-> "control", consumed |-> FALSE])
+    /\ willWaiting' = FALSE
+    /\ UNCHANGED << collecting, collectCount, openWaiting, pubWaiting, waitedAtFull, sawFullOpenPassed, pubAtFull, sawFullPubPassed >>
 
 Next ==
     \/ AdmitDelivery
@@ -219,12 +245,14 @@ Next ==
     \/ WriterConsumeLater
     \/ StartCollect
     \/ FinishCollect
+    \/ WillPutOff
+    \/ AdmitWill
 
 Spec == Init /\ [][Next]_vars
 
 \* Fairness of the writer, continuous collection while consumed receipts remain,
-\* and weak fairness of AdmitOpen and AdmitPublication (admitted only once a receipt of
-\* their kind stays free). An open or a publication that has passed may be followed by
+\* and weak fairness of AdmitOpen, AdmitPublication and AdmitWill (admitted only once a
+\* receipt of their kind stays free). An open or a publication that has passed may be followed by
 \* another at once: neither kind ever stops.
 \* Deliveries (AdmitDelivery) and business traffic (AdmitBusiness) are completely unfair.
 FairWriter ==
@@ -233,6 +261,7 @@ FairWriter ==
     /\ WF_vars(FinishCollect)
     /\ WF_vars(AdmitOpen)
     /\ WF_vars(AdmitPublication)
+    /\ WF_vars(AdmitWill)
 
 FairSpec == Spec /\ FairWriter
 
@@ -249,13 +278,15 @@ TypeOK ==
     /\ sawFullOpenPassed \in BOOLEAN
     /\ pubAtFull \in BOOLEAN
     /\ sawFullPubPassed \in BOOLEAN
+    /\ willWaiting \in BOOLEAN
     /\ (collecting => (collectCount >= 1 /\ collectCount <= Len(entries)))
 
 \* The receipt window W is never exceeded.
 WindowNotPassed ==
     Len(entries) <= W
 
-\* While fewer than C continuations hold receipts, a continuation never lacks a receipt.
+\* While fewer than C continuations hold receipts, a continuation never lacks a receipt;
+\* the last one is for the Will that was put off, if any.
 ContinuationHasReceipt ==
     (NCtrl < C) => (Free("control") > 0)
 
@@ -276,6 +307,13 @@ EveryOpenPasses ==
 \* So does every waiting publication, even while neither deliveries nor opens stop.
 EveryPublicationPasses ==
     pubWaiting ~> ~pubWaiting
+
+\* So does every Will that was put off, even while deliveries never stop.
+EveryWillPasses ==
+    willWaiting ~> ~willWaiting
+
+NoWillPutOffWitness ==
+    ~willWaiting
 
 NoFullOpenWaitWitness ==
     ~sawFullOpenPassed

@@ -48,9 +48,7 @@ tests are in `crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs`.
   a takeover whose close was decided earlier (latched, or retired with its
   TLS close unfinished; by its budget or by another cause) while it was in
   one waiting structure (Will waiter, held set, lifecycle queue, or the
-  password check for a latched close). A Will waiter may also be in the
-  second Will index (a positive answer read earlier, its retry due or its
-  next answer awaited). `pending` is set as the code sets it: at admission
+  password check for a latched close). `pending` is set as the code sets it: at admission
   and by an installed session until its CONNACK enters the output; a
   password check or a reload hold is not pending. The planned row is empty
   at the start of a turn.
@@ -111,7 +109,7 @@ among the selected victims only, the victims then handled in order);
 `FirstRelease` and `SecondRelease` are `reload_finish`'s `expire_held`
 (released only; a takeover closed directly) and its second release check;
 `WillAnswer` is the Will barrier branch of `apply_control_response`
-(ignored once the waiter is gone; second index, rehold or open); `Pump` is
+(ignored once the waiter is gone; wait again, rehold or open); `Pump` is
 `pump_will_connects`; `Abandon` is `abandon_pending_connect`.
 
 ## Scope of `MConnectHeap`
@@ -221,7 +219,7 @@ reload (an overdue held CONNECT has left the hold).
 
 | Configuration | Kind | Constants | Expected | Shows |
 | - | - | - | - | - |
-| `MConnectBudget-repaired-local` | repaired | password check, held, Will wait (second index or not), lifecycle queue; P2 at the latch, a reload, a chained reload, the visits | every property holds | |
+| `MConnectBudget-repaired-local` | repaired | password check, held, Will wait, lifecycle queue; P2 at the latch, a reload, a chained reload, the visits | every property holds | |
 | `MConnectBudget-repaired-owner` | repaired | owner, store answer (also `result_fresh`), outbox stages, the owner told of the close first; the same P2 sites and `tail` | the same | |
 | `MConnectBudget-repaired-answered` | repaired | queued refusal or CONNACK, retiring; the P2 sites of `local` | the same | |
 | `MConnectBudget-repaired-shutdown` | repaired | `Shutdown`, every stage, P1 due or not | the same | the latch before the first close, nothing offered |
@@ -232,10 +230,9 @@ reload (an overdue held CONNECT has left the hold).
 | `MConnectBudget-released-shutdown-expiry` | released | `Shutdown`, withdrawable stages, due | `NoOfferDuringShutdown` violated | the shutdown path as first built (`shutdown_expiry`): an overdue CONNECT's busy offered |
 | `MConnectBudget-released-victim-recheck` | released | `result_fresh`; P2 by a reload | `NoCancelledPreConnackFlush` violated | |
 | `MConnectBudget-mut-early-drop-req` | guard | owner, store answer | `CloseIntentPreservedOnLateOpened` violated | a commit cleaned up like a rejection |
-| `MConnectBudget-mut-skip-will-retry` | guard | retiring, retry due | `NoPostBudgetAdvance` violated | the Will indexes not emptied; retry only |
+| `MConnectBudget-mut-skip-will-retry` | guard | retiring, retry due | `NoPostBudgetAdvance` violated | the Will waiters not emptied; retry only |
 | `MConnectBudget-mut-skip-will-answer` | guard | retiring, clear answer | the same | the same; answer only |
-| `MConnectBudget-mut-skip-will-pending` | guard | retiring Will waiter with an earlier positive answer | `NoClosingPeerWaiting` violated | the second Will index alone not emptied |
-| `MConnectBudget-mut-skip-held` | guard | retiring, held | the same | the held set not emptied |
+| `MConnectBudget-mut-skip-held` | guard | retiring, held | `NoClosingPeerWaiting` violated | the held set not emptied |
 | `MConnectBudget-mut-skip-lifecycle` | guard | retiring, lifecycle queue | the same | the lifecycle queue not emptied |
 | `MConnectBudget-mut-shutdown-unbatched` | guard | `Shutdown`, a CONNACK or a refusal retained | `NoOfferDuringShutdown` violated | no latch before the first close |
 | `MConnectBudget-mut-no-victim-recheck` | guard | `result_fresh`; P2 by a reload | `NoCancelledPreConnackFlush` violated | victims not revalidated at their own turn |
@@ -274,12 +271,11 @@ reload (an overdue held CONNECT has left the hold).
   before the change is applied, leaving nothing to carry the close
   obligation.
 - `mut-skip-will-retry` / `-answer`: a takeover closed earlier, its TLS
-  close unfinished, still in the Will indexes; the pump sends its barrier
+  close unfinished, still among the Will waiters; the pump sends its barrier
   again / the clear answer queues its open.
-- `mut-skip-will-pending`, `mut-skip-held`, `mut-skip-lifecycle`: a
-  takeover whose close was decided by another cause (its input ended), its
-  TLS close unfinished, still in the second Will index / the held set /
-  the lifecycle queue when the turn begins.
+- `mut-skip-held`, `mut-skip-lifecycle`: a takeover whose close was decided
+  by another cause (its input ended), its TLS close unfinished, still in the
+  held set / the lifecycle queue when the turn begins.
 - `mut-shutdown-unbatched`: as `released-shutdown-order`, on the repair.
 - `released-shutdown-expiry`: a withdrawable CONNECT past its budget at
   shutdown; the path as first built expires it and offers its busy.
@@ -309,8 +305,8 @@ All in `crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs`.
 | `mut-busy-unscheduled` | `a_busy_answer_past_its_budget_is_scheduled_with_no_other_event` | |
 | `mut-one-pass` | `two_connects_past_their_budget_are_decided_before_either_closes` | |
 | `mut-miss-latch`, `MConnectHeap-mut-missing-entry` | `a_connect_deadline_missing_from_the_index_fails_the_turn` | |
-| `mut-skip-will-answer` | `abandon_on_input_end_leaves_the_will_indexes_at_once` | |
-| `mut-skip-will-retry`, `mut-skip-will-pending` | `abandon_on_input_end_drops_a_due_will_retry` (the second index seeded) | |
+| `mut-skip-will-answer` | `abandon_on_input_end_leaves_the_will_waiters_at_once` | |
+| `mut-skip-will-retry` | `abandon_on_input_end_drops_a_due_will_retry` | |
 | `mut-skip-held` | `abandon_on_input_end_leaves_the_reload_hold_at_once` | |
 | `mut-skip-lifecycle` | `abandon_on_input_end_leaves_the_lifecycle_queue_at_once` | |
 | `mut-early-drop-req` | neighbour: `committed_open_past_deadline_reconciles_persistent_will_without_reentry` | |
@@ -331,7 +327,7 @@ shutdown of a CONNECT past its budget is
 | `Step0Pass2` | `after_connect_expiry`: the latched closes | `two_connects_past_their_budget_are_decided_before_either_closes` |
 | `ShutdownLatch` | `shutdown_sessions` before its first close: every taken unanswered CONNECT latched closing with `shutdown` | `shutdown_offers_no_connack_to_a_connect_not_yet_due`, `shutdown_offers_no_busy_to_an_overdue_held_connect` |
 | `ShutdownClose` | `shutdown_sessions`: `close_decided` on every peer in generation order | `shutdown_offers_no_connack_to_a_connect_not_yet_due` |
-| `Writer` | `writer_results`: a store answer into `control_inputs`; the Will barrier answer | `abandon_on_input_end_leaves_the_will_indexes_at_once` |
+| `Writer` | `writer_results`: a store answer into `control_inputs`; the Will barrier answer | `abandon_on_input_end_leaves_the_will_waiters_at_once` |
 | `Auth` | `drain_auth_results` (`check_overdue` before the repair) | `a_connect_deadline_missing_from_the_index_fails_the_turn` |
 | `ReloadAsk` | `reload_if_asked`, `reload_begin` | `a_refusal_queued_by_an_earlier_victims_close_is_flushed` |
 | `DispatchFirst` | the first `dispatch` of the turn | `committed_open_past_deadline_reconciles_persistent_will_without_reentry` |

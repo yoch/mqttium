@@ -979,11 +979,14 @@ impl LifecycleQueue {
         if ext.full() || fenced.len() >= limits.places {
             return Decided::new(Decision::Hold, walked, reads);
         }
-        if empty && ((ext.will_connect_waits && ext.will_read_startable) || ext.route_retry_ready) {
+        if empty && ext.route_retry_ready {
             return Decided::new(Decision::Hold, walked, reads);
         }
-        let barrier = ext.route_deferred || ext.will_connect_waits;
-        if !empty && (barrier || live.len() >= limits.places || live.iter().any(|f| f.exclusive)) {
+        if !empty
+            && (ext.route_deferred
+                || live.len() >= limits.places
+                || live.iter().any(|f| f.exclusive))
+        {
             return Decided::new(Decision::Hold, walked, reads);
         }
         if !empty {
@@ -1076,7 +1079,7 @@ impl LifecycleQueue {
                         may_fence: needs.may_fence,
                     });
                     out.push(place);
-                    if needs.exclusive || barrier {
+                    if needs.exclusive || ext.route_deferred {
                         break 'set;
                     }
                     continue 'set;

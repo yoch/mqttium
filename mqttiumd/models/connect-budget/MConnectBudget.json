@@ -287,19 +287,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
-          "test": "abandon_on_input_end_leaves_the_will_indexes_at_once"
-        }
-      ]
-    },
-    {
-      "config": "MConnectBudget-mut-skip-will-pending.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "NoClosingPeerWaiting",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
-          "test": "abandon_on_input_end_drops_a_due_will_retry"
+          "test": "abandon_on_input_end_leaves_the_will_waiters_at_once"
         }
       ]
     },
@@ -417,7 +405,7 @@
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",
-      "test": "abandon_on_input_end_leaves_the_will_indexes_at_once"
+      "test": "abandon_on_input_end_leaves_the_will_waiters_at_once"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/admitted_open_deadline.rs",

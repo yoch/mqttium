@@ -502,7 +502,6 @@ fn with_runtime_at(
         sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
-        will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
         incumbents: SegmentedMap::default(),
         will_reads: None,
@@ -538,6 +537,7 @@ fn with_runtime_at(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_receipt: None,
+        others_went: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
             line: Instant::now(),
@@ -611,7 +611,6 @@ fn with_runtime_at(
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
         last_will_scan: Instant::now(),
-        lifecycle_answered_since_scan: false,
         last_maintenance_flush: Instant::now(),
         maintenance_needed: false,
         maintenance_asked: None,
@@ -942,6 +941,12 @@ fn pump(runtime: &mut Runtime<'_>) {
     runtime.discover_work();
     runtime.drain_inputs().unwrap();
     runtime.dispatch().unwrap();
+}
+
+/// Whether the CONNECT of `generation` knows that its client's Will is still
+/// stored, and waits for it.
+fn awaits_its_will(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
+    (runtime.will_connects.get(&generation)).is_some_and(|waiting| waiting.reported_pending)
 }
 
 #[track_caller]
@@ -12143,7 +12148,6 @@ fn direct_runtime<'a>(
         sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
-        will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
         incumbents: SegmentedMap::default(),
         will_reads: None,
@@ -12179,6 +12183,7 @@ fn direct_runtime<'a>(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_receipt: None,
+        others_went: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
             line: Instant::now(),
@@ -12252,7 +12257,6 @@ fn direct_runtime<'a>(
         receipt_pressure_blocked: false,
         last_work_scan: Instant::now(),
         last_will_scan: Instant::now(),
-        lifecycle_answered_since_scan: false,
         last_maintenance_flush: Instant::now(),
         maintenance_needed: false,
         maintenance_asked: None,
@@ -12824,6 +12828,8 @@ mod unread_output;
 mod wait_bound_oracle;
 #[path = "runtime_tests/wait_bound_registry.rs"]
 mod wait_bound_registry;
+#[path = "runtime_tests/will_barrier_once.rs"]
+mod will_barrier_once;
 #[path = "runtime_tests/wide_expiry.rs"]
 mod wide_expiry;
 #[path = "runtime_tests/will_barrier_quiet.rs"]
@@ -12935,3 +12941,15 @@ mod connect_take_settle;
 
 #[path = "runtime_tests/closed_collection.rs"]
 mod closed_collection;
+
+#[path = "runtime_tests/will_behind_subscription.rs"]
+mod will_behind_subscription;
+
+#[path = "runtime_tests/will_beside_publications.rs"]
+mod will_beside_publications;
+
+#[path = "runtime_tests/will_beside_session_ends.rs"]
+mod will_beside_session_ends;
+
+#[path = "runtime_tests/will_beside_sessions.rs"]
+mod will_beside_sessions;

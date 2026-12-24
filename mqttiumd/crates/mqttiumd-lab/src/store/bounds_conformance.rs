@@ -4,6 +4,7 @@
 //! recovery is paged to its end, and the store is closed and opened again.
 //!
 //! The generator is seeded: a failure names its case, and the step.
+use super::account_conformance::will_message as message_of_will;
 use super::conformance::{
     TOPIC, World, accounts_match_what_is_held, budget_for, open, operation_id, publication_id,
 };
@@ -23,6 +24,7 @@ use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::SubscriptionChange;
 use mqttiumd_contract::receipts::ClosedReceiptCollection;
 use mqttiumd_contract::session::{SessionAction, SessionEndReason, SessionExpiry, SessionGuard};
+use mqttiumd_contract::will::WillSpec;
 
 /// The bound a history is driven to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -578,6 +580,65 @@ pub fn a_store_over_a_limit_only_goes_down<S: DurableStore>(from: &dyn Fn(&Durab
         step(&mut pair, &message(producer), &[]);
         step(&mut pair, &newcomer, &[]);
         pair.check(&mut Rng(2));
+    }
+}
+
+/// A retained Will goes in the place of the message its topic holds. An
+/// inventory full of topics refuses only one on another topic, and an
+/// inventory whose memory is full, one that takes more than that message too,
+/// their ClientIDs counted (`client_bytes`). `from` makes a store of a state.
+pub fn a_retained_will_takes_the_place_of_the_message_of_its_topic<S: DurableStore>(
+    from: &dyn Fn(&DurableState) -> S,
+) {
+    let (topics, memory) = (Resource::References, Resource::PayloadBytes);
+    // `kept` holds "value".
+    let wills: [(&[u8], &[u8], &[Resource]); 3] = [
+        (b"kept", b"other", &[]),
+        (b"kept", b"longer, whatever the ClientIDs", &[memory]),
+        (b"new", b"other", &[topics, memory]),
+    ];
+    let mut world = a_store_of_every_account(&MemoryStore::create);
+    let epoch = world.epoch;
+    let mut sequence = 3;
+    let wills = wills.map(|(topic, payload, refused)| {
+        let will = WillSpec {
+            payload: SharedBytes::copy_from(payload, 64).expect("fits"),
+            ..will(topic, Qos::AtLeastOnce, true)
+        };
+        let (open, end) = (sequence + 1, sequence + 2);
+        sequence = end;
+        let client = format!("p1-will-{open}");
+        let command = open_command(epoch, open, client.as_bytes(), None, None, true, Some(will));
+        let action = SessionAction::EndWill {
+            guard: opened(world.store.apply(&command).reply(), epoch, open),
+            expiry: SessionExpiry::Never,
+            observed_at: 0,
+            publish: true,
+        };
+        let command = lifecycle(operation_id(epoch, end), action);
+        assert!(world.store.apply(&command).committed_now());
+        (operation_id(epoch, open), refused)
+    });
+    for full in [topics, memory] {
+        let mut state = world.store.snapshot().expect("the state");
+        if full == topics {
+            state.limits.max_retained_topics = state.retained.len();
+        } else {
+            let held = state.accounts.retained_share(&state.limits.budget);
+            state.limits.budget.retained = held;
+        }
+        for (will, refused) in &wills {
+            let message = message_of_will(&state, epoch, sequence + 1, *will, &[]);
+            let reply = from(&state).apply(&message);
+            assert_eq!(reply, MemoryStore::reopen(state.clone()).apply(&message));
+            if refused.contains(&full) {
+                let short = RejectReason::CapacityExceeded(full);
+                let outcome = StoreOutcome::RejectedCertain(short);
+                assert_eq!(reply.reply(), StoreReply::Outcome(outcome));
+            } else {
+                assert!(reply.committed_now(), "{full:?}: {reply:?}");
+            }
+        }
     }
 }
 

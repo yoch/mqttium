@@ -3371,7 +3371,6 @@ pub(super) fn runtime_on_boot<'a>(
         sessions: boot.sessions.into(),
         session_requests: SessionRequests::new(),
         will_connects: BTreeMap::new(),
-        will_pending_connects: BTreeSet::new(),
         closing_generations: BTreeMap::new(),
         incumbents: SegmentedMap::with_limit(sessions),
         will_reads: None,
@@ -3412,6 +3411,7 @@ pub(super) fn runtime_on_boot<'a>(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_receipt: None,
+        others_went: false,
         progress_at: peer_deadlines::Progress {
             credit: crate::mono::now(),
             line: crate::mono::now(),
@@ -3495,7 +3495,6 @@ pub(super) fn runtime_on_boot<'a>(
         receipt_pressure_blocked: false,
         last_work_scan: crate::mono::now(),
         last_will_scan: crate::mono::now(),
-        lifecycle_answered_since_scan: false,
         last_maintenance_flush: crate::mono::now(),
         maintenance_needed: false,
         maintenance_asked: None,
