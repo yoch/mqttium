@@ -40,8 +40,11 @@ pub const CONTROL_PID: u16 = 40;
 pub const CONTROL_FILTER: &[u8] = b"p1/other";
 /// The largest payload the recovered limits admit.
 pub const MAX_PAYLOAD: u64 = 8;
-/// The payload bytes of the owner's account (`OwnerConfig::payload_bytes`).
-pub const ACCOUNT_BYTES: u64 = 16;
+/// The bytes of the owner's account (`OwnerConfig::payload_bytes`): a PUBLISH
+/// counts its topic and its payload there.
+pub const ACCOUNT_BYTES: u64 = 16 + 4 * TOPIC.len() as u64;
+/// The topic of a PUBLISH of the alphabet.
+pub const TOPIC: &[u8] = b"p1/example";
 /// The exchange table of the owner (`OwnerConfig::max_exchanges`).
 pub const MAX_EXCHANGES: usize = 4;
 /// The payload of a PUBLISH of the alphabet, and of an oversized one.
@@ -408,7 +411,7 @@ impl World {
                     packet: InboundPacket::Publish {
                         expiry: None,
                         properties: None,
-                        topic: bytes(b"p1/example"),
+                        topic: bytes(TOPIC),
                         qos: Qos::ExactlyOnce,
                         retain: false,
                         dup: false,

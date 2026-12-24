@@ -217,15 +217,18 @@ its connection (`packet_room_needed`). The others keep their time
 (`mqttiumd_partial_packet_timeout`), and one always does: a packet larger than
 the part can still arrive.
 
-The messages being accepted, from the end of their packet to the answer of the
-store, do not count in it. They have 3% of the memory, 4 MiB at least and
-64 MiB at most, and no setting changes it. A message that finds no room there
-waits. Three quarters are for the messages at QoS 1 and 2, which count their
-payload. One quarter is for the retained messages at QoS 0, which count their
-payload, their topic and their properties: one that the store did not execute
-is kept until it is sent there again, and does not hold back the messages at
-QoS 1 and 2. The longest message has room as soon as half of that quarter is
-free.
+The messages being accepted, from their admission to the answer of the store,
+do not count in it. They have 3% of the memory, 4 MiB at least and 64 MiB at
+most, and no setting changes it. Each counts its payload, its topic and its
+properties, and one that finds no room there waits. Three quarters are for the
+messages at QoS 1 and 2. One quarter is for the retained messages at QoS 0: one
+that the store did not execute is kept until it is sent there again, and does
+not hold back the messages at QoS 1 and 2. The longest message has room as soon
+as half of that quarter is free.
+
+No limit in bytes counts the packets that are whole and wait for their
+admission. Their number is limited for each connection: one that sends messages
+of 1 MiB without waiting can make the broker hold 44 MiB.
 
 A QoS 0 message counts its payload once, and its topic, its properties and 320
 bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and

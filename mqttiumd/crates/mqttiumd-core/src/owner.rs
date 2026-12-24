@@ -148,10 +148,11 @@ pub struct OwnerConfig {
     pub session_qos2_exchanges: NonZeroU32,
     /// The account charged for the exchanges this owner holds.
     pub account: AccountId,
-    /// Payload bytes of the publications this owner is admitting or
-    /// acknowledging: an exchange holds its payload until its QoS 1
-    /// acknowledgement ends it or until it awaits its PUBREL, which holds
-    /// an exchange and no byte.
+    /// What the publications that this owner is admitting or acknowledging
+    /// may count: each its payload, its topic and its properties, until its
+    /// QoS 1 acknowledgement ends its exchange or until it awaits its PUBREL,
+    /// which holds an exchange and no byte. What a command costs in the store
+    /// is its payload (`Costs::payload_bytes`).
     pub payload_bytes: PayloadBytes,
     /// What the messages on their way to the receivers may count: those
     /// published at QoS 0, each its payload once and a part for each of its
@@ -4217,7 +4218,10 @@ impl Owner {
         {
             return never(draft);
         }
-        let cost = Credits::new(PayloadBytes::new(length), ExchangeSlots::new(1));
+        let cost = Credits::new(
+            PayloadBytes::new(pubsub::carried_bytes(topic, payload, properties.as_deref())),
+            ExchangeSlots::new(1),
+        );
         let lacking = |resource, amount| {
             Stop::Need(CapacityNeed {
                 resource,

@@ -284,8 +284,9 @@ impl Transit {
     }
 
     /// What the messages being accepted may take, beside those in transit: 3%
-    /// of the memory, whatever is written. A message counts there from the end
-    /// of its packet to the answer of the store; one without room waits.
+    /// of the memory, whatever is written. A message counts there from its
+    /// admission to the answer of the store; one without room waits, and no
+    /// limit in bytes counts it meanwhile.
     #[must_use]
     pub fn accepting(&self) -> u64 {
         self.medium.map_or(Self::MOST_ACCEPTING, |medium| {

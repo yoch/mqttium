@@ -15,7 +15,7 @@ use super::registry::{GuardPoint, Registry, Rule};
 use super::shadow::{Belief, OpKind, PRODUCER, Shadow, Terminal, recipe_target};
 use super::world::{
     ACCOUNT_BYTES, Action, MAX_EXCHANGES, MAX_PAYLOAD, OVERSIZED, OutcomeChoice, PAYLOAD, Profile,
-    Stepped, World, kind_name,
+    Stepped, TOPIC, World, kind_name,
 };
 
 /// The kinds of disagreement the checker reports.
@@ -211,10 +211,12 @@ fn admission_limits(shadow: &Shadow, profile: &Profile, big: bool) -> &'static s
         });
         return if owed { "permanent" } else { "temporary" };
     }
-    if length > ACCOUNT_BYTES {
+    // A lease counts the topic and the payload, and keeps them until the
+    // exchange awaits its PUBREL.
+    let carried = |payload: &[u8]| (TOPIC.len() + payload.len()) as u64;
+    if carried(payload) > ACCOUNT_BYTES {
         return "permanent";
     }
-    // A lease keeps the payload until the exchange awaits its PUBREL.
     let busy: u64 = shadow
         .slots
         .values()
@@ -224,9 +226,9 @@ fn admission_limits(shadow: &Shadow, profile: &Profile, big: bool) -> &'static s
                 Belief::AdmissionPending { .. } | Belief::AnswerHeld { resent: false, .. }
             )
         })
-        .map(|_| PAYLOAD.len() as u64)
+        .map(|_| carried(PAYLOAD))
         .sum();
-    if held >= MAX_EXCHANGES || busy + length > ACCOUNT_BYTES {
+    if held >= MAX_EXCHANGES || busy + carried(payload) > ACCOUNT_BYTES {
         return "temporary";
     }
     "ok"

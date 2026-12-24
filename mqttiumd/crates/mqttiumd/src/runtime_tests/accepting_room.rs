@@ -1,5 +1,5 @@
-//! The messages being accepted, from the end of their packet to the answer of
-//! the store, have a room of their own (`Transit::accepting`): 4 MiB here, as on
+//! The messages being accepted, from their admission to the answer of the
+//! store, have a room of their own (`Transit::accepting`): 4 MiB here, as on
 //! the smallest machine.
 use super::external_release::connected;
 use super::page_admission::{Writers, page_state, received, served, with_writers};
