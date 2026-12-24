@@ -23,6 +23,18 @@ fn quiet_connect(client: &[u8]) -> codec::Connect {
     connect
 }
 
+/// `quiet_connect`, answered.
+fn quietly_connected(
+    runtime: &mut Runtime<'_>,
+    client: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut stream) = peer(runtime);
+    runtime.connect(generation, quiet_connect(client)).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut stream).0, 0x20);
+    (generation, stream)
+}
+
 /// `count` sessions named `prefix-n`, of one second's expiry, detached by
 /// their transport's loss: due once the clock passes one second.
 fn detached_expiring(runtime: &mut Runtime<'_>, prefix: &str, count: usize) {
@@ -230,10 +242,9 @@ fn no_receipt_for_an_open(
     until(runtime, |r| r.owner.collection_ready());
     runtime.hold_receipts_collected = true;
     let connections: Vec<_> = (0..leaving)
-        .map(|n| connected(runtime, format!("leaving-{n}").as_bytes()))
+        .map(|n| quietly_connected(runtime, format!("leaving-{n}").as_bytes()))
         .collect();
-    let (publisher, client) = connected(runtime, b"receipts");
-    let deadline = Instant::now() + PATIENCE;
+    let (publisher, client) = quietly_connected(runtime, b"receipts");
     let mut id = 0;
     // The opens so far are of the part kept for them.
     let published = mqttiumd_contract::receipts::RECEIPT_DATA_WINDOW
@@ -245,6 +256,7 @@ fn no_receipt_for_an_open(
         id += 1;
         runtime.packet(publisher, 0x32, publish_body(id)).unwrap();
         // One at a time: a client may have eight unanswered.
+        let deadline = Instant::now() + PATIENCE;
         while used(runtime) == before || !runtime.inflight.is_empty() {
             assert!(
                 Instant::now() < deadline,
@@ -256,7 +268,7 @@ fn no_receipt_for_an_open(
     until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
     while runtime.owner.lifecycle_room().open_receipts > 0 {
         let sessions = runtime.owner.session_status().bindings;
-        let (passing, _client) = connected(runtime, b"passing");
+        let (passing, _client) = quietly_connected(runtime, b"passing");
         runtime.close(passing, "test_lost").unwrap();
         until(runtime, |r| {
             r.owner.session_status().bindings == sessions && r.lifecycle_inflight.is_empty()
