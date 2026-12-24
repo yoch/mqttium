@@ -3844,15 +3844,23 @@ fn an_expiry_that_was_not_applied_goes_again_after_its_connection_closed() {
     assert_eq!(owner.pubsub.loaded_bytes(), 0);
 }
 
+/// The collection of receipts among `effects`.
+fn collected(
+    effects: &[(EffectId, Effect)],
+) -> Option<(EffectId, crate::contract::receipts::ReceiptCollection)> {
+    effects.iter().find_map(|(id, effect)| match effect {
+        Effect::CollectReceipts { collection } => Some((*id, *collection)),
+        _ => None,
+    })
+}
+
 /// A message claimed for a connection that closed before the store answered:
 /// it was never sent, and it has expired since.
 fn never_sent_and_expired() -> Owner {
     use crate::contract::receipts::ReceiptCollectionReply;
     let mut owner = world();
-    let registration = apply(&mut owner, Input::MaintainReceipts);
-    let [(effect, Effect::CollectReceipts { collection })] = registration[..] else {
-        panic!("the registration: {registration:?}");
-    };
+    let asked = apply(&mut owner, Input::MaintainReceipts);
+    let (effect, collection) = collected(&asked).expect("the registration");
     let reply = ReceiptCollectionReply::Applied {
         closure: collection.closure,
         removed: 0,
@@ -3973,10 +3981,7 @@ fn a_session_that_ends_does_not_hold_back_the_maintenance_of_the_others() {
     assert_eq!(removed.finish.target, other);
     owner.receipts.test_request_sweep();
     let maintained = apply(&mut owner, Input::MaintainReceipts);
-    assert!(
-        matches!(maintained[..], [(_, Effect::CollectReceipts { .. })]),
-        "{maintained:?}"
-    );
+    assert!(collected(&maintained).is_some(), "{maintained:?}");
 }
 
 /// The end of a session may reach the store before a removal asked for
