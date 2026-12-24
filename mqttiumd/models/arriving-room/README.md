@@ -103,6 +103,19 @@ with each (`mut-a-long-pubrel-gives-a-new-time`). It would not even need an
 exchange to end: the broker reads a PUBREL that ends nothing past a publication
 that waits, answers it, and gives its room back.
 
+**On TLS** nobody knows what a record holds before it is whole. One that has
+begun, and that is longer than eight short acknowledgements, asks for room as a
+packet does, and its room gives no new time either. So for the client that puts
+a short PUBREL in a long record, that PUBREL asks: `LongPubrel` says which
+clients do, whatever the reason. `repaired-long-pubrels` and
+`repaired-long-pubrels-in-a-full-room` hold for them. The case of both kinds
+above needs no properties there: a client of MQTT 3.1.1 can meet it. It is closed
+then. A client beside it that sends at QoS 1, or that has no more messages at
+QoS 2 than its places, is not, and has the room that it asks for
+(`repaired-beside-clients-of-both-kinds`, `repaired-beside-them-at-qos2`). One
+that has more at QoS 2 can be closed too, though its PUBRELs are short
+(`reach-a-client-beside-them-is-closed`).
+
 ## When the others never pause
 
 The end of a turn gives the room to all, and the others can fill it again before
@@ -158,6 +171,7 @@ looked at again.
 | `TheWorstSum` | The limit is passed by two of the longest packets at most. |
 | `NobodyIsWronged` | When somebody is closed there is a shortage, and it is a client that did nothing in its time, or the connection in turn while no room can come back otherwise. |
 | `NobodyIsClosedInVain` | No client that does all it can is closed. Checked where no client has more messages under way than its place and its turn can bring to an end. |
+| `NobodyElseIsClosedInVain` | Beside clients that have more under way than that, and whose PUBRELs ask for room, no other client is closed so, if it sends at QoS 1, or no more at QoS 2 than its places. |
 | `OneTimeForEachRoom` | However a client goes about it, its packets wait for it no longer than its time for each room that it has while somebody waits. |
 | `NobodyIsMissed` | What can be done for those that wait is about to be done. |
 | `TheWaitOfATurnIsBounded` | While the connection in turn waits, the room taken only shrinks, and so does the part held outside the line. |

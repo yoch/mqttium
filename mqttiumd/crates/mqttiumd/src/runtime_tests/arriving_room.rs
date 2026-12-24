@@ -27,7 +27,7 @@ pub(super) fn message(qos: u8, id: u8, length: usize) -> Vec<u8> {
 
 /// A room of 50,000 bytes for the connections made from now on.
 pub(super) fn small_room(runtime: &mut Runtime<'_>) -> Arc<net::InputRoom> {
-    let room = Arc::new(net::InputRoom::new(50_000, net::MAX_PACKET_BYTES));
+    let room = Arc::new(net::InputRoom::new(50_000, net::PACKET_ROOM));
     runtime.input_room = Arc::clone(&room);
     room
 }

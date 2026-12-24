@@ -115,7 +115,7 @@ in its `restart_required` record.
 | `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole. On TLS, a record a client has started has the same time, whatever its Keep Alive, 0 included; one that brings nothing to a packet does not start the time of that packet again. When other clients wait for the memory that its packets hold, it has 5 s and 1 s more for each 32 KiB that it sends (`packet_room_needed`, see `mqttiumd_transit_messages_limit`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
 | `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 2 s at most once the broker has decided to close the connection, or the client has ended its input: in MQTT 5, a device that comes back when its link has just been cut can wait as long for its CONNACK. It can be closed sooner when others need the memory it holds (`write_room_needed`, see `mqttiumd_transit_messages_limit`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
 | `mqttiumd_tls_handshake_timeout` | Time a client of a TLS listener may take to send its first TLS record, from the accept, and then time its handshake may take, from the place it is given (`mqttiumd_tls_max_handshakes`); past either `tls_handshake_deadline` closes it. The wait for a place, between the two, is the broker's and is not counted | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a silent connection, or a handshake place for a client that never finishes, longer; lowering frees them sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the same place there: otherwise the start and `check-config` refuse the configuration |
-| `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next clients of that listener wait, accepted, for a place | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait for a place. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
+| `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next clients of that listener wait, accepted, for a place | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes, up to 64 KiB each; lowering bounds them more tightly and lengthens the wait for a place. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
@@ -220,9 +220,22 @@ bytes at most neither counts nor waits, so an acknowledgement or a PINGREQ
 always passes. Known limit: with delivery shards, a longer acknowledgement, one
 that has properties, does not count from the end of its packet to its shard.
 
+On TLS a record can be read only once it is whole. One that has begun counts what
+the broker needs to keep it, its length or 24 KiB at most, until it is whole, and
+waits for that room as a packet does; its packets count then. A packet that
+takes the room of its whole length takes 24 KiB more, for the records that bring
+it. A record of 64 bytes at most neither counts nor waits: that is room for eight
+acknowledgements.
+Known limit: a client of MQTT 3.1.1 with more than eight messages at QoS 2 under
+way, whose PUBREL comes in a longer record, may lose its connection though it
+does all it can, when such clients alone fill the part. So may another client
+beside them with more than eight at QoS 2 under way, whatever its records. The
+session of each is kept.
+
 While a client waits, one that holds room and whose packets the broker cannot
-take without it, because one is not whole or it owes a PUBREL or does not read
-its answers, has 5 seconds, and 1 second more for each 32 KiB that it sends.
+take without it, because one or its TLS record is not whole or it owes a PUBREL
+or does not read its answers, has 5 seconds, and 1 second more for each 32 KiB
+that it sends.
 Then its connection ends (`packet_room_needed`). The time that a client waits
 for room itself is not counted, there or in `mqttiumd_partial_packet_timeout`.
 When what the broker can store by itself would not be enough for the first that

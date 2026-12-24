@@ -92,6 +92,9 @@ const SOON: Duration = Duration::from_secs(1);
 
 /// The room that the packets that arrive share.
 pub(crate) type InputRoom = room::Room<ConnCore>;
+/// The most that is taken of it for one packet: the record that begins it, then
+/// all its bytes and the records that bring them.
+pub(crate) const PACKET_ROOM: usize = MAX_PACKET_BYTES + 2 * tls::RECORD_ROOM;
 
 /// How long a transport waits for its peer, and the room it shares with the
 /// others.
@@ -117,7 +120,7 @@ impl TransportLimits {
     fn writing(write: Duration) -> Self {
         Self {
             write,
-            room: Some(Arc::new(InputRoom::new(usize::MAX, MAX_PACKET_BYTES))),
+            room: Some(Arc::new(InputRoom::new(usize::MAX, PACKET_ROOM))),
             ..Self::DEFAULT
         }
     }
@@ -1266,7 +1269,7 @@ pub(super) struct ConnCore {
     /// `recv` calls on the socket, counted for the tests of the read turn.
     #[cfg(test)]
     socket_reads: AtomicUsize,
-    /// The buffer of the TLS state after each release (`tls::Nothing`).
+    /// The buffer of the TLS state each time it has become smaller.
     #[cfg(test)]
     tls_buffers: Mutex<Vec<usize>>,
     /// Results the next TLS `recv` calls give instead of, or before, the
@@ -7216,8 +7219,11 @@ impl Task {
             progressed = true;
             ended = true;
         }
-        let buffered = self.leftover.as_deref().map_or(0, Leftover::len);
-        progressed |= (self.core).count_input(&mut self.parser, buffered, allowed)?;
+        let behind = intake::Behind {
+            held: self.leftover.as_deref().map_or(0, Leftover::len),
+            record: 0,
+        };
+        progressed |= (self.core).count_input(&mut self.parser, behind, allowed)?;
         if !scratch.incoming_batch.is_empty() {
             self.core.push_incoming_batch(
                 &mut scratch.incoming_batch,

@@ -3371,7 +3371,7 @@ pub(super) fn runtime_on_boot<'a>(
         room_wanted: true,
         input_room: Arc::new(net::InputRoom::new(
             usize::try_from(limits.settings.arriving_bytes).unwrap_or(usize::MAX),
-            net::MAX_PACKET_BYTES,
+            net::PACKET_ROOM,
         )),
         admitted_of: Vec::new(),
         ready_raw: Vec::new(),

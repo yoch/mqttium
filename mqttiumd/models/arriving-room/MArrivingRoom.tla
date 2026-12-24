@@ -472,6 +472,10 @@ OneTimeForEachRoom == \A c \in Connections : waits[c] <= 1
 \* No client that does all it can is closed (only if no client has more under way than its place
 \* and its turn can bring to an end).
 NobodyIsClosedInVain == \A c \in Connections \ Silent : ~InVain(c)
+\* Beside clients that have more under way than that, and whose PUBRELs ask for room, nobody else
+\* is closed so, if it sends at QoS 1, or no more at QoS 2 than its places.
+NobodyElseIsClosedInVain ==
+    \A c \in Connections \ (Qos2 \cap LongPubrel) : ~InVain(c)
 
 \* What can be done for those that wait is about to be done.
 NobodyIsMissed == MayServe \/ MayTurn => look
@@ -507,6 +511,7 @@ NoLongPubrelInAFullRoomWitness ==
     ~(\E c \in Connections : now[c] = "asks" /\ size[c] = WithProperties
                               /\ Shortage /\ OfTheStore = 0 /\ count >= Limit)
 NoHonestClientIsClosedWitness == NobodyIsClosedInVain
+NoOtherClientIsClosedWitness == NobodyElseIsClosedInVain
 NoOthersFillItAgainWitness ==
     ~(\E c \in Counted : passed[c] > 0 /\ now[c] = "asks" /\ InLane(c, "room") > 0)
 NoTurnOfTwoPacketsWitness == past < 2 * Longest

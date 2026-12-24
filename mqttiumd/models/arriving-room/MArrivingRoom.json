@@ -229,6 +229,62 @@
       }
     },
     {
+      "config": "MArrivingRoom-repaired-beside-clients-of-both-kinds.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyElseIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-beside-them-at-qos2.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyElseIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Answer": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Fill": "each client reads its answer as soon as the store has the message; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets"
+      }
+    },
+    {
       "config": "MArrivingRoom-repaired-the-wait-of-a-turn.cfg",
       "kind": "repaired",
       "expect": "pass",
@@ -728,6 +784,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoHonestClientIsClosedWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-a-client-beside-them-is-closed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOtherClientIsClosedWitness"
     },
     {
       "config": "MArrivingRoom-reach-the-others-fill-it-again.cfg",

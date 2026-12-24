@@ -21,12 +21,12 @@ fn announced(length: usize, sent: usize) -> Vec<u8> {
     bytes
 }
 
-fn whole(length: usize) -> Vec<u8> {
+pub(super) fn whole(length: usize) -> Vec<u8> {
     announced(length, length)
 }
 
 fn limits(limit: usize) -> (TransportLimits, Arc<InputRoom>) {
-    limits_for(limit, MAX_PACKET_BYTES)
+    limits_for(limit, PACKET_ROOM)
 }
 
 fn limits_for(limit: usize, longest: usize) -> (TransportLimits, Arc<InputRoom>) {

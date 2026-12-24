@@ -1,7 +1,7 @@
 //! One rustls connection and one bounded non-blocking task per secure transport.
 
 use super::arrival::Place;
-use super::intake::{Allowance, Reads};
+use super::intake::{Allowance, Behind, Reads};
 use super::*;
 use crate::security::{HANDSHAKE_BYTES, HANDSHAKE_TIMEOUT};
 use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
@@ -9,7 +9,17 @@ use std::io::BufRead as _;
 
 const READ_CHUNK: usize = 16 * 1024;
 /// What rustls reads at a time, and all its buffer holds between two records.
+/// Before each read it gives the buffer room for as much behind the record that
+/// has begun, and its size doubles.
 const TLS_READ: usize = 4096;
+/// What that buffer may hold without being counted: half of what the default
+/// limit of connections has for each one with TLS (`connection_limit`).
+const BUFFER_OWN: usize = 2 * TLS_READ;
+/// The most that it holds beside: a record of 16 KiB makes it 32 KiB.
+pub(super) const RECORD_ROOM: usize = 32 * 1024 - BUFFER_OWN;
+/// The longest record that never waits for room: that of eight acknowledgements
+/// without a property. The place of each in the lane bounds what comes so.
+const SHORT_RECORD: usize = 64;
 // In the pinned ring TLS 1.3 provider, a record is a five byte header,
 // 16-byte AEAD tag and one inner content-type byte beyond its plaintext.
 const RECORD_OVERHEAD: usize = 22;
@@ -72,9 +82,10 @@ pub(super) struct Machine {
     /// When the wait for more bytes of the record begun started: once every
     /// byte available was read, and again after each read that brings some.
     record_since: Option<Instant>,
-    /// The TLS state may have more than the 4 KiB its buffer starts with: a
-    /// read found some of a record in it (`Task::release_buffer`).
-    buffer_grown: bool,
+    /// The size of the buffer of the TLS state, as its last read showed. Above
+    /// `TLS_READ`, it is given back between two records
+    /// (`Task::release_buffer`).
+    buffer: usize,
     /// The time the handshake may take (`mqttiumd_tls_handshake_timeout`).
     handshake_timeout: Duration,
     /// Its place among the handshakes of its listener, until it ends.
@@ -101,7 +112,7 @@ impl Machine {
             eof_reported: false,
             records: Records::default(),
             record_since: None,
-            buffer_grown: false,
+            buffer: 0,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             place: None,
         }
@@ -143,6 +154,23 @@ impl Machine {
         }
         let since = *self.record_since.get_or_insert_with(Instant::now);
         (since.elapsed() >= self.parser.timeout()).then_some("partial_packet_timeout")
+    }
+
+    /// Whether the record begun, if there is one, has room to be read to its end
+    /// (`Allowance::room_for_record`). It needs what its buffer takes, or its own
+    /// length, which its plaintext takes next. The parser has taken all the
+    /// plaintext before it.
+    fn record_has_room(&self, allowed: &mut Allowance) -> bool {
+        let Some(length) = self.records.begun() else {
+            return true;
+        };
+        if length <= SHORT_RECORD && self.buffer <= BUFFER_OWN {
+            return true;
+        }
+        let buffer = (length + TLS_READ - 1).next_power_of_two();
+        let buffer = buffer.min(BUFFER_OWN + RECORD_ROOM).max(self.buffer);
+        let memory = length.max(buffer.saturating_sub(BUFFER_OWN));
+        allowed.room_for_record(self.parser.coming().arrived + memory)
     }
 
     /// This machine, its handshake given `timeout`.
@@ -248,14 +276,45 @@ fn plain_ended(read: io::Result<usize>, partial: bool) -> Result<usize, &'static
 struct Records {
     /// The header of the record being read, and how much of it has come.
     header: ([u8; 5], usize),
+    /// Its length, header included, once that has come.
+    length: usize,
     /// What is still to come of its body.
     missing: usize,
+    /// One has ended since `Records::ended`.
+    ended: bool,
 }
 
 impl Records {
     /// No record has begun that is not whole.
     const fn between(&self) -> bool {
         self.header.1 == 0 && self.missing == 0
+    }
+
+    /// The length of the one that has begun, once its header has come.
+    fn begun(&self) -> Option<usize> {
+        (self.missing > 0).then_some(self.length)
+    }
+
+    /// The bytes that have come of the one that has begun.
+    fn came(&self) -> usize {
+        match self.begun() {
+            Some(length) => length - self.missing,
+            None => self.header.1,
+        }
+    }
+
+    /// Those that are to come, as far as is known.
+    const fn rest(&self) -> usize {
+        if self.header.1 > 0 {
+            self.header.0.len() - self.header.1
+        } else {
+            self.missing
+        }
+    }
+
+    /// Whether one has ended since the last time.
+    fn ended(&mut self) -> bool {
+        std::mem::take(&mut self.ended)
     }
 
     fn follow(&mut self, mut bytes: &[u8]) {
@@ -265,6 +324,7 @@ impl Records {
             if self.missing > 0 {
                 take = bytes.len().min(self.missing);
                 self.missing -= take;
+                self.ended |= self.missing == 0;
             } else {
                 take = bytes.len().min(header.len() - *came);
                 header[*came..*came + take].copy_from_slice(&bytes[..take]);
@@ -272,6 +332,8 @@ impl Records {
                 if *came == header.len() {
                     *came = 0;
                     self.missing = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                    self.length = header.len() + self.missing;
+                    self.ended |= self.missing == 0;
                 }
             }
             bytes = &bytes[take..];
@@ -284,6 +346,9 @@ impl Records {
 struct Ciphertext<'a> {
     core: &'a ConnCore,
     records: &'a mut Records,
+    /// `Machine::buffer`.
+    buffer: &'a mut usize,
+    at_most: usize,
     short: bool,
 }
 
@@ -293,6 +358,14 @@ impl io::Read for Ciphertext<'_> {
     /// `TURNS` / `BURST_TIME` bounds rather than looping unboundedly inside
     /// one turn.
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        let buffer = (self.records.came() + into.len()).next_power_of_two();
+        #[cfg(test)]
+        if buffer < *self.buffer {
+            self.core.tls_buffers.lock().unwrap().push(buffer);
+        }
+        *self.buffer = buffer;
+        let at_most = into.len().min(self.at_most);
+        let into = &mut into[..at_most];
         #[cfg(test)]
         let mut asked = into.len();
         #[cfg(not(test))]
@@ -695,16 +768,20 @@ impl Task {
         if !self.state.wants_read() || (!handshake && !self.machine.read_owed) {
             return Ok(CipherRead::Drained);
         }
-        self.machine.buffer_grown |= handshake || !self.machine.records.between();
         let mut reader = Ciphertext {
             core: &self.core,
             records: &mut self.machine.records,
+            buffer: &mut self.machine.buffer,
+            at_most: limit.min(READ_CHUNK),
             short: false,
         };
-        match self
-            .state
-            .read_tls(&mut (&mut reader).take(limit.min(READ_CHUNK) as u64))
-        {
+        let read = self.state.read_tls(&mut reader);
+        let short = reader.short;
+        if handshake {
+            // One of its messages may be in several records, which stay there.
+            self.machine.buffer = self.machine.buffer.max(BUFFER_OWN);
+        }
+        match read {
             Ok(0) if handshake => Err("tls_handshake_eof"),
             Ok(count) => {
                 self.machine.eof |= count == 0;
@@ -717,10 +794,7 @@ impl Task {
                     }
                     return Err(tls_failure(&error));
                 }
-                Ok(CipherRead::Bytes {
-                    count,
-                    short: reader.short,
-                })
+                Ok(CipherRead::Bytes { count, short })
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(CipherRead::Retry),
             Err(error) if retryable(&error) => {
@@ -740,10 +814,10 @@ impl Task {
     /// to 32 KiB that a client at rest would keep: it has `TLS_READ` again
     /// once a read finds it empty, even one that brings nothing.
     fn release_buffer(&mut self) {
-        if self.machine.buffer_grown && self.machine.records.between() {
+        if self.machine.buffer > TLS_READ && self.machine.records.between() {
             let mut offered = Nothing(usize::MAX);
             let _ = self.state.read_tls(&mut offered);
-            self.machine.buffer_grown = offered.0 > TLS_READ;
+            self.machine.buffer = offered.0;
             #[cfg(test)]
             self.core.tls_buffers.lock().unwrap().push(offered.0);
         }
@@ -1350,6 +1424,7 @@ impl Task {
         let mut short = false;
         let mut late = None;
         let mut allowed = self.core.allowance(&self.machine.parser);
+        allowed.records = RECORD_ROOM;
         while scratch.incoming_batch.len() < limit {
             late = None;
             let parsed = self.machine.parser.packet(
@@ -1395,16 +1470,18 @@ impl Task {
             // At most `BURST` reads a turn, each followed by the parser:
             // what the last one decrypted is framed, and recorded heard,
             // before the turn ends.
-            if iterations == BURST || allowed.is_spent() {
+            // A record opens only whole: one that has begun is read to its end,
+            // once it has room.
+            let rest = self.machine.records.rest();
+            if iterations == BURST
+                || allowed.asks_room()
+                || allowed.is_spent() && rest == 0
+                || !self.machine.record_has_room(&mut allowed)
+            {
                 break;
             }
             iterations += 1;
-            // A record opens only whole: one that has begun is read to its end.
-            let at_most = if self.machine.records.between() {
-                allowed.left.min(READ_CHUNK)
-            } else {
-                READ_CHUNK
-            };
+            let at_most = allowed.left.max(rest);
             match self.read_ciphertext(at_most, false) {
                 Ok(CipherRead::Drained) => {}
                 Ok(CipherRead::Retry) => {
@@ -1414,6 +1491,9 @@ impl Task {
                 Ok(CipherRead::Bytes { count: 0, .. }) => {}
                 Ok(CipherRead::Bytes { count, short: less }) => {
                     allowed.takes(count);
+                    if self.machine.records.ended() {
+                        allowed.record_opens();
+                    }
                     self.machine.record_since = None;
                     short = less;
                     observed = None;
@@ -1470,10 +1550,14 @@ impl Task {
             progressed = true;
             ended = true;
         }
-        let buffered = if ended { 0 } else { held(&mut self.state) };
+        let mut behind = Behind::default();
+        if !ended {
+            behind.held = held(&mut self.state) + self.machine.buffer.saturating_sub(BUFFER_OWN);
+            behind.record = self.machine.records.came();
+        }
         progressed |= self
             .core
-            .count_input(&mut self.machine.parser, buffered, allowed)?;
+            .count_input(&mut self.machine.parser, behind, allowed)?;
         // The end the turn read, a TLS error among them, prevails over the
         // input lane's refusal of what it read before.
         if !scratch.incoming_batch.is_empty()
@@ -1684,6 +1768,8 @@ impl Driven for Task {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::net::intake_tests::whole;
+    use crate::net::room::{Holder, OWN};
     use crate::security::{HANDSHAKE_TIMEOUT, Security, TlsFiles};
     use crate::session_time::testing::{system, ticks_of};
     use std::net::TcpListener;
@@ -2956,6 +3042,17 @@ pub(super) mod tests {
                 records.follow(piece);
                 read += piece.len();
                 assert_eq!(records.between(), ends.contains(&read), "{read} by {size}");
+                let start = *ends.iter().rfind(|end| **end <= read).unwrap_or(&0);
+                let end = *ends.iter().find(|end| **end > read).unwrap_or(&read);
+                assert_eq!(records.came(), read - start, "{read} by {size}");
+                assert_eq!(records.ended(), start > read - piece.len());
+                let header = read > start && read < start + 5;
+                assert_eq!(
+                    records.begun(),
+                    (read > start && !header).then_some(end - start)
+                );
+                let known = if header { start + 5 } else { end };
+                assert_eq!(records.rest(), if read > start { known - read } else { 0 });
             }
         }
     }
@@ -3141,31 +3238,28 @@ pub(super) mod tests {
     /// One nanosecond of the writes' monotonic clock.
     const NS: Duration = Duration::from_nanos(1);
 
-    /// A TLS transport whose turns this thread runs, as the single-owner
-    /// pass runs them, past its handshake with a client of the demo
-    /// credentials and settled: the task, its connection, the client, the
-    /// turns' scratch.
-    fn direct(
-        pki: &Pki,
-    ) -> (
+    /// The task, its connection, the client, the turns' scratch.
+    type Direct = (
         Task,
         Connection,
         rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
         ReactorScratch,
-    ) {
+    );
+
+    /// A TLS transport whose turns this thread runs, as the single-owner
+    /// pass runs them, past its handshake with a client of the demo
+    /// credentials and settled.
+    fn direct(pki: &Pki) -> Direct {
         direct_writing(pki, TEST_WRITE_TIMEOUT)
     }
 
     /// `direct`, `write` being the time of a write.
-    fn direct_writing(
-        pki: &Pki,
-        write: Duration,
-    ) -> (
-        Task,
-        Connection,
-        rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
-        ReactorScratch,
-    ) {
+    fn direct_writing(pki: &Pki, write: Duration) -> Direct {
+        direct_with(pki, &TransportLimits::writing(write))
+    }
+
+    /// `direct`, with these limits.
+    fn direct_with(pki: &Pki, limits: &TransportLimits) -> Direct {
         let security = Security::load(&TlsFiles {
             cert: pki.0.join("server.crt"),
             key: pki.0.join("server.key"),
@@ -3174,9 +3268,8 @@ pub(super) mod tests {
         })
         .unwrap();
         let (server, socket) = socket_pair();
-        let limits = TransportLimits::writing(write);
         let pool = Reactors::shared().unwrap();
-        let (core, connection) = open_with(pool, server, Wake::new(), None, true, &limits).unwrap();
+        let (core, connection) = open_with(pool, server, Wake::new(), None, true, limits).unwrap();
         let mut task = Task {
             core,
             state: ServerConnection::new(security.tls).unwrap(),
@@ -3411,6 +3504,122 @@ pub(super) mod tests {
         fn pull(&mut self, _into: &mut [u8], _partial: bool) -> Result<usize, &'static str> {
             panic!("taken in parts");
         }
+    }
+
+    /// What `room` counts for `connection` alone.
+    #[track_caller]
+    fn takes_of(room: &InputRoom, connection: &Connection, held: usize) {
+        assert_eq!(connection.held_input(), held);
+        assert_eq!(room.count(), held.saturating_sub(OWN));
+    }
+
+    /// A long record that a client begins takes the buffer that it needs, once
+    /// its header has come. Its buffer goes back when it opens, and the packet
+    /// that it held counts alone.
+    #[test]
+    fn a_record_begun_takes_the_room_of_its_buffer_until_it_opens() {
+        let pki = pki();
+        let room = Arc::new(InputRoom::new(60_000, PACKET_ROOM));
+        let limits = TransportLimits {
+            room: Some(Arc::clone(&room)),
+            ..TransportLimits::DEFAULT
+        };
+        let (mut task, connection, mut client, mut scratch) = direct_with(&pki, &limits);
+        connection.open_input(0);
+        let packet = whole(16_000);
+        let record = sealed(&mut client, &packet);
+        let (last, begun) = record.split_last().unwrap();
+        // All of it in what the connection has: its header is not whole.
+        takes(&mut task, &client, &mut scratch, &begun[..4]);
+        takes_of(&room, &connection, 0);
+        takes(&mut task, &client, &mut scratch, &begun[4..5_000]);
+        takes_of(&room, &connection, RECORD_ROOM);
+        assert_eq!(connection.core.held().came, 5_000);
+        takes(&mut task, &client, &mut scratch, &begun[5_000..]);
+        assert_eq!(task.machine.buffer, BUFFER_OWN + RECORD_ROOM);
+        takes_of(&room, &connection, RECORD_ROOM);
+        takes(&mut task, &client, &mut scratch, &[*last]);
+        assert_eq!(task.machine.buffer, TLS_READ);
+        takes_of(&room, &connection, packet.len());
+        assert_eq!(connection.core.held().came, packet.len() as u64);
+        connection.settle_input(packet.len() as u32, Owes::Nothing);
+        takes_of(&room, &connection, 0);
+        // A packet of several records asks once, for all of them.
+        let packet = whole(30_000);
+        let records = sealed(&mut client, &packet);
+        let (last, begun) = records.split_last().unwrap();
+        for part in begun.chunks(9_000) {
+            takes(&mut task, &client, &mut scratch, part);
+        }
+        takes_of(&room, &connection, packet.len() + RECORD_ROOM);
+        takes(&mut task, &client, &mut scratch, &[*last]);
+        takes_of(&room, &connection, packet.len());
+        connection.settle_input(packet.len() as u32, Owes::Nothing);
+        // The start of the next record keeps the buffer, which counts, though
+        // nobody knows yet what to ask for.
+        let packet = whole(16_000);
+        let mut records = sealed(&mut client, &packet);
+        records.extend(&sealed(&mut client, &[0xc0, 0])[..3]);
+        takes(&mut task, &client, &mut scratch, &records);
+        assert!(task.machine.buffer > BUFFER_OWN);
+        let buffer = task.machine.buffer - BUFFER_OWN;
+        takes_of(&room, &connection, packet.len() + buffer);
+    }
+
+    /// Without room, a record that has begun is read no further than what the
+    /// buffer of its connection has, for as long as it takes. A short one, that
+    /// may bring acknowledgements, never waits.
+    #[test]
+    fn a_record_without_room_waits_in_the_line_and_a_short_one_passes() {
+        let pki = pki();
+        let room = Arc::new(InputRoom::new(50_000, PACKET_ROOM));
+        let limits = TransportLimits {
+            room: Some(Arc::clone(&room)),
+            ..TransportLimits::DEFAULT
+        };
+        // The socket may have the bytes a little after they are sent.
+        let runs = |task: &mut Task, scratch: &mut ReactorScratch, done: &dyn Fn(&Task) -> bool| {
+            let end = Instant::now() + SET_UP;
+            while !done(task) {
+                assert!(Instant::now() < end, "not done: {:?}", task.core.held());
+                task.readable(false);
+                while task.turn(scratch).unwrap().progress {}
+            }
+        };
+        let in_line = |task: &Task| task.machine.parser.reading.waits();
+        let packet = whole(16_000);
+        let (mut full, holds, mut holder, mut scratch) = direct_with(&pki, &limits);
+        let (mut task, waits, mut waiter, _) = direct_with(&pki, &limits);
+        holds.open_input(0);
+        waits.open_input(0);
+        // The core has not admitted them yet: the room comes back without them.
+        for _ in 0..2 {
+            let record = sealed(&mut holder, &packet);
+            takes(&mut full, &holder, &mut scratch, &record);
+        }
+
+        let record = sealed(&mut waiter, &packet);
+        let before = task.core.received.load(Ordering::Relaxed);
+        (&waiter.sock).write_all(&record).unwrap();
+        runs(&mut task, &mut scratch, &in_line);
+        let read = task.core.received.load(Ordering::Relaxed) - before;
+        assert_eq!(read, TLS_READ as u64);
+        assert!(!task.turn(&mut scratch).unwrap().progress);
+        assert_eq!(task.machine.record_since, None, "its time runs");
+
+        let pubrels: Vec<u8> = (1..=8).flat_map(|id| [0x62, 2, 0, id]).collect();
+        let record = sealed(&mut holder, &pubrels);
+        assert!(record.len() <= SHORT_RECORD);
+        takes(&mut full, &holder, &mut scratch, &record);
+        assert_eq!(holds.queued_incoming(), 10, "a PUBREL waits for room");
+        let record = sealed(&mut holder, &[0xc0, 0].repeat(10 * SHORT_RECORD));
+        (&holder.sock).write_all(&record).unwrap();
+        runs(&mut full, &mut scratch, &in_line);
+        assert_eq!(holds.queued_incoming(), 10);
+
+        holds.settle_input(2 * packet.len() as u32, Owes::Nothing);
+        runs(&mut task, &mut scratch, &|_| waits.queued_incoming() == 1);
+        runs(&mut full, &mut scratch, &|_| holds.queued_incoming() > 10);
     }
 
     /// Each byte counts once, whether the parser takes a packet in one look, in

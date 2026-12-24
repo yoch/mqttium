@@ -259,7 +259,8 @@ impl<H> Entry<H> {
             // Nothing of it has changed since somebody waits.
             return Some(wait.since + PATIENCE);
         }
-        let came = self.held.came - self.time.came;
+        // A TLS record counts whole until it opens, and may hold less.
+        let came = self.held.came.saturating_sub(self.time.came);
         let allowed = PATIENCE + Duration::from_millis(came * 1_000 / RATE);
         Some(self.time.since? + allowed.saturating_sub(self.time.used))
     }
@@ -337,7 +338,8 @@ impl<H: Holder> Room<H> {
 
     /// The packet that `connection` reads, a `pubrel` or not, needs room for
     /// its `length` bytes once `change` is made: whether it has it. Otherwise
-    /// the connection waits, and reads nothing until it is told.
+    /// the connection waits, and reads nothing until it is told. A TLS record
+    /// asks as a `pubrel`: nobody knows what it holds.
     pub(crate) fn ask(
         &self,
         connection: &Arc<H>,

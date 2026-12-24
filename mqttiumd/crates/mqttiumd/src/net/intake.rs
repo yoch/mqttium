@@ -9,7 +9,7 @@
 //!   turn. They are those of the packet in progress (`Parser::coming`), and
 //!   those behind it that the transport holds: on plain TCP what its last read
 //!   has left (`Leftover`), on TLS the plaintext that rustls says it has
-//!   (`tls::held`).
+//!   (`tls::held`), and the buffer of a record that has begun (`tls::Machine`).
 //! - `Held::whole`, the packets that the core has not admitted. `Allowance::ends`
 //!   adds each packet that the parser gives, and `ConnCore::settle_input` takes
 //!   it away.
@@ -17,6 +17,12 @@
 //! So it does not matter which way the parser took a packet: as its bytes came,
 //! or in one look when it was whole in what was read, on plain TCP, or in one
 //! TLS record (`Source::ahead`, `Source::pass`). None of them counts anything.
+//!
+//! A TLS record opens only whole: until then nobody knows what is in it. One that
+//! has begun asks for room as a packet does, in the same line, with two
+//! differences: its client gets no new time with that room, since it may hold
+//! nothing but PUBRELs; and the room goes back when it has opened, since its
+//! plaintext then counts.
 
 use super::room::{ConnectPart, Held, Holder, OWN, Room, Verdict};
 use super::{ConnCore, Incoming, Parser, READ_BUFFER, StalledState, TURN_BYTES, epoch_mark};
@@ -185,6 +191,8 @@ pub(super) struct Reading {
     open: bool,
     /// The CONNECT, that is the first packet, has ended.
     connected: bool,
+    /// The room given, or asked for, is that of a TLS record.
+    record: bool,
     /// What the CONNECT has beyond the bytes of its own while it arrives.
     connect: Option<ConnectPart>,
     /// When the first of those that wait looks at the room again.
@@ -208,6 +216,30 @@ pub(super) struct Coming {
     pub(super) memory: usize,
     /// Those that have arrived count for the time of its client (`Held::came`).
     pub(super) counts: bool,
+}
+
+/// What needs room, and how much.
+#[derive(Clone, Copy)]
+struct Need {
+    length: usize,
+    what: What,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum What {
+    Packet,
+    Pubrel,
+    /// A TLS record that has begun.
+    Record,
+}
+
+/// What a transport holds behind the packet in progress.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Behind {
+    /// The memory of it.
+    pub(super) held: usize,
+    /// The bytes that have come of a TLS record that is not whole.
+    pub(super) record: usize,
 }
 
 /// Whether a turn reads.
@@ -236,8 +268,12 @@ pub(super) struct Allowance {
     connect: bool,
     /// The bytes of the CONNECT that has ended.
     connected: Option<usize>,
-    /// The packet that needs room, and whether it is a PUBREL.
-    asks: Option<(usize, bool)>,
+    asks: Option<Need>,
+    /// What a packet that asks needs besides its length, for the records that
+    /// bring its rest. 0 on plain TCP.
+    pub(super) records: usize,
+    /// The room given to a TLS record that has not opened, if it is one's.
+    record: Option<usize>,
     /// The bytes of the packets that have ended and count.
     whole: usize,
     came: u64,
@@ -272,9 +308,39 @@ impl Allowance {
             self.left = self.left.min(self.own - arrived);
             return Some(header.remaining.min(self.own));
         }
-        self.asks = Some((length, is_pubrel(header.first)));
+        let what = if is_pubrel(header.first) {
+            What::Pubrel
+        } else {
+            What::Packet
+        };
+        let length = length + self.records;
+        self.asks = Some(Need { length, what });
         self.left = 0;
         None
+    }
+
+    /// Whether a TLS record that has begun has room to be read to its end: its
+    /// `length` is that of the packet in progress as far as it has come, and the
+    /// memory of the record until it opens. If not, it asks for that, and the turn
+    /// reads no more. That of a CONNECT takes it as the CONNECT does.
+    pub(super) fn room_for_record(&mut self, length: usize) -> bool {
+        if self.connect || length <= self.fits.max(self.record.unwrap_or_default()) {
+            return true;
+        }
+        let what = What::Record;
+        self.asks = Some(Need { length, what });
+        self.left = 0;
+        false
+    }
+
+    /// A TLS record has opened: what was given for it does not serve the next.
+    pub(super) fn record_opens(&mut self) {
+        self.record = None;
+    }
+
+    /// Whether something needs room, and the turn reads nothing more.
+    pub(super) fn asks_room(&self) -> bool {
+        self.asks.is_some()
     }
 
     /// A packet has ended. One that does not go `to_core` is an
@@ -343,6 +409,8 @@ impl ConnCore {
             connect: false,
             connected: None,
             asks: None,
+            records: 0,
+            record: None,
             whole: 0,
             came: 0,
         };
@@ -350,9 +418,14 @@ impl ConnCore {
             let read = intake.read.load(Ordering::Relaxed) as usize;
             let given = intake.given.load(Ordering::Relaxed) as usize;
             allowed.own = OWN.saturating_sub(intake.whole());
-            allowed.fits = allowed.own.max(given);
-            let packet = given.saturating_sub(read);
             let reading = &parser.reading;
+            allowed.fits = allowed.own;
+            if reading.record {
+                allowed.record = Some(given);
+            } else {
+                allowed.fits = allowed.own.max(given);
+            }
+            let packet = given.saturating_sub(read);
             allowed.connect = !(reading.open || reading.connected);
             let left = if allowed.connect {
                 // Its rest, and what may come behind it.
@@ -373,12 +446,13 @@ impl ConnCore {
     }
 
     /// After that turn, before the core can take what it has read: counts it,
-    /// `buffered` bytes of which wait behind the packet in progress, and asks
-    /// for the room of that packet. Whether it has just been given.
+    /// with what is `behind` the packet in progress, and asks for the room that
+    /// this one needs, or the record that brings more. Whether it has just been
+    /// given.
     pub(super) fn count_input(
         self: &Arc<Self>,
         parser: &mut Parser,
-        buffered: usize,
+        behind: Behind,
         allowed: Allowance,
     ) -> Result<bool, &'static str> {
         let intake = &self.intake;
@@ -392,10 +466,11 @@ impl ConnCore {
             ..
         } = parser.coming();
         let reading = &mut parser.reading;
-        let connect = if allowed.connect {
-            memory
+        let (connect, read) = if allowed.connect {
+            // Nothing opened is behind a CONNECT that is not whole.
+            (memory + behind.held, arrived.min(OWN))
         } else {
-            allowed.connected.unwrap_or_default()
+            (allowed.connected.unwrap_or_default(), arrived + behind.held)
         };
         if connect > OWN {
             let part = reading.connect.get_or_insert_with(|| room.connect_part());
@@ -407,20 +482,25 @@ impl ConnCore {
             reading.connected = true;
             *intake.connect.lock().expect("connect lock") = reading.connect.take();
         }
-        let partial = if allowed.connect {
-            arrived.min(OWN)
-        } else {
-            arrived
-        };
-        let read = partial + buffered;
         reading.came += allowed.came;
-        let counts = counts && !allowed.connect;
-        let came = reading.came + if counts { partial as u64 } else { 0 };
+        // Those of a record count as they come. Once it is open, only what does
+        // among its packets.
+        let came = if allowed.connect {
+            0
+        } else {
+            behind.record + if counts { arrived } else { 0 }
+        };
+        let came = reading.came + came as u64;
         // What may be a packet that counts nowhere does not count either.
         let read = if read > SHORT_PACKET { read as u32 } else { 0 };
-        // The packet that was given room has ended, or was dropped.
-        let given = intake.given.load(Ordering::Relaxed);
-        let ended = given != 0 && (allowed.came != 0 || allowed.whole != 0 || partial == 0);
+        // The packet that was given room has ended, or was dropped; or the
+        // record has opened.
+        let ended = if reading.record {
+            allowed.record.is_none()
+        } else {
+            allowed.came != 0 || allowed.whole != 0 || arrived == 0
+        };
+        let ended = ended && intake.given.load(Ordering::Relaxed) != 0;
         let change = |core: &Self| {
             let intake = &core.intake;
             intake.read.store(read, Ordering::Relaxed);
@@ -433,8 +513,10 @@ impl ConnCore {
             }
         };
         reading.waits = allowed.asks.is_some();
-        if let Some((length, pubrel)) = allowed.asks.filter(|_| reading.open) {
-            let has_room = room.ask(self, length, pubrel, Instant::now(), change);
+        if let Some(Need { length, what }) = allowed.asks.filter(|_| reading.open) {
+            reading.record = what == What::Record;
+            let new_time = what == What::Packet;
+            let has_room = room.ask(self, length, !new_time, Instant::now(), change);
             reading.waits = !has_room;
             return Ok(has_room);
         }
@@ -467,7 +549,7 @@ impl ConnCore {
             stalled.unpaid_ack = None;
         }
         let allowed = self.allowance(parser);
-        self.count_input(parser, 0, allowed)?;
+        self.count_input(parser, Behind::default(), allowed)?;
         self.push_incoming_batch(batch, stalled, None)?;
         self.enter_input_end(failure)?;
         Ok(true)

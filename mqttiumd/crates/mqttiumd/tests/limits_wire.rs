@@ -2998,10 +2998,15 @@ mod tls {
 
     /// A broker of these credentials whose configuration file has `lines`.
     pub fn broker(pki: &Pki, lines: &str) -> Broker {
+        broker_with(pki, lines, &[])
+    }
+
+    pub fn broker_with(pki: &Pki, lines: &str, extra: &[&str]) -> Broker {
         let file = pki.dir.join("mosquitto.conf");
         std::fs::write(&file, format!("allow_anonymous false\n{lines}")).unwrap();
         let mut args = args(pki);
         args.extend(["-c".to_owned(), file.to_str().unwrap().to_owned()]);
+        args.extend(extra.iter().map(|&arg| arg.to_owned()));
         Broker::start(&args.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
@@ -3575,6 +3580,55 @@ fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
     });
     assert_eq!(closed.count(), 2, "the two silent clients");
     drop((silent, little, sender, source, broker));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clients begin a long TLS record and never end it: what the broker must keep of
+/// these records needs more than the part of the packets that arrive, 4 MiB here.
+/// Another client gets a long message through, as those that keep the room for
+/// nothing lose their connection.
+#[test]
+fn tls_records_never_ended_leave_the_room_to_the_others() {
+    // The part has room for 186 of them: 24 KiB for each, 2 of them its own.
+    const SILENT: usize = 195;
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-limits-pki-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ids: Vec<_> = (0..SILENT).map(|n| format!("silent-{n}")).collect();
+    ids.push("other".to_owned());
+    let pki = tls::pki(&dir, &ids);
+    let broker = tls::broker_with(
+        &pki,
+        "mqttiumd_transit_messages_limit 12M\n",
+        &["--max-connections", "200"],
+    );
+    let mut clients: Vec<_> = (ids.iter())
+        .map(|id| {
+            let mut client = tls::TlsClient::open(broker.addr, &pki).unwrap();
+            assert_eq!(client.connect(id), 0);
+            client
+        })
+        .collect();
+    let mut other = clients.pop().unwrap();
+    let topic = "atelier/capteur-1/etat";
+    let begun = publish(topic, 1, false, 1, None, &[b'x'; 16_000]);
+    for silent in &mut clients {
+        let record = silent.seal(&begun);
+        silent.send_sealed(&record[..record.len() - 1]).unwrap();
+    }
+    // The longest packet, but for a few bytes.
+    let long = publish(topic, 1, false, 1, None, &vec![b'l'; (1 << 20) - 64]);
+    let start = Instant::now();
+    other.send(&long);
+    assert_eq!(other.read().expect("PUBACK").0, 0x40);
+    elapsed(start, "the message of the other client");
+    let closed = broker
+        .count(|e| kind(e) == "connection_closed" && detail(e, "code") == "packet_room_needed");
+    assert!((1..=SILENT).contains(&closed), "{closed} closed");
+    drop((clients, other, broker));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
