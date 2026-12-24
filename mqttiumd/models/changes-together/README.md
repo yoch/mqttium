@@ -33,8 +33,12 @@ written.
    own client, or for a place among those in flight. Else one client that sends two
    SUBSCRIBEs in a row would hold everybody.
 7. **What waits outside the line goes before the next group.** The line is tried first
-   when an answer comes, and its head may be a change.
-8. **The owner has room for every answer.** Before it sends a change, it counts the
+   when an answer comes, and its head may be a change. That change gives way once, to
+   all those that are ready together, then it goes.
+8. **Only what is ready counts, in 6 and in 7:** what would go at once if no change were
+   in flight. A CONNECT may wait for a place among the sessions, and that may take
+   hours. So a command asks for the end of the changes last, after all that it needs.
+9. **The owner has room for every answer.** Before it sends a change, it counts the
    subscriptions that those in flight add, and never what they remove. If the change
    does not fit while others are in flight, it waits for their end, as in 5. It is
    refused only when nothing in flight may still free a place.
@@ -84,6 +88,11 @@ nothing of the store but its answers. **No flow holds another for ever.**
   (`mut-only-new-ones-stop`). Without rule 7, the
   changes of the line follow each other before what is outside
   (`mut-the-head-does-not-give-way`).
+- *What waits outside may wait for something else too*, and nobody knows for how long.
+  A change that let it go first until it is gone could wait for ever
+  (`mut-waits-for-what-is-not-ready`). So could one that gives way each time that
+  something is ready (`mut-always-gives-way`). A group that closed for it would take
+  nobody forward: the changes would go one after the other again.
 - *A change that waits* is behind a fixed number of packets too. A publication that
   comes later finds a change in flight, and goes behind it in the line. What must hold
   is that the line is tried before what is new, or a new change could take each free
@@ -100,8 +109,7 @@ nothing of the store but its answers. **No flow holds another for ever.**
 | `TheyAgree` | Once no change is in flight, the owner knows the subscriptions and the number of the store. |
 | `TheOwnerHasRoom` | The owner has a row for every answer, in whatever order they come. |
 | `NoChangePassesWhatWaits` | No change goes beside those whose end something waits for. |
-
-| `EveryPublicationGoes`, `EveryChangeGoes`, `EveryOutsiderGoes` | What waits goes in the end, though the others never stop. |
+| `EveryPublicationGoes`, `EveryChangeGoes`, `EveryOutsiderGoes` | What waits goes in the end, though the others never stop. What waits outside the line goes if it is ready from some moment on. |
 
 In `MChangesTogether` the clients send a fixed number of packets and no deadlock is
 allowed: every packet is served in the end, whatever fails.
@@ -112,6 +120,8 @@ allowed: every packet is served in the end, whatever fails.
   between them: `MWillsBesideChanges`, in `wills-together`. Here they are only what waits
   outside the line. No session begins, ends or is taken over beside a change.
 - A publication sent again after a fence: it names a new number, so it waits as in 5.
+- A publication in the line that waits for a receipt. It holds those behind it, as
+  today; the new changes go meanwhile, and it closes the group when it is ready.
 - The retained messages of a SUBSCRIBE. They are chosen by its own command, from the
   subscriptions of its own session; no retained message goes to the store beside a
   change, as no publication does.
@@ -133,7 +143,7 @@ python ../tools/formal/run_tlc.py --models-dir models/changes-together
 
 | Model action | Rule | In the code | Replay |
 | - | - | - | - |
-| `ChangeComes` | 3, 6, 8 | `Owner::plan_pubsub_packet`: a SUBSCRIBE or an UNSUBSCRIBE goes, or is handed back and waits in the line (`Runtime::defer`) | to be written with the code |
+| `ChangeComes` | 3, 6, 9 | `Owner::plan_pubsub_packet`: a SUBSCRIBE or an UNSUBSCRIBE goes, or is handed back and waits in the line (`Runtime::defer`) | to be written with the code |
 | `PublicationComes` | 5 | `Owner::routes_may_move` | to be written with the code |
 | `HeadGoes`, `HeadIsTold` | 3, 5, 6 | the packets that wait are tried again at an answer, the oldest first (`Runtime::pop_selected_input`) | to be written with the code |
 | `TakeAnswer` | 4 | `Owner::plan_pubsub_result`, `Change::ControlEnd` | to be written with the code |
@@ -141,6 +151,8 @@ python ../tools/formal/run_tlc.py --models-dir models/changes-together
 | `CommitOfUnknownOutcome` | none | `apply_group` answers `PendingOrUnknown` for each member | to be written with the code |
 | `Resolve` | none | `Owner::plan_pubsub_deadline` emits `ResolveAndFence` | to be written with the code |
 | `Done` | none | nothing is left | none |
-| `ComesOutside`, `GoesOutside` | 6, 7 | what is refused outside the line because a change is in flight: `Owner::will_discovery_startable`, the session commands (`plan_session_open` and the others that ask `control_pending`), `plan_fenced_reissue` | to be written with the code |
+| `ComesOutside`, `OutsiderIsTold`, `GoesOutside` | 6, 7, 8 | what is refused outside the line because a change is in flight: `Owner::will_discovery_startable`, the session commands (`plan_session_open` and the others that ask `control_pending`), `plan_fenced_reissue` | to be written with the code |
+| `HeadGivesWay` | 7, 8 | `Runtime::before_change`, once for each change (`others_went`) | to be written with the code |
+| `ReadinessTurns` | 8 | what the lifecycle choice reads beside the change: places, receipts, room (`Runtime::lifecycle_external`) | to be written with the code |
 | `Comes` | 3, 6 | as `ChangeComes` and `PublicationComes` | to be written with the code |
 | `Answered` | 4 | as `TakeAnswer`: the answer frees a place, then the line is tried first (`Runtime::retry_deferred`) | to be written with the code |

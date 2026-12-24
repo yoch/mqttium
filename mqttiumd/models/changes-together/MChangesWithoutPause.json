@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "proposed",
-  "summary": "Clients that subscribe and clients that publish without pause: a group of changes closes as soon as something waits for its end, in the line or outside it, and what waits outside goes before the next group. No flow holds another for ever.",
+  "summary": "Clients that subscribe and clients that publish without pause: a group of changes closes as soon as something waits for its end and for nothing else, in the line or outside it, and what waits outside goes before the next group. No flow holds another for ever.",
   "issues": [
     648
   ],
@@ -98,6 +98,28 @@
       }
     },
     {
+      "config": "MChangesWithoutPause-mut-always-gives-way.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryChangeGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesWithoutPause-mut-waits-for-what-is-not-ready.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryChangeGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
       "config": "MChangesWithoutPause-mut-the-head-does-not-give-way.cfg",
       "kind": "guard",
       "expect": "liveness",
@@ -125,6 +147,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoneWaitsOutsideWitness"
+    },
+    {
+      "config": "MChangesWithoutPause-reach-changes-beside-one-not-ready.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoChangePassesWhatIsNotReadyWitness"
     }
   ]
 }
