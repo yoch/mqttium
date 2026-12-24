@@ -620,10 +620,16 @@ impl World {
             Recipe::SessionLifecycle(_) | Recipe::WillPublication(_) => {
                 panic!("lifecycle command needs its own facts")
             }
-            Recipe::RetainedPublication(_)
-            | Recipe::RetainedQos0(_)
-            | Recipe::ReplaySubscriptions(_)
-            | Recipe::ReplayPage(_) => panic!("retained command needs its own facts"),
+            Recipe::RetainedQos0(_) | Recipe::ReplaySubscriptions(_) | Recipe::ReplayPage(_) => {
+                panic!("retained command needs its own facts")
+            }
+            Recipe::RetainedPublication(retained) => {
+                assert!(command.payload.is_some());
+                CommitFacts::PublicationAdmitted {
+                    publication: retained.admission.publication,
+                    exchange: retained.admission.source.exchange,
+                }
+            }
             Recipe::AnnotatedPublication(annotated) => {
                 assert!(command.payload.is_some());
                 let admit = annotated.inner.admission().expect("an admission");

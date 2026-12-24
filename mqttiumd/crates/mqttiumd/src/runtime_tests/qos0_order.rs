@@ -535,6 +535,41 @@ fn a_message_that_waits_leaves_between_two_answers_of_one_commit() {
     });
 }
 
+/// A client publishes a retained message while the retained Will of another one
+/// is with the store, on the same topic. The store ends on the message, and so
+/// does a reader at QoS 0: it has the Will first, whichever of the two is ready
+/// when the answer for the Will comes.
+#[test]
+fn a_retained_message_does_not_pass_the_will_before_it() {
+    both_modes(|mode, runtime, _| {
+        let (reader, mut reading) = client(runtime, b"reader", 8);
+        subscribe(runtime, reader, TOPIC, 0);
+        settle(runtime);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        let (lost, mut client_lost) = peer(runtime);
+        let mut connect = will_connect(b"lost", SessionExpiry::OnDisconnect);
+        connect.keep_alive = 0;
+        let will = connect.will.as_mut().unwrap();
+        will.retain = true;
+        will.topic = SharedBytes::copy_from(&[TOPIC], 1).unwrap();
+        will.payload = SharedBytes::copy_from(b"w", 1).unwrap();
+        runtime.connect(lost, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client_lost).0, 0x20);
+        quiet(runtime);
+        runtime.close(lost, "test_close").unwrap();
+        until(runtime, |r| r.owner.will_status().admission_pending);
+        publish(runtime, publisher, KEPT, TOPIC, b'm');
+        runtime.drain_inputs().unwrap();
+        assert!(runtime.owner.will_status().admission_pending);
+        assert_eq!(payloads(runtime, &mut reading, 2, true), "wm", "{mode}");
+        settle(runtime);
+        let (late, mut late_reading) = client(runtime, b"late", 8);
+        subscribe(runtime, late, TOPIC, 0);
+        assert_eq!(payloads(runtime, &mut late_reading, 1, true), "m", "{mode}");
+    });
+}
+
 /// A message stored at QoS 1 closes no lane: the first is not acknowledged,
 /// the last waits in the store, behind those one read brings, and a live one
 /// at QoS 0 is sent.

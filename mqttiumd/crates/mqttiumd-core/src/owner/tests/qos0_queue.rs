@@ -819,7 +819,7 @@ fn state(world: &mut World, connection: u64, order: u64, text: &[u8]) -> [Vec<Ve
 
 /// `readers`, one of which publishes too: retained messages at QoS 0.
 fn two_publishers(accepting: u64) -> World {
-    let mut world = readers_with(accepting);
+    let mut world = readers_of(accepting, 16);
     world.owner.lifecycle_enabled = true;
     world
 }
@@ -848,14 +848,16 @@ fn a_retained_message_waits_for_the_one_of_another_client() {
         assert_eq!(both(&live(&mut world, 11, 2, TOPIC, b"y")), each(&[b"y"]));
         assert_eq!(state(&mut world, 11, 3, b"off"), nothing());
         assert_eq!(both(&live(&mut world, 11, 4, TOPIC, b"z")), nothing());
-        let other = live(&mut world, 11, 5, OTHER, b"x");
+        let other = retained(qos0_packet(11, 5, OTHER), b"x");
+        let other = answered(&mut world, other);
         assert_eq!(both(&other), [vec![], vec![&b"x"[..]]]);
         let (answer, expected) = if stored {
             (committed(&first), &[&b"on"[..], b"off", b"z"][..])
         } else {
             (rejected(&first), &[&b"off"[..], b"z"][..])
         };
-        assert_eq!(both(&answered(&mut world, answer)), each(expected));
+        let sent = answered(&mut world, answer);
+        assert_eq!((both(&sent), losses(&sent)), (each(expected), vec![]));
         // Nothing is open any more: the next one leaves at once.
         assert_eq!(state(&mut world, 11, 6, b"on"), each(&[b"on"]));
     }

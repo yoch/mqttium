@@ -355,6 +355,10 @@ impl Flow {
 
     /// The Will of the producer, at QoS 0 without RETAIN: its command.
     fn will(&mut self, topic: &[u8], value: &[u8]) {
+        self.will_with(Qos::AtMostOnce, false, topic, value);
+    }
+
+    fn will_with(&mut self, qos: Qos, retain: bool, topic: &[u8], value: &[u8]) {
         assert!(self.offer(Input::DiscoverWills, None));
         let effect = self.wills.take().expect("a reading");
         let will = WillIntent {
@@ -368,8 +372,8 @@ impl Flow {
             client_id: bytes(b"p1-producer"),
             owner: None,
             spec: WillSpec {
-                retain: false,
-                qos: Qos::AtMostOnce,
+                retain,
+                qos,
                 topic: bytes(topic),
                 payload: bytes(value),
             },
@@ -486,7 +490,8 @@ impl Flow {
                 },
             ),
             Recipe::WillPublication(c) => (
-                None,
+                (c.live_retain.is_some())
+                    .then(|| (c.topic.as_slice().to_vec(), value(&command.payload))),
                 CommitFacts::WillPublished {
                     will: c.will,
                     publication: c.publication,
@@ -1383,6 +1388,10 @@ fn asks(flow: &mut Flow, retain_handling: u8) -> OperationId {
 }
 
 fn asks_with(flow: &mut Flow, connection: u64, options: u8) -> OperationId {
+    asks_at(flow, connection, Qos::AtLeastOnce, options)
+}
+
+fn asks_at(flow: &mut Flow, connection: u64, qos: Qos, options: u8) -> OperationId {
     let mut input = subscribe(connection, 9, ASKED);
     if let Input::Packet {
         packet: InboundPacket::Subscribe { filters, .. },
@@ -1390,6 +1399,7 @@ fn asks_with(flow: &mut Flow, connection: u64, options: u8) -> OperationId {
     } = &mut input
     {
         let mut filter = filters.as_slice()[0].clone();
+        filter.qos = qos;
         filter.options =
             crate::contract::pubsub::SubscriptionOptions::from_bits(options).expect("options");
         *filters = crate::contract::pubsub::FilterList::copy_from(&[filter]).expect("short");
@@ -1718,7 +1728,6 @@ fn a_refused_message_does_not_end_a_second_issue() {
             }
             flow.fire(old);
             flow.run();
-            flow.world.owner.pubsub.retained.check();
             let had = flow.frames.iter().filter(|frame| frame.0 == 12);
             let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
             let expected: &[u8] = if stored { b"new" } else { b"old" };
@@ -1726,6 +1735,85 @@ fn a_refused_message_does_not_end_a_second_issue() {
             assert_eq!(flow.stored[ASKED], b"old");
         }
     }
+}
+
+/// A later message ends the second issue of an older one only for the clients
+/// that it is for. One that subscribes behind both has neither: it gets the
+/// older one, which was retained, though the later one is stored meanwhile
+/// (`Notes`, in the model `MRetainedValue`).
+#[test]
+fn a_later_message_ends_the_second_issue_for_its_receivers_only() {
+    let mut flow = Flow::new();
+    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"old"));
+    let old = flow.newest();
+    assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"new"));
+    let new = flow.newest();
+    asks(&mut flow, 0);
+    let _ = flow.lane.pop_front();
+    let done = flow.execute();
+    flow.answer(done, StoreOutcome::PendingOrUnknown);
+    flow.commit();
+    for operation in [old, new, old] {
+        flow.fire(operation);
+    }
+    flow.run();
+    assert_eq!(flow.frames, [(12, b"old".to_vec(), true)]);
+    assert_eq!(flow.stored[ASKED], b"old");
+}
+
+/// The receivers have the first message, or the retained Will, at QoS 1: it has
+/// no copy in memory. It counts in the order of its topic all the same, and the
+/// message at QoS 0 of another client waits for its answer (`Open`, in the model
+/// `MRetainedValue`).
+#[test]
+fn a_retained_message_waits_for_a_command_without_copies() {
+    for will in [false, true] {
+        for stored in [true, false] {
+            let mut flow = Flow::new();
+            if will {
+                flow.will_with(Qos::AtLeastOnce, true, TOPIC, b"on");
+            } else {
+                flow.one(b"on");
+            }
+            flow.from = 11;
+            flow.zero(b"off");
+            assert_eq!(flow.frames, [], "will {will}");
+            if stored {
+                flow.commit();
+            } else {
+                flow.refuse();
+            }
+            let had: Vec<_> = (flow.frames.iter())
+                .filter_map(|(to, value, _)| (value == b"off").then_some(*to))
+                .collect();
+            assert_eq!(had, [11, 12], "will {will}, stored {stored}");
+        }
+    }
+}
+
+/// The copies of a message are for the readers that were there when it was
+/// received. One that subscribes while they wait gets the value of the store,
+/// and no older one after it.
+#[test]
+fn a_reader_that_subscribes_meanwhile_gets_no_older_copy() {
+    let mut flow = Flow::new();
+    asks_at(&mut flow, 11, Qos::AtMostOnce, 0);
+    flow.commit();
+    assert!(flow.publish(Qos::AtLeastOnce, ASKED, b"on"));
+    let on = flow.newest();
+    flow.from = 11;
+    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"off"));
+    asks_at(&mut flow, 12, Qos::AtMostOnce, 0);
+    let done = flow.execute();
+    flow.answer(done, StoreOutcome::PendingOrUnknown);
+    flow.commit();
+    flow.commit();
+    let mut had = vec![(12, b"off".to_vec(), true)];
+    assert_eq!(flow.frames, had);
+    flow.fire(on);
+    flow.run();
+    had.extend([(11, b"on".to_vec(), false), (11, b"off".to_vec(), false)]);
+    assert_eq!(flow.frames, had);
 }
 
 /// A client subscribes behind two messages of its topic, from two publishers,
@@ -2424,8 +2512,8 @@ fn whoever_publishes_a_receiver_ends_with_the_stored_value() {
         flow.run();
         assert_eq!(flow.waiting(), [], "seed {seed}: one is not decided");
         assert!(flow.world.owner.qos0_queues.is_settled(), "seed {seed}");
-        assert!(narrow || flow.dropped == 0, "seed {seed}");
-        short += flow.dropped;
+        assert!(narrow || flow.missed == 0, "seed {seed}");
+        short += flow.missed;
         for to in [11, 12] {
             let had: Vec<_> = (flow.frames.iter())
                 .filter(|(connection, _, _)| *connection == to)
@@ -2434,7 +2522,7 @@ fn whoever_publishes_a_receiver_ends_with_the_stored_value() {
             let states = had.iter().filter(|(_, (_, retained))| *retained);
             let states: Vec<_> = states.map(|(value, _)| *value).collect();
             assert!(states.is_sorted(), "seed {seed}, {to}: {states:?}");
-            if flow.dropped == 0 {
+            if flow.missed == 0 {
                 let stored = flow.stored.get(TOPIC);
                 assert_eq!(states.last().copied(), stored, "seed {seed}, {to}");
             }
