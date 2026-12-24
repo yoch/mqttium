@@ -344,8 +344,8 @@ mod tests {
             seed as usize % below
         };
         let levels = ["", "a", "a", "a", "ab", "b", "$a", "+", "+"];
-        let ends = ["a", "ab", "b", "+", "#", "#"];
-        let names = ["a", "a", "a", "ab", "b", "$a", "c"];
+        let ends = ["", "a", "ab", "b", "+", "#", "#"];
+        let names = ["", "a", "a", "a", "ab", "b", "$a", "c"];
         let mut tree = FilterTree::default();
         let mut live: Vec<(String, usize)> = Vec::new();
         let (mut most, mut met) = (0, 0);
@@ -377,7 +377,7 @@ mod tests {
                 assert_eq!(tree.matching(&topic), expected, "{topic} of {live:?}");
             }
         }
-        assert!(most > 90 && met > 5_000, "{most} filters, {met} matches");
+        assert!(most > 90 && met > 25_000, "{most} filters, {met} matches");
         for (filter, route) in live {
             tree.remove(&filter, route);
         }
