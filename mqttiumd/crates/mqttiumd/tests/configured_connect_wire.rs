@@ -334,8 +334,10 @@ fn a_packet_may_arrive_slowly_but_a_connect_has_its_time_in_all() {
     }
     assert!(start.elapsed() > Duration::from_secs(2));
     assert_eq!(read_packet(&mut client).unwrap(), (0x40, vec![0, 7]));
+    let sent = Instant::now();
     client.write_all(&publish[..9]).unwrap();
     let (closed, read) = closure(&mut client, Duration::from_secs(5));
+    let closed = closed.map(|_| sent.elapsed());
     let closed = closed.expect("a silent packet is closed");
     assert!(
         closed >= Duration::from_millis(900) && closed < Duration::from_secs(3),
@@ -343,6 +345,7 @@ fn a_packet_may_arrive_slowly_but_a_connect_has_its_time_in_all() {
     );
     assert_eq!(read, [0u8; 0]);
 
+    let opened = Instant::now();
     let mut stranger = TcpStream::connect(broker.addr).unwrap();
     let mut writer = stranger.try_clone().unwrap();
     let writer = std::thread::spawn(move || {
@@ -356,6 +359,7 @@ fn a_packet_may_arrive_slowly_but_a_connect_has_its_time_in_all() {
         }
     });
     let (closed, read) = closure(&mut stranger, Duration::from_secs(5));
+    let closed = closed.map(|_| opened.elapsed());
     let closed = closed.expect("a CONNECT that does not end is closed");
     assert!(
         closed >= Duration::from_millis(900) && closed < Duration::from_secs(3),

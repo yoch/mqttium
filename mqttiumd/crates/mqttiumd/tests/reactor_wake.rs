@@ -1774,8 +1774,8 @@ fn keep_alive_closes_a_silent_client_among_idle_ones_after_one_and_a_half_times(
         let (first, connack) = read_packet(&mut stream);
         assert_eq!((first, connack[1]), (0x20, 0), "CONNACK expected");
         // The last packet: a PINGREQ, answered, then silence.
-        stream.write_all(&[0xc0, 0]).unwrap();
         let sent = Instant::now();
+        stream.write_all(&[0xc0, 0]).unwrap();
         assert_eq!(read_packet(&mut stream).0, 0xd0, "PINGRESP expected");
         let rest = read_until_close(&mut stream);
         let closed = sent.elapsed();

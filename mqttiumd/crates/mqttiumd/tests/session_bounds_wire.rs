@@ -282,13 +282,14 @@ fn max_keepalive_announces_and_refuses_as_mosquitto() {
     let mut silent = Vec::new();
     for asked in [60, 0] {
         let id = format!("ka5-{asked}");
+        let sent = Instant::now();
         let (stream, connack) = Connect {
             keep_alive: asked,
             ..Connect::new(id.as_bytes(), true)
         }
         .send(broker.addr);
         assert_eq!(property(&connack, 0x13), Some(1), "{id}: Server Keep Alive");
-        silent.push((id, stream, Instant::now()));
+        silent.push((id, stream, sent, Instant::now()));
     }
     let (stream, connack) = Connect {
         keep_alive: 1,
@@ -314,14 +315,14 @@ fn max_keepalive_announces_and_refuses_as_mosquitto() {
         assert_eq!(connack, [0, 0], "{id}: no session left by the refusal");
         disconnect(stream);
     }
-    for (id, mut stream, connected) in silent {
+    for (id, mut stream, sent, connected) in silent {
         let left = Duration::from_millis(2_000).saturating_sub(connected.elapsed());
         assert!(
             closed_within(&mut stream, left).is_some(),
             "{id}: not closed 2 s after its CONNACK"
         );
         assert!(
-            connected.elapsed() >= Duration::from_millis(1_400),
+            sent.elapsed() >= Duration::from_millis(1_500),
             "{id}: closed before one and a half times the Server Keep Alive"
         );
     }

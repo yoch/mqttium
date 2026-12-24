@@ -1184,9 +1184,9 @@ fn a_client_without_connect_is_closed_after_its_handshake() {
     placed(&stalled);
     let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
     let mut conn = rustls::ClientConnection::new(client, name).unwrap();
+    let opened = Instant::now();
     let mut sock = TcpStream::connect_timeout(&address, PATIENCE).unwrap();
     sock.set_read_timeout(Some(PATIENCE)).unwrap();
-    let accepted = Instant::now();
     while conn.is_handshaking() {
         conn.complete_io(&mut sock).expect("handshake");
     }
@@ -1195,7 +1195,7 @@ fn a_client_without_connect_is_closed_after_its_handshake() {
     }
     let placed = Instant::now();
     sock.read_to_end(&mut Vec::new()).expect("closed");
-    let (since_accept, since_place) = (accepted.elapsed(), placed.elapsed());
+    let (since_accept, since_place) = (opened.elapsed(), placed.elapsed());
     assert!(
         since_accept > Duration::from_millis(2500) && since_place > Duration::from_millis(1500),
         "closed {since_accept:?} after its accept, {since_place:?} after its handshake"
