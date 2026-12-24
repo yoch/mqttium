@@ -239,7 +239,9 @@ fn a_silent_connection_is_closed_at_its_time_and_looked_at_once() {
         assert!(timed <= 3, "{timed} timed wake-ups for two instants");
         let looks = connection.socket_reads();
         // At the accept, for the byte, before it is late, and before the end.
-        assert!(looks <= 4, "{looks} looks at {} bytes", first.len());
+        // The poll may report twice a byte that comes while it reports the
+        // registration.
+        assert!(looks <= 5, "{looks} looks at {} bytes", first.len());
     }
 }
 
