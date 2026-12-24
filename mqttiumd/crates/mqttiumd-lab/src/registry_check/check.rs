@@ -214,16 +214,11 @@ fn admission_limits(shadow: &Shadow, profile: &Profile, big: bool) -> &'static s
     if length > ACCOUNT_BYTES {
         return "permanent";
     }
-    // A lease keeps the payload until the exchange awaits its PUBREL.
+    // A lease keeps the payload until the store has answered.
     let busy: u64 = shadow
         .slots
         .values()
-        .filter(|slot| {
-            matches!(
-                slot.belief,
-                Belief::AdmissionPending { .. } | Belief::AnswerHeld { resent: false, .. }
-            )
-        })
+        .filter(|slot| matches!(slot.belief, Belief::AdmissionPending { .. }))
         .map(|_| PAYLOAD.len() as u64)
         .sum();
     if held >= MAX_EXCHANGES || busy + length > ACCOUNT_BYTES {

@@ -148,10 +148,9 @@ pub struct OwnerConfig {
     pub session_qos2_exchanges: NonZeroU32,
     /// The account charged for the exchanges this owner holds.
     pub account: AccountId,
-    /// Payload bytes of the publications this owner is admitting or
-    /// acknowledging: an exchange holds its payload until its QoS 1
-    /// acknowledgement ends it or until it awaits its PUBREL, which holds
-    /// an exchange and no byte.
+    /// Payload bytes of the publications this owner is admitting: an
+    /// exchange holds its payload until the store has answered, then its
+    /// place and no byte.
     pub payload_bytes: PayloadBytes,
     /// What the messages on their way to the receivers may count: those
     /// published at QoS 0, each its payload once and a part for each of its
@@ -6023,6 +6022,7 @@ impl Owner {
                     return Err(STALE);
                 }
                 self.store_returned(slot, &admission);
+                self.return_payload(slot)?;
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
                 held.admission = Some(admission);
@@ -6051,6 +6051,7 @@ impl Owner {
                 }
                 if let Some(admission) = &admission {
                     self.store_returned(slot, admission);
+                    self.return_payload(slot)?;
                 }
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
@@ -6231,23 +6232,26 @@ impl Owner {
         Ok(())
     }
 
-    /// The exchange at `index` now awaits the PUBREL of its client. Its
-    /// publication is committed and no longer in this process: the lease
-    /// keeps the exchange and returns the bytes of the payload, as the
-    /// lease of an exchange recovered from the store holds none (record
-    /// 0061).
+    /// The exchange at `index` now awaits the PUBREL of its client.
     fn await_pubrel(&mut self, index: usize) -> Result<(), CoreFault> {
-        let lease = self.slots[index].lease;
-        let kept = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
-        let lease = self
-            .leases
-            .lighten(lease, kept)
-            .ok_or(CoreFault::StalePlan)?;
+        self.return_payload(index)?;
         self.unindex_slot_state(index);
-        let held = &mut self.slots[index];
-        held.lease = lease;
-        held.state = SlotState::AwaitPubrel;
+        self.slots[index].state = SlotState::AwaitPubrel;
         self.index_slot_state(index);
+        Ok(())
+    }
+
+    /// The store answered the publication of the exchange at `index`: its
+    /// payload is no longer in this process. The lease keeps the exchange and
+    /// returns the bytes, as the lease of an exchange recovered from the store
+    /// holds none (record 0061): the answer may wait for a client that reads
+    /// nothing, and the publications of the others need the room meanwhile.
+    fn return_payload(&mut self, index: usize) -> Result<(), CoreFault> {
+        let kept = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
+        let held = &mut self.slots[index];
+        held.lease = (self.leases)
+            .lighten(held.lease, kept)
+            .ok_or(CoreFault::StalePlan)?;
         Ok(())
     }
 
