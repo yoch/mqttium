@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The memory of the packets that have arrived and that the core has not admitted yet: one account, one line for those that lack room, and what is done in a shortage, when neither the free room nor the store can serve the first in the line. That one goes past the limit, one connection at a time and two of the longest packets at most, and a client that holds room in vain is closed once it has had its time. With QoS 2 clients whose PUBREL is behind a packet that waits, clients that read no answer before their send returns, silent ones, and connections that end.",
+  "summary": "The memory of the packets that have arrived and that the core has not admitted yet: one account, one line for those that lack room, and what is done in a shortage, when neither the free room nor the store can serve the first in the line. That one goes past the limit, one connection at a time and two of the longest packets at most, and a client that holds room in vain is closed once it has had its time. With QoS 2 clients whose PUBREL is behind a packet that waits, clients that read no answer before their send returns, silent ones, long answers that nobody reads, and connections that end.",
   "issues": [
     648
   ],
@@ -457,6 +457,88 @@
       }
     },
     {
+      "config": "MArrivingRoom-repaired-long-answers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Commit": "every client sends requests; tested in repaired-behind-long-answers",
+        "Fill": "no output is full; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-long-answers-than-a-turn"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-behind-long-answers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed",
+        "NobodyIsClosedInVain",
+        "TheOthersPassABoundedPart"
+      ],
+      "property": "WhoSendsIsAdmitted",
+      "disabled_actions": {
+        "Fill": "no output is full; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Rest": "some client sends for ever; tested in repaired-small-packets",
+        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-long-answers-than-a-turn"
+      }
+    },
+    {
+      "config": "MArrivingRoom-repaired-more-long-answers-than-a-turn.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "OneTimeForEachRoom",
+        "TypeOK",
+        "OneRankEach",
+        "WhoHasRoomCanEnd",
+        "AnEmptyTurnIsOver",
+        "AllTheRoomComesBack",
+        "WithinTheLimit",
+        "TheWorstSum",
+        "AllThatIsHeldIsBounded",
+        "NobodyIsWronged",
+        "NobodyIsMissed"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Close": "no client is silent; tested in repaired-a-silent-client",
+        "Commit": "every client sends requests; tested in repaired-behind-long-answers",
+        "Fill": "no output is full; tested in repaired-blocked-senders",
+        "Leave": "no connection ends by itself; tested in repaired-ends",
+        "Over": "no client is silent; tested in repaired-a-silent-client",
+        "Pass": "no client is silent; tested in repaired-a-silent-client",
+        "Rest": "some client sends for ever; tested in repaired-small-packets"
+      }
+    },
+    {
       "config": "MArrivingRoom-mut-the-room-comes-as-the-packet-grows.cfg",
       "kind": "guard",
       "expect": "violation",
@@ -744,6 +826,37 @@
       ]
     },
     {
+      "config": "MArrivingRoom-mut-an-answer-keeps-no-room.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AllThatIsHeldIsBounded",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test an_unread_answer_keeps_its_room_until_it_has_left was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-an-unread-answer-holds-its-packets.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsWronged",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test a_turn_waits_for_a_request_that_the_store_has_beside_an_unread_answer was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MArrivingRoom-mut-an-unread-answer-takes-no-time.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "WhoWaitsIsServed",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test a_client_that_reads_no_long_answer_is_closed_in_a_shortage was not seen to fail with this defect."
+      }
+    },
+    {
       "config": "MArrivingRoom-reach-a-pubrel-behind-a-small-publish.cfg",
       "kind": "reach",
       "expect": "violation",
@@ -796,6 +909,18 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoOthersFillItAgainWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-long-answers-fill-the-room.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoAnswersFillTheRoomWitness"
+    },
+    {
+      "config": "MArrivingRoom-reach-a-client-that-reads-late-is-closed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoHonestClientIsClosedWitness"
     }
   ]
 }

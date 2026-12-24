@@ -8,8 +8,9 @@ It proves nothing of the Rust code and replaces none of its tests.
 ## The rule
 
 1. **One account.** A packet counts from its first byte until the core has
-   admitted it, or drops it. Each connection has a little of its own, outside
-   the account.
+   admitted it, or drops it. The answer to a long SUBSCRIBE or UNSUBSCRIBE then
+   counts in its place, for its own length, until it has left. Each connection
+   has a little of its own, outside the account.
 2. **The room is asked for once.** A packet that does not fit in what is left of
    that asks for its whole length, and is not read further without it: whoever
    has room can end. A packet of a few bytes takes no room and never waits: an
@@ -21,11 +22,12 @@ It proves nothing of the Rust code and replaces none of its tests.
    next connection of the same client inherits no rank.
 4. **The shortage.** There is one when the free room, and what the store alone
    will give back, are less than what the first in the line needs. The store
-   gives back every whole packet but in two cases, in which only the client can:
-   all the places of its connection wait for a PUBREL, or its answers cannot
-   leave because it does not read. The shortage is judged when the account
-   changes, and when a connection enters one of these two cases, which moves no
-   byte.
+   gives back every whole packet but in two cases, in which only the client
+   can: all the places of its connection wait for a PUBREL, or its answers
+   cannot leave because it does not read. It never gives back a long answer
+   that has not left, and goes on with the packets beside it. The shortage is
+   judged when the account changes, and when a connection enters one of these
+   two cases, which moves no byte.
 5. **In a shortage, the first in the line goes on past the limit**, whatever it
    waits for, one connection at a time: its turn. It reads two of the longest
    packets at most. What it asks for meanwhile belongs to the turn, not to the
@@ -34,15 +36,15 @@ It proves nothing of the Rust code and replaces none of its tests.
 6. **When its two packets are used up, the connection waits in its turn**,
    before all those of the line. It is closed only when nothing else can give
    room back: all the room that is held belongs to connections that wait for
-   room, and whose packets wait for their client.
-7. **In a shortage, a client that holds room in vain is closed** once it has had
-   its time. The time runs only while somebody waits for room and the packets of
-   the client wait for it. It stops while the store has them, and while the
-   connection waits for room, since the broker does not read it then. What is
-   used of it stays used. It begins again only with a new room, when somebody
-   waits again after nobody did, and when the connection leaves the line. The
-   room of an acknowledgement begins nothing. Once it is over the client is
-   closed at the next shortage.
+   room, and whose packets and long answers wait for their client.
+7. **In a shortage, a client that holds room in vain is closed** once it has
+   had its time. The time runs only while somebody waits for room and the
+   packets of the client, or its long answers, wait for it. It stops while the
+   store has them, and while the connection waits for room, since the broker
+   does not read it then. What is used of it stays used. It begins again only
+   with a new room, when somebody waits again after nobody did, and when the
+   connection leaves the line. The room of an acknowledgement begins nothing.
+   Once it is over the client is closed at the next shortage.
 
 ## Why a turn
 
@@ -116,6 +118,29 @@ QoS 2 than its places, is not, and has the room that it asks for
 that has more at QoS 2 can be closed too, though its PUBRELs are short
 (`reach-a-client-beside-them-is-closed`).
 
+## A long answer
+
+A SUBSCRIBE or an UNSUBSCRIBE of the longest packet has an answer of a third of
+it. If the room came back whole once the request is served, a client that reads
+nothing could have such an answer in each place of its output, outside every
+account (`mut-an-answer-keeps-no-room`). So the answer keeps its part of the
+room of its request. It asks for nothing: it is never longer than the request.
+
+Nothing but the client gives this room back, though its packets are served:
+
+- its time runs for an answer as for a packet. Otherwise the connection in turn
+  waits for ever for a client that stopped
+  (`mut-an-unread-answer-takes-no-time`);
+- the answer says nothing of the other packets of the connection. The store has
+  them, and gives their room back. If they counted as waiting for the client
+  too, the connection in turn would be closed while a request is being served
+  (`mut-an-unread-answer-holds-its-packets`), and a long one takes a while.
+
+Such clients can fill the room alone (`reach-long-answers-fill-the-room`), some
+with one more request in the line, some not. The first ones have their turn,
+then their time. The others have their time. A client behind them has its
+packets admitted (`repaired-behind-long-answers`).
+
 ## When the others never pause
 
 The end of a turn gives the room to all, and the others can fill it again before
@@ -157,7 +182,10 @@ each of its packets (`mut-a-time-begins-again-at-each-wait`).
 that have more messages under way than their places can bring to their PUBREL,
 nothing moves, and the connection in turn is closed though its client does all
 it can (`reach-an-honest-client-is-closed`). One is closed, then the line is
-looked at again.
+looked at again. The same holds for clients that read no answer before their
+send returns, once their long answers hold all the room and each of them has
+more than two long packets still to send
+(`reach-a-client-that-reads-late-is-closed`).
 
 ## Properties
 
@@ -169,6 +197,7 @@ looked at again.
 | `AllTheRoomComesBack` | The account is what the connections hold, whatever ended. |
 | `WithinTheLimit` | The limit is passed only by what the connection in turn has read. |
 | `TheWorstSum` | The limit is passed by two of the longest packets at most. |
+| `AllThatIsHeldIsBounded` | So is all that the broker has of them, with the long answers that nobody reads. |
 | `NobodyIsWronged` | When somebody is closed there is a shortage, and it is a client that did nothing in its time, or the connection in turn while no room can come back otherwise. |
 | `NobodyIsClosedInVain` | No client that does all it can is closed. Checked where no client has more messages under way than its place and its turn can bring to an end. |
 | `NobodyElseIsClosedInVain` | Beside clients that have more under way than that, and whose PUBRELs ask for room, no other client is closed so, if it sends at QoS 1, or no more at QoS 2 than its places. |
@@ -196,12 +225,12 @@ The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
 | `Arrive` | 2 | the last byte of the packet comes, and it goes in the lane towards the core; a PUBREL passes the publication that waits for its place (`Peer::overtakes_deferred`) | `a_long_packet_asks_once_for_its_whole_length`; `long_pubrels_in_a_full_room_all_pass` |
 | `Serve` | 3 | the first in the line has room, and its transport is woken | `the_line_goes_on_when_its_first_leaves` (`mut-the-new-first-is-not-looked-at`); `the_line_goes_on_when_its_first_leaves` (`mut-whoever-fits-passes`); `a_long_message_passes_among_short_ones_that_never_pause` (`mut-whoever-fits-passes-for-ever`) |
 | `Turn` | 5 | the first in the line goes past the limit | `clients_blocked_in_their_send_all_go_on` (`mut-nobody-goes-past-the-limit`, `mut-a-turn-only-for-a-pubrel`); `a_long_message_passes_beside_qos2_flows_that_never_pause` (`mut-a-turn-only-for-a-pubrel-flows`); `one_connection_at_a_time_goes_past_the_limit` (`mut-two-turns-at-once`) |
-| `TooMuch` | 6 | the two packets are used up, and no room can move | `a_turn_waits_for_a_long_packet_of_another_client` (`mut-two-packets-in-vain-close-at-once`); `one_client_is_closed_when_no_room_can_move` |
-| `Admit` | 1, 5 | the core admits the message: its room goes back | `a_turn_ends_within_the_limit_and_for_no_other_reason` (`mut-a-turn-ends-above-the-limit`, `mut-a-turn-lasts-until-it-has-moved`) |
+| `TooMuch` | 6 | the two packets are used up, and no room can move | `a_turn_waits_for_a_long_packet_of_another_client` (`mut-two-packets-in-vain-close-at-once`); `a_turn_waits_for_a_request_that_the_store_has_beside_an_unread_answer` (`mut-an-unread-answer-holds-its-packets`); `one_client_is_closed_when_no_room_can_move` |
+| `Admit` | 1, 5 | the core admits the message: its room goes back, but for what the answer to a request keeps | `a_turn_ends_within_the_limit_and_for_no_other_reason` (`mut-a-turn-ends-above-the-limit`, `mut-a-turn-lasts-until-it-has-moved`); `an_unread_answer_keeps_its_room_until_it_has_left` (`mut-an-answer-keeps-no-room`) |
 | `Commit` | 4 | the store has the message, and its answer leaves; a QoS 2 place waits for the PUBREL from there on | `a_connection_that_waits_for_its_client_wakes_the_first_of_the_line`, `the_last_pubrec_wakes_the_first_in_the_line` (`mut-a-wait-for-a-client-asks-no-look`) |
 | `Fill` | 4 | the output of the client is full | `an_output_that_becomes_full_wakes_the_first_in_the_line`; `packets_that_wait_for_their_client_are_not_those_of_the_store` (`mut-what-waits-for-its-client-is-the-stores`); `a_slow_store_is_no_shortage` |
-| `Answer` | 4 | the client reads an answer, and sends its PUBREL or its next message | `a_pubrel_behind_a_small_publish_is_read` |
-| `Pass`, `Over` | 7 | the time of the client passes, and is over | `a_late_store_uses_nothing_of_the_time_of_a_client` (`mut-a-time-runs-while-the-store-has-them`); `only_the_time_of_a_client_that_can_act_is_used` (the same, `mut-a-time-runs-in-the-line`, `mut-a-time-begins-again-at-each-wait`, `mut-a-time-begins-again-at-each-shortage`); `a_long_pubrel_gives_no_new_time`, `a_long_pubrel_that_waited_gives_no_new_time` (`mut-a-long-pubrel-gives-a-new-time`) |
+| `Answer` | 4 | the client reads an answer, and sends its PUBREL or its next message; a long answer that has left gives its room back | `a_pubrel_behind_a_small_publish_is_read`; `an_unread_answer_keeps_its_room_until_it_has_left` |
+| `Pass`, `Over` | 7 | the time of the client passes, and is over | `a_late_store_uses_nothing_of_the_time_of_a_client` (`mut-a-time-runs-while-the-store-has-them`); `only_the_time_of_a_client_that_can_act_is_used` (the same, `mut-a-time-runs-in-the-line`, `mut-a-time-begins-again-at-each-wait`, `mut-a-time-begins-again-at-each-shortage`); `a_long_pubrel_gives_no_new_time`, `a_long_pubrel_that_waited_gives_no_new_time` (`mut-a-long-pubrel-gives-a-new-time`); `a_client_that_reads_no_long_answer_is_closed_in_a_shortage` (`mut-an-unread-answer-takes-no-time`) |
 | `Close` | 7 | the client is closed | `a_silent_client_is_closed_and_a_slow_one_is_kept`; `a_slow_client_is_kept_without_a_shortage` (`mut-the-end-of-its-time-closes-it`) |
 | `Leave` | 3 | the connection ends or is taken over, and gives back all it has, with the room that comes at that moment | `a_connection_that_ends_gives_all_its_room_back` (`mut-an-end-keeps-the-room`) |
 | `Rest` | - | nobody sends any more | - |
@@ -223,8 +252,14 @@ The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
   may pass the limit by one read. A turn must then end when its connection holds
   nothing and asks for nothing too, though the account is above the limit. In
   the model it is within the limit at that moment (`AnEmptyTurnIsOver`).
-- A PUBLISH at QoS 0, a SUBSCRIBE and an UNSUBSCRIBE: the store gives their room
-  back as it does that of a PUBLISH at QoS 1 that is answered.
+- A PUBLISH at QoS 0, a SUBSCRIBE and an UNSUBSCRIBE with a short answer: the
+  store gives their room back as it does that of a PUBLISH at QoS 1 that is
+  answered.
+- An output that is full of long answers. The next request waits then, as any
+  packet behind a full output.
+- The time that a client has to take what is written to it. It is another one,
+  and an unread answer alone does not make it run while the broker leaves
+  unread what the client sends: the client may be blocked there.
 - CONNECT, which has a counter of its own and never waits.
 - A grant that meets the end of its connection. The model makes each of them in
   one step: a test of the lock must show it.
