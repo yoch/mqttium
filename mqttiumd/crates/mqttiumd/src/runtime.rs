@@ -10546,11 +10546,20 @@ impl Runtime<'_> {
     #[cold]
     #[inline(never)]
     fn queue_shard_ready_work(&mut self, first: Option<SessionId>, extra: &[SessionId]) {
-        if let Some(first) = first {
+        let Some(first) = first else { return };
+        if extra.is_empty() {
             self.queue_work(first);
-            for target in extra {
-                self.queue_work(*target);
-            }
+            return;
+        }
+        let targets = || std::iter::once(first).chain(extra.iter().copied());
+        if let Some(shards) = self.shards.as_mut() {
+            let owner = &self.owner;
+            shards.notify_stored(
+                targets().map(|target| (target, owner.pending_delegated_inline_count(target))),
+            );
+        }
+        for target in targets() {
+            self.ask_replay(target);
         }
     }
 
@@ -11867,13 +11876,21 @@ impl Runtime<'_> {
         if let Some(shards) = self.shards.as_mut() {
             let pending = self.owner.pending_delegated_inline_count(session);
             shards.notify_dirty(session, true, pending);
-            if let Some(most_left) = self.owner.take_replay_room_request(session) {
-                shards.request_replay_room(session, most_left);
-            }
-            self.ask_replay_page(session);
+            self.ask_replay(session);
         } else {
             self.queue_work_turn(session);
         }
+    }
+
+    /// Its shard was told to read `session` again: the room for the next page
+    /// of its retained replay is asked after that, and the page if it is time.
+    fn ask_replay(&mut self, session: SessionId) {
+        if let Some(most_left) = self.owner.take_replay_room_request(session)
+            && let Some(shards) = self.shards.as_mut()
+        {
+            shards.request_replay_room(session, most_left);
+        }
+        self.ask_replay_page(session);
     }
 
     /// With delivery shards, all that the coordinator does itself of the work

@@ -12809,6 +12809,8 @@ mod startup_stop;
 mod stop_progress;
 #[path = "runtime_tests/stop_wake.rs"]
 mod stop_wake;
+#[path = "runtime_tests/stored_receivers.rs"]
+mod stored_receivers;
 #[path = "runtime_tests/takeover_framed.rs"]
 mod takeover_framed;
 #[path = "runtime_tests/takeover_lane.rs"]
