@@ -347,6 +347,11 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
         println!("{}", refusal("invalid_arguments"));
         return 2;
     };
+    if let Err(error) = mqttiumd_store_sqlite::keep_temporary_files_beside(&options.db) {
+        eprintln!(
+            "mqttiumd: warning: the temporary files of the store go to a directory of the system: {error}"
+        );
+    }
     let (result, exit) = match execute(options) {
         Ok(value) => (value, 0),
         Err(value) => (value, 2),

@@ -2546,10 +2546,29 @@ fn writer_lock(path: &Path) -> Result<WriterLease, OpenError> {
 }
 
 /// The directory of a path: its parent, the current one for a bare name.
-pub(crate) fn parent_dir(path: &Path) -> &Path {
+fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+/// Has SQLite write its temporary files in the directory of `database`, for
+/// every connection of this process.
+///
+/// Such a file has the pages that a command of a group changes, as they were
+/// before it, or the rows of an index that is built: contents of messages. By
+/// default it is in a directory of the system, which may be full, or which a
+/// confined service may not have.
+///
+/// SQLite has one such directory for the process, and wants it left alone
+/// while a connection is used. So the program names it once, before it opens
+/// its store, and no store does.
+pub fn keep_temporary_files_beside(database: &Path) -> rusqlite::Result<()> {
+    let directory = parent_dir(database);
+    let named = directory
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(directory.to_path_buf()))?;
+    Connection::open_in_memory()?.pragma_update(None, "temp_store_directory", named)
 }
 
 /// What tells one directory from another: its device and inode.

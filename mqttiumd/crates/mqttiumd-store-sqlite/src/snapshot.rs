@@ -32,7 +32,7 @@ use mqttiumd_store_api::{
 use crate::{
     Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code, count_steps,
     create_meta, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
-    parent_dir, qos_code, schema, security, session_state_code, sessions, u64_blob,
+    qos_code, schema, security, session_state_code, sessions, u64_blob,
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -419,11 +419,6 @@ fn write_snapshot_file(
     // atomic rename.
     let _: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))?;
     conn.execute_batch("PRAGMA synchronous = OFF;")?;
-    // SQLite sorts the rows of an index in a file without a name, by default
-    // in a directory of the system, which a confined service may not have.
-    if let Some(beside) = parent_dir(tmp).to_str() {
-        conn.pragma_update(None, "temp_store_directory", beside)?;
-    }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(schema::TABLES)?;

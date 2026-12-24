@@ -591,6 +591,21 @@ fn reconcile_at_startup(
     Ok(())
 }
 
+impl Config {
+    /// Whether this run writes a store on the disk.
+    #[must_use]
+    pub fn stores_on_disk(&self) -> bool {
+        matches!(
+            self.storage_mode,
+            crate::writer::StorageMode::Durable
+                | crate::writer::StorageMode::Log
+                | crate::writer::StorageMode::Volatile {
+                    snapshot_interval: Some(_),
+                }
+        ) || self.require_existing_db
+    }
+}
+
 pub fn run(config: Config) -> Result<(), Failure> {
     let descriptors = crate::descriptors::raise();
     crate::descriptors::size_table(
@@ -616,14 +631,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     };
     // Signalled until the run returns.
     let _routed = install_signals(&cancel, &asked, &reload.request)?;
-    let disk_db_active = matches!(
-        config.storage_mode,
-        crate::writer::StorageMode::Durable
-            | crate::writer::StorageMode::Log
-            | crate::writer::StorageMode::Volatile {
-                snapshot_interval: Some(_),
-            }
-    ) || config.require_existing_db;
+    let disk_db_active = config.stores_on_disk();
     check_written_paths(&config, disk_db_active)?;
     // The store's existing files are made 0600 again, as the user the run
     // runs as and before the store is opened; the start-up report and the

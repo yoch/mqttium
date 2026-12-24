@@ -44,5 +44,9 @@ name = "kill_points"
 required-features = ["kill-points"]
 
 [[test]]
+name = "temporary_files"
+required-features = ["kill-points"]
+
+[[test]]
 name = "stmt_profile"
 required-features = ["stmt-trace"]

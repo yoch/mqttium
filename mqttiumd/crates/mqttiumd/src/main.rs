@@ -652,7 +652,7 @@ fn main() {
     if args.peek().is_some_and(|arg| arg == "policy") {
         std::process::exit(mqttiumd::policy_transition::run(args.skip(1)));
     }
-    let config = match parse_arguments(args) {
+    let mut config = match parse_arguments(args) {
         Ok(c) => c,
         Err(Refusal::Configuration(e)) => {
             mqttiumd::console::err(format_args!("mqttiumd: {e}"));
@@ -671,6 +671,16 @@ fn main() {
     if let Err(reason) = mqttiumd::signals::block() {
         mqttiumd::console::err(format_args!("mqttiumd refused: {reason}"));
         std::process::exit(2);
+    }
+    // SQLite has one directory for the temporary files of the whole process,
+    // which no open store may find changed: a broker names it here only.
+    if config.stores_on_disk()
+        && let Err(error) = mqttiumd_store_sqlite::keep_temporary_files_beside(&config.db)
+    {
+        let warning =
+            format!("the temporary files of the store go to a directory of the system: {error}");
+        mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
+        config.settings.startup_warnings.0.push(warning);
     }
     // `run` writes `pid_file` after the privilege drop, as the user the
     // broker runs as, and removes it when it returns.
