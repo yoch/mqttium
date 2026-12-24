@@ -1070,7 +1070,8 @@ At QoS 0, a message may be lost, and in four rare cases a client may miss a
 retained value or read an older one after it:
 
 - A session that ends its connection before a message was sent on it does not
-  receive it later, with RETAIN or not.
+  receive it later, with RETAIN or not. It may miss a Will that was being
+  committed then, even if it has come back meanwhile.
 - A retained message is sent to the connected sessions before the store commits
   it. These clients have read a value that the broker does not hold yet, and a
   SUBSCRIBE may bring the value before it, if there was one: after a stop or a
