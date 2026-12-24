@@ -171,6 +171,7 @@ runs are separate evidence, and neither can be replaced by these configs.
 | `mut-early-connack` | `ConnackAfterDurableInstall` fails when an uncommitted Open can authorize CONNACK. |
 | `mut-publish-normal` | `NoAdmissionAfterCancellation` fails when a normal End incorrectly queues publication. |
 | `mut-forget-on-crash` | `AcceptedWillNotLost` fails when recovery deletes an installed/pending intention. |
+| `mut-return-drops-due` | `AcceptedWillNotLost` fails when the client that comes back takes away its own Will, already due. |
 | `mut-readmit-lost-result` | `AtMostOneAdmission` fails when retrying a committed occurrence admits it again. |
 | `mut-rebind-old-close` | `NoStaleClose` fails when an attributed old Close targets the new current attachment. |
 | `reach-recovery` | Intentionally violate `NoRecoveryWitness` after a committed Will is discovered pending at startup. |
@@ -192,7 +193,7 @@ The table states implementation obligations, not completed Rust trace replays.
 | Model action | Implementation predicate | Replay |
 | - | - | - |
 | `SubmitOpen`, `OpenUnknown` | An OpenWillAt request retains its identity, description and original transport guard while outcome is unknown. | Lifecycle writer/result tests; `safety`, `recovery`. |
-| `CommitOpen` | Atomically install the exact armed Will; takeover first decides the old occurrence, without inheritance by the new attachment. | Both-store OpenWillAt/takeover tests; `reach-takeover`. |
+| `CommitOpen` | Atomically install the exact armed Will; takeover first decides the old occurrence, without inheritance by the new attachment. | Both-store OpenWillAt/takeover tests; `reach-takeover`, `mut-return-drops-due`. |
 | `RejectOpen` | A refused or abandoned uncommitted CONNECT cannot install or publish a Will. | Codec/negative-CONNACK and precommit crash tests; `NoUnacceptedAdmission`. |
 | `ResolveOpen`, `ApplyOpen` | Authentic committed installation is applied before a still-live request receives successful CONNACK; a dead request does not regain readiness. | Runtime early-close/result permutations; `ConnackAfterDurableInstall`. |
 | `PrematureConnack` | Negative control authorizes readiness without durable installation. | `mut-early-connack`, exact `ConnackAfterDurableInstall` violation. |

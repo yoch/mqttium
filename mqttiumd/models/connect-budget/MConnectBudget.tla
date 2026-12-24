@@ -45,7 +45,7 @@ CONSTANTS
     P2Sites,    \* where P2's close re-enters drain_inputs
     WillEvents  \* the Will barrier's answers or retries explored
 
-Mutations == {"none", "early_drop_req", "skip_will", "skip_will_pending", "skip_held",
+Mutations == {"none", "early_drop_req", "skip_will", "skip_held",
               "skip_lifecycle", "shutdown_unbatched", "busy_unscheduled", "one_pass",
               "miss_latch", "shutdown_expiry", "no_victim_recheck"}
 
@@ -120,10 +120,6 @@ CcFirstOf(st, res, tl) == IF res \in {"commit", "reject"} /\ ~tl THEN BOOLEAN EL
 WillOf(st, held) ==
     IF st = "will_wait" \/ (st = "retiring" /\ held = "will")
     THEN {"none"} \cup WillEvents ELSE {"none"}
-\* A positive barrier answer read in an earlier turn: the waiter is also in
-\* the second Will index (will_pending_connects), its retry due or its next
-\* answer awaited.
-WpOf(st, held) == IF st = "will_wait" \/ (st = "retiring" /\ held = "will") THEN BOOLEAN ELSE {FALSE}
 ActiveOf(st, we) == IF we = "clear" /\ ~Shutdown THEN BOOLEAN ELSE {FALSE}
 EndsOf(st, held) == IF (st = "reload_hold" \/ (st = "retiring" /\ held = "held")) /\ ~Shutdown
                     THEN BOOLEAN ELSE {FALSE}
@@ -146,11 +142,10 @@ LowerOf(site) == IF Shutdown /\ site /= "none" THEN BOOLEAN ELSE {TRUE}
 \* The structures a closed attempt is still in at turn entry: every one in
 \* the released code (finish_close has not run), none in the repaired
 \* design (removed at its first terminal decision) unless a mutation skips
-\* that structure ("willpending": the second Will index alone).
+\* that structure.
 Kept(r, s) ==
     \/ Mode = "released" /\ ~(s = "auth" /\ r.retire = "retired")
-    \/ s \in {"will", "willpending"} /\ Mutation = "skip_will"
-    \/ s = "willpending" /\ Mutation = "skip_will_pending"
+    \/ s = "will" /\ Mutation = "skip_will"
     \/ s = "held" /\ Mutation = "skip_held"
     \/ s = "lifecycle" /\ Mutation = "skip_lifecycle"
 
@@ -177,7 +172,6 @@ InitP(r) ==
      verdict |-> st \in {"auth_verdict", "auth_stale"},
      inHeld |-> st = "reload_hold" \/ member("held"),
      waiter |-> st = "will_wait" \/ member("will"),
-     willPending |-> r.willPending0 /\ (st = "will_wait" \/ (ret /\ r.heldIn = "will" /\ Kept(r, "willpending"))),
      inLc |-> st = "open_queue" \/ member("lifecycle"),
      reqOp |-> IF st \in {"will_wait", "open_queue"} \/ member("will") \/ member("lifecycle")
                THEN "unsubmitted"
@@ -223,13 +217,13 @@ Init ==
           ob \in BlockedOf(st), res \in ResultOf(st), held \in HeldInOf(st),
           aff \in AffectsOf(st), by \in ClosedByOf(st), kind \in KindOf(st), due \in DueOf(st) :
        \E first \in FirstOf(site), ccf \in CcFirstOf(st, res, tl), we \in WillOf(st, held),
-          wp \in WpOf(st, held), ends \in EndsOf(st, held), ret \in RetireOf(st, held),
+          ends \in EndsOf(st, held), ret \in RetireOf(st, held),
           low \in LowerOf(site) :
        \E act \in ActiveOf(st, we), ch \in ChainedOf(ends) :
        \E chaff \in ChainAffectsOf(ch) :
         f = [initStage |-> st, takeover |-> tk, tls1 |-> tl, p2At |-> site, p2First |-> first,
              offer |-> off, outboxBlocked |-> ob, result |-> res, ccFirst |-> ccf,
-             heldIn |-> held, willEvent |-> we, willPending0 |-> wp, reloadActive |-> act,
+             heldIn |-> held, willEvent |-> we, reloadActive |-> act,
              reloadEnds |-> ends, chained |-> ch, chainAffects |-> chaff, freshAffects |-> aff,
              retire |-> ret, closedBy |-> by, queuedKind |-> kind, due |-> due, p1Lower |-> low]
     /\ p = InitP(f)
@@ -267,11 +261,11 @@ BusyClass(q) ==
     ELSE (q.waiter \/ q.inLc) /\ ~q.connected /\ q.pending /\ ~Closing(q) /\ ~f.takeover
          /\ q.reqOp = "unsubmitted"
 
-\* The attempt out of its stage (reload_release, auth.expire, both Will
-\* indexes, forget_open_of), then withdraw_attempt.
+\* The attempt out of its stage (reload_release, auth.expire, the Will
+\* waiters, forget_open_of), then withdraw_attempt.
 Withdraw(q) ==
     [q EXCEPT !.inAuth = FALSE, !.inHeld = FALSE, !.waiter = FALSE,
-              !.willPending = FALSE, !.inLc = FALSE,
+              !.inLc = FALSE,
               !.reqOp = IF q.reqOp = "unsubmitted" THEN "none" ELSE q.reqOp,
               !.pending = FALSE, !.stage = "none"]
 
@@ -279,17 +273,16 @@ Withdraw(q) ==
 OutOfHeld(q) == [q EXCEPT !.inHeld = FALSE, !.stage = IF q.stage = "held" THEN "none" ELSE q.stage]
 
 \* Repaired, at the first terminal decision (abandon_pending_connect): out
-\* of auth waiting, the reload's held set, both Will indexes, the lifecycle
+\* of auth waiting, the reload's held set, the Will waiters, the lifecycle
 \* queue's opens and parked, and the unsubmitted request rows; a submitted
 \* request kept. A skip_* mutation leaves one structure.
 Abandon(q) ==
     IF Mode = "released" THEN q
     ELSE LET kw == Mutation = "skip_will" /\ q.waiter
-             kp == Mutation \in {"skip_will", "skip_will_pending"} /\ q.willPending
              kh == Mutation = "skip_held" /\ q.inHeld
              kl == Mutation = "skip_lifecycle" /\ q.inLc
          IN [q EXCEPT !.inAuth = FALSE, !.inHeld = kh,
-                      !.waiter = kw, !.willPending = kp, !.inLc = kl,
+                      !.waiter = kw, !.inLc = kl,
                       !.reqOp = IF q.reqOp = "unsubmitted" /\ ~(kw \/ kl) THEN "none" ELSE q.reqOp,
                       !.stage = IF q.stage \in {"auth", "held", "will", "lcopen"} /\ ~(kw \/ kh \/ kl)
                                 THEN "none" ELSE q.stage]
@@ -304,7 +297,7 @@ Finish(q) ==
               !.reconcileQueued = q.reconcileQueued \/ q.installed,
               !.reqOp = IF q.reqOp = "submitted" THEN "submitted" ELSE "none",
               !.inAuth = FALSE, !.inHeld = FALSE, !.waiter = FALSE,
-              !.willPending = FALSE, !.inLc = FALSE,
+              !.inLc = FALSE,
               !.stage = IF q.stage \in {"auth", "held", "will", "lcopen"} THEN "none" ELSE q.stage]
 
 \* Helpers taking a step's result as a parameter (a LET-bound result read
@@ -487,19 +480,18 @@ Victims(q, site, affects) ==
 
 \* The Will barrier's answer (apply_control_response): ignored when the
 \* waiter is gone; released expires an overdue waiter; a positive or
-\* blocked answer puts it in the second index and reschedules it; a clear
-\* answer takes it out of both and begins the open (begin_session_open:
+\* blocked answer reschedules it; a clear answer takes it out and begins the open (begin_session_open:
 \* reload_rehold, which removes its request and its pending flag, into the
 \* held set when a reload touches the principal; else the open queued).
 WillAnswer(q) ==
     IF ~q.waiter THEN Hit(q, "answer_ignored")
     ELSE IF Mode = "released" /\ Overdue(q) THEN Expire(q)
     ELSE IF f.willEvent = "pending"
-    THEN [q EXCEPT !.willPending = TRUE]
+    THEN q
     ELSE IF f.reloadActive
-    THEN Adv([q EXCEPT !.waiter = FALSE, !.willPending = FALSE, !.inHeld = TRUE, !.stage = "held",
+    THEN Adv([q EXCEPT !.waiter = FALSE, !.inHeld = TRUE, !.stage = "held",
                        !.reqOp = "none", !.pending = FALSE])
-    ELSE Adv([q EXCEPT !.waiter = FALSE, !.willPending = FALSE, !.inLc = TRUE, !.stage = "lcopen"])
+    ELSE Adv([q EXCEPT !.waiter = FALSE, !.inLc = TRUE, !.stage = "lcopen"])
 
 \* pump_will_connects for a due retry: released skips an overdue waiter;
 \* a selected one sends its barrier, closes an incumbent or is refused as a
@@ -788,7 +780,7 @@ NoDrainInsideSessionChanged == ~p.drainedInChange
 \* 6. A closing peer is in no waiting structure (only its submitted
 \* request row may stay).
 NoClosingPeerWaiting ==
-    Closing(p) => ~(p.inAuth \/ p.inHeld \/ p.waiter \/ p.willPending \/ p.inLc
+    Closing(p) => ~(p.inAuth \/ p.inHeld \/ p.waiter \/ p.inLc
                     \/ p.reqOp = "unsubmitted")
 
 \* 7. Serving: at the turn's end a pre-CONNACK frame on the output has its

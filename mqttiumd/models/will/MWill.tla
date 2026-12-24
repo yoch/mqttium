@@ -69,7 +69,9 @@ CommitOpen(o) ==
            ws == [i \in Occurrences |->
                IF i = o THEN "installed"
                ELSE IF i = old /\ d.will[i] = "installed"
-                    THEN "pending" ELSE d.will[i]]
+                    THEN "pending"
+               ELSE IF Mutation = "return-drops-due" /\ d.will[i] = "pending"
+                    THEN "absent" ELSE d.will[i]]
            rs == [d.references EXCEPT ![o] = @ + 1]
        IN /\ d' = [d EXCEPT !.current = o, !.will = ws,
                      !.openReceipt[o] = TRUE,
