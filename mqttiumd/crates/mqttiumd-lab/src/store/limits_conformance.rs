@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::account_conformance::{self, Reopen, finish_of};
 use super::conformance::{
-    TOPIC, World, accounts_match_what_is_held, admission_in, budget_for, fixture_limits,
+    TOPIC, World, accounts_match_what_is_held, admission_in, altered, budget_for, fixture_limits,
     message_bytes, open, operation_id, publication_id,
 };
 use super::durable::*;
@@ -603,10 +603,92 @@ pub fn a_refused_message_shared_otherwise<S: DurableStore>(
     }
 }
 
+/// A store filled by a program that counted less for each message holds more
+/// than its limit as this one counts it. The same limit refuses neither this
+/// start nor the next: the store takes no new message, and takes some again
+/// once enough is acknowledged. A lower one refuses it.
+pub fn the_same_budget_counted_otherwise_refuses_no_start<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    reopen: Reopen<'_, S>,
+) {
+    const MESSAGES: u16 = 8;
+    let content = (PAYLOAD.len() + TOPIC.len()) as u64;
+    let limits = Limits {
+        budget: Budget::of(budget_for(u64::from(MESSAGES) * (1_024 + content))),
+        ..account_conformance::limits()
+    };
+    let last = Limits {
+        budget: Budget {
+            message: 1_024,
+            recipient: 256,
+            ..limits.budget
+        },
+        ..limits
+    };
+    let full = RejectReason::CapacityExceeded(Resource::PayloadBytes);
+    let message = |w: &World<S>, n: u16| {
+        altered(&w.admission(n.into(), n, &PAYLOAD, &[w.b]), |admit| {
+            admit.qos = Qos::AtLeastOnce;
+            admit.costs.exchange_slots = ExchangeSlots::ZERO;
+        })
+    };
+    let mut w = World::with_limits(make, last);
+    for n in 1..=MESSAGES {
+        assert!(w.store.apply(&message(&w, n)).committed_now(), "{n}");
+    }
+    let refused = w.store.apply(&message(&w, MESSAGES + 1)).reply();
+    assert!(is_refused(refused, full));
+
+    let lower = Limits {
+        budget: Budget::of(limits.budget.stored - 1),
+        ..limits
+    };
+    assert_eq!(
+        reopen(Some(w.store), lower.into()).err(),
+        Some(OverLimit {
+            limit: "stored_bytes",
+            held: message_bytes(MESSAGES.into(), u64::from(MESSAGES) * content),
+            allowed: lower.budget.stored,
+        })
+    );
+    // The second run finds the store over a limit counted as its own.
+    let mut closed = None;
+    for _ in 0..2 {
+        let mut store = reopen(closed, limits.into()).expect("the same limit");
+        w.epoch = open(&mut store);
+        w.store = store;
+        assert!(is_refused(w.store.apply(&message(&w, 1)).reply(), full));
+        let state = w.store.snapshot().unwrap();
+        assert_eq!(state.limits, limits);
+        assert_eq!(state.payloads.len(), usize::from(MESSAGES));
+        closed = Some(w.store);
+    }
+    w.store = closed.expect("it is open");
+    let queue = w.store.snapshot().unwrap().obligations.into_keys();
+    let accepted: Vec<_> = (0..3)
+        .zip(queue)
+        .map(|(n, delivery)| {
+            let sequence = 2 + 3 * n;
+            let claim = claim_of(&w, sequence, delivery, w.b, sequence as u16);
+            assert!(w.store.apply(&claim).committed_now());
+            let state = w.store.snapshot().unwrap();
+            let acknowledged = finish_of(
+                operation_id(w.epoch, sequence + 1),
+                delivery,
+                &state.outbound[&delivery],
+            );
+            assert!(w.store.apply(&acknowledged).committed_now());
+            let next = message(&w, sequence as u16 + 2);
+            w.store.apply(&next).committed_now()
+        })
+        .collect();
+    assert_eq!(accepted, [false, false, true]);
+}
+
 /// A store records how its budget was shared and counted. Another program
-/// compares what it holds as itself counts it: an amount too small refuses the
-/// store and leaves it as it was, and one that is enough becomes its own, with
-/// all that the store answered.
+/// compares what it holds as itself counts it: a lower amount refuses the
+/// store and leaves it as it was, and a higher one becomes its own, with all
+/// that the store answered.
 pub fn a_budget_counted_otherwise_is_read<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
     reopen: Reopen<'_, S>,
@@ -632,12 +714,10 @@ pub fn a_budget_counted_otherwise_is_read<S: DurableStore>(
     let over = Some(OverLimit {
         limit: "stored_bytes",
         held,
-        allowed: held - 1,
+        allowed: before.limits.budget.stored - 1,
     });
-    assert_eq!(
-        reopen(Some(world.store), under(held - 1).into()).err(),
-        over
-    );
+    let lower = under(before.limits.budget.stored - 1);
+    assert_eq!(reopen(Some(world.store), lower.into()).err(), over);
     let store = reopen(None, before.limits.into()).expect("the program that wrote it");
     assert_eq!(store.snapshot().unwrap(), before);
 

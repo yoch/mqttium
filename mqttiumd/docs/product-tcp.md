@@ -320,9 +320,8 @@ of 512 MiB, write `mqttiumd_stored_messages_limit 20%` in this mode, 15% with a
 TLS listener, so that an image leaves the system enough.
 
 **A store under other limits.** The limits belong to the run, not to the store.
-The same or higher ones never refuse a start, unless a new version counts more
-for each message (`mqttiumd_stored_messages_limit` written as a size). An
-amount lower than at the last one does when the store holds more of it,
+The same or higher ones never refuse a start. An amount lower than at the last
+one does when the store holds more of it,
 `mqttiumd_stored_messages_limit` written as a size among them: the start is
 refused with `store_over_limit`, whose record names the `limit`
 (`max_sessions`, `max_subscriptions`, `max_subscriptions_per_session`,
@@ -339,11 +338,12 @@ stopped halfway is undone first, which gives back its last committed content.
 
 A percentage never refuses a start: the machine may be smaller than at the last
 one, or measure its memory otherwise, with nothing changed in the
-configuration. A store that holds more than it now gives opens, with a start-up
-warning for the limit and for each share it is over (`limit`, `held`,
-`allowed`). It delivers, acknowledges and removes what it holds, and takes a
-message that replaces a larger retained one; it refuses what adds to them until
-enough is released. A retained message sent to a new subscriber adds to it: a SUBSCRIBE
+configuration. A size that is still the same does not either, when a new
+version counts more for each message. A store that holds more than the limit
+now gives opens, with a start-up warning for the limit and for each share it is
+over (`limit`, `held`, `allowed`). It delivers, acknowledges and removes what it
+holds, and takes a message that replaces a larger retained one; it refuses what
+adds to them until enough is released. A retained message sent to a new subscriber adds to it: a SUBSCRIBE
 with a filter that matches one is refused whole (0x97 for each filter, 0x80 in
 MQTT 3.1.1). Retained messages do not leave by themselves: where they fill the
 share, clients have to clear some of them, or the limit has to be raised.

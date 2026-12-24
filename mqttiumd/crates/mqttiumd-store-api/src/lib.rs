@@ -625,11 +625,12 @@ impl From<Limits> for RunLimits {
 impl RunLimits {
     /// Whether a store that holds `held`, last under the limits `last`, opens
     /// under these; if not, the first one it is over. A limit is compared when
-    /// it is lower than the last one, and one of the budget also when a message
-    /// no longer takes the same part of it. With the same or a higher one the
-    /// store opens also when it holds more, as a page of a replay may leave it,
-    /// or a calculated budget: it only goes down (`exceeds`). The bounds of one
-    /// message are not compared: they are those of the next ones.
+    /// it is lower than the last one, and the shares of the budget when its
+    /// size is. With the same or a higher one the store opens also when it
+    /// holds more, as a page of a replay may leave it, a calculated budget, or
+    /// a program that counted less for each message: it only goes down
+    /// (`exceeds`). The bounds of one message are not compared: they are those
+    /// of the next ones.
     pub fn admit(&self, last: &Limits, held: &Held) -> Result<(), OverLimit> {
         let Self { limits, calculated } = self;
         let accounts = &held.accounts;
@@ -697,25 +698,10 @@ impl RunLimits {
                 });
             }
         }
-        if *calculated {
+        if *calculated || limits.budget.stored >= last.budget.stored {
             return Ok(());
         }
-        let (now, last) = (limits.budget, last.budget);
-        let counted_alike = (now.message, now.recipient) == (last.message, last.recipient);
-        let compared = |now, last| {
-            if now < last || !counted_alike {
-                now
-            } else {
-                u64::MAX
-            }
-        };
-        let budget = Budget {
-            stored: compared(now.stored, last.stored),
-            retained: compared(now.retained, last.retained),
-            wills: compared(now.wills, last.wills),
-            ..now
-        };
-        let over = held.accounts.over_budget(&budget).next();
+        let over = accounts.over_budget(&limits.budget).next();
         over.map_or(Ok(()), Err)
     }
 }
@@ -2332,8 +2318,8 @@ mod tests {
     }
 
     /// A store opens under the limits it had, or higher ones, and under a
-    /// calculated budget, whatever it holds. A lower amount that someone wrote
-    /// refuses one that holds more.
+    /// calculated budget, whatever it holds and however its messages are
+    /// counted. A lower amount that someone wrote refuses one that holds more.
     #[test]
     fn a_calculated_budget_refuses_no_store() {
         let last = limits();
@@ -2405,8 +2391,9 @@ mod tests {
             assert_eq!(run(raised, false).admit(&limits, &held), Ok(()));
             let mut counted = limits;
             counted.budget.recipient += 1;
-            assert_eq!(run(counted, false).admit(&limits, &held), Err(over[0]));
-            assert_eq!(run(counted, true).admit(&limits, &held), Ok(()));
+            for calculated in [false, true] {
+                assert_eq!(run(counted, calculated).admit(&limits, &held), Ok(()));
+            }
         }
     }
 
