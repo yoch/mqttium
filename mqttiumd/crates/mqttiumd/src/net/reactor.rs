@@ -1809,10 +1809,20 @@ thread_local! {
     static MOVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether this thread counts what it moves and publishes: the single owner's.
+#[inline]
+fn counts() -> bool {
+    #[cfg(test)]
+    if COUNT_READS.with(std::cell::Cell::get) {
+        return true;
+    }
+    INLINE.load(Ordering::Relaxed)
+}
+
 /// Counts the socket bytes this thread moved (the inline pass budget).
 #[inline]
 pub(crate) fn note_bytes(count: usize) {
-    if INLINE.load(Ordering::Relaxed) {
+    if counts() {
         MOVED.with(|moved| moved.set(moved.get().wrapping_add(count as u64)));
     }
 }
@@ -1844,11 +1854,7 @@ pub(super) fn count_reads_for_test() {
 /// of part of a packet publishes nothing (SO4).
 #[inline]
 pub(crate) fn note_read(count: usize) {
-    #[cfg(test)]
-    let counting = INLINE.load(Ordering::Relaxed) || COUNT_READS.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let counting = INLINE.load(Ordering::Relaxed);
-    if counting {
+    if counts() {
         READ.with(|read| read.set(read.get().wrapping_add(count as u64)));
     }
 }
