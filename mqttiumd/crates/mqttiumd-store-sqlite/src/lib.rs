@@ -104,7 +104,7 @@ use mqttiumd_contract::replay_page::InlineBounds;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, Decision, Durability,
-    DurableState, DurableStore, ExpiryCursor, Held, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
+    DurableState, DurableStore, ExpiryCursor, InventoryRows, Limits, MAX_CLIENT_ID_BYTES,
     MessageExpirySweep, ObligationPhase, OpenReceipts, OperationRecord, OverLimit, PayloadRecord,
     PayloadSize, ReadBudget, ReadError, ReceiptLimit, RecoveryCursor, RecoveryPage,
     RecoveryRefused, Resolved, RetainedRecord, RunLimits, STORED_PAYLOAD_BYTES, STORED_TARGETS,
@@ -3295,21 +3295,24 @@ impl SqliteStore {
 
     /// Opens an existing data set under the limits of this run, which become
     /// its own if they admit what it holds, in the transaction that opens the
-    /// epoch of the run. Its whole state, without the bytes of its payloads,
-    /// is read for that before the file is opened for writing, and returned.
+    /// epoch of the run. Every row, without the bytes of its payloads, is read
+    /// for that before the file is opened for writing. The clock of its
+    /// sessions is returned with it.
     pub fn open_under(
         path: &Path,
         run: impl Into<RunLimits>,
         policy: Option<&StoragePolicy>,
-    ) -> Result<(Self, DurableState<PayloadSize>), OpenError> {
+    ) -> Result<(Self, Option<SessionClockAnchor>), OpenError> {
         let run = run.into();
-        let (state, stored) =
-            StoredState::read_as::<PayloadSize, _>(path, policy, |rows| rows.state())?;
-        run.admit(&state.limits, &Held::of(&state))
+        let ((meta, held), stored) =
+            StoredState::read_as::<PayloadSize, _>(path, policy, |rows| {
+                Ok((rows.meta(), rows.held()?))
+            })?;
+        run.admit(&meta.limits, &held)
             .map_err(OpenError::OverLimit)?;
         let mut store = stored.open()?;
-        store.next_limits = (state.limits != run.limits).then_some(run.limits);
-        Ok((store, state))
+        store.next_limits = (meta.limits != run.limits).then_some(run.limits);
+        Ok((store, meta.session_clock))
     }
 
     /// Installs a `sqlite3_trace_v2(SQLITE_TRACE_PROFILE)` collector for
@@ -3460,13 +3463,6 @@ impl SqliteStore {
     /// The durable state, with a stable read cause rather than a panic.
     pub fn try_snapshot(&self) -> Result<DurableState, ReadError> {
         self.snapshot()
-    }
-
-    /// The durable state without the bytes of its payloads, which may be more
-    /// than the memory holds.
-    pub fn snapshot_sizes(&self) -> Result<DurableState<PayloadSize>, ReadError> {
-        self.read_snapshot(ReadBudget::complete())
-            .map_err(|fault| fault.read_error())
     }
 
     /// Gives the rows of the durable state to `read`.
@@ -4342,7 +4338,7 @@ impl SqliteStore {
         Ok(RecoveryPage { facts, next })
     }
 
-    fn read_snapshot<P: ReadPayload>(&self, budget: ReadBudget) -> Result<DurableState<P>, Fault> {
+    fn read_snapshot(&self, budget: ReadBudget) -> Result<DurableState, Fault> {
         // One read transaction for the whole state, even on the writer's
         // own connection: a state read in several snapshots is a trap.
         let read = self.conn.unchecked_transaction()?;

@@ -6297,9 +6297,9 @@ fn open_store_and_epoch(
                 return Err(Failure::plain("existing_database_missing"));
             }
             let sqlite = if exists {
-                let (sqlite, state) = SqliteStore::open_under(path, limits, policy.as_ref())
+                let (sqlite, clock) = SqliteStore::open_under(path, limits, policy.as_ref())
                     .map_err(database_open_error)?;
-                session_clock = Some(state.session_clock);
+                session_clock = Some(clock);
                 sqlite
             } else {
                 create_store(path, limits.limits, policy.as_ref())?

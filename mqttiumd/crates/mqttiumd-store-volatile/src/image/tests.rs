@@ -28,7 +28,7 @@ use mqttiumd_store_api::{
     RecoveryRefused, Resolved, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
     WorkPage, will_content,
 };
-use mqttiumd_store_sqlite::{StoredState, acquire_writer_lock, save_state_atomic};
+use mqttiumd_store_sqlite::{SqliteStore, StoredState, acquire_writer_lock, save_state_atomic};
 
 use super::*;
 use crate::tables::{VRecipe, VSession};
@@ -475,12 +475,18 @@ fn opens(view: &StateView, path: &Path) -> Option<Result<(), ReadError>> {
     let lease = acquire_writer_lock(path).unwrap();
     let written = save_state_atomic(path, view, None, &lease);
     drop(lease);
-    written.is_ok().then(|| opening(path))
+    written.is_ok().then(|| opening(view, path))
 }
 
-fn opening(path: &Path) -> Result<(), ReadError> {
-    let (store, _) = StoredState::read(path, None, |rows| VolatileStore::of_rows(rows))
-        .map_err(|error| error.read_error())?;
+fn opening(view: &StateView, path: &Path) -> Result<(), ReadError> {
+    let read = StoredState::read(path, None, |rows| VolatileStore::of_rows(rows))
+        .map(|(store, _)| store)
+        .map_err(|error| error.read_error());
+    // A start of the durable store keeps none of these rows, and refuses the same.
+    let durable =
+        SqliteStore::open_under(path, view.meta().limits, None).map_err(|error| error.read_error());
+    assert_eq!(durable.err(), read.as_ref().err().copied(), "{path:?}");
+    let store = read?;
     let mut cursor = None;
     loop {
         match store.recover_with_budget(cursor, 16, ReadBudget::PAGE) {

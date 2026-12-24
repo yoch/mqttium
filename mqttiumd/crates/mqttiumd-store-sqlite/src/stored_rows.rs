@@ -20,10 +20,10 @@ use mqttiumd_contract::receipts::ReceiptClosure;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::{
-    DurableState, InboundRecord, InventoryRows, ObligationPhase, ObligationRecord, OperationRecord,
-    OutboundRecord, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget, ReadError,
-    ReplayStreamRecord, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES, STORED_TOPIC_BYTES,
-    SessionClockAnchor, SessionRecord,
+    DurableState, Held, InboundRecord, InventoryRows, ObligationPhase, ObligationRecord,
+    OperationRecord, OutboundRecord, PayloadRecord, PayloadSize, PublicationRecord, ReadBudget,
+    ReadError, ReplayStreamRecord, RetainedRecord, RouteTarget, STORED_PAYLOAD_BYTES,
+    STORED_TOPIC_BYTES, SessionClockAnchor, SessionRecord,
 };
 
 use crate::{
@@ -120,6 +120,40 @@ impl<'c> StoredRows<'c> {
         self.each(P::SELECT, |row| {
             let (id, record) = payload(row, self.budget)?;
             write(id, &record)
+        })
+    }
+
+    /// Reads every row, without the bytes of the payloads, and keeps what the
+    /// limits of a run are compared with.
+    pub(crate) fn held(&self) -> Result<Held, OpenError> {
+        let mut subscriptions = BTreeMap::<SessionId, u64>::new();
+        let (mut sessions, mut route_targets) = (0, 0);
+        self.sessions(|_, _| {
+            sessions += 1;
+            Ok(())
+        })?;
+        self.routes(|_, at, target| {
+            *subscriptions.entry(target.session).or_default() += 1;
+            route_targets = route_targets.max(at as u64 + 1);
+            Ok(())
+        })?;
+        self.operations(|_, _| Ok(()))?;
+        self.fences(|_| Ok(()))?;
+        self.publications(|_, _| Ok(()))?;
+        self.payloads_as(|_, _: &PayloadSize| Ok(()))?;
+        self.obligations(|_, _| Ok(()))?;
+        self.outbound(|_, _| Ok(()))?;
+        self.inbound(|_, _, _| Ok(()))?;
+        self.replay_streams(|_, _, _| Ok(()))?;
+        self.receipt_frontiers(|_| Ok(()))?;
+        self.retained(|_, _| Ok(()))?;
+        self.wills(|_, _| Ok(()))?;
+        Ok(Held {
+            sessions,
+            subscriptions: subscriptions.values().sum(),
+            session_subscriptions: subscriptions.into_values().max().unwrap_or(0),
+            route_targets,
+            accounts: self.meta.accounts,
         })
     }
 
