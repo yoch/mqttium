@@ -439,7 +439,7 @@ fn a_store_of_another_format_is_refused_by_its_name() {
             serde_json::json!({
                 "code": "store_format_unsupported",
                 "format": "schema 18",
-                "reads": "schema 20 or 21",
+                "reads": "schema 22 or 23",
             }),
             "{mode}"
         );

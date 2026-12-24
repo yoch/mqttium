@@ -74,7 +74,7 @@ pub(super) fn retained(conn: &Connection) -> Result<(u64, u64), Fault> {
          coalesce(sum(length(y.bytes)+length(p.topic)+coalesce(length(p.properties),0)\
          +length(r.producer_client_id)+coalesce(length(r.producer_owner),0)), 0) \
          FROM retained r LEFT JOIN publications p ON p.id=r.publication \
-         LEFT JOIN payloads y ON y.id=p.payload",
+         LEFT JOIN payloads y ON y.number=p.content AND y.id=p.payload",
     )
 }
 

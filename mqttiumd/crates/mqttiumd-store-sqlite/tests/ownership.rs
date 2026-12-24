@@ -139,9 +139,9 @@ fn will_qos_and_owners_survive_a_reopen() {
 /// with its version, before anything is written.
 #[test]
 fn a_schema_before_the_session_owner_is_refused() {
-    assert_eq!((SCHEMA_VERSION, SECURE_SCHEMA_VERSION), (20, 21));
+    assert_eq!((SCHEMA_VERSION, SECURE_SCHEMA_VERSION), (22, 23));
     let directory = Directory::new();
-    for version in 14..20 {
+    for version in 14..22 {
         let path = directory.database();
         drop(SqliteStore::create(&path, StoreIncarnation::new(1), fixture_limits()).unwrap());
         {

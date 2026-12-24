@@ -8,7 +8,7 @@ anonymous plain TCP listener (`--listen`, 127.0.0.1:1883 by default). The
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
 ClientID ownership and static topic grants; for setup, see the [secure preview guide](../preview/SECURE.md)
 and [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
-schema 21 and a database separate from the schema 20 of the other listeners.
+schema 23 and a database separate from the schema 22 of the other listeners.
 The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
 effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
@@ -70,7 +70,7 @@ output. The limit is on the receivers: a retained message at QoS 0 dropped for
 all of them still replaces the retained value of its topic. It is the limit of
 the subscribers of one filter too, and the total subscription limit
 (`mqttiumd_max_subscriptions`) remains in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
-the decision and versioned canonical options; current schema 20 and schema 21 (pinned certificates) refuse older formats
+the decision and versioned canonical options; current schema 22 and schema 23 (pinned certificates) refuse older formats
 without modification or implicit migration.
 
 ## Launch and external clients
@@ -1318,7 +1318,7 @@ their bytes and meanings; kind 3 remains implicit QoS 1 rather than silently
 being reinterpreted. [ADR 0026](decisions/0026-qos0-volatile-and-consumed.md)
 specifies the layouts and separate volatile/consumed cycles.
 
-The SQLite schema, 16, and 17 for the pinned-certificate listener,
+The SQLite schema, 22, and 23 for the pinned-certificate listener,
 stores among the rest compact receipt guards, retention/attachment, durable
 detachment/deadline and one temporal anchor. A file of any other schema
 version, older or newer, is refused with a typed schema-version error before
@@ -1959,7 +1959,7 @@ is unlimited, zero expires at reception and every positive value including
 The interval and the instant of reception, in the broker's time, are frozen at
 TCP frame completion before the reader channel, pending CONNECT or core input
 deferral and copied unchanged through retained replay and old owed versions.
-Tags13..16 preserve all historical tags1..12. Current SQLite schema 20/21 refuses older formats before modification.
+Tags13..16 preserve all historical tags1..12. Current SQLite schema 22/23 refuses older formats before modification.
 
 A stored message is fresh or has expired, whatever stopped in between: the time
 that the broker is stopped counts, as [the broker's

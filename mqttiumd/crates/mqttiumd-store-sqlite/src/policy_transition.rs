@@ -154,7 +154,7 @@ const BUSINESS_ROWS: [(&str, &str); 17] = [
     ),
     ("publications", "SELECT * FROM publications ORDER BY id"),
     ("retained", "SELECT * FROM retained ORDER BY topic"),
-    ("payloads", "SELECT * FROM payloads ORDER BY id"),
+    ("payloads", "SELECT * FROM payloads ORDER BY number"),
     (
         "obligations",
         "SELECT * FROM obligations ORDER BY publication,idx",
@@ -219,10 +219,7 @@ fn business_sha256(conn: &Connection) -> Result<[u8; 32], PolicyMaintenanceError
     Ok(hash.finalize().into())
 }
 
-fn check_references(
-    conn: &Connection,
-    state: &DurableState<PayloadSize>,
-) -> Result<(), PolicyMaintenanceError> {
+fn check_references(state: &DurableState<PayloadSize>) -> Result<(), PolicyMaintenanceError> {
     let invalid = PolicyMaintenanceError::Read(ReadError::InvalidData);
     let mut clients = std::collections::BTreeSet::new();
     if state
@@ -290,15 +287,6 @@ fn check_references(
             return Err(invalid);
         }
     }
-    let mut sizes = conn.prepare("SELECT length,length(bytes) FROM payloads")?;
-    let mut rows = sizes.query([])?;
-    while let Some(row) = rows.next()? {
-        let len = super::blob_u64(reader::borrow_blob(row, 0, 8).map_err(|_| invalid)?)
-            .map_err(|_| invalid)?;
-        if Some(len) != u64::try_from(row.get::<_, i64>(1)?).ok() {
-            return Err(invalid);
-        }
-    }
     Ok(())
 }
 
@@ -308,7 +296,7 @@ fn inventory(conn: &Connection) -> Result<PolicyInventory, PolicyMaintenanceErro
     }
     let state = read_snapshot(conn, ReadBudget::complete())
         .map_err(|fault| PolicyMaintenanceError::Read(fault.read_error()))?;
-    check_references(conn, &state)?;
+    check_references(&state)?;
     let (exact, wildcard) =
         state
             .routes

@@ -232,11 +232,12 @@ pub(crate) fn delivery_claim(
     Ok(Some(claim))
 }
 
-pub(crate) fn check_delivery_metadata(
-    tables: &StateTables<'_>,
+/// The message of the copy `delivery`, if the two agree.
+pub(crate) fn check_delivery_metadata<'a>(
+    tables: &StateTables<'a>,
     delivery: DeliveryId,
     record: &ObligationRecord,
-) -> Result<(), ReadError> {
+) -> Result<Cow<'a, VPublication>, ReadError> {
     let publication = tables
         .publication(&delivery.publication)
         .ok_or(ReadError::InvalidData)?;
@@ -249,7 +250,7 @@ pub(crate) fn check_delivery_metadata(
     {
         return Err(ReadError::InvalidData);
     }
-    Ok(())
+    Ok(publication)
 }
 
 pub(crate) fn validate_wills(tables: &StateTables<'_>) -> Result<(), ReadError> {
@@ -555,7 +556,10 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
     let mut claims = 0;
     for (delivery, record) in tables.obligations.iter() {
         step()?;
-        check_delivery_metadata(tables, delivery, record)?;
+        let message = check_delivery_metadata(tables, delivery, record)?;
+        if tables.payloads.get(&message.payload).is_none() {
+            return Err(ReadError::InvalidData);
+        }
         claims += usize::from(delivery_claim(tables, delivery, record)?.is_some());
     }
     if claims != tables.outbound.len() {

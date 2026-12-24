@@ -505,6 +505,10 @@ const REFUSED: &[(&str, Damage)] = &[
     ("a copy of no message", |f| {
         f.store.publications.remove(&f.claimed.publication);
     }),
+    ("a copy of a message without its payload", |f| {
+        let payload = f.message(f.claimed.publication).payload;
+        f.store.payloads.remove(&payload);
+    }),
     ("a retained copy of a message that is not", |f| {
         f.copy(f.waiting).retain = true;
     }),
@@ -721,10 +725,6 @@ const ACCEPTED: &[(&str, Damage)] = &[
     }),
     ("a message that nothing holds", |f| {
         f.store.retained.remove(conformance::TOPIC);
-    }),
-    ("a message without its payload, not retained", |f| {
-        let payload = f.message(f.claimed.publication).payload;
-        f.store.payloads.remove(&payload);
     }),
 ];
 

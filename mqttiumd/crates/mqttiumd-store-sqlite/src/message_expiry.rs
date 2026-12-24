@@ -165,6 +165,8 @@ struct Message {
     retain: bool,
     version: Option<PublicationId>,
     payload: PayloadId,
+    /// The number of its content.
+    content: Option<i64>,
     expiry: Option<MessageExpiry>,
     /// Whether it is the retained message of its topic.
     retained: bool,
@@ -175,7 +177,7 @@ struct Message {
 fn message(conn: &Connection, id: PublicationId) -> Result<Message, Fault> {
     let id = id.to_be_bytes();
     let mut statement = conn.prepare_cached(
-        "SELECT qos,retain,retained_version,topic,payload,expiry_from,expiry_interval \
+        "SELECT qos,retain,retained_version,topic,payload,expiry_from,expiry_interval,content \
          FROM publications WHERE id=?1",
     )?;
     let mut rows = statement.query([id.as_slice()])?;
@@ -222,6 +224,7 @@ fn message(conn: &Connection, id: PublicationId) -> Result<Message, Fault> {
         retain,
         version,
         payload,
+        content: row.get(7)?,
         expiry,
         retained: entry.is_some(),
     })
@@ -362,17 +365,9 @@ fn check_payload(conn: &Connection, message: &Message, copies: usize) -> Result<
     if holders == 0 {
         return Ok(());
     }
-    let mut statement =
-        conn.prepare_cached("SELECT refs,length,length(bytes) FROM payloads WHERE id=?1")?;
-    let mut rows = statement.query([message.payload.to_be_bytes().as_slice()])?;
-    let row = rows.next()?.ok_or(Fault::Corrupt)?;
-    let refs = blob_u64(reader::borrow_blob(row, 0, 8)?)?;
-    let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
-    if refs < holders
-        || length > STORED_PAYLOAD_BYTES as u64
-        || u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)? != length
-        || (message.retained && length == 0)
-    {
+    let held = contents::held(conn, message.content, &message.payload.to_be_bytes())?;
+    let (refs, length) = held.ok_or(Fault::Corrupt)?;
+    if refs < holders || length > STORED_PAYLOAD_BYTES as u64 || (message.retained && length == 0) {
         return Err(Fault::Corrupt);
     }
     Ok(())

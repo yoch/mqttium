@@ -9,6 +9,8 @@
 //! The builders at the top are public: the tests of the adapter use the
 //! same commands.
 
+use std::collections::BTreeMap;
+
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -1156,6 +1158,17 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
     }
     if accounts.receipt_slots != held.receipt_slots {
         return Err("receipt slots");
+    }
+    let mut holders = BTreeMap::new();
+    let copies = state.obligations.keys().map(|copy| copy.publication);
+    for publication in copies.chain(state.retained.values().map(|row| row.publication)) {
+        let message = state.publications.get(&publication);
+        let message = message.ok_or("the message of a copy or of a retained value")?;
+        *holders.entry(message.payload).or_insert(0) += 1;
+    }
+    let counted = state.payloads.iter().map(|(id, row)| (*id, row.references));
+    if !counted.eq(holders) {
+        return Err("the references of a payload");
     }
     Ok(())
 }
