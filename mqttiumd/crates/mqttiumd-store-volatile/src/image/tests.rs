@@ -590,7 +590,7 @@ const REFUSED: &[(&str, Damage)] = &[
     }),
     ("a route of no filter", |f| {
         let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
-        f.store.routes.insert(b"a/#/b".to_vec(), targets);
+        f.store.routes.insert(bytes(b"a/#/b"), targets);
     }),
     ("a message of no topic name", |f| {
         f.message(f.claimed.publication).topic = bytes(b"a/+");
@@ -610,7 +610,7 @@ const REFUSED: &[(&str, Damage)] = &[
     }),
     ("a replay that has gone on before an older one ended", |f| {
         let targets = f.store.routes.get(conformance::TOPIC).unwrap().clone();
-        f.store.routes.insert(b"later/#".to_vec(), targets);
+        f.store.routes.insert(bytes(b"later/#"), targets);
         f.store.revision += 1;
         let replay = ReplayStreamRecord {
             cutoff_rev: Revision::new(f.store.revision),

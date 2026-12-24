@@ -4721,6 +4721,14 @@ mod tests {
     };
     const READERS: [InlineBounds; 3] = [InlineBounds::WHOLE, InlineBounds::FORMAT, ALWAYS_IN_PAGES];
 
+    /// Each replay under way holds the text of the row of its filter.
+    fn replays_share_the_text_of_their_filters(store: &VolatileStore) {
+        for ((_, filter), _) in store.streams.rows().iter() {
+            let (held, _) = store.routes.get_key_value(filter.as_slice()).unwrap();
+            assert!(filter.shares_storage_with(held));
+        }
+    }
+
     /// The log says how each SUBSCRIBE was served: a program that would serve
     /// it otherwise comes to the same state.
     #[test]
@@ -4766,6 +4774,8 @@ mod tests {
             let in_pages = written == ALWAYS_IN_PAGES;
             assert_eq!(!state.replay_streams.is_empty(), in_pages);
             assert_eq!(state.obligations.is_empty(), in_pages);
+            replays_share_the_text_of_their_filters(&world.store.store);
+            replays_share_the_text_of_their_filters(&VolatileStore::reopen(state.clone()));
             drop(world);
             read_by_all(&state);
         }
