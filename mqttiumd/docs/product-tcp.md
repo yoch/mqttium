@@ -258,7 +258,9 @@ most after the last of them that it takes. The time that a client waits
 for room itself is not counted, there or in `mqttiumd_partial_packet_timeout`.
 When what the broker can store by itself would not be enough for the first that
 waits, that one goes past the part, one connection at a time and for two packets
-at most: a packet larger than the part can still arrive.
+at most: a packet larger than the part can still arrive. It must ask for the
+second within 5 seconds, and 1 second more for each 32 KiB that it was given;
+past them the broker reads no more of it while others wait.
 
 A CONNECT never waits. Beyond the 2 KiB of its connection, it counts apart, as
 its bytes come and until its session is open: the CONNECTs have an eighth of the

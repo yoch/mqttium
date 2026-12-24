@@ -846,6 +846,62 @@ fn a_turn_leaves_the_reserve_to_the_short_packets() {
     assert_eq!(bench.told(4), [First]);
 }
 
+/// A client that sends no faster than it must has its two longest packets read
+/// in its turn, though it pauses between them.
+#[test]
+fn a_slow_client_sends_two_packets_in_its_turn() {
+    let mut bench = taken_by_two(3);
+    assert!(bench.ask(2, MIB));
+    assert!(!bench.ask(0, 10) && !bench.ask(1, 10));
+    for packet in 1..=2 {
+        for _ in 0..32 {
+            bench.pass(1);
+            bench.change(2, |held| held.came += 32 * KIB as u64);
+            bench.look_at(0);
+        }
+        bench.ends(2);
+        bench.stuck(2, true);
+        bench.pass(4);
+        assert_eq!(bench.ask(2, MIB), packet == 1);
+    }
+    assert!(!bench.told(2).contains(&Over));
+}
+
+/// A turn has the time of one client, whatever it is given. One that owes the
+/// reading of an answer, and sends a few bytes each time that its own time is
+/// nearly over, would keep its turn otherwise, and nobody else has any.
+#[test]
+fn a_turn_has_one_time() {
+    let mut bench = Bench::new(2 * MIB, 4);
+    for index in [0, 1] {
+        bench.sends(index, MIB);
+        bench.stuck(index, true);
+    }
+    assert!(bench.ask(2, 7 * KIB));
+    bench.ends(2);
+    bench.answers(2, 7 * KIB, 7 * KIB);
+    assert!(bench.ask(2, 10));
+    for index in [0, 1] {
+        assert!(!bench.ask(index, 10));
+    }
+    assert!(!bench.ask(3, MIB));
+    // It has room once more within its time, then waits, and is closed.
+    let mut rooms = Vec::new();
+    for _ in 0..4 {
+        bench.pass(4);
+        bench.look_at(2);
+        if bench.connections[2].held.get().room > 0 {
+            bench.ends(2);
+            bench.admits(2, 10);
+            rooms.push(bench.ask(2, 10));
+        }
+    }
+    assert_eq!(rooms, [true, false]);
+    assert_eq!(bench.told(2).last(), Some(&Over));
+    bench.leaves(2);
+    assert_eq!(bench.told(0).last(), Some(&HasRoom));
+}
+
 /// What has left the reserve may keep the room past its limit once the turn has
 /// given all its own back. The next connection has its turn then, and the first
 /// one, which has done all it can, is not closed.

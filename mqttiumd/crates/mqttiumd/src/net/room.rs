@@ -27,10 +27,12 @@
 //!
 //! - the first of the line goes on past the limit, whatever it waits for, one
 //!   connection at a time: its turn. It reads two of the longest packets at
-//!   most. The turn ends when the room is within its limit again, or when it
-//!   holds nothing any more. A client whose send is blocked reads no answer,
-//!   and its PUBREL may be behind a packet that waits: without a turn, such
-//!   connections would wait for one another for ever;
+//!   most, in the time of one client: one that sends a few bytes each time that
+//!   its own is nearly over would keep its turn for days otherwise. The turn
+//!   ends when the room is within its limit again, or when it holds nothing any
+//!   more. A client whose send is blocked reads no answer, and its PUBREL may be
+//!   behind a packet that waits: without a turn, such connections would wait for
+//!   one another for ever;
 //! - a client that holds room and does nothing about it is closed once it has
 //!   had its time (`PATIENCE`, `RATE`);
 //! - the connection in turn that may read no more is closed when nothing else
@@ -216,6 +218,17 @@ struct Turn {
     key: usize,
     /// What it has read so.
     past: usize,
+    /// When it began.
+    since: Instant,
+}
+
+impl Turn {
+    /// It may read `needs` bytes more: two of the longest packets in all, in
+    /// the time of one client.
+    fn goes_on(&self, needs: usize, longest: usize, now: Instant) -> bool {
+        let is_late = now >= self.since + allowed(self.past as u64);
+        needs == 0 || self.past + needs <= 2 * longest && !is_late
+    }
 }
 
 /// The time of a client that sends `came` bytes meanwhile.
@@ -463,7 +476,7 @@ impl<H: Holder> Room<H> {
             let in_turn = state.turn.as_mut().filter(|turn| turn.key == key);
             let its_turn = in_turn.is_some();
             has_room = match in_turn {
-                Some(turn) if turn.past + needs <= 2 * self.longest => {
+                Some(turn) if turn.goes_on(needs, self.longest, now) => {
                     turn.past += needs;
                     true
                 }
@@ -831,6 +844,7 @@ impl<H: Holder> State<H> {
                 self.turn = Some(Turn {
                     key: first,
                     past: needs + self.holders[&first].has_left(),
+                    since: now,
                 });
             }
             self.give(first, false, now, told);
