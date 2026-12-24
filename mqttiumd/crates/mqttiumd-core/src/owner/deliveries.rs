@@ -801,6 +801,11 @@ impl Deliveries {
         self.by_frame.get(&effect).copied()
     }
 
+    /// The rows whose frame was emitted.
+    pub(super) fn frames(&self) -> usize {
+        self.by_frame.len()
+    }
+
     pub(super) fn slots_by_claim_op(&self, op: OperationId) -> Option<&ClaimSlots> {
         self.by_claim_op.get(&op)
     }

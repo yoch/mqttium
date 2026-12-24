@@ -104,7 +104,7 @@ pub(super) fn hold_unacknowledged(runtime: &mut Runtime<'_>) -> [TcpStream; 2] {
         assert_eq!(served_frame(runtime, &mut publishing).0, 0x40, "PUBACK");
     }
     until(runtime, |r| {
-        r.outgoing_bindings.len() == usize::from(UNACKED) && settled(r)
+        r.awaited_acks().len() == usize::from(UNACKED) && settled(r)
     });
     [subscribing, publishing]
 }
@@ -138,7 +138,7 @@ fn rows_visited(
             CONNECTED + 2 + usize::try_from(others).unwrap(),
             "only the session ended has left"
         );
-        assert_eq!(runtime.outgoing_bindings.len(), usize::from(UNACKED));
+        assert_eq!(runtime.awaited_acks().len(), usize::from(UNACKED));
     });
     visited
 }

@@ -14,7 +14,8 @@ ASSUME /\ NumPackets \in Nat /\ NumPackets > 0
        /\ MaxObservations \in 1..2
        /\ Start \in {"live", "recovery"}
        /\ ObservationKind \in {"any", "target", "none"}
-       /\ Mutation \in {"none", "EarlyFree", "Occupied", "Rebind", "OldCallback"}
+       /\ Mutation \in {"none", "EarlyFree", "Occupied", "Rebind", "OldCallback",
+                       "BoxedFrame", "GivenUpFrame", "FormerFrame"}
 
 Packets == 1..NumPackets
 Deliveries == 1..NumDeliveries
@@ -40,15 +41,17 @@ Finishes == {NoFinish} \cup {FinishCopy(d, p) : d \in Deliveries, p \in Packets}
 VARIABLES phase, packet, reserved, credits, nextDelivery,
           storedClaims, finishOutcome, ready, payloadReady,
           generation, effectSequence, frame, frameGeneration,
-          mapping, wirePublish, written, mayHaveStarted, dup,
-          reader, input, savedInput, observationCount, firstFrame, oldFinish,
+          box, accepted, closing, unsentFrom, wirePublish, written, mayHaveStarted, dup,
+          reader, input, savedInput, observationCount, firstFrame, oldFinish, hUnsentTarget,
           hAssigned, hFinishApplied, hFreed, hWrongFinish,
           hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten
+(* What the output of the live connection did with the frames of the owner. *)
+output == <<box, accepted, closing, unsentFrom>>
 vars == <<phase, packet, reserved, credits, nextDelivery, storedClaims,
           finishOutcome, ready, payloadReady, generation, effectSequence,
-          frame, frameGeneration, mapping, wirePublish, written, mayHaveStarted,
+          frame, frameGeneration, output, wirePublish, written, mayHaveStarted,
           dup, reader, input, savedInput, observationCount, firstFrame, oldFinish,
-          hAssigned, hFinishApplied, hFreed, hWrongFinish,
+          hUnsentTarget, hAssigned, hFinishApplied, hFreed, hWrongFinish,
           hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
 
 Init ==
@@ -63,14 +66,25 @@ Init ==
     /\ generation = 1 /\ effectSequence = 0
     /\ frame = [d \in Deliveries |-> 0]
     /\ frameGeneration = [d \in Deliveries |-> 0]
-    /\ mapping = [p \in Packets |-> NoTarget]
+    /\ box = {} /\ accepted = {} /\ closing = FALSE /\ unsentFrom = 0
     /\ wirePublish = {} /\ written = {} /\ mayHaveStarted = {} /\ dup = {}
     /\ reader = NoRaw /\ input = NoInput /\ savedInput = NoInput
     /\ observationCount = 0 /\ firstFrame = NoFrame /\ oldFinish = NoFinish
     /\ hAssigned = [d \in Deliveries |-> 0]
     /\ hFinishApplied = {} /\ hFreed = {} /\ hWrongFinish = FALSE
     /\ hAckBeforeWritten = FALSE /\ hStaleIgnored = FALSE /\ hNoneIgnored = FALSE
-    /\ hWrongWritten = FALSE
+    /\ hWrongWritten = FALSE /\ hUnsentTarget = FALSE
+
+(* The delivery an acknowledgement read now names: `Owner::sent_ack_target`, *)
+(* then `Runtime::ack_target` for the frames a closing connection gave up.   *)
+AckTarget(p) ==
+    LET named == {d \in Deliveries :
+            /\ packet[d] = p /\ phase[d] = "AwaitPuback" /\ frame[d] # 0
+            /\ (frameGeneration[d] = generation \/ Mutation = "FormerFrame")
+            /\ (frame[d] \notin box \/ Mutation = "BoxedFrame")
+            /\ (unsentFrom = 0 \/ frame[d] < unsentFrom \/ Mutation = "GivenUpFrame")}
+        d == CHOOSE delivery \in named : TRUE
+    IN IF named = {} THEN NoTarget ELSE Target(d, frame[d])
 
 OccupiedForSelection == {d \in reserved : ~(Mutation = "EarlyFree" /\ phase[d] = "FinishPending")}
 AvailablePackets == Packets \ {packet[d] : d \in OccupiedForSelection}
@@ -87,30 +101,30 @@ Reserve ==
        /\ reserved' = reserved \cup {d} /\ credits' = credits - 1
        /\ nextDelivery' = d + 1 /\ hAssigned' = [hAssigned EXCEPT ![d] = p]
        /\ UNCHANGED <<storedClaims, finishOutcome, ready, payloadReady, generation,
-                      effectSequence, frame, frameGeneration, mapping, wirePublish,
+                      effectSequence, frame, frameGeneration, output, wirePublish,
                       written, mayHaveStarted, dup, reader, input, savedInput,
                       observationCount, firstFrame, oldFinish, hFinishApplied,
-                      hFreed, hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                      hFreed, hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 ClaimCommit(d) ==
     /\ phase[d] = "ClaimPending" /\ storedClaims[d] = 0
     /\ storedClaims' = [storedClaims EXCEPT ![d] = packet[d]]
     /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, finishOutcome,
                    ready, payloadReady, generation, effectSequence, frame,
-                   frameGeneration, mapping, wirePublish, written, mayHaveStarted,
+                   frameGeneration, output, wirePublish, written, mayHaveStarted,
                    dup, reader, input, savedInput, observationCount, firstFrame,
                    oldFinish, hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 ClaimKnown(d) ==
     /\ phase[d] = "ClaimPending" /\ storedClaims[d] = packet[d]
     /\ phase' = [phase EXCEPT ![d] = "AwaitPuback"]
     /\ UNCHANGED <<packet, reserved, credits, nextDelivery, storedClaims, finishOutcome,
                    ready, payloadReady, generation, effectSequence, frame,
-                   frameGeneration, mapping, wirePublish, written, mayHaveStarted,
+                   frameGeneration, output, wirePublish, written, mayHaveStarted,
                    dup, reader, input, savedInput, observationCount, firstFrame,
                    oldFinish, hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 RecoverClaim(d) ==
     /\ ~ready /\ storedClaims[d] # 0 /\ d \notin reserved
@@ -120,60 +134,98 @@ RecoverClaim(d) ==
     /\ mayHaveStarted' = mayHaveStarted \cup {d}
     /\ hAssigned' = [hAssigned EXCEPT ![d] = storedClaims[d]]
     /\ UNCHANGED <<nextDelivery, storedClaims, finishOutcome, ready, payloadReady,
-                   generation, effectSequence, frame, frameGeneration, mapping,
+                   generation, effectSequence, frame, frameGeneration, output,
                    wirePublish, written, dup, reader, input, savedInput,
                    observationCount, firstFrame, oldFinish, hFinishApplied,
-                   hFreed, hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hFreed, hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 RecoveryComplete ==
     /\ ~ready /\ \A d \in Deliveries : storedClaims[d] # 0 => d \in reserved
     /\ ready' = TRUE
     /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
                    finishOutcome, payloadReady, generation, effectSequence, frame,
-                   frameGeneration, mapping, wirePublish, written, mayHaveStarted,
+                   frameGeneration, output, wirePublish, written, mayHaveStarted,
                    dup, reader, input, savedInput, observationCount, firstFrame,
                    oldFinish, hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 LoadPayload(d) ==
     /\ ready /\ phase[d] = "AwaitPuback" /\ d \notin payloadReady
     /\ payloadReady' = payloadReady \cup {d}
     /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
                    finishOutcome, ready, generation, effectSequence, frame,
-                   frameGeneration, mapping, wirePublish, written, mayHaveStarted,
+                   frameGeneration, output, wirePublish, written, mayHaveStarted,
                    dup, reader, input, savedInput, observationCount, firstFrame,
                    oldFinish, hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
-AcceptPublish(d) ==
+EmitPublish(d) ==
     LET e == effectSequence + 1
         target == Target(d, e)
     IN /\ ready /\ phase[d] = "AwaitPuback" /\ d \in payloadReady
-       /\ frame[d] = 0 /\ e \in Effects
+       /\ (frame[d] = 0 \/ frameGeneration[d] # generation) /\ e \in Effects
        /\ effectSequence' = e
        /\ frame' = [frame EXCEPT ![d] = e]
        /\ frameGeneration' = [frameGeneration EXCEPT ![d] = generation]
-       /\ mapping' = [mapping EXCEPT ![packet[d]] = target]
+       /\ box' = box \cup {e}
        /\ dup' = IF d \in mayHaveStarted THEN dup \cup {d} ELSE dup \ {d}
        /\ mayHaveStarted' = mayHaveStarted \cup {d}
        /\ firstFrame' = IF firstFrame = NoFrame
                          THEN [generation |-> generation, target |-> target] ELSE firstFrame
        /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
-                      finishOutcome, ready, payloadReady, generation, wirePublish,
-                      written, reader, input, savedInput, observationCount, oldFinish,
-                      hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                      hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                      finishOutcome, ready, payloadReady, generation, accepted, closing,
+                      unsentFrom, wirePublish, written, reader, input, savedInput,
+                      observationCount, oldFinish, hUnsentTarget, hAssigned, hFinishApplied,
+                      hFreed, hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored,
+                      hWrongWritten>>
+
+(* The box offers its frames in the order of the effects. *)
+Offered(d) ==
+    /\ frame[d] \in box /\ frameGeneration[d] = generation
+    /\ \A e \in box : frame[d] <= e
+
+AcceptPublish(d) ==
+    /\ Offered(d) /\ ~closing
+    /\ box' = box \ {frame[d]} /\ accepted' = accepted \cup {frame[d]}
+    /\ UNCHANGED <<closing, unsentFrom,
+                   phase, packet, reserved, credits, nextDelivery, storedClaims,
+                   finishOutcome, ready, payloadReady, generation, effectSequence,
+                   frame, frameGeneration, wirePublish, written, mayHaveStarted, dup,
+                   reader, input, savedInput, observationCount, firstFrame, oldFinish,
+                   hUnsentTarget, hAssigned, hFinishApplied, hFreed, hWrongFinish,
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+
+CloseConnection ==
+    /\ ready /\ ~closing /\ closing' = TRUE
+    /\ UNCHANGED <<box, accepted, unsentFrom,
+                   phase, packet, reserved, credits, nextDelivery, storedClaims,
+                   finishOutcome, ready, payloadReady, generation, effectSequence,
+                   frame, frameGeneration, wirePublish, written, mayHaveStarted, dup,
+                   reader, input, savedInput, observationCount, firstFrame, oldFinish,
+                   hUnsentTarget, hAssigned, hFinishApplied, hFreed, hWrongFinish,
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+
+GiveUp(d) ==
+    /\ Offered(d) /\ closing
+    /\ box' = box \ {frame[d]}
+    /\ unsentFrom' = IF unsentFrom = 0 THEN frame[d] ELSE unsentFrom
+    /\ UNCHANGED <<accepted, closing,
+                   phase, packet, reserved, credits, nextDelivery, storedClaims,
+                   finishOutcome, ready, payloadReady, generation, effectSequence,
+                   frame, frameGeneration, wirePublish, written, mayHaveStarted, dup,
+                   reader, input, savedInput, observationCount, firstFrame, oldFinish,
+                   hUnsentTarget, hAssigned, hFinishApplied, hFreed, hWrongFinish,
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
 
 WirePublish(d) ==
-    /\ frame[d] # 0 /\ frameGeneration[d] = generation /\ d \notin wirePublish
-    /\ mapping[packet[d]] = Target(d, frame[d])
+    /\ frame[d] \in accepted /\ frameGeneration[d] = generation /\ d \notin wirePublish
     /\ wirePublish' = wirePublish \cup {d}
     /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
                    finishOutcome, ready, payloadReady, generation, effectSequence,
-                   frame, frameGeneration, mapping, written, mayHaveStarted, dup,
+                   frame, frameGeneration, output, written, mayHaveStarted, dup,
                    reader, input, savedInput, observationCount, firstFrame, oldFinish,
                    hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 WrittenCallback(callback) ==
     LET candidates == {d \in Deliveries : /\ callback.generation = generation
@@ -185,10 +237,10 @@ WrittenCallback(callback) ==
        /\ hWrongWritten' = (hWrongWritten \/ (candidates # {} /\ Target(d, frame[d]) # callback.target))
        /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
                       finishOutcome, ready, payloadReady, generation, effectSequence,
-                      frame, frameGeneration, mapping, wirePublish, mayHaveStarted,
+                      frame, frameGeneration, output, wirePublish, mayHaveStarted,
                       dup, reader, input, savedInput, observationCount, firstFrame,
                       oldFinish, hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                      hAckBeforeWritten, hStaleIgnored, hNoneIgnored>>
+                      hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hUnsentTarget>>
 
 CurrentWrittenCallback(d) ==
     /\ frame[d] # 0
@@ -197,17 +249,18 @@ OldWrittenCallback == firstFrame # NoFrame /\ WrittenCallback(firstFrame)
 
 QueueRawAck(p, g) ==
     /\ ready /\ reader = NoRaw /\ g <= generation
-    /\ (mapping[p] = NoTarget \/ mapping[p].delivery \in wirePublish)
+    /\ \A d \in Deliveries : (/\ packet[d] = p /\ frameGeneration[d] = generation
+                              /\ frame[d] \in accepted) => d \in wirePublish
     /\ reader' = [packet |-> p, generation |-> g]
     /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
                    finishOutcome, ready, payloadReady, generation, effectSequence,
-                   frame, frameGeneration, mapping, wirePublish, written,
+                   frame, frameGeneration, output, wirePublish, written,
                    mayHaveStarted, dup, input, savedInput, observationCount,
                    firstFrame, oldFinish, hAssigned, hFinishApplied, hFreed,
-                   hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 DequeueAck ==
-    LET target == IF reader.generation = generation THEN mapping[reader.packet] ELSE NoTarget
+    LET target == IF reader.generation = generation THEN AckTarget(reader.packet) ELSE NoTarget
         observed == [packet |-> reader.packet, generation |-> reader.generation, target |-> target]
     IN /\ reader # NoRaw /\ input = NoInput /\ observationCount < MaxObservations
        /\ (ObservationKind = "any" \/ (ObservationKind = "target" /\ target # NoTarget)
@@ -215,9 +268,10 @@ DequeueAck ==
        /\ input' = observed /\ reader' = NoRaw
        /\ savedInput' = IF savedInput = NoInput THEN observed ELSE savedInput
        /\ observationCount' = observationCount + 1
+       /\ hUnsentTarget' = (hUnsentTarget \/ (target # NoTarget /\ target.frame \notin accepted))
        /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
                       finishOutcome, ready, payloadReady, generation, effectSequence,
-                      frame, frameGeneration, mapping, wirePublish, written,
+                      frame, frameGeneration, output, wirePublish, written,
                       mayHaveStarted, dup, firstFrame, oldFinish, hAssigned,
                       hFinishApplied, hFreed, hWrongFinish,
                       hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
@@ -226,13 +280,13 @@ ReplayObservedCopy ==
     /\ input = NoInput /\ savedInput # NoInput /\ input' = savedInput
     /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
                    finishOutcome, ready, payloadReady, generation, effectSequence,
-                   frame, frameGeneration, mapping, wirePublish, written,
+                   frame, frameGeneration, output, wirePublish, written,
                    mayHaveStarted, dup, reader, savedInput, observationCount,
                    firstFrame, oldFinish, hAssigned, hFinishApplied, hFreed,
-                   hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 ProcessAck ==
-    LET rebound == IF input.generation = generation THEN mapping[input.packet] ELSE NoTarget
+    LET rebound == IF input.generation = generation THEN AckTarget(input.packet) ELSE NoTarget
         target == IF Mutation = "Rebind" THEN rebound ELSE input.target
         d == target.delivery
         valid == IF target = NoTarget THEN FALSE ELSE
@@ -253,9 +307,9 @@ ProcessAck ==
              \/ (~valid /\ input.target = NoTarget /\ rebound # NoTarget))
        /\ UNCHANGED <<packet, reserved, credits, nextDelivery, storedClaims,
                       finishOutcome, ready, payloadReady, generation, effectSequence,
-                      frame, frameGeneration, mapping, wirePublish, written,
+                      frame, frameGeneration, output, wirePublish, written,
                       mayHaveStarted, dup, reader, savedInput, observationCount,
-                      firstFrame, oldFinish, hAssigned, hFinishApplied, hFreed, hWrongWritten>>
+                      firstFrame, oldFinish, hAssigned, hFinishApplied, hFreed, hWrongWritten, hUnsentTarget>>
 
 FinishCommit(d) ==
     /\ phase[d] = "FinishPending" /\ storedClaims[d] = packet[d]
@@ -263,10 +317,10 @@ FinishCommit(d) ==
     /\ finishOutcome' = finishOutcome \cup {d}
     /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, ready,
                    payloadReady, generation, effectSequence, frame, frameGeneration,
-                   mapping, wirePublish, written, mayHaveStarted, dup, reader,
+                   output, wirePublish, written, mayHaveStarted, dup, reader,
                    input, savedInput, observationCount, firstFrame, oldFinish,
                    hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 FinishKnown(d) ==
     /\ phase[d] = "FinishPending" /\ d \in finishOutcome
@@ -276,14 +330,13 @@ FinishKnown(d) ==
     /\ finishOutcome' = finishOutcome \ {d}
     /\ payloadReady' = payloadReady \ {d}
     /\ frame' = [frame EXCEPT ![d] = 0] /\ frameGeneration' = [frameGeneration EXCEPT ![d] = 0]
-    /\ mapping' = [p \in Packets |-> IF mapping[p].delivery = d THEN NoTarget ELSE mapping[p]]
     /\ wirePublish' = wirePublish \ {d} /\ written' = written \ {d}
     /\ mayHaveStarted' = mayHaveStarted \ {d} /\ dup' = dup \ {d}
     /\ oldFinish' = IF oldFinish = NoFinish THEN FinishCopy(d, packet[d]) ELSE oldFinish
     /\ hFinishApplied' = hFinishApplied \cup {d} /\ hFreed' = hFreed \cup {d}
-    /\ UNCHANGED <<nextDelivery, storedClaims, ready, generation, effectSequence,
+    /\ UNCHANGED <<output, nextDelivery, storedClaims, ready, generation, effectSequence,
                    reader, input, savedInput, observationCount, firstFrame,
-                   hAssigned, hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hAssigned, hWrongFinish, hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 OldFinishCallback ==
     /\ oldFinish # NoFinish
@@ -291,14 +344,13 @@ OldFinishCallback ==
 
 Takeover ==
     /\ ready /\ generation < NumGenerations /\ generation' = generation + 1
-    /\ frame' = [d \in Deliveries |-> 0] /\ frameGeneration' = [d \in Deliveries |-> 0]
-    /\ mapping' = [p \in Packets |-> NoTarget]
-    /\ wirePublish' = {} /\ written' = {} /\ dup' = {}
+    /\ box' = {} /\ accepted' = {} /\ closing' = FALSE /\ unsentFrom' = 0
+    /\ wirePublish' = {} /\ written' = {}
     /\ UNCHANGED <<phase, packet, reserved, credits, nextDelivery, storedClaims,
                    finishOutcome, ready, payloadReady, effectSequence, mayHaveStarted,
-                   reader, input, savedInput, observationCount, firstFrame, oldFinish,
+                   frame, frameGeneration, dup, reader, input, savedInput, observationCount, firstFrame, oldFinish,
                    hAssigned, hFinishApplied, hFreed, hWrongFinish,
-                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten>>
+                   hAckBeforeWritten, hStaleIgnored, hNoneIgnored, hWrongWritten, hUnsentTarget>>
 
 Idle == UNCHANGED vars
 Next ==
@@ -308,7 +360,10 @@ Next ==
     \/ \E d \in Deliveries : RecoverClaim(d)
     \/ RecoveryComplete
     \/ \E d \in Deliveries : LoadPayload(d)
+    \/ \E d \in Deliveries : EmitPublish(d)
     \/ \E d \in Deliveries : AcceptPublish(d)
+    \/ CloseConnection
+    \/ \E d \in Deliveries : GiveUp(d)
     \/ \E d \in Deliveries : WirePublish(d)
     \/ \E d \in Deliveries : CurrentWrittenCallback(d)
     \/ OldWrittenCallback
@@ -331,7 +386,8 @@ TypeOK ==
     /\ ready \in BOOLEAN /\ payloadReady \subseteq Deliveries
     /\ generation \in Generations /\ effectSequence \in 0..MaxEffects
     /\ frame \in [Deliveries -> 0..MaxEffects] /\ frameGeneration \in [Deliveries -> 0..NumGenerations]
-    /\ mapping \in [Packets -> Targets] /\ wirePublish \subseteq Deliveries
+    /\ box \subseteq Effects /\ accepted \subseteq Effects /\ closing \in BOOLEAN
+    /\ unsentFrom \in 0..MaxEffects /\ hUnsentTarget \in BOOLEAN /\ wirePublish \subseteq Deliveries
     /\ written \subseteq Deliveries /\ mayHaveStarted \subseteq Deliveries /\ dup \subseteq Deliveries
     /\ reader \in Raws /\ input \in Inputs /\ savedInput \in Inputs
     /\ observationCount \in 0..MaxObservations /\ firstFrame \in Frames /\ oldFinish \in Finishes
@@ -348,7 +404,10 @@ CreditsExact == credits + Cardinality(reserved) = NumDeliveries
 RecoveredClaimsReserved == ready => (\A d \in Deliveries : storedClaims[d] # 0 => d \in reserved /\ packet[d] = storedClaims[d])
 NoWrongFinish == ~hWrongFinish
 NoWrongWritten == ~hWrongWritten
-EmissionRegistered == \A d \in wirePublish : mapping[packet[d]] = Target(d, frame[d]) /\ frame[d] # 0
+NoUnsentTarget == ~hUnsentTarget
+EmissionRegistered == \A d \in Deliveries :
+    (/\ frame[d] \in accepted /\ frameGeneration[d] = generation /\ phase[d] = "AwaitPuback")
+        => AckTarget(packet[d]) = Target(d, frame[d])
 ActiveFrameGuard == \A d \in Deliveries : frame[d] # 0 => phase[d] \in {"AwaitPuback", "FinishPending"}
 FreshFrameDupZero == \A d \in Deliveries : frame[d] # 0 /\ frameGeneration[d] = 1 /\ ~(Start = "recovery" /\ d = 1) => d \notin dup
 RecoveredFrameDup == Start = "recovery" /\ frame[1] # 0 => 1 \in dup

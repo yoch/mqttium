@@ -1204,6 +1204,17 @@ impl Outbox {
         self.reserved > 0
     }
 
+    /// Whether the effect `id` of this owner waits for an adapter: between two
+    /// dispatches the box is in the order of the effects' sequence.
+    #[must_use]
+    pub fn holds(&self, id: EffectId) -> bool {
+        let held = self
+            .queue
+            .has_key(&id.sequence, |effect| effect.id().sequence);
+        debug_assert_eq!(held, self.pending().any(|effect| effect.id() == id));
+        held
+    }
+
     /// The waiting effects, oldest first.
     pub fn pending(&self) -> impl Iterator<Item = &OwnedEffect> {
         self.queue.iter()

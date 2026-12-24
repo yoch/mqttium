@@ -2961,16 +2961,8 @@ impl Owner {
         })
     }
 
-    /// The row of the delivery `delivery` while it is live: what a
-    /// binding of its packet identifier, or its frame waiting in the box,
-    /// stands for. For checks.
-    #[must_use]
-    pub fn live_delivery_row(&self, delivery: DeliveryId) -> Option<usize> {
-        self.pubsub.deliveries.slot_of(delivery)
-    }
-
     /// The packet identifiers of the outgoing deliveries `session` holds:
-    /// those a binding of one of its connections can name.
+    /// those an acknowledgement of its client can name.
     pub fn outgoing_packet_ids(
         &self,
         session: SessionId,
@@ -2983,19 +2975,31 @@ impl Owner {
             .filter_map(|index| deliveries.row(index).claim.map(|claim| claim.packet_id))
     }
 
-    /// The packet identifier of the outgoing delivery whose frame is
-    /// `frame`, if it is one's.
+    /// What an acknowledgement of `packet_id` read now on `connection` names:
+    /// the delivery whose PUBLISH or PUBREL an adapter accepted for that
+    /// connection, and that still waits for one. A frame that waits in the
+    /// box was not sent: nothing the peer said can be about it.
     #[must_use]
-    pub fn outgoing_packet_id_of(&self, frame: EffectId) -> Option<OutboundPacketId> {
-        let deliveries = &self.pubsub.deliveries;
-        deliveries
-            .slot_by_frame(frame)
-            .and_then(|index| deliveries.row(index).claim)
-            .map(|claim| claim.packet_id)
+    pub fn sent_ack_target(
+        &self,
+        connection: ConnectionKey,
+        packet_id: OutboundPacketId,
+    ) -> Option<PubackTarget> {
+        self.outgoing_ack_target(connection, packet_id, |delivery, _| {
+            delivery.qos != Qos::AtMostOnce && matches!(delivery.phase, Phase::AwaitPuback)
+        })
+        .filter(|target| !self.outbox.holds(target.frame))
     }
 
-    /// Fused check used by runtime outgoing-binding pruning: verifies in a
-    /// single lookup whether `(connection, packet_id)` still resolves to
+    /// The outgoing deliveries whose PUBLISH or PUBREL was emitted and that
+    /// are not over.
+    #[must_use]
+    pub fn emitted_deliveries(&self) -> usize {
+        self.pubsub.deliveries.frames()
+    }
+
+    /// Fused check used by a delivery shard's outgoing-binding pruning: verifies
+    /// in a single lookup whether `(connection, packet_id)` still resolves to
     /// `target` for either QoS 1 PUBACK or QoS 2 PUBREC.
     #[must_use]
     pub fn outgoing_binding_is_live(

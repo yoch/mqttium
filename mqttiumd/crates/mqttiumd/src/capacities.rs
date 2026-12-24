@@ -65,8 +65,8 @@ impl Capacities {
 
     /// The rows of an owner's delivery table: every message the store admits,
     /// since a recovery reads every stored delivery, those of absent
-    /// sessions included. It is also the bound of the outgoing
-    /// bindings (`Limits::outgoing_bindings`).
+    /// sessions included. It is also the bound of a delivery shard's
+    /// outgoing bindings (`Limits::outgoing_bindings`).
     #[inline]
     #[must_use]
     pub const fn delivery_rows(&self) -> usize {

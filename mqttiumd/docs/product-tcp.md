@@ -894,11 +894,12 @@ outgoing delivery table of 65,536 entries: one
 entry for every reference the durable account admits. A restart gives an entry
 to each stored delivery already claimed for its client; those still queued stay
 in the store until their session has room to send them.
-The outgoing identifier bindings (a PUBREL's packet identifier bound to its
-delivery until PUBCOMP) are bounded by that table: 65,536 per owner, the
-coordinator and each delivery shard alike, whatever `--max-connections`, since
-each binding names a distinct live delivery row. They are not the PUBLISH
-window: PUBRELs a resumed session is sent again take no place of the new
+A delivery shard binds the packet identifier of each QoS 1 or 2 PUBLISH and each
+PUBREL it sends to its delivery, until the client has answered it: at most
+65,536 bindings in each shard, whatever `--max-connections`, since each names a
+distinct live delivery. The coordinator has none: its own table finds the
+delivery by its packet identifier. A binding is not a place of the PUBLISH
+window: PUBRELs a resumed session is sent again take none of the new
 connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
 a volatile queue of 32,768 entries. The memory of both is that of
@@ -1705,14 +1706,16 @@ negative PUBACK reasons keep the existing durable terminal behavior.
 
 The TCP adapter freezes a PUBACK's full occurrence target, or explicit absence
 of target, after dequeuing and decoding the reader-channel packet and before
-enqueueing the owner input. Accepted emission metadata is registered before
-the socket writer can send the frame, so a legitimate early PUBACK does not
-wait for the local Written callback. Already associated observations, store
-results, write callbacks and connection generations cannot migrate to a later
-occupant of the same resource number. Bytes still in the earlier reader
-channel/socket are outside this observation boundary. Arbitrary identical
-wire ACKs first observed after reuse carry no internal claim identity; the
-broker cannot promise to distinguish them as old packets.
+enqueueing the owner input. The target is the owner's live delivery that holds
+the identifier on that connection, once the connection's output has accepted
+its PUBLISH or PUBREL: a legitimate early PUBACK does not wait for the local
+Written callback, and a frame that was not sent is no target. Already
+associated observations, store results, write callbacks and connection
+generations cannot migrate to a later occupant of the same resource number.
+Bytes still in the earlier reader channel/socket are outside this observation
+boundary. Arbitrary identical wire ACKs first observed after reuse carry no
+internal claim identity; the broker cannot promise to distinguish them as old
+packets.
 
 The autonomous finite reception uses normal mqttium/Paho public clients and a
 separate bounded TCP observer, requiring at least 65537 numbered outgoing QoS 1

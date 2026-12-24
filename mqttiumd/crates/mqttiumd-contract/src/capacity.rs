@@ -281,6 +281,11 @@ impl<T> BoundedQueue<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.items.iter()
     }
+
+    /// Whether an item has the key `key`, in a queue in the order of its keys.
+    pub fn has_key<K: Ord>(&self, key: &K, of: impl Fn(&T) -> K) -> bool {
+        self.items.binary_search_by_key(key, of).is_ok()
+    }
 }
 
 #[cfg(test)]
