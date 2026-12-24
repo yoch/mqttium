@@ -1,0 +1,171 @@
+{
+  "module": "MChangesTogether.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The subscription changes of several clients are with the store together and share a commit: a change is refused for its own cause only, one change of a client at a time, the owner keeps the highest number, and a publication waits for the changes that came before it, which no later one joins.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/route_work.rs"
+  ],
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MChangesTogether-repaired-one-each.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyPaysForAnother",
+        "WithinThePlaces",
+        "NoPublicationIsLost",
+        "NoContradiction",
+        "TheyAgree",
+        "NoChangePassesAPublication"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MChangesTogether-repaired-two-each.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyPaysForAnother",
+        "WithinThePlaces",
+        "NoPublicationIsLost",
+        "NoContradiction",
+        "TheyAgree",
+        "NoChangePassesAPublication"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MChangesTogether-repaired-two-clients-that-go-on.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NobodyPaysForAnother",
+        "WithinThePlaces",
+        "NoPublicationIsLost",
+        "NoContradiction",
+        "TheyAgree",
+        "NoChangePassesAPublication"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MChangesTogether-mut-only-the-present-number.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyPaysForAnother",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesTogether-mut-names-the-number-to-come.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyPaysForAnother",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesTogether-mut-judged-before-the-group.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WithinThePlaces",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesTogether-mut-two-of-one-client.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheyAgree",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesTogether-mut-lowers-the-number.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheyAgree",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesTogether-mut-compares-with-the-number-held.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoContradiction",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesTogether-mut-publication-goes-beside.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoPublicationIsLost",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesTogether-mut-change-passes-a-publication.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoChangePassesAPublication",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesTogether-reach-two-in-a-commit.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoInACommitWitness"
+    },
+    {
+      "config": "MChangesTogether-reach-refusal-in-a-group.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusalInAGroupWitness"
+    },
+    {
+      "config": "MChangesTogether-reach-older-answer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOlderAnswerWitness"
+    },
+    {
+      "config": "MChangesTogether-reach-publication-before-changes.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPublicationBeforeChangesWitness"
+    },
+    {
+      "config": "MChangesTogether-reach-publication-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPublicationWaitsWitness"
+    }
+  ]
+}

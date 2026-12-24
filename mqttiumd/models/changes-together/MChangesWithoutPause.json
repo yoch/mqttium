@@ -1,0 +1,76 @@
+{
+  "module": "MChangesWithoutPause.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "Clients that subscribe and clients that publish without pause: a publication waits for the changes that came before it, a change for its turn in the line, and neither is held for ever by a flow of the other.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/route_work.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryPublicationGoes": [
+      "MChangesWithoutPause-reach-publication-behind-a-change.cfg"
+    ],
+    "EveryChangeGoes": [
+      "MChangesWithoutPause-reach-change-between-publications.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MChangesWithoutPause-repaired-every-publication.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryPublicationGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MChangesWithoutPause-repaired-every-change.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryChangeGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MChangesWithoutPause-mut-change-passes-a-publication.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryPublicationGoes",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesWithoutPause-mut-new-before-the-line.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryChangeGoes",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "the code is not written yet"
+      }
+    },
+    {
+      "config": "MChangesWithoutPause-reach-publication-behind-a-change.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPublicationBehindAChangeWitness"
+    },
+    {
+      "config": "MChangesWithoutPause-reach-change-between-publications.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoChangeBetweenPublicationsWitness"
+    }
+  ]
+}
