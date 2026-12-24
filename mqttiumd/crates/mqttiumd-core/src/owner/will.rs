@@ -2,7 +2,7 @@
 //!
 //! Source-session cleanup never removes this work. The store authorizes and
 //! consumes the exact Pending intent in the same transaction as publication.
-use super::pubsub::{Live, LiveMessage};
+use super::pubsub::LiveMessage;
 use super::*;
 use crate::contract::pubsub::Qos0Origin;
 use crate::contract::will::{WillIntent, WillPublication, WillState};
@@ -27,14 +27,6 @@ pub(super) struct Read {
     effect: EffectId,
     after: Option<OperationId>,
 }
-/// A Will at QoS 0 and its connected receivers, each with its RETAIN bit:
-/// they get it by their lanes once it is known committed. Sent before, it
-/// could be sent again after a crash.
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct LiveWill {
-    message: LiveMessage,
-    receivers: alloc::vec::Vec<(SessionId, bool)>,
-}
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Flight {
     will: OperationId,
@@ -43,12 +35,11 @@ pub(super) struct Flight {
     next: Option<OperationId>,
     in_flight: InFlight,
     /// The sessions its recipe stores a delivery for, at the revision
-    /// each matched: on its commit, those that survive owe a scan.
-    targets: alloc::boxed::Box<[(SessionId, Revision)]>,
-    live: Option<alloc::boxed::Box<LiveWill>>,
-    /// Whether it is published at QoS 0: its targets are sessions that
-    /// were not connected.
-    qos0: bool,
+    /// each matched: on its commit, those that survive owe a scan. One that
+    /// gets it at QoS 0 was not connected.
+    targets: alloc::boxed::Box<[super::routing::Selected]>,
+    /// Whether a session gets it, from a row or from memory (`qos0_queue`).
+    received: bool,
     /// Whose Will it is, and its topic.
     source: SessionId,
     topic: SharedBytes,
@@ -69,6 +60,14 @@ struct Released {
     receipts: u64,
     /// While a Will may need it (`Owner::will_waits_for_stored`).
     stored: u64,
+}
+impl Flight {
+    /// The sessions that have a row to be sent at QoS 0.
+    fn at_qos0(&self) -> impl Iterator<Item = (SessionId, Revision)> {
+        (self.targets.iter())
+            .filter(|target| target.qos == Qos::AtMostOnce)
+            .map(|target| (target.session, target.revision))
+    }
 }
 #[derive(Debug)]
 pub(super) struct State {
@@ -189,7 +188,6 @@ pub(super) enum Change {
         /// release; a fence and the other refusals wait for the deadline.
         waits: Option<Waits>,
         retry: Option<DeadlineToken>,
-        live: Option<Live>,
     },
     /// The retry deadline: the inventory is read again from its start.
     Retry,
@@ -241,9 +239,9 @@ impl Owner {
     /// `Owner::stored_qos0_open`, of the Will in flight.
     pub(super) fn will_qos0_open(&self, session: SessionId) -> bool {
         self.wills.flight.as_ref().is_some_and(|flight| {
-            flight.qos0
-                && (flight.targets.iter())
-                    .any(|&(target, revision)| target == session && self.survives(target, revision))
+            flight
+                .at_qos0()
+                .any(|(target, revision)| target == session && self.survives(target, revision))
         })
     }
 
@@ -342,8 +340,7 @@ impl Owner {
                 .as_ref()
                 .filter(|flight| flight.in_flight.operation == *operation)
                 .map_or(0, |flight| {
-                    let lanes = flight.live.as_ref().map_or(0, |live| live.receivers.len());
-                    super::pubsub::stored_targets_work(flight.targets.len() + lanes)
+                    super::pubsub::stored_targets_work(flight.targets.len())
                 });
         }
         if !matches!(input, Input::WillPage { .. }) {
@@ -520,27 +517,8 @@ impl Owner {
         let queue = self.plan_queue(&mut selected, oracle);
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let retain = intent.spec.retain && !refused;
-        let mut receivers = alloc::vec::Vec::new();
-        if intent.spec.qos == Qos::AtMostOnce {
-            selected.retain(|target| {
-                let connected = self.settled_connection(target.session).is_some();
-                if connected {
-                    receivers.push((target.session, retain && target.rap));
-                }
-                !connected
-            });
-        }
-        let live = (!receivers.is_empty()).then(|| {
-            let message = LiveMessage {
-                access_revision: self.access_revision(),
-                origin: Qos0Origin::Will { will: intent.id },
-                topic: intent.spec.topic.clone(),
-                payload: intent.spec.payload.clone(),
-                expiry: None,
-                properties: None,
-            };
-            alloc::boxed::Box::new(LiveWill { message, receivers })
-        });
+        let connected = self.take_connected(&mut selected, retain);
+        let received = selected.len() > 0 || !connected.is_empty();
         // No room for the answer of its `Persist`: the page waits for an
         // answer of a lifecycle or Will operation to be disposed of.
         if !self.persist_admitted(draft) {
@@ -612,18 +590,29 @@ impl Owner {
         });
         let in_flight =
             self.plan_submission(operation, recipe, Some(intent.spec.payload.clone()), draft)?;
+        // Those that get it at QoS 0 get it once it is known committed. Sent
+        // before, it could be sent again after a crash.
+        if !connected.is_empty() {
+            let message = LiveMessage {
+                access_revision: self.access_revision(),
+                origin: Qos0Origin::Will { will: intent.id },
+                topic: intent.spec.topic.clone(),
+                payload: intent.spec.payload.clone(),
+                expiry: None,
+                properties: None,
+            };
+            let bytes = message.bytes(connected.len());
+            let client_id = &intent.client_id;
+            Self::plan_queue_admission(client_id, message, connected, operation, bytes, draft);
+        }
         Ok(changed(Change::Submit(Flight {
             will: intent.id,
             client_id: intent.client_id.clone(),
             publication,
             next,
             in_flight,
-            targets: selected
-                .iter()
-                .map(|target| (target.session, target.revision))
-                .collect(),
-            live,
-            qos0: intent.spec.qos == Qos::AtMostOnce,
+            targets: selected.iter().copied().collect(),
+            received,
             source: intent.session,
             topic: intent.spec.topic.clone(),
             retain,
@@ -703,31 +692,13 @@ impl Owner {
         } else {
             None
         };
-        // Each on the connection it has now.
-        let live = match &flight.live {
-            Some(live) if !deferred => {
-                let receivers = live.receivers.iter();
-                let targets = receivers.map(|&(target, retain)| DelegatedQos0Target {
-                    target,
-                    connection: self
-                        .settled_connection(target)
-                        .map(|generation| ConnectionKey {
-                            session: target,
-                            generation,
-                        }),
-                    retain,
-                });
-                self.plan_live(live.message.clone(), targets, live.receivers.len(), draft)?
-            }
-            _ => None,
-        };
+        self.queue_answered(true, operation, !deferred, draft);
         draft.receipt_consumed = Some(operation);
         Ok(Some(changed(Change::Done {
             finished: Finished::new(operation, flight.in_flight.answers.clone(), phase, facts),
             deferred,
             waits: waits.filter(|_| deferred),
             retry,
-            live,
         })))
     }
     /// A new retry deadline, one resolution delay away, unless one is
@@ -830,7 +801,7 @@ impl Owner {
                 // retained is only a later message of its client.
                 if flight.retain {
                     (self.pubsub.retained).admitted_behind(&flight.in_flight, &flight.topic);
-                } else if flight.live.is_some() || !flight.targets.is_empty() {
+                } else if flight.received {
                     self.note_later(flight.source, &flight.topic, None, false);
                 }
                 if let Some(queue) = flight.queue.take() {
@@ -838,7 +809,7 @@ impl Owner {
                 }
                 self.pubsub.open_stored(
                     flight.publication,
-                    flight.targets.iter().map(|&(session, _)| session),
+                    flight.targets.iter().map(|target| target.session),
                 );
                 self.wills.flight = Some(flight);
                 self.wills.deferred = None;
@@ -858,15 +829,13 @@ impl Owner {
                 deferred,
                 waits,
                 retry,
-                live,
             } => {
                 let flight = self.wills.flight.take().ok_or(CoreFault::StalePlan)?;
-                self.apply_live(live)?;
                 self.settle_queue(flight.in_flight.operation, !deferred);
                 self.retained_decided(flight.in_flight.operation, !deferred);
                 self.pubsub.close_stored(
                     flight.publication,
-                    flight.targets.iter().map(|&(session, _)| session),
+                    flight.targets.iter().map(|target| target.session),
                 );
                 match waits {
                     Some(Waits::Receipts) => {
@@ -889,23 +858,20 @@ impl Owner {
                 self.wills.go_on(flight.next);
                 self.wills.deferred =
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
-                if flight.qos0 {
-                    let targets = flight.targets.iter().copied();
-                    self.stored_qos0_answered(targets, !deferred);
-                }
+                self.stored_qos0_answered(flight.at_qos0(), !deferred);
                 if !deferred {
                     // From this step on, a receiver is read from the store
                     // before anything of it is claimed.
                     if self.delegated_deliveries
                         && let Some(oracle) = oracle.as_deref_mut()
                     {
-                        for &(session, _) in &flight.targets {
-                            oracle.mark_ineligible(session);
+                        for target in &flight.targets {
+                            oracle.mark_ineligible(target.session);
                         }
                     }
                     self.stored_targets_committed(
                         flight.publication,
-                        flight.targets.iter().copied(),
+                        flight.targets.iter().map(|to| (to.session, to.revision)),
                     );
                     // A retained Will cleared or replaced a retained value;
                     // one stored for nobody returned its own room.
@@ -1369,14 +1335,18 @@ mod tests {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
         };
-        owner.wills.flight.as_mut().unwrap().targets =
-            alloc::boxed::Box::new([(SessionId::new(1), Revision::new(1))]);
+        let target = |id| super::super::routing::Selected {
+            session: SessionId::new(id),
+            revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            rap: false,
+        };
+        owner.wills.flight.as_mut().unwrap().targets = alloc::boxed::Box::new([target(1)]);
         let grant = TurnGrant {
             work_limit: owner.cost(&input()),
         };
-        owner.wills.flight.as_mut().unwrap().targets = (1..=1024)
-            .map(|n| (SessionId::new(1000 + n), Revision::new(1)))
-            .collect();
+        owner.wills.flight.as_mut().unwrap().targets =
+            (1..=1024).map(|n| target(1000 + n)).collect();
         match owner.step_checked(input(), grant) {
             StepOutcome::NeedCapacity {
                 input: back, need, ..

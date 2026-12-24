@@ -59,7 +59,9 @@ here, in one step.
 - A command that is fenced. It is refused here: its client had no
   acknowledgement, and sends it again.
 - That a Will is stored after the messages that its client sent before it. It
-  is a command like the others here, in the order of reception.
+  is a command like the others here, in the order of reception. In `MQos0Room`
+  there is none: no exchange holds its room, so once its commit is known it
+  gives way as a message at QoS 0 does.
 - A restart: the queues and the copies end with the process, and so do all the
   connections. The rows stay, as for a reader that is absent.
 - The time between the loss of a transport and the end of its connection in the
@@ -74,11 +76,11 @@ behaviours are among the ones checked: the steps in which it is empty.
 
 ## Correspondence
 
-The queue is `owner/qos0_queue.rs`. The Will does not go through it yet.
+The queue is `owner/qos0_queue.rs`.
 
 | Model action | Code | Replay |
 | - | - | - |
-| `ReceiveCommand` | A PUBLISH at QoS 1 or 2 is given to the store (`Owner::plan_admission`): a copy for each connected session at QoS 0, a row for the others (`Owner::take_connected`). | `only_an_absent_reader_has_a_row` |
+| `ReceiveCommand` | A PUBLISH at QoS 1 or 2 (`Owner::plan_admission`), or a Will (`Owner::plan_will_page`), is given to the store: a copy for each connected session at QoS 0, a row for the others (`Owner::take_connected`). | `only_an_absent_reader_has_a_row`, `a_will_waits_for_the_messages_of_its_client`, `a_will_comes_between_the_messages_of_two_connections` |
 | `ReceiveLive` | A PUBLISH at QoS 0 (`Owner::plan_qos0_packet`, `Owner::plan_retained_qos0`): it leaves at once, or waits in the queue of its client and topic (`Owner::plan_queue_wait`). | `a_message_at_qos0_waits_for_the_one_at_qos1_before_it`, `a_retained_message_waits_for_the_one_before_it` |
 | `Reconnect` | A takeover, or a new connection of the publisher, with a Clean Start or not. | `a_message_waits_for_those_of_an_earlier_connection_of_its_publisher`, `a_message_comes_after_those_of_the_connection_before` |
 | `Commit` | The store takes the commands in the order of its ordinary lane. | `a_message_at_qos0_comes_after_the_one_before_it` |

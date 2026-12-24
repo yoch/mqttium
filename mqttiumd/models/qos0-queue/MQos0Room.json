@@ -2,7 +2,7 @@
   "module": "MQos0Room.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "The room of the messages at QoS 1 or 2 that wait in the queues of MQos0Queue. One keeps its place until it leaves its queue, in a later step than that of its answer. One that finds no place is refused, and is tried again only when a step says that it gave something back. Every one is accepted in the end.",
   "issues": [
     648

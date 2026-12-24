@@ -4,6 +4,7 @@
 //! rule is that of `models/qos0-queue`.
 
 use super::*;
+use crate::contract::will::{WillIntent, WillSpec, WillState};
 
 const TOPIC: &[u8] = b"p1/example";
 const OTHER: &[u8] = b"p1/other";
@@ -51,6 +52,70 @@ fn close(world: &mut World, connection: u64) {
 fn given(world: &mut World, raw: u16, payload: &[u8]) -> Flight {
     world.applied(publish_with(CONN, raw, Qos::AtLeastOnce, payload));
     world.submitted()
+}
+
+/// The Will of the producer on `TOPIC`, given to the store: its command, and
+/// the sessions that have a row there.
+fn will(world: &mut World, qos: Qos, payload: &[u8]) -> (Flight, Vec<u64>) {
+    world.applied(Input::DiscoverWills);
+    let effects = world.drain();
+    let [(read, Effect::LoadWills { .. })] = effects.as_slice() else {
+        panic!("a read of the Wills: {effects:?}")
+    };
+    let intent = WillIntent {
+        id: OperationId::new(
+            StoreIncarnation::new(INCARNATION),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(1),
+        ),
+        session: SessionId::new(1),
+        client_id: bytes(b"p1-producer"),
+        owner: None,
+        spec: WillSpec {
+            retain: false,
+            qos,
+            topic: bytes(TOPIC),
+            payload: bytes(payload),
+        },
+        state: WillState::Pending,
+    };
+    let page = Input::WillPage {
+        effect: *read,
+        items: BoundedVec::from_slice(core::slice::from_ref(&intent), 1).unwrap(),
+        next: None,
+    };
+    let grant = TurnGrant {
+        work_limit: WorkUnits::new(1 << 16),
+    };
+    let outcome = world.owner.step(page, grant);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    let effects = world.drain();
+    assert_eq!(kinds(&effects), ["Persist", "ArmDeadline"]);
+    let [
+        (effect, Effect::Persist { command }),
+        (_, Effect::ArmDeadline { token, .. }),
+    ] = effects.as_slice()
+    else {
+        unreachable!()
+    };
+    let Recipe::WillPublication(value) = command.recipe.get() else {
+        panic!("the command of a Will: {command:?}")
+    };
+    let rows = value.targets.as_slice().iter();
+    let flight = Flight {
+        effect: *effect,
+        operation: value.operation,
+        deadline: *token,
+        facts: CommitFacts::WillPublished {
+            will: intent.id,
+            publication: value.publication,
+        },
+    };
+    (flight, rows.map(|target| target.session.get()).collect())
 }
 
 /// A message at QoS 0 of the producer, and what it brings out.
@@ -161,6 +226,103 @@ fn a_message_waits_for_those_of_an_earlier_connection_of_its_publisher() {
     assert_eq!(both(&live(&mut world, 20, 1, TOPIC, b"c")), nothing());
     let sent = answered(&mut world, committed(&first));
     assert_eq!(both(&sent), each(&[b"a", b"b", b"c"]));
+}
+
+/// The Will of a client is the last message that it sent before its connection
+/// was lost, whatever its QoS: it leaves behind those before it, even if its
+/// commit is known first.
+#[test]
+fn a_will_waits_for_the_messages_of_its_client() {
+    for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        let mut world = readers();
+        let first = given(&mut world, 1, b"a");
+        assert_eq!(both(&live(&mut world, CONN, 1, TOPIC, b"b")), nothing());
+        close(&mut world, CONN);
+        let (last, rows) = will(&mut world, qos, b"w");
+        assert!(rows.is_empty(), "{qos:?}: {rows:?}");
+        assert_eq!(both(&answered(&mut world, committed(&last))), nothing());
+        let sent = answered(&mut world, committed(&first));
+        assert_eq!(both(&sent), each(&[b"a", b"b", b"w"]), "{qos:?}");
+    }
+}
+
+/// What a client sends once it is back waits for its Will, until that is
+/// committed or refused.
+#[test]
+fn a_message_waits_for_the_will_of_the_connection_before() {
+    for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        for stored in [true, false] {
+            let mut world = readers();
+            close(&mut world, CONN);
+            let (last, _) = will(&mut world, qos, b"w");
+            begin(&mut world, 20, b"p1-producer");
+            assert_eq!(both(&live(&mut world, 20, 1, TOPIC, b"on")), nothing());
+            let answer = if stored {
+                committed(&last)
+            } else {
+                rejected(&last)
+            };
+            let sent = answered(&mut world, answer);
+            let expected: &[&[u8]] = if stored { &[b"w", b"on"] } else { &[b"on"] };
+            assert_eq!(both(&sent), each(expected), "{qos:?}");
+        }
+    }
+}
+
+/// A reader that is absent has a row of the Will. Back before the answer, it
+/// waits for that row, whatever the QoS of the Will.
+#[test]
+fn a_reader_that_comes_back_waits_for_an_open_will() {
+    for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        let mut world = readers();
+        close(&mut world, 11);
+        close(&mut world, CONN);
+        let (last, rows) = will(&mut world, qos, b"w");
+        assert_eq!(rows, [2], "{qos:?}");
+        begin(&mut world, 13, b"p1-b");
+        let open =
+            |world: &World| [2, 3].map(|id| world.owner.stored_qos0_open(SessionId::new(id)));
+        assert_eq!(open(&world), [true, false], "{qos:?}");
+        let sent = answered(&mut world, committed(&last));
+        assert_eq!(both(&sent), [vec![], vec![&b"w"[..]]], "{qos:?}");
+        assert_eq!(open(&world), [false, false]);
+        assert!(!world.owner.pubsub.qos0_holds.is_empty(), "{qos:?}");
+    }
+}
+
+/// No exchange holds the room of a Will. Once committed it takes that of the
+/// messages at QoS 0 that wait, the oldest first, and without any it is lost
+/// alone.
+#[test]
+fn a_will_that_waits_takes_the_room_of_the_oldest() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    let lost = [(None, 2, CapacityExceeded)];
+    for (room, sent) in [
+        (weight(1), &[&b"a"[..], b"w"][..]),
+        (weight(1) - 1, &[b"a"]),
+    ] {
+        let mut world = readers_with(1 + room);
+        let first = given(&mut world, 1, b"a");
+        if room == weight(1) {
+            let said = live(&mut world, CONN, 1, TOPIC, b"b");
+            assert_eq!((both(&said), losses(&said)), (nothing(), vec![]));
+        }
+        close(&mut world, CONN);
+        let (last, _) = will(&mut world, Qos::AtLeastOnce, b"w");
+        let said = answered(&mut world, committed(&last));
+        assert_eq!((both(&said), &losses(&said)[..]), (nothing(), &lost[..]));
+        assert_eq!(both(&answered(&mut world, committed(&first))), each(sent));
+    }
+}
+
+/// A Will that nothing is before leaves once it is committed: it needs no room.
+#[test]
+fn a_will_alone_needs_no_room() {
+    let mut world = readers_with(1);
+    close(&mut world, CONN);
+    let (last, _) = will(&mut world, Qos::AtLeastOnce, b"w");
+    let sent = answered(&mut world, committed(&last));
+    assert_eq!((both(&sent), losses(&sent)), (each(&[b"w"]), vec![]));
 }
 
 /// A reader that is connected when the message is given to the store has no row

@@ -108,15 +108,24 @@ struct Client(TcpStream);
 impl Client {
     /// One with Clean Session 1.
     fn connect(broker: &Broker, id: &str) -> Self {
-        Self::opened(TcpStream::connect(broker.addr).unwrap(), id)
+        Self::opened(TcpStream::connect(broker.addr).unwrap(), id, None)
     }
 
-    fn opened(stream: TcpStream, id: &str) -> Self {
+    /// The same, with a Will: its QoS, its topic and its payload.
+    fn with_will(broker: &Broker, id: &str, will: (u8, &str, &str)) -> Self {
+        Self::opened(TcpStream::connect(broker.addr).unwrap(), id, Some(will))
+    }
+
+    fn opened(stream: TcpStream, id: &str, will: Option<(u8, &str, &str)>) -> Self {
         stream.set_nodelay(true).unwrap();
         let patient = Some(Duration::from_secs(20));
         stream.set_read_timeout(patient).unwrap();
         let mut client = Self(stream);
-        let connect = [b"\0\x04MQTT\x04\x02\0\0".to_vec(), text(id)].concat();
+        let flags = 0x02 | will.map_or(0, |(qos, ..)| 0x04 | qos << 3);
+        let mut connect = [b"\0\x04MQTT\x04".as_slice(), &[flags, 0, 0], &text(id)].concat();
+        if let Some((_, topic, payload)) = will {
+            connect.extend([text(topic), text(payload)].concat());
+        }
         client.write(&packet(0x10, &connect));
         client.expect(0x20, &[0, 0]);
         client
@@ -259,6 +268,34 @@ fn a_message_comes_after_those_of_the_connection_before() {
     }
 }
 
+/// A Will is the last message of a connection, whatever its QoS: it comes after
+/// those before it, and before what its client publishes once it is back. That
+/// client left without a DISCONNECT, or the new connection took its place.
+#[test]
+fn a_will_comes_between_the_messages_of_two_connections() {
+    for run in RUNS {
+        let broker = Broker::start(run);
+        let mut reader = Client::connect(&broker, "reader");
+        reader.subscribe("t");
+        for qos in 0..=2 {
+            for id in 1..=20 {
+                let all = ["a", "will", "b"].map(|name| format!("{name}{id}"));
+                let will = (qos, "t", &all[1][..]);
+                let mut before = Client::with_will(&broker, "publisher", will);
+                before.write(&publish(1, id, "t", &all[0]));
+                before.finish(1, id);
+                let before = (id % 2 == 0).then_some(before);
+                let mut after = Client::connect(&broker, "publisher");
+                after.write(&publish(0, 0, "t", &all[2]));
+                let got = [reader.next(), reader.next(), reader.next()];
+                assert_eq!(got, all, "{run:?}, QoS {qos}");
+                after.write(&packet(0xe0, &[]));
+                drop(before);
+            }
+        }
+    }
+}
+
 /// A reader leaves and comes back all the time while a client publishes the odd
 /// numbers at QoS 1 and the even ones at QoS 0. What it gets on all of its
 /// connections is in order: the messages stored in its absence come before those
@@ -348,7 +385,7 @@ fn a_client_that_was_too_slow_ends_on_the_last_message() {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
         socket.set_recv_buffer_size(16 << 10).unwrap();
         socket.connect(&broker.addr.into()).unwrap();
-        let mut slow = Client::opened(socket.into(), "slow");
+        let mut slow = Client::opened(socket.into(), "slow", None);
         slow.subscribe("t");
         let mut publisher = Client::connect(&broker, "publisher");
         for id in 1..=COUNT {

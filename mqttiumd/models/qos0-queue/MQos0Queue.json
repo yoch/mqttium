@@ -2,7 +2,7 @@
   "module": "MQos0Queue.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "The order of what one client publishes on one topic, for a reader whose subscription is granted QoS 0, when some of it is published at QoS 1 or 2 and waits for its commit. The coordinator has one queue for each client and topic. When a command is given to the store, a connected reader is given a copy in memory, which ends with its connection, and an absent one a row, for which the lane is closed when it comes back. Answers that come late, refusals, a publisher and a reader that come back, a full queue and a full lane.",
   "issues": [
     648
