@@ -1688,6 +1688,46 @@ fn a_second_issue_never_passes_a_later_message_of_its_topic() {
     }
 }
 
+/// A client subscribes between the two issues of a message. A later one of the
+/// same publisher, at QoS 1 or its Will, is for this client once it is stored:
+/// the older one does not come after it. Refused, it reaches nobody, and the
+/// client gets the older one, which the store holds (`Notes`, in the model
+/// `MRetainedValue`).
+#[test]
+fn a_refused_message_does_not_end_a_second_issue() {
+    for will in [false, true] {
+        for stored in [true, false] {
+            let mut flow = Flow::new();
+            assert!(flow.publish(Qos::AtMostOnce, ASKED, b"old"));
+            let old = flow.newest();
+            asks(&mut flow, 0);
+            let _ = flow.lane.pop_front();
+            flow.commit();
+            flow.fire(old);
+            assert!(flow.frames.is_empty());
+            if will {
+                flow.will(ASKED, b"new");
+            } else {
+                assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"new"));
+            }
+            assert_eq!(flow.lane.len(), 1);
+            if stored {
+                flow.commit();
+            } else {
+                flow.refuse();
+            }
+            flow.fire(old);
+            flow.run();
+            flow.world.owner.pubsub.retained.check();
+            let had = flow.frames.iter().filter(|frame| frame.0 == 12);
+            let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
+            let expected: &[u8] = if stored { b"new" } else { b"old" };
+            assert_eq!(had, [expected], "will {will}");
+            assert_eq!(flow.stored[ASKED], b"old");
+        }
+    }
+}
+
 /// A client subscribes behind two messages of its topic, from two publishers,
 /// and both are fenced. It had neither: it gets each at its second issue, in
 /// their order. If the second publisher ends its session meanwhile, the store

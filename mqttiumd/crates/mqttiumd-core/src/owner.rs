@@ -5960,16 +5960,19 @@ impl Owner {
             } => {
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
-                match input {
-                    // Committed, it ends the older ones of its topic.
-                    Some(Input::Packet {
-                        packet: InboundPacket::Publish { topic, .. },
-                        ..
-                    }) if retain => self.pubsub.retained.admitted_behind(&in_flight, topic),
-                    Some(input) => self.passes_older(input, None),
-                    None => {}
-                }
                 let op = in_flight.operation;
+                if let Some(Input::Packet {
+                    packet: InboundPacket::Publish { topic, .. },
+                    ..
+                }) = input
+                {
+                    // Committed, it ends the older ones of its topic.
+                    if retain {
+                        self.pubsub.retained.admitted_behind(&in_flight, topic);
+                    } else {
+                        self.pubsub.retained.awaits_later(session, topic, op);
+                    }
+                }
                 self.push_slot(|| Slot {
                     session,
                     packet_id,

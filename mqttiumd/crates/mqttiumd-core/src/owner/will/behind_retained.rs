@@ -166,8 +166,9 @@ fn a_message_kept_since_before_a_retained_will_waits_for_its_answer() {
 
 /// A Will that is not retained is a later message of its client. If that
 /// client goes on with its session, the second issue of a retained message it
-/// sent before does not reach who subscribed meanwhile: it would come after
-/// the Will. The Will of another client has no order with it.
+/// sent before does not reach who subscribed meanwhile, once the Will is
+/// stored: it would come after it. The Will of another client has no order with
+/// it.
 #[test]
 fn a_will_that_is_not_retained_passes_the_older_messages_of_its_client() {
     for (session, passed) in [(1, true), (99, false)] {
@@ -201,7 +202,10 @@ fn a_will_that_is_not_retained_passes_the_older_messages_of_its_client() {
         let mut plain = will(9);
         plain.spec.retain = false;
         plain.session = SessionId::new(session);
-        admission(&read(&mut owner, core::slice::from_ref(&plain)));
+        let planned = read(&mut owner, core::slice::from_ref(&plain));
+        admission(&planned);
+        assert!(owner.pubsub.retained.has_notes());
+        commit(&mut owner, &planned);
         assert_eq!(!owner.pubsub.retained.has_notes(), passed, "{session}");
     }
 }

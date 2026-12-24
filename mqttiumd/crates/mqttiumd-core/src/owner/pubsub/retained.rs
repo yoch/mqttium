@@ -50,6 +50,16 @@ impl Entry {
     }
 }
 
+impl Note {
+    fn of(session: SessionId) -> Self {
+        Self {
+            session,
+            had: None,
+            awaited: alloc::vec::Vec::new(),
+        }
+    }
+}
+
 impl RetainedFlight {
     /// What it counts in the list: what its packet carries.
     fn bytes(&self) -> u64 {
@@ -242,9 +252,9 @@ impl RetainedList {
                     .binary_search_by_key(&session, |note| note.session)
                 {
                     // It has the previous value again.
-                    Ok(at) => flight.noted[at].had = None,
+                    Ok(at) => flight.noted[at] = Note::of(session),
                     Err(at) => {
-                        flight.noted.insert(at, Note { session, had: None });
+                        flight.noted.insert(at, Note::of(session));
                         added += 1;
                     }
                 }
@@ -289,6 +299,46 @@ impl RetainedList {
             }
         }
         self.notes -= gone;
+    }
+
+    /// `operation` publishes a later message of `source` on `topic`, that the
+    /// clients noted get once it is stored.
+    pub(in crate::owner) fn awaits_later(
+        &mut self,
+        source: SessionId,
+        topic: &SharedBytes,
+        operation: OperationId,
+    ) {
+        if self.has_notes() {
+            for flight in self.flights_mut() {
+                if flight.origin.source.session == source && flight.topic() == Some(topic) {
+                    for note in &mut flight.noted {
+                        note.awaited.push(operation);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `operation` has its last answer. Stored, the older messages would come
+    /// after its own for the clients that awaited it. Refused, they are still
+    /// for them.
+    pub(super) fn later_answered(&mut self, operation: OperationId, stored: bool) {
+        if self.has_notes() {
+            let mut gone = 0;
+            for flight in self.flights_mut() {
+                gone += flight.noted.len();
+                flight.noted.retain_mut(|note| {
+                    let at = note.awaited.iter().position(|later| *later == operation);
+                    at.is_none_or(|at| {
+                        note.awaited.remove(at);
+                        !stored
+                    })
+                });
+                gone -= flight.noted.len();
+            }
+            self.notes -= gone;
+        }
     }
 
     /// The place of the last message of `topic` that is fenced and will go

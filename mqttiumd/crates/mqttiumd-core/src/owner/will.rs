@@ -799,7 +799,8 @@ impl Owner {
                 if flight.retain {
                     (self.pubsub.retained).admitted_behind(&flight.in_flight, &flight.topic);
                 } else if flight.received {
-                    self.note_later(flight.source, &flight.topic, None, false);
+                    let operation = flight.in_flight.operation;
+                    (self.pubsub.retained).awaits_later(flight.source, &flight.topic, operation);
                 }
                 if let Some(queue) = flight.queue.take() {
                     self.apply_queue(flight.in_flight.operation, *queue, oracle);

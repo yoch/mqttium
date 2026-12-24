@@ -74,13 +74,16 @@ pub(super) struct RetainedFlight {
 /// A client of `RetainedFlight::noted`. It leaves once it had a later message
 /// of the same publisher ([MQTT-4.6.0-6] of MQTT 3.1.1, [MQTT-4.6.0-5] of MQTT
 /// 5.0).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct Note {
     session: SessionId,
     /// The place of the first later retained message, of another publisher,
     /// that it had at once. It gets those after it too, at once or as a copy:
     /// if one of them is stored in the end, it is the value.
     had: Option<OperationId>,
+    /// The commands of the later messages of the same publisher that it gets
+    /// once they are stored, at QoS 1 or 2 or a Will, and that have no answer.
+    awaited: alloc::vec::Vec<OperationId>,
 }
 
 impl RetainedFlight {
@@ -4887,7 +4890,7 @@ impl Owner {
         let last = self.pubsub.retained.last_to_go_again(topic);
         let mut lanes = alloc::vec::Vec::new();
         let mut left_out = 0;
-        for &Note { session, had } in &kept.noted {
+        for &Note { session, had, .. } in &kept.noted {
             if had.is_some_and(|later| last >= Some(later))
                 || stored.iter().any(|copy| copy.session == session)
                 || !self.may_read(session, topic.as_slice())
@@ -4951,43 +4954,29 @@ impl Owner {
         committed: bool,
     ) -> Option<alloc::boxed::Box<RetainedFlight>> {
         let mut spared = alloc::vec::Vec::new();
+        self.pubsub.retained.later_answered(operation, committed);
         let flight = (self.pubsub.retained).decided(operation, committed, &mut spared);
         self.stored_qos0_answered(spared.iter().map(|t| (t.session, t.revision)), false);
         flight
     }
 
-    /// The PUBLISH of `input` is for the subscribers of its topic, at QoS 0 for
-    /// those that are connected (`note_later`). Retained at QoS 0, it has the
-    /// place `place` in the list.
-    pub(super) fn passes_older(&mut self, input: &Input, place: Option<OperationId>) {
+    /// The PUBLISH of `input`, at QoS 0, is for the subscribers of its topic
+    /// that are connected: the second issue of an older one would come after it
+    /// (`RetainedFlight::noted`). That a client loses it on its way changes
+    /// nothing: a coordinator does not know what a delivery shard drops.
+    /// Retained, it has the place `place` in the list.
+    fn passes_older(&mut self, input: &Input, place: Option<OperationId>) {
         if self.pubsub.retained.has_notes()
             && let Input::Packet {
                 connection,
-                packet: InboundPacket::Publish { topic, qos, .. },
+                packet: InboundPacket::Publish { topic, .. },
                 ..
             } = input
             && let Some(source) = self.session_for_connection(*connection)
         {
-            self.note_later(source, topic, place, *qos == Qos::AtMostOnce);
-        }
-    }
-
-    /// A message of `source` on `topic` is for its subscribers, if `live` for
-    /// those that are connected alone: the second issue of an older one would
-    /// come after it (`RetainedFlight::noted`). That a client loses it on its
-    /// way changes nothing: a coordinator does not know what a delivery shard
-    /// drops.
-    pub(super) fn note_later(
-        &mut self,
-        source: SessionId,
-        topic: &SharedBytes,
-        place: Option<OperationId>,
-        live: bool,
-    ) {
-        if self.pubsub.retained.has_notes() {
             let mut retained = core::mem::take(&mut self.pubsub.retained);
             retained.passed_by(source, topic, place, |session| {
-                !live || self.settled_connection(session).is_some()
+                self.settled_connection(session).is_some()
             });
             self.pubsub.retained = retained;
         }
