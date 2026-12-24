@@ -211,7 +211,6 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
             .iter()
             .map(|target| target.target.get())
             .collect(),
-        CoordToShard::Access { .. } => Vec::new(),
         #[cfg(test)]
         CoordToShard::Test(_) => Vec::new(),
         CoordToShard::MessagesExpired { deliveries } => {
@@ -224,7 +223,6 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
         CoordToShard::Attach { .. } => "Attach",
         CoordToShard::Detach { .. } => "Detach",
         CoordToShard::Retire { .. } => "Retire",
-        CoordToShard::Access { .. } => "Access",
         CoordToShard::Qos0Hold { .. } => "Qos0Hold",
         CoordToShard::NotifyDirty { .. } => "NotifyDirty",
         CoordToShard::ReplayRoom { .. } => "ReplayRoom",

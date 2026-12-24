@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::sync::{
     Arc as SyncArc, AtomicBool as SyncAtomicBool, AtomicU32 as SyncAtomicU32,
-    AtomicU64 as SyncAtomicU64, Ordering as SyncOrdering,
+    AtomicU64 as SyncAtomicU64, Mutex as SyncMutex, Ordering as SyncOrdering,
 };
 
 use mqttiumd_contract::access::SharedAccess;
@@ -278,6 +278,35 @@ thread_local! {
     pub(crate) static SKIP_CAP_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The access policy in force and its revision (`Owner::access_revision`),
+/// which the coordinator replaces and every shard looks at. No queue holds
+/// them: whatever a shard has taken, from the coordinator or from a
+/// connection, it finds the rules that were set before.
+pub(crate) struct CurrentAccess {
+    revision: SyncAtomicU64,
+    rules: SyncMutex<(SharedAccess, u64)>,
+}
+
+impl CurrentAccess {
+    fn new(policy: SharedAccess, revision: u64) -> Self {
+        Self {
+            revision: SyncAtomicU64::new(revision),
+            rules: SyncMutex::new((policy, revision)),
+        }
+    }
+
+    fn set(&self, policy: SharedAccess, revision: u64) {
+        *self.rules.lock().expect("access rules") = (policy, revision);
+        self.revision.store(revision, SyncOrdering::Release);
+    }
+
+    /// The rules in force, unless they are those of `known`.
+    fn other_than(&self, known: u64) -> Option<(SharedAccess, u64)> {
+        (self.revision.load(SyncOrdering::Acquire) != known)
+            .then(|| self.rules.lock().expect("access rules").clone())
+    }
+}
+
 /// Control & delivery commands sent from the Coordinator thread to one
 /// resident `DeliveryShard` worker in strict FIFO order.
 pub(crate) enum CoordToShard {
@@ -302,12 +331,6 @@ pub(crate) enum CoordToShard {
     },
     Retire {
         session: SessionId,
-    },
-    /// The coordinator replaced the access policy (`Owner::shard_set_access`):
-    /// sent before any message whose receivers are chosen under it.
-    Access {
-        policy: SharedAccess,
-        revision: u64,
     },
     /// `Owner::raise_qos0_hold`: the session may have no connection.
     Qos0Hold {
@@ -388,8 +411,12 @@ pub(crate) enum ShardTest {
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
     /// Say the shard reached this message, then wait as `Pause` does.
-    #[cfg_attr(not(feature = "model-trace"), allow(dead_code))]
     Hold {
+        reached: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    },
+    /// The same between two passes: before the next one takes anything.
+    HoldBeforePass {
         reached: mpsc::SyncSender<()>,
         release: mpsc::Receiver<()>,
     },
@@ -424,6 +451,7 @@ impl ShardTest {
             Self::ReleaseHeldInline => unreachable!("handled by worker"),
             Self::PendingInline(_) => unreachable!("handled by worker"),
             Self::IgnoreFinishInFlight => unreachable!("handled by worker"),
+            Self::HoldBeforePass { .. } => unreachable!("handled by worker"),
             #[cfg(feature = "test-hooks")]
             Self::Probe(_) => unreachable!("handled by worker"),
             Self::Nothing => {}
@@ -601,6 +629,7 @@ pub(crate) struct ShardStart {
     coord_rx: crate::wake::LaneReceiver<CoordToShard>,
     inbox: Arc<ShardInbox>,
     notices: Arc<Notices>,
+    access: SyncArc<CurrentAccess>,
     events: Events,
     clock: Arc<BrokerClock>,
     limits: Limits,
@@ -630,6 +659,7 @@ impl ShardStart {
             coord_rx,
             inbox,
             notices,
+            access,
             events,
             clock,
             limits,
@@ -656,6 +686,7 @@ impl ShardStart {
             coord_rx,
             inbox,
             Arc::clone(&notices),
+            access,
             events,
             clock,
             limits,
@@ -761,6 +792,7 @@ impl SteppedShard {
                 coord_rx,
                 inbox,
                 notices,
+                access,
                 events,
                 clock,
                 limits,
@@ -779,6 +811,7 @@ impl SteppedShard {
                 coord_rx,
                 inbox,
                 notices,
+                access,
                 events,
                 clock,
                 limits,
@@ -880,6 +913,7 @@ pub(crate) struct ShardPool {
     /// admission of their session has an unknown outcome. In the order of
     /// their admissions; at most the lease's room per session.
     held_claims: SegmentedMap<SessionId, Vec<HeldClaim>>,
+    access: SyncArc<CurrentAccess>,
     last_fatal: Option<Failure>,
     /// `model-trace`: the run of the `inline-lease` family this pool's
     /// threads record for, and the reply of the store the coordinator's
@@ -1021,6 +1055,7 @@ impl ShardPool {
             });
         }
         let notices = Arc::new(Notices::new(coord_wake));
+        let current_access = SyncArc::new(CurrentAccess::new(access.0.clone(), access.1));
         #[cfg(feature = "model-trace")]
         let lease_trace = Arc::<lease_trace::LeaseTrace>::default();
         let mut shards = Vec::with_capacity(outboxes.len());
@@ -1106,6 +1141,7 @@ impl ShardPool {
                     coord_rx,
                     inbox: Arc::clone(&inbox),
                     notices: Arc::clone(&notices),
+                    access: SyncArc::clone(&current_access),
                     events: events.clone(),
                     clock: Arc::clone(&clock),
                     limits,
@@ -1167,6 +1203,7 @@ impl ShardPool {
             leases: SegmentedMap::with_limit(sessions),
             pending_dirty_barriers: SegmentedMap::with_limit(sessions),
             held_claims: SegmentedMap::with_limit(sessions),
+            access: current_access,
             last_fatal: None,
             #[cfg(feature = "model-trace")]
             lease_trace,
@@ -1604,12 +1641,10 @@ impl ShardPool {
     }
 
     /// The coordinator installed `policy` as `revision`: every shard judges
-    /// by it the messages that wait in it.
-    pub(crate) fn set_access(&mut self, policy: &SharedAccess, revision: u64) {
-        for idx in 0..self.shards.len() {
-            let policy = policy.clone();
-            self.send_to(idx, CoordToShard::Access { policy, revision });
-        }
+    /// by it the messages that wait in it. Called before any message whose
+    /// receivers are chosen under it is sent.
+    pub(crate) fn set_access(&self, policy: SharedAccess, revision: u64) {
+        self.access.set(policy, revision);
     }
 
     pub(crate) fn send_messages_expired(&mut self, deliveries: &[ExpiredDelivery]) {
@@ -1688,6 +1723,35 @@ impl ShardPool {
     #[cfg(test)]
     pub(crate) fn send_for_test(&mut self, shard_idx: usize, test: ShardTest) {
         self.send_to(shard_idx, CoordToShard::Test(test));
+    }
+
+    /// Stops the shard where it takes the messages of the lane, until the
+    /// sender is dropped: the pass goes on with those sent meanwhile.
+    #[cfg(test)]
+    pub(crate) fn hold_in_the_lane(&mut self, shard_idx: usize) -> mpsc::Sender<()> {
+        let (reached, held) = mpsc::sync_channel(1);
+        let (go_on, release) = mpsc::channel();
+        self.send_for_test(shard_idx, ShardTest::Hold { reached, release });
+        held.recv().expect("the shard reaches the hold");
+        go_on
+    }
+
+    /// Stops the shard between two passes, until the sender is dropped: what
+    /// comes meanwhile, from the coordinator or from a connection, is there
+    /// when the next pass begins.
+    #[cfg(test)]
+    pub(crate) fn hold_before_a_pass(&mut self, shard_idx: usize) -> mpsc::Sender<()> {
+        let (reached, held) = mpsc::sync_channel(1);
+        let (go_on, release) = mpsc::channel();
+        self.send_for_test(shard_idx, ShardTest::HoldBeforePass { reached, release });
+        held.recv().expect("the shard reaches the hold");
+        go_on
+    }
+
+    /// Whether the shard has the end of a write to take.
+    #[cfg(test)]
+    pub(crate) fn ended_write_waits(&self, shard_idx: usize) -> bool {
+        self.shards[shard_idx].inbox.holds_an_ended_write()
     }
 
     /// The planted defect `removed-before-detached` of `shard-detach`
@@ -2073,6 +2137,7 @@ struct DeliveryShardWorker {
     coord_rx: Option<crate::wake::LaneReceiver<CoordToShard>>,
     io_inbox: Arc<ShardInbox>,
     notices: Arc<Notices>,
+    access: SyncArc<CurrentAccess>,
     events: Events,
     clock: Arc<BrokerClock>,
     limits: Limits,
@@ -2085,6 +2150,9 @@ struct DeliveryShardWorker {
     stop: SyncArc<SyncAtomicBool>,
     #[cfg(test)]
     wakes_held: bool,
+    /// `ShardTest::HoldBeforePass`, until the next pass.
+    #[cfg(test)]
+    hold_before_pass: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
 
     sessions: SegmentedMap<SessionId, ShardSession>,
     // The coordinator retains the closing peer until its own receipt is set.
@@ -2160,6 +2228,7 @@ impl DeliveryShardWorker {
         coord_rx: crate::wake::LaneReceiver<CoordToShard>,
         io_inbox: Arc<ShardInbox>,
         notices: Arc<Notices>,
+        access: SyncArc<CurrentAccess>,
         events: Events,
         clock: Arc<BrokerClock>,
         limits: Limits,
@@ -2173,11 +2242,14 @@ impl DeliveryShardWorker {
             stop,
             #[cfg(test)]
             wakes_held: false,
+            #[cfg(test)]
+            hold_before_pass: None,
             owner,
             store,
             coord_rx: Some(coord_rx),
             io_inbox,
             notices,
+            access,
             events,
             clock,
             limits,
@@ -2299,6 +2371,11 @@ impl DeliveryShardWorker {
     /// the stop decision and the wait decision. It never waits: where the
     /// loop waited, the pass returns `Wait` and the caller waits.
     fn pass(&mut self) -> Result<ShardPass, Failure> {
+        #[cfg(test)]
+        if let Some((reached, release)) = self.hold_before_pass.take() {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
         let before = self.progress;
         let now = crate::mono::now();
         {
@@ -2314,8 +2391,10 @@ impl DeliveryShardWorker {
                 self.dispatch()?;
             }
             self.drain_io_events()?;
+            self.take_access();
             self.drain_inputs()?;
             self.drain_coord_messages()?;
+            self.take_access();
             self.drain_pending_inline()?;
             self.drain_pending_qos0()?;
             self.due_deadlines(now)?;
@@ -2388,6 +2467,14 @@ impl DeliveryShardWorker {
             return Ok(ShardPass::Wait(wait));
         }
         Ok(ShardPass::Again)
+    }
+
+    /// Takes the access rules if they were replaced: after the shard took
+    /// something that may let a message leave, and before one does.
+    fn take_access(&mut self) {
+        if let Some((policy, revision)) = self.access.other_than(self.owner.access_revision()) {
+            self.owner.shard_set_access(policy, revision);
+        }
     }
 
     /// Hands the deliveries this pass finished or expired to the
@@ -3404,9 +3491,6 @@ impl DeliveryShardWorker {
                     .map_err(|_| Failure::plain("shard_retire_fault"))?;
                 self.inline_fenced.remove(&session);
             }
-            CoordToShard::Access { policy, revision } => {
-                self.owner.shard_set_access(policy, revision);
-            }
             CoordToShard::Qos0Hold {
                 session,
                 stored,
@@ -3527,6 +3611,9 @@ impl DeliveryShardWorker {
                 #[cfg(feature = "test-hooks")]
                 ShardTest::Probe(reply) => {
                     let _ = reply.send(self.store.sender.try_send(Request::Stop).is_ok());
+                }
+                ShardTest::HoldBeforePass { reached, release } => {
+                    self.hold_before_pass = Some((reached, release));
                 }
                 other => other.run(),
             },
