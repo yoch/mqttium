@@ -1854,20 +1854,20 @@ QoS1/2 retained changes, complete live fanout, reference/account updates and
 receipt are one admission transaction. QoS2 changes at admission before PUBREC;
 PUBREL only releases its inbound marker. Retained QoS0 uses its own durable
 operation without a Packet Identifier, acknowledgement, inbound slot or Receive
-Maximum credit. Up to 256 of its commands are held at once, within the payload
-limit of the publications, and at most half of the commands that the store is
-given at once are theirs. None waits for another, nor does a SUBSCRIBE
-wait for them, even if the outcome of one is uncertain. The values keep their
-order on each topic. One that the store refused without executing it is issued
-again, once the later ones of its topic are answered and no subscription change
-or session command is in flight. It is dropped instead once a later value or
-clear of its topic is committed, or once the session of its publisher has ended.
-A client that subscribed between the two issues gets it too: a value with
-RETAIN 1, a clear with RETAIN 0, or 1 with Retain As Published. It does not if
-it had a later message of the topic meanwhile, from the same publisher, or
-retained and still to be stored. A retained Will takes its place in the same
-order. Its receivers get it once it is stored: the retained QoS0 messages of its
-topic, and no others, wait for that.
+Maximum credit. Up to 256 of its commands are held at once, within their quarter
+of the room of the messages being accepted, and at most half of the commands
+that the store is given at once are theirs. None waits for another, nor does a
+SUBSCRIBE wait for them, even if the outcome of one is uncertain. The values
+keep their order on each topic. One that the store refused without executing it
+is issued again, once the later ones of its topic are answered and no
+subscription change or session command is in flight. It is dropped instead once
+a later value or clear of its topic is committed, or once the session of its
+publisher has ended. A client that subscribed between the two issues gets it
+too: a value with RETAIN 1, a clear with RETAIN 0, or 1 with Retain As
+Published. It does not if a later message of the topic was for it meanwhile,
+sent or lost, from the same publisher, or retained and still to be stored. A
+retained Will takes its place in the same order. Its receivers get it once it is
+stored: the retained QoS0 messages of its topic, and no others, wait for that.
 
 Ordinary QoS0 remains volatile. Client QoS0 completion alone is not evidence of
 broker commit, nor is the message at a client that was already connected;
