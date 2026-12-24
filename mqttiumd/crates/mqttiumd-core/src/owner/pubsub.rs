@@ -4539,17 +4539,23 @@ impl Owner {
                 }
                 if matches!(d.phase, Phase::ExpirePending(_)) {
                     // The end of its session may have gone before it in the
-                    // store, and be read after it: the message goes with the
-                    // session, or is removed again if that did not end.
-                    let ended = reason == RejectReason::PreconditionFailed
-                        && self.session_is_changing(d.target);
-                    if reason != RejectReason::Fenced && !ended {
-                        return Err(IMPOSSIBLE);
-                    }
-                    return Ok(Some(changed(Change::RetryDeferred {
-                        slot,
-                        finished: done,
-                    })));
+                    // store, and be read after it. The message went with the
+                    // session then: a policy reload and the removal of expired
+                    // messages leave alone those that are claimed.
+                    let gone = reason == RejectReason::PreconditionFailed
+                        && self.session_may_have_ended(d.target);
+                    let change = match reason {
+                        RejectReason::Fenced => Change::RetryDeferred {
+                            slot,
+                            finished: done,
+                        },
+                        _ if gone => Change::Finished {
+                            slot,
+                            finished: done,
+                        },
+                        _ => return Err(IMPOSSIBLE),
+                    };
+                    return Ok(Some(changed(change)));
                 }
                 // A fenced command was certainly not applied, and says
                 // nothing of what a client did: no connection is closed. A
