@@ -1350,6 +1350,8 @@ struct Reached {
     late: Option<ControlResponse>,
     /// The connection's output, held by the test.
     pause: Option<net::WirePause>,
+    /// The end of the connection's transport, held by the test (row 14).
+    finish: Option<std::sync::mpsc::SyncSender<()>>,
     /// A TLS connection taken first, its answer held, whose close in the
     /// turn's expiry drains the inputs.
     draining: Option<(
@@ -1520,6 +1522,7 @@ fn reach(
             lane: None,
             late: None,
             pause: None,
+            finish: None,
             draining: None,
             tls: None,
             other: None,
@@ -1569,6 +1572,7 @@ fn reach(
         lane: None,
         late: None,
         pause: None,
+        finish: None,
         draining,
         tls,
         other: None,
@@ -1729,12 +1733,15 @@ fn reach(
                 }
                 _ => {
                     // Its answer held; then the client ends its stream, the
-                    // output held: the TLS connection retires, unfinished,
-                    // across the budget's end.
+                    // end of the transport held: the TLS connection retires,
+                    // unfinished, across the budget's end. Not held, the
+                    // transport could end within the close that cancels it,
+                    // and the connection go at once.
                     let answer = intercept_open_answer(runtime, clock, label, generation);
                     reached.at = budget_end(runtime, generation);
                     let pause = runtime.peers[&generation].io.wire_pause();
                     pause.hold_output(true);
+                    reached.finish = Some(pause.hold_finish().1);
                     reached.pause = Some(pause);
                     reached
                         .tls
@@ -1959,6 +1966,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         if let Some(late) = reached.late.take() {
             runtime.apply_control_response(late).unwrap();
         }
+        drop(reached.finish.take());
         if let Some(pause) = reached.pause.take() {
             pause.hold_output(false);
         }
@@ -3012,8 +3020,9 @@ fn a_held_connect_expired_leaves_the_others_in_their_admission_order() {
 }
 
 /// The client of `generation`, TLS, ends its input with the connection's
-/// output held: it is retiring, its transport unfinished, until the test
-/// lets the output go.
+/// output held: it is retiring, or gone at once if the close that cancels its
+/// transport finds it ended. A test that needs it unfinished holds that end
+/// (`net::WirePause::hold_finish`).
 fn tls_input_ended(
     runtime: &mut Runtime<'_>,
     clock: &crate::mono::Frozen,
@@ -3027,7 +3036,7 @@ fn tls_input_ended(
     served_until(runtime, clock, label, |r| {
         r.peers
             .get(&generation)
-            .is_some_and(|p| p.retire_code().is_some())
+            .is_none_or(|p| p.retire_code().is_some())
     });
     pause
 }
