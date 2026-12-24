@@ -169,11 +169,14 @@ fn route_updates<'a>(
     })
 }
 
+pub(super) const SUBSCRIBERS: &str =
+    "SELECT count(*) FROM (SELECT 1 FROM routes WHERE topic=?1 LIMIT ?2)";
+
 /// The subscribers of the filter `topic`, `most` at most.
 fn subscribers(conn: &Connection, topic: &[u8], most: usize) -> Guard<usize> {
     let most = i64::try_from(most).map_err(|_| Abort::Fault)?;
     let count: i64 = conn
-        .prepare_cached("SELECT count(*) FROM (SELECT 1 FROM routes WHERE topic=?1 LIMIT ?2)")?
+        .prepare_cached(SUBSCRIBERS)?
         .query_row(params![topic, most], |row| row.get(0))?;
     usize::try_from(count).map_err(|_| Abort::Fault)
 }

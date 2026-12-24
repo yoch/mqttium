@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The command of a message to more than 1,024 receivers (records 0065, 0066 and 0079): two in flight at most, a message to more receivers than the limit refused whole before anything is kept, one committed alone by the writer after the commands before it, a repeated command compared with the digest of the receivers in its receipt, places of the queues and the wait of the claims kept while an outcome is unknown, the leases of the receivers taken back in the step that ends that wait, shards that read a committed copy before the coordinator has its answer, and one place of the queue given back for each copy that expires.",
+  "summary": "The command of a message to more than 1,024 receivers (records 0065, 0066 and 0079): one in flight at a time, a message to more receivers than the limit refused whole before anything is kept, one committed alone by the writer after the commands before it, a repeated command compared with the digest of the receivers in its receipt, places of the queues and the wait of the claims kept while an outcome is unknown, the leases of the receivers taken back in the step that ends that wait, shards that read a committed copy before the coordinator has its answer, and one place of the queue given back for each copy that expires.",
   "issues": [
     648
   ],
@@ -16,12 +16,12 @@
   "witnesses": {},
   "configs": [
     {
-      "config": "MWideFanout-repaired-two-in-flight.cfg",
+      "config": "MWideFanout-repaired-one-after-another.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
         "TypeOK",
-        "MaxTwoWideInFlight",
+        "OneWideInFlight",
         "StandaloneWideCommit",
         "NoUnwindWhileUnknown",
         "NoStaleLeaseAfterCommit",
@@ -43,7 +43,7 @@
       "expect": "pass",
       "invariants": [
         "TypeOK",
-        "MaxTwoWideInFlight",
+        "OneWideInFlight",
         "StandaloneWideCommit",
         "NoUnwindWhileUnknown",
         "NoStaleLeaseAfterCommit",
@@ -52,10 +52,10 @@
         "TerminalDelivered"
       ],
       "disabled_actions": {
-        "QueueOrd": "tested in repaired-two-in-flight",
-        "StoreCommitOrd": "tested in repaired-two-in-flight",
-        "ApplyOrdReply": "tested in repaired-two-in-flight",
-        "AttemptOverCap": "tested in repaired-two-in-flight"
+        "QueueOrd": "tested in repaired-one-after-another",
+        "StoreCommitOrd": "tested in repaired-one-after-another",
+        "ApplyOrdReply": "tested in repaired-one-after-another",
+        "AttemptOverCap": "tested in repaired-one-after-another"
       }
     },
     {

@@ -41,16 +41,20 @@ impl Drop for Scratch {
 
 impl Bench {
     fn new(name: &str, max_sessions: usize) -> Self {
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("mqttiumd-counts-{name}-{}", std::process::id())),
-        );
-        let _ = std::fs::remove_dir_all(&scratch.0);
-        std::fs::create_dir_all(&scratch.0).expect("test directory");
         let limits = Limits {
             max_sessions,
             receipt_slots: ReceiptLimit::of(8192),
             ..fixture_limits()
         };
+        Self::of(name, limits)
+    }
+
+    fn of(name: &str, limits: Limits) -> Self {
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("mqttiumd-counts-{name}-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&scratch.0);
+        std::fs::create_dir_all(&scratch.0).expect("test directory");
         let world = World::with_limits(
             &|incarnation, limits| {
                 SqliteStore::create(&scratch.database(), incarnation, limits).expect("new store")
@@ -497,5 +501,30 @@ fn an_operation_counts_no_stored_row() {
         assert!(bench.world.store.apply(&again).committed_now());
         assert_eq!(bench.counting(), counted, "{stored} sessions stored");
         assert_eq!(bench.exact("the operations"), [true; 2]);
+    }
+}
+
+/// A new subscriber reads those the filter has already only if there is a
+/// limit to them: as many as the sessions are never too many.
+#[test]
+fn the_subscribers_of_a_filter_are_counted_for_a_limit_only() {
+    for (max_route_targets, runs) in [(8, 0), (7, 2)] {
+        let limits = Limits {
+            max_route_targets,
+            ..fixture_limits()
+        };
+        assert_eq!(limits.max_sessions, 8);
+        let mut bench = Bench::of(&format!("subscribers-{max_route_targets}"), limits);
+        for session in [bench.world.b, bench.world.c] {
+            let subscribe = bench.update(session, &[("one", true)]);
+            assert!(bench.world.store.apply(&subscribe).committed_now());
+        }
+        let conn = &bench.world.store.conn;
+        let count = conn.prepare_cached(pubsub::SUBSCRIBERS).expect("cached");
+        assert_eq!(
+            count.get_status(StatementStatus::Run),
+            runs,
+            "{max_route_targets} for 8 sessions"
+        );
     }
 }

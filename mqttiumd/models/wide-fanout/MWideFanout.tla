@@ -195,11 +195,11 @@ AttemptOverCap ==
                     shardBarrier, shardPreDirty, shardLeaseElig, shardCursor, shardRescan,
                     shardLoaded, shardDelivered >>
 
-\* 5. Coordinator plans next idle wide publication (at most 2 wide plans in flight):
+\* 5. Coordinator plans next idle wide publication (one wide plan in flight at a time):
 \*    reserves queue counts for non-full targets and installs shard dirty barriers
 \*    before wide commit.
 PlanWide ==
-    /\ Cardinality(InFlightWide) < 2
+    /\ InFlightWide = {}
     /\ \E w \in WideIds :
         /\ wideState[w] = "idle"
         /\ \A prev \in WideIds : prev < w => wideState[prev] # "idle"
@@ -503,9 +503,9 @@ TypeOK ==
     /\ dupSameResult \in {"none", "committed"}
     /\ dupMutResult \in {"none", "recipe_mismatch", "committed"}
 
-\* At most two wide plans are in flight concurrently.
-MaxTwoWideInFlight ==
-    Cardinality(InFlightWide) <= 2
+\* One wide plan is in flight at a time.
+OneWideInFlight ==
+    Cardinality(InFlightWide) <= 1
 
 \* Wide admissions are never grouped with ordinary predecessors.
 StandaloneWideCommit == ~standaloneBroken

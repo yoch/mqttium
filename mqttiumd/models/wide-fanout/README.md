@@ -7,7 +7,7 @@ receivers one by one, 1,024 at most; a message to more, up to
 
 ## Questions
 
-- Are two wide commands in flight at most? (`MaxTwoWideInFlight`)
+- Is one wide command in flight at a time? (`OneWideInFlight`)
 - Is each committed alone, after the commands before it?
   (`StandaloneWideCommit`)
 - While its outcome is unknown, does it keep its places in the queues of its
@@ -25,7 +25,7 @@ receivers one by one, 1,024 at most; a message to more, up to
 
 | Configuration | Scenario | Expected |
 | - | - | - |
-| `MWideFanout-repaired-two-in-flight.cfg` | Three messages, two in flight at most, an ordinary command before them, a message to too many receivers, a receiver whose queue is full | all invariants hold |
+| `MWideFanout-repaired-one-after-another.cfg` | Three messages, one in flight at a time, an ordinary command before them, a message to too many receivers, a receiver whose queue is full | all invariants hold |
 | `MWideFanout-repaired-unknown-and-expiry.cfg` | Two messages, unknown outcomes and their resolution, refusals, repeated commands, a copy that expires | all invariants hold |
 | `MWideFanout-mut-release-barrier-before-invalidation.cfg` | The claims wait no longer after the commit, and the leases of the receivers are not taken back | `NoStaleLeaseAfterCommit` violated |
 | `MWideFanout-mut-group-wide-with-ord.cfg` | The command joins the group of the ordinary one before it | `StandaloneWideCommit` violated |
@@ -51,7 +51,7 @@ in `writer/stepped_tests.rs`.
 | - | - | - |
 | `QueueOrd`, `StoreCommitOrd`, `ApplyOrdReply` | An ordinary command in front of the wide one (`Owner::plan_admission`; the group of the writer; `ShardPool::notify_dirty`) | `a_wide_commit_is_alone` |
 | `AttemptOverCap` | More receivers than `mqttiumd_max_receivers` (`select_client_into`) | `a_small_limit_of_receivers`, on the executable |
-| `PlanWide` | `receivers::packed`, `Owner::room_for_receivers`; the claims wait: `pubsub.open_stored` | `a_message_to_1025_receivers_is_one_wide_command`, `the_third_wide_command_waits_for_an_answer` |
+| `PlanWide` | `receivers::packed`, `Owner::room_for_receivers`; the claims wait: `pubsub.open_stored` | `a_message_to_1025_receivers_is_one_wide_command`, `the_second_wide_command_waits_for_the_answer` |
 | `SubmitWide` | The writer ends the group before it (`joins_a_group`) | `a_wide_commit_is_alone` |
 | `StoreCommitWide` | Each store commits it as one transaction, with a receipt that holds the digest of its receivers | `a_wide_publication_goes_to_every_target`, common to the stores |
 | `ApplyWideReply`, `ResolveWide` | The answer in `Owner::apply`: `close_stored`, and in the same step `mark_ineligible` and `mark_session_dirty_from` for each receiver; nothing on an unknown outcome | `an_unknown_wide_keeps_its_reservations`, `no_lease_survives_a_wide_commit` |
