@@ -366,13 +366,13 @@ fn reconnect_waiting_behind_live_expiries(
     (reconnect, client)
 }
 
-/// A retained Will held behind a retained QoS 0 command the owner holds
-/// (record 0071: retained mutations stored in their order) gives pages that
-/// ask to be read again, the read staying owed. The read is asked for again
-/// at the discovery's throttle, though a CONNECT waits for that Will: over
-/// 50 passes on a frozen clock, at most one read is asked.
+/// A retained Will that comes due while a retained QoS 0 message is with the
+/// store goes behind it (record 0071). It waits in the box for that answer
+/// and is not read again meanwhile, though a CONNECT waits for it: over 50
+/// passes on a frozen clock, at most one read is asked. Then the Will goes,
+/// and the client is served.
 #[test]
-fn a_will_read_again_behind_a_retained_qos0_command_keeps_the_throttle() {
+fn a_retained_will_goes_once_the_retained_message_before_it_is_stored() {
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         let (holder, mut first) = peer(runtime);
@@ -447,7 +447,7 @@ fn a_will_read_again_behind_a_retained_qos0_command_keeps_the_throttle() {
             pass(runtime, &mut reads);
             thread::sleep(Duration::from_millis(1));
         }
-        let (reconnect, _client) = peer(runtime);
+        let (reconnect, mut client) = peer(runtime);
         runtime
             .connect(reconnect, connect_packet_expiring(b"again-holder", 600))
             .unwrap();
@@ -466,13 +466,23 @@ fn a_will_read_again_behind_a_retained_qos0_command_keeps_the_throttle() {
         }
         drop(frozen);
         runtime.writer.threaded_mut().sender = original.clone();
-        assert!(
+        let state = format!(
+            "{:?}, owed {}; {}",
+            runtime.owner.will_status(),
             runtime.owner.will_discovery_owed(),
-            "the Will is no longer owed: the set-up did not hold it behind the retained command"
+            runtime.rest_report()
         );
+        assert!(runtime.owner.will_status().admission_pending, "{state}");
+        assert!(awaits_its_will(runtime, reconnect), "{state}");
+        assert_eq!(held_persists.len(), 1, "{state}");
         assert!(
             reads <= 1,
-            "{reads} reads of the Will inventory were asked over 50 passes while one asked to be read again"
+            "{reads} reads of the Will inventory were asked over 50 passes while the Will waited in the box"
         );
+        // The store takes the message, then the Will.
+        for request in held_persists.drain(..) {
+            forward(request);
+        }
+        assert_eq!(served_frame(runtime, &mut client).0, 0x20);
     });
 }

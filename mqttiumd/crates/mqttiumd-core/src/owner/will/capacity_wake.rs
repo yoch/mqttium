@@ -605,6 +605,9 @@ fn a_will_published_to_nobody_reads_again_a_will_refused_for_payload_bytes() {
 fn a_replay_that_ends_reads_again_a_will_refused_for_payload_bytes() {
     for unsubscribes in [false, true] {
         let mut owner = world();
+        // A page is asked for at an instant.
+        let now = MessageTime { logical: 1 };
+        applied(&mut owner, Input::MessageClock { now });
         subscribed(&mut owner, true);
         let reason = RejectReason::CapacityExceeded(Resource::PayloadBytes);
         let _ = refused(&mut owner, reason);

@@ -190,6 +190,30 @@ fn a_session_end_does_not_pass_a_subscription_that_waits_for_a_will() {
     });
 }
 
+/// The end of a client whose session is kept moves no route: a Will read
+/// meanwhile does not wait for it.
+#[test]
+fn an_end_that_keeps_its_session_holds_no_will() {
+    gated(|runtime, gate| {
+        let (leaving, _left) = leaver(runtime, "leaving");
+        let (dying, _client) = sensor(runtime);
+        runtime.hold_will_page = true;
+        runtime.close(dying, "test_close").unwrap();
+        until(runtime, |r| {
+            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
+        });
+        gate.close();
+        runtime.close(leaving, "test_close").unwrap();
+        until(runtime, |r| in_flight(r) == 1);
+        let page = runtime.held_results.pop().expect("a page held");
+        runtime.inputs.push_back(page);
+        until(runtime, publishing);
+        assert_eq!(in_flight(runtime), 1, "the Will waited for the end");
+        gate.free();
+        until(runtime, |r| !publishing(r) && in_flight(r) == 0);
+    });
+}
+
 /// A client that ended waits for its subscription, which waits in the line
 /// behind a Will. The Will that leaves the line is progress: the limit of that
 /// wait counts from then.
@@ -197,7 +221,8 @@ fn a_session_end_does_not_pass_a_subscription_that_waits_for_a_will() {
 fn an_end_behind_a_will_waits_on_when_the_will_leaves() {
     gated(|runtime, gate| {
         let (ending, mut sending) = qos0_order::client(runtime, b"ending", 8);
-        let (leaving, _left) = leaver(runtime, "leaving");
+        let ends = SessionExpiry::OnDisconnect;
+        let (leaving, _left) = external_release::connected(runtime, b"leaving", ends);
         let (dying, _client) = sensor(runtime);
         runtime.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
