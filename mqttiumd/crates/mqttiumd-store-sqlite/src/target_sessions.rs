@@ -59,8 +59,17 @@ impl TargetSessions {
         (index, target): (usize, &Target),
     ) -> Guard<()> {
         let (session, revision) = (target.session, target.session_revision);
-        let cached = !delta.sessions_invalidated && caches.active_sessions.contains_key(&session);
-        if !cached && self.revision(conn, targets, (index, target))? == Some(revision) {
+        if targets.len() < FEW {
+            return active_session_cached(conn, caches, delta, session, revision);
+        }
+        let cached = match caches.active_sessions.get(&session) {
+            Some(&(cached, _)) if !delta.sessions_invalidated => Some(cached),
+            _ => None,
+        };
+        if cached == Some(revision) {
+            return Ok(());
+        }
+        if cached.is_none() && self.revision(conn, targets, (index, target))? == Some(revision) {
             if !delta.sessions_invalidated {
                 caches.active_sessions.insert(session, (revision, None));
             }
