@@ -356,11 +356,12 @@ impl Owner {
             self.wills.due |= self.receipts.will_available();
         }
     }
-    /// A stored delivery ended, a session went with its own, or a retained
-    /// value was cleared or replaced: a Will refused for message references
-    /// or payload bytes may fit now, and owes a read from the inventory's
-    /// start (record 0071). With no such Will, nothing: a delivery reads no
-    /// inventory.
+    /// A stored delivery ended, a session went with its own, a Will left
+    /// without one, or a retained value was cleared or replaced: a Will
+    /// refused for message references or payload bytes may fit now, and owes
+    /// a read from the inventory's start (record 0071). With no such Will,
+    /// nothing: a delivery reads no inventory. Every release the owner
+    /// observes comes here.
     pub(super) fn will_stored_released(&mut self) {
         if self.wills.stored {
             self.wills.rescan = true;
@@ -875,8 +876,9 @@ impl Owner {
                         flight.publication,
                         flight.targets.iter().copied(),
                     );
-                    // A retained Will cleared or replaced a retained value.
-                    if flight.retain {
+                    // A retained Will cleared or replaced a retained value;
+                    // one stored for nobody returned its own room.
+                    if flight.retain || flight.targets.is_empty() {
                         self.will_stored_released();
                     }
                 }

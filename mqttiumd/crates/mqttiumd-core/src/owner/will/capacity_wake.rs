@@ -10,7 +10,8 @@
 //!   accounts and its retained inventory alike (the same refusal names
 //!   both): a stored delivery finished or consumed, a retained value
 //!   cleared or replaced, at QoS 0 or at QoS 1 and 2, or by a Will, a QoS 2
-//!   exchange released.
+//!   exchange released, a Will published to nobody or cancelled, a replay
+//!   that ends, a session that goes.
 //!
 //! The negative cases: a release owes no read with no Will waiting for
 //! that capacity, nor with one waiting for another.
@@ -21,7 +22,7 @@ use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
 use crate::contract::ids::LogicalTime;
 use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
-use crate::contract::pubsub::WorkCursor;
+use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions, WorkCursor};
 use crate::contract::receipts::ReceiptCollectionReply;
 use crate::contract::session::SessionExpiry;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
@@ -585,9 +586,114 @@ fn a_released_exchange_reads_again_a_will_refused_for_payload_bytes() {
 #[test]
 fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_inventory() {
     let mut owner = world();
-    let (effect, operation, _) = admission(&read(&mut owner, &[will(9)]));
+    refused_then_published(&mut owner, |other| other.spec.payload = bytes(b""));
+    admitted_at_once(&mut owner, "a retained Will cleared its topic");
+}
+
+/// A Will that is not retained and has no receiver leaves nothing stored: its
+/// own bytes come back.
+#[test]
+fn a_will_published_to_nobody_reads_again_a_will_refused_for_payload_bytes() {
+    let mut owner = world();
+    refused_then_published(&mut owner, |other| other.spec.retain = false);
+    admitted_at_once(&mut owner, "a Will left the store");
+}
+
+/// The store keeps the topic where a replay by pages has come. The last page
+/// returns it, and so does the end of the subscription.
+#[test]
+fn a_replay_that_ends_reads_again_a_will_refused_for_payload_bytes() {
+    for unsubscribes in [false, true] {
+        let mut owner = world();
+        subscribed(&mut owner, true);
+        let reason = RejectReason::CapacityExceeded(Resource::PayloadBytes);
+        let _ = refused(&mut owner, reason);
+        if unsubscribes {
+            subscribed(&mut owner, false);
+        } else {
+            last_page(&mut owner);
+        }
+        admitted_at_once(&mut owner, "a replay ended");
+    }
+}
+
+/// `subscriber` takes the subscription `old/#`, whose retained messages come
+/// in pages, or leaves it.
+fn subscribed(owner: &mut Owner, takes: bool) {
+    let packet_id = InboundPacketId::new(3).unwrap();
+    let filter = bytes(b"old/#");
+    let packet = if takes {
+        InboundPacket::Subscribe {
+            packet_id,
+            filters: FilterList::copy_from(&[SubscriptionFilter {
+                filter,
+                qos: Qos::AtLeastOnce,
+                options: SubscriptionOptions::default(),
+            }])
+            .unwrap(),
+            denied: 0,
+        }
+    } else {
+        InboundPacket::Unsubscribe {
+            packet_id,
+            filters: FilterList::copy_from(&[filter]).unwrap(),
+        }
+    };
+    let effects = applied(
+        owner,
+        Input::Packet {
+            connection: CONN,
+            ingress_order: 1,
+            packet,
+        },
+    );
+    commit(owner, &effects, |_| CommitFacts::SubscriptionsChanged {
+        session: TARGET,
+        route_revision: Revision::new(if takes { 2 } else { 3 }),
+        replayed: 0,
+        replayed_qos0: 0,
+        cutoff_rev: takes.then(|| Revision::new(5)),
+    });
+}
+
+/// The only page of the replay is asked, and served.
+fn last_page(owner: &mut Owner) {
+    for _ in 0..4 {
+        let effects = applied(owner, Input::WorkAvailable { session: TARGET });
+        match effects.first() {
+            Some((effect, Effect::LoadWork { .. })) => {
+                let nothing = Input::WorkPage {
+                    effect: *effect,
+                    session: TARGET,
+                    items: BoundedVec::from_slice(&[], 0).unwrap(),
+                    next: None,
+                    left_out: 0,
+                    frontier: Some(Revision::new(5)),
+                    read_rev: Revision::new(99),
+                };
+                applied(owner, nothing);
+            }
+            Some((_, Effect::Persist { .. })) => {
+                let served = CommitFacts::ReplayPageServed {
+                    session: TARGET,
+                    served: 0,
+                    replayed: 0,
+                    exhausted: true,
+                };
+                return commit(owner, &effects, |_| served);
+            }
+            other => assert!(other.is_none(), "{other:?}"),
+        }
+    }
+    panic!("no page of the replay is asked");
+}
+
+/// Will 9 is refused, for the references of the messages; the next one, as
+/// `change` makes it, is published, and the inventory is read to its end.
+fn refused_then_published(owner: &mut Owner, change: impl FnOnce(&mut WillIntent)) {
+    let (effect, operation, _) = admission(&read(owner, &[will(9)]));
     applied(
-        &mut owner,
+        owner,
         Input::StoreResult {
             effect,
             operation,
@@ -598,10 +704,10 @@ fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_invento
     );
     let mut other = will(12);
     other.client_id = bytes(b"another");
-    other.spec.payload = bytes(b"");
-    let (effect, operation, facts) = admission(&read(&mut owner, &[other]));
+    change(&mut other);
+    let (effect, operation, facts) = admission(&read(owner, &[other]));
     applied(
-        &mut owner,
+        owner,
         Input::StoreResult {
             effect,
             operation,
@@ -609,8 +715,7 @@ fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_invento
         },
     );
     // The cursor finds nothing after it.
-    assert!(read(&mut owner, &[]).is_empty());
-    admitted_at_once(&mut owner, "a retained Will cleared its topic");
+    assert!(read(owner, &[]).is_empty());
 }
 
 #[test]

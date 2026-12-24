@@ -2151,29 +2151,37 @@ impl Owner {
                 // would stand between the commands the writer commits
                 // together.
                 let ended = match (&flight.command.action, &change) {
-                    (SessionAction::EndWill { publish: false, .. }, _) => None,
                     (SessionAction::EndWill { guard, .. }, _) => Some(guard.session),
                     (_, SessionChange::Closed { session, .. }) => Some(*session),
                     (_, SessionChange::Opened { retired, .. }) => *retired,
                     (_, SessionChange::Detached { .. }) => None,
                 };
-                let left = ended
+                let armed = ended
                     .and_then(|session| self.session_by_id.get(&session))
                     .and_then(|&index| self.sessions.as_slice().get(index))
                     .is_some_and(|session| session.will_armed);
+                let cancelled = matches!(
+                    flight.command.action,
+                    SessionAction::EndWill { publish: false, .. }
+                );
+                let left = armed && !cancelled;
                 self.wills.due |= left;
                 self.wills.rescan |= left;
                 // A session that goes returns its routes and its stored
-                // deliveries: a Will put off for want of them may go now.
-                if matches!(
+                // deliveries, and a Will that is cancelled its room: one put
+                // off for want of them may go now.
+                let goes = matches!(
                     change,
                     SessionChange::Closed { .. }
                         | SessionChange::Opened {
                             retired: Some(_),
                             ..
                         }
-                ) {
+                );
+                if goes {
                     self.will_routes_removed();
+                }
+                if goes || armed && cancelled {
                     self.will_stored_released();
                 }
                 match change {

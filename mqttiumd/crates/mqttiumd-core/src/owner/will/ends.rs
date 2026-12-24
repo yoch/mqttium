@@ -3,8 +3,9 @@
 
 use super::super::*;
 use super::capacity_wake::{applied, bytes, idle, refused, world};
-use crate::contract::session::SessionExpiry;
-use crate::contract::session::{SessionCancellations, SessionChange, SessionDetachment};
+use crate::contract::session::{
+    SessionCancellations, SessionChange, SessionDetachment, SessionExpiry,
+};
 use crate::contract::will::WillSpec;
 
 /// The store commits the session command among `effects`, which makes
@@ -120,17 +121,19 @@ fn an_end_owes_a_read_only_if_it_leaves_a_will() {
 }
 
 /// A Will refused for the references of the stored messages waits: a session
-/// that goes returns those of its own, one that stays returns none.
+/// that goes returns those of its own, and a Will cancelled its room, though
+/// its session stays. A session that stays and had none returns nothing.
 #[test]
 fn an_end_that_returns_what_a_will_waits_for_owes_a_read() {
-    for (expiry, goes) in [
-        (SessionExpiry::OnDisconnect, true),
-        (SessionExpiry::Never, false),
+    for (with_a_will, publish, expiry, owes) in [
+        (false, true, SessionExpiry::OnDisconnect, true),
+        (true, false, SessionExpiry::Never, true),
+        (false, false, SessionExpiry::Never, false),
     ] {
         let mut owner = world();
         let reason = RejectReason::CapacityExceeded(Resource::References);
         let _ = refused(&mut owner, reason);
-        let owed = end_owes_a_read(&mut owner, 3, false, true, expiry);
-        assert_eq!(owed, goes, "{expiry:?}");
+        let owed = end_owes_a_read(&mut owner, 3, with_a_will, publish, expiry);
+        assert_eq!(owed, owes, "{expiry:?} {with_a_will} {publish}");
     }
 }

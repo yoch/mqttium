@@ -224,7 +224,8 @@ impl Owner {
         }
     }
 
-    /// Ends the replays of `session` that `ended` names, if there are any.
+    /// Ends the replays of `session` that `ended` names, if there are any. The
+    /// store keeps no more the topic where each had come.
     fn end_replay(&mut self, session: SessionId, ended: impl Fn(&Replay) -> bool) {
         if let Some(replays) = self.replays.sessions.get_mut(&session) {
             replays.under_way.retain(|replay| !ended(replay));
@@ -233,6 +234,7 @@ impl Owner {
                 // Its last copies are stored. A read begun from now on shows them.
                 self.hold_qos0(session, true);
             }
+            self.will_stored_released();
         }
     }
 
