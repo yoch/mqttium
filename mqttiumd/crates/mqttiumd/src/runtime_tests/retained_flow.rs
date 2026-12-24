@@ -59,8 +59,12 @@ fn a_flow_of_retained_messages_shares_its_commits() {
                 payloads(runtime, &mut subscribed, 1, true),
                 last.to_string()
             );
+            // The gate counts the commits of groups, not of a command alone.
             let commits = gate.commits.load(Ordering::Acquire) - before;
-            assert!(commits <= 4, "{commits} commits for {count} messages");
+            assert!(
+                (1..=4).contains(&commits),
+                "{commits} shared commits for {count} messages"
+            );
             assert_eq!(stored(directory, TOPIC), Some(last));
         },
     );
