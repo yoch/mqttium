@@ -444,9 +444,18 @@ fn a_client_lost_as_a_subscription_gives_way(own: bool) {
         // The wake of the line, which a dispatch that gives places back
         // grants it.
         runtime.retry_deferred();
-        assert_eq!(runtime.owner.outbox().free_slots(), 64 - 17);
-        assert!(runtime.change_gives_way(), "{}", runtime.rest_report());
-        assert!(runtime.lifecycle.has_candidates(), "no session end waits");
+        let state = format!(
+            "gives way={} others went={} change with the store={} ends={} free={} {}",
+            runtime.change_gives_way(),
+            runtime.others_went,
+            runtime.owner.lifecycle_room().control_pending,
+            runtime.lifecycle.has_candidates(),
+            runtime.owner.outbox().free_slots(),
+            runtime.rest_report()
+        );
+        assert_eq!(runtime.owner.outbox().free_slots(), 64 - 17, "{state}");
+        assert!(runtime.change_gives_way(), "{state}");
+        assert!(runtime.lifecycle.has_candidates(), "{state}");
         runtime.drain_inputs().unwrap();
         assert!(
             (runtime.peers.get(&slow)).is_none_or(|peer| peer.retire_code().is_some()),
