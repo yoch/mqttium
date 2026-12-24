@@ -55,9 +55,9 @@ pub(super) fn packed<'a>(
     }
 }
 
-/// Wide commands of messages in flight at most: one that is written, and one
-/// behind it. Each keeps the list of its receivers until its answer.
-const MAX_WIDE_COMMANDS: usize = 2;
+/// Wide commands of messages in flight at most. Each is a long commit of its
+/// own: behind one, what the others have sent meanwhile goes before the next.
+const MAX_WIDE_COMMANDS: usize = 1;
 
 impl Owner {
     /// Whether a message to `MIN_WIDE_TARGETS` receivers or more waits for the
@@ -67,8 +67,8 @@ impl Owner {
         self.wide_admissions + self.pubsub.retained.wide() >= MAX_WIDE_COMMANDS
     }
 
-    /// Refuses a message to `count` receivers that has to wait for one of the
-    /// wide commands in flight.
+    /// Refuses a message to `count` receivers that has to wait for the wide
+    /// command in flight.
     pub(super) fn room_for_receivers(&self, count: usize) -> Result<(), Stop> {
         if count < MIN_WIDE_TARGETS || !self.wide_commands_full() {
             return Ok(());

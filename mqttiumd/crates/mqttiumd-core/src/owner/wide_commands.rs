@@ -388,12 +388,12 @@ fn reply(effects: &[(EffectId, Effect)], unknown: bool) -> Input {
     }
 }
 
-/// Two lists of receivers are in memory at most, whatever the kind of the
-/// messages; a message to fewer receivers does not wait for them.
+/// One wide command is in flight at a time, whatever the kind of its message.
 #[test]
-fn the_third_wide_command_waits_for_an_answer() {
+fn the_second_wide_command_waits_for_the_answer() {
     let mut owner = world(MIN_WIDE_TARGETS);
     let waits = |owner: &mut Owner, qos, retain| {
+        assert!(owner.wide_commands_full());
         let outcome = owner.step_checked(publish(9, qos, retain, None), UNBOUNDED);
         let StepOutcome::NeedCapacity { need, .. } = outcome else {
             panic!("{outcome:?}")
@@ -402,16 +402,15 @@ fn the_third_wide_command_waits_for_an_answer() {
         assert_eq!(need.wake, WakeCondition::ResourceReleased);
     };
     let first = applied(&mut owner, publish(1, Qos::AtLeastOnce, false, None));
-    assert!(!owner.wide_commands_full());
-    let second = applied(&mut owner, publish(2, Qos::AtMostOnce, true, None));
-    assert!(owner.wide_commands_full());
     waits(&mut owner, Qos::AtLeastOnce, false);
     waits(&mut owner, Qos::ExactlyOnce, false);
-
+    waits(&mut owner, Qos::AtMostOnce, true);
     applied(&mut owner, reply(&first, false));
     assert!(!owner.wide_commands_full());
-    let third = applied(&mut owner, publish(3, Qos::ExactlyOnce, false, None));
-    assert!(owner.wide_commands_full());
+
+    let second = applied(&mut owner, publish(2, Qos::AtMostOnce, true, None));
+    waits(&mut owner, Qos::AtLeastOnce, false);
+    waits(&mut owner, Qos::AtMostOnce, true);
     let (effect, command) = command(&second);
     let recipe = command.recipe.get();
     let publication = recipe.wide().expect("absent receivers").publication();
@@ -424,10 +423,8 @@ fn the_third_wide_command_waits_for_an_answer() {
     applied(&mut owner, answer);
     assert!(!owner.wide_commands_full());
 
-    applied(&mut owner, publish(4, Qos::AtLeastOnce, false, None));
+    applied(&mut owner, publish(3, Qos::ExactlyOnce, false, None));
     waits(&mut owner, Qos::AtMostOnce, true);
-    applied(&mut owner, reply(&third, false));
-    applied(&mut owner, publish(5, Qos::AtMostOnce, true, None));
 }
 
 /// While the outcome of a wide command is not known, it may be stored: its

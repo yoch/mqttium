@@ -2091,7 +2091,7 @@ enum Room {
 enum DeferredWait {
     /// A receipt: a collection does.
     Receipt(Park),
-    /// The answer to one of the wide commands in flight
+    /// The answer to the wide command in flight
     /// (`Owner::wide_commands_full`): each try selects its receivers again, and
     /// they are many.
     WideCommand,
