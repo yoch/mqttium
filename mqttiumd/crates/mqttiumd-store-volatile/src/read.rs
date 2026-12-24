@@ -34,8 +34,10 @@ use mqttiumd_store_api::{
     SessionClockAnchor, SessionState, WillPage, WorkPage, publication_bytes, will_content,
 };
 
+use crate::message::{VPayload, VPublication};
+use crate::obligations::Obligations;
 use crate::tables::{RouteTargets, SessionRows, VSession};
-use crate::{InlineLive, VPayload, VPublication, VolatileStore};
+use crate::{InlineLive, VolatileStore};
 
 /// The tables of a state, those of a store or those an image is written
 /// from, as the rules that a state is held against read them.
@@ -56,8 +58,7 @@ pub(crate) struct StateTables<'a> {
     pub(crate) retained: &'a RetainedTrie<RetainedRecord>,
     pub(crate) publications: &'a ScopedSharedMap<PublicationId, VPublication>,
     pub(crate) payloads: &'a ScopedSharedMap<PayloadId, VPayload>,
-    pub(crate) obligations: &'a ScopedSharedMap<DeliveryId, ObligationRecord>,
-    pub(crate) outbound: &'a ScopedSharedMap<DeliveryId, OutboundRecord>,
+    pub(crate) obligations: &'a Obligations,
     pub(crate) inline_live: &'a ScopedSharedMap<PublicationId, InlineLive>,
     /// The inbound exchanges.
     pub(crate) inbound: usize,
@@ -83,7 +84,6 @@ impl VolatileStore {
             publications: &self.publications,
             payloads: &self.payloads,
             obligations: &self.obligations,
-            outbound: &self.outbound,
             inline_live: &self.inline_live,
             inbound: self.inbound.len(),
         }
@@ -103,7 +103,7 @@ impl<'a> StateTables<'a> {
     pub(crate) fn publication(&self, id: &PublicationId) -> Option<Cow<'a, VPublication>> {
         match self.publications.get(id) {
             Some(row) => Some(Cow::Borrowed(row)),
-            None => (self.inline_live.get(id)).map(|row| Cow::Owned(row.publication())),
+            None => (self.inline_live.get(id)).map(|row| Cow::Owned(row.publication(*id))),
         }
     }
 
@@ -135,8 +135,8 @@ impl<'a> StateTables<'a> {
 
     /// The outbound claim of `delivery`, general or inline.
     fn claim(&self, delivery: &DeliveryId) -> Option<OutboundRecord> {
-        match self.outbound.get(delivery) {
-            Some(row) => Some(*row),
+        match self.obligations.claim(delivery) {
+            Some(claim) => Some(claim),
             None if delivery.index == 0 => {
                 (self.inline_live.get(&delivery.publication)).map(InlineLive::outbound)
             }
@@ -243,9 +243,9 @@ pub(crate) fn check_delivery_metadata(
     if (record.retain && !publication.retain)
         || (record.cause == DeliveryCause::RetainedReplay
             && (!record.retain
-                || publication.retained_version.is_none()
-                || publication.retained_version == Some(delivery.publication)))
-        || (record.cause == DeliveryCause::LiveExact && publication.retained_version.is_some())
+                || publication.retained_version().is_none()
+                || publication.retained_version() == Some(delivery.publication)))
+        || (record.cause == DeliveryCause::LiveExact && publication.retained_version().is_some())
     {
         return Err(ReadError::InvalidData);
     }
@@ -309,7 +309,7 @@ pub(crate) fn validate_retained(
             .ok_or(ReadError::InvalidData)?;
         let payload = tables
             .payloads
-            .get(&publication.payload)
+            .get(&publication.payload(record.publication))
             .ok_or(ReadError::InvalidData)?;
         if topic.is_empty()
             || topic.contains(&0)
@@ -320,7 +320,7 @@ pub(crate) fn validate_retained(
             || std::str::from_utf8(&record.producer_client_id).is_err()
             || publication.topic.as_slice() != topic
             || !publication.retain
-            || publication.retained_version.is_some()
+            || publication.retained_version().is_some()
             || payload.bytes.is_empty()
             || payload.references == 0
         {
@@ -336,7 +336,7 @@ pub(crate) fn validate_retained(
 /// What the first page of a recovery refuses.
 pub(crate) fn check_inventory_bound(tables: &StateTables<'_>) -> Result<(), ReadError> {
     check_inventory(tables)?;
-    for (delivery, _) in tables.outbound.iter() {
+    for delivery in tables.obligations.claimed_ids() {
         let record = tables
             .obligations
             .get(&delivery)
@@ -414,7 +414,7 @@ fn check_inventory(tables: &StateTables<'_>) -> Result<(), ReadError> {
         obligations: tables.obligations.len().saturating_add(inline),
         receipts: tables.receipts,
         receipt_origins: tables.receipt_frontiers.len(),
-        claims: tables.outbound.len().saturating_add(inline),
+        claims: tables.obligations.claims().saturating_add(inline),
         retained: tables.retained.len(),
         wills: tables.wills.len(),
     };
@@ -512,7 +512,9 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         check_owner(record.producer_owner.as_deref())?;
         let publication = tables.publications.get(&record.publication);
         let publication = publication.ok_or(ReadError::InvalidData)?;
-        let payload = tables.payloads.get(&publication.payload);
+        let payload = tables
+            .payloads
+            .get(&publication.payload(record.publication));
         let payload = payload.ok_or(ReadError::InvalidData)?;
         let message = payload.bytes.len() as u64 + publication.own_bytes();
         let more = held.with(record.accounts(message));
@@ -558,7 +560,7 @@ pub(crate) fn check_state(tables: &StateTables<'_>) -> Result<(), ReadError> {
         check_delivery_metadata(tables, delivery, record)?;
         claims += usize::from(delivery_claim(tables, delivery, record)?.is_some());
     }
-    if claims != tables.outbound.len() {
+    if claims != tables.obligations.claims() {
         return Err(ReadError::InvalidData);
     }
     check_inline(tables)
@@ -584,7 +586,7 @@ pub(crate) fn check_message_candidate(
     }
     let mut references = visited;
     if !store.validated {
-        for (delivery, _) in store.outbound.iter() {
+        for (delivery, _) in store.obligations.claims_apart() {
             if delivery.publication == id && !store.obligations.contains_key(&delivery) {
                 return Err(ReadError::InvalidData);
             }
@@ -603,7 +605,7 @@ pub(crate) fn check_message_candidate(
             }
             if retained
                 || !publication.retain
-                || publication.retained_version.is_some()
+                || publication.retained_version().is_some()
                 || rtopic != topic
                 || value.producer_client_id.is_empty()
                 || value.producer_client_id.len() > MAX_CLIENT_ID_BYTES
@@ -619,7 +621,7 @@ pub(crate) fn check_message_candidate(
     if references > 0 {
         let payload = store
             .payloads
-            .get(&publication.payload)
+            .get(&publication.payload(id))
             .ok_or(ReadError::InvalidData)?;
         if payload.references < references
             || payload.bytes.len() > STORED_PAYLOAD_BYTES
@@ -727,7 +729,10 @@ pub(crate) fn work_page(
                 .publication(&delivery.publication)
                 .ok_or(ReadError::InvalidData)?;
             let payload = tables
-                .payload(&delivery.publication, &publication.payload)
+                .payload(
+                    &delivery.publication,
+                    &publication.payload(delivery.publication),
+                )
                 .ok_or(ReadError::InvalidData)?;
             let properties = publication.properties.as_ref().map_or(0, |p| p.wire_len());
             if publication.topic.len() > STORED_TOPIC_BYTES
@@ -1289,7 +1294,7 @@ pub(crate) fn build_snapshot(
                 .and_then(|n| n.checked_add(props_bytes))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        publications.insert(id, record.record());
+        publications.insert(id, record.record(id));
     }
     for (id, row) in store.inline_live.iter() {
         meter.field(32, 32)?;
@@ -1299,7 +1304,7 @@ pub(crate) fn build_snapshot(
                 .checked_add(row.topic.len())
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        publications.insert(id, row.publication().record());
+        publications.insert(id, row.publication(id).record(id));
     }
     let mut payloads = BTreeMap::new();
     for (id, record) in store.payloads.iter() {
@@ -1346,10 +1351,15 @@ pub(crate) fn build_snapshot(
         obligations.insert(inline_delivery(publication), row.obligation());
     }
     let mut outbound = BTreeMap::new();
-    for (delivery, out) in store.outbound.iter() {
+    for delivery in store.obligations.claimed_ids() {
         meter.field(32, 32)?;
         meter.step(232)?;
-        outbound.insert(delivery, *out);
+        outbound.extend(
+            store
+                .obligations
+                .claim(&delivery)
+                .map(|out| (delivery, out)),
+        );
     }
     for (publication, row) in store.inline_live.iter() {
         meter.field(32, 32)?;

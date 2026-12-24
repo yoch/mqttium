@@ -123,6 +123,13 @@ impl<K: BlockKey, V> Default for SharedMap<K, V> {
 #[derive(Debug)]
 pub struct View<M>(M);
 
+impl<M> View<M> {
+    /// The same rows in what `with` makes of them.
+    pub fn map<N>(self, with: impl FnOnce(M) -> N) -> View<N> {
+        View(with(self.0))
+    }
+}
+
 impl<M> Deref for View<M> {
     type Target = M;
 

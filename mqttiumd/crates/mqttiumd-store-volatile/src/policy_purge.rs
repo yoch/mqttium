@@ -62,9 +62,9 @@ impl VolatileStore {
                 .ok_or(ReadError::InvalidData)?;
             let payload = self
                 .payloads
-                .get(&publication.payload)
+                .get(&publication.payload(delivery.publication))
                 .ok_or(ReadError::InvalidData)?;
-            if self.outbound.contains_key(&delivery) {
+            if self.obligations.is_claimed(&delivery) {
                 // Claimed for sending: it finishes (the stated rule).
                 continue;
             }
@@ -106,7 +106,7 @@ impl VolatileStore {
         }
         self.spill_inline_live();
         for item in removed {
-            if self.outbound.contains_key(&item.delivery)
+            if self.obligations.is_claimed(&item.delivery)
                 || self
                     .obligations
                     .get(&item.delivery)

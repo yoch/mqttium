@@ -395,10 +395,23 @@ fn check_order(store: &VolatileStore) {
     assert!(store.deliveries_after(None).eq(deliveries.iter().copied()));
     assert!(
         store
-            .obligations_by_pub
+            .deliveries_of_none
             .values()
             .all(|live| !live.is_empty())
     );
+    let named = |payload: &PayloadId| {
+        let publications = store.publications.iter();
+        publications
+            .filter(|(id, row)| row.payload(*id) == *payload)
+            .count()
+    };
+    for (id, row) in store.payloads.iter() {
+        assert_eq!(row.publications as usize, named(&id));
+    }
+    for (id, count) in store.names_of_none.iter() {
+        assert!(!store.payloads.contains_key(&id));
+        assert_eq!((*count as usize, *count > 0), (named(&id), true));
+    }
 }
 
 /// The page of a purge as it is defined: of the live deliveries after the
@@ -425,7 +438,7 @@ fn purge_by_definition(
             .get(&store.obligations.get(delivery).unwrap().target)
             .unwrap();
         let topic = &store.publications.get(&delivery.publication).unwrap().topic;
-        !store.outbound.contains_key(delivery)
+        !store.obligations.is_claimed(delivery)
             && !Hides.can_read(None, target.client_id.as_slice(), topic.as_slice())
     });
     (keys, next)
@@ -500,14 +513,14 @@ fn sweep_by_definition(
         retained += (store.retained.values())
             .filter(|value| value.publication == id)
             .count() as u32;
-        claimed += (store.outbound.iter())
-            .filter(|(delivery, _)| delivery.publication == id)
+        claimed += (store.obligations.claimed_ids())
+            .filter(|delivery| delivery.publication == id)
             .count() as u32;
         removed.extend(
             (store.obligations.iter())
                 .map(|(id, _)| id)
                 .filter(|delivery| {
-                    delivery.publication == id && !store.outbound.contains_key(delivery)
+                    delivery.publication == id && !store.obligations.is_claimed(delivery)
                 }),
         );
     }

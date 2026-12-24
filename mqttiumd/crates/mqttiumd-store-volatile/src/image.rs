@@ -23,9 +23,11 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_sqlite::{StateMeta, StateRows, Written};
 
+use crate::message::{VPayload, VPublication};
+use crate::obligations::Obligations;
 use crate::read::{self, StateTables, inline_delivery};
 use crate::tables::{OperationsView, RouteTargets, SessionsView};
-use crate::{InlineLive, VOperation, VPayload, VPublication, VolatileStore};
+use crate::{InlineLive, VOperation, VolatileStore};
 
 /// The tables of a store at one revision, to read.
 pub(crate) struct StateView {
@@ -40,8 +42,7 @@ pub(crate) struct StateView {
     retained: RetainedTrie<RetainedRecord>,
     publications: View<ScopedSharedMap<PublicationId, VPublication>>,
     payloads: View<ScopedSharedMap<PayloadId, VPayload>>,
-    obligations: View<ScopedSharedMap<DeliveryId, ObligationRecord>>,
-    outbound: View<ScopedSharedMap<DeliveryId, OutboundRecord>>,
+    obligations: View<Obligations>,
     inbound: OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
     inline_live: View<ScopedSharedMap<PublicationId, InlineLive>>,
 }
@@ -72,7 +73,6 @@ impl VolatileStore {
             publications: self.publications.share(),
             payloads: self.payloads.share(),
             obligations: self.obligations.share(),
-            outbound: self.outbound.share(),
             inbound: self.inbound.clone(),
             inline_live: self.inline_live.share(),
         }
@@ -123,7 +123,6 @@ impl StateView {
             publications: &self.publications,
             payloads: &self.payloads,
             obligations: &self.obligations,
-            outbound: &self.outbound,
             inline_live: &self.inline_live,
             inbound: self.inbound.len(),
         })
@@ -196,8 +195,8 @@ impl StateRows for StateView {
     ) -> Written {
         let rows = self.merged(self.publications.iter(), |id, _| id);
         rows.into_iter().try_for_each(|(id, row)| match row {
-            Row::Stored(row) => write(id, &row.record()),
-            Row::Inline(row) => write(id, &row.publication().record()),
+            Row::Stored(row) => write(id, &row.record(id)),
+            Row::Inline(row) => write(id, &row.publication(id).record(id)),
         })
     }
 
@@ -239,11 +238,19 @@ impl StateRows for StateView {
     }
 
     fn outbound(&self, mut write: impl FnMut(DeliveryId, &OutboundRecord) -> Written) -> Written {
-        let rows = self.merged(self.outbound.iter(), |id, _| inline_delivery(id));
-        rows.into_iter().try_for_each(|(id, row)| match row {
-            Row::Stored(row) => write(id, row),
-            Row::Inline(row) => write(id, &row.outbound()),
-        })
+        let rows = self.merged(self.obligations.claimed(), |id, _| inline_delivery(id));
+        let mut apart = self.obligations.claims_apart().peekable();
+        for (id, row) in rows {
+            while let Some((before, claim)) = apart.next_if(|(before, _)| *before < id) {
+                write(before, claim)?;
+            }
+            let claim = match row {
+                Row::Stored(row) => self.obligations.claim_in(row),
+                Row::Inline(row) => Some(row.outbound()),
+            };
+            write(id, &claim.expect("a delivery that holds a claim"))?;
+        }
+        apart.try_for_each(|(id, claim)| write(id, claim))
     }
 
     fn inbound(
