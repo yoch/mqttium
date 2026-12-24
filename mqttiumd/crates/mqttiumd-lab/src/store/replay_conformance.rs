@@ -553,7 +553,7 @@ pub fn a_full_store_serves_one_message_at_a_time<S: DurableStore>(make: Make<'_,
         // they may.
         let most = match resource {
             Resource::References => 80,
-            _ => 150_000,
+            _ => 150 * MESSAGE_BYTES,
         };
         let mut limits = roomy();
         match resource {
@@ -1094,7 +1094,7 @@ pub fn a_store_replays_as_the_reference_does<S: DurableStore>(
         if seed % 2 == 0 {
             limits.references = Shares::of(budget_for(130));
         } else {
-            limits.budget = Budget::of(budget_for(200_000));
+            limits.budget = Budget::of(budget_for(200 * MESSAGE_BYTES));
         }
         let mut c = Compared {
             reference: Replays::new(&paged_reference, limits),

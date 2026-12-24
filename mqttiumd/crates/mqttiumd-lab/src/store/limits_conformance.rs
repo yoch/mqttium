@@ -73,9 +73,8 @@ fn filled<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) -> Worl
     w
 }
 
-/// The same with retained messages and a Will, so large that each share of
-/// the budget is in turn the one that a budget is too small for, and a session
-/// with several filters.
+/// The same with something in each share of the budget, retained messages and a
+/// Will, and a session with several filters.
 fn of_every_share<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) -> World<S> {
     let mut w = filled(make);
     for (sequence, topic) in [(4, b"kept/a"), (5, b"kept/b")] {
@@ -130,10 +129,7 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
     let before = store.snapshot().unwrap();
     let held = Held::of(&before);
     let tight = tight(before.limits, &held);
-    let budget = |stored| Limits {
-        budget: Budget::of(stored),
-        ..tight
-    };
+    let budget = |budget| Limits { budget, ..tight };
     let stored = held.accounts.stored_bytes(&tight.budget);
     let retained = held.accounts.retained_share(&tight.budget);
     let wills = held.accounts.will_share(&tight.budget);
@@ -210,9 +206,23 @@ pub fn a_limit_below_what_is_held_is_refused_by_name<S: DurableStore>(
                 ..tight
             },
         ),
-        ("stored_bytes", stored, budget(stored - 1)),
-        ("retained_bytes", retained, budget(2 * (retained - 1))),
-        ("will_bytes", wills, budget(8 * (wills - 1))),
+        ("stored_bytes", stored, budget(Budget::of(stored - 1))),
+        (
+            "retained_bytes",
+            retained,
+            budget(Budget {
+                retained: retained - 1,
+                ..tight.budget
+            }),
+        ),
+        (
+            "will_bytes",
+            wills,
+            budget(Budget {
+                wills: wills - 1,
+                ..tight.budget
+            }),
+        ),
     ];
     for (limit, held, limits) in bounded {
         assert!(held > 0, "the store holds something of {limit}");

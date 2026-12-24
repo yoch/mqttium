@@ -151,7 +151,7 @@ what bounds the connections (`written`, `global_max_clients`, `open files` or
 how many it has room for:
 
 ```text
-mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024, connections 8192 (memory); the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 203889 messages of one receiver and 29127 Wills
+mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024, connections 8192 (memory); the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 163111 messages of one receiver and 23301 Wills
 ```
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
@@ -166,12 +166,12 @@ that size (the memory, on macOS; a file system that reports none), the stored
 messages may take 256 MiB if nothing is written, and a percentage that is
 written refuses the start (`stored_messages_limit_unmeasured`): a size must be
 given. A message counts its content (its payload, its topic and its
-properties) and 1,024 bytes, and 256 bytes for each receiver after the first.
+properties) and 1,280 bytes, and 960 bytes for each receiver after the first.
 A retained message counts, besides, the ClientID and the user of the client
-that sent it. One sent to a new subscriber counts 256 bytes, its topic and
+that sent it. One sent to a new subscriber counts 960 bytes, its topic and
 its properties again, not its payload; a QoS 2 message that waits for its
 PUBREL once every receiver has it, its topic and its properties; a Will, its
-payload, its topic, the ClientID and the user of its client, and 1,024 bytes.
+payload, its topic, the ClientID and the user of its client, and 1,280 bytes.
 
 The messages may take seven ninths of the limit, the retained ones, which are
 among them, four ninths: a new message past that is refused, those accepted are
@@ -189,7 +189,7 @@ Wills. The last ninth is set apart for the retained messages that are replaced
 while a new subscriber has yet to receive them; nothing takes it in this
 version. Once the Wills fill theirs, a CONNECT with a Will is refused (0x80, or
 return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
-to wait, each of them after the first counting 256 bytes more. The number of
+to wait, each of them after the first counting 960 bytes more. The number of
 the stored messages is limited too (`mqttiumd_max_stored_messages`): of
 65,536, a message counting for one with each of its receivers and a Will for
 one, seven eighths (57,344) are for the messages, the last for the Wills. The
@@ -302,6 +302,14 @@ arrive, `shares`, the number of shares of each of the two others, `share_bytes`,
 what one share is, and `accepting_bytes`, the room of the messages being
 accepted.
 
+On a machine of 1 GiB the default 25% has room for 161,000 messages of 16
+bytes, topic included, for one receiver, 90,600 of 1 KiB or 18,100 of 10 KiB:
+of the small ones the default number, 57,344, comes first. Where
+`mqttiumd_max_stored_messages` is raised, the bytes decide. A message of 16
+bytes for 800 receivers counts 768,336: that machine keeps 271 of them, and
+71 at the default number. A new one past that is refused, 0x97 at QoS 1 or 2
+in MQTT 5; in MQTT 3.1.1 its connection is closed without an acknowledgement.
+
 In the `log` mode, what an image of the store takes while it is written is not
 in the limit: until then the messages that end keep their memory, and the rows
 that change are copied. That is at most as much again as the state took when
@@ -312,8 +320,9 @@ of 512 MiB, write `mqttiumd_stored_messages_limit 20%` in this mode, 15% with a
 TLS listener, so that an image leaves the system enough.
 
 **A store under other limits.** The limits belong to the run, not to the store.
-The same or higher ones never refuse a start. An amount lower than at the last
-one does when the store holds more of it,
+The same or higher ones never refuse a start, unless a new version counts more
+for each message (`mqttiumd_stored_messages_limit` written as a size). An
+amount lower than at the last one does when the store holds more of it,
 `mqttiumd_stored_messages_limit` written as a size among them: the start is
 refused with `store_over_limit`, whose record names the `limit`
 (`max_sessions`, `max_subscriptions`, `max_subscriptions_per_session`,

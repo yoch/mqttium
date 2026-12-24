@@ -1268,7 +1268,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                         line_no,
                         directive,
                         DirectiveStatus::Equivalent,
-                        format!("the stored messages take at most {limit} (a percentage: of the memory, or of the file system of a `durable` store, read at the start; a size: bytes), 1 KiB and 256 bytes for each receiver after the first counted with the payload, the topic and the properties of each; a new one past it is refused"),
+                        format!("the stored messages take at most {limit} (a percentage: of the memory, or of the file system of a `durable` store, read at the start; a size: bytes), 1,280 bytes and 960 for each receiver after the first counted with the payload, the topic and the properties of each; a new one past it is refused"),
                     );
                 }
                 None => acc.record(

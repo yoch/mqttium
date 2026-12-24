@@ -1,7 +1,7 @@
 //! The same retained ownership, replay and retirement checks on both writers.
 use super::conformance::{
-    INCARNATION, World, accounts_match_what_is_held, fixture_limits, message_bytes, operation_id,
-    publication_id,
+    INCARNATION, TOPIC, World, accounts_match_what_is_held, fixture_limits, message_bytes,
+    operation_id, publication_id,
 };
 use super::durable::*;
 use mqttiumd_contract::capacity::{
@@ -1197,11 +1197,11 @@ pub fn a_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(
     reopen: &dyn Fn(S) -> S,
     group: &dyn Fn(&mut S, &[&Command]) -> Vec<Applied>,
 ) {
-    // Seven eighths are 14,336 bytes. A message takes 1,024 besides its
-    // topic and its payload, and 256 for each receiver after the first; a
-    // retained one, the 11 bytes of its producer's ClientID too.
+    // A message takes `MESSAGE_BYTES` besides its topic and its payload, and
+    // `RECIPIENT_BYTES` for each receiver after the first; a retained one, the
+    // 11 bytes of its producer's ClientID too.
     let limits = Limits {
-        budget: Budget::of(16 * 1_024),
+        budget: Budget::of(16 * MESSAGE_BYTES),
         ..limits()
     };
     let mut model = World::with_limits(&MemoryStore::create, limits);
@@ -1213,10 +1213,13 @@ pub fn a_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(
     let zero = |seq, payload: &[u8], targets: &[SessionId]| {
         admitted(&model, seq, b"t", payload, Qos::AtMostOnce, targets)
     };
+    // What the messages may take, but the first one, retained and with a copy.
+    let first = MESSAGE_BYTES + RECIPIENT_BYTES + 1 + 1 + 11;
+    let rest = limits.budget.messages() - first - MESSAGE_BYTES - TOPIC.len() as u64;
     let commands = [
         zero(1, b"a", &[b]),
         // No room is left.
-        model.admission(2, 2, &[b'x'; 14_336 - 1_293 - 1_034], &[b]),
+        model.admission(2, 2, &vec![b'x'; rest as usize], &[b]),
         // As long as the value before it, which `b` is still owed.
         zero(3, b"b", &[]),
         frozen(
@@ -1230,7 +1233,8 @@ pub fn a_qos0_message_loses_its_copies_then_its_value<S: DurableStore>(
         ),
         zero(5, b"c", &[]),
         zero(6, b"d", &[b, c]),
-        zero(7, &[b'e'; 300], &[]),
+        // A byte more than the first left with its copy.
+        zero(7, &[b'e'; RECIPIENT_BYTES as usize + 2], &[]),
         zero(8, b"f", &[]),
         // A clear, with a copy for each of three.
         zero(9, b"", &[b, c, producer]),

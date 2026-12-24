@@ -35,7 +35,7 @@ use mqttiumd_contract::receipts::{
     ReceiptOrigin,
 };
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, Budget, DurableStore, Limits, ReceiptLimit, Shares,
+    AdminCommand, AdminDone, Budget, DurableStore, Limits, MESSAGE_BYTES, ReceiptLimit, Shares,
 };
 use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
@@ -44,7 +44,7 @@ use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 /// could refuse the stores made before it. The exchange slots are more now.
 const STORED: Limits = Limits {
     // Messages may take seven eighths of it: what `EVERY_PAYLOAD_BYTE` holds.
-    budget: Budget::of(256 * (1_048_576 + TOPIC.len() as u64 + 1_024) / 7 * 8 + 8),
+    budget: Budget::of(256 * (1_048_576 + TOPIC.len() as u64 + MESSAGE_BYTES) / 7 * 8 + 8),
     references: Shares::of(65_536),
     exchange_slots: ExchangeSlots::new(32_768),
     receipt_slots: ReceiptLimit::of(65_536),
