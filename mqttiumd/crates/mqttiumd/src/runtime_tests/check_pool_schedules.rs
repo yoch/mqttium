@@ -303,6 +303,15 @@ pub(super) fn taken_with_workers_held(
     (generation, client)
 }
 
+/// Whether nothing has ended the connection yet. The pass that answers it busy
+/// may also find its transport ended, and then takes it out of the table.
+fn still_waits(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
+    runtime
+        .peers
+        .get(&generation)
+        .is_some_and(|peer| peer.closing().is_none())
+}
+
 /// Alice's client reads Server busy, then the end of the connection.
 fn answered_busy_then_closed(
     runtime: &mut Runtime<'_>,
@@ -347,7 +356,7 @@ fn a_check_dropped_unhashed_is_ended_by_the_wait_bound_alone() {
         let (generation, mut client) = taken_with_workers_held(runtime, directory);
         let taken = clock.now();
         let mut waits = 0;
-        while runtime.peers[&generation].closing().is_none() {
+        while still_waits(runtime, generation) {
             assert!(waits < 64, "{waits} waits and alice is still waiting");
             let now = clock.now();
             let before = runtime.progress;
@@ -412,7 +421,7 @@ fn a_check_dropped_unhashed_is_ended_by_the_owner_wait_bound_alone() {
         let (generation, mut client) = taken_with_workers_held(runtime, directory);
         let taken = Instant::now();
         let guard = taken + HANG_GUARD;
-        while runtime.peers[&generation].closing().is_none() {
+        while still_waits(runtime, generation) {
             let now = Instant::now();
             assert!(
                 now < guard,
