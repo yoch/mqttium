@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod filter_text;
 mod image;
 pub mod log;
 mod order;
@@ -238,9 +240,11 @@ struct RoutePlan<'a> {
     revision: Revision,
 }
 
-/// What a command leaves of one filter: the target of its session, whether it
-/// gives up the place it had, and how many others there are.
+/// What a command leaves of one filter: its text, that of its row if it has
+/// one, the target of its session, whether it gives up the place it had, and
+/// how many others there are.
 struct Changed {
+    filter: SharedBytes,
     held: Option<RouteTarget>,
     leaves: bool,
     others: usize,
@@ -336,7 +340,7 @@ pub struct VolatileStore {
     pub(crate) session_clock: Option<SessionClockAnchor>,
     pub(crate) route_revision: Revision,
     pub(crate) sessions: SessionTable,
-    pub(crate) routes: OrderedMap<Vec<u8>, RouteTargets>,
+    pub(crate) routes: OrderedMap<SharedBytes, RouteTargets>,
     pub(crate) operations: OriginOpTable<VOperation>,
     pub(crate) fences: OrderedMap<OperationId, ()>,
     pub(crate) receipt_frontiers: BTreeMap<ReceiptOrigin, ReceiptClosure>,
@@ -356,7 +360,8 @@ pub struct VolatileStore {
     pub(crate) active_sessions: usize,
     pub(crate) active_by_client: BTreeMap<SharedBytes, SessionId>,
     pub(crate) total_routes: usize,
-    pub(crate) routes_by_session: BTreeMap<SessionId, BTreeSet<Vec<u8>>>,
+    /// Each filter has the text of its row in `routes`.
+    pub(crate) routes_by_session: BTreeMap<SessionId, BTreeSet<SharedBytes>>,
     pub(crate) obligations_by_target: SegmentedMap<SessionId, SessionObligations>,
     /// The indexes of the live deliveries of each publication.
     pub(crate) obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet>,
@@ -438,6 +443,14 @@ pub struct AdmissionPaths {
     pub compact: u64,
     /// Inline rows moved to the general tables (spilled or finished there).
     pub spilled: u64,
+}
+
+/// The text of `filter`: that of its row, if it has one.
+fn text_of(routes: &OrderedMap<SharedBytes, RouteTargets>, filter: &[u8]) -> SharedBytes {
+    match routes.get_key_value(filter) {
+        Some((held, _)) => held.clone(),
+        None => SharedBytes::copy_from(filter, filter.len()).expect("its own length"),
+    }
 }
 
 impl VolatileStore {
@@ -858,15 +871,18 @@ impl VolatileStore {
             }
         }
         let mut total_routes = 0usize;
-        let mut routes_by_session: BTreeMap<SessionId, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for (topic, targets) in &state.routes {
+        let mut routes = OrderedMap::default();
+        let mut routes_by_session: BTreeMap<SessionId, BTreeSet<SharedBytes>> = BTreeMap::new();
+        for (topic, targets) in state.routes {
+            let topic = SharedBytes::copy_from(&topic, topic.len()).expect("its own length");
             total_routes = total_routes.saturating_add(targets.len());
-            for t in targets {
+            for t in &targets {
                 routes_by_session
                     .entry(t.session)
                     .or_default()
                     .insert(topic.clone());
             }
+            routes.insert(topic, targets.into_iter().collect());
         }
         let mut publications = ScopedSharedMap::new();
         let mut publication_order = PublicationOrder::default();
@@ -994,11 +1010,7 @@ impl VolatileStore {
             session_clock: state.session_clock,
             route_revision: state.route_revision,
             sessions,
-            routes: state
-                .routes
-                .into_iter()
-                .map(|(topic, targets)| (topic, targets.into_iter().collect()))
-                .collect(),
+            routes,
             operations,
             fences: state.fences.into_iter().map(|id| (id, ())).collect(),
             receipt_frontiers: state.receipt_frontiers,
@@ -1727,7 +1739,7 @@ impl VolatileStore {
         self.accounts.publication_bytes -= self.streams.stop_all(session);
         if let Some(topics) = self.routes_by_session.remove(&session) {
             for topic in topics {
-                if self.leave_route(&topic, session) {
+                if self.leave_route(topic.as_slice(), session) {
                     self.total_routes -= 1;
                 }
             }
@@ -2331,9 +2343,11 @@ impl VolatileStore {
                 return Err(failed);
             }
             let entry = changed.entry(topic).or_insert_with(|| {
-                let targets = self.routes.get(topic.as_slice());
+                let row = self.routes.get_key_value(topic.as_slice());
+                let targets = row.map(|(_, targets)| targets);
                 let held = targets.and_then(|targets| targets.get(session)).copied();
                 Changed {
+                    filter: row.map_or(topic, |(filter, _)| filter).clone(),
                     held,
                     leaves: false,
                     others: targets.map_or(0, RouteTargets::len) - usize::from(held.is_some()),
@@ -2386,19 +2400,25 @@ impl VolatileStore {
     /// Changes the subscriptions of `session` as planned. A replay ends with
     /// its subscription.
     fn change_routes(&mut self, session: SessionId, plan: RoutePlan<'_>) {
-        for (topic, Changed { held, leaves, .. }) in plan.changed {
+        for (topic, change) in plan.changed {
+            let Changed {
+                filter,
+                held,
+                leaves,
+                ..
+            } = change;
             if leaves {
                 self.leave_route(topic.as_slice(), session);
                 self.accounts.publication_bytes -= self.streams.stop(session, topic);
             }
             if let Some(target) = held {
                 self.routes
-                    .get_or_insert_default(topic.as_slice().to_vec())
+                    .get_or_insert_default(filter.clone())
                     .set(target);
                 self.routes_by_session
                     .entry(session)
                     .or_default()
-                    .insert(topic.as_slice().to_vec());
+                    .insert(filter);
             } else if let Some(set) = self.routes_by_session.get_mut(&session) {
                 set.remove(topic.as_slice());
                 if set.is_empty() {
@@ -4055,7 +4075,7 @@ impl DurableStore for VolatileStore {
                     Some(record) if record.state == SessionState::Active => {}
                     _ => return Err(AdminRefused::UnknownSession),
                 }
-                if let Some(targets) = self.routes.get(&topic) {
+                if let Some(targets) = self.routes.get(topic.as_slice()) {
                     if targets.get(session).is_some() {
                         return Err(AdminRefused::DuplicateTarget);
                     }
@@ -4075,8 +4095,9 @@ impl DurableStore for VolatileStore {
                 let next_rev = self
                     .next_revision()
                     .map_err(|_| AdminRefused::WriteFailed)?;
+                let filter = text_of(&self.routes, &topic);
                 self.routes
-                    .get_or_insert_default(topic.clone())
+                    .get_or_insert_default(filter.clone())
                     .push(RouteTarget {
                         session,
                         qos,
@@ -4086,7 +4107,7 @@ impl DurableStore for VolatileStore {
                 self.routes_by_session
                     .entry(session)
                     .or_default()
-                    .insert(topic);
+                    .insert(filter);
                 self.route_revision = next_route_rev;
                 self.revision = next_rev;
                 Ok(AdminDone::RouteAdded {

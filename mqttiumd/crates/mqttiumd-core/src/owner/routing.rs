@@ -315,16 +315,19 @@ impl RouteIndex {
         result
     }
 
-    /// Adds the route the table just took at its end.
-    fn push(&mut self, route: &Route) {
+    /// Adds the route the table just took at its end. Another route of its
+    /// filter, if there is one.
+    fn push(&mut self, route: &Route) -> Option<usize> {
         self.uncovered += usize::from(!route.fully_covered);
         self.wildcard_count += usize::from(has_wildcard(route.topic.as_slice()));
         let index = self.places.len();
-        let place = self.edit(&route.topic, |bucket| {
+        let (place, other) = self.edit(&route.topic, |bucket| {
+            let other = bucket.first().copied();
             bucket.push(index);
-            bucket.len() - 1
+            (bucket.len() - 1, other)
         });
         self.places.push(place);
+        other
     }
 
     /// Removes the route at `index` of `routes`, where the last one is
@@ -847,11 +850,16 @@ impl Owner {
     pub(super) fn push_route(&mut self, mut route: Route) -> Result<(), CoreFault> {
         route.fully_covered = self.route_covered(&route);
         let index = self.routes.len();
-        let key = (route.target, route.topic.clone());
         self.routes
             .try_push(route)
             .map_err(|_| CoreFault::StalePlan)?;
-        self.route_index.push(&self.routes.as_slice()[index]);
+        let other = self.route_index.push(&self.routes.as_slice()[index]);
+        let routes = self.routes.as_mut_slice();
+        if let Some(other) = other {
+            // One text for all the routes of a filter.
+            routes[index].topic = routes[other].topic.clone();
+        }
+        let key = (routes[index].target, routes[index].topic.clone());
         self.route_by_key.insert(key, index);
         Ok(())
     }
@@ -1096,6 +1104,44 @@ mod tests {
     use crate::contract::effects::SubmitResult;
     use crate::contract::pubsub::SubscriptionOptions;
     use alloc::vec;
+
+    /// The routes of a filter share one text, that of the first of them, which
+    /// goes with the last, whatever the order, live and after a start.
+    #[test]
+    fn a_filter_has_one_text_that_goes_with_its_last_route() {
+        const ORDERS: [[u64; 3]; 6] = [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ];
+        // The exact index holds the filters without a wildcard once more.
+        for (filter, index) in [
+            (&b"site/device/+/state"[..], 0),
+            (b"site/device/1/state", 1),
+        ] {
+            for (order, start) in ORDERS.into_iter().flat_map(|o| [(o, false), (o, true)]) {
+                let of = |session| route(filter, session, Qos::AtLeastOnce, false);
+                let given = [of(1), of(2), of(3)];
+                let mut owner = bounded_owner(if start { &given } else { &[] }, 3);
+                if !start {
+                    for route in &given {
+                        owner.push_route(route.clone()).unwrap();
+                    }
+                }
+                drop(given);
+                let text = owner.routes.as_slice()[0].topic.clone();
+                for (left, session) in [3, 2, 1].into_iter().zip(order) {
+                    // Each route has a row and a key.
+                    assert_eq!(text.holders(), 1 + 2 * left + index, "{order:?}");
+                    owner.remove_routes_of(SessionId::new(session));
+                }
+                assert_eq!(text.holders(), 1, "{order:?}");
+            }
+        }
+    }
 
     /// Two topics of one hash share an entry of the map, and each leaves it
     /// with its last route.

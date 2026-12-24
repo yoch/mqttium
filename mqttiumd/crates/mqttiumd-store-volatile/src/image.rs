@@ -32,7 +32,7 @@ pub(crate) struct StateView {
     meta: StateMeta,
     sessions: SessionsView,
     wills: OrderedMap<OperationId, WillIntent>,
-    routes: OrderedMap<Vec<u8>, RouteTargets>,
+    routes: OrderedMap<SharedBytes, RouteTargets>,
     streams: OrderedMap<(SessionId, SharedBytes), ReplayStreamRecord>,
     operations: OperationsView<VOperation>,
     fences: OrderedMap<OperationId, ()>,
@@ -155,6 +155,7 @@ impl StateRows for StateView {
 
     fn routes(&self, mut write: impl FnMut(&[u8], usize, &RouteTarget) -> Written) -> Written {
         (self.routes.iter()).try_for_each(|(topic, targets)| {
+            let topic = topic.as_slice();
             (targets.iter().enumerate()).try_for_each(|(at, target)| write(topic, at, target))
         })
     }

@@ -79,8 +79,17 @@ impl<K: Ord, V> OrderedMap<K, V> {
     where
         K: Borrow<Q>,
     {
+        self.get_key_value(key).map(|(_, value)| value)
+    }
+
+    /// The row of `key`, with the key the map holds.
+    pub fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+    {
         let (chunk, at) = self.find(key).ok()?;
-        Some(&self.chunks[chunk][at].1)
+        let (key, value) = &self.chunks[chunk][at];
+        Some((key, value))
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> + '_ {
