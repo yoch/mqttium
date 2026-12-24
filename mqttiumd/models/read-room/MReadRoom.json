@@ -1200,6 +1200,47 @@
       }
     },
     {
+      "config": "MReadRoom-repaired-wider-three-sessions.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "WithinThePart",
+        "TheSilentKeepLittle",
+        "InOrderOfArrival",
+        "OneEmptyPage",
+        "OneClientKeepsLittle",
+        "RoomIsForARead",
+        "NothingIsHeldInVain",
+        "OnlyWhoCanSendWaits",
+        "NobodyIsForgotten",
+        "NobodyStopsItself",
+        "NothingHoldsTheLine",
+        "NobodyIsClosedBeforeItsTime",
+        "TheSilentAreClosedFirst",
+        "WhoTakesInTimeIsNotClosed"
+      ],
+      "disabled_actions": {
+        "Answer": "tested in repaired-operations",
+        "Ask": "tested in repaired-operations",
+        "Claim": "tested in repaired-claims",
+        "ClaimWithoutRoom": "tested in repaired-claims",
+        "Close": "each client takes a whole message in its time; tested in repaired-long-messages",
+        "Drop": "tested in repaired-long-messages",
+        "GiveUp": "too few messages behind the window; tested in repaired-window",
+        "Leave": "tested in repaired-leave",
+        "Over": "nobody waits for longer than one client takes a message; tested in repaired-wider",
+        "Publish": "the messages are in the store from the start; tested in repaired-line",
+        "Receive": "tested in repaired-replies",
+        "Refuse": "tested in repaired-operations",
+        "Report": "tested in repaired-replies",
+        "Resume": "tested in repaired-senders",
+        "Send": "tested in repaired-senders",
+        "Stop": "tested in repaired-senders",
+        "Take": "each client takes a whole message in its time; tested in repaired-long-messages"
+      }
+    },
+    {
       "config": "MReadRoom-repaired-wider-line.cfg",
       "kind": "repaired",
       "expect": "pass",
