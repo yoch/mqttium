@@ -503,11 +503,13 @@ fn a_message_waits_for_the_room_of_the_one_before_it() {
 }
 
 /// One client publishes at QoS 1, 0 and 1 on a topic within one commit. The
-/// message at QoS 0 waits for the first one, also for a reader at QoS 1, and
-/// leaves before the answer to the last one is handled.
+/// message at QoS 0 waits for the first one, and leaves before the answer to the
+/// last one is handled: a reader at QoS 1, which gets those two with their
+/// answers (inline claims), has the same order.
 #[test]
 fn a_message_that_waits_leaves_between_two_answers_of_one_commit() {
     both_modes(|mode, runtime, _| {
+        runtime.owner.enable_inline_claims();
         let (publisher, _publishing) = client(runtime, b"publisher", 100);
         let mut readers = [(&b"zero"[..], 0), (b"one", 1)].map(|(id, qos)| {
             let (generation, socket) = client(runtime, id, 8);

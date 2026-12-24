@@ -13,10 +13,15 @@ const OTHER: &[u8] = b"p1/other";
 /// the second one of `OTHER` as well. The messages being accepted have a room
 /// of `accepting` bytes.
 fn readers_with(accepting: u64) -> World {
+    readers_of(accepting, 8)
+}
+
+/// The same with room for `deliveries` on their way to the readers.
+fn readers_of(accepting: u64, deliveries: u32) -> World {
     let mut config = config();
     config.max_routes = bound(4);
     config.max_exchanges = bound(8);
-    config.max_deliveries = bound(8);
+    config.max_deliveries = bound(deliveries);
     config.payload_bytes = PayloadBytes::new(accepting);
     let mut facts = fixture(EPOCH);
     facts.insert(5, route_fact(OTHER, 3));
@@ -658,7 +663,7 @@ fn the_oldest_message_that_waits_gives_its_room() {
 #[test]
 fn several_messages_give_way_behind_a_line_of_commands() {
     use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
-    let mut world = readers_with(3 * held(TOPIC, 1) + 40 * weight(1));
+    let mut world = readers_of(3 * held(TOPIC, 1) + 40 * weight(1), 128);
     let line = [(1, b"a"), (2, b"b"), (3, b"c")].map(|(raw, text)| given(&mut world, raw, text));
     let texts: Vec<_> = (b'0'..).take(41).map(|text| [text]).collect();
     let mut lost = Vec::new();
