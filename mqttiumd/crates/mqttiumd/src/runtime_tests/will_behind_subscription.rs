@@ -1,0 +1,515 @@
+//! A client that returns while its Will is still stored waits for that
+//! Will, and the subscribers of the Will return at the same time, as after
+//! a power cut. A subscription changes the routes, which the command of the
+//! Will names: the Will is not refused for it and the client is answered
+//! within its CONNECT deadline. Nor do clients that subscribe without pause
+//! hold a Will or a session command, or many Wills hold the others: each
+//! waits for one turn of the others. On the real writer and store.
+use super::*;
+
+const TOPIC: &[u8] = b"atelier/sensor/status";
+
+/// The SUBSCRIBE `id` of `topic`.
+fn subscribe_to(topic: &[u8], id: u16) -> Vec<u8> {
+    let [high, low] = id.to_be_bytes();
+    let mut body = vec![high, low, 0, 0, topic.len() as u8];
+    body.extend_from_slice(topic);
+    body.push(1);
+    body
+}
+
+/// The SUBSCRIBE `id` of the topic of the Will.
+fn subscribe(id: u16) -> Vec<u8> {
+    subscribe_to(TOPIC, id)
+}
+
+/// A Will left by `sensor`, whose connection was lost, owed to nobody yet.
+fn lost_sensor(runtime: &mut Runtime<'_>) {
+    lost(runtime, b"sensor");
+}
+
+/// A Will left by `client`, whose connection was lost.
+fn lost(runtime: &mut Runtime<'_>, client: &[u8]) {
+    let (dying, mut dying_client) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        ..will_connect(client, SessionExpiry::After(600))
+    };
+    runtime.connect(dying, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut dying_client).0, 0x20);
+    runtime.close(dying, "test_close").unwrap();
+}
+
+/// `sensor` returns: its connection, once its CONNECT waits for its Will.
+fn returned_sensor(runtime: &mut Runtime<'_>) -> TcpStream {
+    let (again, client) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        ..will_connect(b"sensor", SessionExpiry::After(600))
+    };
+    runtime.connect(again, connect).unwrap();
+    until(runtime, |r| {
+        r.will_connects
+            .get(&again)
+            .is_some_and(|waiting| waiting.reported_pending)
+    });
+    client
+}
+
+fn accepted(runtime: &mut Runtime<'_>, client: &mut TcpStream) {
+    let (first, body) = served_frame(runtime, client);
+    assert_eq!(
+        (first, &body[..2]),
+        (0x20, [1, 0].as_slice()),
+        "the client that waited for its Will is refused; the Wills: {:?}",
+        runtime.owner.will_status()
+    );
+}
+
+/// The Will is read, a subscription arrives, and only then does the page of
+/// the Will reach the owner.
+#[test]
+fn a_subscription_during_the_read_of_a_will_refuses_neither_the_will_nor_its_client() {
+    with_runtime(128, |runtime, _| {
+        let (subscriber, mut receiving) = connected(runtime, b"dashboard");
+        lost_sensor(runtime);
+        runtime.hold_will_page = true;
+        until(runtime, |r| !r.held_results.is_empty());
+        let mut sensor = returned_sensor(runtime);
+        runtime.packet(subscriber, 0x82, subscribe(1)).unwrap();
+        let page = runtime.held_results.pop().unwrap();
+        runtime.inputs.push_back(page);
+        runtime.drain_inputs().unwrap();
+        accepted(runtime, &mut sensor);
+        // The subscription went first: the Will waited for it.
+        assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
+    });
+}
+
+/// Two subscriptions arrive while a Will is read: the first goes beside the
+/// read, the second goes behind the Will.
+#[test]
+fn one_subscription_alone_goes_before_a_will_that_is_read() {
+    let gate = Arc::new(TurnGate::default());
+    let writer = TestWriter::DurableGated(Arc::clone(&gate));
+    with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
+        let (subscriber, _receiving) = qos0_order::client(runtime, b"dashboard", 8);
+        lost_sensor(runtime);
+        runtime.hold_will_page = true;
+        until(runtime, |r| {
+            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+        });
+        gate.close();
+        for id in 1..=2 {
+            runtime.packet(subscriber, 0x82, subscribe(id)).unwrap();
+        }
+        until(runtime, |r| left(r) == 1);
+        let page = runtime.held_results.pop().unwrap();
+        runtime.inputs.push_back(page);
+        pump(runtime);
+        assert!(!runtime.owner.will_status().admission_pending);
+        // The answer of the first.
+        gate.grant();
+        until(runtime, |r| {
+            r.owner.will_status().admission_pending || left(r) == 0
+        });
+        assert_eq!(left(runtime), 1, "both subscriptions went before the Will");
+        gate.free();
+        until(runtime, |r| left(r) == 0 && r.inflight.is_empty());
+        assert!(runtime.owner.will_retry().is_none(), "the Will was refused");
+    });
+}
+
+/// The SUBSCRIBE packets that wait.
+fn left(runtime: &Runtime<'_>) -> usize {
+    (runtime.inputs.all().chain(&runtime.deferred_inputs))
+        .filter(|input| {
+            matches!(
+                input,
+                Input::Packet {
+                    packet: InboundPacket::Subscribe { .. },
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+/// Subscribers in a long line, each served as soon as the store has
+/// answered the one before: the client that waits for its Will is answered
+/// before the end of the line, and the line goes on to its end. The line
+/// comes once the Will is being read, or before.
+fn a_line_of_subscriptions(read: bool) {
+    const LINE: u16 = 200;
+    with_runtime(1024, |runtime, _| {
+        let (subscriber, mut receiving) = connected(runtime, b"dashboard");
+        lost_sensor(runtime);
+        if read {
+            runtime.hold_will_page = true;
+            until(runtime, |r| !r.held_results.is_empty());
+        } else {
+            until(runtime, |r| !r.lifecycle_inflight.is_empty());
+        }
+        for id in 1..=LINE {
+            runtime.packet(subscriber, 0x82, subscribe(id)).unwrap();
+        }
+        let mut sensor = returned_sensor(runtime);
+        assert!(left(runtime) > usize::from(LINE) / 2);
+        if let Some(page) = runtime.held_results.pop() {
+            runtime.inputs.push_back(page);
+        }
+        accepted(runtime, &mut sensor);
+        assert!(
+            left(runtime) != 0,
+            "the Will waited for the end of the line of subscriptions"
+        );
+        until(runtime, |r| left(r) == 0 && r.inflight.is_empty());
+        let mut answered = 0;
+        while answered < LINE {
+            answered += u16::from(served_frame(runtime, &mut receiving).0 == 0x90);
+        }
+    });
+}
+
+#[test]
+fn a_line_of_subscriptions_does_not_hold_a_will_and_its_client() {
+    a_line_of_subscriptions(true);
+}
+
+#[test]
+fn a_line_of_subscriptions_does_not_hold_the_read_of_a_will() {
+    a_line_of_subscriptions(false);
+}
+
+/// Two clients subscribe without pause: one of them always waits when the
+/// store answers the other. What `ask` starts after `prepare` is done,
+/// `served` says, long before the end of their subscriptions; and these go
+/// on, each client in its turn. How many came in between.
+fn beside_endless_subscriptions<T>(
+    prepare: impl FnOnce(&mut Runtime<'_>) -> T,
+    ask: impl FnOnce(&mut Runtime<'_>, &T),
+    served: impl Fn(&Runtime<'_>, &T) -> bool,
+) -> u16 {
+    const LIMIT: u16 = 200;
+    let mut between = 0;
+    with_runtime(1024, |runtime, _| {
+        let mut subscribers = [
+            qos0_order::client(runtime, b"one", 8),
+            qos0_order::client(runtime, b"two", 8),
+        ];
+        let waiting = prepare(runtime);
+        let turn = |id: u16| usize::from(id) % 2;
+        let mut sent = 0;
+        let mut subscribing = |runtime: &mut Runtime<'_>| {
+            while left(runtime) < 2 {
+                sent += 1;
+                let generation = subscribers[turn(sent)].0;
+                runtime
+                    .packet(generation, 0x82, subscribe_to(b"other", sent))
+                    .unwrap();
+            }
+            sent
+        };
+        // From the third on, each replaces the one before of its client.
+        while subscribing(runtime) < 8 {
+            pump(runtime);
+        }
+        let before = subscribing(runtime);
+        ask(runtime, &waiting);
+        while !served(runtime, &waiting) {
+            let sent = subscribing(runtime);
+            assert!(sent < LIMIT, "{sent} subscriptions went before it");
+            pump(runtime);
+        }
+        let last = subscribing(runtime);
+        between = last - before;
+        until(runtime, |r| left(r) == 0 && r.inflight.is_empty());
+        for id in 1..=last {
+            let (first, body) = served_frame(runtime, &mut subscribers[turn(id)].1);
+            assert_eq!((first, &body[..2]), (0x90, id.to_be_bytes().as_slice()));
+        }
+    });
+    between
+}
+
+/// Whether `client` has something to read.
+fn answered(client: &TcpStream) -> bool {
+    client.set_nonblocking(true).unwrap();
+    let answered = client.peek(&mut [0]).is_ok_and(|bytes| bytes != 0);
+    client.set_nonblocking(false).unwrap();
+    answered
+}
+
+#[test]
+fn clients_that_subscribe_without_pause_hold_no_open() {
+    beside_endless_subscriptions(
+        peer,
+        |runtime, (generation, _)| {
+            let newcomer = connect_packet(b"newcomer");
+            runtime.connect(*generation, newcomer).unwrap();
+        },
+        |_, (_, client)| answered(client),
+    );
+}
+
+#[test]
+fn clients_that_subscribe_without_pause_hold_no_disconnect() {
+    beside_endless_subscriptions(
+        |runtime| {
+            let client = connected(runtime, b"leaving");
+            (client, runtime.sessions[b"leaving".as_slice()].id)
+        },
+        |runtime, ((leaving, _), _)| runtime.packet(*leaving, 0xe0, Vec::new()).unwrap(),
+        |runtime, (_, session)| runtime.owner.connection_of(*session).is_none(),
+    );
+}
+
+#[test]
+fn clients_that_subscribe_without_pause_hold_no_will() {
+    beside_endless_subscriptions(
+        |runtime| {
+            let (subscriber, mut receiving) = connected(runtime, b"dashboard");
+            runtime.packet(subscriber, 0x82, subscribe(1)).unwrap();
+            assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
+            receiving
+        },
+        |runtime, _| lost_sensor(runtime),
+        |_, receiving| answered(receiving),
+    );
+}
+
+/// A Will with too many receivers is put off, and read again by each pass.
+/// The Wills behind it go one after the other, each after two subscriptions,
+/// not one every 100 ms.
+#[test]
+fn a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause() {
+    const WILLS: u16 = 8;
+    ADMISSION_TARGETS.with(|targets| targets.set(Some(will_fanout_reconnect::LIMIT)));
+    let between = beside_endless_subscriptions(
+        |runtime| {
+            let destinations = will_fanout_reconnect::deferred_will(runtime);
+            runtime.owner.set_will_gated(true);
+            for n in 0..WILLS {
+                lost(runtime, format!("sensor-{n}").as_bytes());
+            }
+            until(runtime, |r| {
+                r.closing_facts() == 0 && r.lifecycle_inflight.is_empty()
+            });
+            destinations
+        },
+        |runtime, _| {
+            assert!(runtime.owner.will_retry().is_some(), "no Will is put off");
+            runtime.last_will_scan = runtime.started;
+            runtime.owner.set_will_gated(false);
+        },
+        |runtime, _| {
+            let status = runtime.owner.will_status();
+            !runtime.owner.will_discovery_owed() && !status.reading && !status.admission_pending
+        },
+    );
+    ADMISSION_TARGETS.with(|targets| targets.set(None));
+    assert!(
+        between <= 3 * WILLS,
+        "{between} subscriptions went before {WILLS} Wills"
+    );
+}
+
+/// A client returns behind its own Will, which is put off. The next pass
+/// over the Wills has to wait, and holds no session command meanwhile, each
+/// subscription owing one more read.
+#[test]
+fn a_will_put_off_holds_no_session_command_among_subscriptions_without_pause() {
+    ADMISSION_TARGETS.with(|targets| targets.set(Some(will_fanout_reconnect::LIMIT)));
+    let between = beside_endless_subscriptions(
+        |runtime| {
+            let destinations = will_fanout_reconnect::deferred_will(runtime);
+            let (again, waiting) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                clean_start: true,
+                ..connect_packet(b"presence")
+            };
+            runtime.connect(again, connect).unwrap();
+            until(runtime, |r| {
+                r.will_connects
+                    .get(&again)
+                    .is_some_and(|waiting| waiting.reported_pending)
+            });
+            (peer(runtime), waiting, destinations)
+        },
+        |runtime, ((newcomer, _), ..)| {
+            until(runtime, |r| !r.owner.will_status().reading);
+            // The pace of the passes, for as long as the test.
+            runtime.last_will_scan = crate::mono::now() + Duration::from_secs(3600);
+            runtime.lifecycle_answered_since_scan = false;
+            let connect = connect_packet(b"newcomer");
+            runtime.connect(*newcomer, connect).unwrap();
+        },
+        |_, ((_, client), ..)| answered(client),
+    );
+    ADMISSION_TARGETS.with(|targets| targets.set(None));
+    assert!(
+        between <= 8,
+        "{between} subscriptions went before the CONNECT"
+    );
+}
+
+/// The writer has no room left for one more answer when a change gives way
+/// to the read of a Will: the change waits with the read, asked for once,
+/// and the answers that give the room back are applied. Both go then.
+#[test]
+fn a_read_without_room_stops_the_line_of_subscriptions_until_room_returns() {
+    with_runtime(128, |runtime, _| {
+        let (subscriber, _receiving) = connected(runtime, b"dashboard");
+        runtime.owner.set_will_gated(true);
+        lost_sensor(runtime);
+        until(runtime, |r| {
+            r.owner.will_discovery_owed() && r.lifecycle_inflight.is_empty()
+        });
+        for id in 1..=2 {
+            runtime.packet(subscriber, 0x82, subscribe(id)).unwrap();
+        }
+        until(runtime, |r| left(r) == 1 && !r.inflight.is_empty());
+        // The last pass over the Wills is long over.
+        runtime.last_will_scan -= Duration::from_secs(1);
+        runtime.owner.set_will_gated(false);
+        FORCE_REPLY_ROOM.with(|room| room.set(Some(0)));
+        until(runtime, |r| r.inflight.is_empty());
+        for _ in 0..20 {
+            pump(runtime);
+        }
+        let reads = |r: &Runtime<'_>| {
+            let asked = r.control_inputs.iter();
+            asked.filter(|i| matches!(i, Input::DiscoverWills)).count()
+        };
+        assert_eq!((reads(runtime), left(runtime)), (1, 1));
+        assert!(runtime.owner.will_discovery_owed());
+        FORCE_REPLY_ROOM.with(|room| room.set(None));
+        runtime.reply_room_returned().unwrap();
+        until(runtime, |r| {
+            left(r) == 0 && r.inflight.is_empty() && !r.owner.will_discovery_owed()
+        });
+    });
+}
+
+/// The operations the owner drew before `operation`, of any kind.
+fn drawn_before(operation: OperationId) -> u64 {
+    operation.sequence().get()
+}
+
+/// `until` for a condition on the commands in flight. A pass hands to the
+/// writer last what it planned: `condition` sees each command before its
+/// answer is read, whatever the speed of the writer.
+#[track_caller]
+fn until_seen(runtime: &mut Runtime<'_>, command: &str, condition: impl Fn(&Runtime<'_>) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !condition(runtime) {
+        assert!(Instant::now() < deadline, "{command} never seen in flight");
+        runtime.hold_effects = true;
+        pump(runtime);
+        runtime.hold_effects = false;
+        runtime.dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Wills go one after the other, all due at once, to nobody. A subscription,
+/// its end, a session opening and a session end come in the middle: each is
+/// the next command but one after the Will then in flight, at the latest.
+#[test]
+fn a_line_of_wills_holds_no_other_command_for_more_than_one() {
+    const WILLS: usize = 40;
+    with_runtime_sessions(128, 256, TestWriter::Log, Hooks::default(), |runtime, _| {
+        runtime.set_limits(Limits::new(128));
+        let (subscriber, _receiving) = qos0_order::client(runtime, b"dashboard", 8);
+        // A session that ends with its connection: its end is a command.
+        let (leaving, mut left) = peer(runtime);
+        let connect = codec::Connect {
+            keep_alive: 0,
+            expiry: SessionExpiry::OnDisconnect,
+            ..connect_packet(b"leaving")
+        };
+        runtime.connect(leaving, connect).unwrap();
+        assert_eq!(served_frame(runtime, &mut left).0, 0x20);
+        runtime.owner.set_will_gated(true);
+        for n in 0..WILLS {
+            let (dying, mut client) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                ..will_connect(format!("sensor-{n}").as_bytes(), SessionExpiry::After(600))
+            };
+            runtime.connect(dying, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut client).0, 0x20);
+            runtime.close(dying, "test_close").unwrap();
+        }
+        until(runtime, |r| {
+            r.closing_facts() == 0 && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+        });
+        runtime.owner.set_will_gated(false);
+
+        let will_in_flight = |r: &Runtime<'_>| {
+            (r.lifecycle_inflight.values().copied()).find(|id| r.owner.will_operation_is_live(*id))
+        };
+        let mut opening = None;
+        // The last command may still be with the store: only one drawn
+        // after the Will counts.
+        let subscribed = |r: &Runtime<'_>, will: OperationId| {
+            (r.inflight.values().copied()).find(|id| drawn_before(*id) > drawn_before(will))
+        };
+        let lifecycle = |r: &Runtime<'_>, will: OperationId| {
+            (r.lifecycle_inflight.values().copied())
+                .filter(|id| r.owner.lifecycle_operation_is_live(*id))
+                .find(|id| drawn_before(*id) > drawn_before(will))
+        };
+        for command in ["subscribe", "unsubscribe", "open", "end"] {
+            // One Will more than the last command waited for.
+            let past = std::cell::Cell::new(None);
+            until_seen(runtime, "a Will", |r| {
+                let now = will_in_flight(r);
+                let first = past.get().or(now);
+                past.set(first);
+                now.is_some() && now != first
+            });
+            let before = will_in_flight(runtime).expect("a Will in flight");
+            match command {
+                "subscribe" => runtime.packet(subscriber, 0x82, subscribe(1)).unwrap(),
+                "unsubscribe" => {
+                    let mut body = vec![0, 2, 0, 0, TOPIC.len() as u8];
+                    body.extend_from_slice(TOPIC);
+                    runtime.packet(subscriber, 0xa2, body).unwrap();
+                }
+                "open" => {
+                    let (generation, client) = peer(runtime);
+                    runtime
+                        .connect(generation, connect_packet(b"newcomer"))
+                        .unwrap();
+                    opening = Some(client);
+                }
+                _ => runtime.close(leaving, "test_close").unwrap(),
+            }
+            let sent = std::cell::Cell::new(None);
+            until_seen(runtime, command, |r| {
+                sent.set(if command.ends_with("subscribe") {
+                    subscribed(r, before)
+                } else {
+                    lifecycle(r, before)
+                });
+                sent.get().is_some()
+            });
+            let after = drawn_before(sent.get().unwrap()) - drawn_before(before);
+            assert!(
+                after <= 2,
+                "{} Wills went before the {command} that came during one",
+                after - 1
+            );
+            assert!(
+                runtime.owner.will_discovery_owed(),
+                "the Wills were over: the {command} waited for none"
+            );
+        }
+        until(runtime, |r| !r.owner.will_discovery_owed());
+        drop(opening);
+    });
+}

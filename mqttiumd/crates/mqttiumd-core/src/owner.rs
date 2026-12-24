@@ -1986,7 +1986,31 @@ impl Owner {
             Some(report)
         });
         let pending_route_admissions = self.has_pending_route_admissions();
+        // A Will in the box goes before the lifecycle operations, on the same
+        // lane: its command names the routes, which one that ends a session
+        // may move. Those that went before it are done (`plan_will_page`).
+        let will = if (self.will_status().reading || self.will_status().admission_pending)
+            && !pending_route_admissions
+        {
+            let flight = self.will_dispatch();
+            if !self.outbox.has_will_control()
+                && (flight.is_none() || self.will_flight_dispatched == flight)
+            {
+                None
+            } else {
+                let report = self.outbox.dispatch_will_controls(sink, flight);
+                if report.blocked.is_none() {
+                    self.will_flight_dispatched = flight;
+                }
+                Some(report)
+            }
+        } else {
+            None
+        };
         let lifecycle = if self.lifecycle_enabled
+            && will
+                .as_ref()
+                .is_none_or(|control| control.blocked.is_none())
             && !(pending_route_admissions && self.lifecycle_mutates_routes())
         {
             if !self.outbox.has_session_control()
@@ -2014,35 +2038,10 @@ impl Owner {
         } else {
             None
         };
-        let will = if (self.will_status().reading || self.will_status().admission_pending)
-            && !pending_route_admissions
-        {
-            if lifecycle
-                .as_ref()
-                .is_none_or(|control| control.blocked.is_none())
-            {
-                let flight = self.will_dispatch();
-                if !self.outbox.has_will_control()
-                    && (flight.is_none() || self.will_flight_dispatched == flight)
-                {
-                    None
-                } else {
-                    let report = self.outbox.dispatch_will_controls(sink, flight);
-                    if report.blocked.is_none() {
-                        self.will_flight_dispatched = flight;
-                    }
-                    Some(report)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let blocked = lifecycle
+        let blocked = will
             .as_ref()
             .and_then(|control| control.blocked)
-            .or_else(|| will.as_ref().and_then(|control| control.blocked));
+            .or_else(|| lifecycle.as_ref().and_then(|control| control.blocked));
         let mut report = if blocked.is_some() {
             DispatchReport {
                 accepted: 0,

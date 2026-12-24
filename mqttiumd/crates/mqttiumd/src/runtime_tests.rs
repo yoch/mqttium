@@ -514,6 +514,7 @@ fn with_runtime_at(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_receipt: None,
+        others_went: false,
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,
@@ -12074,6 +12075,7 @@ fn direct_runtime<'a>(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_receipt: None,
+        others_went: false,
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,
@@ -12819,3 +12821,12 @@ mod connect_take_settle;
 
 #[path = "runtime_tests/closed_collection.rs"]
 mod closed_collection;
+
+#[path = "runtime_tests/will_behind_subscription.rs"]
+mod will_behind_subscription;
+
+#[path = "runtime_tests/will_beside_publications.rs"]
+mod will_beside_publications;
+
+#[path = "runtime_tests/will_beside_session_ends.rs"]
+mod will_beside_session_ends;

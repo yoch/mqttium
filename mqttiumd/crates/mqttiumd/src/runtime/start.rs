@@ -3380,6 +3380,7 @@ pub(super) fn runtime_on_boot<'a>(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_receipt: None,
+        others_went: false,
         credit_progress: crate::mono::now(),
         #[cfg(test)]
         force_result_capacity: None,

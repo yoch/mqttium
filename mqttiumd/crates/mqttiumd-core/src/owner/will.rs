@@ -238,6 +238,13 @@ impl Owner {
             && self.lifecycle.is_empty()
             && !self.pubsub.control_pending()
     }
+    /// Whether the read owed goes on with the pass under way: it finds none
+    /// of the Wills already put off, and nothing is gained by waiting. (A
+    /// Will that waits for a retained message is read again from its place.)
+    #[must_use]
+    pub fn will_pass_goes_on(&self) -> bool {
+        self.wills.after.is_some() && !self.wills.held
+    }
     /// Holds (`true`) or releases the planning of Will publications while
     /// a policy reload is under way: a Will is judged under the policy in
     /// force when it fires, never published by a user the reload removed.
@@ -262,6 +269,13 @@ impl Owner {
     #[must_use]
     pub fn retained_will_read_due(&self) -> bool {
         self.wills.held && self.pubsub.retained.is_none()
+    }
+    /// Whether a subscription change waits for a Will: one planned and not
+    /// decided. The command of a Will names the routes, and the two reach
+    /// the store by two lanes: the store would refuse a Will that a change
+    /// went ahead of, and it would wait for its retry deadline.
+    pub(super) fn will_holds_changes(&self) -> bool {
+        self.wills.flight.is_some()
     }
     /// The deadline at which the Wills refused or deferred are read again.
     #[must_use]
@@ -424,6 +438,14 @@ impl Owner {
                 held: true,
                 retry: None,
             }));
+        }
+        // Its command names its receivers and the revision of the routes: it
+        // waits for the subscription change and the lifecycle operations in
+        // flight that may move them. The changes that follow wait for it
+        // (`will_holds_changes`), and those operations go behind it on its
+        // lane (`dispatch`).
+        if self.pubsub.control_pending() || self.lifecycle_mutates_routes() {
+            return Err(super::pubsub::blocked());
         }
         // A deferred Will is read again at the retry deadline.
         let mut defer = |reason| -> Result<super::Change, Stop> {
@@ -850,6 +872,8 @@ impl Owner {
 
 #[cfg(test)]
 mod behind_retained;
+#[cfg(test)]
+mod beside_publications;
 #[cfg(test)]
 mod capacity_wake;
 #[cfg(test)]

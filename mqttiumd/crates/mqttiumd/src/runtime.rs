@@ -2104,6 +2104,9 @@ struct Runtime<'a> {
     /// The refusal of the head of `deferred_inputs` for want of a receipt:
     /// only a collection brings one back, so no other wake grants a retry.
     deferred_receipt: Option<Park>,
+    /// What waits for the subscription changes went before the one at the
+    /// head of `deferred_inputs`: that one goes next (`change_gives_way`).
+    others_went: bool,
     /// When the broker last ended an exchange or applied an answer of the
     /// store. A connection that waits for a credit is closed only when
     /// nothing of the kind happened for [`CAPACITY_WAIT`]: a wait behind
@@ -3383,13 +3386,14 @@ impl Runtime<'_> {
     }
 
     /// Whether a deferred `input` is one whose admission needs the session
-    /// lifecycle empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the deadline
-    /// at which a fenced retained PUBLISH goes again (no other is deferred,
-    /// `requeue_needing_capacity`).
+    /// lifecycle empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, the page of a
+    /// Will, or the deadline at which a fenced retained PUBLISH goes again
+    /// (no other is deferred, `requeue_needing_capacity`).
     fn is_route_packet(input: &Input) -> bool {
         matches!(
             input,
             Input::Deadline { .. }
+                | Input::WillPage { .. }
                 | Input::Packet {
                     packet: InboundPacket::Publish { .. }
                         | InboundPacket::Subscribe { .. }
@@ -3397,6 +3401,58 @@ impl Runtime<'_> {
                     ..
                 }
         )
+    }
+    fn is_subscription_change(input: &Input) -> bool {
+        matches!(
+            input,
+            Input::Packet {
+                packet: InboundPacket::Subscribe { .. } | InboundPacket::Unsubscribe { .. },
+                ..
+            }
+        )
+    }
+    /// Whether the packet to be tried next is a subscription change that
+    /// has not let the others go before it. One change is with the store at
+    /// a time, and no lifecycle operation nor read of the Wills starts
+    /// beside it: clients that subscribe without pause would hold them for
+    /// ever. So a change that waited gives way once, to the read of a Will
+    /// and to one group of lifecycle operations (`before_change`); it goes
+    /// after that group, beside the read. The Will then waits for it, and
+    /// the next change for the Will. While that Will is published,
+    /// lifecycle operations still go, one at a time, and that change waits
+    /// for the last of them too.
+    fn change_gives_way(&self) -> bool {
+        !self.others_went
+            && self.deferred_retries > 0
+            && (self.deferred_inputs.front()).is_some_and(Self::is_subscription_change)
+    }
+    /// Whether a packet that waits holds the lifecycle back: any that needs
+    /// it empty, but a subscription change that gives way.
+    fn route_packet_holds_lifecycle(&self) -> bool {
+        self.route_admission_deferred() && !self.change_gives_way()
+    }
+    /// What goes before a subscription change that gives way: the read of
+    /// the Wills if one is owed, which needs an empty lifecycle, then the
+    /// lifecycle operations the choice admits.
+    #[cold]
+    #[inline(never)]
+    fn before_change(&mut self) -> Result<Option<Input>, Failure> {
+        let now = crate::mono::now();
+        if (self.will_read_goes()
+            || now.saturating_duration_since(self.last_will_scan) >= WILL_DISCOVERY_THROTTLE)
+            && self.will_discovery_startable()
+        {
+            self.last_will_scan = now;
+            self.lifecycle_answered_since_scan = false;
+            // The one asked for already, if any, is this one.
+            self.control_inputs
+                .retain(|input| !matches!(input, Input::DiscoverWills));
+            return Ok(Some(Input::DiscoverWills));
+        }
+        if !self.lifecycle.is_empty() && self.lifecycle_plan()? {
+            return Ok(self.lifecycle.take_planned());
+        }
+        Ok(None)
     }
     /// Whether a deferred packet may wait for the session lifecycle to
     /// empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE (ADR 0069, the drain
@@ -3434,8 +3490,18 @@ impl Runtime<'_> {
         #[cfg(not(test))]
         let held = 0;
         WRITER_INPUTS.saturating_sub(
-            self.writer_pending + held + reply_storage_taken() + self.inputs.replies(),
+            self.writer_pending
+                + held
+                + usize::from(self.will_page_waits())
+                + reply_storage_taken()
+                + self.inputs.replies(),
         )
+    }
+
+    /// Whether the page of a Will waits in `deferred_inputs`, where it
+    /// keeps the room of an answer (`defer_will_page`).
+    fn will_page_waits(&self) -> bool {
+        matches!(self.deferred_inputs.front(), Some(Input::WillPage { .. }))
     }
 
     /// What `writer_pending` keeps, recomputed from its sources.
@@ -3832,6 +3898,7 @@ impl Runtime<'_> {
                     queued: self.owner.waiting_business_replies(),
                     held: self.inflight.len()
                         + usize::from(self.will_reads.is_some())
+                        + usize::from(self.will_page_waits())
                         + queued_answers,
                     total: WRITER_INPUTS
                         .saturating_sub(page_quota(self.limits.in_flight) + reply_storage_taken()),
@@ -4196,10 +4263,13 @@ impl Runtime<'_> {
         let will_connect = self.will_connect_waits();
         let outbox_ops = self.owner.outbox().free_slots() / LIFECYCLE_STEP_EFFECTS;
         lifecycle_queue::External {
-            route_deferred: self.route_admission_deferred(),
+            route_deferred: self.route_packet_holds_lifecycle(),
             will_connect_waits: will_connect,
-            will_read_startable: self.owner.will_discovery_startable(),
-            route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0,
+            will_read_startable: will_connect
+                && self.will_read_goes()
+                && self.owner.will_discovery_startable(),
+            route_retry_ready: self.deferred_retries.min(self.deferred_inputs.len()) > 0
+                && !self.change_gives_way(),
             persist_room: persist > 0,
             // No count beyond a whole set changes a decision: it must not
             // change the signature either.
@@ -5744,9 +5814,11 @@ impl Runtime<'_> {
         self.deferred_inputs.push_back(input);
     }
 
+    /// Back to the head, behind the page of a Will that waits there.
     fn push_deferred_front(&mut self, input: Input) {
         self.note_deferred_push(&input);
-        self.deferred_inputs.push_front(input);
+        let at = usize::from(self.will_page_waits());
+        self.deferred_inputs.insert(at, input);
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
@@ -5814,10 +5886,17 @@ impl Runtime<'_> {
             return Ok(Some(member));
         }
         // A wake serves the oldest packet that waits, ahead of everything
-        // else and without moving the others.
+        // else and without moving the others. A subscription change lets
+        // what waits for the end of the last one go before it.
         if self.deferred_retries > 0 {
+            if self.change_gives_way()
+                && let Some(input) = self.before_change()?
+            {
+                return Ok(Some(input));
+            }
             self.deferred_retries -= 1;
-            if !self.deferred_inputs.is_empty() {
+            if let Some(head) = self.deferred_inputs.front() {
+                self.others_went &= !Self::is_subscription_change(head);
                 *from_retry = true;
                 return Ok(self.pop_deferred_front());
             }
@@ -5962,6 +6041,14 @@ impl Runtime<'_> {
             self.deferred_receipt =
                 (need.resource == Resource::ReceiptSlots).then(|| self.park(need));
         }
+        // A change that waits for the others, not for another change, has
+        // let them go before it.
+        if (retried || self.deferred_inputs.is_empty())
+            && Self::is_subscription_change(&packet)
+            && !self.owner.lifecycle_room().control_pending
+        {
+            self.others_went = true;
+        }
         if retried {
             #[cfg(test)]
             DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(refused.get() + 1));
@@ -5970,6 +6057,15 @@ impl Runtime<'_> {
         } else {
             self.push_deferred_back(packet);
         }
+    }
+    /// The page of a Will that waits for a subscription change, or for a
+    /// lifecycle operation which may move the routes, waits as a PUBLISH
+    /// does, at the head: one Will at a time is read, so at most one passes
+    /// each packet.
+    fn defer_will_page(&mut self, page: Input) {
+        self.deferred_retries = 0;
+        self.deferred_receipt = None;
+        self.push_deferred_front(page);
     }
     /// Whether a test keeps every effect in the box (`hold_effects`).
     #[inline(always)]
@@ -6176,6 +6272,7 @@ impl Runtime<'_> {
                 }
             }
             if head_removed {
+                self.others_went = false;
                 self.deferred_retries = self.deferred_inputs.len();
             }
             for release in releases.into_iter().rev() {
@@ -8462,9 +8559,12 @@ impl Runtime<'_> {
                     }
                     // The effects the step submitted inline took their
                     // charges without passing through the box: the check
-                    // of the dispatch runs at their submission too.
+                    // of the dispatch runs at their submission too. A step
+                    // refused submitted none, and its input is in no lane.
                     #[cfg(test)]
-                    self.check_reservations("inline dispatch");
+                    if matches!(outcome, mqttiumd_core::owner::StepResult::Applied { .. }) {
+                        self.check_reservations("inline dispatch");
+                    }
                     outcome
                 } else if let Some(shards) = self.shards.as_mut() {
                     self.owner.step_in_place_with_oracle(
@@ -9220,10 +9320,12 @@ impl Runtime<'_> {
             let closed = matches!(&*input, Input::Deadline { .. })
                 && !self.lifecycle.is_empty()
                 && self.lifecycle.cohort_closed(&self.owner);
-            self.owner
-                .set_lifecycle_barrier(self.route_admission_deferred() || will_connect || closed);
-            self.owner
-                .set_will_read_first(will_connect || self.owner.retained_will_read_due());
+            self.owner.set_lifecycle_barrier(
+                self.route_packet_holds_lifecycle() || will_connect || closed,
+            );
+            self.owner.set_will_read_first(
+                (will_connect && self.will_read_goes()) || self.owner.retained_will_read_due(),
+            );
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its
@@ -9414,8 +9516,10 @@ impl Runtime<'_> {
             }
             Input::WillPage { next, .. } => {
                 facts.will_progress = next.is_some();
-                // The retained messages behind it go on if the Will is gone.
-                facts.wakes_business = self.owner.retained_will_first();
+                // The retained messages and the subscription changes behind
+                // it go on if the Will is gone.
+                facts.wakes_business =
+                    self.owner.retained_will_first() || self.route_admission_deferred();
             }
             Input::MaintainReceipts => {
                 facts.may_change_timers = has_timers;
@@ -10225,7 +10329,18 @@ impl Runtime<'_> {
             // answer of the store or a dispatch (ADR 0069).
             other if Self::lifecycle_input(&other) => self.lifecycle_member_refused(other, need)?,
             other if Self::closing_input(&other) => self.closing_inputs.refuse_back(other),
-            other if self.maintenance_input(&other) => self.control_inputs.refuse_back(other),
+            other if self.maintenance_input(&other) => {
+                // The change that gives way to this read waits with it, for
+                // the same release.
+                if matches!(other, Input::DiscoverWills) && self.change_gives_way() {
+                    self.deferred_retries = 0;
+                    self.effects_awaited |= need.resource == Resource::EffectSlots;
+                }
+                self.control_inputs.refuse_back(other);
+            }
+            page @ Input::WillPage { .. } if need.wake == WakeCondition::ResultDelivered => {
+                self.defer_will_page(page);
+            }
             // The acknowledgement waits at the head of its lane, and those
             // behind it wait for it: PUBRECs keep their reception order.
             other @ (Input::ObservedPuback { .. } | Input::ObservedQos2Ack { .. }) => {
@@ -11434,14 +11549,26 @@ impl Runtime<'_> {
         self.owner.will_discovery_startable()
     }
     /// Whether the read of the Will inventory is asked for without the
-    /// discovery's throttle: a CONNECT waits for its Will and a lifecycle
-    /// answer was applied since the last read was asked, or a retained Will
-    /// waited for a retained QoS 0 command that is done, the next ones
-    /// waiting for it. While that command is held, the Will is read again
-    /// at the throttle, not at every pass.
+    /// discovery's throttle, which only separates two passes over the
+    /// Wills: the pass under way goes on, or a CONNECT waits for its Will
+    /// and a lifecycle answer was applied since the last read was asked, or
+    /// a retained Will waited for a retained QoS 0 command that is done, the
+    /// next ones waiting for it. While that command is held, the Will is
+    /// read again at the throttle, not at every pass.
     fn will_read_prompt(&self) -> bool {
-        (self.lifecycle_answered_since_scan && self.will_connect_waits())
+        self.owner.will_pass_goes_on()
+            || (self.lifecycle_answered_since_scan && self.will_connect_waits())
             || self.owner.retained_will_read_due()
+    }
+    /// Whether a read of the Will inventory starts before anything else, if
+    /// one can start: asked for already, or without the throttle. One that
+    /// waits for the throttle holds nothing back.
+    fn will_read_goes(&self) -> bool {
+        self.will_read_prompt()
+            || self
+                .control_inputs
+                .iter()
+                .any(|input| matches!(input, Input::DiscoverWills))
     }
     /// Holds the Wills (`Owner::set_will_gated`): the retained messages that
     /// waited for one are tried again.
@@ -16215,6 +16342,7 @@ pub(crate) mod waiting_frames;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
+use scalar_deadlines::WILL_DISCOVERY_THROTTLE;
 use session_deadlines::{CHECKPOINT_LATE, CHECKPOINT_PERIOD, SessionDeadlines};
 use session_requests::SessionRequests;
 use sessions::Sessions;
