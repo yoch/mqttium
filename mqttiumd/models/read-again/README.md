@@ -5,11 +5,11 @@ needed, those that cannot be sent now lose their content, and are read again
 later. It is a TLA+ model of the core, the store and what goes between them. It
 proves nothing of the Rust code and replaces none of its tests.
 
-The page of a read and the answer of an end come by two roads. With the store
-of `durability = "volatile"` in the thread of the coordinator, an end is
-answered at once, and a page at the next pass over the answers. So a page may
-show a message whose end the core knows already. The core has forgotten this
-message: taken as it is, it is new, and is sent a second time.
+The page of a read and the answer of an end come by two roads. With the store of
+`durability = "volatile"` in the thread of the coordinator, an end is answered
+at once, and a page at the next pass over the answers. So a page may show a
+message whose end the core knows already. The core has forgotten this message:
+taken as it is, it is new, and is sent a second time.
 
 ## What the core knows of a place
 
@@ -30,14 +30,15 @@ is not safe to say that a message ended before the place where the read began.
 
 ## Two rules
 
-- **`whole-revision`.** The read begins with the whole revision of that last
-  message. Its page is void, and read again, for each message that ends while it
-  is under way. A read that goes on after a page begins at an exact place: its
-  page is void unless the revision and the identity both put the end before it.
-- **`leaves-out`.** The read begins after that last message, at the place that
-  the core has for it. While it is under way it keeps the identities of the
-  messages that end, and its page leaves them out. No place is compared, and no
-  page is void.
+- **`whole-revision`,** that of the code. The read begins with the whole
+  revision of that last message. Its page is void, and read again, for each
+  message that ends while it is under way. A read that goes on after a page
+  begins at an exact place: its page is void unless the revision and the
+  identity both put the end before it.
+- **`leaves-out`,** a simpler one. The read begins after that last message, at
+  the place that the core has for it. While it is under way it keeps the
+  identities of the messages that end, and its page leaves them out. No place is
+  compared, and no page is void.
 
 Both hold when the messages are committed in the order of their admission. The
 command of a Will may pass the others. The first rule is then not enough
@@ -49,21 +50,21 @@ command of a Will may pass the others. The first rule is then not enough
 3. 2 ends. Its revision in the core is too low and its identity is lower than
    that of 3, so the page is taken, and 2 is sent again.
 
-This takes a store that lets a Will pass and that answers in any order. No
-store of the broker does both today: the one in the thread of the coordinator
-does each command at once, and the others answer an end and a page in one
-queue.
+**A store that lets a Will pass and that answers in any order breaks the rule of
+the code.** No store of the broker does both: the one in the thread of the
+coordinator does each command at once, and the others answer an end and a page
+in one queue. A store that is added and does both needs the second rule.
 
 ## What would break
 
-- The rule of today (`mut-the-rule-of-today`): the read begins at the place
+- The read begins at the place in memory (`mut-the-place-in-memory`), the one
   that the core has, and an end is compared with it. Messages 1 and 2 are
   claimed, and 3 loses its content. The read begins after 2, whose place is too
   low, so its page shows 1 and 2 again. 1 ends: its place is before that of 2,
   the page is taken, and 1 is sent again.
-- The read begins after the whole revision (`mut-begins-after-the-revision`):
-  of two copies of one SUBSCRIBE, the first is known and the second has lost
-  its content. It is never read.
+- The read begins after the whole revision (`mut-begins-after-the-revision`): of
+  two copies of one SUBSCRIBE, the first is known and the second has lost its
+  content. It is never read.
 - An end of the same revision is spared (`mut-spares-the-same-revision`): 1 and
   2 of the first case share a revision in the core.
 - After a page, the revision alone is compared (`mut-compares-no-identity`):
@@ -84,6 +85,10 @@ queue.
 
 ## Correspondence
 
+The tests of `mut-the-place-in-memory` were seen to fail with the code as it was
+before. The others are marked `pending`: their test is not written, or was not
+seen to fail with the defect.
+
 | Model action | In the code | Replay |
 | - | - | - |
 | `StoredAlone` | a publication stored without a claim, and the copies of a SUBSCRIBE | none |
@@ -91,7 +96,7 @@ queue.
 | `Commits` | the commit and its answer (`Connections::mark_dirty_from`) | none |
 | `Send` | `Owner::plan_delivery_emit` | none |
 | `Ends` | PUBACK, then the store does `FinishDelivery` | none |
-| `EndComes` | the answer of `FinishDelivery` (`Connections::invalidate_reads_for`) | `a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again` and, with the broker, `an_end_that_passes_a_page_keeps_its_message_ended` (`mut-the-rule-of-today`, `mut-spares-the-same-revision`); `a_finish_spares_a_read_only_when_key_and_id_are_before_it` (`mut-compares-no-identity`) |
+| `EndComes` | the answer of `FinishDelivery` (`Connections::invalidate_reads_for`) | `a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again` and, with the broker, `an_end_that_passes_a_page_keeps_its_message_ended` (`mut-the-place-in-memory`, `mut-spares-the-same-revision`); `a_finish_spares_a_read_only_when_key_and_id_are_before_it` (`mut-compares-no-identity`) |
 | `GivesBack` | `Deliveries::evict_session`, `Connections::read_again` | `a_read_of_messages_of_one_revision_leaves_none_out` (`mut-begins-after-the-revision`) |
 | `Asks` | `Owner::plan_page_read`, `Connections::begin_scan` | none |
 | `StoreReads` | the store reads the page of `LoadWork` | none |

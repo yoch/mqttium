@@ -3,11 +3,14 @@
   "module": "MReadAgain.tla",
   "status": "specification",
   "applies_to": "proposed",
-  "summary": "The core gives back the content of messages that it cannot send now, and reads them again while others end. The page of a read and the answer of an end come by two roads, in any order. The place that the core has for a message claimed with its admission is too low, and the copies of one SUBSCRIBE share a revision. Two rules are compared: the read begins with the whole revision of the row before, and its page is void for every message that ends meanwhile; or the read keeps the identities of the messages that end meanwhile, and its page leaves them out. No message is sent twice, none is skipped, and each one ends. With the rule of today a message that has ended is sent again. Not modelled: several clients, another connection, expiry, QoS 2, retained replays in several pages.",
+  "summary": "The core gives back the content of messages that it cannot send now, and reads them again while others end. The page of a read and the answer of an end come by two roads, in any order. The place that the core has for a message claimed with its admission is too low, and the copies of one SUBSCRIBE share a revision. Two rules are compared. That of the code: the read begins with the whole revision of the row before, and its page is void for every message that ends meanwhile. A simpler one: the read keeps the identities of the messages that end meanwhile, and its page leaves them out. No message is sent twice, none is skipped, and each one ends. With a start at the place in memory, a message that has ended is sent again. Not modelled: several clients, another connection, expiry, QoS 2, retained replays in several pages.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/page_behind_an_end.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {
     "EachOneGoes": [
@@ -170,13 +173,19 @@
       }
     },
     {
-      "config": "MReadAgain-mut-the-rule-of-today.cfg",
+      "config": "MReadAgain-mut-the-place-in-memory.cfg",
       "kind": "guard",
       "expect": "violation",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
-      },
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+          "test": "a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/page_behind_an_end.rs",
+          "test": "an_end_that_passes_a_page_keeps_its_message_ended"
+        }
+      ],
       "invariant": "SentOnce"
     },
     {

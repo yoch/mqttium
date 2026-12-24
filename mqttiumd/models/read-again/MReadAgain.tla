@@ -23,12 +23,12 @@ CONSTANTS
     Page,      \* the most messages in a page
     Window,    \* the most messages sent and not acknowledged
     GiveBacks, \* how many times contents are given back
-    Rule,      \* "of-today", "whole-revision" or "leaves-out"
+    Rule,      \* "place-in-memory", "whole-revision" or "leaves-out"
     Mutation   \* "none" or the name of a planted defect
 
 ASSUME /\ Count >= 2 /\ Copies \subseteq 1..Count /\ Wills \subseteq (1..Count) \ Copies
        /\ Page >= 1 /\ Window >= 1 /\ GiveBacks \in Nat
-       /\ Rule \in {"of-today", "whole-revision", "leaves-out"}
+       /\ Rule \in {"place-in-memory", "whole-revision", "leaves-out"}
        /\ Mutation \in {"none", "begins-after-the-revision", "spares-the-same-revision",
                         "compares-no-identity", "leaves-nothing-out",
                         "a-void-page-is-not-asked-again"}
