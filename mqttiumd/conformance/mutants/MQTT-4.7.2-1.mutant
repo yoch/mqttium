@@ -17,13 +17,13 @@ diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/filter_tree.rs b/mqttiumd/c
 index ec3a80cf..5159cf33 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/filter_tree.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/filter_tree.rs
-@@ -93,7 +93,8 @@ impl FilterTree {
+@@ -142,7 +142,8 @@ impl FilterTree {
      {
          // A wildcard in first place does not match the names that begin
          // with `$`.
 -        let wildcards = !levels.first().is_some_and(|level| level.starts_with(b"$"));
 +        // MUTANT MQTT-4.7.2-1: a wildcard filter matches a $ topic.
 +        let wildcards = true;
-         if wildcards && !self.root.multi_wildcard.is_empty() {
-             f(&self.root.multi_wildcard);
+         if wildcards && !self.multi_wildcard.is_empty() {
+             f(&self.multi_wildcard);
          }

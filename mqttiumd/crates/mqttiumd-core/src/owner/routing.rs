@@ -274,7 +274,7 @@ impl RouteIndex {
         Self {
             exact: SegmentedMap::with_limit(max_routes),
             key,
-            wildcard: FilterTree::default(),
+            wildcard: FilterTree::new(key),
             wildcard_count: 0,
             places: Vec::new(),
             access: Access::default(),
@@ -296,12 +296,18 @@ impl RouteIndex {
         self.wildcard_count
     }
 
-    /// Lets `edit` change the routes of `filter`, none if the index does not
-    /// hold it. The index then holds it if it has a route.
-    fn edit<R>(&mut self, filter: &SharedBytes, edit: impl FnOnce(&mut Vec<usize>) -> R) -> R {
+    /// Lets `edit` change the routes of `filter`, among `routes`, none if the
+    /// index does not hold it. The index then holds it if it has a route.
+    fn edit<R>(
+        &mut self,
+        routes: &[Route],
+        filter: &SharedBytes,
+        edit: impl FnOnce(&mut Vec<usize>) -> R,
+    ) -> R {
         let bytes = filter.as_slice();
         if has_wildcard(bytes) {
-            return self.wildcard.edit(bytes, edit);
+            let text = |route: usize| &routes[route].topic;
+            return self.wildcard.edit(filter, text, edit);
         }
         let hash = self.key.hash(bytes);
         let entry = self.exact.get_or_insert_with(hash, || {
@@ -315,13 +321,14 @@ impl RouteIndex {
         result
     }
 
-    /// Adds the route the table just took at its end. Another route of its
+    /// Adds the first of `routes` it does not hold. Another route of its
     /// filter, if there is one.
-    fn push(&mut self, route: &Route) -> Option<usize> {
+    fn push(&mut self, routes: &[Route]) -> Option<usize> {
+        let index = self.places.len();
+        let route = &routes[index];
         self.uncovered += usize::from(!route.fully_covered);
         self.wildcard_count += usize::from(has_wildcard(route.topic.as_slice()));
-        let index = self.places.len();
-        let (place, other) = self.edit(&route.topic, |bucket| {
+        let (place, other) = self.edit(routes, &route.topic, |bucket| {
             let other = bucket.first().copied();
             bucket.push(index);
             (bucket.len() - 1, other)
@@ -337,7 +344,7 @@ impl RouteIndex {
         self.uncovered -= usize::from(!routes[index].fully_covered);
         self.wildcard_count -= usize::from(has_wildcard(filter.as_slice()));
         let place = self.places[index];
-        let moved = self.edit(filter, |bucket| {
+        let moved = self.edit(routes, filter, |bucket| {
             bucket.swap_remove(place);
             // The room of a crowd that left is given back.
             if bucket.len() < bucket.capacity() / 4 {
@@ -351,7 +358,7 @@ impl RouteIndex {
         self.places.swap_remove(index);
         if let Some(&place) = self.places.get(index) {
             let last = &routes[routes.len() - 1].topic;
-            self.edit(last, |bucket| bucket[place] = index);
+            self.edit(routes, last, |bucket| bucket[place] = index);
         }
     }
 
@@ -853,7 +860,7 @@ impl Owner {
         self.routes
             .try_push(route)
             .map_err(|_| CoreFault::StalePlan)?;
-        let other = self.route_index.push(&self.routes.as_slice()[index]);
+        let other = self.route_index.push(self.routes.as_slice());
         let routes = self.routes.as_mut_slice();
         if let Some(other) = other {
             // One text for all the routes of a filter.
@@ -1014,8 +1021,8 @@ mod tests {
     impl RouteIndex {
         /// Indexes the whole table `routes`.
         pub(in crate::owner) fn rebuild(&mut self, routes: &[Route]) {
-            for route in routes {
-                self.push(route);
+            for _ in routes {
+                self.push(routes);
             }
         }
 
@@ -1117,11 +1124,7 @@ mod tests {
             [3, 1, 2],
             [3, 2, 1],
         ];
-        // The exact index holds the filters without a wildcard once more.
-        for (filter, index) in [
-            (&b"site/device/+/state"[..], 0),
-            (b"site/device/1/state", 1),
-        ] {
+        for filter in [&b"site/device/+/state"[..], b"site/device/1/state"] {
             for (order, start) in ORDERS.into_iter().flat_map(|o| [(o, false), (o, true)]) {
                 let of = |session| route(filter, session, Qos::AtLeastOnce, false);
                 let given = [of(1), of(2), of(3)];
@@ -1134,8 +1137,8 @@ mod tests {
                 drop(given);
                 let text = owner.routes.as_slice()[0].topic.clone();
                 for (left, session) in [3, 2, 1].into_iter().zip(order) {
-                    // Each route has a row and a key.
-                    assert_eq!(text.holders(), 1 + 2 * left + index, "{order:?}");
+                    // Each route has a row and a key, and the index one text.
+                    assert_eq!(text.holders(), 1 + 2 * left + 1, "{order:?}");
                     owner.remove_routes_of(SessionId::new(session));
                 }
                 assert_eq!(text.holders(), 1, "{order:?}");
@@ -1241,7 +1244,7 @@ mod tests {
                 index.swap_remove(&routes, 0);
                 routes.swap_remove(0);
             }
-            index.edit(&bytes(filter), |bucket| {
+            index.edit(&routes, &bytes(filter), |bucket| {
                 assert_eq!(bucket.as_slice(), [0]);
                 assert!(bucket.capacity() <= 8);
             });

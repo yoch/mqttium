@@ -174,14 +174,14 @@ fn the_text_of_a_filter_goes_with_its_replay_and_its_route() {
             denied: 0,
         };
         change(&mut owner, packet, Some(5));
-        // The row and the key of its route, and the replay.
-        assert_eq!(filter.holders(), 1 + 2 + 1);
+        // The row and the key of its route, the index, and the replay.
+        assert_eq!(filter.holders(), 1 + 3 + 1);
         if ends_first {
             let asked = asks(&mut owner, Some(5)).expect("a page");
             asked.answered(&mut owner, served(0, true));
             drop(asked);
             assert!(!owner.replaying(TARGET));
-            assert_eq!(filter.holders(), 1 + 2);
+            assert_eq!(filter.holders(), 1 + 3);
         }
         change(&mut owner, unsubscribe(b"a/+"), None);
         assert_eq!(filter.holders(), 1);

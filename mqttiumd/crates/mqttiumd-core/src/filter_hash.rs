@@ -1,4 +1,5 @@
-//! The hash that places the exact topic filters in the route index.
+//! The hash that places the exact topic filters in the route index, and the
+//! names of the levels in the tree of the others.
 //!
 //! Clients choose their filters. Under a fixed hash one of them could pick
 //! filters that all land in one place of the table, and most lookups would
@@ -28,8 +29,16 @@ impl FilterKey {
         Self([secret as u64, (secret >> 64) as u64])
     }
 
+    /// Under this key of the tests, only two hashes are left.
+    #[cfg(test)]
+    pub(crate) const CLASHING: Self = Self([u64::MAX; 2]);
+
     /// The SipHash-1-3 of `bytes` under this key.
     pub(crate) fn hash(self, bytes: &[u8]) -> FilterHash {
+        #[cfg(test)]
+        if self.0 == Self::CLASHING.0 {
+            return FilterHash(bytes.len() as u64 % 2);
+        }
         let [k0, k1] = self.0;
         let mut state = State([
             k0 ^ 0x736f_6d65_7073_6575,
