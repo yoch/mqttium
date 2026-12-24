@@ -2365,8 +2365,9 @@ struct Runtime<'a> {
     /// outstanding.
     #[cfg(test)]
     hold_receipts_collected: bool,
-    /// A test holds the next Will page back from the lanes
-    /// (`held_results`): the read stays outstanding in the owner.
+    /// A test holds the next page with a Will back from the lanes
+    /// (`held_results`): the read stays outstanding in the owner. An empty
+    /// page passes: the first read of a run may come just before the Will.
     #[cfg(test)]
     hold_will_page: bool,
     /// A test holds the answer of this connection's Will barrier back
@@ -8776,7 +8777,9 @@ impl Runtime<'_> {
                     continue;
                 }
                 #[cfg(test)]
-                if self.hold_will_page && matches!(input, Input::WillPage { .. }) {
+                if self.hold_will_page
+                    && matches!(input, Input::WillPage { items, .. } if !items.is_empty())
+                {
                     self.hold_will_page = false;
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
