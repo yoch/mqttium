@@ -23,16 +23,3 @@ index ced239a..204cce6 100644
          // At QoS 0 without RETAIN the store is told nothing of it: it waits
          // for less (`plan_qos0_packet`).
          if let InboundPacket::Publish { qos, retain, .. } = packet
-diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 38ff543..5a21f47 100644
---- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-+++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -903,7 +903,7 @@ impl State {
-         self.deliveries.slot_of(id)
-     }
- 
--    fn active(&self, generation: ConnectionGeneration) -> usize {
-+    pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
-         self.deliveries.active(generation)
-     }
- 
