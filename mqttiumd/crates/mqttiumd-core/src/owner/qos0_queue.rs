@@ -557,6 +557,13 @@ impl Owner {
         Ok(())
     }
 
+    /// Whether a message can leave its queue. It goes out before the next answer
+    /// of the store is handled, which may send a later message of its client.
+    #[must_use]
+    pub fn queued_qos0_ready(&self) -> bool {
+        self.qos0_queues.is_ready()
+    }
+
     /// Whether the next step of the continuation takes a message out of its
     /// queue. It gives back a room that one at QoS 1 or 2 may wait for.
     #[must_use]

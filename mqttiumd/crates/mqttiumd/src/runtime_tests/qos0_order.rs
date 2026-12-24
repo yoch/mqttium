@@ -502,6 +502,37 @@ fn a_message_waits_for_the_room_of_the_one_before_it() {
     PAYLOAD_BYTES.with(|bytes| bytes.set(4 << 20));
 }
 
+/// One client publishes at QoS 1, 0 and 1 on a topic within one commit. The
+/// message at QoS 0 waits for the first one, also for a reader at QoS 1, and
+/// leaves before the answer to the last one is handled.
+#[test]
+fn a_message_that_waits_leaves_between_two_answers_of_one_commit() {
+    both_modes(|mode, runtime, _| {
+        let (publisher, _publishing) = client(runtime, b"publisher", 100);
+        let mut readers = [(&b"zero"[..], 0), (b"one", 1)].map(|(id, qos)| {
+            let (generation, socket) = client(runtime, id, 8);
+            subscribe(runtime, generation, TOPIC, qos);
+            settle(runtime);
+            socket
+        });
+        quiet(runtime);
+        for (header, body) in [(0x32, b'1'), (PLAIN, b'2'), (0x32, b'3')] {
+            publish(runtime, publisher, header, TOPIC, body);
+        }
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        // Both answers are there when the runtime looks for them.
+        std::thread::sleep(Duration::from_millis(100));
+        for (qos, socket) in readers.iter_mut().enumerate() {
+            assert_eq!(
+                payloads(runtime, socket, 3, true),
+                "123",
+                "{mode}, QoS {qos}"
+            );
+        }
+    });
+}
+
 /// A message stored at QoS 1 closes no lane: the first is not acknowledged,
 /// the last waits in the store, behind those one read brings, and a live one
 /// at QoS 0 is sent.

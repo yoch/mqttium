@@ -9378,6 +9378,7 @@ impl Runtime<'_> {
                         && (set_ends
                             || !applied
                             || !facts.fast_batch_step
+                            || self.owner.queued_qos0_ready()
                             || self.single_step_hooks()
                             || self.owner.outbox().free_slots() < 16
                             || (!dispatch_blocked
