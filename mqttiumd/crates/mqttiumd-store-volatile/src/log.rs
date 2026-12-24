@@ -4260,12 +4260,13 @@ fn has_conflicting_frame_footer(
 /// - only zeros past the farthest end that its length allows;
 /// - no footer that proves another frame behind it, or another length.
 ///
-/// Some damage leaves the bytes of a cut write, and is taken for one: a last
-/// frame of which a sector became zeros, and, where the length lies on two
-/// sectors, one bad sector that holds the footers of the last two frames. A
-/// file that ends inside a frame passes too: no cut write leaves one, since
-/// the space is allocated first, but a copy that stopped half-way does. One
-/// that stopped between two frames cannot be seen either.
+/// What the sectors of the body held is not known, so some damage is taken for
+/// a cut write: most of what can reach the last frame, any that leaves its
+/// length and some that changes it where the footer is damaged too. And, where
+/// the length lies on two sectors, one bad sector that holds the footers of the
+/// last two frames. A file that ends inside a frame passes too: no cut write
+/// leaves one, since the space is allocated first, but a copy that stopped
+/// half-way does. One that stopped between two frames cannot be seen either.
 fn is_cut_write(
     file: &mut File,
     key: &FooterKey,
