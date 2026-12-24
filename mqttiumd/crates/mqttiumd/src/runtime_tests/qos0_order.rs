@@ -393,7 +393,10 @@ fn a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe() {
                 settle(runtime);
                 subscribe(runtime, subscriber, TOPIC, granted);
                 committed(runtime, directory, 1);
-                runtime.writer_results().unwrap();
+                // The journal has the commit before the runtime has its answer.
+                while !runtime.inflight.is_empty() {
+                    runtime.writer_results().unwrap();
+                }
                 publish(runtime, publisher, later, TOPIC, b'b');
                 let read = payloads(runtime, &mut subscribed, 2, true);
                 seen.borrow_mut().push((mode.to_string(), read));
