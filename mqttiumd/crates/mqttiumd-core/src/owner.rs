@@ -3681,9 +3681,12 @@ impl Owner {
                 operation,
                 reply,
             } => {
-                let change = self.plan_result(*effect, *operation, reply, draft)?;
-                self.plan_queue_answer(draft)?;
-                Ok(change)
+                let planned = self.plan_result(*effect, *operation, reply, draft);
+                // The message of an ordinary command is in no queue.
+                if draft.qos0_queues.is_some() && planned.is_ok() {
+                    self.plan_queue_answer(draft)?;
+                }
+                planned
             }
             Input::Deadline { token, .. } => self.plan_deadline(*token, draft),
             Input::FrameResult {
@@ -4323,8 +4326,10 @@ impl Owner {
             }
             Err(LeaseRefused::TableFull) => return Err(lacking(Resource::ExchangeSlots, 1)),
         }
-        let no_room = |missing| lacking(Resource::PayloadBytes, missing);
-        self.plan_queue_room(cost.bytes.get(), no_room, draft)?;
+        if !self.qos0_queues.is_empty() {
+            let no_room = |missing| lacking(Resource::PayloadBytes, missing);
+            self.plan_queue_room(cost.bytes.get(), no_room, draft)?;
+        }
         let references = u64::try_from(targets)
             .unwrap_or(u64::MAX)
             .checked_add(u64::from(*retain && !payload.is_empty()))

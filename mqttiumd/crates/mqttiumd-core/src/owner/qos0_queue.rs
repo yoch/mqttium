@@ -33,6 +33,15 @@ pub(super) struct Source {
     topic: SharedBytes,
 }
 
+impl Source {
+    fn new(client_id: &SharedBytes, topic: &SharedBytes) -> Self {
+        Self {
+            client_id: client_id.clone(),
+            topic: topic.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     /// A command, whose answer is not known.
@@ -136,6 +145,11 @@ impl Qos0Queues {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
         self.queues.is_empty()
+    }
+
+    #[cold]
+    fn has(&self, client_id: &SharedBytes, topic: &SharedBytes) -> bool {
+        self.queues.contains_key(&Source::new(client_id, topic))
     }
 
     /// Whether a message can leave.
@@ -355,6 +369,9 @@ impl Owner {
         retain: bool,
     ) -> Vec<DelegatedQos0Target> {
         let mut connected = Vec::new();
+        if selected.iter().all(|target| target.qos != Qos::AtMostOnce) {
+            return connected;
+        }
         selected.retain(|target| {
             if target.qos != Qos::AtMostOnce {
                 return true;
@@ -378,16 +395,13 @@ impl Owner {
     /// Room for the `bytes` of the lease of a message at QoS 1 or 2, before it
     /// is given to the store. What waits at QoS 0 makes it, if it can. What
     /// is `lacking` otherwise comes back with the messages that leave.
-    #[inline]
+    #[cold]
     pub(super) fn plan_queue_room(
         &self,
         bytes: u64,
         lacking: impl FnOnce(u64) -> Stop,
         draft: &mut Draft,
     ) -> Result<(), Stop> {
-        if self.qos0_queues.is_empty() {
-            return Ok(());
-        }
         let room = self.most_room();
         if bytes > room {
             return Err(lacking(bytes - room));
@@ -411,10 +425,7 @@ impl Owner {
         bytes: u64,
         draft: &mut Draft,
     ) {
-        let source = Source {
-            client_id: client_id.clone(),
-            topic: message.topic.clone(),
-        };
+        let source = Source::new(client_id, &message.topic);
         let batch = DelegatedQos0Batch {
             message,
             targets: connected,
@@ -426,28 +437,21 @@ impl Owner {
         ));
     }
 
-    /// The queue that a message at QoS 0 of `client_id` on `topic` waits in,
-    /// if there is one.
+    /// Whether a message at QoS 0 of `client_id` on `topic` waits in a queue.
     #[inline]
-    pub(super) fn queue_of(&self, client_id: &SharedBytes, topic: &SharedBytes) -> Option<Source> {
-        if self.qos0_queues.is_empty() {
-            return None;
-        }
-        let source = Source {
-            client_id: client_id.clone(),
-            topic: topic.clone(),
-        };
-        (self.qos0_queues.queues.contains_key(&source)).then_some(source)
+    pub(super) fn waits_in_queue(&self, client_id: &SharedBytes, topic: &SharedBytes) -> bool {
+        !self.qos0_queues.is_empty() && self.qos0_queues.has(client_id, topic)
     }
 
-    /// The message of `batch`, published at QoS 0, waits in the queue of
-    /// `source`. Without room for it, a continuation tells what is lost.
+    /// The message of `batch`, that `client_id` published at QoS 0, waits in its
+    /// queue. Without room for it, a continuation tells what is lost.
     pub(super) fn plan_queue_wait(
         &self,
-        source: Source,
+        client_id: &SharedBytes,
         batch: DelegatedQos0Batch,
         draft: &mut Draft,
     ) -> Result<Behind, Stop> {
+        let source = Source::new(client_id, &batch.message.topic);
         let bytes = batch.message.bytes(batch.targets.len());
         let entry = Entry::new(batch, State::Live, bytes);
         let free = (self.most_room()).saturating_sub(self.qos0_queues.waiting);
@@ -519,13 +523,21 @@ impl Owner {
         committed: bool,
         draft: &mut Draft,
     ) {
-        if !self.qos0_queues.is_empty() && self.qos0_queues.submitted.contains_key(&operation) {
-            let step = draft.qos0_queues.get_or_insert_default();
-            step.answered = Some(Answered {
+        if !self.qos0_queues.is_empty() {
+            let answered = Answered {
                 will,
                 operation,
                 committed,
-            });
+            };
+            self.note_answer(answered, draft);
+        }
+    }
+
+    #[cold]
+    fn note_answer(&self, answered: Answered, draft: &mut Draft) {
+        if (self.qos0_queues.submitted).contains_key(&answered.operation) {
+            let step = draft.qos0_queues.get_or_insert_default();
+            step.answered = Some(answered);
         }
     }
 

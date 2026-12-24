@@ -2068,8 +2068,13 @@ impl Owner {
             properties: properties.clone(),
         };
         let count = lanes.len();
-        let queue = self.queue_of(&source.client_id, topic);
-        let live = self.plan_live_behind(queue, message, lanes.into_iter(), count, draft)?;
+        let waits = self.waits_in_queue(&source.client_id, topic);
+        let targets = lanes.into_iter();
+        let live = if waits {
+            self.plan_live_behind(&source.client_id, message, targets, draft)?
+        } else {
+            self.plan_live(message, targets, count, draft)?
+        };
         flight.loss_recorded = selected.is_none();
         Ok(changed(Change::RetainedSubmit {
             connection,
@@ -2395,8 +2400,8 @@ impl Owner {
             })?;
             return admit(None);
         }
-        let queue = self.queue_of(&source.client_id, topic);
-        if queue.is_none()
+        let waits = self.waits_in_queue(&source.client_id, topic);
+        if !waits
             && self.inline_claim_enabled
             && !self.delegated_deliveries
             && selected.len() == 1
@@ -2464,7 +2469,11 @@ impl Owner {
             }),
             retain: false,
         });
-        admit(self.plan_live_behind(queue, message, targets, selected.len(), draft)?)
+        admit(if waits {
+            self.plan_live_behind(&source.client_id, message, targets, draft)?
+        } else {
+            self.plan_live(message, targets, selected.len(), draft)?
+        })
     }
 
     /// The receivers of a message `source` publishes at QoS 0 to `topic`;
@@ -2543,23 +2552,22 @@ impl Owner {
         }))
     }
 
-    /// `plan_live`, or the place of `message` in `queue`.
+    /// `message` waits behind an earlier one of `client_id` on its topic, for
+    /// its receivers `targets`, if there are any.
+    #[cold]
     fn plan_live_behind(
         &self,
-        queue: Option<super::qos0_queue::Source>,
+        client_id: &SharedBytes,
         message: LiveMessage,
-        targets: impl Iterator<Item = super::DelegatedQos0Target> + Clone,
-        count: usize,
+        targets: impl Iterator<Item = super::DelegatedQos0Target>,
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
-        let Some(queue) = queue.filter(|_| count > 0) else {
-            return self.plan_live(message, targets, count, draft);
-        };
-        let batch = super::DelegatedQos0Batch {
-            message,
-            targets: targets.collect(),
-        };
-        let waits = self.plan_queue_wait(queue, batch, draft)?;
+        let targets: alloc::vec::Vec<_> = targets.collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        let batch = super::DelegatedQos0Batch { message, targets };
+        let waits = self.plan_queue_wait(client_id, batch, draft)?;
         Ok(Some(Live::Behind(alloc::boxed::Box::new(waits))))
     }
 
