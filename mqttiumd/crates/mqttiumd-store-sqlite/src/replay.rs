@@ -141,6 +141,7 @@ impl Queue {
             qos_code(qos),
             self.order_rev.to_be_bytes().as_slice(),
         ])?;
+        meta.released.settle(conn)?;
         let refs: Vec<u8> = conn
             .prepare_cached("SELECT refs FROM payloads WHERE id=?1")?
             .query_row([payload.as_slice()], |row| reader::copy_blob(row, 0, 8))?;

@@ -60,6 +60,7 @@ mod policy_transition;
 mod pubsub;
 mod reader;
 mod receipts;
+mod released;
 mod replay;
 mod retained;
 mod schema;
@@ -67,6 +68,7 @@ mod security;
 mod sessions;
 mod snapshot;
 mod stored_rows;
+mod target_sessions;
 mod will;
 
 use std::cell::RefCell;
@@ -674,6 +676,9 @@ struct Meta {
     /// `StoreCaches::sessions` and `StoreCaches::routes`.
     sessions_staged: i64,
     routes_staged: i64,
+    /// The references released, whose counts are not written yet. Not a
+    /// column: `write_meta` writes them in the rows of their payloads.
+    released: released::Released,
 }
 
 impl Meta {
@@ -1021,6 +1026,7 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
         expiring_staged: 0,
         sessions_staged: 0,
         routes_staged: 0,
+        released: released::Released::default(),
     })
 }
 
@@ -1096,6 +1102,7 @@ fn write_run(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
 
 /// Writes what every commit may change.
 fn write_meta(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+    meta.released.write(conn)?;
     let accounts = &meta.accounts;
     let changed = conn
         .prepare_cached(
@@ -1397,58 +1404,48 @@ fn established(
     })
 }
 
+/// Reads one session.
+const SESSION: &str = "SELECT revision, state, expiry, opened_by, detached_by, deadline \
+                       FROM sessions WHERE id = ?1";
+
 /// The revision and state of a session, when it exists.
 fn session_row(
     conn: &Connection,
     session: SessionId,
 ) -> Result<Option<(Revision, SessionState)>, Fault> {
-    let row = conn
-        .prepare_cached(
-            "SELECT revision, state, expiry, opened_by, detached_by, deadline \
-             FROM sessions WHERE id = ?1",
-        )?
-        .query_row([session.to_be_bytes().as_slice()], |row| {
-            let binding = reader::optional_blob(row, 3, 32)?;
-            Ok((
-                blob(row, 0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                binding,
-                reader::optional_blob(row, 4, 32)?,
-                reader::optional_blob(row, 5, 8)?,
-            ))
-        })
-        .optional()?;
-    match row {
-        None => Ok(None),
-        Some((revision, state, expiry, binding, detached, deadline)) => {
-            let policy = sessions::decode_expiry(expiry)?;
-            let operation = detached
-                .as_deref()
-                .map(OperationId::from_be_slice)
-                .transpose()
-                .map_err(|_| Corrupt)?;
-            let deadline = deadline.as_deref().map(blob_u64).transpose()?;
-            match operation {
-                None if deadline.is_none() => {}
-                Some(operation)
-                    if binding.is_some()
-                        && (mqttiumd_contract::session::SessionDetachment {
-                            operation,
-                            deadline,
-                        })
-                        .valid_for(policy) => {}
-                _ => return Err(Fault::Corrupt),
-            }
-            if let Some(bytes) = binding {
-                OperationId::from_be_slice(&bytes).map_err(|_| Corrupt)?;
-            }
-            Ok(Some((
-                Revision::new(blob_u64(&revision)?),
-                code_session_state(state)?,
-            )))
-        }
+    let mut statement = conn.prepare_cached(SESSION)?;
+    let mut rows = statement.query([session.to_be_bytes().as_slice()])?;
+    rows.next()?.map(stored_session).transpose()
+}
+
+/// The revision and state in a row that begins with the columns of
+/// [`SESSION`].
+fn stored_session(row: &rusqlite::Row<'_>) -> Result<(Revision, SessionState), Fault> {
+    let revision = blob_u64(reader::borrow_blob(row, 0, 8)?)?;
+    let state = row.get::<_, i64>(1)?;
+    let policy = sessions::decode_expiry(row.get::<_, i64>(2)?)?;
+    let operation = |index| -> Result<Option<OperationId>, Fault> {
+        Ok(reader::borrow_optional_blob(row, index, 32)?
+            .map(OperationId::from_be_slice)
+            .transpose()
+            .map_err(|_| Corrupt)?)
+    };
+    let (binding, detached) = (operation(3)?, operation(4)?);
+    let deadline = reader::borrow_optional_blob(row, 5, 8)?
+        .map(blob_u64)
+        .transpose()?;
+    match detached {
+        None if deadline.is_none() => {}
+        Some(operation)
+            if binding.is_some()
+                && (mqttiumd_contract::session::SessionDetachment {
+                    operation,
+                    deadline,
+                })
+                .valid_for(policy) => {}
+        _ => return Err(Fault::Corrupt),
     }
+    Ok((Revision::new(revision), code_session_state(state)?))
 }
 
 fn active_session(conn: &Connection, session: SessionId, revision: Revision) -> Guard<()> {
@@ -1778,11 +1775,12 @@ fn stage_publication(
     {
         return refused(failed);
     }
+    let mut sessions = target_sessions::TargetSessions::new();
     for index in 0..targets.len() {
         let (target, retain) = targets
             .get(admit.publication, index)
             .ok_or(Abort::Refused(failed))?;
-        active_session_cached(conn, caches, delta, target.session, target.session_revision)?;
+        sessions.check(conn, caches, delta, targets, (index, &target))?;
         if expired {
             continue;
         }
@@ -2027,45 +2025,24 @@ fn release_copies(
     copies: u64,
 ) -> Result<(), Abort<AdminRefused>> {
     let broken = Abort::Refused(AdminRefused::Inconsistent);
-    let (payload, qos, retain, has_expiry, own_bytes) = {
-        let mut statement = conn.prepare_cached(
-            "SELECT payload, qos, retain, expiry_interval IS NOT NULL, \
-             length(topic)+coalesce(length(properties),0) \
-             FROM publications WHERE id = ?1",
-        )?;
-        let mut rows = statement.query([publication])?;
-        let Some(row) = rows.next()? else {
-            return Err(broken);
-        };
-        let payload: [u8; 32] = reader::borrow_blob(row, 0, 32)?
-            .try_into()
-            .map_err(|_| Corrupt)?;
-        let qos: i64 = row.get(1)?;
-        let retain: i64 = row.get(2)?;
-        let has_expiry: bool = row.get(3)?;
-        let own_bytes: i64 = row.get(4)?;
-        (payload, qos, retain, has_expiry, own_bytes)
+    let Some(held) = meta.released.find(conn, publication)? else {
+        return Err(broken);
     };
-    let (refs, length) = {
-        let mut statement =
-            conn.prepare_cached("SELECT refs, length FROM payloads WHERE id = ?1")?;
-        let mut rows = statement.query([payload.as_slice()])?;
-        let Some(row) = rows.next()? else {
-            return Err(broken);
-        };
-        let refs = blob_u64(reader::borrow_blob(row, 0, 8)?)?;
-        let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
-        (refs, length)
+    let Some(refs) = held.refs.checked_sub(copies) else {
+        return Err(broken);
     };
-    let refs = refs
-        .checked_sub(copies)
-        .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
-    release_references(meta, length, References::new(copies), refs == 0)
-        .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
-    if refs == 0 {
+    release_references(meta, held.length, References::new(copies), refs == 0).ok_or(broken)?;
+    let message = held.message;
+    if refs > 0 {
+        meta.released.keep(conn, released::Held { refs, ..held })?;
+        if !message.retain {
+            return Ok(());
+        }
+    } else {
+        meta.released.forget(&held.payload);
         conn.prepare_cached("DELETE FROM payloads WHERE id = ?1")?
-            .execute([payload.as_slice()])?;
-        if qos != qos_code(Qos::ExactlyOnce) && retain == 0 {
+            .execute([held.payload.as_slice()])?;
+        if !message.exactly_once && !message.retain {
             let deleted = conn
                 .prepare_cached(
                     "DELETE FROM publications WHERE id = ?1 \
@@ -2073,14 +2050,8 @@ fn release_copies(
                 )?
                 .execute([publication])?;
             if deleted == 1 {
-                publication_left(meta, has_expiry, own_bytes)?;
+                publication_left(meta, message.expiring, message.own_bytes)?;
             }
-            return Ok(());
-        }
-    } else {
-        conn.prepare_cached("UPDATE payloads SET refs = ?2 WHERE id = ?1")?
-            .execute(params![payload.as_slice(), u64_blob(refs).as_slice()])?;
-        if retain == 0 {
             return Ok(());
         }
     }
@@ -3268,6 +3239,7 @@ impl SqliteStore {
             expiring_staged: 0,
             sessions_staged: 0,
             routes_staged: 0,
+            released: released::Released::default(),
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(schema::TABLES)?;
@@ -5068,6 +5040,12 @@ mod counts_tests;
 
 #[cfg(test)]
 mod retained_cache_tests;
+
+#[cfg(test)]
+mod target_sessions_tests;
+
+#[cfg(test)]
+mod references_tests;
 
 #[cfg(test)]
 mod review_tests {

@@ -25,8 +25,9 @@ workspace = true
 # differential tests and the measurement. A dev-dependency only: the bench
 # depends on this crate.
 mqttiumd-lab = { path = "../mqttiumd-lab" }
-# Writes a foreign schema version into a file, for the refusal test.
-rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
+# Writes a foreign schema version into a file, for the refusal test, and
+# counts the statements that a command runs.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache", "trace"] }
 # The measurement example writes its report as JSON.
 serde_json = "1"
 

@@ -113,6 +113,18 @@ pub(crate) fn borrow_blob<'a>(
     Ok(bytes)
 }
 
+/// As [`borrow_blob`], for a field that may be NULL.
+pub(crate) fn borrow_optional_blob<'a>(
+    row: &'a Row<'_>,
+    index: usize,
+    max: usize,
+) -> Result<Option<&'a [u8]>, Fault> {
+    match row.get_ref(index)? {
+        ValueRef::Null => Ok(None),
+        _ => borrow_blob(row, index, max).map(Some),
+    }
+}
+
 /// A topic name read back: the name of an outgoing PUBLISH, validated once
 /// for its row (`valid_name`), never again per target.
 pub(crate) fn topic_name<'a>(

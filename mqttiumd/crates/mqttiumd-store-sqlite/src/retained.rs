@@ -171,11 +171,8 @@ impl OriginWitness {
             )?;
             let id = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
                 .map_err(|_| Fault::Corrupt)?;
-            let record = OperationRecord {
-                recipe: reader::copy_blob(row, 1, budget.max_field_bytes)?,
-                decision: decision_of(row, 2)?.decode()?,
-            };
-            if let Some(stored) = receipt_bounds(id, &record)? {
+            let decision = decision_of(row, 2)?.decode()?;
+            if let Some(stored) = receipt_bounds(id, bytes, decision)? {
                 witness.record(stored);
             }
         }
@@ -229,14 +226,13 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, Fault> {
 
 pub(super) fn receipt_bounds(
     operation: OperationId,
-    record: &OperationRecord,
+    receipt: &[u8],
+    decision: Decision,
 ) -> Result<Option<IdentityBounds>, Fault> {
     // A replay burns its entire reserved causal range even when the
     // business decision is refused. Its receipt is the witness until the
     // compact publication frontier covers the range before physical deletion.
-    if matches!(record.decision, Decision::Rejected(_))
-        && !matches!(record.recipe.get(6), Some(12 | 14 | 29))
-    {
+    if matches!(decision, Decision::Rejected(_)) && !matches!(receipt.get(6), Some(12 | 14 | 29)) {
         return Ok(None);
     }
     let unread = |error| {
@@ -248,14 +244,14 @@ pub(super) fn receipt_bounds(
             _ => ReadError::InvalidData,
         })
     };
-    let (bounds, valid) = if WideReceipt::begins(&record.recipe) {
-        let receipt = WideReceipt::decode(&record.recipe, STORED_TOPIC_BYTES).map_err(unread)?;
+    let (bounds, valid) = if WideReceipt::begins(receipt) {
+        let wide = WideReceipt::decode(receipt, STORED_TOPIC_BYTES).map_err(unread)?;
         let bounds = IdentityBounds {
-            first: receipt.publication,
-            last: receipt.publication,
-            payload: Some(receipt.payload),
+            first: wide.publication,
+            last: wide.publication,
+            payload: Some(wide.payload),
         };
-        let (publication, source) = match record.decision {
+        let (publication, source) = match decision {
             Decision::Committed(CommitFacts::PublicationAdmitted {
                 publication,
                 exchange,
@@ -269,17 +265,12 @@ pub(super) fn receipt_bounds(
             }
             _ => return Err(Fault::Corrupt),
         };
-        let valid = (receipt.operation, receipt.publication, receipt.source)
-            == (operation, publication, source);
+        let valid =
+            (wide.operation, wide.publication, wide.source) == (operation, publication, source);
         (bounds, valid)
     } else {
-        let recipe = Recipe::decode_up_to(
-            LAST_KIND,
-            &record.recipe,
-            STORED_TARGETS,
-            STORED_TOPIC_BYTES,
-        )
-        .map_err(unread)?;
+        let recipe = Recipe::decode_up_to(LAST_KIND, receipt, STORED_TARGETS, STORED_TOPIC_BYTES)
+            .map_err(unread)?;
         // The recipe of a wide publication is not kept.
         if recipe.operation() != operation || recipe.is_wide() {
             return Err(Fault::Corrupt);
@@ -287,7 +278,7 @@ pub(super) fn receipt_bounds(
         let Some(bounds) = bounds(&recipe)? else {
             return Ok(None);
         };
-        let valid = match record.decision {
+        let valid = match decision {
             Decision::Rejected(_) => bounds.burned_when_refused(),
             Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
                 matches!(&recipe,Recipe::WillPublication(a) if a.will==will && a.publication==publication)
@@ -700,6 +691,7 @@ pub(super) fn release(
     publication: PublicationId,
     client: u64,
 ) -> Guard<()> {
+    meta.released.settle(conn)?;
     let row = conn
         .prepare_cached(
             "SELECT p.payload,y.refs,y.length,length(p.topic)+coalesce(length(p.properties),0) \
@@ -737,6 +729,7 @@ fn release_cached(
     payload: PayloadId,
     length: u64,
 ) -> Guard<()> {
+    meta.released.settle(conn)?;
     let payload_bytes = payload.to_be_bytes();
     let deleted = conn
         .prepare_cached("DELETE FROM payloads WHERE id=?1 AND refs=?2")?
