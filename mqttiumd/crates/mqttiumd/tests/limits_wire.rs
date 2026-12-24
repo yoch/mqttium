@@ -2818,7 +2818,10 @@ mod tls {
         }
 
         pub fn open_as(addr: SocketAddr, config: &Arc<rustls::ClientConfig>) -> Option<Self> {
-            let tcp = TcpStream::connect(addr).ok()?;
+            Self::open_on(TcpStream::connect(addr).ok()?, config)
+        }
+
+        pub fn open_on(tcp: TcpStream, config: &Arc<rustls::ClientConfig>) -> Option<Self> {
             tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let name = ServerName::try_from("127.0.0.1").unwrap();
             let connection = rustls::ClientConnection::new(config.clone(), name).unwrap();
@@ -3034,6 +3037,59 @@ fn the_tls_handshake_limit() {
     control.ping();
     drop(broker);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A TLS client that reads nothing for a second and a half, owed messages
+/// with a lifetime of an hour, gets them all: the message whose first byte
+/// finds the socket full waits, and its lifetime is the one left when that
+/// byte leaves. Segments of 1,448 bytes as on a network, and records of a
+/// half, one and two of them, so that a record fills the socket exactly.
+#[test]
+fn a_message_with_a_lifetime_waits_for_a_slow_tls_client() {
+    const COUNT: usize = 250;
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-limits-pki-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pki = tls::pki(&dir, &["capteur-1".to_owned()]);
+    let args = tls::args(&pki);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let broker = Broker::start(&args);
+    let mut source = tls::TlsClient::open(broker.addr, &pki).unwrap();
+    assert_eq!(source.connect("capteur-1"), 0);
+    for record in [718, 1_436, 2_872] {
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.set_recv_buffer_size(4 << 10).unwrap();
+        socket.set_tcp_mss(1_448).unwrap();
+        socket.connect(&broker.addr.into()).unwrap();
+        let mut slow = tls::TlsClient::open_on(socket.into(), &pki.dashboard).unwrap();
+        assert_eq!(slow.connect("dashboard"), 0);
+        slow.send(&subscribe(1, &[("atelier/#", 1)]));
+        assert_eq!(slow.read().unwrap().0, 0x90);
+        // The record, the PUBLISH and its topic take 57 bytes.
+        let payload = vec![b'x'; record - 57];
+        let topic = "atelier/capteur-1/etat";
+        for id in 1..=COUNT as u16 {
+            source.send(&publish(topic, 1, false, id, Some(3_600), &payload));
+            assert_eq!(source.read().unwrap().0, 0x40);
+        }
+        std::thread::sleep(Duration::from_millis(1_500));
+        let left: Vec<u32> = (0..COUNT)
+            .map_while(|_| slow.read())
+            .map(|(first, body)| {
+                assert_eq!(first, 0x32);
+                // Topic, packet identifier, length and name of the property.
+                let at = 2 + topic.len() + 2 + 2;
+                u32::from_be_bytes(body[at..at + 4].try_into().unwrap())
+            })
+            .collect();
+        assert_eq!(left.len(), COUNT, "records of {record}: {left:?}");
+        assert!(left[COUNT - 1] < 3_600, "records of {record}: {left:?}");
+        slow.disconnect();
+    }
 }
 
 /// The connection limit on the TLS listener (4,096, the production

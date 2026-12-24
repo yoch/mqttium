@@ -276,7 +276,9 @@ fn tls_client(
 }
 
 /// One TLS session to `address`: the CONNACK of an MQTT 5 CONNECT, the
-/// negotiated version and suite, and whether the handshake resumed.
+/// negotiated version and suite, and whether the handshake resumed. The
+/// client reads back a message with a lifetime that it publishes: the
+/// header of its record leaves first, and has the size of the suite's.
 fn tls_connack(
     config: &Arc<rustls::ClientConfig>,
     address: SocketAddr,
@@ -304,6 +306,13 @@ fn tls_connack(
     tls.write_all(&connect_packet(5, client_id, true, None))
         .unwrap();
     let (reason, _) = connack(&mut tls).ok_or("closed before CONNACK")?;
+    let subscribe = b"\x82\x07\0\x01\0\0\x01t\0";
+    let publish = b"\x30\x0b\0\x01t\x05\x02\0\0\x0e\x10hi";
+    tls.write_all(&[&subscribe[..], publish].concat()).unwrap();
+    let mut answers = [0; 6 + 13];
+    tls.read_exact(&mut answers).map_err(|e| e.to_string())?;
+    assert_eq!(&answers[..6], b"\x90\x04\0\x01\0\0");
+    assert_eq!(&answers[6..], publish);
     Ok((reason, version, suite, kind))
 }
 
