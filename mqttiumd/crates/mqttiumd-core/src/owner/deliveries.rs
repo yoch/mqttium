@@ -1311,7 +1311,8 @@ impl Deliveries {
 
     /// What `connection` holds of the messages of `session`. From
     /// `CLIENT_BYTES` on, what follows a message without its content is not
-    /// counted: it leaves after the read of that one. O(rows) then.
+    /// counted: it leaves after the read of that one. O(rows not sent) then, and
+    /// O(rows) if there is such a message.
     pub(super) fn held(&self, session: SessionId, connection: ConnectionGeneration) -> u64 {
         let Some(sd) = self.session(session) else {
             return 0;
@@ -1319,13 +1320,14 @@ impl Deliveries {
         if sd.loaded < CLIENT_BYTES {
             return sd.loaded;
         }
-        let rows = || sd.all.iter().map(|index| &self.rows[index]);
-        let missing = rows()
+        let missing = (sd.waiting_candidates(connection).iter())
+            .map(|index| &self.rows[index])
             .filter(|d| !d.retired && d.wants_content(connection))
             .map(Delivery::cursor)
             .min();
         missing.map_or(sd.loaded, |missing| {
-            rows()
+            (sd.all.iter())
+                .map(|index| &self.rows[index])
                 .filter(|d| d.cursor() < missing)
                 .map(Delivery::loaded_bytes)
                 .sum()

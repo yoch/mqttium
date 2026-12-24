@@ -229,6 +229,35 @@ fn what_waits_at_the_connections_that_hold_the_most_leaves_first() {
     assert_eq!((queue.lost[0].receivers, queue.lost[0].target), (3, None));
 }
 
+/// A client that was given more has nothing left while its lane is closed: it
+/// begins again at 256 KiB when the lane opens.
+#[test]
+fn a_closed_lane_with_nothing_left_begins_again() {
+    const LIMIT: u64 = 1 << 24;
+    let client = ConnectionGeneration::new(1);
+    let mut queue = VolatileQueue::new(512, 16);
+    let wait = |queue: &mut VolatileQueue, order| {
+        let shared = alloc::sync::Arc::new(message(order, 0, 300 << 10).into());
+        queue.push_pending(place(&shared, 1)).unwrap();
+    };
+    wait(&mut queue, 1);
+    queue.promote_front_to_inflight(effect(1)).unwrap();
+    assert!(!queue.open(client, LIMIT));
+    wait(&mut queue, 2);
+    queue.park_front_pending().unwrap();
+    queue.remove_inflight(effect(1), true, LIMIT).unwrap();
+    queue.serve_ready(Some(effect(2)), false).unwrap();
+    assert!(queue.open(client, LIMIT), "it was given more");
+    queue.hold(client);
+    queue.remove_inflight(effect(2), true, LIMIT).unwrap();
+    wait(&mut queue, 3);
+    queue.park_front_pending().unwrap();
+    queue.release(client, LIMIT);
+    queue.serve_ready(Some(effect(3)), false).unwrap();
+    assert!(!queue.open(client, LIMIT));
+    check(&queue);
+}
+
 /// Nothing that waits is lost for a message that would have no room all the
 /// same, and one longer than half of the queue asks for its own length.
 #[test]
