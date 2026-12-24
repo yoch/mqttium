@@ -96,9 +96,10 @@ jobs:
             profile_qos1_exchange_statements \
             profile_retained_statements \
             retained_hot_paths_avoid_full_retained_scans_and_redundant_reads \
+            what_ends_a_publication_does_not_read_the_others \
             dependency_feature_unification_cannot_silently_change_the_rebuilt_binary \
             2>&1 | tee "$RUNNER_TEMP/store-features.log"
-          grep -q '^test result: ok. 3 passed' "$RUNNER_TEMP/store-features.log"
+          grep -q '^test result: ok. 4 passed' "$RUNNER_TEMP/store-features.log"
           grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/store-features.log"
       - name: Validate the contracts and scenario P1-02
         run: >-
