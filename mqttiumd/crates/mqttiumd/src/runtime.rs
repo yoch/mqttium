@@ -10044,9 +10044,10 @@ impl Runtime<'_> {
             }
             Input::Deadline { token, .. } => {
                 facts.may_raise_lifecycle = true;
-                // The packets that wait for a place among the retained commands
-                // may go.
-                facts.returns_credit = self.owner.retained_kept_until(*token);
+                // The packets that wait for a place among the retained
+                // commands, or among the exchanges, may go.
+                facts.returns_credit = self.owner.retained_kept_until(*token)
+                    || self.owner.ended_release_kept_until(*token);
                 facts.may_change_timers = has_timers;
             }
             // Classified on the data plane (`classify_input`): never
