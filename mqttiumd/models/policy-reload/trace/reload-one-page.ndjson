@@ -22,8 +22,5 @@
 {"action":"Drain","actor":"coord","obs":{"covers":true,"due":null,"event":null,"gen":1,"immediate":false,"next":"progress","pending":false},"ord":21,"seq":17}
 {"action":"Head","actor":"coord","obs":{"event":null,"gen":1,"pending":false},"ord":22,"seq":18}
 {"action":"Step","actor":"coord","obs":{"event":null,"gen":1,"pending":false},"ord":23,"seq":19}
-{"action":"Drain","actor":"coord","obs":{"covers":true,"due":null,"event":null,"gen":1,"immediate":false,"next":"signal","pending":false},"ord":24,"seq":20}
-{"action":"Head","actor":"coord","obs":{"event":null,"gen":1,"pending":false},"ord":25,"seq":21}
-{"action":"Step","actor":"coord","obs":{"event":null,"gen":1,"pending":false},"ord":26,"seq":22}
-{"action":"Drain","actor":"coord","obs":{"covers":true,"due":null,"event":null,"gen":1,"immediate":false,"next":"wait","pending":false},"ord":27,"seq":23}
-{"action":"Quiet","actor":"env","obs":{},"ord":28,"seq":1}
+{"action":"Drain","actor":"coord","obs":{"covers":true,"due":null,"event":null,"gen":1,"immediate":false,"next":"wait","pending":false},"ord":24,"seq":20}
+{"action":"Quiet","actor":"env","obs":{},"ord":25,"seq":1}
