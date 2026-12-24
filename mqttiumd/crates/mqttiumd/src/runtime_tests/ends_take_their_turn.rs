@@ -521,6 +521,7 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
             since: Some(Instant::now()),
             input: None,
             in_line: true,
+            taken: 0,
         });
         // The answers to the PINGREQ are written, and no report of it asks for
         // a visit.
@@ -666,6 +667,7 @@ fn the_limit_of_an_end_does_not_count_during_the_closing_flush() {
                 since: Some(now),
                 input: None,
                 in_line: true,
+                taken: 0,
             });
         });
         assert!(owed(runtime).is_some());

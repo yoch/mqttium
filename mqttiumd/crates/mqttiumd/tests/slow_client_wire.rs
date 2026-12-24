@@ -9,7 +9,7 @@ mod journal;
 
 use socket2::{Domain, Socket, Type};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,11 +41,12 @@ impl Broker {
     /// The messages loaded from the store have 8 MiB, the live ones at QoS 0
     /// as much, or 4 MiB in each of two delivery shards.
     fn start(run: (&str, &str)) -> Self {
-        Self::start_with(run, "24M")
+        Self::start_with(run, "24M", 5)
     }
 
-    /// One whose messages on their way out have `room`.
-    fn start_with((storage, shards): (&str, &str), room: &str) -> Self {
+    /// One whose messages on their way out have `room`, and which waits
+    /// `credit` seconds for what holds a publication back.
+    fn start_with((storage, shards): (&str, &str), room: &str, credit: u8) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-slow-client-{}-{}",
             std::process::id(),
@@ -53,7 +54,8 @@ impl Broker {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let conf = dir.join("mosquitto.conf");
-        let settings = format!("mqttiumd_transit_messages_limit {room}\n");
+        let settings =
+            format!("mqttiumd_transit_messages_limit {room}\nmqttiumd_credit_timeout {credit}\n");
         std::fs::write(&conf, settings).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
         if let Ok(more) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
@@ -344,7 +346,7 @@ fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
 fn a_broker_with_nothing_else_to_do_gives_the_room_back() {
     for run in RUNS {
         // 1 MiB for the messages loaded from the store.
-        let broker = Broker::start_with(run, if run.1 == "0" { "3M" } else { "6M" });
+        let broker = Broker::start_with(run, if run.1 == "0" { "3M" } else { "6M" }, 5);
         let mut silent = Client::narrow(&broker, "silent");
         silent.subscribe("slow");
         let mut reader = Client::connect(&broker, "reader");
@@ -408,34 +410,57 @@ fn number_of(payload: &[u8]) -> u32 {
 #[test]
 fn a_ninth_message_waits_for_the_answers_behind_a_long_one() {
     for run in RUNS {
-        let broker = Broker::start(run);
-        let mut slow = Client::narrow(&broker, "slow");
-        slow.subscribe("long");
-        let mut publisher = Client::connect(&broker, "publisher");
-        publisher.publish(1, "long", &vec![b's'; LONG]);
-        // The long message is on its way.
-        let mut left = 1 + 3 + 2 + "long".len() + 2 + LONG;
-        let mut part = vec![0; 16 << 10];
-        slow.0.read_exact(&mut part[..1]).unwrap();
-        left -= 1;
-        for id in 1u16..=9 {
-            if id == 9 {
-                // The answers of the others are ready, and cannot leave.
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            slow.send(0x32, &[&text("in")[..], &id.to_be_bytes(), b"m"].concat());
+        nine_behind_a_long_one(run, false);
+    }
+}
+
+/// The same, and the client ends its side after the ninth. It goes on reading,
+/// so the ninth is taken, though that lasts longer than the limit of an end
+/// that waits, one second here.
+#[test]
+fn a_ninth_message_is_taken_when_its_client_ends_and_goes_on_reading() {
+    for run in RUNS {
+        nine_behind_a_long_one(run, true);
+    }
+}
+
+fn nine_behind_a_long_one(run: (&str, &str), ends: bool) {
+    let broker = Broker::start_with(run, "24M", if ends { 1 } else { 5 });
+    let mut slow = Client::narrow(&broker, "slow");
+    slow.subscribe("long");
+    let mut reader = Client::connect(&broker, "reader");
+    reader.subscribe_at("in", 0);
+    let mut publisher = Client::connect(&broker, "publisher");
+    publisher.publish(1, "long", &vec![b's'; LONG]);
+    // The long message is on its way.
+    let mut left = 1 + 3 + 2 + "long".len() + 2 + LONG;
+    let mut part = vec![0; 16 << 10];
+    slow.0.read_exact(&mut part[..1]).unwrap();
+    left -= 1;
+    for id in 1u16..=9 {
+        if id == 9 {
+            // The answers of the others are ready, and cannot leave.
+            std::thread::sleep(Duration::from_millis(500));
         }
-        while left > 0 {
-            let length = left.min(part.len());
-            slow.0
-                .read_exact(&mut part[..length])
-                .unwrap_or_else(|error| panic!("{run:?}: {left} bytes left: {error}"));
-            left -= length;
-            std::thread::sleep(Duration::from_millis(62));
-        }
-        for id in 1u16..=9 {
-            assert_eq!(slow.expect(0x40), id.to_be_bytes(), "{run:?}");
-        }
+        slow.send(0x32, &[&text("in")[..], &id.to_be_bytes(), b"m"].concat());
+    }
+    if ends {
+        slow.0.shutdown(Shutdown::Write).unwrap();
+    }
+    while left > 0 {
+        let length = left.min(part.len());
+        slow.0
+            .read_exact(&mut part[..length])
+            .unwrap_or_else(|error| panic!("{run:?}: {left} bytes left: {error}"));
+        left -= length;
+        std::thread::sleep(Duration::from_millis(62));
+    }
+    // The last answer may not be written to a client that has ended its side.
+    for id in 1u16..=if ends { 8 } else { 9 } {
+        assert_eq!(slow.expect(0x40), id.to_be_bytes(), "{run:?}");
+    }
+    for _ in 0..9 {
+        assert!(reader.expect(0x30).ends_with(b"m"), "{run:?}");
     }
 }
 
