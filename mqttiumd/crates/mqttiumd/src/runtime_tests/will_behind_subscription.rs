@@ -170,6 +170,43 @@ fn one_subscription_alone_goes_before_a_will_that_is_read() {
     });
 }
 
+/// The change of a client is with the store as the page of a Will comes, and
+/// another client subscribes: its change goes behind the Will, not with the
+/// first one.
+#[test]
+fn no_change_joins_a_group_that_a_page_waits_for() {
+    let gate = Arc::new(TurnGate::default());
+    let writer = TestWriter::DurableGated(Arc::clone(&gate));
+    with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
+        let clients = [b"one", b"two"].map(|id| qos0_order::client(runtime, id, 8));
+        lost_sensor(runtime);
+        runtime.hold_will_page = true;
+        until(runtime, |r| {
+            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+        });
+        gate.close();
+        runtime.packet(clients[0].0, 0x82, subscribe(1)).unwrap();
+        until(runtime, |r| !r.inflight.is_empty());
+        let page = runtime.held_results.pop().unwrap();
+        runtime.inputs.push_back(page);
+        until(runtime, |r| r.will_page_waits());
+        runtime.packet(clients[1].0, 0x82, subscribe(1)).unwrap();
+        until(runtime, |r| r.inputs.is_empty());
+        assert_eq!(left(runtime), 1, "it joined the first");
+        gate.grant();
+        until(runtime, |r| {
+            r.owner.will_status().admission_pending && left(r) == 0
+        });
+        let (will, _) = runtime.owner.will_dispatch().expect("the Will");
+        assert!(
+            (runtime.inflight.values()).any(|id| drawn_before(*id) > drawn_before(will)),
+            "both changes went before the Will"
+        );
+        gate.free();
+        until(runtime, |r| left(r) == 0 && r.inflight.is_empty());
+    });
+}
+
 /// The SUBSCRIBE packets that wait.
 fn left(runtime: &Runtime<'_>) -> usize {
     (runtime.inputs.all().chain(&runtime.deferred_inputs))
