@@ -3203,6 +3203,7 @@ impl Runtime<'_> {
                     self.close_decided(connection.generation, "shard_attached_twice")?;
                     continue;
                 }
+                self.owner.shard_attached(connection);
                 shards.attach_session(
                     connection.session,
                     reader,

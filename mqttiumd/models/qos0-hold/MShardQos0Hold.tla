@@ -16,6 +16,11 @@
 (* - `attach`, which says whether such a command is open, and not whether  *)
 (*   there is a row: the shard keeps that by session;                      *)
 (* - each live message, with the connection it is for; `detach`.           *)
+(* For the choice between the lane and the store, the session is connected *)
+(* from the step that sends `attach`: a message with RETAIN accepted while *)
+(* its connection is open and the shard does not know it yet is stored, as *)
+(* while the session is absent. It is connected until the shard has let the*)
+(* connection go.                                                          *)
 (*                                                                         *)
 (* The shard ends the hold, from what it has read and sent. The rows are   *)
 (* read in the order of their commits, and nobody tells the shard the      *)
@@ -67,6 +72,7 @@ Mutations == {
     "close-needs-a-connection",
     "detach-forgets-the-hold",
     "attach-says-nothing",
+    "live-before-the-attach",
     "refusal-is-not-told",
     "recovery-tells-no-shard",
     "read-in-flight-counts",
@@ -174,10 +180,13 @@ Revision == MaxOf({rev[i] : i \in Items})
 \* A command that may store a row for the session has not its last answer.
 RowOpen(ans) == \E i \in Items : kind[i] \in Stored /\ store[i] # "none" /\ i \notin ans
 
+\* Whether a message goes to the lane of the session, and not to the store.
+ByTheLane == IF Mutation = "live-before-the-attach" THEN conn # 0 ELSE attached \/ closing
+
 \* A message published at QoS 0 while the session is connected. While a SUBSCRIBE
 \* waits for its answer, none is taken; one with RETAIN waits for the one before.
 ReceiveLive ==
-    /\ next <= N /\ conn # 0
+    /\ next <= N /\ ByTheLane
     /\ Waiting("copy") = {} \/ Mutation = "live-beside-its-subscribe"
     /\ next' = next + 1
     /\ kind' = [kind EXCEPT ![next] = "live"]
@@ -190,8 +199,8 @@ ReceiveLive ==
 \* One with RETAIN while it is absent, or a SUBSCRIBE of a connected session.
 ReceiveCommand ==
     /\ next <= N /\ Waiting("copy") = {}
-    /\ \/ AllowRow /\ conn = 0 /\ Waiting("row") = {} /\ kind' = [kind EXCEPT ![next] = "row"]
-       \/ AllowWill /\ conn = 0 /\ Waiting("row") = {} /\ kind' = [kind EXCEPT ![next] = "will"]
+    /\ \/ AllowRow /\ ~ByTheLane /\ Waiting("row") = {} /\ kind' = [kind EXCEPT ![next] = "row"]
+       \/ AllowWill /\ ~ByTheLane /\ Waiting("row") = {} /\ kind' = [kind EXCEPT ![next] = "will"]
        \/ /\ attached /\ ~owed
           /\ Cardinality({i \in Items : kind[i] \in {"copy", "page"}}) < Subscribes
           /\ kind' = [kind EXCEPT ![next] = "copy"]
@@ -252,7 +261,7 @@ Answer ==
     \E i \in Items \ answered :
         /\ store[i] \notin {"none", "open"}
         /\ answered' = answered \cup {i}
-        /\ LET awaits == conn # 0 /\ RowOpen(answered')
+        /\ LET awaits == ByTheLane /\ RowOpen(answered')
                row == kind[i] # "copy"
                close == IF store[i] = "refused"
                         THEN (IF row /\ Mutation # "refusal-is-not-told"
@@ -280,7 +289,8 @@ Suback ==
 -----------------------------------------------------------------------------
 \* The connections, and the process
 
-\* The session is connected: from now on it gets the messages by the lane.
+\* The session is open on a connection. It gets the messages by the lane once the
+\* shard is told.
 Connect ==
     /\ conn = 0 /\ Waiting("copy") = {}
     /\ conn' = given + 1 /\ given' = given + 1 /\ attached' = FALSE
@@ -519,6 +529,14 @@ HeldByAHold == held => hold.on /\ here # 0
 Told(i) == i \in answered /\ \A x \in 1..Len(queue) : queue[x].type = "hold" => queue[x].row # i
 BoundIsAfterTheRows ==
     hold.upTo # 0 => \A i \in Items : Told(i) /\ store[i] = "stored" => rev[i] <= hold.upTo
+
+\* No live message goes before the attach of its connection, which the shard would
+\* not know: it is lost only with a connection that ends.
+AttachGoesFirst ==
+    \A x \in 1..Len(queue) : queue[x].type = "live" =>
+        /\ queue[x].for = conn => attached \/ closing
+        /\ \A y \in (x + 1)..Len(queue) :
+               queue[y].type = "attach" => queue[y].for # queue[x].for
 
 -----------------------------------------------------------------------------
 \* Reach witnesses

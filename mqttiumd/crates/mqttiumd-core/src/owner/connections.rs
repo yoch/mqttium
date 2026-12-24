@@ -135,6 +135,9 @@ pub(super) struct Connection {
     /// Whether the lease of the session is published
     /// (`Owner::shard_lease_published`).
     pub(super) leased: bool,
+    /// Whether the owner that sends to this connection knows it: this one, or
+    /// the delivery shard that was told of it (`Owner::shard_attached`).
+    pub(super) attached: bool,
 }
 
 /// Encapsulated table of online outgoing connections and all derived indices.
@@ -257,6 +260,12 @@ impl Connections {
                 // What the reads of then passed is still to be read.
                 self.leave_rest(generation);
             }
+        }
+    }
+
+    pub(super) fn attach(&mut self, generation: ConnectionGeneration) {
+        if let Some(index) = self.index_of(generation) {
+            self.rows.as_mut_slice()[index].attached = true;
         }
     }
 

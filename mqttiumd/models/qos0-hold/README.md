@@ -106,6 +106,12 @@ queue goes from the first to the second, and keeps its order.
 - **`Attach`** says whether a command is open (`mut-attach-says-nothing`), and
   not whether there is a row, which the shard knows. After a restart, recovery
   tells it (`mut-recovery-tells-no-shard`).
+- **No live message goes before the `Attach`** (`AttachGoesFirst`). The session
+  is open on its connection before the CONNACK is queued and the shard told. A
+  message with RETAIN accepted in between is stored, as while the session is
+  absent, and the attach says that it may come. Sent live, it would reach a
+  shard that does not know the connection, which drops it, and the store would
+  have no copy (`mut-live-before-the-attach`).
 - **The shard ends the hold**, once the reads have passed the row and none is
   left to send. The coordinator knows what it has told, not what was sent
   (`mut-coordinator-ends-the-hold`).
@@ -181,6 +187,7 @@ The queue only adds delays to what it does.
 | `mut-close-needs-a-connection` | The shard ignores a hold while the session has no connection | `InOrder` violated |
 | `mut-detach-forgets-the-hold` | The hold ends with the connection | `InOrder` violated |
 | `mut-attach-says-nothing` | The attach does not say that a command is open | `InOrder` violated |
+| `mut-live-before-the-attach` | A message is live as soon as the session is open | `AttachGoesFirst` violated |
 | `mut-recovery-tells-no-shard` | Recovery does not tell that there is a row | `InOrder` violated |
 | `mut-read-in-flight-counts` | A read begun before the row was told passes it | `InOrder` violated |
 | `mut-raise-keeps-the-read` | A row does not undo what the reads have passed | `InOrder` violated |
@@ -241,11 +248,11 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `ExpireInLane` | A message of the lane expires. | `message_expiry_volatile_qos0_drops_expired_work_without_durable_identity_or_mqtt_credit` |
 | `Cut` | The connection ends and its lane with it; the rows not consumed stay stored, and the key stays. | `a_connection_that_ends_drops_what_waits_in_its_closed_lane` |
 | `Restart` | The process ends; recovery gives the rows and the key of the session. | `a_qos0_message_does_not_pass_the_one_stored_before_a_restart` |
-| `Attach` | The session comes back; its reads start again from the first row, and the question of the open commands is asked (`Runtime::attach_ready_shards` with shards). | `a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command` |
+| `Attach` | The session comes back; its reads start again from the first row, and the question of the open commands is asked (`Runtime::attach_ready_shards` with shards, `Owner::shard_attached`). | `a_live_qos0_message_waits_for_the_last_answer_of_an_earlier_command`, `a_message_beside_a_return_is_stored_or_sent_and_never_both` |
 | `ReceiveCommand` | `MShardQos0Hold`: a message with RETAIN for an absent session, or a SUBSCRIBE, given to the store. | `a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe` |
 | `Answer` | `MShardQos0Hold`: the coordinator applies the answer of a command, and tells the shard (`ShardPool::send_to`). | `a_qos0_message_waits_for_the_second_issue_of_a_fenced_one` |
 | `Suback` | `MShardQos0Hold`: the SUBACK is queued, and the shard is asked to read (`ShardPool::notify_dirty`). | `a_qos0_message_does_not_pass_the_retained_one_of_a_waiting_suback` |
-| `Connect` | `MShardQos0Hold`: the session is connected for the coordinator (`Owner::settled_connection`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
+| `Connect` | `MShardQos0Hold`: the session is open on a connection that its shard does not know yet (`Owner::settled_connection` has none). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `Disconnect` | `MShardQos0Hold`: the transport of the connection has ended, and the shard is told (`ShardPool::detach_session`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `Closed` | `MShardQos0Hold`: the shard has let the connection go, and only then is the session absent (`Runtime::finish_close`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `Take` | `MShardQos0Hold`: the shard takes the next message of the queue (`DeliveryShardWorker::handle_coord_message`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
