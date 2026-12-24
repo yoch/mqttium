@@ -1014,11 +1014,25 @@ fn small_limits_of_subscriptions() {
         assert_eq!(one.subscribe(1, &[("a", 1), ("b", 1)]), vec![1, 1]);
         assert_eq!(one.subscribe(2, &[("c", 1)]), vec![QUOTA_EXCEEDED]);
         assert_eq!(one.subscribe(3, &[("b", 0)]), vec![0]);
+        // One packet is worth as many filters as a client may have, those that
+        // repeat another too: the last one is refused, so "a" keeps QoS 1. Each
+        // filter has its code (MQTT-3.8.4-6), which may say that the
+        // subscription failed (MQTT-3.8.4-7).
+        let repeated = one.subscribe(5, &[("b", 0), ("a", 1), ("a", 0)]);
+        assert_eq!(repeated, vec![0, 1, QUOTA_EXCEEDED]);
         let (mut two, _) = Client::session(addr, "two", true, 0);
         assert_eq!(two.subscribe(1, &[("a", 1)]), vec![1]);
         assert_eq!(two.subscribe(2, &[("b", 1)]), vec![QUOTA_EXCEEDED]);
         assert_eq!(one.unsubscribe(4, &["b"]), vec![0]);
         assert_eq!(two.subscribe(3, &[("b", 1)]), vec![1]);
+        // MQTT 3.1.1 has one code for it (MQTT-3.8.4-5).
+        assert_eq!(two.unsubscribe(4, &["a", "b"]), vec![0, 0]);
+        let mut old = Client::open(addr, "old");
+        old.send(&packet(0x10, b"\0\x04MQTT\x04\x02\0\0\0\x03old"));
+        assert_eq!(old.expect(0x20), [0, 0]);
+        old.send(&packet(0x82, b"\0\x01\0\x01a\x01\0\x01a\0\0\x01a\x02"));
+        assert_eq!(old.expect(0x90), [0, 1, 1, 0, 0x80]);
+        old.disconnect();
         one.disconnect();
         two.disconnect();
     });

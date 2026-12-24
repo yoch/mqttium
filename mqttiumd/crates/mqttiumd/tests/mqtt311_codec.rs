@@ -8,6 +8,7 @@ const BOUNDS: Bounds = Bounds {
     max_packet: 65536,
     max_client_id: 1024,
     max_topic: 1024,
+    max_filters: 16_384,
     max_payload: 32768,
 };
 
