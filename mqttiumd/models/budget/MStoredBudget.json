@@ -285,6 +285,7 @@
         "AckedSurvivesCrash",
         "NoRefusedAccepted",
         "RefusedOpenWritesNothing",
+        "SameSizeOpens",
         "NeverCorrupt",
         "CalculatedDrainsDown"
       ],
@@ -293,7 +294,6 @@
         "ReplaceRetainedSmaller": "tested in repaired-budget-ops",
         "ArmWill": "tested in repaired-budget-ops",
         "FireWill": "tested in repaired-budget-ops",
-        "FinishOneRef": "tested in repaired-budget-ops and repaired-open-calculated",
         "AdmitClientQueueMsg": "tested in repaired-will-bytes and repaired-will-refs",
         "CutClient": "tested in repaired-will-bytes and repaired-will-refs",
         "FireClientWill": "tested in repaired-will-bytes and repaired-will-refs",
@@ -631,6 +631,22 @@
         {
           "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
           "test": "a_log_over_a_limit_is_refused_by_its_name"
+        }
+      ]
+    },
+    {
+      "config": "MStoredBudget-mut-compares-what-counts-more.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "SameSizeOpens",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/log_conformance.rs",
+          "test": "a_log_that_counted_less_opens_under_the_same_limit"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "test": "a_file_that_counted_less_opens_under_the_same_limit"
         }
       ]
     },
