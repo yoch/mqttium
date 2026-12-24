@@ -423,7 +423,7 @@ fn with_runtime_at(
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
     owner.set_retained_in_flight(
-        retained_in_flight(Limits::BOUNDED.in_flight),
+        retained_in_flight(Limits::BOUNDED.in_flight, boot.storage_mode),
         PAYLOAD_BYTES.with(std::cell::Cell::get),
     );
     if shards != 0 {
@@ -12074,7 +12074,10 @@ fn direct_runtime<'a>(
     .unwrap();
     owner.watch_bindings();
     owner.set_open_resolution_delay(open_resolution_delay());
-    owner.set_retained_in_flight(retained_in_flight(limits.in_flight), 4 << 20);
+    owner.set_retained_in_flight(
+        retained_in_flight(limits.in_flight, boot.storage_mode),
+        4 << 20,
+    );
     owner.enable_inline_claims();
     let mut runtime = Runtime {
         progress: 0,

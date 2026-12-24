@@ -725,6 +725,16 @@ const GROUP: usize = if QUEUE < mqttiumd_store_sqlite::MAX_GROUP {
 } else {
     mqttiumd_store_sqlite::MAX_GROUP
 };
+
+/// The commands that one commit of this store takes at most.
+pub(crate) fn commit_group(mode: StorageMode) -> usize {
+    match mode {
+        StorageMode::Durable => GROUP,
+        StorageMode::Log | StorageMode::Volatile { .. } => {
+            QUEUE.min(mqttiumd_store_volatile::LOG_MAX_GROUP)
+        }
+    }
+}
 pub const MAX_CLIENT: usize = mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES;
 pub const MAX_TOPIC: usize = mqttiumd_contract::topic::MAX_TOPIC_BYTES;
 pub const MAX_PAYLOAD: usize = 1_048_576;
@@ -1991,13 +2001,8 @@ impl WriterStart {
         // command at a time: no group is formed while they exist.
         let group = if hooks.directory.is_some() || group_of_one_for_test() {
             1
-        } else if matches!(
-            storage_mode,
-            StorageMode::Log | StorageMode::Volatile { .. }
-        ) {
-            QUEUE.min(mqttiumd_store_volatile::LOG_MAX_GROUP)
         } else {
-            GROUP
+            commit_group(storage_mode)
         };
         Some(WriterLoop {
             store,
