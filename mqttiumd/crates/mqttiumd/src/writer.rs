@@ -2421,9 +2421,7 @@ impl WriterLoop {
                 };
                 match next_req {
                     Ok(ControlRequest::Lifecycle(effect, permit))
-                        if idx == 0
-                            && group > 1
-                            && matches!(effect.effect(), Effect::Persist { .. }) =>
+                        if idx == 0 && group > 1 && joins_a_group(effect.effect()) =>
                     {
                         let mut lc_batch: Vec<(EffectId, mqttiumd_contract::command::Command)> =
                             Vec::new();
@@ -2449,7 +2447,7 @@ impl WriterLoop {
                                     will_questions.push(question);
                                 }
                                 Ok(ControlRequest::Lifecycle(more, permit))
-                                    if matches!(more.effect(), Effect::Persist { .. }) =>
+                                    if joins_a_group(more.effect()) =>
                                 {
                                     if let (eid, Effect::Persist { command }) = more.into_parts() {
                                         lc_batch.push((eid, command));
@@ -2658,7 +2656,14 @@ impl WriterLoop {
             let mut other: Option<NonGroupItem> = None;
             let mut coord_closed = false;
             let lane_count = lanes.len();
-            if lane_count == 1 {
+            if lanes[0].pending.is_empty()
+                && let Some(Request::Effect(effect)) =
+                    rx_buf.pop_front_if(|request| is_wide_request(request))
+            {
+                // Found behind others in the last pass, whose answers have
+                // left since.
+                other = Some((0, Ok(effect.into_parts())));
+            } else if lane_count == 1 {
                 if rx_buf.len() < group {
                     let want = group - rx_buf.len();
                     let (_, disconnected) = lanes[0].rx.drain_into_deque(rx_buf, want);
@@ -2678,9 +2683,17 @@ impl WriterLoop {
                         }
                         continue;
                     };
+                    if is_wide_request(&request)
+                        && !(members.is_empty() && deferred_reads.is_empty())
+                    {
+                        rx_buf.push_front(request);
+                        break;
+                    }
                     match request {
                         Request::Effect(effect) => match effect.into_parts() {
-                            (effect, Effect::Persist { command }) if group > 1 => {
+                            (effect, Effect::Persist { command })
+                                if group > 1 && !command.recipe.get().is_wide() =>
+                            {
                                 members.push(Member {
                                     owner_idx: 0,
                                     effect,
@@ -2784,8 +2797,17 @@ impl WriterLoop {
                     && other.is_none()
                 {
                     match lanes[0].rx.try_recv() {
+                        Ok(request)
+                            if is_wide_request(&request)
+                                && !(members.is_empty() && deferred_reads.is_empty()) =>
+                        {
+                            rx_buf.push_front(request);
+                            break;
+                        }
                         Ok(Request::Effect(effect)) => match effect.into_parts() {
-                            (effect, Effect::Persist { command }) if group > 1 => {
+                            (effect, Effect::Persist { command })
+                                if group > 1 && !command.recipe.get().is_wide() =>
+                            {
                                 members.push(Member {
                                     owner_idx: 0,
                                     effect,
@@ -2913,6 +2935,19 @@ impl WriterLoop {
         }
         WriterTurn::Again
     }
+}
+
+/// Whether `effect` is committed with those around it. A command that names
+/// its receivers in the packed form is long: it is committed alone, once the
+/// answers to what came before it have left.
+fn joins_a_group(effect: &Effect) -> bool {
+    matches!(effect, Effect::Persist { command } if !command.recipe.get().is_wide())
+}
+
+/// Whether `request` is a command that [`joins_a_group`] keeps alone.
+fn is_wide_request(request: &Request) -> bool {
+    matches!(request, Request::Effect(effect)
+        if matches!(effect.effect(), Effect::Persist { command } if command.recipe.get().is_wide()))
 }
 
 /// Single-threaded synchronous store engine for `--storage-mode volatile`
