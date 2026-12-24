@@ -37,6 +37,8 @@ mod half_close_tests;
 mod loom_tests;
 pub(crate) mod reactor;
 mod tls;
+#[cfg(test)]
+mod turn_tests;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
 pub(crate) use arriving::Arriving;
@@ -139,11 +141,15 @@ pub(crate) struct OutputProgress {
 pub(crate) const READ_BUFFER: usize = 32_768;
 /// Packets or frames one turn may move before other tasks are served.
 pub(crate) const BURST: usize = 64;
-/// Bytes one output turn writes before it ends: 64 frames of 64 KiB cost
-/// one turn 18 ms on the reference x86 host, which every other task of the
-/// thread waited for. The turn reports progress and the reactor runs the
-/// task again while its pass has time.
-const TURN_WRITE_BYTES: usize = 256 * 1024;
+/// Bytes one turn writes before it ends, and bytes it reads: 64 frames of
+/// 64 KiB cost one turn 18 ms on the reference x86 host, which every other
+/// task of the thread waited for. The turn reports progress and the reactor
+/// runs the task again while its pass has time.
+///
+/// One limit for both directions: tasks take their turns one after the other.
+/// If a turn read eight times what a turn writes, a client that reads as fast
+/// as another sends would get one byte in eight.
+const TURN_BYTES: usize = 256 * 1024;
 /// Maximum bytes and frames opportunistically coalesced into one write/TLS record.
 const COALESCE_BYTES: usize = 16_384;
 const MAX_COALESCE_FRAMES: usize = 32;
@@ -5373,6 +5379,12 @@ fn is_shard_ack(item: &Incoming) -> bool {
 trait Source {
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str>;
 
+    /// Whether it gave its last zero for the end of the turn, not for want of
+    /// bytes: the client of a packet in progress is not silent (`starved`).
+    fn turn_ends(&self) -> bool {
+        false
+    }
+
     /// Pulls bytes of a packet body that has `filled` of its `total` bytes.
     /// `body.len()` is `filled`, or more when room was zeroed for a read
     /// straight into the body, which is then used first. This default always
@@ -5439,6 +5451,10 @@ struct ScratchSource<'a> {
     /// A read of this turn hit `Interrupted` or a one-shot `TimedOut`: read
     /// debt remains owed and the task must retry on the next reactor turn.
     retry: bool,
+    /// The bytes read in this turn, which reads no more from `TURN_BYTES` on.
+    /// The read stays owed and the turn reports progress: the reactor runs the
+    /// task again, though the socket has no new event to give.
+    taken: usize,
 }
 
 impl ScratchSource<'_> {
@@ -5467,20 +5483,27 @@ impl ScratchSource<'_> {
     }
 
     /// One read into the scratch buffer, or into `direct` for a large body,
-    /// unless an earlier read of this turn was short or needs a retry.
+    /// unless an earlier read of this turn was short or needs a retry, or the
+    /// turn has read its bytes. The last read passes `TURN_BYTES` by less than
+    /// the scratch buffer.
     #[inline]
     fn read(&mut self, partial: bool, direct: Option<&mut [u8]>) -> Result<usize, &'static str> {
-        if self.short || self.retry || !self.may_read {
+        if self.short || self.retry || !self.may_read || self.taken >= TURN_BYTES {
             return Ok(0);
         }
         let into = match direct {
-            Some(into) => into,
+            Some(into) => {
+                let most = (TURN_BYTES - self.taken).max(self.scratch.len());
+                let most = most.min(into.len());
+                &mut into[..most]
+            }
             None => &mut *self.scratch,
         };
         let asked = into.len();
         match read_some(self.core, into, partial)? {
             ReadSome::Bytes(count) => {
                 self.short = count < asked;
+                self.taken += count;
                 Ok(count)
             }
             ReadSome::Drained => {
@@ -5607,6 +5630,10 @@ impl Source for ScratchSource<'_> {
             .copy_from_slice(&self.scratch[self.scratch_start..self.scratch_start + count]);
         self.scratch_start += count;
         Ok(count)
+    }
+
+    fn turn_ends(&self) -> bool {
+        self.taken >= TURN_BYTES && !self.short
     }
 
     /// Bytes already in the leftover or the scratch buffer are appended to
@@ -5956,7 +5983,7 @@ impl Parser {
             let next = &mut state.prefix[plen..plen + 1];
             let partial = plen > 0 || state.wait.is_some();
             if source.pull(next, partial)? == 0 {
-                if plen > 0 {
+                if plen > 0 && !source.turn_ends() {
                     return starved(&mut state.wait, self.consumed, self.time);
                 }
                 return Ok(None);
@@ -5985,6 +6012,9 @@ impl Parser {
                     && crate::mutant::lose_split_byte()
                 {
                     state.offset += 1;
+                }
+                if source.turn_ends() {
+                    return Ok(None);
                 }
                 return starved(&mut state.wait, self.consumed, self.time);
             }
@@ -6438,7 +6468,7 @@ impl Task {
         let mut written = 0usize;
         scratch.reports_batch.clear();
         for _ in 0..BURST {
-            if written >= TURN_WRITE_BYTES {
+            if written >= TURN_BYTES {
                 break;
             }
             if self.active.is_none() {
@@ -6877,6 +6907,7 @@ impl Task {
             may_read: self.read_owed,
             drained: false,
             retry: false,
+            taken: 0,
         };
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
