@@ -35,7 +35,8 @@ is not safe to say that a message ended before the place where the read began.
   message that ends while it is under way. A read that goes on after a page
   begins at an exact place: its page is void unless the revision and the
   identity both put the end before it.
-- **`leaves-out`,** a simpler one. The read begins after that last message, at
+- **`leaves-out`,** a simpler one, which the code does not have: its
+  configurations are comparisons. The read begins after that last message, at
   the place that the core has for it. While it is under way it keeps the
   identities of the messages that end, and its page leaves them out. No place is
   compared, and no page is void.
@@ -71,7 +72,7 @@ in one queue. A store that is added and does both needs the second rule.
   that of a claimed message is too low.
 - A void page is not asked for again (`mut-a-void-page-is-not-asked-again`).
 - The second rule keeps the identities, and its page does not use them
-  (`mut-leaves-nothing-out`).
+  (`comparison-the-page-leaves-nothing-out`).
 
 ## Properties
 
@@ -85,9 +86,8 @@ in one queue. A store that is added and does both needs the second rule.
 
 ## Correspondence
 
-The tests of `mut-the-place-in-memory` were seen to fail with the code as it was
-before. The others are marked `pending`: their test is not written, or was not
-seen to fail with the defect.
+Each test was seen to fail with the defect of the mutant that it stands for.
+Those of `mut-the-place-in-memory` failed with the code as it was before.
 
 | Model action | In the code | Replay |
 | - | - | - |
@@ -100,7 +100,7 @@ seen to fail with the defect.
 | `GivesBack` | `Deliveries::evict_session`, `Connections::read_again` | `a_read_of_messages_of_one_revision_leaves_none_out` (`mut-begins-after-the-revision`) |
 | `Asks` | `Owner::plan_page_read`, `Connections::begin_scan` | none |
 | `StoreReads` | the store reads the page of `LoadWork` | none |
-| `PageComes` | `Owner::plan_work_page`, `Connections::complete_page` | `a_void_page_is_asked_for_again` (`mut-a-void-page-is-not-asked-again`); `a_page_leaves_out_what_ended_during_its_read` (`mut-leaves-nothing-out`) |
+| `PageComes` | `Owner::plan_work_page`, `Connections::complete_page` | `a_client_that_never_pauses_gets_what_is_read_for_it` (`mut-a-void-page-is-not-asked-again`) |
 | `Done` | nothing is left to do | none |
 
 ## What is not here
