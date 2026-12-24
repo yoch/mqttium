@@ -901,6 +901,7 @@ fn a_full_store_refuses_few_pages() {
     while let Some(asked) = asks(&mut owner, Some(5)) {
         let outcome = if asked.page().limit > 1 {
             refusals += 1;
+            assert!(refusals <= 4, "a refused page is asked for again");
             refused(FULL)
         } else {
             copies += 1;
