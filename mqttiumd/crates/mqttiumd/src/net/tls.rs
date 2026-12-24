@@ -262,6 +262,7 @@ impl io::Read for Ciphertext<'_> {
         let result = (&self.core.stream).read(into);
         let count = result?;
         self.short = count != 0 && count < asked;
+        self.core.note_received(count);
         self.records.follow(&into[..count]);
         Ok(count)
     }
@@ -1478,7 +1479,7 @@ impl Task {
                 .map_err(|_| "tls_control_encode")?;
             settled = !self.state.wants_write();
         }
-        let input_open = (self.core).note_input(&self.machine.parser, self.stalled.as_deref());
+        let input_open = self.core.note_input(self.stalled.as_deref());
         Ok(Turn {
             progress,
             deadline: self.deadline(input_open),
@@ -2800,6 +2801,34 @@ pub(super) mod tests {
         });
         assert_eq!(buffers.into_inner(), [TLS_READ]);
         pings(&connection, PINGS, "packets of the record were stranded");
+        connection.close();
+        let _ = ended(&pool, &connection, Instant::now(), 0);
+    }
+
+    /// The bytes of a record count as they come, once each, before it is whole:
+    /// a client that sends a long one slowly is not silent.
+    #[test]
+    fn the_bytes_of_a_record_count_before_it_is_whole() {
+        const PINGS: usize = RECORD_BODY / 2;
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let received = || connection.output_progress().received;
+        let record = sealed(&mut client, &[0xc0, 0].repeat(PINGS));
+        assert_eq!(record.len(), RECORD_BODY + RECORD_OVERHEAD, "one record");
+        let mut sent = received();
+        assert!(sent > 0, "its handshake");
+        let (last, begun) = record.split_last().unwrap();
+        for part in begun.chunks(5_000) {
+            client.sock.write_all(part).unwrap();
+            sent += part.len() as u64;
+            within("the bytes of a record begun do not count", || {
+                received() == sent
+            });
+        }
+        client.sock.write_all(&[*last]).unwrap();
+        pings(&connection, PINGS, "packets of the record were stranded");
+        assert_eq!(received(), sent + 1);
         connection.close();
         let _ = ended(&pool, &connection, Instant::now(), 0);
     }
@@ -4304,7 +4333,6 @@ pub(super) mod tests {
             taken.borrow().len() == total
         });
         within("the transport never went on", || changes() == 2);
-        assert_eq!(connection.output_progress().received, 2 * total as u64);
     }
 
     /// The lane towards the core is full: the peer's end waits in the task

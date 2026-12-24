@@ -1721,11 +1721,19 @@ impl ConnCore {
         }
     }
 
-    /// At the end of a turn: tells the core what `parser` has read, and when
-    /// the input stops or goes on. Returns whether the next turn reads the
-    /// socket, as `StalledState::input_open` says.
-    fn note_input(&self, parser: &Parser, stalled: Option<&StalledState>) -> bool {
-        (self.received).store(parser.consumed as u64, Ordering::Relaxed);
+    /// The socket gave `count` more bytes of the peer. They count as they
+    /// come, on TLS too: a client that sends a long record slowly is not
+    /// silent.
+    #[inline]
+    fn note_received(&self, count: usize) {
+        let before = self.received.load(Ordering::Relaxed);
+        (self.received).store(before.wrapping_add(count as u64), Ordering::Relaxed);
+    }
+
+    /// At the end of a turn: tells the core when the input stops or goes on.
+    /// Returns whether the next turn reads the socket, as
+    /// `StalledState::input_open` says.
+    fn note_input(&self, stalled: Option<&StalledState>) -> bool {
         let open = stalled.is_none_or(StalledState::input_open);
         let changes = self.input_changes.load(Ordering::Relaxed);
         if open != changes.is_multiple_of(2) {
@@ -5569,6 +5577,7 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome
     match result {
         Ok(0) => Err(if partial { "truncated_packet" } else { "eof" }),
         Ok(count) => {
+            core.note_received(count);
             reactor::note_bytes(count);
             Ok(ReadSome::Bytes(count))
         }
@@ -7047,7 +7056,7 @@ impl Driven for Task {
             && self.stalled.is_none()
             && self.parser.is_idle()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
-        let input_open = self.core.note_input(&self.parser, self.stalled.as_deref()) && !input_held;
+        let input_open = self.core.note_input(self.stalled.as_deref()) && !input_held;
         Ok(Turn {
             progress,
             deadline: self.deadline(input_open),
