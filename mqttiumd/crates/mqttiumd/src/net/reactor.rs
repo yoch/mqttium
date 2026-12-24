@@ -317,6 +317,14 @@ impl Link {
         self.dirty.load(Ordering::SeqCst) == 0 && runs & 0b11 == 0b01
     }
 
+    /// Whether no run of the task is asked for, queued or in progress; unlike
+    /// one that rests, it may wait for a deadline.
+    #[cfg(test)]
+    pub(crate) fn sleeps(&self) -> bool {
+        let runs = self.runs.load(Ordering::SeqCst);
+        self.dirty.load(Ordering::SeqCst) == 0 && runs & 0b10 == 0
+    }
+
     /// The reactor queued a run of the task, or is about to: set before it
     /// clears `dirty`, so that `rests` never sees a gap.
     #[cfg(test)]
