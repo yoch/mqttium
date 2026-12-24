@@ -1,0 +1,257 @@
+{
+  "acceptance": 2,
+  "module": "MReadAgain.tla",
+  "status": "specification",
+  "applies_to": "proposed",
+  "summary": "The core gives back the content of messages that it cannot send now, and reads them again while others end. The page of a read and the answer of an end come by two roads, in any order. The place that the core has for a message claimed with its admission is too low, and the copies of one SUBSCRIBE share a revision. Two rules are compared: the read begins with the whole revision of the row before, and its page is void for every message that ends meanwhile; or the read keeps the identities of the messages that end meanwhile, and its page leaves them out. No message is sent twice, none is skipped, and each one ends. With the rule of today a message that has ended is sent again. Not modelled: several clients, another connection, expiry, QoS 2, retained replays in several pages.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {
+    "EachOneGoes": [
+      "MReadAgain-reach-an-end-before-the-page.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MReadAgain-repaired-the-whole-revision.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-whole-revision-five.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-whole-revision-copies.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-whole-revision-page-of-one.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-whole-revision-goes-on.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "property": "EachOneGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-page-leaves-out.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-page-leaves-out-five.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-page-leaves-out-copies.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-page-leaves-out-page-of-one.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-page-leaves-out-goes-on.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh",
+        "InOrder"
+      ],
+      "property": "EachOneGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-repaired-the-page-leaves-out-beside-a-will.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SentOnce",
+        "NothingIsSkipped",
+        "NeverTooHigh"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MReadAgain-comparison-the-whole-revision-beside-a-will.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "SentOnce",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      }
+    },
+    {
+      "config": "MReadAgain-mut-the-rule-of-today.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      },
+      "invariant": "SentOnce"
+    },
+    {
+      "config": "MReadAgain-mut-begins-after-the-revision.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      },
+      "invariant": "NothingIsSkipped"
+    },
+    {
+      "config": "MReadAgain-mut-spares-the-same-revision.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      },
+      "invariant": "SentOnce"
+    },
+    {
+      "config": "MReadAgain-mut-compares-no-identity.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      },
+      "invariant": "SentOnce"
+    },
+    {
+      "config": "MReadAgain-mut-a-void-page-is-not-asked-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      },
+      "invariant": "NothingIsSkipped"
+    },
+    {
+      "config": "MReadAgain-mut-leaves-nothing-out.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, or was not seen to fail with this defect."
+      },
+      "invariant": "SentOnce"
+    },
+    {
+      "config": "MReadAgain-reach-an-end-before-the-page.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndBeforeThePageWitness"
+    },
+    {
+      "config": "MReadAgain-reach-a-shared-revision.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSharedRevisionWitness"
+    },
+    {
+      "config": "MReadAgain-reach-a-place-too-low.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPlaceTooLowWitness"
+    },
+    {
+      "config": "MReadAgain-reach-a-will-that-passed.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillThatPassedWitness"
+    }
+  ]
+}
