@@ -1693,7 +1693,8 @@ struct PendingWillConnect {
     answered: bool,
     reported_pending: bool,
     /// When it asks the store, not before, whether its client still has a
-    /// Will. None once it asked, until that Will goes (`will_went`).
+    /// Will. None once it asked, until that Will goes or has its last answer
+    /// (`will_went`).
     retry_at: Option<Instant>,
 }
 struct PendingSession {
@@ -9956,9 +9957,6 @@ impl Runtime<'_> {
                         }
                         CommitFacts::WillPublished { .. } => {
                             facts.will_progress = true;
-                            if let Some(client) = self.owner.will_client_of(*operation).cloned() {
-                                self.will_went(Some(&client));
-                            }
                         }
                         CommitFacts::SessionLifecycle(_) => {
                             facts.lifecycle_answered = true;
@@ -10153,13 +10151,17 @@ impl Runtime<'_> {
     /// The rest of an applied step of an input outside the data plane
     /// before its dispatch (out of line): whether its lifecycle answer
     /// settled the operation, read before a nested step replaces it; the
-    /// session request an open binds; the open that awaited the settings of
+    /// CONNECTs of the client whose Will it answered; the session request an
+    /// open binds; the open that awaited the settings of
     /// its connection; the maintenance, collection and finish its answer
     /// reports.
     #[inline(never)]
     fn applied_other_then(&mut self, facts: &mut StepFacts) -> Result<(), Failure> {
         if let Some(operation) = facts.lifecycle_result {
             facts.lifecycle_settled = !self.owner.lifecycle_operation_is_live(operation);
+        }
+        if let Some(client) = self.owner.take_freed_client() {
+            self.will_went(Some(&client));
         }
         if let Some(connection) = facts.opening {
             self.bind_session_request(connection, facts.previous_lifecycle);
@@ -10391,6 +10393,7 @@ impl Runtime<'_> {
                 mqttiumd_core::owner::WillDeferredReason::Fanout => "fanout_capacity",
                 mqttiumd_core::owner::WillDeferredReason::ReceiptCapacity => "receipt_capacity",
                 mqttiumd_core::owner::WillDeferredReason::StoreRefusal => "store_refusal",
+                mqttiumd_core::owner::WillDeferredReason::Topic => "topic",
             };
             self.events
                 .emit(
@@ -10516,18 +10519,11 @@ impl Runtime<'_> {
 
     /// A step that moved the wills on asks for the next page (cold). With
     /// no room in the control lane the read stays owed, and
-    /// `discover_work_at` asks for it. It is asked for even while the
-    /// owner would not start it (`will_discovery_startable`): the request
-    /// is stepped in the next round, after the page or the answer in hand
-    /// that holds it back.
+    /// `discover_work_at` asks for it.
     #[cold]
     #[inline(never)]
     fn continue_will_discovery(&mut self) -> Result<(), Failure> {
-        if !self.owner.will_status().admission_pending
-            && self.owner.will_discovery_owed()
-            && self.control_room() != 0
-            && !self.will_read_asked()
-        {
+        if self.will_discovery_startable() && self.control_room() != 0 && !self.will_read_asked() {
             self.queue(Input::DiscoverWills)?;
         }
         Ok(())
@@ -13332,8 +13328,9 @@ impl Runtime<'_> {
             && self.takeover_blocked_by(client, connection).is_none())
         .then_some(retry_at)
     }
-    /// The Will of `client` may have gone, or Wills of clients not known
-    /// here if none: the CONNECTs that wait for it ask the store again. Asked
+    /// The Will of `client` may have gone, or has its last answer, a refusal
+    /// too; or Wills of clients not known here may have gone, if none. The
+    /// CONNECTs that wait for it ask the store again. Asked
     /// from time to time instead, as many clients as there are Wills would
     /// give it more questions than Wills.
     fn will_went(&mut self, client: Option<&SharedBytes>) {

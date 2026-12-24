@@ -36,7 +36,7 @@
 //! oldest one gives way, in the queue that holds the most of them. A command
 //! counts so from its answer on, whatever its QoS, and does not give way before:
 //! until then a message at QoS 1 or 2 counts by the lease of its exchange, and a
-//! Will does not. There is one Will at most before its answer.
+//! Will does not. There are `MAX_UNANSWERED` Wills at most before their answers.
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BinaryHeap, VecDeque};
 use alloc::vec::Vec;
@@ -169,8 +169,8 @@ impl Qos0Queues {
     pub(super) fn new(max_exchanges: usize) -> Self {
         Self {
             queues: BTreeMap::new(),
-            // One for each exchange, and the Will.
-            submitted: SegmentedMap::with_limit(max_exchanges + 1),
+            // One for each exchange, and the Wills.
+            submitted: SegmentedMap::with_limit(max_exchanges + will::MAX_UNANSWERED),
             open: OpenRetained::new(),
             ready: VecDeque::new(),
             taken: 0,

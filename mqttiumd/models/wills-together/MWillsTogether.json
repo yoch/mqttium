@@ -2,15 +2,18 @@
   "acceptance": 2,
   "module": "MWillsTogether.tla",
   "status": "specification",
-  "applies_to": "proposed",
-  "summary": "The order in which receivers and the store see several Wills that are with the store at once, and the retained QoS 0 messages that share their commits: each Will is a command of its own, given once its commit is known, and whatever comes behind a retained Will of its topic waits for its answer. With commits that fail or whose answers are lost, Wills refused alone, one whose outcome is never known, pages cut in two, and a client that comes back while its Will is due.",
+  "applies_to": "head",
+  "summary": "The order in which receivers and the store see several Wills that are with the store at once, and the retained QoS 0 messages that share their commits: each Will is a command of its own, given once its commit is known, and what is retained on a topic reaches them in the order of the commands: behind a Will without a last answer it waits in memory, and nothing waits before its command. With commits that fail or whose answers are lost, Wills refused alone, one whose outcome is never known, pages cut in two, a client that comes back while its Will is due, and one whose user loses its access meanwhile.",
   "issues": [
     648
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/will.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_unknown_outcome.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -27,13 +30,15 @@
         "NoWillComesTwice",
         "ReaderEndsOnTheValue",
         "OwnWillFirst",
-        "OnlyItsTopicHoldsAMessage"
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy"
       ],
       "property": "EveryWillComes",
       "disabled_actions": {
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
-        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
       }
     },
     {
@@ -48,13 +53,15 @@
         "NoWillComesTwice",
         "ReaderEndsOnTheValue",
         "OwnWillFirst",
-        "OnlyItsTopicHoldsAMessage"
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy"
       ],
       "property": "EveryWillComes",
       "disabled_actions": {
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
-        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
       }
     },
     {
@@ -69,34 +76,15 @@
         "NoWillComesTwice",
         "ReaderEndsOnTheValue",
         "OwnWillFirst",
-        "OnlyItsTopicHoldsAMessage"
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy"
       ],
       "property": "EveryWillComes",
       "disabled_actions": {
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
-        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
-      }
-    },
-    {
-      "config": "MWillsTogether-repaired-another-topic.cfg",
-      "kind": "repaired",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "OneCommandEach",
-        "WithinTheTable",
-        "NoWillIsLost",
-        "NoWillComesTwice",
-        "ReaderEndsOnTheValue",
-        "OwnWillFirst",
-        "OnlyItsTopicHoldsAMessage"
-      ],
-      "property": "EveryWillComes",
-      "disabled_actions": {
-        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
-        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
-        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
       }
     },
     {
@@ -111,12 +99,14 @@
         "NoWillComesTwice",
         "ReaderEndsOnTheValue",
         "OwnWillFirst",
-        "OnlyItsTopicHoldsAMessage"
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy"
       ],
       "property": "TheClientGetsIn",
       "disabled_actions": {
         "Again": "no message; tested in repaired-messages",
-        "MessageComes": "no message; tested in repaired-messages"
+        "MessageComes": "no message; tested in repaired-messages",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
       }
     },
     {
@@ -131,7 +121,30 @@
         "NoWillComesTwice",
         "ReaderEndsOnTheValue",
         "OwnWillFirst",
-        "OnlyItsTopicHoldsAMessage"
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy"
+      ],
+      "property": "TheClientGetsIn",
+      "disabled_actions": {
+        "Again": "no message; tested in repaired-messages",
+        "MessageComes": "no message; tested in repaired-messages",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-its-user-loses-its-access.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy"
       ],
       "property": "TheClientGetsIn",
       "disabled_actions": {
@@ -151,13 +164,15 @@
         "NoWillComesTwice",
         "ReaderEndsOnTheValue",
         "OwnWillFirst",
-        "OnlyItsTopicHoldsAMessage"
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy"
       ],
       "property": "TheOthersCome",
       "disabled_actions": {
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
-        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
       }
     },
     {
@@ -172,7 +187,8 @@
         "NoWillComesTwice",
         "ReaderEndsOnTheValue",
         "OwnWillFirst",
-        "OnlyItsTopicHoldsAMessage"
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy"
       ],
       "property": "EveryWillComes",
       "disabled_actions": {
@@ -180,7 +196,8 @@
         "MessageComes": "no message; tested in repaired-messages",
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
-        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
       }
     },
     {
@@ -188,30 +205,24 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoWillComesTwice",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+          "test": "a_will_that_is_not_stored_is_given_once"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-forgets-the-unknown.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoWillIsLost",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
-    },
-    {
-      "config": "MWillsTogether-mut-two-on-one-topic.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "ReaderEndsOnTheValue",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+          "test": "a_will_of_unknown_outcome_is_not_lost"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-message-passes-will.cfg",
@@ -220,20 +231,8 @@
       "invariant": "ReaderEndsOnTheValue",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
-          "test": "a_retained_message_waits_for_a_retained_will_of_its_topic_only"
-        }
-      ]
-    },
-    {
-      "config": "MWillsTogether-mut-waits-for-any-will.cfg",
-      "kind": "guard",
-      "expect": "violation",
-      "invariant": "OnlyItsTopicHoldsAMessage",
-      "replayed_by": [
-        {
-          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
-          "test": "a_retained_message_waits_for_a_retained_will_of_its_topic_only"
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_retained_message_does_not_pass_the_will_before_it"
         }
       ]
     },
@@ -242,10 +241,24 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "OwnWillFirst",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_unknown_outcome.rs",
+          "test": "a_connect_waits_for_the_answer_of_its_will"
+        }
+      ]
+    },
+    {
+      "config": "MWillsTogether-mut-refusal-wakes-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_unknown_outcome.rs",
+          "test": "a_connect_goes_on_once_its_will_is_refused"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-another-lane.cfg",
@@ -264,10 +277,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "OneCommandEach",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+          "test": "a_will_whose_row_is_still_there_has_one_command"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-mut-old-message-comes-back.cfg",
@@ -295,26 +310,17 @@
       ]
     },
     {
-      "config": "MWillsTogether-mut-forgets-who-waits.cfg",
-      "kind": "guard",
-      "expect": "liveness",
-      "property": "EveryWillComes",
-      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
-    },
-    {
       "config": "MWillsTogether-mut-unknown-holds-all.cfg",
       "kind": "guard",
       "expect": "liveness",
       "property": "TheOthersCome",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+          "test": "the_others_go_beside_a_will_of_unknown_outcome"
+        }
+      ]
     },
     {
       "config": "MWillsTogether-reach-two-wills-in-a-commit.cfg",

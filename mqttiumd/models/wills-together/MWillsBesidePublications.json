@@ -2,13 +2,15 @@
   "acceptance": 2,
   "module": "MWillsBesidePublications.tla",
   "status": "specification",
-  "applies_to": "proposed",
-  "summary": "Pages of Wills and publications in one lane of the writer, neither of which ever pauses: the next read is asked for after the answers of the last page and stands in the line behind the publications that wait, so one page at most goes before each of them. With a narrow lane, and a publication that waits aside for a Will of unknown outcome, and one that holds the line for want of an exchange that a client keeps: the read goes past it.",
+  "applies_to": "head",
+  "summary": "Pages of Wills and publications in one lane of the writer, neither of which ever pauses: the next read is asked for after the answers of the last page and stands in the line behind the publications that wait, so one page at most goes before each of them. With a narrow lane, and a publication that holds the line for want of an exchange that a client keeps: the read goes past it.",
   "issues": [
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_unknown_outcome.rs"
   ],
   "mutant_actions": {},
   "witnesses": {
@@ -28,8 +30,6 @@
       ],
       "property": "EveryPublicationGoes",
       "disabled_actions": {
-        "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
-        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome",
         "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
         "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
         "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
@@ -37,40 +37,6 @@
     },
     {
       "config": "MWillsBesidePublications-repaired-every-page.cfg",
-      "kind": "repaired",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "APublicationWaitsForOnePage",
-        "APageWaitsForABoundedPart"
-      ],
-      "property": "ThePagesGoOn",
-      "disabled_actions": {
-        "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
-        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome",
-        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
-        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
-        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
-      }
-    },
-    {
-      "config": "MWillsBesidePublications-repaired-an-unknown-outcome.cfg",
-      "kind": "repaired",
-      "expect": "pass",
-      "invariants": [
-        "TypeOK",
-        "APublicationWaitsForOnePage",
-        "APageWaitsForABoundedPart"
-      ],
-      "property": "EveryPublicationGoes",
-      "disabled_actions": {
-        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
-        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
-        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
-      }
-    },
-    {
-      "config": "MWillsBesidePublications-repaired-an-unknown-outcome-page.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -96,8 +62,6 @@
       ],
       "property": "EveryPublicationGoes",
       "disabled_actions": {
-        "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
-        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome",
         "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
         "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
         "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
@@ -111,21 +75,19 @@
         "TypeOK",
         "APageWaitsForABoundedPart"
       ],
-      "property": "ThePagesGoOn",
-      "disabled_actions": {
-        "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
-        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome"
-      }
+      "property": "ThePagesGoOn"
     },
     {
       "config": "MWillsBesidePublications-mut-reads-before-the-answers.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "APublicationWaitsForOnePage",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+          "test": "the_next_page_waits_for_the_first_answers_only"
+        }
+      ]
     },
     {
       "config": "MWillsBesidePublications-mut-the-read-goes-first.cfg",
@@ -166,17 +128,6 @@
       ]
     },
     {
-      "config": "MWillsBesidePublications-mut-waits-in-the-line.cfg",
-      "kind": "guard",
-      "expect": "liveness",
-      "property": "EveryPublicationGoes",
-      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
-    },
-    {
       "config": "MWillsBesidePublications-mut-waits-for-the-client.cfg",
       "kind": "guard",
       "expect": "liveness",
@@ -212,12 +163,6 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoReadBeforeOthersWitness"
-    },
-    {
-      "config": "MWillsBesidePublications-reach-line-beside-the-one-aside.cfg",
-      "kind": "reach",
-      "expect": "violation",
-      "invariant": "NoLineBesideTheOneAsideWitness"
     },
     {
       "config": "MWillsBesidePublications-reach-commit-of-both.cfg",

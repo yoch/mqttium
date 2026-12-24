@@ -2180,10 +2180,11 @@ live RAP bitmap. Older canonical encodings are unchanged. The retained reference
 live obligations, intent consumption and receipt have one commit boundary.
 Same-ClientID CONNECT waits on the durable Will barrier, so that nothing the
 client publishes once back comes before its Will. Messages that fill the store
-do not make it wait, the Will having its place; two causes may, until its
+do not make it wait, the Will having its place; three causes may, until its
 deadline: a retained inventory with no room for a retained Will (another topic,
-or more bytes than the value it replaces), and a Will for more receivers than
-`mqttiumd_max_receivers`. The event `will_connect_deferred`
+or more bytes than the value it replaces), a Will for more receivers than
+`mqttiumd_max_receivers`, and a Will whose answer was lost, for the ten seconds
+until its receipt is asked for. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
 Existing and unrelated connections keep progressing. SQLite schemas 16 and
 17 reject older formats before modification. The [decision](decisions/0037-retained-will.md)

@@ -8,13 +8,10 @@
 (* answer of the store. The read of the Wills stands in that line as a     *)
 (* publication does. The page that it brings goes at the head.             *)
 (*                                                                         *)
-(* A publication on the topic of a retained Will waits for the answer of   *)
-(* that Will. If its outcome is unknown, that may last: the publication    *)
-(* waits aside, and not in the line.                                       *)
-(*                                                                         *)
-(* A publication may also lack an exchange that a client keeps as long as  *)
-(* it likes. It holds the line, but a Will takes no exchange: the read     *)
-(* goes past it.                                                           *)
+(* A publication may lack an exchange that a client keeps as long as it    *)
+(* likes. It holds the line, but a Will takes no exchange: the read goes   *)
+(* past it. No publication waits for a Will as such: what is retained on   *)
+(* one topic keeps its order in memory (`models/qos0-queue').              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -23,27 +20,22 @@ CONSTANTS
     Places,    \* the places of the lane
     Line,      \* the most that wait in the line
     Group,     \* the most commands of one commit
-    Unknown,   \* whether the outcome of a Will may be unknown, for ever
     Keeps,     \* whether a client may keep, for ever, what a publication lacks
     Mutation   \* "none" or the name of a planted defect
 
-ASSUME /\ Page \in Nat /\ Places \in Nat /\ Line \in Nat /\ Unknown \in BOOLEAN
-       /\ Keeps \in BOOLEAN
+ASSUME /\ Page \in Nat /\ Places \in Nat /\ Line \in Nat /\ Keeps \in BOOLEAN
        /\ Mutation \in {"none", "ReadsBeforeTheAnswers", "TheReadGoesFirst", "TheLineGoesFirst",
-                        "PassesTheLine", "WaitsInTheLine", "WaitsForTheClient"}
+                        "PassesTheLine", "WaitsForTheClient"}
 
 VARIABLES
     lane,     \* "will", "read", "other", or "mine": the publication that is counted
-    line,     \* the same, but a Will; "topic", behind the Will of unknown outcome; and
-              \* "kept", which lacks what a client keeps
+    line,     \* the same, but a Will; and "kept", which lacks what a client keeps
     rest,     \* the Wills of the page that have not gone yet; they stand before the line
-    stuck,    \* the outcome of a Will is unknown
-    aside,    \* a publication waits aside for it
     over,     \* the Wills that go before "mine", since it came
     under     \* the publications that go to the store since the read was asked for, and
               \* before the last Will of its page
 
-vars == <<lane, line, rest, stuck, aside, over, under>>
+vars == <<lane, line, rest, over, under>>
 
 Count(seq, what) == Len(SelectSeq(seq, LAMBDA x : x = what))
 IsHere(what) == Count(lane, what) + Count(line, what) > 0
@@ -58,7 +50,7 @@ GoesPast == line # <<>> /\ Head(line) = "kept" /\ Mutation # "WaitsForTheClient"
 \* One more, up to one above the bound.
 Up(n, bound) == IF n > bound THEN n ELSE n + 1
 
-Init == /\ lane = <<>> /\ line = <<>> /\ rest = 0 /\ stuck = FALSE /\ aside = FALSE
+Init == /\ lane = <<>> /\ line = <<>> /\ rest = 0
         /\ over = 0 /\ under = 0
 
 ---------------------------------------------------------------------------
@@ -70,24 +62,16 @@ Stands(what) ==
 PublicationComes ==
     /\ \/ Stands("other") /\ UNCHANGED over
        \/ ~Mine /\ Stands("mine") /\ over' = Count(lane, "will")
-    /\ UNCHANGED <<rest, stuck, aside, under>>
-\* One on the topic of the Will of unknown outcome.
-OnTheTopic ==
-    /\ stuck /\ ~aside /\ ~IsHere("topic")
-    /\ IF Mutation = "WaitsInTheLine"
-       THEN Len(line) < Line /\ line' = Append(line, "topic") /\ UNCHANGED aside
-       ELSE aside' = TRUE /\ UNCHANGED line
-    /\ UNCHANGED <<lane, rest, stuck, over, under>>
-
+    /\ UNCHANGED <<rest, under>>
 \* One that lacks what a client keeps.
 WaitsForAClient ==
     /\ Keeps /\ ~IsHere("kept") /\ Len(line) < Line /\ line' = Append(line, "kept")
-    /\ UNCHANGED <<lane, rest, stuck, aside, over, under>>
+    /\ UNCHANGED <<lane, rest, over, under>>
 \* This may take for ever.
 TheClientGives ==
     /\ IsHere("kept")
     /\ line' = [k \in 1..Len(line) |-> IF line[k] = "kept" THEN "other" ELSE line[k]]
-    /\ UNCHANGED <<lane, rest, stuck, aside, over, under>>
+    /\ UNCHANGED <<lane, rest, over, under>>
 
 \* The next read is asked for once every Will of the last page is answered.
 AsksToRead ==
@@ -101,13 +85,13 @@ AsksToRead ==
                 IF Place /\ (line = <<>> \/ GoesPast)
                 THEN lane' = Append(lane, "read") /\ UNCHANGED line
                 ELSE line' = Append(line, "read") /\ UNCHANGED lane
-    /\ under' = 0 /\ UNCHANGED <<rest, stuck, aside, over>>
+    /\ under' = 0 /\ UNCHANGED <<rest, over>>
 
 \* It stood in the line when the first one came to lack what a client keeps.
 ReadGoesPast ==
     /\ GoesPast /\ Count(line, "read") > 0 /\ Place
     /\ lane' = Append(lane, "read") /\ line' = SelectSeq(line, LAMBDA x : x # "read")
-    /\ UNCHANGED <<rest, stuck, aside, over, under>>
+    /\ UNCHANGED <<rest, over, under>>
 
 \* A place is given to the page first, then to the head of the line.
 PlaceGoes ==
@@ -115,9 +99,9 @@ PlaceGoes ==
     /\ IF rest > 0
        THEN /\ rest' = rest - 1 /\ lane' = Append(lane, "will") /\ UNCHANGED line
             /\ over' = IF Count(line, "mine") > 0 THEN Up(over, Page) ELSE over
-       ELSE /\ line # <<>> /\ Head(line) \notin {"topic", "kept"}
+       ELSE /\ line # <<>> /\ Head(line) # "kept"
             /\ lane' = Append(lane, Head(line)) /\ line' = Tail(line) /\ UNCHANGED <<rest, over>>
-    /\ UNCHANGED <<stuck, aside, under>>
+    /\ UNCHANGED under
 
 \* The writer takes the first commands of the lane; a read goes alone.
 RECURSIVE Run(_)
@@ -131,18 +115,12 @@ Commit ==
            /\ over' = IF Count(Gone(n), "mine") > 0 THEN 0 ELSE over
            /\ under' = CASE ~PageGoes \/ (~IsHere("read") /\ rest + Count(rests, "will") = 0) -> 0
                          [] OTHER -> IF now > Most THEN Most + 1 ELSE now
-           /\ stuck' \in (IF Unknown /\ Count(Gone(n), "will") > 0 THEN {TRUE, stuck} ELSE {stuck})
-    /\ UNCHANGED <<line, rest, aside>>
+    /\ UNCHANGED <<line, rest>>
 ReadIsServed ==
     /\ lane # <<>> /\ Head(lane) = "read" /\ lane' = Tail(lane) /\ rest' = Page
-    /\ UNCHANGED <<line, stuck, aside, over, under>>
-\* Its receipt says what became of it. This may take for ever.
-Settles == /\ stuck /\ stuck' = FALSE /\ aside' = FALSE
-           /\ line' = [k \in 1..Len(line) |-> IF line[k] = "topic" THEN "other" ELSE line[k]]
-           /\ UNCHANGED <<lane, rest, over, under>>
-
-Next == \/ PublicationComes \/ OnTheTopic \/ AsksToRead \/ PlaceGoes \/ Commit \/ ReadIsServed
-        \/ Settles \/ WaitsForAClient \/ TheClientGives \/ ReadGoesPast
+    /\ UNCHANGED <<line, over, under>>
+Next == \/ PublicationComes \/ AsksToRead \/ PlaceGoes \/ Commit \/ ReadIsServed
+        \/ WaitsForAClient \/ TheClientGives \/ ReadGoesPast
 Spec == Init /\ [][Next]_vars /\ WF_vars(AsksToRead) /\ WF_vars(ReadGoesPast)
              /\ WF_vars(PlaceGoes) /\ WF_vars(Commit) /\ WF_vars(ReadIsServed)
 
@@ -165,7 +143,6 @@ ThePagesGoOn == []<>IsHere("will")
 NoMineBehindAPageWitness == ~(line # <<>> /\ rest = Page /\ Mine)
 NoReadBehindOthersWitness == ~(Count(line, "read") > 0 /\ Head(line) # "read")
 NoReadBeforeOthersWitness == ~(\E k \in 1..Len(line) - 1 : line[k] = "read")
-NoLineBesideTheOneAsideWitness == ~(aside /\ Mine /\ Count(line, "mine") > 0)
 NoReadPastTheLineWitness == ~(GoesPast /\ Count(line, "read") > 0 /\ Place)
 NoCommitOfBothWitness == ~(Count(lane, "will") > 0 /\ Count(lane, "mine") > 0 /\ Run(lane) > 1)
 =============================================================================

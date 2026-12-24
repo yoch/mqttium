@@ -1,4 +1,5 @@
-//! One bounded durable-intent cursor and one admission/resolution flight.
+//! One bounded durable-intent cursor, and the Wills that the store has not
+//! answered for good.
 //!
 //! Source-session cleanup never removes this work. The store authorizes and
 //! consumes the exact Pending intent in the same transaction as publication.
@@ -9,12 +10,17 @@ use crate::contract::will::{WillIntent, WillPublication, WillState};
 
 /// The work a Will's page is charged besides the selection of its receivers.
 pub(super) const PAGE_WORK: u64 = 256;
+/// The most Wills without a last answer at once. No Will is read beyond: one
+/// whose outcome is unknown keeps its place until its receipt is known.
+pub(super) const MAX_UNANSWERED: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WillDeferredReason {
     Fanout,
     ReceiptCapacity,
     StoreRefusal,
+    /// A retained Will, behind another of its topic whose outcome is unknown.
+    Topic,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WillStatus {
@@ -32,7 +38,6 @@ pub(super) struct Flight {
     will: OperationId,
     client_id: SharedBytes,
     publication: PublicationId,
-    next: Option<OperationId>,
     in_flight: InFlight,
     /// The sessions its recipe stores a delivery for, at the revision
     /// each matched: on its commit, those that survive owe a scan. One that
@@ -48,6 +53,9 @@ pub(super) struct Flight {
     /// What choosing its receivers did to the per-session queue bound;
     /// applied with the submission.
     queue: Option<alloc::boxed::Box<super::queue_bound::QueuePlan>>,
+    /// Another retained Will of its topic was put off for it: its last
+    /// answer owes a read of the inventory.
+    awaited: bool,
     /// What had been released when it was planned.
     released: Released,
 }
@@ -80,7 +88,14 @@ pub(super) struct State {
     /// Will behind it, pending since, would never be read.
     newer: Option<OperationId>,
     read: Option<Read>,
-    flight: Option<Flight>,
+    /// The Wills without a last answer, in the order of their commands,
+    /// [`MAX_UNANSWERED`] at most. Each holds its topic, if it is retained,
+    /// and its client.
+    flights: alloc::vec::Vec<Flight>,
+    /// The client of the last one that left them (`State::leaves`), until the
+    /// runtime takes it (`Owner::take_freed_client`).
+    freed: Option<SharedBytes>,
+    /// The last Will put off.
     deferred: Option<(OperationId, WillDeferredReason)>,
     /// A read of the inventory from its start is owed: set when a Will
     /// may have become Pending (the start, the end of a session with one,
@@ -117,13 +132,20 @@ pub(super) struct State {
     /// publication is planned meanwhile (`Owner::set_will_gated`).
     gated: bool,
 }
+impl Flight {
+    /// Whether nothing is known yet of what the store did with it.
+    fn awaits_first_answer(&self) -> bool {
+        self.in_flight.phase == CommandPhase::Submitted
+    }
+}
 impl State {
     pub(super) const fn new() -> Self {
         Self {
             after: None,
             newer: None,
             read: None,
-            flight: None,
+            flights: alloc::vec::Vec::new(),
+            freed: None,
             deferred: None,
             rescan: true,
             due: false,
@@ -148,20 +170,39 @@ impl State {
         self.rescan |= self.after != next;
     }
     pub(super) fn has_flight(&self) -> bool {
-        self.flight.is_some()
+        !self.flights.is_empty()
     }
     /// Whether a Will is with the store, or on its way to it, and nothing
     /// is known of it yet: its command names the routes.
     pub(super) fn awaits_first_answer(&self) -> bool {
-        (self.flight.as_ref())
-            .is_some_and(|flight| flight.in_flight.phase == CommandPhase::Submitted)
+        self.flights.iter().any(Flight::awaits_first_answer)
     }
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
-        self.retry == Some(token)
-            || self
-                .flight
-                .as_ref()
-                .is_some_and(|flight| flight.in_flight.deadline() == Some(token))
+        self.retry == Some(token) || self.due_at(token).is_some()
+    }
+    fn of(&self, operation: OperationId) -> Option<&Flight> {
+        (self.flights.iter()).find(|flight| flight.in_flight.operation == operation)
+    }
+    fn of_mut(&mut self, operation: OperationId) -> Result<&mut Flight, CoreFault> {
+        (self.flights.iter_mut())
+            .find(|flight| flight.in_flight.operation == operation)
+            .ok_or(CoreFault::StalePlan)
+    }
+    fn retained_on(&self, topic: &SharedBytes) -> Option<&Flight> {
+        (self.flights.iter()).find(|flight| flight.retain && flight.topic == *topic)
+    }
+    /// The command `operation` has its last answer, whatever it is: its client
+    /// is held no longer, and may wait for that.
+    fn leaves(&mut self, operation: OperationId) -> Result<Flight, CoreFault> {
+        let at = (self.flights.iter())
+            .position(|flight| flight.in_flight.operation == operation)
+            .ok_or(CoreFault::StalePlan)?;
+        let flight = self.flights.remove(at);
+        self.freed = Some(flight.client_id.clone());
+        Ok(flight)
+    }
+    fn due_at(&self, token: DeadlineToken) -> Option<&Flight> {
+        (self.flights.iter()).find(|flight| flight.in_flight.deadline() == Some(token))
     }
 }
 #[derive(Debug)]
@@ -182,8 +223,19 @@ pub(super) enum Change {
         will: OperationId,
         retry: Option<DeadlineToken>,
     },
-    Submit(Flight),
+    /// The Will waits for the last answer of `other`, a retained Will of its
+    /// topic too. The pass goes on after it.
+    Behind {
+        other: OperationId,
+        will: OperationId,
+        next: Option<OperationId>,
+    },
+    Submit {
+        flight: Flight,
+        next: Option<OperationId>,
+    },
     Await {
+        operation: OperationId,
         phase: CommandPhase,
         /// The next deadline of its outcome, unless one runs already.
         deadline: Option<DeadlineToken>,
@@ -239,32 +291,30 @@ impl Owner {
     pub fn will_status(&self) -> WillStatus {
         WillStatus {
             reading: self.wills.read.is_some(),
-            admission_pending: self.wills.flight.is_some(),
+            admission_pending: self.wills.has_flight(),
             deferred: self.wills.deferred,
         }
     }
 
-    /// `Owner::stored_qos0_open`, of the Will in flight.
+    /// `Owner::stored_qos0_open`, of the Wills without a last answer.
     pub(super) fn will_qos0_open(&self, session: SessionId) -> bool {
-        self.wills.flight.as_ref().is_some_and(|flight| {
+        self.wills.flights.iter().any(|flight| {
             flight
                 .at_qos0()
                 .any(|(target, revision)| target == session && self.survives(target, revision))
         })
     }
 
-    /// The client of the Will that `operation` publishes.
+    /// The client whose Will had its last answer in the last step, if one had,
+    /// once: `holds_will_of` held it until then.
     #[must_use]
-    pub fn will_client_of(&self, operation: OperationId) -> Option<&SharedBytes> {
-        let flight = self.wills.flight.as_ref();
-        flight
-            .filter(|flight| flight.in_flight.operation == operation)
-            .map(|flight| &flight.client_id)
+    pub fn take_freed_client(&mut self) -> Option<SharedBytes> {
+        self.wills.freed.take()
     }
     /// Whether a Will of `client` has a command without a last answer.
     #[must_use]
     pub fn holds_will_of(&self, client: &SharedBytes) -> bool {
-        (self.wills.flight.as_ref()).is_some_and(|flight| flight.client_id == *client)
+        (self.wills.flights.iter()).any(|flight| flight.client_id == *client)
     }
     /// The read of the Will inventory whose page the owner awaits.
     #[must_use]
@@ -278,8 +328,9 @@ impl Owner {
         self.wills.owed()
     }
     /// Whether a read of the Will inventory is owed and the owner would
-    /// start it now (`plan_will_discover`): no read and no admission of a
-    /// Will in flight, and no Will that waits for a receipt. A subscription
+    /// start it now (`plan_will_discover`): no read in flight, a first answer
+    /// to every Will, a place for one more, and no Will that waits for a
+    /// receipt. A Will of unknown outcome holds no other. A subscription
     /// change and the session lifecycle operations do not hold it: the page
     /// that it brings waits for them. A request for one meanwhile changes
     /// nothing.
@@ -289,7 +340,8 @@ impl Owner {
             && self.wills.owed()
             && !self.wills.waits
             && self.wills.read.is_none()
-            && self.wills.flight.is_none()
+            && self.wills.flights.len() < MAX_UNANSWERED
+            && !self.wills.awaits_first_answer()
     }
     /// Whether nothing is gained by waiting before the read owed: a Will
     /// came due since the last pass over them began, or the pass under way
@@ -318,31 +370,22 @@ impl Owner {
     pub fn will_deadline_is_live(&self, token: DeadlineToken) -> bool {
         self.wills.deadline_is_live(token)
     }
+    /// The oldest command of a Will without a last answer, and its deadline.
     #[must_use]
     pub fn will_dispatch(&self) -> Option<(OperationId, DeadlineToken)> {
-        self.wills
-            .flight
-            .as_ref()
+        (self.wills.flights.first())
             .and_then(|flight| Some((flight.in_flight.operation, flight.in_flight.deadline()?)))
     }
     #[must_use]
     pub fn will_operation_is_live(&self, operation: OperationId) -> bool {
-        self.wills
-            .flight
-            .as_ref()
-            .is_some_and(|flight| flight.in_flight.operation == operation)
+        self.wills.of(operation).is_some()
     }
     pub(super) fn will_work_bound(&self, input: &Input) -> u64 {
         if let Input::StoreResult { operation, .. } = input {
             // Its commit visits each of its targets.
-            return self
-                .wills
-                .flight
-                .as_ref()
-                .filter(|flight| flight.in_flight.operation == *operation)
-                .map_or(0, |flight| {
-                    super::pubsub::stored_targets_work(flight.targets.len())
-                });
+            return (self.wills.of(*operation)).map_or(0, |flight| {
+                super::pubsub::stored_targets_work(flight.targets.len())
+            });
         }
         if !matches!(input, Input::WillPage { .. }) {
             return 0;
@@ -456,6 +499,21 @@ impl Owner {
                 retry: None,
             }));
         }
+        // Its last command may have published it, or may still: the pass goes
+        // on after it.
+        if self
+            .wills
+            .flights
+            .iter()
+            .any(|flight| flight.will == intent.id)
+        {
+            return Ok(changed(Change::Page {
+                next,
+                deferred: self.wills.deferred,
+                again: false,
+                retry: None,
+            }));
+        }
         // Its command names its receivers and the revision of the routes, as
         // that of a publication does: it waits for the subscription change
         // and the lifecycle operations in flight that may move them. The
@@ -493,6 +551,17 @@ impl Owner {
                 intent.client_id.as_slice(),
                 intent.spec.topic.as_slice(),
             );
+        // Another retained Will of its topic has an unknown outcome. If it was
+        // not stored, it goes again: after this one, the value of the older
+        // Will would stay.
+        let retain = intent.spec.retain && !refused;
+        if retain && let Some(other) = self.wills.retained_on(&intent.spec.topic) {
+            return Ok(changed(Change::Behind {
+                other: other.in_flight.operation,
+                will: intent.id,
+                next,
+            }));
+        }
         let max_targets = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
         let mut selected = if refused {
             super::routing::Selection::empty()
@@ -517,7 +586,6 @@ impl Owner {
         // (`oracle`) are counted; the Will goes to the others.
         let queue = self.plan_queue(&mut selected, oracle);
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
-        let retain = intent.spec.retain && !refused;
         let connected = self.take_connected(&mut selected, retain);
         let received = selected.len() > 0 || !connected.is_empty();
         let operation = self.operation(draft)?;
@@ -600,11 +668,10 @@ impl Owner {
             let client_id = &intent.client_id;
             Self::plan_queue_admission(client_id, message, connected, (operation, retain), draft);
         }
-        Ok(changed(Change::Submit(Flight {
+        let flight = Flight {
             will: intent.id,
             client_id: intent.client_id.clone(),
             publication,
-            next,
             in_flight,
             targets: selected.iter().copied().collect(),
             received,
@@ -612,8 +679,10 @@ impl Owner {
             topic: intent.spec.topic.clone(),
             retain,
             queue,
+            awaited: false,
             released: self.wills.released,
-        })))
+        };
+        Ok(changed(Change::Submit { flight, next }))
     }
     pub(super) fn plan_will_result(
         &self,
@@ -622,12 +691,7 @@ impl Owner {
         reply: &StoreReply,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
-        let Some(flight) = self
-            .wills
-            .flight
-            .as_ref()
-            .filter(|flight| flight.in_flight.operation == operation)
-        else {
+        let Some(flight) = self.wills.of(operation) else {
             return Ok(None);
         };
         if !flight.in_flight.answers.names(effect) {
@@ -678,6 +742,7 @@ impl Owner {
                     None => Some(self.arm_deadline(draft)?),
                 };
                 return Ok(Some(changed(Change::Await {
+                    operation,
                     phase: CommandPhase::Indeterminate,
                     deadline,
                     resolution: None,
@@ -719,12 +784,7 @@ impl Owner {
         if self.wills.retry == Some(token) {
             return Ok(Some(changed(Change::Retry)));
         }
-        let Some(flight) = self
-            .wills
-            .flight
-            .as_ref()
-            .filter(|flight| flight.in_flight.deadline() == Some(token))
-        else {
+        let Some(flight) = self.wills.due_at(token) else {
             return Ok(None);
         };
         let Verdict::Transition(phase) = flight.in_flight.phase.on(CommandEvent::ResultTimeout)
@@ -743,6 +803,7 @@ impl Owner {
             after: self.resolution_delay,
         })?;
         Ok(Some(changed(Change::Await {
+            operation: flight.in_flight.operation,
             phase,
             deadline: Some(deadline),
             resolution: Some(effect),
@@ -796,8 +857,16 @@ impl Owner {
                     self.wills.retry = retry;
                 }
             }
-            Change::Submit(mut flight) => {
+            Change::Behind { other, will, next } => {
                 self.wills.read = None;
+                self.wills.go_on(next);
+                self.receipts.will_waits = false;
+                self.wills.deferred = Some((will, WillDeferredReason::Topic));
+                self.wills.of_mut(other)?.awaited = true;
+            }
+            Change::Submit { mut flight, next } => {
+                self.wills.read = None;
+                self.wills.go_on(next);
                 self.receipts.will_waits = false;
                 // It takes its place among the retained commands: one kept
                 // since before it does not come back over it. One that is not
@@ -815,15 +884,16 @@ impl Owner {
                     flight.publication,
                     flight.targets.iter().map(|target| target.session),
                 );
-                self.wills.flight = Some(flight);
+                self.wills.flights.push(flight);
                 self.wills.deferred = None;
             }
             Change::Await {
+                operation,
                 phase,
                 deadline,
                 resolution,
             } => {
-                let flight = self.wills.flight.as_mut().ok_or(CoreFault::StalePlan)?;
+                let flight = self.wills.of_mut(operation)?;
                 flight.in_flight.phase = phase;
                 if let Some(deadline) = deadline {
                     flight.in_flight.deadline = deadline;
@@ -840,7 +910,7 @@ impl Owner {
                 waits,
                 retry,
             } => {
-                let flight = self.wills.flight.take().ok_or(CoreFault::StalePlan)?;
+                let flight = self.wills.leaves(finished.operation)?;
                 self.settle_queue(flight.in_flight.operation, !deferred);
                 self.retained_decided(flight.in_flight.operation, !deferred);
                 self.pubsub.close_stored(
@@ -865,9 +935,13 @@ impl Owner {
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
-                self.wills.go_on(flight.next);
-                self.wills.deferred =
-                    deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
+                if deferred {
+                    self.wills.deferred = Some((flight.will, WillDeferredReason::StoreRefusal));
+                }
+                if flight.awaited {
+                    self.wills.rescan = true;
+                    self.wills.due = true;
+                }
                 self.stored_qos0_answered(flight.at_qos0(), !deferred);
                 if !deferred {
                     // From this step on, a receiver is read from the store
@@ -913,6 +987,8 @@ mod ends;
 mod passes;
 #[cfg(test)]
 mod route_wake;
+#[cfg(test)]
+mod unanswered;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1351,12 +1427,11 @@ mod tests {
             qos: Qos::AtLeastOnce,
             rap: false,
         };
-        owner.wills.flight.as_mut().unwrap().targets = alloc::boxed::Box::new([target(1)]);
+        owner.wills.flights[0].targets = alloc::boxed::Box::new([target(1)]);
         let grant = TurnGrant {
             work_limit: owner.cost(&input()),
         };
-        owner.wills.flight.as_mut().unwrap().targets =
-            (1..=1024).map(|n| target(1000 + n)).collect();
+        owner.wills.flights[0].targets = (1..=1024).map(|n| target(1000 + n)).collect();
         match owner.step_checked(input(), grant) {
             StepOutcome::NeedCapacity {
                 input: back, need, ..
@@ -1496,16 +1571,13 @@ mod tests {
         };
         assert!(apply(&mut owner, undecided()).is_empty());
         assert!(!owner.last_step_absorbed(), "the Will becomes undecided");
-        let flight = owner.wills.flight.clone();
-        assert_eq!(
-            flight.as_ref().map(|f| f.in_flight.phase),
-            Some(CommandPhase::Indeterminate)
-        );
+        let flights = owner.wills.flights.clone();
+        assert_eq!(flights[0].in_flight.phase, CommandPhase::Indeterminate);
         let dispatch = owner.will_dispatch();
         assert!(apply(&mut owner, undecided()).is_empty());
         assert!(owner.last_step_absorbed(), "the copy changes nothing");
         assert!(!owner.last_step_may_unblock_work());
-        assert_eq!(owner.wills.flight, flight);
+        assert_eq!(owner.wills.flights, flights);
         assert_eq!(owner.will_dispatch(), dispatch);
         assert!(owner.will_operation_is_live(operation));
     }
