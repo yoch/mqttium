@@ -220,15 +220,17 @@ the part can still arrive.
 The messages being accepted, from their admission to the answer of the store, do
 not count in it. They have 3% of the memory, 4 MiB at least and 64 MiB at most,
 and no setting changes it. Each counts its payload, its topic and its
-properties, and one that finds no room there waits. The QoS 0 messages that wait
-behind another one (see [their
-order](#the-order-of-qos-0-messages-and-what-may-be-lost)) count there too, and
-are the first to go: when room is lacking, the oldest of the client and topic
-that hold the most is dropped, with the reason `capacity_exceeded`. Three
-quarters are for the messages at QoS 1 and 2. One quarter is for the retained
-messages at QoS 0: one that the store did not execute is kept until it is sent
-there again, and does not hold back the messages at QoS 1 and 2. The longest
-message has room as soon as half of that quarter is free.
+properties, and one that finds no room there waits. The messages that wait
+behind another one to be sent at QoS 0 (see [their
+order](#the-order-of-qos-0-messages-and-what-may-be-lost)) count there too,
+whatever the QoS at which they were published, each with 320 bytes and its topic
+and properties for each receiver. They are the first to go: when room is
+lacking, the oldest of the client and topic that hold the most is dropped, with
+the reason `capacity_exceeded`. One that the store has not answered yet is not
+dropped. Three quarters are for the messages at QoS 1 and 2. One quarter is for
+the retained messages at QoS 0: one that the store did not execute is kept until
+it is sent there again, and does not hold back the messages at QoS 1 and 2. The
+longest message has room as soon as half of that quarter is free.
 
 No limit in bytes counts the packets that are whole and wait for their
 admission. Their number is limited for each connection: one that sends messages
@@ -1155,9 +1157,10 @@ does what another client publishes, unless it is retained.
 The retained messages of a topic, the retained Wills among them, have one order
 more: they are sent at QoS 0 in the order the broker received them, whoever
 published them. A connected session thus ends on the value that the store holds.
-A retained message waits for the older ones of its topic that the store has not
-answered, or that wait themselves: as long as above. Its own command does not
-wait, nor does the PUBACK or the PUBREC of its publisher.
+A retained message waits for the older ones of its topic that were published at
+QoS 1 or 2, or are a Will, and that the store has not answered, and for those
+that wait themselves: as long as above. Its own command does not wait, nor does
+the PUBACK or the PUBREC of its publisher.
 
 A client that subscribes at QoS 1 or 2 can still get a message at QoS 0 before
 one published earlier at QoS 1 or 2, or after a later one, on the same topic too:
@@ -1183,12 +1186,12 @@ retained value or read an older one after it:
 
 - A message published at QoS 1 or 2 is a QoS 0 message for a client whose
   subscription is granted QoS 0. A connected client does not get it later if its
-  connection ends before it is sent, or if its queue is full and drops it. A
-  client counts as connected until the broker sees that its connection is lost:
-  at once in most cases, and after one and a half times the Keep Alive at the
-  latest, if the client set one. What is sent to it at QoS 0 before that is lost,
-  also for a session that stays. A client that must lose nothing subscribes at
-  QoS 1.
+  connection ends before it is sent, or if it is dropped for want of room, in
+  the queue of its connection or while it waits behind another one. A client
+  counts as connected until the broker sees that its connection is lost: at once
+  in most cases, and after one and a half times the Keep Alive at the latest, if
+  the client set one. What is sent to it at QoS 0 before that is lost, also for
+  a session that stays. A client that must lose nothing subscribes at QoS 1.
 - Such a message is acknowledged to its publisher once it is committed, and is
   then in memory only for a connected client at QoS 0. If the broker stops or
   crashes before it is sent, the client does not get it after the restart, even
@@ -1995,8 +1998,8 @@ too: a value with RETAIN 1, a clear with RETAIN 0, or 1 with Retain As
 Published. It does not if a later message of the topic was for it meanwhile,
 sent or lost, from the same publisher, or retained and still to be stored; one of
 the same publisher at QoS1/2, or its Will, counts once it is stored. A retained
-Will takes its place in the same order. The connected sessions get all of them at
-QoS0 in the order in which the broker received them (see [their
+Will takes its place in the same order. The connected sessions that get them at
+QoS0 get them in the order in which the broker received them (see [their
 order](#the-order-of-qos-0-messages-and-what-may-be-lost)).
 
 Ordinary QoS0 remains volatile. Client QoS0 completion alone is not evidence of
