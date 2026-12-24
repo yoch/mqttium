@@ -1800,6 +1800,7 @@ impl ConnCore {
         if let Some(result) = self.test_write(head) {
             return result.inspect(|count| self.count_sent(*count));
         }
+        // Without `MSG_MORE` these few bytes would leave in a packet of their own.
         let count = socket2::SockRef::from(&self.stream)
             .send_with_flags(head, nix::libc::MSG_MORE | nix::libc::MSG_NOSIGNAL)?;
         self.count_sent(count);
