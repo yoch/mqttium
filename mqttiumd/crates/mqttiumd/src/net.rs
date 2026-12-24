@@ -5263,9 +5263,15 @@ impl Connection {
     }
 
     /// `ConnCore::settle_input`.
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn settle_input(&self, bytes: u32, owed: Owes) {
         self.core.settle_input(bytes, owed);
+    }
+
+    /// `ConnCore::settle_answers`.
+    #[inline]
+    pub(crate) fn settle_answers(&self, bytes: u32, unread: u32, owed: Owes) {
+        self.core.settle_answers(bytes, unread, owed);
     }
 
     /// The frames the output queue can take now, read under its lock;

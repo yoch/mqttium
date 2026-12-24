@@ -1,5 +1,6 @@
 //! The packets that have arrived and that the core has not admitted: their
-//! bytes stay in the room of `net` until it has, or drops them.
+//! bytes stay in the room of `net` until it has, or drops them. Those of a long
+//! answer to a SUBSCRIBE or an UNSUBSCRIBE stay until it has left.
 
 use super::*;
 use crate::net::Owes;
@@ -15,12 +16,41 @@ pub(super) struct Arrived {
     /// session is open.
     connected: bool,
     connect: u32,
+    /// The room that its long answers keep.
+    unread: u32,
 }
 
 impl Arrived {
     /// The bytes of `length` are not held any more.
     pub(super) fn give_back(&mut self, length: u32) {
         self.admitted += length;
+    }
+
+    /// What the answer of `answer` bytes to a SUBSCRIBE or an UNSUBSCRIBE keeps
+    /// of the room of its request, of `length` bytes and never shorter, until it
+    /// has left. A client that reads nothing could otherwise have a long answer
+    /// waiting in each place of its output.
+    pub(super) fn kept(length: u32, answer: usize) -> u32 {
+        // A short one is in its place, with no buffer.
+        if answer > net::INLINE_FRAME_CAP {
+            length.min(answer as u32)
+        } else {
+            0
+        }
+    }
+
+    /// The request of `length` bytes is answered, and its answer keeps `kept`.
+    pub(super) fn answered(&mut self, length: u32, kept: u32) {
+        self.unread += kept;
+        self.give_back(length);
+    }
+
+    /// A frame of `bytes` that has no identity has left: an answer that keeps
+    /// room, or the last frame of the connection, which follows them all.
+    pub(super) fn has_left(&mut self, bytes: usize) {
+        if self.unread > 0 {
+            self.unread -= bytes as u32;
+        }
     }
 
     /// The session is open: the bytes of the CONNECT are not held any more.
@@ -30,7 +60,7 @@ impl Arrived {
     }
 
     /// Takes out the packet of `order`, if it counts.
-    fn take(&mut self, order: u64) -> Option<u32> {
+    pub(super) fn take(&mut self, order: u64) -> Option<u32> {
         let at = match self.in_core.front() {
             Some((first, _)) if *first == order => 0,
             // A PUBREL passes a publication that waits.
@@ -73,22 +103,12 @@ impl Runtime<'_> {
             return self.packet_at(generation, first, body, observed);
         }
         let order = peer.ingress + 1;
-        let length = length as u32;
-        peer.arrived.in_core.push_back((order, length));
+        peer.arrived.in_core.push_back((order, length as u32));
         self.packet_at(generation, first, body, observed)?;
         let Some(peer) = self.peers.get_mut(&generation) else {
             return Ok(());
         };
-        let requests = peer
-            .cold
-            .as_deref_mut()
-            .and_then(|cold| cold.requests.as_mut());
-        if matches!(first >> 4, 8 | 10)
-            && let Some(requests) = requests
-        {
-            peer.arrived.take(order);
-            requests.length = length;
-        } else if peer.ingress < order || matches!(first >> 4, 4 | 5 | 7) {
+        if peer.ingress < order || matches!(first >> 4, 4 | 5 | 7) {
             // The core has nothing of it, or its identifier alone.
             let given = peer.arrived.take(order);
             peer.arrived.give_back(given.unwrap_or_default());
@@ -136,7 +156,7 @@ impl Runtime<'_> {
             Owes::Nothing
         };
         if let Some(peer) = self.peers.get(&generation) {
-            peer.io.settle_input(admitted, owed);
+            peer.io.settle_answers(admitted, peer.arrived.unread, owed);
         }
     }
 

@@ -6217,12 +6217,18 @@ impl Runtime<'_> {
         }
         #[cfg(feature = "mutants")]
         let bytes = crate::mutant::assembled_suback(version, unsubscribe, bytes);
+        let length = requests.length;
+        let kept = Arrived::kept(length, bytes.len());
         let write = net::Write {
             expiry: None,
             correlation: None,
             bytes: net::FrameBytes::from(bytes),
             payload: None,
-            report: net::WriteReport::None,
+            report: if kept > 0 {
+                net::WriteReport::Complete
+            } else {
+                net::WriteReport::None
+            },
         };
         let sent = if shards_active && !unsubscribe {
             p.io.try_send_suback(write)
@@ -6231,9 +6237,8 @@ impl Runtime<'_> {
         };
         if sent.is_ok() {
             let notify_session = (!unsubscribe).then_some(p.session).flatten();
-            let served = cold.requests.take();
-            p.arrived
-                .give_back(served.map_or(0, |served| served.length));
+            cold.requests = None;
+            p.arrived.answered(length, kept);
             p.gc_cold();
             self.progress = self.progress.wrapping_add(1);
             if let Some(session) = notify_session
@@ -13938,6 +13943,8 @@ impl Runtime<'_> {
                 if shards_active && !requests.unsubscribe {
                     p.io.owe_suback();
                 }
+                // `serve_requests` answers it at once when it refuses each filter.
+                let length = p.arrived.take(p.ingress + 1).unwrap_or_default();
                 let cold = p.cold_mut();
                 if cold.requests.is_some() {
                     return Err(Failure::plain("requests_overlap"));
@@ -13945,7 +13952,7 @@ impl Runtime<'_> {
                 cold.requests = Some(Requests {
                     left: requests,
                     body,
-                    length: 0,
+                    length,
                     codes: Vec::with_capacity(requests.filters),
                     awaiting: false,
                     denied: false,
@@ -15440,6 +15447,8 @@ impl Runtime<'_> {
                             self.written_complete(effect, connection, bytes)?;
                             #[cfg(feature = "model-trace")]
                             self.trace_collect(effect, connection, "Complete");
+                        } else if let Some(peer) = self.peers.get_mut(&generation) {
+                            peer.arrived.has_left(bytes);
                         }
                     }
                     net::Written::Failed { correlation, code } => {

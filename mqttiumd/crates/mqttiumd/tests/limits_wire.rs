@@ -1576,6 +1576,53 @@ fn clients_that_owe_their_pubrels_leave_the_room_to_the_others() {
     assert!(took <= 16, "{took} MiB");
 }
 
+/// Clients that send long SUBSCRIBE packets one after the other and read no
+/// answer: these stay in the part of the packets that arrive, 4 MiB here, until
+/// they have left. Another client gets its own messages through, as each of the
+/// others loses its connection once it has had its time.
+#[test]
+fn clients_that_read_no_long_answer_leave_the_room_to_the_others() {
+    const SILENT: usize = 2;
+    let broker = Broker::configured(
+        "mqttiumd_transit_messages_limit 12M\nmqttiumd_max_topic_bytes 1\n",
+        &["--storage-mode", "volatile"],
+    );
+    // Each filter is longer than this broker allows. It has its code, 0x97, and
+    // costs no request of the core.
+    let filters = b"\0\x02aa\0".repeat(200_000);
+    let subscribe = packet(0x82, &[&b"\0\x01\0"[..], &filters].concat());
+    let long = vec![b'l'; (1 << 20) - 16];
+    let begun = AtomicU64::new(0);
+    let took = growth(&broker, SILENT + 1, |n| {
+        if n == SILENT {
+            reaches(&begun, SILENT as u64);
+            let (mut other, _) = Client::session(broker.addr, "other", true, 0);
+            for id in 1..=3 {
+                other.send(&publish("o", 1, false, id, None, &long));
+                let answer = other.read_within(Duration::from_secs(30));
+                assert!(matches!(answer, Read1::Packet(0x40, _)), "{answer:?}");
+            }
+            return;
+        }
+        let (mut silent, _) = Client::session(broker.addr, &format!("silent{n}"), true, 0);
+        // The answers wait in the broker, not in the buffer of this socket,
+        // which the kernel lets grow to 32 MiB.
+        let socket = socket2::SockRef::from(&silent.writer);
+        socket.set_recv_buffer_size(4 << 10).unwrap();
+        // 200 answers of 200 KB, were they all to wait.
+        let sent = (1..=100).take_while(|sent| {
+            if *sent == 10 {
+                begun.fetch_add(1, Ordering::Relaxed);
+            }
+            silent.writer.write_all(&subscribe).is_ok()
+        });
+        assert!(sent.count() < 100, "the broker took them all");
+    });
+    let closed = broker.count(|e| e.to_string().contains("packet_room_needed"));
+    assert_eq!(closed, SILENT);
+    assert!(took <= 12, "{took} MiB");
+}
+
 /// `mqttiumd_max_receivers` 2: a third subscriber of one filter is refused; a
 /// message that three subscribers would have through two filters goes to none,
 /// and to two once one gives up.

@@ -195,6 +195,48 @@ fn an_output_that_becomes_full_wakes_the_first_in_the_line() {
     });
 }
 
+/// A long answer keeps its own bytes in the room, and no more of its request,
+/// until it has left: a client that reads nothing has no more of them waiting
+/// than there is room for. A short one keeps nothing.
+#[test]
+fn an_unread_answer_keeps_its_room_until_it_has_left() {
+    with_runtime(128, |runtime, _| {
+        let room = small_room(runtime);
+        let (reader, mut client) = connected(runtime, b"reader", codec::Version::V5);
+        runtime.peers[&reader].io.hold_output(true);
+        // Of too many levels to be served: answered without the core.
+        let refused = [&[0, 201][..], &[b'/'; 201], &[0]].concat();
+        let served = b"\0\x01a\0".to_vec();
+        let requests = [
+            (1, &served, 3_000),
+            (2, &served, 20),
+            (3, &refused, 150),
+            (4, &served, 5_000),
+        ];
+        let mut kept = 0;
+        for (id, filter, filters) in requests {
+            let body = [&[0, id, 0][..], &filter.repeat(filters)].concat();
+            client.write_all(&wire(0x82, &body)).unwrap();
+            until_read(|| runtime.peers[&reader].io.held_input() >= kept + body.len());
+            if filters > 20 {
+                // Its header, its identifier and its properties, then a code
+                // for each filter.
+                kept += 3 + 3 + filters;
+            }
+            until(runtime, |r| r.peers[&reader].io.held_input() == kept);
+            assert_eq!(room.count(), kept - 2_048);
+        }
+        // Its client reads.
+        runtime.peers[&reader].io.hold_output(false);
+        for (id, _, filters) in requests {
+            let (first, body) = served_frame(runtime, &mut client);
+            assert_eq!((first, body[1], body.len()), (0x90, id, 3 + filters));
+        }
+        until(runtime, |r| r.peers[&reader].io.held_input() == 0);
+        assert_eq!(room.count(), 0);
+    });
+}
+
 /// What a connection leaves goes back when the core drops it, the packets that
 /// waited for its client among them.
 #[test]

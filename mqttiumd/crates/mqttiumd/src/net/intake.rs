@@ -2,7 +2,7 @@
 //! it. Its transport counts what it reads; the core gives back what it has
 //! admitted, and says when only the client can free the rest.
 //!
-//! Each byte is in one of two counts, and each count has one owner:
+//! Each byte is in one of three counts, and each count has one owner:
 //!
 //! - `Held::read`, the bytes that are of no whole packet yet. Nobody adds to it
 //!   nor takes from it: `ConnCore::count_input` measures it at the end of each
@@ -12,7 +12,9 @@
 //!   (`tls::held`), and the buffer of a record that has begun (`tls::Machine`).
 //! - `Held::whole`, the packets that the core has not admitted. `Allowance::ends`
 //!   adds each packet that the parser gives, and `ConnCore::settle_input` takes
-//!   it away.
+//!   it away;
+//! - `Held::unread`, the long answers in the output. The core counts each of
+//!   them when it takes its request out of `whole`, until it has left.
 //!
 //! So it does not matter which way the parser took a packet: as its bytes came,
 //! or in one look when it was whole in what was read, on plain TCP, or in one
@@ -84,6 +86,8 @@ pub(super) struct Intake {
     given: AtomicU32,
     /// The transport adds to it and the core takes from it.
     whole: AtomicU32,
+    /// Written by the core alone.
+    unread: AtomicU32,
     /// What its client owes (`Owes`, two bits), below the instant from which it
     /// does (`epoch_mark`). Written by the core alone.
     owes: AtomicU64,
@@ -107,6 +111,7 @@ impl Intake {
             came: AtomicU64::new(0),
             given: AtomicU32::new(0),
             whole: AtomicU32::new(0),
+            unread: AtomicU32::new(0),
             owes: AtomicU64::new(0),
             in_line: AtomicBool::new(false),
             open: AtomicBool::new(false),
@@ -140,21 +145,25 @@ impl Intake {
         self.owes.load(Ordering::Relaxed) & 3 == owed as u64
     }
 
-    fn whole(&self) -> usize {
+    /// What the core has of it: `Held::whole` and `Held::unread`.
+    fn in_core(&self) -> (usize, usize) {
         if self.dropped.load(Ordering::Relaxed) {
-            return 0;
+            return (0, 0);
         }
-        self.whole.load(Ordering::Relaxed) as usize
+        let of = |bytes: &AtomicU32| bytes.load(Ordering::Relaxed) as usize;
+        (of(&self.whole), of(&self.unread))
     }
 }
 
 impl Holder for ConnCore {
     fn held(&self) -> Held {
         let intake = &self.intake;
+        let (whole, unread) = intake.in_core();
         Held {
             read: intake.read.load(Ordering::Relaxed) as usize,
             room: intake.given.load(Ordering::Relaxed) as usize,
-            whole: intake.whole(),
+            whole,
+            unread,
             stuck: !intake.owes(Owes::Nothing),
             came: intake.came.load(Ordering::Relaxed),
         }
@@ -417,7 +426,8 @@ impl ConnCore {
         if let Some(room) = &intake.room {
             let read = intake.read.load(Ordering::Relaxed) as usize;
             let given = intake.given.load(Ordering::Relaxed) as usize;
-            allowed.own = OWN.saturating_sub(intake.whole());
+            let (whole, unread) = intake.in_core();
+            allowed.own = OWN.saturating_sub(whole + unread);
             let reading = &parser.reading;
             allowed.fits = allowed.own;
             if reading.record {
@@ -574,14 +584,22 @@ impl ConnCore {
 
     /// The core has admitted, or dropped, `bytes` of the packets of the
     /// connection, whose client owes that.
-    #[inline]
     pub(super) fn settle_input(self: &Arc<Self>, bytes: u32, owed: Owes) {
+        let unread = self.intake.unread.load(Ordering::Relaxed);
+        self.settle_answers(bytes, unread, owed);
+    }
+
+    /// `settle_input`, the long answers that have not left having `unread`
+    /// bytes.
+    #[inline]
+    pub(super) fn settle_answers(self: &Arc<Self>, bytes: u32, unread: u32, owed: Owes) {
         let intake = &self.intake;
-        if bytes == 0 && intake.owes(owed) {
+        if bytes == 0 && intake.owes(owed) && intake.unread.load(Ordering::Relaxed) == unread {
             return;
         }
         if let Some(room) = &intake.room {
             room.settle(self, Instant::now, |core| {
+                core.intake.unread.store(unread, Ordering::Relaxed);
                 let before = core.intake.whole.fetch_sub(bytes, Ordering::Relaxed);
                 debug_assert!(before >= bytes, "more than what has arrived");
                 if !core.intake.owes(owed) {

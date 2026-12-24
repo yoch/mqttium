@@ -258,6 +258,13 @@ fn a_short_pubrel_is_read_though_the_room_is_short() {
     side.connection.settle_input(2_043, Owes::Nothing);
     side.runs();
     assert_eq!(side.takes(), [0x30]);
+    // So does one behind an answer that fills what is its own.
+    side.connection.settle_answers(102, 2_043, Owes::Nothing);
+    side.sends(&whole(100));
+    assert!(side.takes().is_empty());
+    side.connection.settle_answers(0, 0, Owes::Nothing);
+    side.runs();
+    assert_eq!(side.takes(), [0x30]);
 }
 
 /// With properties, a PUBREL can be as long as any packet, and waits as one.
@@ -517,6 +524,11 @@ fn a_client_that_is_not_read_has_its_time_when_it_is() {
     let lane = reads(&side);
     assert!(lane > read && reads(&side) > lane);
     assert!(side.connection.leaves_unread());
+    // It has a long answer to read, and what it sent waits for the core.
+    side.connection.settle_answers(0, 500, Owes::Nothing);
+    let lane = reads(&side);
+    assert!(reads(&side) > lane);
+    side.connection.settle_answers(0, 0, Owes::Nothing);
     for owed in [Owes::Reading, Owes::Pubrel] {
         side.connection.settle_input(0, owed);
         let owes = reads(&side);

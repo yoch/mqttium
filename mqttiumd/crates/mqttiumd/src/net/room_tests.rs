@@ -102,6 +102,15 @@ impl Bench {
         self.change(index, |held| held.whole -= length);
     }
 
+    /// The core has served a request of `length` bytes, whose answer of
+    /// `answer` bytes does not leave.
+    fn answers(&self, index: usize, length: usize, answer: usize) {
+        self.change(index, |held| {
+            held.whole -= length;
+            held.unread += answer;
+        });
+    }
+
     fn stuck(&self, index: usize, stuck: bool) {
         self.change(index, |held| held.stuck = stuck);
     }
@@ -112,7 +121,7 @@ impl Bench {
             .leave(&self.connections[index], self.now, |connection| {
                 connection.set(|held| (held.read, held.room) = (0, 0));
             });
-        self.change(index, |held| held.whole = 0);
+        self.change(index, |held| (held.whole, held.unread) = (0, 0));
     }
 
     fn told(&self, index: usize) -> Vec<Verdict> {
@@ -384,6 +393,28 @@ fn one_client_is_closed_when_no_room_can_move() {
     assert_eq!((bench.told(0), bench.told(1)), (vec![HasRoom], vec![First]));
 }
 
+/// A long answer beside a request that the store has: the connection in turn
+/// waits for the store, however long it takes, and is closed only once all that
+/// it holds is unread.
+#[test]
+fn a_turn_waits_for_a_request_that_the_store_has_beside_an_unread_answer() {
+    let mut bench = taken_by_two(3);
+    assert!(bench.ask(2, MIB) && !bench.ask(0, MIB) && !bench.ask(1, MIB));
+    bench.ends(2);
+    bench.sends(2, MIB);
+    bench.answers(2, MIB, 300 * KIB);
+    assert!(!bench.ask(2, MIB));
+    assert_eq!((bench.told(2), bench.told(0)), (vec![First], vec![First]));
+    for _ in 0..3 {
+        bench.pass(20);
+        bench.look_at(2);
+        let told = |index| bench.told(index).contains(&Over);
+        assert!(!told(0) && !told(1) && !told(2));
+    }
+    bench.answers(2, MIB, 300 * KIB);
+    bench.closes_the_turn(2);
+}
+
 /// An output that is full for a moment closes nobody: the time during which
 /// nothing can move begins again.
 #[test]
@@ -457,6 +488,30 @@ fn a_silent_client_is_closed_and_a_slow_one_is_kept() {
         assert_eq!(bench.told(0), over, "after {second} s");
         assert_eq!((bench.told(1), bench.told(2)), (vec![], vec![]));
     }
+}
+
+/// In a shortage, a client that does not read its long answers is closed after
+/// its time, and one that has read them is not.
+#[test]
+fn a_client_that_reads_no_long_answer_is_closed_in_a_shortage() {
+    let mut bench = Bench::new(2 * MIB, 4);
+    for (index, answer) in [(0, 750 * KIB), (0, 750 * KIB), (1, 500 * KIB)] {
+        bench.sends(index, MIB);
+        bench.answers(index, MIB, answer);
+    }
+    assert_eq!(bench.count(), 2_000 * KIB - 2 * OWN);
+    bench.pass(600);
+    assert_eq!((bench.told(0), bench.told(1)), (vec![], vec![]));
+    assert!(bench.ask(2, MIB));
+    bench.ends(2);
+    assert!(!bench.ask(3, MIB));
+    bench.pass(4);
+    bench.change(1, |held| held.unread = 0);
+    assert_eq!(bench.told(0), []);
+    bench.pass(1);
+    bench.look_at(3);
+    assert_eq!((bench.told(0), bench.told(1)), (vec![Over], vec![]));
+    assert_eq!(bench.told(2), []);
 }
 
 /// A client that has had the time of a shortage is kept as long as there is

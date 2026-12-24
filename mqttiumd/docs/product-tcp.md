@@ -211,8 +211,9 @@ are any; it is 192 MiB where the system does not tell its memory. With delivery
 shards, each has an equal share of the two first parts.
 
 The packets that arrive count from their first byte until the broker has taken
-them: stored, answered or refused. Each connection has 2 KiB of its own, which
-does not count in the part. A packet that is longer than what is left of them
+them: stored, answered or refused. The answer to a long SUBSCRIBE or UNSUBSCRIBE,
+if it has more than 30 bytes, then counts in the place of its request until it
+has left. Each connection has 2 KiB of its own, which does not count in the part. A packet that is longer than what is left of them
 takes the room of its whole length, once, and is then read to its end. When the
 part is full, it waits, and the rest of it stays in the socket of its client,
 which TCP slows down. Those that wait are served in their order. A packet of 9
@@ -229,13 +230,15 @@ acknowledgements.
 Known limit: a client of MQTT 3.1.1 with more than eight messages at QoS 2 under
 way, whose PUBREL comes in a longer record, may lose its connection though it
 does all it can, when such clients alone fill the part. So may another client
-beside them with more than eight at QoS 2 under way, whatever its records. The
-session of each is kept.
+beside them with more than eight at QoS 2 under way, whatever its records. So may
+a client that reads slowly the answer to a SUBSCRIBE of more than about 2,000
+filters while others wait for room: what it reads gives it no time. The session
+of each is kept.
 
 While a client waits, one that holds room and whose packets the broker cannot
 take without it, because one or its TLS record is not whole or it owes a PUBREL
 or does not read its answers, has 5 seconds, and 1 second more for each 32 KiB
-that it sends.
+that it sends. So has one whose long answer has not left.
 Then its connection ends (`packet_room_needed`). The time that a client waits
 for room itself is not counted, there or in `mqttiumd_partial_packet_timeout`.
 When what the broker can store by itself would not be enough for the first that

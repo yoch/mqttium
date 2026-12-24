@@ -10,8 +10,9 @@
 //! The store frees most of the room by itself: the core admits what it can.
 //! Only the client frees the rest: a packet that is still arriving, whole
 //! packets behind eight exchanges that wait for its PUBREL, or behind answers
-//! that it does not read. There is a shortage when the free room, and what the
-//! store alone gives back, are less than what the first of the line needs.
+//! that it does not read, and its long answers, until they have left. There is
+//! a shortage when the free room, and what the store alone gives back, are less
+//! than what the first of the line needs.
 //! Then, and never otherwise:
 //!
 //! - the first of the line goes on past the limit, whatever it waits for, one
@@ -50,6 +51,9 @@ pub(crate) struct Held {
     pub read: usize,
     /// The room that the next packet was given: its whole length. None: 0.
     pub room: usize,
+    /// Its long answers that have not left: only its client gives them back, by
+    /// reading.
+    pub unread: usize,
     /// Its whole packets that the core has not admitted.
     pub whole: usize,
     /// These wait for what its client alone can do.
@@ -61,7 +65,7 @@ pub(crate) struct Held {
 
 impl Held {
     pub(super) fn all(self) -> usize {
-        self.read.max(self.room) + self.whole
+        self.read.max(self.room) + self.unread + self.whole
     }
 
     /// The part of it that is in the room.
@@ -236,7 +240,8 @@ impl<H> Entry<H> {
 
     /// The broker reads it, and its packets wait for its client.
     fn client_can_act(&self) -> bool {
-        let waited_for = self.held.room > 0 || self.held.stuck && self.in_room > 0;
+        let Held { stuck, unread, .. } = self.held;
+        let waited_for = self.held.room > 0 || (stuck || unread > 0) && self.in_room > 0;
         !self.ending && self.asks.is_none() && waited_for
     }
 
