@@ -1234,6 +1234,9 @@ pub(super) struct ConnCore {
     /// `recv` calls on the socket, counted for the tests of the read turn.
     #[cfg(test)]
     socket_reads: AtomicUsize,
+    /// The buffer of the TLS state after each release (`tls::Nothing`).
+    #[cfg(test)]
+    tls_buffers: Mutex<Vec<usize>>,
     /// Results the next TLS `recv` calls give instead of, or before, the
     /// socket's, for the tests of the read turn.
     #[cfg(test)]
@@ -1909,6 +1912,8 @@ impl ConnCore {
             written_before_arm: AtomicBool::new(false),
             #[cfg(test)]
             socket_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            tls_buffers: Mutex::default(),
             #[cfg(test)]
             scripted_reads: Mutex::new(VecDeque::new()),
             #[cfg(test)]

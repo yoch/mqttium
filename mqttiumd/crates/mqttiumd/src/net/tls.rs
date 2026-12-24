@@ -7,6 +7,8 @@ use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
 use std::io::BufRead as _;
 
 const READ_CHUNK: usize = 16 * 1024;
+/// What rustls reads at a time, and all its buffer holds between two records.
+const TLS_READ: usize = 4096;
 // In the pinned ring TLS 1.3 provider, a record is a five byte header,
 // 16-byte AEAD tag and one inner content-type byte beyond its plaintext.
 const RECORD_OVERHEAD: usize = 22;
@@ -64,6 +66,11 @@ pub(super) struct Machine {
     /// reported the end of the stream, an error or TCP urgent data clears it
     /// for the rest of the task's life (`Driven::readable`).
     short_rests: bool,
+    /// The records of the peer, as far as the socket was read.
+    records: Records,
+    /// The TLS state may have more than the 4 KiB its buffer starts with: a
+    /// read found some of a record in it (`Task::release_buffer`).
+    buffer_grown: bool,
     /// The time the handshake may take (`mqttiumd_tls_handshake_timeout`).
     handshake_timeout: Duration,
     /// Its place among the handshakes of its listener, until it ends.
@@ -88,6 +95,8 @@ impl Machine {
             eof: false,
             tls_failed: false,
             eof_reported: false,
+            records: Records::default(),
+            buffer_grown: false,
             handshake_timeout: HANDSHAKE_TIMEOUT,
             place: None,
         }
@@ -175,10 +184,47 @@ fn plain_ended(read: io::Result<usize>, partial: bool) -> Result<usize, &'static
     }
 }
 
+/// Where the bytes read from the socket stand in the records that carry them.
+#[derive(Default)]
+struct Records {
+    /// The header of the record being read, and how much of it has come.
+    header: ([u8; 5], usize),
+    /// What is still to come of its body.
+    missing: usize,
+}
+
+impl Records {
+    /// No record has begun that is not whole.
+    const fn between(&self) -> bool {
+        self.header.1 == 0 && self.missing == 0
+    }
+
+    fn follow(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let (header, came) = &mut self.header;
+            let take;
+            if self.missing > 0 {
+                take = bytes.len().min(self.missing);
+                self.missing -= take;
+            } else {
+                take = bytes.len().min(header.len() - *came);
+                header[*came..*came + take].copy_from_slice(&bytes[..take]);
+                *came += take;
+                if *came == header.len() {
+                    *came = 0;
+                    self.missing = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                }
+            }
+            bytes = &bytes[take..];
+        }
+    }
+}
+
 /// The socket as rustls reads it. `short` notes a read that returned data
 /// but less than it asked for: the socket held no more at that instant.
 struct Ciphertext<'a> {
     core: &'a ConnCore,
+    records: &'a mut Records,
     short: bool,
 }
 
@@ -216,7 +262,19 @@ impl io::Read for Ciphertext<'_> {
         let result = (&self.core.stream).read(into);
         let count = result?;
         self.short = count != 0 && count < asked;
+        self.records.follow(&into[..count]);
         Ok(count)
+    }
+}
+
+/// A read that brings nothing and asks the system nothing: it notes the
+/// room it was offered.
+struct Nothing(usize);
+
+impl io::Read for Nothing {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        self.0 = into.len();
+        Err(io::ErrorKind::WouldBlock.into())
     }
 }
 
@@ -574,8 +632,10 @@ impl Task {
         if !self.state.wants_read() || (!handshake && !self.machine.read_owed) {
             return Ok(CipherRead::Drained);
         }
+        self.machine.buffer_grown |= handshake || !self.machine.records.between();
         let mut reader = Ciphertext {
             core: &self.core,
+            records: &mut self.machine.records,
             short: false,
         };
         match self
@@ -610,6 +670,19 @@ impl Task {
                 }
             }
             Err(_) => Err("tls_read_io"),
+        }
+    }
+
+    /// Gives back what the buffer of the TLS state took for a long record, up
+    /// to 32 KiB that a client at rest would keep: it has `TLS_READ` again
+    /// once a read finds it empty, even one that brings nothing.
+    fn release_buffer(&mut self) {
+        if self.machine.buffer_grown && self.machine.records.between() {
+            let mut offered = Nothing(usize::MAX);
+            let _ = self.state.read_tls(&mut offered);
+            self.machine.buffer_grown = offered.0 > TLS_READ;
+            #[cfg(test)]
+            self.core.tls_buffers.lock().unwrap().push(offered.0);
         }
     }
 
@@ -1268,6 +1341,7 @@ impl Task {
             self.machine.eof_reported = true;
             progressed = true;
         }
+        self.release_buffer();
         if heard_packet {
             record_heard(&self.core);
         }
@@ -2693,6 +2767,62 @@ pub(super) mod tests {
         rested(&connection, "the transport never rested");
         connection.close();
         let _ = ended(&pool, &connection, Instant::now(), 0);
+    }
+
+    /// The buffer that a long record took is given back once the record is
+    /// whole, before its packets are taken and without another read of the
+    /// socket; not while the record waits for its last byte.
+    #[test]
+    fn the_buffer_of_a_long_record_is_given_back_once_it_is_whole() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = quiet(&pool, &pki);
+        let released = || std::mem::take(&mut *connection.core.tls_buffers.lock().unwrap());
+        within("the buffer of the handshake was kept", || {
+            released().last() == Some(&TLS_READ)
+        });
+        const PINGS: usize = RECORD_BODY / 2;
+        let record = sealed(&mut client, &[0xc0, 0].repeat(PINGS));
+        assert_eq!(record.len(), RECORD_BODY + RECORD_OVERHEAD, "one record");
+        let (last, begun) = record.split_last().unwrap();
+        let before = connection.socket_reads();
+        client.sock.write_all(begun).unwrap();
+        within("the record was not read", || {
+            connection.socket_reads() - before > begun.len() / TLS_READ
+        });
+        rested(&connection, "the transport never rested");
+        assert_eq!(released(), [0; 0], "a record that is not whole");
+        client.sock.write_all(&[*last]).unwrap();
+        let buffers = std::cell::RefCell::new(Vec::new());
+        within("the buffer was kept", || {
+            buffers.borrow_mut().extend(released());
+            !buffers.borrow().is_empty()
+        });
+        assert_eq!(buffers.into_inner(), [TLS_READ]);
+        pings(&connection, PINGS, "packets of the record were stranded");
+        connection.close();
+        let _ = ended(&pool, &connection, Instant::now(), 0);
+    }
+
+    /// Wherever the reads cut them, the headers tell when no record is begun.
+    #[test]
+    fn records_are_followed_across_any_cut() {
+        let mut stream = Vec::new();
+        let mut ends = Vec::new();
+        for body in [0u16, 1, 300, 5] {
+            stream.extend([0x17, 3, 3]);
+            stream.extend(body.to_be_bytes());
+            stream.resize(stream.len() + usize::from(body), 0xff);
+            ends.push(stream.len());
+        }
+        for size in 1..=stream.len() {
+            let (mut records, mut read) = (Records::default(), 0);
+            for piece in stream.chunks(size) {
+                records.follow(piece);
+                read += piece.len();
+                assert_eq!(records.between(), ends.contains(&read), "{read} by {size}");
+            }
+        }
     }
 
     /// A last record and the end of the stream behind one edge, after the
