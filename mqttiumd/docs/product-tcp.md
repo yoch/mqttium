@@ -907,8 +907,12 @@ connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
 a volatile queue of 32,768 entries. The memory of both is that of
 `mqttiumd_transit_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
-account has 65,536 references and 32,768 exchange slots, and the memory
-`mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
+account has 65,536 references, 98,304 exchange slots and the memory
+`mqttiumd_stored_messages_limit` gives the stored messages. The slots are eight
+for each session, for incoming QoS 2, and one for each message the store may
+hold, which an outgoing QoS 1 or 2 message takes until its client has
+acknowledged it: what some clients leave unacknowledged takes no slot of the
+others. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
 eight announced by the broker is the incoming limit. QoS 0 uses no such slot.
 
@@ -1887,12 +1891,14 @@ QoS1/2 retained changes, complete live fanout, reference/account updates and
 receipt are one admission transaction. QoS2 changes at admission before PUBREC;
 PUBREL only releases its inbound marker. Retained QoS0 uses its own durable
 operation without a Packet Identifier, acknowledgement, inbound slot or Receive
-Maximum credit. Up to 256 of its commands are held at once, within their quarter
-of the room of the messages being accepted, and at most half of the commands
-that the store is given at once are theirs. None waits for another, nor does a
-SUBSCRIBE wait for them, even if the outcome of one is uncertain. The values
-keep their order on each topic. One that the store refused without executing it
-is issued again, once the later ones of its topic are answered and no
+Maximum credit. As many of its commands are held at once as one commit takes
+(64 with `durable`, 256 with `log` or `volatile`), within their quarter of the
+room of the messages being accepted, and at most half of the commands that the
+store is given at once are theirs. The message of another client is thus behind
+those of one commit at most, however long the flow is. None waits for another,
+nor does a SUBSCRIBE wait for them, even if the outcome of one is uncertain. The
+values keep their order on each topic. One that the store refused without
+executing it is issued again, once the later ones of its topic are answered and no
 subscription change or session command is in flight. It is dropped instead once
 a later value or clear of its topic is committed, or once the session of its
 publisher has ended. A client that subscribed between the two issues gets it

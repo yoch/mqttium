@@ -3252,7 +3252,7 @@ pub(super) fn runtime_on_boot<'a>(
     owner.set_message_size_limit(limits.settings.message_size_limit);
     owner.set_queue_limit(limits.settings.max_queued_messages);
     owner.set_retained_in_flight(
-        super::retained_in_flight(limits.in_flight),
+        super::retained_in_flight(limits.in_flight, boot.storage_mode),
         accepting_retained,
     );
     // The direct writer applies a business Persist when the sink accepts it

@@ -90,10 +90,12 @@ pub(super) const fn page_quota(in_flight: usize) -> usize {
         WRITER_INPUTS - 1
     }
 }
-/// The retained messages at QoS 0 with the writer at once: half of its
-/// commands, the rest is for the others (`Owner::set_retained_in_flight`).
-const fn retained_in_flight(in_flight: usize) -> usize {
-    in_flight / 2
+/// The retained messages at QoS 0 with the writer at once: as many as one
+/// commit takes, since the command of another client is executed behind them,
+/// and half of the writer's commands at most, the rest is for the others
+/// (`Owner::set_retained_in_flight`).
+fn retained_in_flight(in_flight: usize, store: crate::writer::StorageMode) -> usize {
+    crate::writer::commit_group(store).min(in_flight / 2)
 }
 const DEADLINE_INPUTS: usize = 4;
 /// The core's continuations at a time (`Reserved::Continuation`): its
