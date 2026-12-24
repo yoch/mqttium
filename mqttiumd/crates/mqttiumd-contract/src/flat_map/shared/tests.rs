@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::{format, vec::Vec};
 
 use super::*;
+use crate::flat_map::MIN_CAPACITY;
 use crate::ids::{DeliveryId, LogicalOwnerId, PublicationId, RunEpoch, StoreIncarnation};
 
 type Deliveries<V> = ScopedSharedMap<DeliveryId, V>;
@@ -30,13 +31,16 @@ fn random(seed: u64) -> impl FnMut() -> u64 {
 
 impl<K: BlockKey, V> SharedMap<K, V> {
     fn sizes(&self) -> impl Iterator<Item = usize> + '_ {
-        self.tables.iter().map(|table| table.read().map.len())
+        self.tables.iter().map(|table| table.read().len())
     }
 
     fn places(&self) -> usize {
-        (self.tables.iter())
-            .map(|table| table.read().map.slots())
-            .sum()
+        self.tables.iter().map(|table| table.read().places()).sum()
+    }
+
+    /// The rows that the map has room for.
+    fn room(&self) -> usize {
+        self.tables.iter().map(|table| table.read().room()).sum()
     }
 
     /// The next insertion, or the next removal, adds a table or takes one
@@ -51,7 +55,9 @@ impl<K: BlockKey, V> SharedMap<K, V> {
     fn check(&self) {
         let tables = self.tables.len();
         for (at, table) in self.tables.iter().enumerate() {
-            assert!((table.read().map.keys()).all(|key| Self::at(*key, tables) == at));
+            let table = table.read();
+            table.check();
+            assert!(table.iter().all(|(key, _)| Self::at(*key, tables) == at));
         }
         assert_eq!(self.sizes().sum::<usize>(), self.len);
         assert!(self.len <= TABLE_ROWS * tables);
@@ -393,11 +399,28 @@ fn a_map_gives_back_the_places_it_no_longer_needs() {
         }
         assert_eq!(map.len() as u64, kept + 1_000);
         assert!(map.places() <= 3 * map.len(), "{kept}: {}", map.places());
+        let (room, rows) = (map.room(), map.len());
+        assert!(room * 10 <= rows * 12, "{kept}: room for {room}");
         for key in 0..kept + 600_000 {
             map.remove(&key);
         }
         assert_eq!((map.len(), map.places()), (0, MIN_CAPACITY));
     }
+}
+
+/// Whatever the number of rows, the map has room for a sixth more at most: it
+/// grows by blocks and never doubles.
+#[test]
+fn a_map_has_little_room_beyond_its_rows() {
+    let mut map = SharedMap::new();
+    for key in 0..300_000u64 {
+        map.insert(key, ());
+        if key >= 4_096 && key % 512 == 0 {
+            let (room, rows) = (map.room(), map.len());
+            assert!(room * 6 <= rows * 7, "{rows} rows, room for {room}");
+        }
+    }
+    map.check();
 }
 
 /// The ring has places for the blocks that hold a row, and for one more.
