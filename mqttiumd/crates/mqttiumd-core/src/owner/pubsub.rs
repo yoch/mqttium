@@ -385,12 +385,17 @@ pub const QOS0_WINDOW: usize = 224;
 
 /// The bytes of these frames that end the window before their number does:
 /// messages of 1 KiB fill both. Below it one more message leaves, whatever its
-/// length. What is being written cannot give way to another message, so a
-/// connection that takes nothing gets no more than that. The written frames
-/// come back to the owner once in a turn of the runtime: one that has taken all
-/// it was given while others waited for it may have twice as many bytes the
-/// next time, as far as `VolatileQueue::free` goes. It is back here once
-/// nothing is left for it.
+/// length. What is being written cannot give way to another message, so the
+/// limit of a connection grows only with what it takes. The written frames come
+/// back to the owner once in a turn of the runtime, so a connection gets in one
+/// what it may have in flight. One that was given as much as its limit, and has
+/// written it all while others waited for it, may have twice as much the next
+/// time, as far as `VolatileQueue::free` goes. It is back here once nothing is
+/// left for it.
+///
+/// Written means that the system has taken it, not that the client has read it.
+/// So the limit of a client that reads nothing grows too, to these bytes and as
+/// many as the system keeps for it at most.
 pub(super) const QOS0_BYTES: u64 = 256 * 1024;
 
 /// Product cap on the outgoing QoS 1/2 PUBLISH window negotiated with each peer.
@@ -414,6 +419,8 @@ struct Lane {
     writing: u64,
     /// How many it may have, if that is more than `QOS0_BYTES`.
     grown: u64,
+    /// Those written since it last had none in flight.
+    taken: u64,
     parked: VecDeque<Volatile>,
     /// The bytes that wait.
     waiting: u64,
@@ -550,8 +557,8 @@ impl VolatileQueue {
 
     /// What the connections may still have in flight beyond `QOS0_BYTES` each:
     /// half of `limit` for them all, so that the other half stays for what
-    /// waits, which gives way. One never has more than what it leaves: a
-    /// quarter if it is alone.
+    /// waits, which gives way. One gets no more than what it leaves: a quarter
+    /// if it is alone. Each may pass this by one message (`plan_qos0_continue`).
     fn free(&self, limit: u64) -> u64 {
         (limit / 2).saturating_sub(self.writing)
     }
@@ -956,8 +963,17 @@ impl VolatileQueue {
             }
             lane.window = lane.window.saturating_sub(1);
             lane.writing = lane.writing.saturating_sub(bytes);
-            if written && lane.window == 0 && !lane.parked.is_empty() {
-                lane.grown = lane.grown.max(QOS0_BYTES).saturating_mul(2);
+            if written {
+                lane.taken = lane.taken.saturating_add(bytes);
+            }
+            if lane.window == 0 {
+                // It took all. Its limit held it back if it was given as much:
+                // short messages are held back by their number.
+                let limit = lane.grown.max(QOS0_BYTES);
+                if lane.taken >= limit && !lane.parked.is_empty() {
+                    lane.grown = limit.saturating_mul(2);
+                }
+                lane.taken = 0;
             }
         }
         self.lane_done(generation);
@@ -1282,13 +1298,14 @@ impl State {
     /// Whether a connection that holds `held` bytes of stored messages may have
     /// `bytes` more loaded beside `taken`: up to `CLIENT_BYTES`, or to
     /// `CLIENT_MOST` as long as the whole stays within half of the part. Beside
-    /// that half any message has room (`has_room`), so what is loaded past the
-    /// first limit never makes anybody wait, whoever holds it.
+    /// that half any message has room (`has_room`): by itself, what is loaded
+    /// past the first limit makes nobody wait. The first limits of others may
+    /// fill the rest afterwards, and a read waits then until some of it is
+    /// written, whichever part that is.
     ///
     /// The limit at QoS 0 (`QOS0_BYTES`) is another rule on purpose. What is
     /// given there cannot be dropped any more, and nobody is closed before
-    /// messages are lost: a client that takes nothing must stay at the first
-    /// limit, so its limit grows only with what it takes.
+    /// messages are lost: that limit grows only with what the client takes.
     pub(super) fn takes_more(&self, held: u64, taken: u64, bytes: u64) -> bool {
         held < CLIENT_BYTES
             || held < CLIENT_MOST && taken.saturating_add(bytes) <= self.outgoing_limit / 2
@@ -2521,7 +2538,9 @@ impl Owner {
             }
             let reason = self.qos0_drop_reason(v, true)?;
             // It had room when it came among those to serve, and sends one
-            // message even if others have taken that room since.
+            // message even if others have taken that room since. So each of
+            // those to serve may pass by one message the half that
+            // `VolatileQueue::free` leaves to all.
             let stays = volatile.parked(generation) > 1
                 && (closed
                     || reason.is_some()
@@ -3541,7 +3560,8 @@ impl Owner {
             draft.page_refused = true;
             return Err(Stop::Need(CapacityNeed {
                 resource: Resource::PayloadBytes,
-                amount: bytes,
+                // It can go on with the least page, whatever it would ask for.
+                amount: connections.page_bytes(generation),
                 wake: WakeCondition::ResourceReleased,
             }));
         }

@@ -860,6 +860,58 @@ fn a_client_that_reads_gets_long_stored_messages_in_few_turns() {
     assert_eq!(turns, [18, 18, 12]);
 }
 
+/// A read that finds no row waits for the room of the least page, not for that
+/// of the long one that it would ask for.
+#[test]
+fn a_read_without_a_row_waits_for_the_least_page() {
+    let store = stored(2, 40);
+    let mut owner = world();
+    owner.mark_session_dirty(TARGET, true);
+    let read = run(&mut owner, Vec::new()).1.unwrap().0;
+    let mut effects = apply(
+        &mut owner,
+        Input::WorkPage {
+            effect: read,
+            session: TARGET,
+            items: BoundedVec::from_slice(&store[..1], 1).unwrap(),
+            next: Some(store[0].cursor()),
+            left_out: carried(&store[1]),
+            frontier: None,
+            read_rev: Revision::new(99),
+        },
+    );
+    let mut others = 100..;
+    while owner.pubsub.free_rows() > 0 {
+        let row = Delivery::metadata(
+            WorkCursor::unordered(delivery(others.next().unwrap())),
+            OTHER,
+            Revision::new(1),
+            Qos::AtLeastOnce,
+            None,
+        );
+        owner.pubsub.deliveries.push(row).unwrap();
+    }
+    // The message is claimed and sent, then the next page is wanted.
+    loop {
+        let Some((effect, asked)) = effects.pop() else {
+            owner.pubsub.rebuild_indices();
+            match owner.step_checked(Input::WorkAvailable { session: TARGET }, TURN) {
+                StepOutcome::Applied { .. } => effects = drain(&mut owner),
+                StepOutcome::NeedCapacity { need, .. } => {
+                    assert_eq!(need.amount, PAGE_BYTES);
+                    return;
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(!effects.is_empty(), "nothing is asked for");
+            continue;
+        };
+        if let Effect::Persist { command } = asked {
+            effects.extend(known(&mut owner, effect, &command));
+        }
+    }
+}
+
 /// What a client holds past 64 KiB stays within half of the room, beside which
 /// a message of any length has some: it makes nobody wait.
 #[test]

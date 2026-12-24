@@ -5932,6 +5932,47 @@ fn a_client_gets_more_only_if_it_took_all_while_others_waited() {
     assert_eq!(frames.len(), 4, "it begins again");
 }
 
+/// Short messages are held back by their number, not by their bytes: taking
+/// them all gives no more bytes, however many times. The long ones that come
+/// after them are four at a time.
+#[test]
+fn short_messages_give_no_more_bytes_to_their_client() {
+    let mut world = burst_world_of(1 << 24);
+    let mut order = 0;
+    let mut frames = Vec::new();
+    for turn in 0..7 {
+        for _ in 0..300 {
+            order += 1;
+            world.applied(qos0_of(order, 1_000));
+        }
+        for (effect, connection, _) in core::mem::take(&mut frames) {
+            world.applied(frame_written(effect, connection));
+        }
+        frames = volatile_frames(&run_volatile(&mut world), 11);
+        assert_eq!(frames.len(), 224, "turn {turn}");
+    }
+    let short = order;
+    for _ in 0..16 {
+        order += 1;
+        world.applied(qos0_of(order, 64 << 10));
+    }
+    let mut turns = Vec::new();
+    while !frames.is_empty() {
+        let long = frames.iter().filter(|frame| frame.2 > short).count();
+        if long > 0 {
+            turns.push(long);
+        }
+        for (effect, connection, _) in core::mem::take(&mut frames) {
+            world.applied(frame_written(effect, connection));
+        }
+        frames = volatile_frames(&run_volatile(&mut world), 11);
+    }
+    // The first ones leave beside the last short ones, up to 256 KiB.
+    assert!((3..=4).contains(&turns[0]), "{turns:?}");
+    assert!(turns[1] <= 8, "{turns:?}");
+    assert_eq!(turns.iter().sum::<usize>(), 16);
+}
+
 /// Frames that end without being written say nothing of what the client takes.
 #[test]
 fn a_frame_that_was_not_written_gives_no_more_to_its_client() {
