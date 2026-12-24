@@ -3993,7 +3993,7 @@ fn a_removal_overtaken_by_the_end_of_its_session_is_no_fault() {
         let mut owner = never_sent_and_expired();
         let (removal_effect, removal) = next_removal(&mut owner).expect("a removal");
         let (effect, end) = session_end(&mut owner);
-        let _ = apply(&mut owner, outcome(removal_effect, &removal, gone.clone()));
+        let _ = apply(&mut owner, outcome(removal_effect, &removal, gone));
         if ends {
             let _ = apply(&mut owner, outcome(effect, &end, session_ended()));
             assert!(next_removal(&mut owner).is_none());
