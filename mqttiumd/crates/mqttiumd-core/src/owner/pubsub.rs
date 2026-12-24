@@ -2220,14 +2220,21 @@ impl Owner {
             expiry: *expiry,
             properties: properties.clone(),
         };
+        // Only a delivery shard may not know the connection yet: without one, a
+        // receiver costs one search.
+        let connection_of = |session| {
+            if self.delegated_deliveries {
+                self.settled_connection(session)
+            } else {
+                self.connection_of(session)
+            }
+        };
         let targets = selected.iter().map(|target| super::DelegatedQos0Target {
             target: target.session,
-            connection: self
-                .settled_connection(target.session)
-                .map(|generation| ConnectionKey {
-                    session: target.session,
-                    generation,
-                }),
+            connection: connection_of(target.session).map(|generation| ConnectionKey {
+                session: target.session,
+                generation,
+            }),
             retain: false,
         });
         admit(self.plan_live(message, targets, selected.len(), draft)?)
