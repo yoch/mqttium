@@ -1533,10 +1533,10 @@
         "source": "audit:certify-wave10 (217423fa)"
       },
       "reviewed": {
-        "by": "independent review, QoS 0 order",
-        "at": "81212936c",
+        "by": "independent review, the count of the send window",
+        "at": "637f9a565",
         "witness": "23e10bafc3744189d2158dc66fc61246a15512b424188de46513de95ab925e61",
-        "mutant": "74f9dd776c788cc48c0b576ae0d8e347c7d1f2a73af0b59e4bb33acbe4decaf4"
+        "mutant": "7037a4eb32cae1f14620a1743350a800a0c0694c0cef75e281156e7dd17e3436"
       },
       "excludes": "Excludes withholding PUBACK or failing to deliver the incoming QoS 1 publication at zero send quota, and withholding PINGRESP while that quota remains zero."
     },
