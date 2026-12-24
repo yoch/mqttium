@@ -506,8 +506,9 @@ fn the_limit_of_an_end_asks_for_the_next_visit() {
     });
 }
 
-/// A visit reads 32 packets at most. What its transport still has is read
-/// too while the line holds the end: it may be what the line waits for.
+/// Among more than 32 connections a visit reads 16 packets at most. While the
+/// line holds the end, the visit that leaves packets in the transport asks for
+/// the next one: nothing else is sure to come before the limit of the end.
 #[test]
 fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
     with_held_stores(|mut world| {
@@ -515,19 +516,35 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
         world.given();
         world.publishes(AT_LEAST_ONCE, b'a');
         let generation = world.publisher.0;
+        until(world.runtime, |r| {
+            r.deferred_by_conn.contains_key(&generation)
+        });
         // As after a visit that a packet kept in the connection ended.
-        let peer = world.runtime.peers.get_mut(&generation).unwrap();
-        peer.cold_mut().end_wait = Some(EndWait {
+        let publisher = world.runtime.peers.get_mut(&generation).unwrap();
+        publisher.cold_mut().end_wait = Some(EndWait {
             since: Some(Instant::now()),
             input: None,
             in_line: true,
             taken: 0,
         });
-        // The answers to the PINGREQ are written, and no report of it asks for
-        // a visit.
-        peer.io.pause_wire_progress(true);
-        let pings = [0xc0, 0].repeat(net::INPUT_SLOTS);
+        let pings = [0xc0, 0].repeat(20);
         ends_with(world.runtime, generation, &world.publisher.1, &pings);
+        let others: Vec<_> = (0..32).map(|_| peer(world.runtime)).collect();
+        for (other, _) in &others {
+            world.runtime.pending_peers.insert(*other);
+        }
+        world.runtime.pending_peers.insert(generation);
+        pump(world.runtime);
+        let publisher = &world.runtime.peers[&generation];
+        let cold = publisher.cold.as_deref().expect("the line holds the end");
+        assert!(cold.waits_in_line(), "the line does not hold the end");
+        assert!(!cold.holds_packets(), "a packet is kept in the connection");
+        assert!(publisher.io.has_pending_incoming(), "one visit read it all");
+        let mut listed = world.runtime.pending_peers.iter();
+        assert!(
+            listed.any(|&listed| listed == generation),
+            "nothing asks for the visit that reads the rest"
+        );
         until(world.runtime, |r| {
             end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
         });
