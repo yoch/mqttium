@@ -238,6 +238,22 @@ the message reaches the receivers it has room for and is lost for the others,
 with the reason `capacity_exceeded`. One at QoS 1 or 2 waits in the store, and
 is read for a client once less than 64 KiB is being written to it.
 
+What is being written at QoS 0 does not give way to another message, so each
+client has a limit for it: 256 KiB, and the message that passes it. One that
+has taken all it was given while others waited for it may have twice as much the
+next time. All of them together never have more than half of the share that way,
+nor one of them more than it leaves to the others: a quarter of the share if it
+is alone. It is back at 256 KiB when nothing is left for it. A client that read
+quickly and stops can thus keep a quarter of the share, until it is closed as
+below or takes it. What the system keeps for its connection counts as taken,
+even if the client reads nothing.
+
+That limit is also what a client can get in one turn of the broker, in which a
+publisher can send 32 messages. A quarter of the share is that many messages of
+240 KiB on a machine of 1 GiB, and of 32 KiB where the share is the smallest,
+4 MiB. If longer ones come without a pause, some may be lost for a client that
+reads: raise `mqttiumd_transit_messages_limit`.
+
 When messages lack room, the broker looks at the clients that hold some: each
 has 2 s to take 1 KiB, counted from the first look that sees something to write
 for it. One that takes as much, or all that was to be written for it, has 2 s
@@ -1037,7 +1053,8 @@ a correlated outcome. For ordinary live QoS 0 deliveries, output saturation retu
 refusal to the owner for an explicit drop. The owner
 paces QoS 0 per connection
 ([ADR 0063](decisions/0063-qos0-paced-per-connection.md)): at most 224 QoS 0
-frames, and 256 KiB unless one is longer, are in the output queue of a
+frames, or fewer if they reach the limit in bytes of the client (above, with
+`mqttiumd_transit_messages_limit`), are in the output queue of a
 connection, which has 256 places, and the
 next ones leave as writes complete. Up to 1,024 deliveries wait for a connection,
 in order; past that the oldest is dropped with `output_saturated`. For a required retained replay at QoS 0, a full queue

@@ -331,8 +331,8 @@ places and an output queue of two frames; one control frame may enter the
 queue of the slow one. An emitted frame holds its place of the window
 after the wire write, until its receipt is applied.
 
-The product: `QOS0_WINDOW` = 224 frames in flight per connection, or
-`QOS0_BYTES` = 256 KiB of them if that comes first, `QOS0_PARKED` = 1,024
+The product: `QOS0_WINDOW` = 224 frames in flight per connection, or fewer if
+their bytes come to a limit first, `QOS0_PARKED` = 1,024
 deliveries waiting per connection, and `OUTPUT_SLOTS` = 256 places in the
 output queue, of which `QOS0_OUTPUT_RESERVE` = 32 are left to other frames (a
 compile-time assertion of `net.rs`). The finite inputs stay within the
@@ -341,8 +341,15 @@ connections that hold the most is dropped, the oldest first
 (`VolatileQueue::give_way`). That too is taken from the front of a lane, and
 leaves a gap.
 
-Abstracted away: the pending queue shared by all connections (`Arrive` is
-the continuation taking its oldest delivery), the round-robin among ready
+Abstracted away: the limit in bytes, which moves. It is `QOS0_BYTES` =
+256 KiB, twice as many each time the client has taken all that was in flight
+while others waited, as far as half of the queue goes for all the connections,
+and 256 KiB again once nothing is left for the client. The properties below hold whatever it is,
+because a lane with nothing in flight always has room, one that is among those
+to serve sends a message even if its limit fell since, and the plan and the
+application of the end of a frame ask the same function
+(`Lane::wakes_without`). Also the pending queue shared by all connections
+(`Arrive` is the continuation taking its oldest delivery), the round-robin among ready
 lanes (weak fairness of `Serve` on both lanes stands for it), expiry, a
 packet too large, the end of a connection. Deliveries consumed from the
 store, retained replay and transport failure have other state. Only the

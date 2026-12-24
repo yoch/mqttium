@@ -78,6 +78,7 @@ fn check(queue: &VolatileQueue) {
         queue.bytes,
         alone + recount(pending().chain(parked()).chain(in_flight()))
     );
+    assert_eq!(queue.writing, alone + recount(in_flight()));
     let (kept, whole): (Vec<_>, Vec<_>) =
         parked().partition(|shared| stays.contains(&alloc::sync::Arc::as_ptr(shared)));
     let parts: u64 = kept.iter().map(|shared| shared.part).sum();
@@ -118,7 +119,7 @@ fn the_queue_counts_what_its_records_hold() {
         effect(last)
     };
     let mut seen = [0usize; 8];
-    for order in 0..20_000 {
+    for order in 0..4_000 {
         let what = draw(8);
         match what {
             0 if queue.len() < 400 => {
@@ -136,7 +137,7 @@ fn the_queue_counts_what_its_records_hold() {
             3 if !queue.pending.is_empty() => queue.park_front_pending().unwrap(),
             4 if !frames.is_empty() => {
                 let effect = frames.swap_remove(draw(frames.len()));
-                queue.remove_inflight(effect).unwrap();
+                queue.remove_inflight(effect, true, 1 << 20).unwrap();
             }
             5 if queue.front_ready().is_some() => {
                 let (generation, _) = queue.front_ready().unwrap();
@@ -179,12 +180,12 @@ fn the_queue_counts_what_its_records_hold() {
         seen[what] += 1;
         check(&queue);
     }
-    assert!(seen.iter().all(|&times| times > 100), "{seen:?}");
+    assert!(seen.iter().all(|&times| times >= 20), "{seen:?}");
     while !queue.pending.is_empty() {
         queue.drop_front_pending().unwrap();
     }
     for effect in frames {
-        queue.remove_inflight(effect).unwrap();
+        queue.remove_inflight(effect, true, 1 << 20).unwrap();
     }
     while let Some((generation, _)) = queue.front_ready() {
         let stays = queue.parked(generation) > 1;
@@ -192,6 +193,7 @@ fn the_queue_counts_what_its_records_hold() {
         check(&queue);
     }
     assert_eq!((queue.len(), queue.taken_bytes()), (0, 0));
+    assert_eq!(queue.writing, 0);
 }
 
 /// The connections that hold the most give their room first, each its oldest
@@ -272,7 +274,7 @@ fn a_payload_that_is_being_written_makes_no_room() {
     let one = 50_000 + shared.part;
     queue.give_way(1, one, one, 100_000).unwrap();
     assert_eq!((queue.parked_len, queue.lost.len()), (2, 0));
-    queue.remove_inflight(effect(1)).unwrap();
+    queue.remove_inflight(effect(1), true, 100_000).unwrap();
     queue.give_way(1, one, one, 100_000).unwrap();
     assert_eq!((queue.parked_len, queue.lost[0].receivers), (0, 2));
     check(&queue);

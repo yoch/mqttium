@@ -5876,6 +5876,210 @@ fn the_window_of_a_connection_counts_its_bytes() {
     assert_eq!(seen, [vec![4], vec![5], vec![], vec![], vec![6], vec![]]);
 }
 
+/// A turn of the runtime tells the owner of all the frames written since the
+/// last one: a client gets in a turn what it may have in flight, no more. One
+/// that takes all it is given gets twice as much the next time.
+#[test]
+fn a_client_that_reads_gets_long_messages_in_few_turns() {
+    const COUNT: u64 = 64;
+    let mut world = burst_world_of(1 << 24);
+    for order in 1..=COUNT {
+        world.applied(qos0_of(order, 64 << 10));
+    }
+    let mut frames = volatile_frames(&run_volatile(&mut world), 11);
+    let (mut turns, mut read) = (Vec::new(), Vec::new());
+    while !frames.is_empty() {
+        turns.push(frames.len());
+        for (effect, connection, order) in frames {
+            read.push(order);
+            world.applied(frame_written(effect, connection));
+        }
+        frames = volatile_frames(&run_volatile(&mut world), 11);
+    }
+    assert_eq!(read, (1..=COUNT).collect::<Vec<_>>());
+    assert_eq!(turns, [4, 8, 16, 32, 4]);
+}
+
+/// One that has something left to write each time is not waiting for the
+/// broker: it gets no more than 256 KiB, however long it goes on. Neither does
+/// one that took all it had, once nothing waited for it any more.
+#[test]
+fn a_client_gets_more_only_if_it_took_all_while_others_waited() {
+    let mut world = burst_world_of(1 << 24);
+    let mut order = 0;
+    let mut frames = Vec::new();
+    for turn in 0..100 {
+        order += 1;
+        world.applied(qos0_of(order, 64 << 10));
+        if turn > 10 {
+            let (effect, connection, _) = frames.remove(0);
+            world.applied(frame_written(effect, connection));
+        }
+        frames.extend(volatile_frames(&run_volatile(&mut world), 11));
+        assert!(frames.len() <= 4, "{} at turn {turn}", frames.len());
+    }
+    while !frames.is_empty() {
+        for (effect, connection, _) in core::mem::take(&mut frames) {
+            world.applied(frame_written(effect, connection));
+        }
+        frames = volatile_frames(&run_volatile(&mut world), 11);
+    }
+    for _ in 0..8 {
+        order += 1;
+        world.applied(qos0_of(order, 64 << 10));
+    }
+    let frames = volatile_frames(&run_volatile(&mut world), 11);
+    assert_eq!(frames.len(), 4, "it begins again");
+}
+
+/// Frames that end without being written say nothing of what the client takes.
+#[test]
+fn a_frame_that_was_not_written_gives_no_more_to_its_client() {
+    let mut world = burst_world_of(1 << 24);
+    for order in 1..=16 {
+        world.applied(qos0_of(order, 64 << 10));
+    }
+    let mut frames = volatile_frames(&run_volatile(&mut world), 11);
+    for turn in 0..4 {
+        assert_eq!(frames.len(), 4, "turn {turn}");
+        for (effect, connection, _) in frames {
+            world.applied(Input::Qos0EmitRefused {
+                effect,
+                connection,
+                reason: crate::contract::pubsub::Qos0DropReason::MessageExpired,
+            });
+        }
+        frames = volatile_frames(&run_volatile(&mut world), 11);
+    }
+    assert!(frames.is_empty());
+}
+
+/// A client that read quickly stops: it keeps what it was given, a quarter of
+/// the room and no more. The other one goes on with half of what is left of half
+/// of the room, and never waits for the end of the first.
+#[test]
+fn a_client_that_stops_leaves_room_in_flight_for_the_others() {
+    let mut world = burst_world_of(4 << 20);
+    let mut order = 0;
+    let mut turn = |world: &mut World, frames: &mut [Vec<_>; 2], reads: [bool; 2]| {
+        for _ in 0..40 {
+            order += 1;
+            world.applied(qos0_of(order, 64 << 10));
+        }
+        for (client, reads) in reads.into_iter().enumerate() {
+            if reads {
+                for (effect, connection, _) in core::mem::take(&mut frames[client]) {
+                    world.applied(frame_written(effect, connection));
+                }
+            }
+        }
+        let sent = run_volatile(world);
+        frames[0].extend(volatile_frames(&sent, 11));
+        frames[1].extend(volatile_frames(&sent, 12));
+        [frames[0].len(), frames[1].len()]
+    };
+    let mut frames = [Vec::new(), Vec::new()];
+    for _ in 0..8 {
+        turn(&mut world, &mut frames, [true, false]);
+    }
+    let [first, second] = turn(&mut world, &mut frames, [true, false]);
+    assert_eq!(second, 4, "it never took anything");
+    // Half of the room is 32 messages, less those that only the second one has.
+    assert!((13..=15).contains(&first), "{first}");
+    for _ in 0..8 {
+        turn(&mut world, &mut frames, [false, true]);
+    }
+    // The first one had its part of what the second one gave back.
+    let [first, second] = turn(&mut world, &mut frames, [false, true]);
+    assert!((13..=16).contains(&first), "{first}");
+    let rest = 32 - first;
+    assert!((rest / 2 - 1..=rest / 2 + 1).contains(&second), "{second}");
+}
+
+/// Whatever two clients take and whenever, for messages of any length: one that
+/// never took all it was given has less than 256 KiB in flight and one message;
+/// any gets one more only if it has less than what is left of half of the room,
+/// or than 256 KiB.
+/// Each message leaves once or is told lost.
+#[test]
+fn what_is_in_flight_follows_what_the_clients_take_and_the_free_room() {
+    const LIMIT: u64 = 4 << 20;
+    const FLOOR: u64 = 256 << 10;
+    const LONGEST: u64 = 300 << 10;
+    type Frame = (EffectId, ConnectionKey, u64);
+    let bytes = |lengths: &[u64], frames: &mut dyn Iterator<Item = &Frame>| -> u64 {
+        let orders: BTreeSet<_> = frames.map(|frame| frame.2).collect();
+        orders.iter().map(|order| lengths[*order as usize]).sum()
+    };
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut draw = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let mut past = 0;
+    for run in 0..16 {
+        let habits = [run % 4, run / 4];
+        let mut world = burst_world_of(LIMIT);
+        let mut lengths = vec![0];
+        let mut frames: [Vec<Frame>; 2] = Default::default();
+        let mut took_all = [false; 2];
+        let (mut sent, mut lost) = (0, 0);
+        for step in 0..160 {
+            let ends = step >= 120;
+            for _ in 0..if ends { 0 } else { draw(12) } {
+                let length = match draw(4) {
+                    0 => 1 + draw(100),
+                    1 => 1 << 10,
+                    2 => 64 << 10,
+                    _ => 1 + draw(LONGEST),
+                };
+                world.applied(qos0_of(lengths.len() as u64, length as usize));
+                lengths.push(length);
+            }
+            for (client, frames) in frames.iter_mut().enumerate() {
+                let count = match habits[client] {
+                    _ if ends => frames.len(),
+                    // All, some, all but one, and all until it stops.
+                    0 => frames.len(),
+                    1 => draw(frames.len() as u64 + 1) as usize,
+                    2 => frames.len().saturating_sub(1),
+                    _ if step < 60 => frames.len(),
+                    _ => 0,
+                };
+                took_all[client] |= count > 0 && count == frames.len();
+                for (effect, connection, _) in frames.drain(..count) {
+                    world.applied(frame_written(effect, connection));
+                }
+            }
+            let effects = run_volatile(&mut world);
+            lost += losses(&effects).iter().map(|lost| lost.1).sum::<u32>();
+            for effect in &effects {
+                let effect = core::slice::from_ref(effect);
+                for (client, generation) in [(0, 11), (1, 12)] {
+                    for frame in volatile_frames(effect, generation) {
+                        let writing = bytes(&lengths, &mut frames[client].iter());
+                        let all = bytes(&lengths, &mut frames.iter().flatten());
+                        let free = (LIMIT / 2).saturating_sub(all);
+                        assert!(took_all[client] || writing < FLOOR, "{writing}");
+                        // The other one may have had a message since this one
+                        // came among those to serve.
+                        assert!(writing < FLOOR.max(free + LONGEST), "{writing}, {free}");
+                        past += u32::from(writing >= FLOOR);
+                        frames[client].push(frame);
+                        sent += 1;
+                    }
+                }
+            }
+        }
+        assert!(frames.iter().all(Vec::is_empty));
+        assert_eq!(world.owner.pubsub.volatile.counted(), 0);
+        assert_eq!(sent + lost, 2 * (lengths.len() as u32 - 1));
+    }
+    assert!(past > 100, "{past} went past 256 KiB");
+}
+
 /// One client does not read and one does: the messages that wait at the first
 /// make the room of all, the oldest first, and the second loses nothing. Each
 /// time is told once, with the number of the messages.

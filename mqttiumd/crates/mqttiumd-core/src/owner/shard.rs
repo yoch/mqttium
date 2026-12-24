@@ -374,7 +374,7 @@ impl Owner {
     /// Whether the end of `generation` starts the continuation that drops
     /// the live messages that waited in its closed lane.
     fn close_wakes(&self, generation: ConnectionGeneration) -> bool {
-        self.pubsub.continuation.is_none() && self.pubsub.volatile.release_wakes(generation)
+        self.pubsub.close_wakes(generation)
     }
 
     /// Ends `generation`; `check_shard_drop_room` made room for the effects.
