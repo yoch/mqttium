@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the planted defect is unchanged; the owner of the test counts the topic of a publication beside its payload and has room for as many publications as before."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; its set-up now answers a publication with properties and compares the queue of the messages at QoS 0, and this test has neither. It calls nothing in the two files of tests beside it that changed."
       },
       "reviewed": {
-        "by": "independent review, bytes of a publication",
-        "at": "bf3089a47",
-        "witness": "e091222a0d7bf1079fabffa685f8c362ddba46f59ed6f60852a2a13ae04c7ca2",
+        "by": "independent review, line A",
+        "at": "56a30c1f8",
+        "witness": "1f6a39d72370320e23f5ac6adf0ad0aa3b9fd9fc3d5c87a7d832c61d06ad30d4",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
