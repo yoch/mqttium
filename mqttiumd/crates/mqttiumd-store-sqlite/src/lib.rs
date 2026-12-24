@@ -3295,6 +3295,9 @@ impl SqliteStore {
         sink: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, StmtProfileStat>>>,
     ) -> rusqlite::Result<()> {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        // SQLite counts from the preparation of a statement: one kept from
+        // before would bring all its earlier runs with its first one here.
+        self.conn.flush_prepared_statement_cache();
         self.conn.trace_v2(
             TraceEventCodes::SQLITE_TRACE_PROFILE,
             Some(move |event: TraceEvent<'_>| {
