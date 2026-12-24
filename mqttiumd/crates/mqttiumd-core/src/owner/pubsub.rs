@@ -3,7 +3,7 @@ pub(super) use super::connections::Connection;
 use super::connections::{Connections, Read};
 pub(super) use super::deliveries::Delivery;
 use super::deliveries::{
-    CLIENT_BYTES, CLIENT_MOST, Deliveries, Holder, Phase, REPORT_BYTES, Room, Sent,
+    CLIENT_BYTES, CLIENT_MOST, ClaimAnswers, Deliveries, Holder, Phase, REPORT_BYTES, Room, Sent,
     SessionDeliveries,
 };
 use super::*;
@@ -1536,7 +1536,7 @@ impl State {
             || self.deliveries.deadline_is_live(token)
     }
 
-    pub(super) fn known(&self, operation: OperationId) -> Option<&Finished> {
+    pub(super) fn known(&self, operation: OperationId) -> Option<Finished> {
         self.deliveries.known_claim_result(operation)
     }
 
@@ -5962,9 +5962,7 @@ impl Owner {
                 };
                 if let Some(connection) = held_for {
                     self.pubsub.deliveries.mutate(slot, |d| {
-                        d.phase =
-                            Phase::Qos0Ready(alloc::boxed::Box::new(finished.clone()), connection);
-                        d.claim_result = Some(alloc::boxed::Box::new(finished));
+                        d.phase = Phase::Qos0Ready(alloc::boxed::Box::new(finished), connection);
                         d.frame = None;
                     });
                 } else if emission.is_none() {
@@ -5972,8 +5970,7 @@ impl Owner {
                     self.pubsub.deliveries.remove(slot);
                 } else {
                     self.pubsub.deliveries.mutate(slot, |d| {
-                        d.phase = Phase::Qos0Writing(alloc::boxed::Box::new(finished.clone()));
-                        d.claim_result = Some(alloc::boxed::Box::new(finished));
+                        d.phase = Phase::Qos0Writing(alloc::boxed::Box::new(finished));
                         d.frame = emission;
                     });
                 }
@@ -6217,7 +6214,7 @@ impl Owner {
                     return Err(stale);
                 }
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.claim_result = Some(alloc::boxed::Box::new(finished));
+                    d.claim_answers = ClaimAnswers::of(finished);
                     d.phase = Phase::AwaitPuback;
                     if let Some(sent) = emission {
                         d.window = Some(sent.connection.generation);
@@ -6317,11 +6314,8 @@ impl Owner {
                     let row = self.pubsub.deliveries.row(slot);
                     (row.target, row.cursor(), row.claim.map(|c| c.packet_id))
                 };
-                let claim_result = self.pubsub.deliveries.row(slot).claim_result.clone();
-                if let Some(known) = claim_result
-                    && known.operation != finished.operation
-                {
-                    self.remember_finished(*known)?;
+                if let Some(claimed) = self.pubsub.deliveries.row(slot).claim_result() {
+                    self.remember_finished(claimed)?;
                 }
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);

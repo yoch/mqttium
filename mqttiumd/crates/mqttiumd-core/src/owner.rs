@@ -5220,16 +5220,20 @@ impl Owner {
         operation: OperationId,
         reply: &StoreReply,
     ) -> Result<Change, Stop> {
-        let known: Option<&Finished> = match self.finished_by_op.as_ref() {
+        let mut known: Option<&Finished> = match self.finished_by_op.as_ref() {
             Some(index) => index.get(&operation).map(|(item, _)| item),
             None => self
                 .finished
                 .iter()
                 .filter(|item| item.operation == operation)
                 .last(),
+        };
+        let of_a_delivery;
+        if known.is_none() {
+            of_a_delivery = self.pubsub.known(operation);
+            known = of_a_delivery.as_ref();
         }
-        .or_else(|| self.pubsub.known(operation))
-        .or_else(|| {
+        let known = known.or_else(|| {
             self.slots
                 .values()
                 .filter_map(|slot| slot.admission.as_ref())
