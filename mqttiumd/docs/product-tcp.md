@@ -820,7 +820,9 @@ TCP and closes nothing; the store worker commits the commands waiting in
 its queue as one transaction (record 0045). Maintenance and up to sixteen
 session lifecycle operations in flight share the writer's reserved control
 lanes of 32 places; consecutive lifecycle commands are committed as one
-transaction (record 0069). The lifecycle operations that wait for a place
+transaction (record 0069), which the question of a CONNECT about the Will of
+its client does not divide: it is answered after the commit. The lifecycle
+operations that wait for a place
 (session opens, the close, Will-end and detach intents, due session
 expiries) wait in one queue: the connections' operations in the order their
 CONNECT or intent arrived, the expiries in the order they fell due. The

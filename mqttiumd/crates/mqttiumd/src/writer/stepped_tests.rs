@@ -508,8 +508,10 @@ fn a_dirty_volatile_snapshot_is_taken_at_its_deadline_and_a_clean_store_sleeps()
 
 use mqttiumd_contract::command::{Command, FrozenRecipe};
 use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId, OperationSeq};
-use mqttiumd_contract::outcome::StoreOutcome;
-use mqttiumd_contract::session::SessionLifecycle;
+use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
+use mqttiumd_contract::packet::Qos;
+use mqttiumd_contract::session::{SessionChange, SessionGuard, SessionLifecycle};
+use mqttiumd_contract::will::WillSpec;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -1275,21 +1277,37 @@ fn r3_records_the_trace_of_an_answer_published_before_its_commit() {
 /// A lifecycle open on the coordinator's control lane, operation and
 /// effect `seq` of a fresh client `client`.
 fn lifecycle_open(boot: &Boot, seq: u64, client: &[u8]) -> ControlRequest {
+    lifecycle_open_with(boot, seq, client, None)
+}
+
+/// The same open, with a Will or without.
+fn lifecycle_open_with(
+    boot: &Boot,
+    seq: u64,
+    client: &[u8],
+    will: Option<WillSpec>,
+) -> ControlRequest {
+    let action = SessionAction::OpenWillAt {
+        owner: None,
+        client_id: SharedBytes::copy_from(client, MAX_CLIENT).unwrap(),
+        expected: None,
+        clean_start: true,
+        expiry: SessionExpiry::OnDisconnect,
+        now: 0,
+        will,
+    };
+    lifecycle(boot, seq, action)
+}
+
+/// A session command, as the owner sends it.
+fn lifecycle(boot: &Boot, seq: u64, action: SessionAction) -> ControlRequest {
     let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
     let owner = LogicalOwnerId::new(0);
     let operation = OperationId::new(incarnation, epoch, owner, OperationSeq::new(seq));
     let command = Command {
         recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
             operation,
-            action: SessionAction::OpenWillAt {
-                owner: None,
-                client_id: SharedBytes::copy_from(client, MAX_CLIENT).unwrap(),
-                expected: None,
-                clean_start: true,
-                expiry: SessionExpiry::OnDisconnect,
-                now: 0,
-                will: None,
-            },
+            action,
         }))
         .unwrap(),
         payload: None,
@@ -1305,6 +1323,101 @@ fn lifecycle_open(boot: &Boot, seq: u64, client: &[u8]) -> ControlRequest {
         ),
         crate::writer::ReplyPermit::none(),
     )
+}
+
+/// Every CONNECT asks whether its client still has a Will. Such a question
+/// between two session commands leaves them in one commit, and its answer
+/// follows that commit: it sees the Will that a command before it installed,
+/// and no more the one that a command behind it removed.
+#[test]
+fn a_question_about_a_will_does_not_divide_the_commit_of_the_session_commands() {
+    let dir = directory("will-question");
+    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    assert!(writer_loop.group > 1, "lifecycle commands form groups");
+    let will = WillSpec {
+        retain: false,
+        qos: Qos::AtLeastOnce,
+        topic: SharedBytes::copy_from(b"status", MAX_TOPIC).unwrap(),
+        payload: SharedBytes::copy_from(b"gone", MAX_PAYLOAD).unwrap(),
+    };
+    let question = |connection, client: &[u8]| ControlRequest::WillBarrier {
+        connection: ConnectionGeneration::new(connection),
+        client: SharedBytes::copy_from(client, MAX_CLIENT).unwrap(),
+    };
+    let first = std::cell::Cell::new(None);
+    let mut answers = |requests: Vec<ControlRequest>| -> Vec<_> {
+        for request in requests {
+            assert!(writer.control_sender.try_send(request).is_ok());
+        }
+        let _ = until_wait(&mut writer_loop);
+        let answer = |reply: ControlResponse| match reply {
+            ControlResponse::Lifecycle {
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+                ..
+            } => {
+                if let CommitFacts::SessionLifecycle(SessionChange::Opened { session, .. }) = facts
+                {
+                    first.set(first.get().or(Some(SessionGuard {
+                        session,
+                        opened_by: Some(operation),
+                    })));
+                }
+                ("done", operation.sequence().get(), None)
+            }
+            ControlResponse::WillBarrier { connection, result } => {
+                ("asked", connection.get(), result.ok())
+            }
+            _ => panic!("an answer to none of the requests"),
+        };
+        writer.control_receiver.try_iter().map(answer).collect()
+    };
+    assert_eq!(
+        answers(vec![
+            lifecycle_open_with(&boot, 1, b"with-will", Some(will)),
+            question(11, b"with-will"),
+            lifecycle_open(&boot, 2, b"second"),
+            question(12, b"second"),
+            lifecycle_open(&boot, 3, b"third"),
+        ]),
+        [
+            ("done", 1, None),
+            ("done", 2, None),
+            ("done", 3, None),
+            ("asked", 11, Some(true)),
+            ("asked", 12, Some(false)),
+        ]
+    );
+    // The end of the client's last session, which publishes no Will, comes
+    // behind the question of its next CONNECT.
+    let end = SessionAction::EndWill {
+        guard: first.get().expect("the first open"),
+        expiry: SessionExpiry::OnDisconnect,
+        observed_at: 0,
+        publish: false,
+    };
+    assert_eq!(
+        answers(vec![
+            lifecycle_open(&boot, 4, b"fourth"),
+            question(13, b"with-will"),
+            lifecycle(&boot, 5, end),
+        ]),
+        [
+            ("done", 4, None),
+            ("done", 5, None),
+            ("asked", 13, Some(false)),
+        ]
+    );
+    let groups: Vec<_> = std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|row| row["kind"] == "store_group")
+        .map(|row| row["details"]["commands"].as_u64())
+        .collect();
+    assert_eq!(groups, [Some(3), Some(2)], "one commit for each group");
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A pass that stops on its control budget with a request still queued
