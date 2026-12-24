@@ -87,6 +87,35 @@ fn a_subscription_during_the_read_of_a_will_refuses_neither_the_will_nor_its_cli
     });
 }
 
+/// The page of a Will finds the box of effects full: it is tried again as soon
+/// as the box is handed on, whatever becomes of these effects, and the Will goes.
+#[test]
+fn a_will_without_room_in_the_box_goes_once_it_empties() {
+    with_runtime(128, |runtime, _| {
+        let (filler, _pinging) = connected(runtime, b"filler");
+        lost_sensor(runtime);
+        runtime.hold_will_page = true;
+        until(runtime, |r| {
+            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+        });
+        let page = runtime.held_results.pop().unwrap();
+        runtime.inputs.push_back(page);
+        requested_release_wake::fill_the_box(runtime, filler);
+        runtime.hold_effects = true;
+        runtime.drain_inputs().unwrap();
+        assert!(runtime.will_page_waits(), "there was room in the box");
+        assert_eq!(runtime.deferred_retries, 0);
+        runtime.hold_effects = false;
+        assert_ne!(runtime.dispatch_returning_accepted().unwrap(), 0);
+        assert_eq!(runtime.deferred_retries, 1, "nothing tries it again");
+        until(runtime, |r| {
+            let status = r.owner.will_status();
+            !r.owner.will_discovery_owed() && !status.reading && !status.admission_pending
+        });
+        assert!(runtime.owner.will_retry().is_none(), "the Will was put off");
+    });
+}
+
 /// Two subscriptions arrive while a Will is read: the first goes beside the
 /// read, the second goes behind the Will.
 #[test]

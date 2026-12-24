@@ -120,6 +120,34 @@ fn an_end_owes_a_read_only_if_it_leaves_a_will() {
     }
 }
 
+/// A session ends and leaves a Will while the inventory is read, too late for
+/// the page, which is empty: the read that this end owes stays owed.
+#[test]
+fn an_end_beside_an_empty_page_keeps_its_read() {
+    let mut owner = world();
+    let load = applied(&mut owner, Input::DiscoverWills);
+    let [(effect, Effect::LoadWills { .. })] = load.as_slice() else {
+        panic!("no read of the inventory: {load:?}");
+    };
+    assert!(end_owes_a_read(
+        &mut owner,
+        3,
+        true,
+        true,
+        SessionExpiry::Never
+    ));
+    let page = Input::WillPage {
+        effect: *effect,
+        items: BoundedVec::from_slice(&[], 1).expect("none"),
+        next: None,
+    };
+    assert!(applied(&mut owner, page).is_empty());
+    assert!(
+        owner.will_discovery_owed(),
+        "the page took the read that the end owes"
+    );
+}
+
 /// A Will refused for the references of the stored messages waits: a session
 /// that goes returns those of its own, and a Will cancelled its room, though
 /// its session stays. A session that stays and had none returns nothing.
