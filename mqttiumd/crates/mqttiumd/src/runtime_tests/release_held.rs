@@ -306,8 +306,11 @@ fn fence_pending_release(runtime: &mut Runtime<'_>) {
 /// The PUBREL of `releaser`'s exchange 7 stepped on the owner, its release
 /// then fenced by a real resolution that reaches the store first. Returns
 /// the deadline the fence armed: the owner's retry, one resolution delay
-/// (ten seconds) after the fence.
-fn fenced_pubrel(runtime: &mut Runtime<'_>, releaser: ConnectionGeneration) -> Instant {
+/// (ten seconds) after the fence; and the release that was fenced.
+fn fenced_pubrel(
+    runtime: &mut Runtime<'_>,
+    releaser: ConnectionGeneration,
+) -> (Instant, (EffectId, OperationId)) {
     let packet_id = InboundPacketId::new(7).unwrap();
     let source = runtime.peers.get_mut(&releaser).unwrap();
     source.ingress += 1;
@@ -329,6 +332,7 @@ fn fenced_pubrel(runtime: &mut Runtime<'_>, releaser: ConnectionGeneration) -> I
         }
     }
     let before: Vec<_> = runtime.timers.keys().collect();
+    let release = pending_release(runtime).expect("a release waits in the box");
     let fenced_at = Instant::now();
     fence_pending_release(runtime);
     let applied_at = Instant::now();
@@ -349,7 +353,7 @@ fn fenced_pubrel(runtime: &mut Runtime<'_>, releaser: ConnectionGeneration) -> I
         "the retry is due {:?} after the fence",
         retry.saturating_duration_since(fenced_at)
     );
-    retry
+    (retry, release)
 }
 
 /// Serves the runtime with its deadlines due at `now` for `within` of
@@ -389,7 +393,7 @@ fn a_close_behind_a_fenced_release_waits_for_its_reissue(close: Close) {
         };
         let (releaser, _releaser_client, session) =
             at_pubrec(runtime, Mode::Threaded, b"fenced-close", expiry);
-        let retry = fenced_pubrel(runtime, releaser);
+        let (retry, _) = fenced_pubrel(runtime, releaser);
         let before = retry - Duration::from_millis(1);
         let mut successor = None;
         match close {
@@ -469,6 +473,103 @@ fn a_disconnect_behind_a_fenced_release_waits_for_its_reissue() {
 #[test]
 fn a_takeover_behind_a_fenced_release_waits_for_its_reissue() {
     a_close_behind_a_fenced_release_waits_for_its_reissue(Close::Takeover);
+}
+
+/// The session of a fenced release may end before the release is issued
+/// again: the core has closed its connection for a packet that it may not
+/// send, and a reload removes its user before the transport ends. The
+/// deadline then gives back the place of the exchange, and no answer of the
+/// store does: the packet of another client that waits for a place goes.
+/// The answer of the store, come again before or after, changes nothing,
+/// nor for a new session of the same Client Identifier.
+#[test]
+fn a_place_given_back_at_the_deadline_of_an_ended_release_is_taken() {
+    use super::reconcile_schedules::{ALICE, BOB, alice, configure, turns_until};
+    use super::reload_revocation::write_config;
+    with_runtime(1, |runtime, directory| {
+        configure(runtime, &write_config(directory, &[ALICE, BOB], None));
+        let (releaser, mut releaser_client) = peer(runtime);
+        runtime
+            .wait_for_credentials(releaser, alice(b"releaser", codec::Version::V5))
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.peers[&releaser].connected
+        });
+        assert_eq!(read_frame(&mut releaser_client).0, 0x20);
+        let session = runtime.sessions[b"releaser".as_slice()].id;
+        let (waiting, mut waiting_client) =
+            super::settled_wait::connected(runtime, b"waiting", SessionExpiry::Never);
+        // The only place among the exchanges is taken; a SUBACK that is not
+        // written keeps the connection until its transport has ended.
+        runtime.packet(releaser, 0x34, publish_body(7)).unwrap();
+        assert_eq!(served_frame(runtime, &mut releaser_client).0, 0x50);
+        runtime.peers[&releaser].io.hold_output(true);
+        let (_ended, end) = runtime.peers[&releaser].io.wire_pause().hold_finish();
+        runtime
+            .packet(releaser, 0x82, vec![0, 9, 0, 0, 1, b'z', 1])
+            .unwrap();
+        turns_until(runtime, Instant::now, |r| r.frames_of(releaser));
+        let (retry, (effect, operation)) = fenced_pubrel(runtime, releaser);
+        let release = runtime.timers.iter().find(|(_, due)| *due == retry);
+        let (release, _) = release.expect("the deadline of the release");
+        // From here no wait reaches its limit.
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let held = |r: &Runtime<'_>| r.owner.held_session(session).map(|(_, _, bound)| bound);
+        runtime.packet(releaser, 0x34, publish_body(7)).unwrap();
+        turns_until(runtime, || clock.now(), |r| held(r) == Some(false));
+        runtime.packet(waiting, 0x32, publish_body(1)).unwrap();
+        turns_until(runtime, || clock.now(), |r| r.deferred_inputs.len() == 1);
+        write_config(directory, &[BOB], None);
+        runtime.reload.request.raise();
+        turns_until(runtime, || clock.now(), |r| held(r).is_none());
+        drop(end);
+        turns_until(
+            runtime,
+            || clock.now(),
+            |r| {
+                r.reload.event.is_none()
+                    && !r.peers.contains_key(&releaser)
+                    && r.inflight.is_empty()
+                    && r.inputs.is_empty()
+            },
+        );
+        let answer = || Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+        };
+        let (successor, mut successor_client) =
+            super::settled_wait::connected(runtime, b"releaser", SessionExpiry::Never);
+        assert_ne!(runtime.sessions[b"releaser".as_slice()].id, session);
+        let state = |r: &Runtime<'_>| (r.owner.session_status().inbound, r.deferred_inputs.len());
+        runtime.queue(answer()).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(state(runtime), (1, 1), "the ended release keeps its place");
+        runtime.timers.remove(release, retry);
+        let now = LogicalTime::new(0);
+        let deadline = Input::Deadline {
+            token: release,
+            now,
+        };
+        runtime.queue(deadline).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(
+            state(runtime),
+            (1, 0),
+            "exchanges held, packets that wait for a place"
+        );
+        assert_eq!(served_frame(runtime, &mut waiting_client).0, 0x40);
+        turns_until(runtime, || clock.now(), |r| state(r) == (0, 0));
+        runtime.packet(successor, 0x34, publish_body(7)).unwrap();
+        assert_eq!(served_frame(runtime, &mut successor_client).0, 0x50);
+        runtime.queue(answer()).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.packet(successor, 0x62, vec![0, 7]).unwrap();
+        assert_eq!(
+            served_frame(runtime, &mut successor_client),
+            (0x70, vec![0, 7])
+        );
+    });
 }
 
 /// The process shuts down while a PUBREL is recorded, not submitted.

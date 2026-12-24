@@ -2751,7 +2751,10 @@ impl Owner {
     /// PUBREL recorded and its termination not yet submitted, submitted
     /// and its answer not yet applied, or fenced and owed again. The
     /// logical close of the session's connection, its end and the open of
-    /// a session taking it over wait for none to be left.
+    /// a session taking it over wait for none to be left. The revocation of
+    /// a session (`Input::RevokeSession`) is the one end that does not: a
+    /// removed user is out at once. The deadline of a fenced release then
+    /// gives back its place (`ended_release_kept_until`).
     #[must_use]
     pub fn releases_unresolved(&self, session: SessionId) -> bool {
         self.slots_by_session.get(&session).is_some_and(|indices| {
@@ -2763,6 +2766,20 @@ impl Owner {
                         | SlotState::ReleaseRetry(_)
                 )
             })
+        })
+    }
+
+    /// Whether `token` is the deadline of a fenced release whose session
+    /// ended meanwhile (`plan_fenced_release_reissue`): its step gives back
+    /// the place of the exchange, and no answer of the store says so.
+    #[must_use]
+    pub fn ended_release_kept_until(&self, token: DeadlineToken) -> bool {
+        self.slot_by_deadline.get(&token).is_some_and(|&index| {
+            let slot = &self.slots[index];
+            slot.retired
+                && slot.in_flight().is_some_and(|held| {
+                    held.phase == CommandPhase::RejectedCertain && held.deadline() == Some(token)
+                })
         })
     }
 
