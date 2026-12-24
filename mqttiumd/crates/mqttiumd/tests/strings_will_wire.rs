@@ -600,39 +600,38 @@ fn resumed(read: &Read1) {
     );
 }
 
-/// The Will intents of `client_id` in the running broker's SQLite store,
-/// read until there are `want` of them or 2 s have passed: the last count.
-/// A Will is published from such an intent, so a session's Will is held
-/// exactly while one is stored.
-fn stored_wills(broker: &Broker, client_id: &[u8], want: usize) -> usize {
+/// The Will rows of `client_id` in the running broker's SQLite store, read
+/// until there are `want` of them or 2 s have passed: the last count. A Will
+/// is published from such a row, so a session's Will is held exactly while
+/// one is stored.
+///
+/// The rows are read themselves, not through the store's inspector, which
+/// judges the whole store and refuses it for a Will left where none may be:
+/// that Will is what the callers look for. A store that cannot be read is no
+/// count at all, and stops the test at a guard.
+fn stored_wills(broker: &Broker, client_id: &[u8], want: i64) -> i64 {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
-        // A store whose reader refuses its content (a Will row left where
-        // the store's invariants allow none) does not show the Will gone:
-        // counted as `usize::MAX`, which no assertion accepts.
-        let count =
-            match mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite")) {
-                Ok(state) => state
-                    .wills
-                    .values()
-                    .filter(|will| will.client_id.as_slice() == client_id)
-                    .count(),
-                Err(_) => usize::MAX,
-            };
-        if count == want || std::time::Instant::now() >= deadline {
-            return count;
+        let count = will_rows(&broker.dir.join("store.sqlite"), client_id);
+        if count == Ok(want) || std::time::Instant::now() >= deadline {
+            return count
+                .unwrap_or_else(|error| panic!("conformance-guard: wills-readable ({error})"));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// What `stored_wills` found, in words for a failure message.
-fn wills_found(count: usize) -> String {
-    if count == usize::MAX {
-        "the store refused by its reader (no proof that the Will is gone)".to_owned()
-    } else {
-        format!("{count} Will(s) stored")
-    }
+fn will_rows(store: &std::path::Path, client_id: &[u8]) -> rusqlite::Result<i64> {
+    let store = rusqlite::Connection::open_with_flags(
+        store,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    store.busy_timeout(Duration::from_secs(1))?;
+    store.query_row(
+        "SELECT count(*) FROM wills WHERE client_id = ?1",
+        [client_id],
+        |row| row.get(0),
+    )
 }
 
 /// Up to 40 rounds of a fresh marker on `topic`, 50 ms apart; returns the
@@ -678,7 +677,7 @@ fn rounds_with_topics(
 /// MQTT-3.1.2-10, the "once it has been published" half: a Will is
 /// published when its connection is lost, then forty more marker rounds
 /// read no second copy: the Will was removed with its publication.
-fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, usize, usize, Read1) {
+fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, i64, usize, Read1) {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"once-subscriber");
     subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
@@ -932,8 +931,7 @@ fn the_will_is_removed_after_a_disconnect_0x00() {
     let dormant = stored_wills(&broker, b"will-removed", 0);
     assert!(
         dormant == 0,
-        "conformance-assert: will-removed-after-normal-disconnect ({} after the DISCONNECT)",
-        wills_found(dormant)
+        "conformance-assert: will-removed-after-normal-disconnect ({dormant} Will stored after the DISCONNECT)"
     );
     let payloads = rounds(&mut subscriber, &mut publisher, V5, b"w/t");
     let mut again = Client::open(&broker);
@@ -1098,8 +1096,7 @@ fn the_legacy_will_is_removed_after_disconnect() {
     let dormant = stored_wills(&broker, b"will-removed", 0);
     assert!(
         dormant == 0,
-        "conformance-assert: legacy-will-removed-after-disconnect ({} after the DISCONNECT)",
-        wills_found(dormant)
+        "conformance-assert: legacy-will-removed-after-disconnect ({dormant} Will stored after the DISCONNECT)"
     );
     let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
     let resumption = resume_without_will_then_lose(&broker, b"will-removed");

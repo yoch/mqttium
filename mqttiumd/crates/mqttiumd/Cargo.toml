@@ -44,8 +44,10 @@ model-trace = []
 # Absent from default and distribution builds.
 bench-stats = []
 
-# The segments of a client in the wire tests.
 [dev-dependencies]
+# Reads the rows of a store that the store's own inspector would refuse.
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache"] }
+# The segments of a client in the wire tests.
 socket2 = { version = "=0.6.0", features = ["all"] }
 
 [target.'cfg(loom)'.dev-dependencies]
