@@ -113,7 +113,7 @@ impl RetainedFlight {
 }
 
 /// `receivers` as an effect tells them.
-fn number(receivers: usize) -> u32 {
+pub(super) fn number(receivers: usize) -> u32 {
     u32::try_from(receivers).unwrap_or(u32::MAX)
 }
 
@@ -275,6 +275,8 @@ pub(super) enum Live {
     },
     /// For the delivery shards.
     Delegated(alloc::boxed::Box<super::DelegatedQos0Batch>),
+    /// It waits behind an earlier message of its publisher on its topic.
+    Behind(alloc::boxed::Box<super::qos0_queue::Behind>),
 }
 
 impl Live {
@@ -288,9 +290,8 @@ impl Live {
             Self::Queued { items, .. } => {
                 (items.binary_search_by_key(&session, |to| to.target)).is_ok()
             }
-            Self::Delegated(batch) => {
-                (batch.targets.binary_search_by_key(&session, |to| to.target)).is_ok()
-            }
+            Self::Delegated(batch) => batch.reaches(session),
+            Self::Behind(waits) => waits.batch().reaches(session),
         }
     }
 }
@@ -456,13 +457,13 @@ impl Lane {
 
 /// Messages lost for want of room, not told yet (`Qos0Dropped`).
 #[derive(Debug)]
-struct Lost {
+pub(super) struct Lost {
     /// That of the first one.
-    origin: Qos0Origin,
+    pub(super) origin: Qos0Origin,
     /// Its receiver, if it is alone.
-    target: Option<SessionId>,
-    receivers: u32,
-    reason: Qos0DropReason,
+    pub(super) target: Option<SessionId>,
+    pub(super) receivers: u32,
+    pub(super) reason: Qos0DropReason,
 }
 
 /// While a session is connected, the messages published at QoS 0 reach it
@@ -656,7 +657,7 @@ impl VolatileQueue {
 
     /// `lost` joins what is not told yet for the same reason: never more than
     /// one record for each waits.
-    fn lose(&mut self, lost: Lost) {
+    pub(super) fn lose(&mut self, lost: Lost) {
         let mut waiting = self.lost.iter_mut();
         if let Some(first) = waiting.find(|first| first.reason == lost.reason) {
             first.target = None;
@@ -720,6 +721,11 @@ impl VolatileQueue {
 
     fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Whether a continuation has nothing to serve here.
+    pub(super) fn is_served(&self) -> bool {
+        self.lost.is_empty() && self.ready.is_empty() && !self.has_pending()
     }
 
     /// Whether the window of `generation` takes one more frame once `item` is
@@ -981,6 +987,34 @@ impl VolatileQueue {
     }
 }
 
+/// How many of some publications each session is owed.
+#[derive(Debug)]
+pub(super) struct Counts(SegmentedMap<SessionId, u32>);
+
+impl Counts {
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn contains_key(&self, session: &SessionId) -> bool {
+        self.0.contains_key(session)
+    }
+
+    pub(super) fn add_one(&mut self, session: SessionId) {
+        *self.0.get_or_insert_default(session) += 1;
+    }
+
+    pub(super) fn remove_one(&mut self, session: SessionId) {
+        if let Some(count) = self.0.get_mut(&session) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.0.remove(&session);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct State {
     pub(super) connections: Connections,
@@ -988,7 +1022,9 @@ pub(super) struct State {
     /// The sessions a publication submitted without a claim for them stores
     /// a delivery for (`open_stored`), with their number of such
     /// publications: none is claimed for them meanwhile.
-    pub(super) non_inline_by_session: SegmentedMap<SessionId, u32>,
+    pub(super) non_inline_by_session: Counts,
+    /// Those it stores one for at QoS 0 (`Owner::stored_qos0_open`).
+    pub(super) stored_qos0: Counts,
     /// Sessions owed a scan of their stored work that no connection's
     /// settings hold: an obligation committed or recovered for them while
     /// they had no connection, or no installed settings, or a connection
@@ -1089,6 +1125,12 @@ pub(super) enum Change {
         continuation: Option<ContinuationId>,
     },
     Qos0Idle,
+    /// The first message of a queue goes to the lanes of its receivers
+    /// (`Owner::plan_queue_leave`).
+    Qos0Leaves {
+        live: Option<Live>,
+        continuation: Option<ContinuationId>,
+    },
     /// The lane of `session`, on `generation`, opens (`Qos0Hold`).
     Qos0HoldEnds {
         session: SessionId,
@@ -1237,7 +1279,7 @@ impl State {
         targets: impl IntoIterator<Item = SessionId>,
     ) {
         for target in targets {
-            *self.non_inline_by_session.get_or_insert_default(target) += 1;
+            self.non_inline_by_session.add_one(target);
         }
         self.pending_non_inline_pubs.insert(publication);
     }
@@ -1250,12 +1292,7 @@ impl State {
     ) {
         self.pending_non_inline_pubs.remove(&publication);
         for target in targets {
-            if let Some(count) = self.non_inline_by_session.get_mut(&target) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    self.non_inline_by_session.remove(&target);
-                }
-            }
+            self.non_inline_by_session.remove_one(target);
         }
     }
 
@@ -1274,7 +1311,8 @@ impl State {
                 Deliveries::ROW,
                 Deliveries::new(config.max_deliveries, max_sessions),
             )?,
-            non_inline_by_session: SegmentedMap::with_limit(max_sessions),
+            non_inline_by_session: Counts(SegmentedMap::with_limit(max_sessions)),
+            stored_qos0: Counts(SegmentedMap::with_limit(max_sessions)),
             discovery_owed: BTreeSet::new(),
             qos0_holds: BTreeMap::new(),
             qos0_holds_told: alloc::vec::Vec::new(),
@@ -1760,7 +1798,7 @@ impl Owner {
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
-    /// A message published at QoS 0 is `stored` for `session`: committed while
+    /// A message to be sent at QoS 0 is `stored` for `session`: committed while
     /// the session was not connected, or copied by its SUBSCRIBE. False: a
     /// command that could store one was refused. Said before the session is
     /// marked for the read that finds the row; recovery says it too, and a
@@ -1825,10 +1863,11 @@ impl Owner {
     }
 
     /// Whether a command without its last answer, fenced or not, or a retained
-    /// replay under way, may store a message published at QoS 0 for `session`.
+    /// replay under way, may store a message to be sent at QoS 0 for `session`.
     #[must_use]
     pub fn stored_qos0_open(&self, session: SessionId) -> bool {
-        self.pubsub.retained.owes(session)
+        self.pubsub.stored_qos0.contains_key(&session)
+            || self.pubsub.retained.owes(session)
             || self.will_qos0_open(session)
             || self.replaying(session)
     }
@@ -1897,13 +1936,23 @@ impl Owner {
         self.pubsub.retained.kept_until(token).is_some()
     }
 
-    fn qos0_continuation(&self, draft: &mut Draft) -> Result<ContinuationId, Stop> {
+    pub(super) fn qos0_continuation(&self, draft: &mut Draft) -> Result<ContinuationId, Stop> {
         let continuation = draw(
             &mut draft.counters.continuation,
             ContinuationId::checked_next,
         )?;
         draft.emit(|| Effect::Continue { continuation })?;
         Ok(continuation)
+    }
+
+    pub(super) fn qos0_continuation_unless_running(
+        &self,
+        draft: &mut Draft,
+    ) -> Result<Option<ContinuationId>, Stop> {
+        if self.pubsub.continuation.is_some() {
+            return Ok(None);
+        }
+        self.qos0_continuation(draft).map(Some)
     }
 
     pub(super) fn plan_retained_qos0(
@@ -2000,7 +2049,8 @@ impl Owner {
             properties: properties.clone(),
         };
         let count = lanes.len();
-        let live = self.plan_live(message, lanes.into_iter(), count, draft)?;
+        let queue = self.queue_of(&source.client_id, topic);
+        let live = self.plan_live_behind(queue, message, lanes.into_iter(), count, draft)?;
         flight.loss_recorded = selected.is_none();
         Ok(changed(Change::RetainedSubmit {
             connection,
@@ -2326,7 +2376,9 @@ impl Owner {
             })?;
             return admit(None);
         }
-        if self.inline_claim_enabled
+        let queue = self.queue_of(&source.client_id, topic);
+        if queue.is_none()
+            && self.inline_claim_enabled
             && !self.delegated_deliveries
             && selected.len() == 1
             && !self.pubsub.volatile.has_pending()
@@ -2393,7 +2445,7 @@ impl Owner {
             }),
             retain: false,
         });
-        admit(self.plan_live(message, targets, selected.len(), draft)?)
+        admit(self.plan_live_behind(queue, message, targets, selected.len(), draft)?)
     }
 
     /// The receivers of a message `source` publishes at QoS 0 to `topic`;
@@ -2464,16 +2516,32 @@ impl Owner {
             connection: to.connection,
             retain: to.retain,
         }));
-        let continuation = if self.pubsub.continuation.is_none() {
-            Some(self.qos0_continuation(draft)?)
-        } else {
-            None
-        };
+        let continuation = self.qos0_continuation_unless_running(draft)?;
         Ok(Some(Live::Queued {
             items,
             continuation,
             short,
         }))
+    }
+
+    /// `plan_live`, or the place of `message` in `queue`.
+    fn plan_live_behind(
+        &self,
+        queue: Option<super::qos0_queue::Source>,
+        message: LiveMessage,
+        targets: impl Iterator<Item = super::DelegatedQos0Target> + Clone,
+        count: usize,
+        draft: &mut Draft,
+    ) -> Result<Option<Live>, Stop> {
+        let Some(queue) = queue.filter(|_| count > 0) else {
+            return self.plan_live(message, targets, count, draft);
+        };
+        let batch = super::DelegatedQos0Batch {
+            message,
+            targets: targets.collect(),
+        };
+        let waits = self.plan_queue_wait(queue, batch, draft)?;
+        Ok(Some(Live::Behind(alloc::boxed::Box::new(waits))))
     }
 
     fn qos0_fits(
@@ -2516,7 +2584,7 @@ impl Owner {
         let volatile = &self.pubsub.volatile;
         if let Some(lost) = volatile.lost.front() {
             let more = volatile.lost.len() > 1 || !volatile.ready.is_empty();
-            let next = if more || volatile.has_pending() {
+            let next = if more || volatile.has_pending() || self.qos0_queues.is_ready() {
                 Some(self.qos0_continuation(draft)?)
             } else {
                 None
@@ -2553,6 +2621,7 @@ impl Owner {
             let next = if stays
                 || self.pubsub.volatile.other_ready()
                 || self.pubsub.volatile.has_pending()
+                || self.qos0_queues.is_ready()
             {
                 Some(self.qos0_continuation(draft)?)
             } else {
@@ -2577,9 +2646,9 @@ impl Owner {
             }));
         }
         let Some(v) = self.pubsub.volatile.front_pending() else {
-            return Ok(changed(Change::Qos0Idle));
+            return self.plan_queue_leave(draft).map(changed);
         };
-        let next = if self.pubsub.volatile.has_more_pending() {
+        let next = if self.pubsub.volatile.has_more_pending() || self.qos0_queues.is_ready() {
             Some(self.qos0_continuation(draft)?)
         } else {
             None
@@ -5386,6 +5455,7 @@ impl Owner {
         match live {
             None => {}
             Some(Live::Delegated(batch)) => self.last_delegated_qos0 = Some(*batch),
+            Some(Live::Behind(waits)) => return Ok(self.wait_behind(*waits)),
             Some(Live::Queued {
                 mut items,
                 continuation,
@@ -5442,9 +5512,8 @@ impl Owner {
         }
     }
 
-    /// A command that stores a message published at QoS 0 for each of
-    /// `targets` has its last answer (`hold_qos0`). When none is `stored`, no
-    /// read may follow: the end of the hold is work of its own.
+    /// A command that stores a message at QoS 0 for each of `targets` has its
+    /// last answer.
     pub(super) fn stored_qos0_answered(
         &mut self,
         targets: impl Iterator<Item = (SessionId, Revision)>,
@@ -5452,11 +5521,18 @@ impl Owner {
     ) {
         for (session, revision) in targets {
             if self.survives(session, revision) {
-                self.hold_qos0(session, stored);
-                if !stored {
-                    self.push_ready_target_once(session);
-                }
+                self.stored_qos0_known(session, stored);
             }
+        }
+    }
+
+    /// `stored_qos0_answered`, for `session`, which exists (`hold_qos0`). When
+    /// nothing is `stored`, no read may follow: the end of the hold is work of
+    /// its own.
+    pub(super) fn stored_qos0_known(&mut self, session: SessionId, stored: bool) {
+        self.hold_qos0(session, stored);
+        if !stored {
+            self.push_ready_target_once(session);
         }
     }
 
@@ -5963,6 +6039,11 @@ impl Owner {
                 self.pubsub.start_continuation(continuation);
             }
             Change::Qos0Idle => self.pubsub.continuation = None,
+            Change::Qos0Leaves { live, continuation } => {
+                self.qos0_queues.leave();
+                self.pubsub.continuation = continuation;
+                self.apply_live(live)?;
+            }
             Change::Qos0HoldEnds {
                 session,
                 generation,

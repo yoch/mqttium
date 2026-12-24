@@ -33,9 +33,9 @@ here, in one step.
   (`mut-return-asks-for-no-command`), until their rows were sent.
 - **A copy belongs to a connection** and ends with it. It does not go to the
   next one, where it would come behind newer rows
-  (`mut-copy-follows-the-session`). A connection that is sealed is absent: a
-  copy would be lost for a session that stays
-  (`mut-sealed-reader-is-connected`).
+  (`mut-copy-follows-the-session`). A command given to the store once the
+  connection has ended has a row, so that a session that stays gets it
+  (`mut-absent-reader-gets-a-copy`).
 - **The oldest message gives its place**: in the queue the oldest at QoS 0, in
   the lane the oldest whatever it is. The last value sent is the last one
   published (`mut-newest-is-dropped`).
@@ -62,6 +62,9 @@ here, in one step.
   is a command like the others here, in the order of reception.
 - A restart: the queues and the copies end with the process, and so do all the
   connections. The rows stay, as for a reader that is absent.
+- The time between the loss of a transport and the end of its connection in the
+  coordinator, which the shard is told first. The reader passes for connected
+  meanwhile, and what is sent to it then is lost, as any message at QoS 0.
 - What `qos0-hold` proves of the lane and its reads: each is one step here.
 - The copies that a SUBSCRIBE brings can pass live messages that have not left:
   the known gap of `qos0-hold`. A message that waits in a queue has not left.
@@ -80,7 +83,7 @@ The queue is `owner/qos0_queue.rs`. The Will does not go through it yet.
 | `Reconnect` | A takeover, or a new connection of the publisher, with a Clean Start or not. | `a_message_waits_for_those_of_an_earlier_connection_of_its_publisher`, `a_message_comes_after_those_of_the_connection_before` |
 | `Commit` | The store takes the commands in the order of its ordinary lane. | `a_message_at_qos0_comes_after_the_one_before_it` |
 | `Answer` | The coordinator applies the answer of a command (`Owner::plan_queue_answer`): what leaves the queue goes to the lanes (`Owner::plan_queue_leave`); for a row, the hold (`Owner::stored_qos0_known`), then the request to read. | `a_message_known_early_waits_for_the_one_before_it`, `a_refused_message_leaves_its_queue` |
-| `Leave` | The connection of the reader is sealed (`Owner::seal_connection`), before its shard is told. | `only_an_absent_reader_has_a_row`, `a_message_taken_before_the_end_of_a_lost_connection_is_stored` |
+| `Leave` | The connection of the reader ends in the coordinator (`Owner::plan_closed_qos0`), once its shard has let it go. | `only_an_absent_reader_has_a_row` |
 | `Return` | The settings of the new connection are installed (`Owner::hand_discovery_owed`): it asks whether a command that owes it a row is open (`Owner::stored_qos0_open`). | `a_reader_that_comes_back_gets_its_row_first`, `a_reader_that_comes_back_waits_for_every_open_message` |
 | `Take` | The shard takes the next message of the queue (`DeliveryShardWorker::handle_coord_message`). | `a_message_at_qos0_comes_after_the_one_before_it` |
 | `Drain` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | `a_copy_ends_with_the_connection_of_its_reader` |
@@ -110,7 +113,7 @@ Of `MQos0Room`:
 | `mut-second-command-before-the-first` | A command leaves when its commit is known, even if it is not first | `InOrder` violated |
 | `mut-copy-follows-the-session` | A copy goes to the next connection of the reader | `InOrder` violated |
 | `mut-return-asks-for-no-command` | A reader that comes back does not ask for the open commands | `InOrder` violated |
-| `mut-sealed-reader-is-connected` | A reader whose connection is sealed still gets copies | `NoCommandIsLost` violated |
+| `mut-absent-reader-gets-a-copy` | A reader whose connection has ended still gets copies | `NoCommandIsLost` violated |
 | `mut-newest-is-dropped` | A full queue drops the message that arrives | `TheNewestIsSent` violated |
 | `mut-late-reader-gets-a-row` | A connected reader gets a row if something waits for it | `InOrder` violated |
 | `reach-wait-across-connections` | A message of the second connection waits for one of the first | reached |

@@ -167,6 +167,13 @@ pub struct DelegatedQos0Batch {
     pub targets: Vec<DelegatedQos0Target>,
 }
 
+impl DelegatedQos0Batch {
+    /// Whether it goes to `session`: its targets are in order.
+    pub(super) fn reaches(&self, session: SessionId) -> bool {
+        (self.targets.binary_search_by_key(&session, |to| to.target)).is_ok()
+    }
+}
+
 /// Outcome of a direct shard-only step (`step_shard_inline_committed` or
 /// `step_shard_qos0`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

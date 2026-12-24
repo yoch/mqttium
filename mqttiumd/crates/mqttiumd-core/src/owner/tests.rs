@@ -5,6 +5,8 @@ impl super::Answers {
     }
 }
 
+mod qos0_queue;
+
 use super::*;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, InboundPhase, OwnerAuthority, SubmitResult};
@@ -65,6 +67,7 @@ impl Owner {
             queue_resolved: None,
             queue_planned: None,
             page_refused: false,
+            qos0_queues: None,
         };
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let change = match if self.revision.checked_next().is_ok() {
@@ -199,6 +202,7 @@ struct Snapshot {
     outgoing_deliveries: Vec<pubsub::Delivery>,
     volatile: (Vec<pubsub::InFlightVolatile>, Vec<pubsub::Volatile>),
     retained_qos0: Vec<pubsub::RetainedFlight>,
+    qos0_queues: Vec<(super::qos0_queue::Source, Vec<super::qos0_queue::Entry>)>,
     continuation: (Option<crate::contract::ids::ContinuationId>, bool),
     subscription: Option<ControlSnapshot>,
     leases: (Credits, Vec<crate::leases::LeaseSlotView>),
@@ -601,8 +605,7 @@ impl World {
         };
         assert_eq!(*after, LogicalDuration::new(5));
         let facts = match command.recipe.get() {
-            Recipe::AnnotatedPublication(_)
-            | Recipe::ExpiringPublication(_)
+            Recipe::ExpiringPublication(_)
             | Recipe::TimedReplaySubscriptions(_)
             | Recipe::PreparePubrel(_)
             | Recipe::ExpireDelivery(_)
@@ -621,6 +624,14 @@ impl World {
             | Recipe::RetainedQos0(_)
             | Recipe::ReplaySubscriptions(_)
             | Recipe::ReplayPage(_) => panic!("retained command needs its own facts"),
+            Recipe::AnnotatedPublication(annotated) => {
+                assert!(command.payload.is_some());
+                let admit = annotated.inner.admission().expect("an admission");
+                CommitFacts::PublicationAdmitted {
+                    publication: admit.publication,
+                    exchange: admit.source.exchange,
+                }
+            }
             Recipe::AdmitPublication(admit) => {
                 assert!(command.payload.is_some());
                 CommitFacts::PublicationAdmitted {
@@ -722,6 +733,7 @@ impl World {
             outgoing_deliveries: owner.pubsub.deliveries.to_vec(),
             volatile: owner.pubsub.volatile.to_vec(),
             retained_qos0: owner.pubsub.retained.flights().cloned().collect(),
+            qos0_queues: owner.qos0_queues.to_vec(),
             continuation: (
                 owner.pubsub.continuation,
                 owner.pubsub.continuations_started,
@@ -7566,12 +7578,11 @@ fn product_qos0_filter_replacement_preserves_the_qos_of_existing_work() {
         let Recipe::AdmitPublication(admission) = command.recipe.get() else {
             panic!("admission");
         };
-        assert_eq!(admission.targets.len(), 1);
-        assert_eq!(
-            admission.targets.as_slice()[0].session,
-            SessionId::new(PRODUCER)
-        );
-        assert_eq!(admission.targets.as_slice()[0].effective_qos, new);
+        let targets = admission.targets.as_slice().iter();
+        let rows: Vec<_> = targets.map(|to| (to.session, to.effective_qos)).collect();
+        // A connected reader at QoS 0 gets a copy, and no row.
+        let row = (new != Qos::AtMostOnce).then_some((SessionId::new(PRODUCER), new));
+        assert_eq!(rows, Vec::from_iter(row));
     }
 }
 

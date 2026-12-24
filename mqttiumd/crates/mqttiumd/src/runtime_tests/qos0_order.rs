@@ -468,6 +468,40 @@ fn a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The messages being accepted have the room of one, its topic and its payload:
+/// each waits until the one before it has left for its reader. The answers of
+/// the store and the steps of the owner are enough for that: no PUBACK is seen
+/// to be written meanwhile.
+#[test]
+fn a_message_waits_for_the_room_of_the_one_before_it() {
+    PAYLOAD_BYTES.with(|bytes| bytes.set(2));
+    both_modes(|mode, runtime, _| {
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        subscribe(runtime, subscriber, TOPIC, 0);
+        settle(runtime);
+        assert_eq!(read_frame(&mut subscribed).0, 0x90);
+        quiet(runtime);
+        // As many as the Receive Maximum allows.
+        for body in b'a'..=b'h' {
+            publish(runtime, publisher, 0x32, TOPIC, body);
+        }
+        runtime.drain_inputs().unwrap();
+        assert!(!runtime.deferred_inputs.is_empty(), "{mode}: one waits");
+        let deadline = Instant::now() + PATIENCE;
+        while !(runtime.deferred_inputs.is_empty() && runtime.inputs.is_empty()) {
+            assert!(Instant::now() < deadline, "{mode}: nobody wakes it");
+            runtime.dispatch().unwrap();
+            runtime.writer_results().unwrap();
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let read = payloads(runtime, &mut subscribed, 8, true);
+        assert_eq!(read, "abcdefgh", "{mode}");
+    });
+    PAYLOAD_BYTES.with(|bytes| bytes.set(4 << 20));
+}
+
 /// A message stored at QoS 1 closes no lane: the first is not acknowledged,
 /// the last waits in the store, behind those one read brings, and a live one
 /// at QoS 0 is sent.

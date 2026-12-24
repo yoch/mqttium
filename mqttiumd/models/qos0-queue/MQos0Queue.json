@@ -131,7 +131,7 @@
       ]
     },
     {
-      "config": "MQos0Queue-mut-sealed-reader-is-connected.cfg",
+      "config": "MQos0Queue-mut-absent-reader-gets-a-copy.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoCommandIsLost",
@@ -139,10 +139,6 @@
         {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
           "test": "only_an_absent_reader_has_a_row"
-        },
-        {
-          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
-          "test": "a_message_taken_before_the_end_of_a_lost_connection_is_stored"
         }
       ]
     },

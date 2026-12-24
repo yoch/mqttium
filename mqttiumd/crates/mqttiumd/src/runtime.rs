@@ -9959,7 +9959,10 @@ impl Runtime<'_> {
                 facts.fast_batch_step = true;
                 facts.ready_work = Some((*session, false));
             }
-            Input::Continue { .. } | Input::MessageClock { .. } | Input::DiscoverWills => {}
+            Input::Continue { .. } => {
+                facts.returns_credit = self.owner.queued_qos0_leaves();
+            }
+            Input::MessageClock { .. } | Input::DiscoverWills => {}
             Input::Qos0EmitRefused { connection, .. } => {
                 facts.ready_work = Some((connection.session, false));
             }

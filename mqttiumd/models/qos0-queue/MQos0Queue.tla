@@ -53,7 +53,7 @@ Mutations == {
     "second-command-before-the-first",
     "copy-follows-the-session",
     "return-asks-for-no-command",
-    "sealed-reader-is-connected",
+    "absent-reader-gets-a-copy",
     "newest-is-dropped",
     "late-reader-gets-a-row"
 }
@@ -160,7 +160,7 @@ Give(s) ==
 \* The coordinator receives
 
 Count(k) == Cardinality({i \in Items : kind[i] = k})
-Connected == ~gone \/ Mutation = "sealed-reader-is-connected"
+Connected == ~gone \/ Mutation = "absent-reader-gets-a-copy"
 
 \* The command `i` is given to the store: a copy for a connected reader, a row for an absent
 \* one.
@@ -248,7 +248,7 @@ Answer ==
 -----------------------------------------------------------------------------
 \* The reader
 
-\* Its connection is sealed, and the core is told at once.
+\* Its connection has ended, for the shard and for the coordinator.
 Leave ==
     /\ AllowLeave /\ rconn = 1 /\ ~gone
     /\ gone' = TRUE

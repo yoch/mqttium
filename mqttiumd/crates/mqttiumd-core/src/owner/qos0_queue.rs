@@ -1,0 +1,542 @@
+//! The order of what one client publishes on one topic, for the receivers
+//! that get it at QoS 0 (`models/qos0-queue`).
+//!
+//! A message published at QoS 1 or 2 goes to them from memory, as one
+//! published at QoS 0 does, once its commit is known. Until then it has its
+//! place in the queue of its client and topic, and what this client publishes
+//! there at QoS 0 waits behind it. A queue lasts as long as there is a message
+//! in it. Without one, a message at QoS 0 leaves at once.
+//!
+//! A receiver has its copy here if it is connected in the step that gives the
+//! message to the store (`Owner::take_connected`), and a row there if it is
+//! not. The copy belongs to the connection of that step, and ends with it.
+//!
+//! What waits counts in the room of the messages being accepted: a message at
+//! QoS 1 or 2 by the lease of its exchange until its answer comes, and by its
+//! payload afterwards, if an earlier one still keeps it here; one at QoS 0 as
+//! it does in its lane (`LiveMessage::bytes`). Without room the oldest one at
+//! QoS 0 gives way, in the queue that holds the most of them.
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BinaryHeap, VecDeque};
+use alloc::vec::Vec;
+
+use super::pubsub::{LiveMessage, Lost};
+use super::*;
+use crate::contract::pubsub::{Qos0DropReason, Qos0Origin, VolatilePublicationId};
+
+/// Whose messages a queue keeps in order.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) struct Source {
+    client_id: SharedBytes,
+    topic: SharedBytes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    /// Published at QoS 1 or 2. The answer to its command is not known.
+    Submitted(OperationId),
+    /// Published at QoS 1 or 2, and committed.
+    Committed,
+    /// Published at QoS 0.
+    Live,
+}
+
+/// A message and its connected receivers.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct Entry {
+    batch: DelegatedQos0Batch,
+    state: State,
+    /// What the message counts: for one at QoS 1 or 2 what its lease held, and
+    /// here from its answer on, when the lease returns it.
+    bytes: u64,
+    /// Its place among those of its queue, which it gives.
+    place: u64,
+}
+
+impl Entry {
+    fn new(batch: DelegatedQos0Batch, state: State, bytes: u64) -> Self {
+        Self {
+            batch,
+            state,
+            bytes,
+            place: 0,
+        }
+    }
+
+    fn leaves(&self) -> bool {
+        !matches!(self.state, State::Submitted(_))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    entries: VecDeque<Entry>,
+    /// The place of the next one.
+    next: u64,
+    /// What those at QoS 0 count, but for the first: it is leaving.
+    waiting: u64,
+}
+
+impl Queue {
+    /// Where the oldest message that may give way is.
+    fn oldest(&self) -> Option<usize> {
+        let mut behind = self.entries.iter().skip(1);
+        behind
+            .position(|entry| entry.state == State::Live)
+            .map(|at| at + 1)
+    }
+}
+
+/// The queues of an owner.
+#[derive(Debug)]
+pub(super) struct Qos0Queues {
+    queues: BTreeMap<Source, Queue>,
+    /// Where the message of each command without an answer is.
+    submitted: SegmentedMap<OperationId, (Source, u64)>,
+    /// The queues whose first message can leave, in the order they became so.
+    ready: VecDeque<Source>,
+    /// What all the messages count here.
+    taken: u64,
+    /// The part of it that may give way (`Queue::waiting`).
+    waiting: u64,
+}
+
+impl Qos0Queues {
+    pub(super) fn new(max_exchanges: usize) -> Self {
+        Self {
+            queues: BTreeMap::new(),
+            submitted: SegmentedMap::with_limit(max_exchanges),
+            ready: VecDeque::new(),
+            taken: 0,
+            waiting: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.queues.is_empty()
+    }
+
+    /// Whether a message can leave.
+    pub(super) fn is_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    /// The next message that leaves.
+    fn first(&self) -> Option<&DelegatedQos0Batch> {
+        let queue = self.queues.get(self.ready.front()?)?;
+        queue.entries.front().map(|entry| &entry.batch)
+    }
+
+    /// Whether another one can leave after it.
+    fn more(&self) -> bool {
+        let second = (self.ready.front())
+            .and_then(|source| self.queues.get(source))
+            .and_then(|queue| queue.entries.get(1));
+        self.ready.len() > 1 || second.is_some_and(Entry::leaves)
+    }
+
+    fn enter(&mut self, source: Source, mut entry: Entry) {
+        let queue = self.queues.entry(source.clone()).or_default();
+        entry.place = queue.next;
+        queue.next += 1;
+        if let State::Submitted(operation) = entry.state {
+            self.submitted.insert(operation, (source, entry.place));
+        } else {
+            let bytes = entry.bytes;
+            queue.waiting += bytes;
+            self.waiting += bytes;
+            self.taken += bytes;
+        }
+        queue.entries.push_back(entry);
+    }
+
+    /// Where the message of `operation` is.
+    fn find(&self, operation: OperationId) -> Option<(&Source, &Queue, usize)> {
+        let (source, place) = self.submitted.get(&operation)?;
+        let queue = self.queues.get(source)?;
+        let at = queue
+            .entries
+            .binary_search_by_key(place, |entry| entry.place);
+        Some((source, queue, at.ok()?))
+    }
+
+    /// Whether the answer to `operation` lets a message leave.
+    fn wakes(&self, operation: OperationId, committed: bool) -> bool {
+        self.find(operation).is_some_and(|(_, queue, at)| {
+            at == 0 && (committed || queue.entries.get(1).is_some_and(Entry::leaves))
+        })
+    }
+
+    /// The answer to `operation` is known. Nobody gets a message that is not
+    /// `committed`.
+    fn answer(&mut self, operation: OperationId, committed: bool) {
+        let Some((source, _, at)) = self.find(operation) else {
+            return;
+        };
+        let source = source.clone();
+        self.submitted.remove(&operation);
+        let Some(queue) = self.queues.get_mut(&source) else {
+            return;
+        };
+        if committed {
+            let entry = &mut queue.entries[at];
+            entry.state = State::Committed;
+            self.taken += entry.bytes;
+        } else {
+            queue.entries.remove(at);
+        }
+        if at == 0 {
+            self.first_changed(source);
+        }
+    }
+
+    /// The queue of `source` has another first message, or none.
+    fn first_changed(&mut self, source: Source) {
+        let Some(queue) = self.queues.get_mut(&source) else {
+            return;
+        };
+        let Some(first) = queue.entries.front() else {
+            self.queues.remove(&source);
+            return;
+        };
+        if first.state == State::Live {
+            let bytes = first.bytes;
+            queue.waiting -= bytes;
+            self.waiting -= bytes;
+        }
+        if first.leaves() {
+            self.ready.push_back(source);
+        }
+    }
+
+    /// The message that `first` named leaves.
+    pub(super) fn leave(&mut self) {
+        let Some(source) = self.ready.pop_front() else {
+            return;
+        };
+        if let Some(queue) = self.queues.get_mut(&source)
+            && let Some(entry) = queue.entries.pop_front()
+        {
+            self.taken -= entry.bytes;
+        }
+        self.first_changed(source);
+    }
+
+    /// The messages count more than `room`: some at QoS 0 leave, the oldest of
+    /// the queue that holds the most first. As in the lanes
+    /// (`VolatileQueue::give_way`), up to a sixteenth of the room goes with
+    /// them, so that the next message does not ask again. Returns the origin of
+    /// the first, and how many receivers lose one.
+    fn give_way(&mut self, room: u64) -> Option<(Qos0Origin, u32)> {
+        if self.taken <= room {
+            return None;
+        }
+        let more = room / 16;
+        let mut queues: Vec<_> = (self.queues.values_mut())
+            .filter(|queue| queue.waiting > 0)
+            .collect();
+        let mut most: BinaryHeap<_> = (queues.iter().enumerate())
+            .map(|(index, queue)| (queue.waiting, index))
+            .collect();
+        let mut lost: Option<(Qos0Origin, u32)> = None;
+        while let Some((_, index)) = most.pop() {
+            let queue = &mut *queues[index];
+            let Some(at) = queue.oldest() else {
+                continue;
+            };
+            let bytes = queue.entries[at].bytes;
+            if self.taken <= room && (bytes > more || self.taken <= room - more) {
+                break;
+            }
+            if let Some(entry) = queue.entries.remove(at) {
+                let receivers = pubsub::number(entry.batch.targets.len());
+                let (_, count) = lost.get_or_insert((entry.batch.message.origin, 0));
+                *count = count.saturating_add(receivers);
+            }
+            queue.waiting -= bytes;
+            self.waiting -= bytes;
+            self.taken -= bytes;
+            if queue.waiting > 0 {
+                most.push((queue.waiting, index));
+            }
+        }
+        lost
+    }
+
+    #[cfg(test)]
+    pub(super) fn to_vec(&self) -> Vec<(Source, Vec<Entry>)> {
+        (self.queues.iter())
+            .map(|(source, queue)| (source.clone(), queue.entries.iter().cloned().collect()))
+            .collect()
+    }
+}
+
+/// A message at QoS 0 that takes its place in a queue.
+#[derive(Debug)]
+pub(super) struct Behind {
+    source: Source,
+    entry: Entry,
+    /// Tells what is lost for want of room.
+    continuation: Option<ContinuationId>,
+}
+
+impl Behind {
+    pub(super) fn batch(&self) -> &DelegatedQos0Batch {
+        &self.entry.batch
+    }
+}
+
+/// What the admission of a message at QoS 1 or 2, or its answer, does to the
+/// queues.
+#[derive(Debug, Default)]
+pub(super) struct Step {
+    enters: Option<(Source, Entry)>,
+    /// A command, and whether it is committed.
+    answered: Option<(OperationId, bool)>,
+    /// Serves what can leave, and tells what is lost.
+    continuation: Option<ContinuationId>,
+}
+
+impl Owner {
+    /// The room of the messages being accepted that no exchange holds.
+    fn accepting_room(&self) -> u64 {
+        let account = self.leases.account();
+        (account.limit().bytes.get()).saturating_sub(account.used().bytes.get())
+    }
+
+    /// What it leaves to a message once all that may give way has.
+    fn most_room(&self) -> u64 {
+        let queues = &self.qos0_queues;
+        self.accepting_room()
+            .saturating_sub(queues.taken - queues.waiting)
+    }
+
+    /// Takes out of `selected` the receivers that get the message at QoS 0 and
+    /// are connected: they get a copy of it, and the others a row.
+    pub(super) fn take_connected(
+        &self,
+        selected: &mut routing::Selection,
+        retain: bool,
+    ) -> Vec<DelegatedQos0Target> {
+        let mut connected = Vec::new();
+        selected.retain(|target| {
+            if target.qos != Qos::AtMostOnce {
+                return true;
+            }
+            let Some(generation) = self.settled_connection(target.session) else {
+                return true;
+            };
+            connected.push(DelegatedQos0Target {
+                target: target.session,
+                connection: Some(ConnectionKey {
+                    session: target.session,
+                    generation,
+                }),
+                retain: retain && target.rap,
+            });
+            false
+        });
+        connected
+    }
+
+    /// Room for the `bytes` of the lease of a message at QoS 1 or 2, before it
+    /// is given to the store. What waits at QoS 0 makes it, if it can. What
+    /// is `lacking` otherwise comes back with the messages that leave.
+    #[inline]
+    pub(super) fn plan_queue_room(
+        &self,
+        bytes: u64,
+        lacking: impl FnOnce(u64) -> Stop,
+        draft: &mut Draft,
+    ) -> Result<(), Stop> {
+        if self.qos0_queues.is_empty() {
+            return Ok(());
+        }
+        let room = self.most_room();
+        if bytes > room {
+            return Err(lacking(bytes - room));
+        }
+        if bytes > room - self.qos0_queues.waiting.min(room) {
+            draft.qos0_queues = Some(Box::new(Step {
+                continuation: self.qos0_continuation_unless_running(draft)?,
+                ..Step::default()
+            }));
+        }
+        Ok(())
+    }
+
+    /// `message`, given to the store by `operation` with a lease of `held`
+    /// bytes, takes its place for its `connected` receivers.
+    pub(super) fn plan_queue_admission(
+        client_id: &SharedBytes,
+        message: LiveMessage,
+        connected: Vec<DelegatedQos0Target>,
+        operation: OperationId,
+        held: u64,
+        draft: &mut Draft,
+    ) {
+        let source = Source {
+            client_id: client_id.clone(),
+            topic: message.topic.clone(),
+        };
+        let batch = DelegatedQos0Batch {
+            message,
+            targets: connected,
+        };
+        let step = draft.qos0_queues.get_or_insert_default();
+        step.enters = Some((source, Entry::new(batch, State::Submitted(operation), held)));
+    }
+
+    /// The queue that a message at QoS 0 of `client_id` on `topic` waits in,
+    /// if there is one.
+    #[inline]
+    pub(super) fn queue_of(&self, client_id: &SharedBytes, topic: &SharedBytes) -> Option<Source> {
+        if self.qos0_queues.is_empty() {
+            return None;
+        }
+        let source = Source {
+            client_id: client_id.clone(),
+            topic: topic.clone(),
+        };
+        (self.qos0_queues.queues.contains_key(&source)).then_some(source)
+    }
+
+    /// The message of `batch`, published at QoS 0, waits in the queue of
+    /// `source`. Without room for it, a continuation tells what is lost.
+    pub(super) fn plan_queue_wait(
+        &self,
+        source: Source,
+        batch: DelegatedQos0Batch,
+        draft: &mut Draft,
+    ) -> Result<Behind, Stop> {
+        let bytes = batch.message.bytes(batch.targets.len());
+        let entry = Entry::new(batch, State::Live, bytes);
+        let free = (self.most_room()).saturating_sub(self.qos0_queues.waiting);
+        let continuation = if bytes > free {
+            self.qos0_continuation_unless_running(draft)?
+        } else {
+            None
+        };
+        Ok(Behind {
+            source,
+            entry,
+            continuation,
+        })
+    }
+
+    /// The message of `waits` takes its place, once the others have made room
+    /// for it: it is the last value. One that has none even then is lost
+    /// alone; returns whether it is.
+    pub(super) fn wait_behind(&mut self, waits: Behind) -> bool {
+        let Behind {
+            source,
+            entry,
+            continuation,
+        } = waits;
+        let bytes = entry.bytes;
+        let lost = bytes > self.most_room();
+        if lost {
+            let receivers = pubsub::number(entry.batch.targets.len());
+            self.lose_behind(entry.batch.message.origin, receivers);
+        } else {
+            self.make_queue_room(bytes);
+            self.qos0_queues.enter(source, entry);
+        }
+        self.pubsub.start_continuation(continuation);
+        lost
+    }
+
+    /// Those that wait at QoS 0 give way until there is room for `bytes` more.
+    fn make_queue_room(&mut self, bytes: u64) {
+        let room = self.accepting_room().saturating_sub(bytes);
+        if let Some((origin, receivers)) = self.qos0_queues.give_way(room) {
+            self.lose_behind(origin, receivers);
+        }
+    }
+
+    fn lose_behind(&mut self, origin: Qos0Origin, receivers: u32) {
+        self.pubsub.volatile.lose(Lost {
+            origin,
+            target: None,
+            receivers,
+            reason: Qos0DropReason::CapacityExceeded,
+        });
+    }
+
+    /// The command `operation` of an admission has its answer.
+    #[inline]
+    pub(super) fn queue_answered(
+        &self,
+        operation: OperationId,
+        committed: bool,
+        draft: &mut Draft,
+    ) {
+        if !self.qos0_queues.is_empty() && self.qos0_queues.submitted.contains_key(&operation) {
+            let step = draft.qos0_queues.get_or_insert_default();
+            step.answered = Some((operation, committed));
+        }
+    }
+
+    /// Serves what the answer `queue_answered` noted lets leave. Its effect
+    /// comes after all the others of the answer: it has the place that a step
+    /// keeps beside them (`Effects`).
+    pub(super) fn plan_queue_answer(&self, draft: &mut Draft) -> Result<(), Stop> {
+        let answered = draft.qos0_queues.as_ref().and_then(|step| step.answered);
+        if let Some((operation, committed)) = answered
+            && self.qos0_queues.wakes(operation, committed)
+        {
+            let continuation = self.qos0_continuation_unless_running(draft)?;
+            if let Some(step) = &mut draft.qos0_queues {
+                step.continuation = continuation;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the next step of the continuation takes a message out of its
+    /// queue. It gives back a room that one at QoS 1 or 2 may wait for.
+    #[must_use]
+    pub fn queued_qos0_leaves(&self) -> bool {
+        self.qos0_queues.is_ready() && self.pubsub.volatile.is_served()
+    }
+
+    /// The first message that can leave a queue goes to the lanes of its
+    /// receivers, once these have nothing before it.
+    pub(super) fn plan_queue_leave(&self, draft: &mut Draft) -> Result<pubsub::Change, Stop> {
+        let Some(batch) = self.qos0_queues.first() else {
+            return Ok(pubsub::Change::Qos0Idle);
+        };
+        let targets = batch.targets.iter().copied();
+        let live = self.plan_live(batch.message.clone(), targets, batch.targets.len(), draft)?;
+        // This owner has its lanes to serve; the shards serve theirs.
+        let continuation = if !self.delegated_deliveries || self.qos0_queues.more() {
+            Some(self.qos0_continuation(draft)?)
+        } else {
+            None
+        };
+        Ok(pubsub::Change::Qos0Leaves { live, continuation })
+    }
+
+    pub(super) fn apply_queues(&mut self, step: Step) {
+        if let Some((operation, committed)) = step.answered {
+            self.qos0_queues.answer(operation, committed);
+        } else {
+            self.make_queue_room(0);
+            if let Some((source, entry)) = step.enters {
+                self.qos0_queues.enter(source, entry);
+            }
+        }
+        self.pubsub.start_continuation(step.continuation);
+    }
+}
+
+/// The origin of a message that `connection` published.
+pub(super) fn origin(connection: ConnectionKey, ingress_order: u64) -> Qos0Origin {
+    Qos0Origin::Volatile {
+        publication: VolatilePublicationId {
+            source: connection,
+            ingress_order,
+        },
+    }
+}

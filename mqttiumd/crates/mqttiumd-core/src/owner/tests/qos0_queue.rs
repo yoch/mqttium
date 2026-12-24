@@ -1,0 +1,488 @@
+//! The messages that one client publishes on one topic, for readers whose
+//! subscription is granted QoS 0: one published at QoS 1 or 2 leaves once its
+//! commit is known, and one published at QoS 0 after it waits behind it. The
+//! rule is that of `models/qos0-queue`.
+
+use super::*;
+
+const TOPIC: &[u8] = b"p1/example";
+const OTHER: &[u8] = b"p1/other";
+
+/// The producer on `CONN`, and two readers of `TOPIC` at QoS 0 on 11 and 12,
+/// the second one of `OTHER` as well. The messages being accepted have a room
+/// of `accepting` bytes.
+fn readers_with(accepting: u64) -> World {
+    let mut config = config();
+    config.max_routes = bound(4);
+    config.max_exchanges = bound(8);
+    config.max_deliveries = bound(8);
+    config.payload_bytes = PayloadBytes::new(accepting);
+    let mut facts = fixture(EPOCH);
+    facts.insert(5, route_fact(OTHER, 3));
+    for fact in &mut facts {
+        if let RecoveredFact::Route { max_qos, .. } = fact {
+            *max_qos = Qos::AtMostOnce;
+        }
+    }
+    let mut world = World::with(config, EPOCH, CAPACITY);
+    world.applied(page(&facts, true));
+    for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {
+        begin(&mut world, connection, client);
+    }
+    world
+}
+
+fn readers() -> World {
+    readers_with(1 << 16)
+}
+
+fn begin(world: &mut World, connection: u64, client: &[u8]) {
+    world.applied(connect(connection, client));
+    world.applied(product_settings(connection, 8));
+    let _ = run_volatile(world);
+}
+
+fn close(world: &mut World, connection: u64) {
+    close_wide(world, connection);
+    let _ = run_volatile(world);
+}
+
+/// A message at QoS 1 of the producer on `TOPIC`, given to the store.
+fn given(world: &mut World, raw: u16, payload: &[u8]) -> Flight {
+    world.applied(publish_with(CONN, raw, Qos::AtLeastOnce, payload));
+    world.submitted()
+}
+
+/// A message at QoS 0 of the producer, and what it brings out.
+fn live(
+    world: &mut World,
+    connection: u64,
+    order: u64,
+    topic: &[u8],
+    text: &[u8],
+) -> Vec<(EffectId, Effect)> {
+    let mut packet = qos0_packet(connection, order, topic);
+    if let Input::Packet {
+        packet: InboundPacket::Publish { payload, .. },
+        ..
+    } = &mut packet
+    {
+        *payload = bytes(text);
+    }
+    world.applied(packet);
+    run_volatile(world)
+}
+
+fn answered(world: &mut World, answer: Input) -> Vec<(EffectId, Effect)> {
+    world.applied(answer);
+    run_volatile(world)
+}
+
+/// The payloads that `connection` is sent at QoS 0, in their order.
+fn read(effects: &[(EffectId, Effect)], connection: u64) -> Vec<&[u8]> {
+    effects
+        .iter()
+        .filter_map(|(_, effect)| match effect {
+            Effect::EmitQos0 {
+                connection: to,
+                payload,
+                ..
+            } if to.generation.get() == connection => Some(payload.as_slice()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the two readers are sent.
+fn both(effects: &[(EffectId, Effect)]) -> [Vec<&[u8]>; 2] {
+    [read(effects, 11), read(effects, 12)]
+}
+
+/// The same payloads for each reader.
+fn each<'a>(payloads: &[&'a [u8]]) -> [Vec<&'a [u8]>; 2] {
+    [payloads.to_vec(), payloads.to_vec()]
+}
+
+fn nothing() -> [Vec<&'static [u8]>; 2] {
+    [vec![], vec![]]
+}
+
+/// What a message of `length` bytes for the two readers counts while it waits.
+fn weight(length: usize) -> u64 {
+    2 * (pubsub::RECEIVER_BYTES + TOPIC.len() as u64) + length as u64
+}
+
+/// The message at QoS 0 leaves after the one at QoS 1, once the commit of that
+/// one is known. A message on another topic does not wait.
+#[test]
+fn a_message_at_qos0_waits_for_the_one_at_qos1_before_it() {
+    let mut world = readers();
+    let first = given(&mut world, 1, b"a");
+    assert_eq!(both(&live(&mut world, CONN, 1, TOPIC, b"b")), nothing());
+    let other = live(&mut world, CONN, 2, OTHER, b"c");
+    assert_eq!(both(&other), [vec![], vec![&b"c"[..]]]);
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a", b"b"]));
+    // The queue is gone: the next one leaves at once.
+    let next = live(&mut world, CONN, 3, TOPIC, b"d");
+    assert_eq!(both(&next), each(&[b"d"]));
+}
+
+/// The answer to the second message comes first: it waits for the first.
+#[test]
+fn a_message_known_early_waits_for_the_one_before_it() {
+    let mut world = readers();
+    let first = given(&mut world, 1, b"a");
+    let second = given(&mut world, 2, b"b");
+    assert_eq!(both(&answered(&mut world, committed(&second))), nothing());
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a", b"b"]));
+}
+
+/// A refused message is sent to nobody, and what waits for it leaves.
+#[test]
+fn a_refused_message_leaves_its_queue() {
+    let mut world = readers();
+    let first = given(&mut world, 1, b"a");
+    assert_eq!(both(&live(&mut world, CONN, 1, TOPIC, b"b")), nothing());
+    let sent = answered(&mut world, rejected(&first));
+    assert_eq!(both(&sent), each(&[b"b"]));
+}
+
+/// The wait belongs to the client. What it sent before its connection ended is
+/// sent, and what it sends on the next one waits for it.
+#[test]
+fn a_message_waits_for_those_of_an_earlier_connection_of_its_publisher() {
+    let mut world = readers();
+    let first = given(&mut world, 1, b"a");
+    assert_eq!(both(&live(&mut world, CONN, 1, TOPIC, b"b")), nothing());
+    close(&mut world, CONN);
+    begin(&mut world, 20, b"p1-producer");
+    assert_eq!(both(&live(&mut world, 20, 1, TOPIC, b"c")), nothing());
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a", b"b", b"c"]));
+}
+
+/// A reader that is connected when the message is given to the store has no row
+/// there; one that is absent has one. Both count as readers.
+#[test]
+fn only_an_absent_reader_has_a_row() {
+    for absent in [&[][..], &[12], &[11, 12]] {
+        let mut world = readers();
+        for connection in absent {
+            close(&mut world, *connection);
+        }
+        world.applied(publish_with(CONN, 1, Qos::AtLeastOnce, b"a"));
+        let mut effects = world.drain();
+        let Recipe::AdmitPublication(admit) = (match &effects[0].1 {
+            Effect::Persist { command } => command.recipe.get(),
+            other => panic!("{other:?}"),
+        }) else {
+            panic!("an admission")
+        };
+        let rows: Vec<_> = (admit.targets.as_slice().iter())
+            .map(|target| target.session.get() + 9)
+            .collect();
+        assert_eq!(rows, absent);
+        let facts = CommitFacts::PublicationAdmitted {
+            publication: admit.publication,
+            exchange: admit.source.exchange,
+        };
+        let operation = admit.operation;
+        let (effect, _) = effects.remove(0);
+        let sent = answered(
+            &mut world,
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+            },
+        );
+        for connection in [11, 12] {
+            let expected = usize::from(!absent.contains(&connection));
+            assert_eq!(read(&sent, connection).len(), expected, "{absent:?}");
+        }
+        assert!(sent.iter().any(|(_, effect)| matches!(
+            effect,
+            Effect::EmitFrame {
+                frame: OutboundFrame::Puback {
+                    reason: PubackReason::Success,
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+}
+
+/// The copy of a reader ends with the connection it had when the message was
+/// given to the store: it does not go to the next one.
+#[test]
+fn a_copy_ends_with_the_connection_of_its_reader() {
+    let mut world = readers();
+    let first = given(&mut world, 1, b"a");
+    close(&mut world, 11);
+    begin(&mut world, 13, b"p1-b");
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), [vec![], vec![&b"a"[..]]]);
+    assert!(read(&sent, 13).is_empty());
+}
+
+/// A message at QoS 0 that is retained waits as well. Its value goes to the
+/// store at once.
+#[test]
+fn a_retained_message_waits_for_the_one_before_it() {
+    let mut world = readers();
+    world.owner.lifecycle_enabled = true;
+    let first = given(&mut world, 1, b"a");
+    let mut packet = qos0_packet(CONN, 1, TOPIC);
+    if let Input::Packet {
+        packet: InboundPacket::Publish {
+            retain, payload, ..
+        },
+        ..
+    } = &mut packet
+    {
+        *retain = true;
+        *payload = bytes(b"b");
+    }
+    let sent = answered(&mut world, packet);
+    assert_eq!(kinds(&sent), ["Persist", "ArmDeadline"]);
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a", b"b"]));
+}
+
+/// One work turn of the reader on 13, which finds `rows` in the store if it
+/// reads: what it is sent.
+fn turn(world: &mut World, rows: &[crate::contract::pubsub::WorkItem]) -> Vec<Vec<u8>> {
+    let session = SessionId::new(2);
+    let mut effects = Vec::new();
+    if let Some(effect) = work_turn(world, session) {
+        world.applied(Input::WorkPage {
+            effect,
+            session,
+            items: BoundedVec::from_slice(rows, 8).unwrap(),
+            next: None,
+            left_out: 0,
+            frontier: None,
+            read_rev: Revision::new(99),
+        });
+    }
+    if !rows.is_empty() {
+        let _ = world.drain();
+        let consume = pubsub_flight(world, Input::WorkAvailable { session });
+        world.applied(committed(&consume));
+    }
+    effects.extend(run_volatile(world));
+    let sent = read(&effects, 13);
+    sent.into_iter().map(<[u8]>::to_vec).collect()
+}
+
+/// A reader comes back before the answer to a message that was given to the
+/// store in its absence. What is sent to it since waits until the row of that
+/// message is sent, or refused.
+#[test]
+fn a_reader_that_comes_back_gets_its_row_first() {
+    let session = SessionId::new(2);
+    for stored in [true, false] {
+        let mut world = readers();
+        close(&mut world, 11);
+        let first = given(&mut world, 1, b"a");
+        begin(&mut world, 13, b"p1-b");
+        assert!(world.owner.stored_qos0_open(session));
+        assert!(turn(&mut world, &[]).is_empty());
+        let sent = live(&mut world, CONN, 1, TOPIC, b"b");
+        assert!(read(&sent, 13).is_empty(), "before the answer");
+        assert!(turn(&mut world, &[]).is_empty(), "before the answer");
+        let answer = if stored {
+            committed(&first)
+        } else {
+            rejected(&first)
+        };
+        let sent = answered(&mut world, answer);
+        assert!(read(&sent, 13).is_empty(), "before the row");
+        assert!(!world.owner.stored_qos0_open(session));
+        let mut had = Vec::new();
+        if stored {
+            had.extend(turn(
+                &mut world,
+                &[crate::contract::pubsub::WorkItem {
+                    target: session,
+                    target_revision: Revision::new(12),
+                    qos: Qos::AtMostOnce,
+                    payload: bytes(b"a"),
+                    ..work_item(1)
+                }],
+            ));
+            assert_eq!(had, [b"a"], "the row alone");
+        }
+        for _ in 0..2 {
+            had.extend(turn(&mut world, &[]));
+        }
+        let expected: &[&[u8]] = if stored { &[b"a", b"b"] } else { &[b"b"] };
+        assert_eq!(had, expected);
+        assert!(world.owner.pubsub.qos0_holds.is_empty());
+    }
+}
+
+/// It waits for all the messages given to the store in its absence.
+#[test]
+fn a_reader_that_comes_back_waits_for_every_open_message() {
+    let session = SessionId::new(2);
+    let mut world = readers();
+    close(&mut world, 11);
+    let flights = [given(&mut world, 1, b"a"), given(&mut world, 2, b"b")];
+    begin(&mut world, 13, b"p1-b");
+    // Connected again, it has no row for this one.
+    let last = given(&mut world, 3, b"c");
+    for flight in &flights {
+        assert!(world.owner.stored_qos0_open(session));
+        let _ = answered(&mut world, committed(flight));
+    }
+    assert!(!world.owner.stored_qos0_open(session));
+    let _ = answered(&mut world, committed(&last));
+    assert!(!world.owner.stored_qos0_open(session));
+}
+
+/// The messages at QoS 0 that wait count in the room of the messages being
+/// accepted. Without room the oldest of them is dropped, for one at QoS 0 as
+/// for one at QoS 1, and the newest is sent.
+#[test]
+fn the_oldest_message_that_waits_gives_its_room() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    let lost = [(None, 2, CapacityExceeded)];
+    let mut world = readers_with(1 + 2 * weight(2));
+    let first = given(&mut world, 1, b"a");
+    for (order, text) in [(1, b"b1"), (2, b"b2")] {
+        let said = live(&mut world, CONN, order, TOPIC, text);
+        assert_eq!((both(&said), losses(&said)), (nothing(), vec![]));
+    }
+    let said = live(&mut world, CONN, 3, TOPIC, b"b3");
+    assert_eq!((both(&said), &losses(&said)[..]), (nothing(), &lost[..]));
+
+    // One at QoS 1 has no room either: it is not made to wait.
+    world.applied(publish_with(CONN, 2, Qos::AtLeastOnce, b"c"));
+    let said = run_volatile(&mut world);
+    assert_eq!(losses(&said), lost);
+    assert!(kinds(&said).contains(&"Persist"));
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a", b"b3"]));
+}
+
+/// A message at QoS 1 is refused while the one before it, which is committed,
+/// has not left: it has the only room. The step that gives it back says so.
+#[test]
+fn a_message_refused_for_the_room_of_one_that_waits_goes_after_it() {
+    let mut world = readers_with(1);
+    let first = given(&mut world, 1, b"a");
+    assert!(!world.owner.queued_qos0_leaves());
+    world.applied(committed(&first));
+    assert!(world.owner.queued_qos0_leaves());
+    let grant = TurnGrant {
+        work_limit: WorkUnits::new(1 << 16),
+    };
+    let next = publish_with(CONN, 2, Qos::AtLeastOnce, b"b");
+    let outcome = world.owner.step(next, grant);
+    let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(need.resource, Resource::PayloadBytes);
+    assert_eq!(need.wake, WakeCondition::ResourceReleased);
+    assert_eq!(both(&run_volatile(&mut world)), each(&[b"a"]));
+    assert!(!world.owner.queued_qos0_leaves());
+    world.applied(input);
+    let second = world.submitted();
+    let sent = answered(&mut world, committed(&second));
+    assert_eq!(both(&sent), each(&[b"b"]));
+}
+
+/// A message that is committed and waits for the one before it counts what its
+/// lease held, and once: its exchange is still there until its PUBACK is
+/// written. What waits behind it finds all the rest of the room, and no more.
+#[test]
+fn a_committed_message_that_waits_counts_once() {
+    use crate::contract::properties::PublishProperties;
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    let first_two = |room| {
+        let mut world = readers_with(room);
+        let two = [(1, &b"first"[..]), (2, b"second")].map(|(raw, payload)| {
+            let mut message = publish_with(CONN, raw, Qos::AtLeastOnce, payload);
+            if let Input::Packet {
+                packet: InboundPacket::Publish { properties, .. },
+                ..
+            } = &mut message
+            {
+                *properties = Some(alloc::sync::Arc::new(PublishProperties {
+                    content_type: Some(bytes(b"text")),
+                    ..PublishProperties::default()
+                }));
+            }
+            world.applied(message);
+            world.submitted()
+        });
+        (world, two)
+    };
+    let held = first_two(1 << 20).0.owner.leases.account().used().bytes;
+    let room = held.get() + 2 * weight(1);
+    for (room, lost) in [
+        (room, vec![]),
+        (room - 1, vec![(None, 2, CapacityExceeded)]),
+    ] {
+        let (mut world, [first, second]) = first_two(room);
+        assert_eq!(both(&answered(&mut world, committed(&second))), nothing());
+        let said = live(&mut world, CONN, 1, TOPIC, b"b");
+        assert_eq!((both(&said), losses(&said)), (nothing(), vec![]));
+        let said = live(&mut world, CONN, 2, TOPIC, b"c");
+        assert_eq!((both(&said), losses(&said)), (nothing(), lost.clone()));
+        let sent = answered(&mut world, committed(&first));
+        let mut all: Vec<&[u8]> = vec![b"first", b"second", b"b", b"c"];
+        if !lost.is_empty() {
+            all.remove(2);
+        }
+        assert_eq!(both(&sent), each(&all));
+    }
+}
+
+/// Nothing at QoS 0 waits that could give its room: the message that arrives is
+/// lost, and nothing else is.
+#[test]
+fn a_message_longer_than_the_room_is_lost_alone() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    let mut world = readers_with(1 + weight(1));
+    let first = given(&mut world, 1, b"a");
+    let said = live(&mut world, CONN, 1, TOPIC, b"longer");
+    assert_eq!(both(&said), nothing());
+    assert_eq!(losses(&said), [(None, 2, CapacityExceeded)]);
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a"]));
+}
+
+/// The message that arrives does not give way itself, even if it is longer
+/// than all that waits: it is the last value of its topic.
+#[test]
+fn a_long_message_takes_the_room_of_those_on_another_topic() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    let long = [b'l'; 8];
+    // This one for two readers, and nothing beside it.
+    let mut world = readers_with(2 + weight(long.len()));
+    let first = given(&mut world, 1, b"a");
+    let mut other = publish_with(CONN, 2, Qos::AtLeastOnce, b"o");
+    if let Input::Packet {
+        packet: InboundPacket::Publish { topic, .. },
+        ..
+    } = &mut other
+    {
+        *topic = bytes(OTHER);
+    }
+    world.applied(other);
+    let second = world.submitted();
+    let said = live(&mut world, CONN, 1, OTHER, b"p");
+    assert_eq!((both(&said), losses(&said)), (nothing(), vec![]));
+    let said = live(&mut world, CONN, 2, TOPIC, &long);
+    assert_eq!(both(&said), nothing());
+    assert_eq!(losses(&said), [(None, 1, CapacityExceeded)]);
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[b"a", &long]));
+    let sent = answered(&mut world, committed(&second));
+    assert_eq!(both(&sent), [vec![], vec![&b"o"[..]]]);
+}

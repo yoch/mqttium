@@ -64,6 +64,7 @@ mod connections;
 mod deliveries;
 mod filter_tree;
 mod pubsub;
+mod qos0_queue;
 mod queue_bound;
 mod receipts;
 mod recovery_index;
@@ -1109,7 +1110,7 @@ enum Change {
         cost: Credits,
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
-        dirty_targets: Option<alloc::boxed::Box<[SessionId]>>,
+        dirty_targets: Option<alloc::boxed::Box<[Unclaimed]>>,
     },
     /// The admission of the exchange is known committed.
     Committed {
@@ -1188,9 +1189,27 @@ enum Change {
     },
 }
 
+/// A receiver that an admission stores a delivery for without a claim.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Unclaimed {
+    session: SessionId,
+    /// It is absent, and gets the message at QoS 0 (`qos0_queue`).
+    at_qos0: bool,
+}
+
+impl From<&routing::Selected> for Unclaimed {
+    fn from(target: &routing::Selected) -> Self {
+        Self {
+            session: target.session,
+            at_qos0: target.qos == Qos::AtMostOnce,
+        }
+    }
+}
+
 /// The effects of a plan: at most `MAX_TRANSITION_EFFECTS`, in the order of
-/// their publication, and after them the continuation a close may start
-/// (`Owner::plan_closed_qos0`).
+/// their publication, and after them the continuation that a close
+/// (`Owner::plan_closed_qos0`) or the answer to an admission
+/// (`Owner::plan_queue_answer`) may start.
 #[derive(Debug)]
 struct Effects {
     items: [Option<OwnedEffect>; MAX_TRANSITION_EFFECTS + 1],
@@ -1253,6 +1272,8 @@ struct Draft {
     queue_planned: Option<(OperationId, alloc::boxed::Box<queue_bound::QueuePlan>)>,
     /// Whether the plan is refused for the read of stored work it selected.
     page_refused: bool,
+    /// What the step does to the queues of the QoS 0 receivers.
+    qos0_queues: Option<alloc::boxed::Box<qos0_queue::Step>>,
 }
 
 impl Draft {
@@ -1315,6 +1336,7 @@ impl Draft {
         self.inline_outcome = None;
         self.delegated_inline_resolved = None;
         self.non_inline_resolved = None;
+        self.qos0_queues = None;
         self.effects.pubrel = None;
         self.page_refused = false;
     }
@@ -1598,9 +1620,11 @@ pub struct Owner {
     last_delegated_qos0: Option<DelegatedQos0Batch>,
     last_finished_delivery: Option<(SessionId, Option<OutboundPacketId>)>,
     non_inline_targets_by_op:
-        ScopedSeqMap<OperationId, (PublicationId, alloc::vec::Vec<SessionId>)>,
+        ScopedSeqMap<OperationId, (PublicationId, alloc::vec::Vec<Unclaimed>)>,
     /// The per-session bound on queued messages (`queue_bound.rs`).
     queue: queue_bound::QueueBound,
+    /// The order of what a client publishes on a topic (`qos0_queue.rs`).
+    qos0_queues: qos0_queue::Qos0Queues,
     message_now: Option<MessageTime>,
     release_continuation: Option<ContinuationId>,
     release_continuations_started: bool,
@@ -1900,6 +1924,7 @@ impl Owner {
             last_finished_delivery: None,
             non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
             queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
+            qos0_queues: qos0_queue::Qos0Queues::new(max_exchanges),
             message_now: None,
             release_continuation: None,
             release_continuations_started: false,
@@ -3008,6 +3033,7 @@ impl Owner {
             queue_resolved: None,
             queue_planned: None,
             page_refused: false,
+            qos0_queues: None,
         }
     }
 
@@ -3654,7 +3680,11 @@ impl Owner {
                 effect,
                 operation,
                 reply,
-            } => self.plan_result(*effect, *operation, reply, draft),
+            } => {
+                let change = self.plan_result(*effect, *operation, reply, draft)?;
+                self.plan_queue_answer(draft)?;
+                Ok(change)
+            }
             Input::Deadline { token, .. } => self.plan_deadline(*token, draft),
             Input::FrameResult {
                 effect,
@@ -4231,6 +4261,7 @@ impl Owner {
         // when the bound skipped every one of them.
         let matched = selected.len();
         let queue = self.plan_queue(&mut selected, oracle.as_deref());
+        let connected = self.take_connected(&mut selected, *retain);
         let targets = selected.len();
         if !fits(topic.len(), limits.max_topic_bytes)
             || length > limits.max_payload_bytes.get()
@@ -4292,6 +4323,8 @@ impl Owner {
             }
             Err(LeaseRefused::TableFull) => return Err(lacking(Resource::ExchangeSlots, 1)),
         }
+        let no_room = |missing| lacking(Resource::PayloadBytes, missing);
+        self.plan_queue_room(cost.bytes.get(), no_room, draft)?;
         let references = u64::try_from(targets)
             .unwrap_or(u64::MAX)
             .checked_add(u64::from(*retain && !payload.is_empty()))
@@ -4385,7 +4418,7 @@ impl Owner {
                 admission,
                 retain_targets,
             };
-            dirty_targets = Self::sessions_of(&selected);
+            dirty_targets = Self::unclaimed_of(&selected);
             if let Some(expiry) = expiry {
                 Recipe::ExpiringPublication(crate::contract::command::ExpiringPublication {
                     admission: crate::contract::command::ExpiringAdmission::Qos12(retained),
@@ -4402,7 +4435,7 @@ impl Owner {
                 {
                     self.delegated_claims(&selected, length, oracle_ref)
                 } else {
-                    (InlineClaimPlans::None, Self::sessions_of(&selected))
+                    (InlineClaimPlans::None, Self::unclaimed_of(&selected))
                 }
             } else {
                 self.local_claims(
@@ -4445,6 +4478,30 @@ impl Owner {
                 return Err(stop);
             }
         };
+        if !connected.is_empty() {
+            let (generation, ingress_order) = publish_origin;
+            let publisher = ConnectionKey {
+                session: source.id,
+                generation,
+            };
+            let message = pubsub::LiveMessage {
+                access_revision: self.access_revision(),
+                origin: qos0_queue::origin(publisher, ingress_order),
+                topic: topic.clone(),
+                payload: payload.clone(),
+                expiry: *expiry,
+                properties: properties.clone(),
+            };
+            let held = cost.bytes.get();
+            Self::plan_queue_admission(
+                &source.client_id,
+                message,
+                connected,
+                operation,
+                held,
+                draft,
+            );
+        }
         Ok(Change::Admit {
             session: source.id,
             packet_id,
@@ -4470,7 +4527,7 @@ impl Owner {
         selected: &routing::Selection,
         length: u64,
         oracle: &mut dyn InlineClaimOracle,
-    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[SessionId]>>) {
+    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
         let mut plans = alloc::vec::Vec::with_capacity(selected.len());
         let mut unclaimed = alloc::vec::Vec::new();
         for (idx, target) in selected.iter().enumerate() {
@@ -4489,7 +4546,7 @@ impl Owner {
                     generation: target_gen,
                 });
             } else {
-                unclaimed.push(target.session);
+                unclaimed.push(Unclaimed::from(target));
             }
         }
         (
@@ -4507,7 +4564,7 @@ impl Owner {
         &self,
         selected: &routing::Selection,
         bytes: u64,
-    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[SessionId]>>) {
+    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
         if selected.len() == 1
             && let Some(only) = selected.iter().next().copied()
             && let Some((target_gen, out_packet_id)) = self.plan_inline_claim(only, bytes)
@@ -4523,7 +4580,7 @@ impl Owner {
             return (InlineClaimPlans::One(plan), None);
         }
         if selected.len() <= 1 || !self.inline_claims_globally_allowed() {
-            return (InlineClaimPlans::None, Self::sessions_of(selected));
+            return (InlineClaimPlans::None, Self::unclaimed_of(selected));
         }
         let mut remaining_slots = self.pubsub.free_rows();
         let mut running_bytes = self.pubsub.taken_bytes();
@@ -4547,7 +4604,7 @@ impl Owner {
                     generation: target_gen,
                 });
             } else {
-                unclaimed.push(target.session);
+                unclaimed.push(Unclaimed::from(target));
             }
         }
         (
@@ -4556,17 +4613,15 @@ impl Owner {
         )
     }
 
-    /// The sessions of every selected target, read from the store after
-    /// the commit; none when nothing is selected.
-    fn sessions_of(selected: &routing::Selection) -> Option<alloc::boxed::Box<[SessionId]>> {
+    /// Every selected target, read from the store after the commit; none
+    /// when nothing is selected.
+    fn unclaimed_of(selected: &routing::Selection) -> Option<alloc::boxed::Box<[Unclaimed]>> {
         if selected.len() == 0 {
             return None;
         }
-        let mut sessions = alloc::vec::Vec::with_capacity(selected.len());
-        for target in selected.iter() {
-            sessions.push(target.session);
-        }
-        Some(sessions.into_boxed_slice())
+        let mut unclaimed = alloc::vec::Vec::with_capacity(selected.len());
+        unclaimed.extend(selected.iter().map(Unclaimed::from));
+        Some(unclaimed.into_boxed_slice())
     }
 
     /// The claims of a recipe that names several inline claims.
@@ -5132,6 +5187,7 @@ impl Owner {
                 };
                 if admission {
                     draft.queue_resolved = Some((operation, true));
+                    self.queue_answered(operation, true, draft);
                     draft.inline_outcome = self.plan_inline_claim_result(operation, true, draft)?;
                     if self.delegated_deliveries
                         && self.delegated_inline_by_op.contains_key(&operation)
@@ -5152,6 +5208,7 @@ impl Owner {
                 let finished = finished(CommandPhase::RejectedCertain, None);
                 if admission {
                     draft.queue_resolved = Some((operation, false));
+                    self.queue_answered(operation, false, draft);
                     draft.inline_outcome =
                         self.plan_inline_claim_result(operation, false, draft)?;
                     if self.delegated_deliveries
@@ -5740,8 +5797,18 @@ impl Owner {
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
             self.pubsub
-                .close_stored(publication, targets.iter().copied());
-            for target in targets {
+                .close_stored(publication, targets.iter().map(|to| to.session));
+            for Unclaimed {
+                session: target,
+                at_qos0,
+            } in targets
+            {
+                if at_qos0 {
+                    self.pubsub.stored_qos0.remove_one(target);
+                    if self.session_by_id.contains_key(&target) {
+                        self.stored_qos0_known(target, committed);
+                    }
+                }
                 if committed {
                     if self.delegated_deliveries
                         && let Some(oracle_ref) = oracle.as_deref_mut()
@@ -5763,6 +5830,9 @@ impl Owner {
         if let Some((operation, committed)) = draft.queue_resolved {
             self.settle_queue(operation, committed);
             self.retained_decided(operation, committed);
+        }
+        if let Some(step) = draft.qos0_queues.take() {
+            self.apply_queues(*step);
         }
         self.receipts.apply_issued(draft.receipt_issued)?;
         self.receipts.consume(draft.receipt_consumed)?;
@@ -5997,7 +6067,14 @@ impl Owner {
                 }
                 if let Some(dirty_targets) = dirty_targets {
                     let dirty_targets = dirty_targets.into_vec();
-                    for &target in &dirty_targets {
+                    for &Unclaimed {
+                        session: target,
+                        at_qos0,
+                    } in &dirty_targets
+                    {
+                        if at_qos0 {
+                            self.pubsub.stored_qos0.add_one(target);
+                        }
                         if self.delegated_deliveries
                             && let Some(oracle_ref) = oracle.as_deref_mut()
                         {
@@ -6006,7 +6083,7 @@ impl Owner {
                         self.mark_session_dirty(target, false);
                     }
                     self.pubsub
-                        .open_stored(publication, dirty_targets.iter().copied());
+                        .open_stored(publication, dirty_targets.iter().map(|to| to.session));
                     self.non_inline_targets_by_op
                         .insert(op, (publication, dirty_targets));
                 }

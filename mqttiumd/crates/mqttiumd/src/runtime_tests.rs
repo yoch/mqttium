@@ -1341,25 +1341,26 @@ fn durable_publications_to_a_qos0_subscription_wait_for_its_output() {
 
 /// The counterpart of the burst tests' Keep Alive zero: a subscriber that
 /// negotiated a Keep Alive of 10 s and stays silent past one and a half
-/// times it is closed for it (MQTT-3.1.2-22), output held or not, and the
-/// consumed QoS 0 frames its output held are reported dropped, each for
-/// its closed connection. The delivery beyond the window was never
-/// consumed and is not dropped.
+/// times it is closed for it (MQTT-3.1.2-22), output held or not. It came
+/// back to messages stored in its absence: the consumed QoS 0 frames its
+/// output held are reported dropped, each for its closed connection. The
+/// delivery beyond the window was never consumed and is not dropped.
 #[test]
 fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
     use mqttiumd_core::owner::QOS0_CONSUMED_WINDOW;
     let messages = u16::try_from(QOS0_CONSUMED_WINDOW).unwrap() + 1;
     with_runtime(4096, |runtime, directory| {
         let (subscriber, mut reader) = peer(runtime);
-        let connect = connect_packet(b"silent-consumed");
-        assert_eq!(connect.keep_alive, 10);
-        runtime.connect(subscriber, connect).unwrap();
+        let connect = || connect_packet(b"silent-consumed");
+        assert_eq!(connect().keep_alive, 10);
+        runtime.connect(subscriber, connect()).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut reader).0, 0x20);
         runtime
             .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
             .unwrap();
         assert_eq!(served_frame(runtime, &mut reader).0, 0x90);
+        qos0_order::leave(runtime, subscriber);
         let (publisher, mut writer) = peer(runtime);
         runtime
             .connect(publisher, connect_packet(b"silent-publisher"))
@@ -1371,11 +1372,6 @@ fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
         });
         // The clock stands still: only the advance below makes S silent.
         let clock = crate::mono::Frozen::at(crate::mono::now());
-        let (lane, held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
-        let _original = std::mem::replace(
-            &mut runtime.peers.get_mut(&subscriber).unwrap().io.outgoing,
-            lane.into(),
-        );
         for index in 0..messages {
             let [high, low] = (index + 1).to_be_bytes();
             let [first, second] = index.to_be_bytes();
@@ -1389,12 +1385,21 @@ fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
             until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
             assert_eq!(served_frame(runtime, &mut writer).0, 0x40);
         }
+        let (subscriber, _reader) = peer(runtime);
+        runtime.connect(subscriber, connect()).unwrap();
+        let (lane, held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+        let _original = std::mem::replace(
+            &mut runtime.peers.get_mut(&subscriber).unwrap().io.outgoing,
+            lane.into(),
+        );
         // Each frame of the window is emitted once the store has consumed
-        // its delivery, after the PUBACK: the window is waited for, then
+        // its delivery, after the CONNACK: the window is waited for, then
         // the passes go on and the delivery beyond it must not follow.
         let held_frames = std::cell::Cell::new(0);
         let count_held = || {
-            held_frames.set(held_frames.get() + held.try_iter().count());
+            let new = held.try_iter();
+            let messages = new.filter(|frame| frame.bytes.as_slice()[0] == 0x30);
+            held_frames.set(held_frames.get() + messages.count());
             held_frames.get()
         };
         until(runtime, |_| count_held() >= QOS0_CONSUMED_WINDOW);
