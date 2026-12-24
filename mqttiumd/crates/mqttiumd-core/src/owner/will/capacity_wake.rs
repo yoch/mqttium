@@ -236,18 +236,29 @@ fn settle(owner: &mut Owner) {
     assert!(!owner.will_discovery_owed(), "an idle inventory is read");
 }
 
-/// Will 9 admitted, then refused by the store for `reason`: deferred with
-/// its retry deadline armed, and nothing owed until it. The deadline.
-pub(super) fn refused(owner: &mut Owner, reason: RejectReason) -> DeadlineToken {
-    let (effect, operation, _) = admission(&read(owner, &[will(9)]));
-    let effects = applied(
+/// The store refuses `operation` for `reason`.
+fn refuse(
+    owner: &mut Owner,
+    effect: EffectId,
+    operation: OperationId,
+    reason: RejectReason,
+) -> Vec<(EffectId, Effect)> {
+    let reply = StoreReply::Outcome(StoreOutcome::RejectedCertain(reason));
+    applied(
         owner,
         Input::StoreResult {
             effect,
             operation,
-            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)),
+            reply,
         },
-    );
+    )
+}
+
+/// Will 9 admitted, then refused by the store for `reason`: deferred with
+/// its retry deadline armed, and nothing owed until it. The deadline.
+pub(super) fn refused(owner: &mut Owner, reason: RejectReason) -> DeadlineToken {
+    let (effect, operation, _) = admission(&read(owner, &[will(9)]));
+    let effects = refuse(owner, effect, operation, reason);
     let retry = armed(&effects).expect("the refused Will has its retry deadline");
     assert_eq!(
         owner.will_status().deferred,
@@ -837,6 +848,34 @@ fn a_receipt_collection_reads_again_a_will_refused_for_receipt_slots() {
     );
     collect(&mut owner);
     admitted_at_once(&mut owner, "a collection returned receipt slots");
+}
+
+/// A Will is refused, then the room it lacks comes back. The two reach the
+/// owner by two lanes: the release may come first, while no Will waits for it
+/// yet. It is not lost. One seen before the Will went to the store changes
+/// nothing.
+#[test]
+fn a_release_that_comes_before_the_refusal_reads_the_will_again() {
+    type Release = fn(&mut Owner);
+    for (resource, release) in [
+        (Resource::References, deliver as Release),
+        (Resource::PayloadBytes, deliver),
+        (Resource::ReceiptSlots, collect),
+    ] {
+        let mut owner = world();
+        register(&mut owner);
+        let (effect, operation, _) = admission(&read(&mut owner, &[will(9)]));
+        release(&mut owner);
+        let reason = RejectReason::CapacityExceeded(resource);
+        refuse(&mut owner, effect, operation, reason);
+        assert!(read(&mut owner, &[]).is_empty(), "the rest of the pass");
+        admitted_at_once(&mut owner, "its room came back before the refusal");
+
+        let mut owner = world();
+        register(&mut owner);
+        release(&mut owner);
+        refused(&mut owner, reason);
+    }
 }
 
 /// The hot path: with no Will deferred, a healthy QoS 1 delivery, a

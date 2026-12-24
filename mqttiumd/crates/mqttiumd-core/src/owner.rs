@@ -5812,7 +5812,7 @@ impl Owner {
                 self.apply_pubsub(change, input_ref)?;
                 self.queue_input_applied(input_ref);
                 // What the store released may let a refused Will in
-                // (record 0071); with no Will waiting, one flag is read.
+                // (record 0071); with no such Will, two fields are read.
                 if self.will_waits_for_stored() && Self::returns_stored(input_ref) {
                     self.will_stored_released();
                 }
