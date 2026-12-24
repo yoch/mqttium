@@ -196,6 +196,8 @@ fn a_report_that_woke_nobody_is_found_before_the_wait(writers: Writers) {
             r.frames.len() == 1 && r.inflight.is_empty() && !r.room_wanted
         });
         assert!(quiet, "something waits: {}", page_state(runtime, &end));
+        // The report of the PUBACK would wake the coordinator: it is not written.
+        (runtime.peers[&publisher.generation()].io).hold_output(true);
         // These passes do not end as those of the loop, which says that B waits.
         publisher.send(runtime, b'b', b"0123456789");
         until(runtime, |r| r.read_line.len() == 1);
