@@ -9,7 +9,12 @@ pub(super) const PUBLISHER: ConnectionGeneration = ConnectionGeneration::new(11)
 /// `owner` with a publisher on `PUBLISHER` and its target subscribed to
 /// `t/order`, the work of the target read to its end: a publication may be
 /// claimed with its admission.
-pub(super) fn claimable(mut owner: Owner) -> Owner {
+pub(super) fn claimable(owner: Owner) -> Owner {
+    claimable_at(owner, Qos::AtLeastOnce)
+}
+
+/// `claimable`, its target subscribed at `qos`.
+pub(super) fn claimable_at(mut owner: Owner, qos: Qos) -> Owner {
     owner.enable_inline_claims();
     let _ = apply(
         &mut owner,
@@ -21,24 +26,25 @@ pub(super) fn claimable(mut owner: Owner) -> Owner {
             },
         },
     );
-    subscribe(&mut owner, (CONNECTION, TARGET), b"t/order", 1);
+    subscribe(&mut owner, (CONNECTION, TARGET), b"t/order", qos, 1);
     let (read, _) = scan(&mut owner);
     let _ = page(&mut owner, read, &[], None);
     owner
 }
 
-/// `subscriber` subscribed to `topic` at QoS 1, at the route revision
+/// `subscriber` subscribed to `topic` at `qos`, at the route revision
 /// `revision`.
 fn subscribe(
     owner: &mut Owner,
     subscriber: (ConnectionGeneration, SessionId),
     topic: &[u8],
+    qos: Qos,
     revision: u64,
 ) {
     let filters = crate::contract::pubsub::FilterList::copy_from(&[
         crate::contract::pubsub::SubscriptionFilter {
             filter: bytes(topic),
-            qos: Qos::AtLeastOnce,
+            qos,
             options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
         },
     ])
@@ -602,7 +608,13 @@ fn a_pending_will_refuses_claims_of_its_receivers_only() {
                     maximum_packet_size: 65536,
                 },
             );
-            subscribe(&mut owner, (PUBLISHER, OTHER), b"t/other", 2);
+            subscribe(
+                &mut owner,
+                (PUBLISHER, OTHER),
+                b"t/other",
+                Qos::AtLeastOnce,
+                2,
+            );
             let read = apply(&mut owner, Input::DiscoverWills);
             let [(read, Effect::LoadWills { .. })] = read.as_slice() else {
                 panic!("the pending Wills are read: {read:?}");

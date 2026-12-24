@@ -12945,6 +12945,9 @@ mod connect_take_settle;
 #[path = "runtime_tests/closed_collection.rs"]
 mod closed_collection;
 
+#[path = "runtime_tests/page_behind_an_end.rs"]
+mod page_behind_an_end;
+
 #[path = "runtime_tests/will_behind_subscription.rs"]
 mod will_behind_subscription;
 
