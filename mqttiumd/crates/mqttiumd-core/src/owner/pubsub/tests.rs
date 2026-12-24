@@ -7830,19 +7830,19 @@ mod fenced_delivery {
     use super::*;
     use crate::contract::ids::LogicalTime;
 
-    fn key() -> ConnectionKey {
+    pub(super) fn key() -> ConnectionKey {
         ConnectionKey {
             session: TARGET,
             generation: CONNECTION,
         }
     }
-    fn persisted(effects: &[(EffectId, Effect)]) -> Option<(EffectId, Command)> {
+    pub(super) fn persisted(effects: &[(EffectId, Effect)]) -> Option<(EffectId, Command)> {
         effects.iter().find_map(|(id, effect)| match effect {
             Effect::Persist { command } => Some((*id, command.clone())),
             _ => None,
         })
     }
-    fn closes(effects: &[(EffectId, Effect)]) -> bool {
+    pub(super) fn closes(effects: &[(EffectId, Effect)]) -> bool {
         effects
             .iter()
             .any(|(_, e)| matches!(e, Effect::CloseConnection { .. }))
@@ -7859,7 +7859,7 @@ mod fenced_delivery {
     }
     /// The first emission of one queued delivery of `qos`: its packet
     /// identifier.
-    fn sent(owner: &mut Owner, qos: Qos) -> OutboundPacketId {
+    pub(super) fn sent(owner: &mut Owner, qos: Qos) -> OutboundPacketId {
         queued(owner, 0);
         owner.pubsub.deliveries.row_mut(0).qos = qos;
         let claim = apply(owner, Input::WorkAvailable { session: TARGET });
@@ -7872,7 +7872,7 @@ mod fenced_delivery {
             })
             .expect("first emission")
     }
-    fn qos2_ack(
+    pub(super) fn qos2_ack(
         owner: &mut Owner,
         kind: Qos2Ack,
         packet_id: OutboundPacketId,
@@ -8021,6 +8021,7 @@ mod fenced_delivery {
 }
 
 mod any_order;
+mod gone;
 mod lent_bytes;
 mod order;
 mod outgoing_bytes;

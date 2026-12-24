@@ -4492,15 +4492,23 @@ impl Owner {
                         finished: done,
                     })));
                 }
+                // The store no longer has the message: it expired, or a policy
+                // reload removed it, and the answer to that comes after this
+                // one, or the page that showed the message came after that
+                // answer. The client did nothing wrong: the message leaves
+                // the memory.
+                //
+                // A store that refused a message which it still holds would
+                // contradict the owner, and nothing here would tell. The
+                // message would wait for the next connection, which reads all
+                // of them again, and so would each one that is given its
+                // Packet Identifier until then. The event `store_result` shows
+                // each refusal.
                 if reason == RejectReason::PreconditionFailed
                     && matches!(
                         d.phase,
                         Phase::ClaimPending(_) | Phase::ConsumePending(_, _)
                     )
-                    && d.expiry().is_some_and(|expiry| {
-                        self.message_now
-                            .is_some_and(|now| expiry.state(now) == ExpiryState::Expired)
-                    })
                 {
                     return Ok(Some(changed(Change::Finished {
                         slot,
