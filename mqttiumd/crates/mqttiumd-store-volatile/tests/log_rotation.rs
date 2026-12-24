@@ -897,6 +897,60 @@ fn a_rename_undone_by_a_power_loss_recovers_the_acknowledged_state() {
     crashed.recovers("the promotion lost");
 }
 
+/// A rotation stopped at its end leaves a log whose name may not be durable. A
+/// start in another mode makes it so before it writes an image: a power loss
+/// that undid the name and kept that image would leave files that no start
+/// accepts.
+#[test]
+fn another_mode_makes_the_name_of_the_log_durable_before_it_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let crashed = crash_at(StorePoint::NextRenamed, |_| Vec::new());
+    let sealed = suffixed(&crashed.path, ".sealed");
+    let script = Arc::new(Mutex::new(Script {
+        crash_at: Some((StorePoint::RecoveryPromoted, 0)),
+        copy_at: vec![(StorePoint::RecoveryPromoting, crashed.wal(), sealed.clone())],
+        ..Script::default()
+    }));
+    assert!(matches!(open_scripted(&crashed.path, &script), Err(None)));
+    assert!(!crashed.next().exists());
+    assert!(
+        !take_in(&crashed.path, limits()).unwrap(),
+        "nothing to take in"
+    );
+    let open = |path: &Path| {
+        settle();
+        VolatileHandle::open_or_create(path, StoreIncarnation::new(9), limits(), None, true)
+    };
+
+    // The directory cannot be synchronised: it cannot be read.
+    let mode = |mode| std::fs::set_permissions(&*crashed.dir, PermissionsExt::from_mode(mode));
+    mode(0o300).unwrap();
+    let readable = std::fs::read_dir(&*crashed.dir).is_ok();
+    let refused = open(&crashed.path).map(drop);
+    mode(0o700).unwrap();
+    if readable {
+        eprintln!("SKIPPED: this user reads a directory without the permission to");
+    } else {
+        assert!(
+            matches!(refused, Err(OpenError::WriterLock(_))),
+            "{refused:?}"
+        );
+    }
+
+    // What a power loss could leave without it.
+    let mut store = open(&crashed.path).unwrap();
+    assert_eq!(store.snapshot().unwrap(), crashed.expected);
+    let client_id = b"in-another-mode".to_vec();
+    store
+        .admin(AdminCommand::CreateSession { client_id })
+        .unwrap();
+    store.save_snapshot().unwrap();
+    drop(store);
+    std::fs::rename(crashed.wal(), crashed.next()).unwrap();
+    std::fs::rename(sealed, crashed.wal()).unwrap();
+    crashed.refused("the name of the log undone, and the later image kept");
+}
+
 /// Damage in each segment. With the checkpoint at `R0`: a torn tail of
 /// either segment is cut when the sealed one still reaches `R1`; a sealed
 /// segment that falls short of `R1`, or interior damage in either, is

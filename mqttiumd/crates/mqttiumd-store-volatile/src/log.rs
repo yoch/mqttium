@@ -1405,12 +1405,17 @@ impl LogStore {
     }
 
     /// Refuses a store whose log [`holds_more`](Self::holds_more) than its
-    /// image, to one that opens the image alone and has the lock.
+    /// image, to one that opens the image alone and has the lock. The name of
+    /// the log is made durable: if a power loss gave it back to the log before
+    /// it, the images written since would follow neither.
     pub fn holds_no_more(path: &Path) -> Result<(), OpenError> {
         if Self::holds_more(path)? {
             return Err(OpenError::LogHoldsMore);
         }
-        Ok(())
+        if names_nothing(&wal_path_for(path)) {
+            return Ok(());
+        }
+        sync_parent_dir(path)
     }
 
     /// Writes what the log beside the image at `path` holds into the image,
