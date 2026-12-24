@@ -23,10 +23,10 @@ const OWNER: LogicalOwnerId = LogicalOwnerId::new(0);
 /// The fixture producer's client identifier.
 const PRODUCER_CLIENT: &[u8] = b"p1-producer";
 
-struct Dir(PathBuf);
+pub(super) struct Dir(PathBuf);
 
 impl Dir {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
             "mqttiumd-retained-cache-{name}-{}",
             std::process::id()
@@ -36,7 +36,7 @@ impl Dir {
         Self(path)
     }
 
-    fn db(&self, name: &str) -> PathBuf {
+    pub(super) fn db(&self, name: &str) -> PathBuf {
         self.0.join(format!("{name}.sqlite"))
     }
 }
@@ -48,11 +48,11 @@ impl Drop for Dir {
 }
 
 #[derive(Clone, Copy)]
-struct Ids {
-    epoch: RunEpoch,
-    producer: SessionId,
-    b: SessionId,
-    c: SessionId,
+pub(super) struct Ids {
+    pub(super) epoch: RunEpoch,
+    pub(super) producer: SessionId,
+    pub(super) b: SessionId,
+    pub(super) c: SessionId,
 }
 
 fn roomy() -> Limits {
@@ -65,7 +65,7 @@ fn roomy() -> Limits {
     }
 }
 
-fn create(path: &Path, limits: Limits) -> (SqliteStore, Ids) {
+pub(super) fn create(path: &Path, limits: Limits) -> (SqliteStore, Ids) {
     let World {
         store,
         producer,
@@ -93,7 +93,7 @@ fn reopen<'a>(store: &'a mut Option<SqliteStore>, path: &Path) -> &'a mut Sqlite
     store.insert(SqliteStore::open(path).expect("reopen"))
 }
 
-fn route(store: &SqliteStore) -> Revision {
+pub(super) fn route(store: &SqliteStore) -> Revision {
     store.snapshot().expect("snapshot").route_revision
 }
 
@@ -103,7 +103,7 @@ fn payload_id(ids: Ids, seq: u64) -> PayloadId {
 
 /// A retained admission whose operation, publication, payload and exchange
 /// generation are all `seq`; each target is `(session, revision)`.
-fn retained_admission(
+pub(super) fn retained_admission(
     ids: Ids,
     route_revision: Revision,
     seq: u64,
@@ -176,7 +176,7 @@ fn retained(ids: Ids, route_revision: Revision, seq: u64, topic: &[u8], payload:
     )
 }
 
-fn subscribe(
+pub(super) fn subscribe(
     ids: Ids,
     route_revision: Revision,
     seq: u64,

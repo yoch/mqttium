@@ -66,6 +66,7 @@ mod schema;
 mod security;
 mod sessions;
 mod snapshot;
+mod target_sessions;
 mod will;
 
 use std::cell::RefCell;
@@ -1384,58 +1385,48 @@ fn established(
     })
 }
 
+/// Reads one session.
+const SESSION: &str = "SELECT revision, state, expiry, opened_by, detached_by, deadline \
+                       FROM sessions WHERE id = ?1";
+
 /// The revision and state of a session, when it exists.
 fn session_row(
     conn: &Connection,
     session: SessionId,
 ) -> Result<Option<(Revision, SessionState)>, Fault> {
-    let row = conn
-        .prepare_cached(
-            "SELECT revision, state, expiry, opened_by, detached_by, deadline \
-             FROM sessions WHERE id = ?1",
-        )?
-        .query_row([session.to_be_bytes().as_slice()], |row| {
-            let binding = reader::optional_blob(row, 3, 32)?;
-            Ok((
-                blob(row, 0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                binding,
-                reader::optional_blob(row, 4, 32)?,
-                reader::optional_blob(row, 5, 8)?,
-            ))
-        })
-        .optional()?;
-    match row {
-        None => Ok(None),
-        Some((revision, state, expiry, binding, detached, deadline)) => {
-            let policy = sessions::decode_expiry(expiry)?;
-            let operation = detached
-                .as_deref()
-                .map(OperationId::from_be_slice)
-                .transpose()
-                .map_err(|_| Corrupt)?;
-            let deadline = deadline.as_deref().map(blob_u64).transpose()?;
-            match operation {
-                None if deadline.is_none() => {}
-                Some(operation)
-                    if binding.is_some()
-                        && (mqttiumd_contract::session::SessionDetachment {
-                            operation,
-                            deadline,
-                        })
-                        .valid_for(policy) => {}
-                _ => return Err(Fault::Corrupt),
-            }
-            if let Some(bytes) = binding {
-                OperationId::from_be_slice(&bytes).map_err(|_| Corrupt)?;
-            }
-            Ok(Some((
-                Revision::new(blob_u64(&revision)?),
-                code_session_state(state)?,
-            )))
-        }
+    let mut statement = conn.prepare_cached(SESSION)?;
+    let mut rows = statement.query([session.to_be_bytes().as_slice()])?;
+    rows.next()?.map(stored_session).transpose()
+}
+
+/// The revision and state in a row that begins with the columns of
+/// [`SESSION`].
+fn stored_session(row: &rusqlite::Row<'_>) -> Result<(Revision, SessionState), Fault> {
+    let revision = blob_u64(reader::borrow_blob(row, 0, 8)?)?;
+    let state = row.get::<_, i64>(1)?;
+    let policy = sessions::decode_expiry(row.get::<_, i64>(2)?)?;
+    let operation = |index| -> Result<Option<OperationId>, Fault> {
+        Ok(reader::borrow_optional_blob(row, index, 32)?
+            .map(OperationId::from_be_slice)
+            .transpose()
+            .map_err(|_| Corrupt)?)
+    };
+    let (binding, detached) = (operation(3)?, operation(4)?);
+    let deadline = reader::borrow_optional_blob(row, 5, 8)?
+        .map(blob_u64)
+        .transpose()?;
+    match detached {
+        None if deadline.is_none() => {}
+        Some(operation)
+            if binding.is_some()
+                && (mqttiumd_contract::session::SessionDetachment {
+                    operation,
+                    deadline,
+                })
+                .valid_for(policy) => {}
+        _ => return Err(Fault::Corrupt),
     }
+    Ok((Revision::new(revision), code_session_state(state)?))
 }
 
 fn active_session(conn: &Connection, session: SessionId, revision: Revision) -> Guard<()> {
@@ -1765,11 +1756,12 @@ fn stage_publication(
     {
         return refused(failed);
     }
+    let mut sessions = target_sessions::TargetSessions::new();
     for index in 0..targets.len() {
         let (target, retain) = targets
             .get(admit.publication, index)
             .ok_or(Abort::Refused(failed))?;
-        active_session_cached(conn, caches, delta, target.session, target.session_revision)?;
+        sessions.check(conn, caches, delta, targets, (index, &target))?;
         if expired {
             continue;
         }
@@ -5417,6 +5409,9 @@ mod counts_tests;
 
 #[cfg(test)]
 mod retained_cache_tests;
+
+#[cfg(test)]
+mod target_sessions_tests;
 
 #[cfg(test)]
 mod review_tests {
