@@ -127,7 +127,7 @@ in its `restart_required` record.
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
 | `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2 or is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a publication is refused (0x97) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
 | `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused (0x97). At most seven eighths of `mqttiumd_max_stored_messages` | 4,096 | 1 to 4,096 | Lowering bounds what one subscription may be sent at once |
-| `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x80, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
+| `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x97, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none and its publisher is told (0x97); a SUBSCRIBE of one more client to the same filter is refused | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
 
 These eight say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
@@ -187,7 +187,7 @@ queue. The limit is never passed: as long as the store stays full, the messages
 of the Wills that no receiver has acknowledged take from the ninth of the
 Wills. The last ninth is set apart for the retained messages that are replaced
 while a new subscriber has yet to receive them; nothing takes it in this
-version. Once the Wills fill theirs, a CONNECT with a Will is refused (0x80, or
+version. Once the Wills fill theirs, a CONNECT with a Will is refused (0x97, or
 return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
 to wait, each of them after the first counting 256 bytes more. The number of
 the stored messages is limited too (`mqttiumd_max_stored_messages`): of

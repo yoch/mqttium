@@ -1416,7 +1416,7 @@
           {
             "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
             "test": "a_refusal_connack_has_session_present_0",
-            "assertion": "refusal-0x80-session-present-0"
+            "assertion": "refusal-at-session-open-session-present-0"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
@@ -1429,7 +1429,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completion (`refusal-0x80-session-present-0`, same test): with the Will table full (1,024 connected sessions with a Will, the store's bound), a CONNECT with a Will gets the session-open refusal CONNACK 0x80 with Session Present 0; diff mutant `MQTT-3.2.2-6-0x80.mutant`. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusal_connack_has_session_present_0`): a ClientID with a stored session (Session Present 1 on resume, guard) sends a CONNECT refused for its Will Delay Interval: the CONNACK 0x83 has Session Present 0 (`refusal-session-present-0`). Runtime mutant `refusal-session-present`. Previous note: Every refusing CONNACK has a zero flags byte."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completion (`refusal-at-session-open-session-present-0`, same test): a refusal decided when the session is opened, CONNACK 0x97 for the quota of sessions, is built in another place and has Session Present 0; diff mutant `MQTT-3.2.2-6-session-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusal_connack_has_session_present_0`): a ClientID with a stored session (Session Present 1 on resume, guard) sends a CONNECT refused for its Will Delay Interval: the CONNACK 0x83 has Session Present 0 (`refusal-session-present-0`). Runtime mutant `refusal-session-present`. Previous note: Every refusing CONNACK has a zero flags byte."
       },
       {
         "id": "MQTT-3.2.2-7",
@@ -1445,7 +1445,7 @@
           {
             "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
             "test": "a_refusing_connack_is_followed_by_the_close",
-            "assertion": "refusing-connack-0x80-closed"
+            "assertion": "refusing-connack-at-session-open-closed"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
@@ -1453,7 +1453,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completion (`refusing-connack-0x80-closed`, same test): the session-open refusal (Will table full) is a complete CONNACK 0x80, then the passive close within the same 1.5 s budget from before the TCP connect; diff mutant `MQTT-3.2.2-7-0x80-kept-open.mutant`. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusing_connack_is_followed_by_the_close`): a level-5 CONNECT with a User Name (outside the profile) gets CONNACK 0x83 (guard) and the connection is then closed: a second CONNECT on it reads the close (`refusing-connack-closed`). Runtime mutant `connect-outside-profile-kept-open`. The other refusals (0x84, 0x85, 0x8C, and 0x83 for a Will Delay Interval) have their own close claims under MQTT-3.1.2-2, MQTT-3.1.3-8, MQTT-4.12.0-1 and MQTT-4.13.2-1. Previous note: After a refusing CONNACK the connection is gone.",
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completion (`refusing-connack-at-session-open-closed`, same test): the session-open refusal (Will table full) is a complete CONNACK 0x97, then the passive close within the same 1.5 s budget from before the TCP connect; diff mutant `MQTT-3.2.2-7-session-open-kept-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusing_connack_is_followed_by_the_close`): a level-5 CONNECT with a User Name (outside the profile) gets CONNACK 0x83 (guard) and the connection is then closed: a second CONNECT on it reads the close (`refusing-connack-closed`). Runtime mutant `connect-outside-profile-kept-open`. The other refusals (0x84, 0x85, 0x8C, and 0x83 for a Will Delay Interval) have their own close claims under MQTT-3.1.2-2, MQTT-3.1.3-8, MQTT-4.12.0-1 and MQTT-4.13.2-1. Previous note: After a refusing CONNACK the connection is gone.",
         "certification": "certified"
       },
       {
@@ -4848,7 +4848,7 @@
           {
             "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
             "test": "a_connack_refusal_closes_the_connection",
-            "assertion": "refusal-0x80-connack-closes"
+            "assertion": "refusal-at-session-open-connack-closes"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/unemitted_refusal.rs",
@@ -4866,7 +4866,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completions: `refusal-0x80-connack-closes` (same test): the session-open refusal 0x80 (Will table full), its CONNACK written and suppressed by Maximum Packet Size 4, each followed by the close within 1 s, diff mutant `MQTT-3.2.2-7-0x80-kept-open.mutant`; `unemitted-disconnect-closes` (`src/runtime_tests/unemitted_refusal.rs`): an established peer whose output queue is full gets a malformed SUBSCRIBE, its DISCONNECT 0x81 is not queued and the runtime closes the connection in that pass, diff mutant `MQTT-4.13.2-1-unemitted-kept-open.mutant`. On the wire a peer whose output is stuck is closed by the write timeout, 60 s without a byte taken (`mqttiumd_write_timeout`), 2 s once its connection ends. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with a Will Delay Interval gets CONNACK 0x83, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
+        "note": "Witness changed in Lot 17 (the refusing CONNECT it used, a Will QoS 2, is now accepted; it is now a Will with a Will Delay Interval, CONNACK 0x83, or at level 4 a User Name, return code 4); its claims were reviewed again on the changed witness. Completions: `refusal-at-session-open-connack-closes` (same test): the session-open refusal 0x97 (Will table full), its CONNACK written and suppressed by Maximum Packet Size 4, each followed by the close within 1 s, diff mutant `MQTT-3.2.2-7-session-open-kept-open.mutant`; `unemitted-disconnect-closes` (`src/runtime_tests/unemitted_refusal.rs`): an established peer whose output queue is full gets a malformed SUBSCRIBE, its DISCONNECT 0x81 is not queued and the runtime closes the connection in that pass, diff mutant `MQTT-4.13.2-1-unemitted-kept-open.mutant`. At session open, 0x80 is left for the refusals of the store that have no reason of their own; no test reads it on the wire. On the wire a peer whose output is stuck is closed by the write timeout, 60 s without a byte taken (`mqttiumd_write_timeout`), 2 s once its connection ends. Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with a Will Delay Interval gets CONNACK 0x83, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
       },
       {
         "id": "MQTT-6.0.0-1",

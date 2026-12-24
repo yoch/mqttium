@@ -1771,7 +1771,10 @@ impl Owner {
                     draft.emit(|| Effect::SessionRefused {
                         connection: flight.connection,
                         reason: match reason {
-                            RejectReason::SessionCapacityExceeded => 0x97,
+                            // A collection of receipts makes the room.
+                            RejectReason::CapacityExceeded(Resource::ReceiptSlots) => 0x89,
+                            RejectReason::SessionCapacityExceeded
+                            | RejectReason::CapacityExceeded(_) => 0x97,
                             RejectReason::Fenced => 0x88,
                             RejectReason::OwnerMismatch => 0x87,
                             _ => 0x80,
@@ -4842,13 +4845,17 @@ mod tests {
             assert_eq!(flight_of(&owner, 1), &spent_flight);
         }
 
-        /// A fenced open is refused as Server unavailable, a capacity
-        /// refusal keeps 0x97 and any other lifecycle rejection 0x80.
+        /// A fenced open is refused as Server unavailable, one without room
+        /// for its session or its Will as Quota exceeded, one without a
+        /// receipt, which there is in a moment, as Server busy, and any other
+        /// lifecycle rejection is 0x80.
         #[test]
         fn each_refused_open_keeps_its_own_reason() {
             for (reason, code) in [
                 (RejectReason::Fenced, 0x88),
                 (RejectReason::SessionCapacityExceeded, 0x97),
+                (RejectReason::CapacityExceeded(Resource::PayloadBytes), 0x97),
+                (RejectReason::CapacityExceeded(Resource::ReceiptSlots), 0x89),
                 (RejectReason::PreconditionFailed, 0x80),
                 (RejectReason::EpochClosed, 0x80),
             ] {

@@ -42,8 +42,6 @@ const CONNECTIONS: usize = 4_096;
 
 /// Quota exceeded.
 const QUOTA_EXCEEDED: u8 = 0x97;
-/// Unspecified error: a CONNECT whose Will has no place.
-const UNSPECIFIED: u8 = 0x80;
 /// Infinite Session Expiry Interval.
 const KEEP: u32 = 0xFFFF_FFFF;
 
@@ -1128,8 +1126,8 @@ fn a_small_limit_of_retained_messages() {
     });
 }
 
-/// `mqttiumd_max_wills` 1: a second client with a Will is refused, one
-/// without is served, and the first one's end leaves its place.
+/// `mqttiumd_max_wills` 1: a second client with a Will is refused for the
+/// quota, one without is served, and the first one's end leaves its place.
 #[test]
 fn a_small_limit_of_wills() {
     small("mqttiumd_max_wills 1\n", |broker| {
@@ -1141,7 +1139,7 @@ fn a_small_limit_of_wills() {
         };
         let (_, reason, first) = try_session(addr, "first", 0, Some(&will));
         assert_eq!(reason, 0);
-        refused(addr, "second", Some(&will), UNSPECIFIED);
+        refused(addr, "second", Some(&will), QUOTA_EXCEEDED);
         Client::session(addr, "without", true, 0).0.disconnect();
         first.disconnect();
         let second = once_free(|| {

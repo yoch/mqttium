@@ -1740,9 +1740,9 @@ fn will_qos_2_connect(properties: &[u8]) -> Vec<u8> {
 /// MQTT-4.13.2-1, each refusal by a reason of 0x80 or more that a client can
 /// cause: a CONNACK 0x83 (a Will Delay Interval, outside the profile), the
 /// same refusal with no room for its five bytes (Maximum Packet Size 4), a
-/// DISCONNECT 0x81 and 0x82 to a connected client, and the lowest refusal,
-/// a CONNACK 0x80 (a session that cannot be opened with the Will table
-/// full), written and suppressed the same way. Every server DISCONNECT has
+/// DISCONNECT 0x81 and 0x82 to a connected client, and a CONNACK 0x97 (a
+/// session that cannot be opened with the Will table full), written and
+/// suppressed the same way. Every server DISCONNECT has
 /// four bytes, fewer than a success CONNACK, so no Maximum Packet Size
 /// suppresses one on a connection that got its CONNACK.
 #[test]
@@ -1809,9 +1809,8 @@ fn a_connack_refusal_closes_the_connection() {
 
     /// Fills the broker's table of Will intents to its bound with sessions
     /// that each connect with a Will and stay connected (returned, to be
-    /// held): the next CONNECT with a Will cannot open its session, a store
-    /// rejection for capacity that is not the session quota (0x97), answered
-    /// with the Reason Code 0x80.
+    /// held): the next CONNECT with a Will cannot open its session, which the
+    /// store refuses for want of room: Quota exceeded (0x97).
     fn will_table_full(broker: &Broker) -> Vec<Client> {
         (0..WILLS)
             .map(|index| {
@@ -1871,13 +1870,13 @@ fn a_connack_refusal_closes_the_connection() {
             "conformance-assert: refusal-connack-closes (refusal {expected:02x?}: read {read:02x?}, closed {closed}, within {REFUSAL_BOUND:?} of the refused packet)"
         );
     }
-    // The lowest refusal, 0x80, written and suppressed (Maximum Packet
-    // Size 4, below the CONNACK's five bytes).
+    // The refusal decided when the session is opened, 0x97, written and
+    // suppressed (Maximum Packet Size 4, below the CONNACK's five bytes).
     let broker = broker_for_wills();
     let _held = will_table_full(&broker);
     let mut kept = Vec::new();
     for (client_id, extra, expected) in [
-        (&b"one-will-too-many"[..], &[][..], Some(vec![0, 0x80, 0])),
+        (&b"one-will-too-many"[..], &[][..], Some(vec![0, 0x97, 0])),
         (
             &b"one-will-too-many-small"[..],
             &[0x27, 0, 0, 0, 4][..],
@@ -1892,7 +1891,7 @@ fn a_connack_refusal_closes_the_connection() {
             read.iter().all(|r| expected
                 .as_ref()
                 .is_some_and(|e| *r == Read1::Packet(0x20, e.clone()))),
-            "conformance-guard: refusal-0x80 ({expected:02x?} expected: {read:02x?})"
+            "conformance-guard: refusal-at-session-open ({expected:02x?} expected: {read:02x?})"
         );
         if !(read.len() == usize::from(expected.is_some()) && closed) {
             kept.push((expected, read));
@@ -1900,7 +1899,7 @@ fn a_connack_refusal_closes_the_connection() {
     }
     assert!(
         kept.is_empty(),
-        "conformance-assert: refusal-0x80-connack-closes (not closed within {REFUSAL_BOUND:?} of the CONNECT: {kept:02x?})"
+        "conformance-assert: refusal-at-session-open-connack-closes (not closed within {REFUSAL_BOUND:?} of the CONNECT: {kept:02x?})"
     );
 }
 

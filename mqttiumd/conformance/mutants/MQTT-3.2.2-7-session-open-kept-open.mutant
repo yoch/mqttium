@@ -9,13 +9,13 @@ index 21065dd65..a7f3fadfd 100644
 -                        peer.set_closing(("session_refused", crate::mono::now()));
 -                        self.mark_pending_peers.push(generation);
 -                    } else {
-+                        // MUTANT MQTT-3.2.2-7 (0x80): a session refusal of
-+                        // Reason Code 0x80 leaves the connection open.
-+                        if reason != 0x80 {
++                        // MUTANT MQTT-3.2.2-7 (session open): a session refusal of
++                        // Reason Code 0x97 leaves the connection open.
++                        if reason != 0x97 {
 +                            peer.set_closing(("session_refused", crate::mono::now()));
 +                            self.mark_pending_peers.push(generation);
 +                        }
-+                    } else if reason != 0x80 {
++                    } else if reason != 0x97 {
                          self.close.push((generation, "session_refused"));
                      }
                  }

@@ -7,9 +7,9 @@ index a1f9d8da..8452b746 100644
      }
      Ok(match version {
 -        Version::V5 => vec![0x20, 3, 0, reason, 0],
-+        // MUTANT MQTT-3.2.2-6 (0x80): a session refusal of Reason Code 0x80
++        // MUTANT MQTT-3.2.2-6 (session open): a session refusal of Reason Code 0x97
 +        // has Session Present 1.
-+        Version::V5 => vec![0x20, 3, u8::from(reason == 0x80), reason, 0],
++        Version::V5 => vec![0x20, 3, u8::from(reason == 0x97), reason, 0],
          Version::V311 => legacy_connack_refusal(reason),
      })
  }

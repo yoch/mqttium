@@ -5715,7 +5715,7 @@
         "source": "audit:L15-DRIFT5",
         "note": "With the 60 s budget a final quota probe delayed past 3 s can read 0x97 where the default budget could answer busy or close; no timing claim is made."
       },
-      "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session or on the 0x97 session-quota refusal.",
+      "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session.",
       "reviewed": {
         "by": "independent review, limits as settings",
         "at": "177dff533",
@@ -5734,16 +5734,16 @@
         "target": "connect_wire",
         "path": "a_refusal_connack_has_session_present_0"
       },
-      "assertion": "refusal-0x80-session-present-0",
+      "assertion": "refusal-at-session-open-session-present-0",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-6-0x80.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-6-session-open.mutant"
       },
-      "mutant_does": "A session-open refusal CONNACK of Reason Code 0x80 has Session Present 1",
+      "mutant_does": "A session-open refusal CONNACK of Reason Code 0x97 has Session Present 1",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes setting Session Present on the 0x80 CONNACK returned when session open encounters a full Will table.",
+      "excludes": "Excludes setting Session Present on the CONNACK 0x97 of a session that cannot be opened for the quota of sessions.",
       "reviewed": {
         "by": "independent review, limits as settings",
         "at": "177dff533",
@@ -7685,16 +7685,16 @@
         "target": "pending_wire",
         "path": "a_connack_refusal_closes_the_connection"
       },
-      "assertion": "refusal-0x80-connack-closes",
+      "assertion": "refusal-at-session-open-connack-closes",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-7-0x80-kept-open.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-7-session-open-kept-open.mutant"
       },
-      "mutant_does": "A session-open refusal of Reason Code 0x80, its CONNACK written or suppressed, leaves the connection open",
+      "mutant_does": "A session-open refusal of Reason Code 0x97, its CONNACK written or suppressed, leaves the connection open",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it.",
+      "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x97 is sent or when Maximum Packet Size 4 suppresses it.",
       "reviewed": {
         "by": "independent review, limits as settings",
         "at": "177dff533",
@@ -8794,16 +8794,16 @@
         "target": "connect_wire",
         "path": "a_refusing_connack_is_followed_by_the_close"
       },
-      "assertion": "refusing-connack-0x80-closed",
+      "assertion": "refusing-connack-at-session-open-closed",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-7-0x80-kept-open.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-7-session-open-kept-open.mutant"
       },
-      "mutant_does": "A session-open refusal of Reason Code 0x80, its CONNACK written or suppressed, leaves the connection open",
+      "mutant_does": "A session-open refusal of Reason Code 0x97, its CONNACK written or suppressed, leaves the connection open",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-DRIFT5"
       },
-      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80.",
+      "excludes": "Excludes leaving the connection open after a complete CONNACK of a session that cannot be opened with the Will table full (0x97).",
       "reviewed": {
         "by": "independent review, limits as settings",
         "at": "177dff533",

@@ -1477,9 +1477,10 @@ pub fn session_refusal(reason: u8) -> Result<Vec<u8>, Error> {
 }
 
 /// The CONNACK that refuses a session open: 0x88 (Server unavailable) for
-/// an open proved fenced, 0x97 for session capacity, 0x80 for any other
-/// lifecycle rejection, and the refusals of authentication. MQTT 3.1.1
-/// maps every one of them outside `0x84..=0x87` to return code 3.
+/// an open proved fenced, 0x97 (Quota exceeded) for one without room for its
+/// session or its Will, 0x89 (Server busy) for one without a receipt, 0x80
+/// for any other lifecycle rejection, and the refusals of authentication.
+/// MQTT 3.1.1 maps every one of them outside `0x84..=0x87` to return code 3.
 pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Error> {
     if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x88 | 0x89 | 0x97) {
         return Err(protocol("InvalidConnackRefusal"));

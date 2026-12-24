@@ -814,9 +814,8 @@ fn a_refusing_connack_is_followed_by_the_close() {
     /// Fills the broker's table of Will intents to its bound with level-5
     /// sessions that each connect with a Will and stay connected
     /// (returned, to be held): the next CONNECT with a Will cannot open its
-    /// session, a store rejection for capacity that is not the session
-    /// quota (0x97), answered with the Reason Code 0x80. Returns the held
-    /// connections and that CONNECT.
+    /// session, which the store refuses for want of room: Quota exceeded
+    /// (0x97). Returns the held connections and that CONNECT.
     fn will_table_full(broker: &Broker) -> (Vec<Client>, Vec<u8>) {
         let mut will = vec![0];
         bytes_field(b"will/t", &mut will);
@@ -848,7 +847,7 @@ fn a_refusing_connack_is_followed_by_the_close() {
     // Four refusals the broker answers with four reason codes of 0x80 or
     // more: a User Name outside the profile (0x83), an empty ClientID
     // (0x85), an Authentication Method (0x8C), a Will Delay Interval
-    // (0x83); then 0x80, for a session that cannot be opened with the Will
+    // (0x83); then 0x97, for a session that cannot be opened with the Will
     // table full.
     let mut user = Vec::new();
     bytes_field(b"user", &mut user);
@@ -894,18 +893,19 @@ fn a_refusing_connack_is_followed_by_the_close() {
         kept.is_empty(),
         "conformance-assert: refusing-connack-closed (open after the refusal of reason {kept:02x?})"
     );
-    // The lowest refusal, 0x80: a complete CONNACK, then the close, under
-    // the same budget from before the TCP connect.
+    // The refusal decided when the session is opened, 0x97: a complete
+    // CONNACK, then the close, under the same budget from before the TCP
+    // connect.
     let broker = broker_for_wills();
     let (_held, refused) = will_table_full(&broker);
     let (first, closed) = refused_and_closed(&broker, &refused);
     assert!(
-        first == Read1::Packet(0x20, vec![0, 0x80, 0]),
-        "conformance-guard: refusing-connack (reason 0x80: {first:02x?})"
+        first == Read1::Packet(0x20, vec![0, 0x97, 0]),
+        "conformance-guard: refusing-connack (reason 0x97: {first:02x?})"
     );
     assert!(
         closed,
-        "conformance-assert: refusing-connack-0x80-closed (open after the complete CONNACK 0x80 within {REFUSAL_BUDGET:?} of the connect)"
+        "conformance-assert: refusing-connack-at-session-open-closed (open after the complete CONNACK 0x97 within {REFUSAL_BUDGET:?} of the connect)"
     );
 }
 
@@ -1812,53 +1812,6 @@ fn a_refusal_connack_has_session_present_0() {
         }
         refused.read()
     };
-    const WILLS: usize = 8;
-
-    /// A broker that holds at most `WILLS` Wills.
-    fn broker_for_wills() -> Broker {
-        let conf = std::env::temp_dir().join(format!(
-            "mqttiumd-connect-wire-wills-{}-{}.conf",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&conf, format!("mqttiumd_max_wills {WILLS}\n")).expect("conf");
-        let broker = Broker::start_with(false, &["-c", conf.to_str().unwrap()]);
-        std::fs::remove_file(&conf).expect("conf");
-        broker
-    }
-
-    /// Fills the broker's table of Will intents to its bound with level-5
-    /// sessions that each connect with a Will and stay connected
-    /// (returned, to be held): the next CONNECT with a Will cannot open its
-    /// session, a store rejection for capacity that is not the session
-    /// quota (0x97), answered with the Reason Code 0x80. Returns the held
-    /// connections and that CONNECT.
-    fn will_table_full(broker: &Broker) -> (Vec<Client>, Vec<u8>) {
-        let mut will = vec![0];
-        bytes_field(b"will/t", &mut will);
-        bytes_field(b"gone", &mut will);
-        let held = (0..WILLS)
-            .map(|index| {
-                let mut client = Client::open(broker);
-                client.send(&lasting_connect(
-                    V5,
-                    0x02 | 0x04 | 0x08,
-                    format!("will-{index}").as_bytes(),
-                    &will,
-                ));
-                let read = client.read();
-                assert!(
-                    is_success(&read),
-                    "conformance-guard: will-stored ({index}: {read:02x?})"
-                );
-                client
-            })
-            .collect();
-        (
-            held,
-            lasting_connect(V5, 0x02 | 0x04 | 0x08, b"one-will-too-many", &will),
-        )
-    }
 
     let control = refusal_with_a_stored_session(V5);
     assert!(
@@ -1870,30 +1823,19 @@ fn a_refusal_connack_has_session_present_0() {
         matches!(&at_connect, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
         "conformance-guard: refused ({at_connect:02x?})"
     );
+    assert!(
+        matches!(&at_connect, Read1::Packet(0x20, body) if body[0] == 0),
+        "conformance-assert: refusal-session-present-0 ({at_connect:02x?})"
+    );
+    // The refusal of a session that cannot be opened is built in another place.
     let at_session_open = refusal_at_session_open();
     assert!(
         matches!(&at_session_open, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x97),
         "conformance-guard: refused-at-session-open ({at_session_open:02x?})"
     );
     assert!(
-        [&at_connect, &at_session_open]
-            .iter()
-            .all(|read| matches!(read, Read1::Packet(0x20, body) if body[0] == 0)),
-        "conformance-assert: refusal-session-present-0 (when the CONNECT is read {at_connect:02x?}; when the session is opened {at_session_open:02x?})"
-    );
-    // The lowest refusal, 0x80, decided when the session is opened.
-    let broker = broker_for_wills();
-    let (_held, refused) = will_table_full(&broker);
-    let mut client = Client::open(&broker);
-    client.send(&refused);
-    let at_will_capacity = client.read();
-    assert!(
-        matches!(&at_will_capacity, Read1::Packet(0x20, body) if body.len() == 3 && body[1] == 0x80 && body[2] == 0),
-        "conformance-guard: refused-0x80 ({at_will_capacity:02x?})"
-    );
-    assert!(
-        matches!(&at_will_capacity, Read1::Packet(0x20, body) if body[0] == 0),
-        "conformance-assert: refusal-0x80-session-present-0 (when the session is opened with the Will table full: {at_will_capacity:02x?})"
+        matches!(&at_session_open, Read1::Packet(0x20, body) if body[0] == 0),
+        "conformance-assert: refusal-at-session-open-session-present-0 ({at_session_open:02x?})"
     );
 }
 
