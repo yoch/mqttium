@@ -133,6 +133,9 @@ pub(super) struct Connection {
     pub(super) rescan_needed: bool,
     pub(super) caught_up: bool,
     pub(super) dirty_during_load: bool,
+    /// Its place in `Connections::unread`, which alone writes this, or
+    /// `NOT_UNREAD`.
+    pub(super) unread: u32,
     /// Whether the lease of the session is published
     /// (`Owner::shard_lease_published`).
     pub(super) leased: bool,
@@ -140,6 +143,9 @@ pub(super) struct Connection {
     /// the delivery shard that was told of it (`Owner::shard_attached`).
     pub(super) attached: bool,
 }
+
+/// See `Connection::unread`.
+pub(super) const NOT_UNREAD: u32 = u32::MAX;
 
 /// What a page says of the next one.
 #[derive(Clone, Copy, Debug, Default)]
@@ -155,6 +161,8 @@ struct NextPage {
 #[derive(Debug)]
 pub(super) struct Connections {
     rows: BoundedVec<Connection>,
+    /// Those that have something to read and no read in flight.
+    unread: Vec<ConnectionGeneration>,
     by_generation: SegmentedMap<ConnectionGeneration, usize>,
     by_loading_effect: ScopedSeqMap<EffectId, usize>,
     after_by_gen: SegmentedMap<ConnectionGeneration, WorkCursor>,
@@ -179,6 +187,7 @@ impl Connections {
         let limit = super::entries(bound);
         Ok(Self {
             rows: super::table(bound)?,
+            unread: Vec::new(),
             by_generation: SegmentedMap::with_limit(limit),
             by_loading_effect: ScopedSeqMap::with_limit(limit),
             after_by_gen: SegmentedMap::with_limit(limit),
@@ -259,6 +268,39 @@ impl Connections {
                 .is_some_and(|index| self.rows.as_slice()[index].rescan_needed)
     }
 
+    /// The connections that have something to read and no read in flight.
+    pub(super) fn unread(&self) -> impl ExactSizeIterator<Item = &Connection> {
+        (self.unread.iter()).map(|generation| {
+            let index = self.by_generation[generation];
+            &self.rows.as_slice()[index]
+        })
+    }
+
+    /// The row at `index` is listed for what it is now (`unread`).
+    fn relist(&mut self, index: usize) {
+        let row = self.rows.as_slice()[index];
+        let unread = (row.rescan_needed || self.has_after(row.generation))
+            && !self.is_loading(row.generation);
+        if unread && row.unread == NOT_UNREAD {
+            self.rows.as_mut_slice()[index].unread = self.unread.len() as u32;
+            self.unread.push(row.generation);
+        } else if !unread {
+            self.unlist(index);
+        }
+    }
+
+    fn unlist(&mut self, index: usize) {
+        let place = core::mem::replace(&mut self.rows.as_mut_slice()[index].unread, NOT_UNREAD);
+        if place == NOT_UNREAD {
+            return;
+        }
+        self.unread.swap_remove(place as usize);
+        if let Some(moved) = self.unread.get(place as usize) {
+            let moved = self.by_generation[moved];
+            self.rows.as_mut_slice()[moved].unread = place;
+        }
+    }
+
     pub(super) fn is_leased(&self, generation: ConnectionGeneration) -> bool {
         self.index_of(generation)
             .is_some_and(|index| self.rows.as_slice()[index].leased)
@@ -285,6 +327,9 @@ impl Connections {
         self.set_after(generation, None);
         if !self.next_by_gen.is_empty() {
             self.next_by_gen.remove(&generation);
+        }
+        if let Some(index) = self.index_of(generation) {
+            self.relist(index);
         }
     }
 
@@ -413,6 +458,9 @@ impl Connections {
         if !self.known_through_by_gen.is_empty() {
             self.known_through_by_gen.remove(&generation);
         }
+        if let Some(index) = self.index_of(generation) {
+            self.relist(index);
+        }
     }
 
     fn index(&mut self, index: usize) {
@@ -431,22 +479,27 @@ impl Connections {
         }
     }
 
-    pub(super) fn push(&mut self, value: Connection) -> Result<(), CoreFault> {
+    pub(super) fn push(&mut self, mut value: Connection) -> Result<(), CoreFault> {
         let index = self.rows.len();
+        value.unread = NOT_UNREAD;
         self.rows
             .try_push(value)
             .map_err(|_| CoreFault::StalePlan)?;
         self.index(index);
+        self.relist(index);
         Ok(())
     }
 
-    pub(super) fn replace(&mut self, index: usize, value: Connection) -> Result<(), CoreFault> {
+    pub(super) fn replace(&mut self, index: usize, mut value: Connection) -> Result<(), CoreFault> {
         if index >= self.rows.len() {
             return Err(CoreFault::StalePlan);
         }
         self.unindex(index);
+        self.unlist(index);
+        value.unread = NOT_UNREAD;
         self.rows.as_mut_slice()[index] = value;
         self.index(index);
+        self.relist(index);
         Ok(())
     }
 
@@ -478,6 +531,7 @@ impl Connections {
             self.dirty_by_gen.remove(&generation);
         }
         self.set_loading(generation, index, Some(read));
+        self.relist(index);
         Ok(())
     }
 
@@ -566,6 +620,7 @@ impl Connections {
         } else if !self.next_by_gen.is_empty() {
             self.next_by_gen.remove(&generation);
         }
+        self.relist(index);
         Ok((generation, allow_advance))
     }
 
@@ -636,6 +691,7 @@ impl Connections {
             {
                 self.known_through_by_gen.remove(&generation);
             }
+            self.relist(index);
         }
     }
 
@@ -653,6 +709,7 @@ impl Connections {
             if rescan {
                 c.rescan_needed = true;
             }
+            self.relist(index);
         }
     }
 
@@ -660,6 +717,7 @@ impl Connections {
         if let Some(index) = self.index_of(generation) {
             let last = self.rows.len() - 1;
             let removed_gen = self.rows.as_slice()[index].generation;
+            self.unlist(index);
             self.unindex(index);
             if let Some(read) = self.loading_by_gen.remove(&removed_gen) {
                 self.ended_reads.insert(read.effect, read);
@@ -715,8 +773,11 @@ mod tests {
         pub(in crate::owner) fn rebuild_indices(&mut self) {
             self.by_generation.clear();
             self.by_loading_effect.clear();
+            self.unread.clear();
             for index in 0..self.rows.len() {
                 self.index(index);
+                self.rows.as_mut_slice()[index].unread = NOT_UNREAD;
+                self.relist(index);
             }
         }
     }
@@ -742,6 +803,10 @@ mod tests {
             alloc::vec![
                 all(self.by_generation.iter().map(|(&g, &i)| (g, i))),
                 all(self.by_loading_effect.iter().map(|(e, &i)| (e, i))),
+                all(self.unread().map(|row| {
+                    assert_eq!(self.unread[row.unread as usize], row.generation);
+                    row.generation
+                })),
             ]
         }
 

@@ -489,6 +489,7 @@ fn with_runtime_at(
         peers: PeerTable::new(16),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
+        room_wanted: true,
         arriving: Arc::new(net::Arriving::new(u64::MAX)),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(16),
@@ -12135,6 +12136,7 @@ fn direct_runtime<'a>(
         peers: PeerTable::new(16),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
+        room_wanted: true,
         arriving: Arc::new(net::Arriving::new(u64::MAX)),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(16),
@@ -12846,6 +12848,8 @@ mod will_fanout_reconnect;
 mod will_retained_reconnect;
 #[path = "runtime_tests/writer_budget.rs"]
 mod writer_budget;
+#[path = "runtime_tests/written_room.rs"]
+mod written_room;
 // --- L17 slice D ---
 #[path = "runtime_tests/assigned_client_id.rs"]
 mod assigned_client_id;

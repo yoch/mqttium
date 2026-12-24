@@ -439,6 +439,11 @@ impl std::ops::DerefMut for FrameBytes {
 pub enum WriteReport {
     /// Emit neither `WireProgress` nor `Written::Complete` on success.
     None,
+    /// As `Complete`, for a message whose content the core drops once it is
+    /// written: the report wakes the core only if something waits for the room
+    /// it gives back (`ReadyQueue::wanted`). It is read with the next signal
+    /// otherwise.
+    Room,
     /// Emit `Written::Complete` on success, but no separate `WireProgress`.
     Complete,
     /// Emit both `WireProgress` (when correlated) and `Written::Complete`.
@@ -1999,6 +2004,36 @@ impl ConnCore {
         self.wake.wake();
     }
 
+    /// `mark_active` for reports that only give room back: the connection is
+    /// listed as ready, and the core woken only if something waits for that
+    /// room (`ReadyQueue::wanted`). A connection that is listed already takes
+    /// no wake: whatever listed it woke the core, or the core finds it before
+    /// it waits.
+    #[cfg_attr(test, track_caller)]
+    fn mark_room(&self) {
+        let Some((ready, id)) = self.ready.as_ref() else {
+            return self.mark_active();
+        };
+        if !raise_activity(&self.activity) {
+            return;
+        }
+        if HOLDING_CORE_WAKES.get() {
+            HAS_HELD_WAKES.set(true);
+            CORE_WAKES.with(|cell| {
+                let mut batch = cell.borrow_mut();
+                batch.list(ready, *id);
+                if !(batch.rooms.iter()).any(|(_, wake)| wake.same_as(&self.wake)) {
+                    batch.rooms.push((Arc::clone(ready), self.wake.clone()));
+                }
+            });
+            return;
+        }
+        ready.push(*id);
+        if ready.wanted() {
+            self.wake.wake();
+        }
+    }
+
     #[inline(never)]
     fn buffer_core_wake(&self, push_ready: Option<&(Arc<ReadyQueue>, u64)>) {
         HAS_HELD_WAKES.set(true);
@@ -2007,32 +2042,8 @@ impl ConnCore {
         let own = self.wake.signals_its_owner();
         CORE_WAKES.with(|cell| {
             let mut batch = cell.borrow_mut();
-            let batch = &mut *batch;
             if let Some((ready, id)) = push_ready {
-                match &mut batch.ready {
-                    Some((kept, ids)) if Arc::ptr_eq(kept, ready) => {
-                        ids.push(*id);
-                    }
-                    // The list kept from an earlier pass holds nothing.
-                    Some((kept, ids)) if ids.is_empty() => {
-                        *kept = Arc::clone(ready);
-                        ids.push(*id);
-                    }
-                    None => {
-                        batch.ready = Some((Arc::clone(ready), vec![*id]));
-                    }
-                    Some(_) => {
-                        if let Some((_, ids)) = batch
-                            .extra_ready
-                            .iter_mut()
-                            .find(|(existing, _)| Arc::ptr_eq(existing, ready))
-                        {
-                            ids.push(*id);
-                        } else {
-                            batch.extra_ready.push((Arc::clone(ready), vec![*id]));
-                        }
-                    }
-                }
+                batch.list(ready, *id);
             }
             if !own && !batch.wakes.iter().any(|w| w.same_as(&self.wake)) {
                 batch.wakes.push(self.wake.clone());
@@ -2940,6 +2951,8 @@ impl ConnCore {
             };
             let mut pushed_written = false;
             let mut pushed_progress = false;
+            // Whether one of them wakes the core, whatever waits.
+            let mut wakes = false;
             full_code = None;
             #[cfg(feature = "model-trace")]
             let mut published: Vec<serde_json::Value> = Vec::new();
@@ -2950,8 +2963,9 @@ impl ConnCore {
                 .and_then(|st| st.reports.pop_front())
                 .or_else(|| fresh.next())
             {
+                let room = matches!(report, Report::Room(_));
                 match report {
-                    Report::Written(w) => {
+                    Report::Written(w) | Report::Room(w) => {
                         if state.alive & ALIVE_WRITTEN_RX == 0 {
                             return Err("write_result_queue_full");
                         }
@@ -2959,7 +2973,11 @@ impl ConnCore {
                             stalled
                                 .get_or_insert_with(Default::default)
                                 .reports
-                                .push_front(Report::Written(w));
+                                .push_front(if room {
+                                    Report::Room(w)
+                                } else {
+                                    Report::Written(w)
+                                });
                             full_code = Some("write_result_queue_full");
                             break;
                         }
@@ -2972,6 +2990,8 @@ impl ConnCore {
                         }
                         self.note_capacity(state.written.capacity());
                         pushed_written = true;
+                        // The lane never fills while the core sleeps.
+                        wakes |= !room || state.written.len() >= WRITTEN_SLOTS / 2;
                     }
                     Report::Progress(p) => {
                         if state.alive & ALIVE_PROG_RX == 0 {
@@ -2991,6 +3011,7 @@ impl ConnCore {
                             .get_or_insert_with(Default::default)
                             .push_back(p);
                         pushed_progress = true;
+                        wakes = true;
                     }
                 }
             }
@@ -3039,7 +3060,11 @@ impl ConnCore {
                 }
                 #[cfg(test)]
                 self.changed.notify_one();
-                self.mark_active();
+                if wakes {
+                    self.mark_active();
+                } else {
+                    self.mark_room();
+                }
             }
             if full_code.is_none() {
                 if stalled.as_ref().is_some_and(|s| s.is_empty()) {
@@ -3583,7 +3608,7 @@ impl ConnCore {
         let mut reports: Vec<Report> = Vec::new();
         for report in stalled.into_iter().flat_map(|st| st.reports).chain(retired) {
             match report {
-                Report::Written(w) => {
+                Report::Written(w) | Report::Room(w) => {
                     if let Some(w) = Self::route_written(route, w, &mut shard_events) {
                         reports.push(Report::Written(w));
                     }
@@ -3629,7 +3654,7 @@ impl ConnCore {
             let mut progress = false;
             for report in reports {
                 match report {
-                    Report::Written(w) => {
+                    Report::Written(w) | Report::Room(w) => {
                         if state.alive & ALIVE_WRITTEN_RX == 0 {
                             continue;
                         }
@@ -3877,10 +3902,12 @@ impl From<SyncSender<Write>> for Outbound {
 /// reactors and the core thread. Each peer pushes its generation at most once
 /// per `activity: false -> true` transition, turning core polling from
 /// O(total connections) into O(active connections).
-#[derive(Default)]
 pub(crate) struct ReadyQueue {
-    has_pending: AtomicBool,
-    queue: Mutex<Vec<u64>>,
+    has_pending: crate::sync::AtomicBool,
+    queue: crate::sync::Mutex<Vec<u64>>,
+    /// Whether something waits for the room that written messages give back
+    /// (`want_room`).
+    wanted: crate::sync::AtomicBool,
     /// Tests: the publications that took `queue`'s lock.
     #[cfg(test)]
     publications: AtomicUsize,
@@ -3889,8 +3916,9 @@ pub(crate) struct ReadyQueue {
 impl ReadyQueue {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            has_pending: AtomicBool::new(false),
-            queue: Mutex::new(Vec::new()),
+            has_pending: crate::sync::AtomicBool::new(false),
+            queue: crate::sync::Mutex::new(Vec::new()),
+            wanted: crate::sync::AtomicBool::new(true),
             #[cfg(test)]
             publications: AtomicUsize::new(0),
         })
@@ -3919,6 +3947,27 @@ impl ReadyQueue {
         } else {
             ids.clear();
         }
+    }
+
+    /// Whether something waits for the room of written messages, as the core
+    /// said before it slept: a report of one wakes it then. Read once the
+    /// connection is listed.
+    #[inline]
+    fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::SeqCst)
+    }
+
+    /// The core says, before it sleeps, whether something waits for the room
+    /// of written messages. Returns whether a connection is listed: its
+    /// report may have come before this, and woke nobody.
+    ///
+    /// Under the lock that lists a connection: either this finds it, or its
+    /// transport reads what is said here.
+    pub(crate) fn want_room(&self, wanted: bool) -> bool {
+        self.queue.lock().is_ok_and(|queue| {
+            self.wanted.store(wanted, Ordering::SeqCst);
+            !queue.is_empty()
+        })
     }
 
     /// Tests: the publications that took the lock since the last call.
@@ -3958,6 +4007,31 @@ struct CoreWakeBatch {
     ready: Option<(Arc<ReadyQueue>, Vec<u64>)>,
     extra_ready: Vec<(Arc<ReadyQueue>, Vec<u64>)>,
     wakes: Vec<Wake>,
+    /// Signalled once the IDs are published, if room is wanted then
+    /// (`ConnCore::mark_room`).
+    rooms: Vec<(Arc<ReadyQueue>, Wake)>,
+}
+
+impl CoreWakeBatch {
+    /// The connection `id` is to be published into `ready`.
+    fn list(&mut self, ready: &Arc<ReadyQueue>, id: u64) {
+        match &mut self.ready {
+            Some((kept, ids)) if Arc::ptr_eq(kept, ready) => ids.push(id),
+            // The list kept from an earlier pass holds nothing.
+            Some((kept, ids)) if ids.is_empty() => {
+                *kept = Arc::clone(ready);
+                ids.push(id);
+            }
+            None => self.ready = Some((Arc::clone(ready), vec![id])),
+            Some(_) => {
+                let extra = &mut self.extra_ready;
+                match extra.iter_mut().find(|(kept, _)| Arc::ptr_eq(kept, ready)) {
+                    Some((_, ids)) => ids.push(id),
+                    None => extra.push((Arc::clone(ready), vec![id])),
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -3984,7 +4058,7 @@ pub(super) fn flush_core_wakes() {
 
 #[inline(never)]
 fn flush_core_wakes_slow() {
-    let (extra, wakes) = CORE_WAKES.with(|cell| {
+    let (extra, wakes, rooms) = CORE_WAKES.with(|cell| {
         let mut batch = cell.borrow_mut();
         // The thread's ready list and its array stay for the next pass:
         // no reference count to take and drop per pass.
@@ -3994,6 +4068,7 @@ fn flush_core_wakes_slow() {
         (
             std::mem::take(&mut batch.extra_ready),
             std::mem::take(&mut batch.wakes),
+            std::mem::take(&mut batch.rooms),
         )
     });
     for (ready, mut ids) in extra {
@@ -4001,6 +4076,11 @@ fn flush_core_wakes_slow() {
     }
     for wake in wakes {
         wake.wake();
+    }
+    for (ready, wake) in rooms {
+        if ready.wanted() {
+            wake.wake();
+        }
     }
 }
 
@@ -4048,6 +4128,7 @@ pub(super) fn has_held_core_wakes() -> bool {
             batch.ready.as_ref().is_some_and(|(_, ids)| !ids.is_empty())
                 || !batch.extra_ready.is_empty()
                 || !batch.wakes.is_empty()
+                || !batch.rooms.is_empty()
         })
 }
 
@@ -5286,6 +5367,8 @@ fn retryable(error: &io::Error) -> bool {
 
 pub(super) enum Report {
     Written(Written),
+    /// `WriteReport::Room`.
+    Room(Written),
     Progress(WireProgress),
 }
 
@@ -6428,8 +6511,13 @@ impl Task {
         {
             reports.push(Report::Progress(WireProgress { effect, connection }));
         }
-        if report != WriteReport::None {
-            reports.push(Report::Written(Written::Complete { correlation, bytes }));
+        let written = Written::Complete { correlation, bytes };
+        match report {
+            WriteReport::None => {}
+            WriteReport::Room => reports.push(Report::Room(written)),
+            WriteReport::Complete | WriteReport::CompleteAndWireProgress => {
+                reports.push(Report::Written(written));
+            }
         }
     }
 
@@ -7074,7 +7162,8 @@ impl Driven for Task {
                 let unwritten = act.retire_written(&mut written);
                 #[cfg(feature = "model-trace")]
                 retired.extend(written.iter().filter_map(|report| match report {
-                    Report::Written(Written::Complete { correlation, .. }) => {
+                    Report::Written(Written::Complete { correlation, .. })
+                    | Report::Room(Written::Complete { correlation, .. }) => {
                         Some(frame_id(*correlation))
                     }
                     _ => None,
@@ -11490,6 +11579,98 @@ mod tests {
         conn2.close();
         finish(&mut conn1);
         finish(&mut conn2);
+    }
+
+    /// The report of a message that only gives room back lists its connection,
+    /// and wakes the core only if room is wanted when the connection is listed,
+    /// or once half of its lane is full. Whatever comes after one that woke
+    /// nobody wakes the core as always.
+    #[test]
+    fn a_report_of_room_wakes_the_core_only_if_room_is_wanted() {
+        let pool = Reactors::new(1).unwrap();
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let (stream, _peer) = socket_pair();
+        let mut connection = spawn_plain_ready_on(
+            &pool,
+            stream,
+            system(),
+            wake.clone(),
+            (Arc::clone(&ready), 1),
+        );
+        wait_task_rests(&connection, "initial");
+        let core = Arc::clone(&connection.core);
+        let write = |reports: usize| {
+            let mut fresh: Vec<Report> = (0..reports)
+                .map(|_| {
+                    Report::Room(Written::Complete {
+                        correlation: None,
+                        bytes: 1,
+                    })
+                })
+                .collect();
+            core.flush_reports(&mut fresh, &mut None).unwrap();
+        };
+        // What a pass of the core does: the connections listed.
+        let visit = |connection: &Connection| {
+            let mut ids = Vec::new();
+            ready.drain_into(&mut ids);
+            connection.take_activity();
+            connection.drain_written(&mut Vec::new(), WRITTEN_SLOTS);
+            wake.take_pending();
+            ids
+        };
+        visit(&connection);
+
+        assert!(!ready.want_room(false));
+        write(1);
+        assert!(!wake.is_pending(), "nothing waits for the room");
+        assert!(ready.want_room(true), "the core finds it before it sleeps");
+        assert_eq!(visit(&connection), [1]);
+
+        write(1);
+        assert!(wake.is_pending(), "something waits for the room");
+        assert_eq!(visit(&connection), [1]);
+
+        ready.want_room(false);
+        write(1);
+        core.mark_active();
+        assert!(wake.is_pending(), "a packet comes after the report");
+        assert_eq!(visit(&connection), [1]);
+
+        // Held back with others of its pass, it reads what is wanted when the
+        // connection is listed.
+        let hold = hold_core_wakes();
+        write(1);
+        ready.want_room(true);
+        assert!(!wake.is_pending());
+        drop(hold);
+        assert!(
+            wake.is_pending(),
+            "room was wanted before the end of the pass"
+        );
+        assert_eq!(visit(&connection), [1]);
+        ready.want_room(false);
+        let hold = hold_core_wakes();
+        write(1);
+        drop(hold);
+        assert!(!wake.is_pending());
+        let hold = hold_core_wakes();
+        write(1);
+        core.mark_active();
+        write(1);
+        drop(hold);
+        assert!(wake.is_pending(), "a packet came with the reports");
+        assert_eq!(visit(&connection), [1]);
+
+        write(WRITTEN_SLOTS / 2 - 1);
+        assert!(!wake.is_pending());
+        write(2);
+        assert!(wake.is_pending(), "half of the lane is full");
+        assert_eq!(visit(&connection), [1]);
+
+        connection.close();
+        finish(&mut connection);
     }
 
     /// The single-owner pass holds the coordinator's publications as a

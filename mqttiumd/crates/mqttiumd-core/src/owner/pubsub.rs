@@ -1399,7 +1399,7 @@ impl State {
         self.deliveries.slot_of(id)
     }
 
-    fn active(&self, generation: ConnectionGeneration) -> usize {
+    pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
         self.deliveries.active(generation)
     }
 
@@ -2894,6 +2894,7 @@ impl Owner {
             rescan_needed: false,
             caught_up: false,
             dirty_during_load: false,
+            unread: super::connections::NOT_UNREAD,
             leased: false,
             attached: !self.delegated_deliveries,
         };

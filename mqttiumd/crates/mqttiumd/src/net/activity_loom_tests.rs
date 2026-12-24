@@ -11,9 +11,9 @@
 
 use std::collections::VecDeque;
 
-use super::{raise_activity, take_activity_flag};
+use super::{ReadyQueue, raise_activity, take_activity_flag};
 use crate::delivery_shard::loom_tests::model;
-use crate::sync::{Arc, AtomicBool, Mutex, Ordering};
+use crate::sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering};
 use crate::wake::Wake;
 use crate::wake::loom_tests::{lost_signal, model_bounded};
 
@@ -117,6 +117,72 @@ fn loom_activity_unfenced_mutant_fails() {
         || {
             crate::wake::PLANTED_UNFENCED.store(true, std::sync::atomic::Ordering::Relaxed);
             activity_seen(1);
+        },
+    );
+}
+
+/// Two reports of messages that only give room back (`ConnCore::mark_room`),
+/// while the coordinator, which said before an earlier wait that nothing waits
+/// for room, is about to wait for some (`Runtime::tell_if_room_waits`). It
+/// reads both before its wait or is woken from it.
+fn room_seen(say: fn(&ReadyQueue) -> bool) {
+    model(move || {
+        let (ready, wake) = (ReadyQueue::new(), Wake::new());
+        ready.want_room(false);
+        let activity = Arc::new(AtomicBool::new(false));
+        let reports = Arc::new(AtomicUsize::new(0));
+        let transport = {
+            let (ready, wake) = (ready.clone(), wake.clone());
+            let (activity, reports) = (Arc::clone(&activity), Arc::clone(&reports));
+            loom::thread::spawn(move || {
+                for written in 1..=2 {
+                    reports.store(written, Ordering::Release);
+                    if raise_activity(&activity) {
+                        ready.push(1);
+                        if ready.wanted() {
+                            wake.wake();
+                        }
+                    }
+                }
+            })
+        };
+        let mut listed = say(&ready);
+        loop {
+            if !listed {
+                wake.wait_for(None);
+            }
+            let mut ids = Vec::new();
+            ready.drain_into(&mut ids);
+            if !ids.is_empty() {
+                let _ = take_activity_flag(&activity);
+                if reports.load(Ordering::Acquire) == 2 {
+                    break;
+                }
+            }
+            listed = false;
+        }
+        transport.join().unwrap();
+    });
+}
+
+#[test]
+fn loom_a_report_of_room_is_read_before_the_wait_or_ends_it() {
+    room_seen(|ready| ready.want_room(true));
+}
+
+/// Looking at the list before it says that room is wanted, the coordinator
+/// misses a report that comes between the two.
+#[test]
+#[should_panic(expected = "lost signal")]
+fn loom_a_look_before_room_is_wanted_mutant_fails() {
+    lost_signal(
+        "net::activity_loom_tests::loom_a_look_before_room_is_wanted_mutant_fails",
+        || {
+            room_seen(|ready| {
+                let listed = !ready.queue.lock().unwrap().is_empty();
+                ready.wanted.store(true, Ordering::SeqCst);
+                listed
+            });
         },
     );
 }
