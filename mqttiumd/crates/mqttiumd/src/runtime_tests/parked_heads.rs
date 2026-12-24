@@ -4,8 +4,8 @@
 //! may release it, nor lose its place relative to the later inputs it
 //! orders, nor wait for a release that no event announces.
 use super::settled_wait::{
-    connected, passes_until_wait, quiesce, unmatched_publication, with_settling_runtime,
-    with_settling_store,
+    connected, passes_until_gone, passes_until_wait, quiesce, unmatched_publication,
+    with_settling_runtime, with_settling_store,
 };
 use super::*;
 use mqttiumd_contract::packet::Qos2Ack;
@@ -993,9 +993,9 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
 
 /// Business deferral without the tick: A's packet is the refused head of
 /// the deferred packets, B's waits behind it. B's release comes while A
-/// is still refused: the retry stops at A. A's connection then ends and
-/// takes A's packet with it, with no other answer of the store: B's
-/// packet, the head now, runs.
+/// is still refused: the retry stops at A. A's connection then ends, waits
+/// for A's packet up to its limit (`EndWait`) and takes it with it, with no
+/// other answer of the store: B's packet, the head now, runs.
 #[test]
 fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
@@ -1020,11 +1020,9 @@ fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
         let behind_a = runtime.deferred_inputs.len();
         runtime.force_packet_capacity = None;
         runtime.close(a, "test_lost").unwrap();
-        let retired = !runtime
-            .deferred_inputs
-            .iter()
-            .any(|input| input_connection(input) == Some(a));
         passes_until_wait(runtime);
+        let waited = runtime.deferred_inputs.len();
+        passes_until_gone(runtime, a);
         let left = runtime.deferred_inputs.len();
         assert_eq!(
             deferred,
@@ -1032,7 +1030,7 @@ fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
             "the packets were not deferred in order"
         );
         assert_eq!(behind_a, 2, "B passed A, or A was served");
-        assert!(retired, "A's packet outlived its connection");
+        assert_eq!(waited, 2, "the end of A did not wait for its packet");
         assert_eq!(
             left,
             0,
@@ -1075,8 +1073,8 @@ fn deferred_for_an_effect_slot(
 /// collection that frees one is held back. B's and C's packets, QoS 0
 /// publications of other connections, B's for a live subscriber, wait
 /// behind it for an effect slot. The accepted effect grants the retry, A
-/// is still refused and the retry stops at A. A's connection then ends and
-/// takes A's packet with it while the receipt pressure stands: B and C,
+/// is still refused and the retry stops at A. A's connection then ends and at
+/// its limit takes A's packet with it while the receipt pressure stands: B and C,
 /// which need no receipt, run, and B's publication reaches its subscriber
 /// before the collection answers.
 #[test]
@@ -1119,7 +1117,7 @@ fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
             runtime.force_packet_capacity = None;
             let pressed = runtime.receipt_pressure_blocked;
             runtime.close(a, "test_lost").unwrap();
-            passes_until_wait(runtime);
+            passes_until_gone(runtime, a);
             let left = runtime.deferred_inputs.len();
             let still_pressed = runtime.receipt_pressure_blocked;
             let report = runtime.rest_report();

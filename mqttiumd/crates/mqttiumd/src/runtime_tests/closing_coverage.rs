@@ -6,6 +6,7 @@
 //! still reaching a wait, after another connection's input makes a pass
 //! productive.
 use super::business_room::{Mode, round};
+use super::ends_take_their_turn::at_its_limit;
 use super::release_close::{
     detached, inspect, no_reply_room, record, releases_committed, requested, until_gone, with_store,
 };
@@ -25,10 +26,10 @@ fn deferred_of(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> usize
 /// One exchange slot, which A's exchange 7 holds at PUBREC; no reply room.
 /// A sends a new QoS 2 PUBLISH of 2 (it waits for the slot, deferred), the
 /// PUBREL of 2, deferred behind it, and the PUBREL of 7, which its known
-/// exchange records at once; then its transport is lost. The seal sorts
-/// the deferred two: the PUBLISH of 2 is discarded and suppresses the
-/// PUBREL of 2. Nothing
-/// of A stays deferred; exchange 2 never exists; once the room returns, the
+/// exchange records at once; then its transport is lost. The two wait for the
+/// slot until the limit of an end (`EndWait`), then the seal sorts them: the
+/// PUBLISH of 2 is discarded and suppresses the PUBREL of 2. Nothing of A
+/// stays deferred; exchange 2 never exists; once the room returns, the
 /// release of 7 commits before the detach.
 fn a_deferred_fresh_publication_and_its_pubrel_at_the_seal(mode: Mode) {
     with_store(mode, 1, |runtime, directory| {
@@ -51,12 +52,13 @@ fn a_deferred_fresh_publication_and_its_pubrel_at_the_seal(mode: Mode) {
         );
         assert_eq!(requested(runtime), 1, "{label}: {}", runtime.rest_report());
         runtime.close(a, "transport_error").unwrap();
+        at_its_limit(runtime, a);
+        until_gone(runtime, a, "sealed at its limit");
         assert_eq!(
             deferred_of(runtime, a),
             0,
             "{label}: sealed with a deferred input"
         );
-        until_gone(runtime, a, "the transport closed");
         for _ in 0..4 {
             round(runtime, Instant::now());
         }
@@ -230,6 +232,8 @@ fn a_close_refused_for_a_held_release_stays_refused_past_a_productive_pass() {
         no_reply_room(runtime, Mode::Direct);
         runtime.packet(a, 0x62, vec![0, 7]).unwrap();
         runtime.close(a, "transport_error").unwrap();
+        // The end lets the PUBREL be taken first, then waits for its transport.
+        until_gone(runtime, a, "the transport closed");
         let held = |runtime: &Runtime<'_>| {
             !(runtime.closing_facts() == 0)
                 && runtime.closing_generations.contains_key(&a)

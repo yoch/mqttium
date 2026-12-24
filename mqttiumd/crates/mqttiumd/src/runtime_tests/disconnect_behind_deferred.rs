@@ -705,11 +705,11 @@ fn a_disconnect_raising_a_zero_expiry_decoded_before_a_reset_publishes_the_will(
 }
 
 /// A PUBREL of an exchange already owned, read in the prefix behind the
-/// waiting publication (after a PUBLISH of its identifier), is not
-/// applied: the exchange stays awaiting it. The session resumes, the
-/// client sends the PUBREL again, and the exchange completes once.
-#[test]
-fn a_pubrel_in_the_prefix_leaves_its_exchange_to_complete_on_resume() {
+/// waiting publication (after a PUBLISH of its identifier): applied when the
+/// client ended its input, not when the transport failed, and then the
+/// exchange stays awaiting it. The session resumes, the client sends the
+/// PUBREL again, and is answered; the exchange completes once.
+fn a_pubrel_in_the_prefix(end: End, applied: bool) {
     with_runtime(128, |runtime, directory| {
         let mut between = vec![0x3c, 6, 0, 1, b't', 0, 1, b'v'];
         between.extend_from_slice(&[0x62, 2, 0, 1]);
@@ -719,18 +719,24 @@ fn a_pubrel_in_the_prefix_leaves_its_exchange_to_complete_on_resume() {
             Setup::Legacy,
             &between,
             DISCONNECT_311,
-            End::Fin,
+            end,
         );
         assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
         assert!(outcome.will.is_none(), "{:?}", outcome.will);
         let one = InboundPacketId::new(1).unwrap();
-        assert!(
-            runtime
-                .owner
-                .exchange(outcome.session, one)
-                .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel),
-            "the PUBREL in the prefix was applied"
-        );
+        if applied {
+            until(runtime, |r| {
+                r.owner.exchange(outcome.session, one).is_none()
+            });
+        } else {
+            assert!(
+                runtime
+                    .owner
+                    .exchange(outcome.session, one)
+                    .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel),
+                "the PUBREL in the prefix was applied"
+            );
+        }
         let (resumed, mut client) = peer(runtime);
         runtime
             .connect(
@@ -749,6 +755,16 @@ fn a_pubrel_in_the_prefix_leaves_its_exchange_to_complete_on_resume() {
             r.owner.exchange(outcome.session, one).is_none()
         });
     });
+}
+
+#[test]
+fn a_pubrel_in_the_prefix_of_a_reset_leaves_its_exchange_to_complete_on_resume() {
+    a_pubrel_in_the_prefix(End::Reset, false);
+}
+
+#[test]
+fn a_pubrel_received_before_the_end_of_the_input_is_applied() {
+    a_pubrel_in_the_prefix(End::Fin, true);
 }
 
 /// MQTT 3.1.1 PUBREL of identifier zero: a malformed packet.
@@ -884,20 +900,21 @@ fn a_malformed_packet_held_behind_an_open_decides_the_close() {
     });
 }
 
-/// The limit of the closing scan: an UNSUBSCRIBE decoded behind the
-/// waiting publication, before the DISCONNECT and the end, is not applied.
-/// The subscription remains: a later publication to its topic is stored
-/// for the session and delivered on resume.
-#[test]
-fn an_unsubscribe_in_the_closing_prefix_is_not_applied_and_the_subscription_remains() {
+/// An UNSUBSCRIBE decoded behind the waiting publication, before the
+/// DISCONNECT. When the client ended its input it is applied: a later
+/// publication to its topic has no receiver. When the transport failed it is
+/// not, and the subscription remains: the publication is stored for the
+/// session and delivered on resume.
+fn an_unsubscribe_in_the_prefix(end: End, applied: bool) {
     with_runtime(128, |runtime, directory| {
         let outcome = burst_after(
             runtime,
             directory,
             Setup::LegacySubscribed,
-            &[0xa2, 5, 0, 2, 0, 1, b'x'],
+            // Its identifier is free: 1 to 9 are those of the QoS 2 messages.
+            &[0xa2, 5, 0, 99, 0, 1, b'x'],
             DISCONNECT_311,
-            End::Fin,
+            end,
         );
         assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
         let (publisher, mut publishing) = peer(runtime);
@@ -908,7 +925,12 @@ fn an_unsubscribe_in_the_closing_prefix_is_not_applied_and_the_subscription_rema
         runtime
             .packet(publisher, 0x32, vec![0, 1, b'x', 0, 1, 0, b'm'])
             .unwrap();
-        assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+        let answer = served_frame(runtime, &mut publishing);
+        if applied {
+            assert_eq!(answer, (0x40, unmatched(1)));
+            return;
+        }
+        assert_eq!(answer.0, 0x40);
         let (resumed, mut client) = peer(runtime);
         runtime
             .connect(
@@ -925,6 +947,16 @@ fn an_unsubscribe_in_the_closing_prefix_is_not_applied_and_the_subscription_rema
         assert_eq!(first & 0xf0, 0x30, "{first:02x} {body:02x?}");
         assert_eq!(&body[..3], &[0, 1, b'x']);
     });
+}
+
+#[test]
+fn an_unsubscribe_in_the_prefix_of_a_reset_is_not_applied_and_the_subscription_remains() {
+    an_unsubscribe_in_the_prefix(End::Reset, false);
+}
+
+#[test]
+fn an_unsubscribe_received_before_the_end_of_the_input_is_applied() {
+    an_unsubscribe_in_the_prefix(End::Fin, true);
 }
 
 /// MQTT 5 PUBREL of identifier 1.

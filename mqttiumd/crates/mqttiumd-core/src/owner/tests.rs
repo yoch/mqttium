@@ -6389,6 +6389,47 @@ fn a_full_closed_lane_drops_the_oldest_and_opens_in_order() {
     assert!(world.owner.pubsub.qos0_holds.is_empty());
 }
 
+/// A message finds the lane closed once a reload took its right away. It is
+/// not judged as its wait begins but as it leaves, by the rules then in
+/// force, and by then the right is back. Its other receiver, whose lane is
+/// open, is judged meanwhile.
+#[test]
+fn a_message_is_judged_as_it_leaves_and_not_as_its_wait_begins() {
+    use crate::contract::access::{AccessCheck, AllowAll};
+    use crate::contract::pubsub::Qos0DropReason;
+    struct Nobody;
+    impl AccessCheck for Nobody {
+        fn can_read(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+        fn can_write(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+            true
+        }
+        fn covers(&self, _: Option<&[u8]>, _: &[u8], _: &[u8]) -> bool {
+            false
+        }
+    }
+    let session = SessionId::new(2);
+    let mut world = burst_world();
+    world.owner.hold_qos0(session, true);
+    world.owner.mark_session_dirty(session, true);
+    world.applied(qos0_packet(CONN, 1, b"p1/example"));
+    world.owner.set_access(alloc::sync::Arc::new(Nobody));
+    let begun = run_volatile(&mut world);
+    assert!(volatile_frames(&begun, 11).is_empty());
+    assert!(dropped(&begun, 2).is_empty(), "it waits");
+    assert!(volatile_frames(&begun, 12).is_empty());
+    assert_eq!(dropped(&begun, 3), [(1u64, Qos0DropReason::AccessRevoked)]);
+
+    world.owner.set_access(alloc::sync::Arc::new(AllowAll));
+    let read = work_turn(&mut world, session).expect("a read");
+    nothing_stored(&mut world, session, read);
+    let _ = work_turn(&mut world, session);
+    let left = run_volatile(&mut world);
+    assert!(dropped(&left, 2).is_empty());
+    assert_eq!(volatile_frames(&left, 11).len(), 1);
+}
+
 /// A read that began before the last row was committed may not have found
 /// it: the lane waits for the next one.
 #[test]

@@ -226,9 +226,15 @@ fn old_connection_closed(
     generation: ConnectionGeneration,
     code: &str,
     observed_monotonic_ns: Option<u64>,
+    not_taken: [u32; 3],
 ) -> Value {
     let observed_monotonic_ns = observed_monotonic_ns.map(|ns| ns.to_string());
     let mut fields = json!({"connection":generation.get().to_string(),"details":{"code":code}});
+    if let [qos0, qos1, qos2] = not_taken
+        && not_taken != [0; 3]
+    {
+        fields["details"]["not_taken"] = json!({"qos0":qos0,"qos1":qos1,"qos2":qos2});
+    }
     if let Some(ns) = observed_monotonic_ns {
         fields["details"]["observed_monotonic_ns"] = json!(ns);
     }
@@ -249,7 +255,7 @@ enum Record {
         SessionExpiry,
     ),
     Changed(Option<ConnectionGeneration>, OperationId, SessionChange),
-    Closed(ConnectionGeneration, String, Option<u64>),
+    Closed(ConnectionGeneration, String, Option<u64>, [u32; 3]),
 }
 
 impl Record {
@@ -275,7 +281,9 @@ impl Record {
                 old_session_established(*connection, *by, *session, *present, *expiry)
             }
             Self::Changed(connection, by, change) => old_session_changed(*connection, *by, *change),
-            Self::Closed(generation, code, ns) => old_connection_closed(*generation, code, *ns),
+            Self::Closed(generation, code, ns, not_taken) => {
+                old_connection_closed(*generation, code, *ns, *not_taken)
+            }
         }
     }
 
@@ -302,8 +310,8 @@ impl Record {
             Self::Changed(connection, by, change) => {
                 lifecycle::session_changed(events, *connection, *by, change)
             }
-            Self::Closed(generation, code, ns) => {
-                lifecycle::connection_closed(events, *generation, code, *ns)
+            Self::Closed(generation, code, ns, not_taken) => {
+                lifecycle::connection_closed(events, *generation, code, *ns, *not_taken)
             }
         }
     }
@@ -397,7 +405,9 @@ fn records() -> Vec<Record> {
         }
         for code in codes() {
             for ns in [None, Some(0), Some(u64::MAX)] {
-                records.push(Record::Closed(generation, code.clone(), ns));
+                for not_taken in [[0; 3], [0, 0, 1], [u32::MAX; 3]] {
+                    records.push(Record::Closed(generation, code.clone(), ns, not_taken));
+                }
             }
         }
     }

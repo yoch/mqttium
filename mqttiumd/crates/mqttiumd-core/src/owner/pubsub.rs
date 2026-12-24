@@ -2149,6 +2149,18 @@ impl Owner {
         let Some(selected) = self.select_qos0(source, topic, origin, draft)? else {
             return admit(None);
         };
+        // Its receivers are the sessions connected now, and no open session
+        // command changes them. An open change of the subscriptions of one of
+        // them, or of its own client, was taken before it, and it waits: an
+        // UNSUBSCRIBE stops new messages from the moment it is taken
+        // (MQTT-3.10.4-2), and the copies that a SUBSCRIBE commits close the
+        // lane before the next message (`hold_qos0`).
+        if let Some(change) = &self.pubsub.control
+            && (change.session == source.id
+                || selected.iter().any(|to| to.session == change.session))
+        {
+            return Err(blocked());
+        }
         if selected.len() == 0 {
             draft.emit(|| Effect::Qos0Dropped {
                 origin,

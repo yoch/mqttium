@@ -2766,10 +2766,10 @@ impl ConnCore {
     /// The task has just met the end of its peer's input. The edge that
     /// reported the end may have reported a socket error with it, which
     /// raises no further edge: the socket is asked for it now, and one
-    /// pending ends the transport as `failure`. The end lifts the core's
-    /// wait on a blocked output (`Connection::input_ended`): its first
-    /// setting wakes the core, whatever the lane took (the end may add no
-    /// item, after a refused header, or wait behind a full lane).
+    /// pending ends the transport as `failure`. The end sets a limit to what
+    /// the core waits for (`Connection::input_ended`): its first setting
+    /// wakes the core, whatever the lane took (the end may add no item,
+    /// after a refused header, or wait behind a full lane).
     pub(super) fn enter_input_end(&self, failure: &'static str) -> Result<(), &'static str> {
         if !matches!(self.stream.take_error(), Ok(None)) {
             return Err(failure);

@@ -1663,7 +1663,7 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
         assert_eq!(runtime.capacity_waiters, 1);
         // Any later credit progress reads a later clock.
         thread::sleep(Duration::from_millis(2));
-        let credit = runtime.credit_progress;
+        let credit = runtime.progress_at.credit;
         let wakes = work_wakes(runtime);
 
         let stale = held[2].clone();
@@ -1674,7 +1674,7 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
             runtime.owner.lifecycle_operation_is_live(operation),
             "the third resolution is no longer retained: its answer is absorbed"
         );
-        assert_eq!(runtime.credit_progress, credit, "no credit progress");
+        assert_eq!(runtime.progress_at.credit, credit, "no credit progress");
         assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
         assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
         assert_eq!(runtime.capacity_waiters, 1);
@@ -1690,11 +1690,11 @@ fn a_stale_answer_of_a_live_flight_moves_no_work() {
             r.control_inputs.is_empty() && r.deferred_retries == 0 && r.inflight.is_empty()
         });
         thread::sleep(Duration::from_millis(2));
-        let credit = runtime.credit_progress;
+        let credit = runtime.progress_at.credit;
         let wakes = work_wakes(runtime);
         relay_control_reply(runtime, lost);
         runtime.drain_inputs().unwrap();
-        assert_eq!(runtime.credit_progress, credit, "no credit progress");
+        assert_eq!(runtime.progress_at.credit, credit, "no credit progress");
         assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
         assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
         assert_eq!(work_wakes(runtime), wakes, "no session woken");
@@ -1990,7 +1990,7 @@ fn a_repeated_undecided_answer_of_a_will_is_no_credit_progress() {
             assert_eq!(runtime.capacity_waiters, 1);
             // Any later credit progress reads a later clock.
             thread::sleep(Duration::from_millis(2));
-            let credit = runtime.credit_progress;
+            let credit = runtime.progress_at.credit;
             let status = runtime.owner.will_status();
             let dispatch = runtime.owner.will_dispatch();
 
@@ -1999,7 +1999,7 @@ fn a_repeated_undecided_answer_of_a_will_is_no_credit_progress() {
             assert!(runtime.owner.will_operation_is_live(will));
             assert_eq!(runtime.owner.will_status(), status);
             assert_eq!(runtime.owner.will_dispatch(), dispatch);
-            assert_eq!(runtime.credit_progress, credit, "no credit progress");
+            assert_eq!(runtime.progress_at.credit, credit, "no credit progress");
             assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
             assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
             assert_eq!(runtime.capacity_waiters, 1);

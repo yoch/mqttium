@@ -673,9 +673,11 @@ fn reconcile_crash_mid_event_startup_total() {
     });
 }
 
-/// A password-file line as `mosquitto_passwd` 2.1.4 writes it (`$7$`,
-/// 20,000 iterations): the made-up user `alice`, password `alice-pw`.
-pub(super) const ALICE: &str = "alice:$7$20000$Oifmzs3wOfsje4ifDGqqMqvKt08nzIlJGNuhfrNdgMHMynERxI3VTW7iWQnQBDbuVdRAa+2iugKTZQAs/WXXSg==$tnf2AkZpiMRTtHxKEOgcC1Yh55bElsczUbivDMSCvER3GhBTgKGlQU4IPB7ckAgTwZuBXtAkPveBZdIfiLriqA==";
+/// A password-file line in the format of `mosquitto_passwd` (`$7$`): the
+/// made-up user `alice`, password `alice-pw`. It has 1,000 iterations, not
+/// the 20,000 of that program: a check has the time of its CONNECT on the
+/// real clock, also where the clock of the test stands still.
+pub(super) const ALICE: &str = "alice:$7$1000$Oifmzs3wOfsje4ifDGqqMqvKt08nzIlJGNuhfrNdgMHMynERxI3VTW7iWQnQBDbuVdRAa+2iugKTZQAs/WXXSg==$eLCUsow3AjwDO73uOGYJ3G0Y5LqQVuY73TkYur/6YgQq3aB7/5egi8CvSIs0Uk1uzQTitegVGWxbQzHMnTIwmg==";
 
 /// The configuration file of a run that reloads: one listener, anonymous
 /// access off, `alice` in the password file, and `acl` (access rules) as
@@ -932,9 +934,9 @@ fn reconcile_will_page_in_flight_at_sighup() {
     }
 }
 
-/// A password-file line as `mosquitto_passwd` 2.1.4 writes it: the
-/// made-up user `bob`, password `b0b:pw$x`.
-pub(super) const BOB: &str = "bob:$7$20000$unXuLqYg36Y6YA+bMxYmhIqbosLQzzeCc4fzlRJ8Exy3SwdGBjyliyIq2BoVgPoziA4UuFMJxLsJkhs5bHVuqQ==$ErlbzefzE95aIEAafAmp97BN9/q8r/rd8op3jeJQFndi9NiltJKe+1V9jxlyP9JQxrOiWzG4XQhgCmDBIvlDYg==";
+/// A password-file line as that of [`ALICE`]: the made-up user `bob`,
+/// password `b0b:pw$x`.
+pub(super) const BOB: &str = "bob:$7$1000$unXuLqYg36Y6YA+bMxYmhIqbosLQzzeCc4fzlRJ8Exy3SwdGBjyliyIq2BoVgPoziA4UuFMJxLsJkhs5bHVuqQ==$dA3SydQ/j8C7uVvga2ERmAnFQKZJPM7Gs1vIpqYlGPyv8rO0lJEvcTZ2LI+kVeDIvRU5x49yHhOwZ8UBTLBUEg==";
 
 /// The journal's records of `kind`, read as JSON.
 pub(super) fn journal_of(directory: &Path, kind: &str) -> Vec<serde_json::Value> {

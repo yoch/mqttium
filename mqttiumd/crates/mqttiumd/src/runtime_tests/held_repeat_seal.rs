@@ -6,6 +6,7 @@
 //! answer not yet out makes the PUBREL one the client could not send: it
 //! is suppressed, and the exchange stays awaiting its PUBREL.
 use super::business_room::{Mode, round};
+use super::ends_take_their_turn::at_its_limit;
 use super::release_close::{detached, inspect, releases_committed, until_gone, with_store};
 use super::release_path::at_pubrec;
 use super::*;
@@ -29,7 +30,8 @@ fn refuse_the_copies(input: &Input) -> bool {
 /// PUBLISH of 9, whose first PUBREC is not out; the identifier is 9.
 /// Then another copy of the PUBLISH of that identifier, which the core
 /// refuses (deferred), the PUBREL of it behind it (deferred), and A's
-/// transport is lost: the seal discards the copy. Once the box is let go
+/// transport is lost: at its limit (`EndWait`), the seal discards the copy.
+/// Once the box is let go
 /// and A's close has detached its session: in the repeat case the release
 /// of 7 committed before the detach; otherwise nothing was released and
 /// exchange 9 awaits its PUBREL.
@@ -77,7 +79,8 @@ fn a_release_behind_a_discarded_copy_at_the_seal(mode: Mode, repeat: bool) {
             runtime.rest_report()
         );
         runtime.close(a, "transport_error").unwrap();
-        until_gone(runtime, a, "the transport closed");
+        at_its_limit(runtime, a);
+        until_gone(runtime, a, "sealed at its limit");
         runtime.hold_effects = false;
         let deadline = Instant::now() + Duration::from_secs(5);
         // The detach goes to the writer's control lane, served first: the
