@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::num::{NonZeroU32, NonZeroUsize};
 
 use super::connections::Connection;
-use super::deliveries::{CLIENT_BYTES, Delivery, Phase};
+use super::deliveries::{Delivery, Phase};
 use super::pubsub::{Emission, LiveMessage, carried_bytes};
 use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop};
 use crate::contract::access::SharedAccess;
@@ -764,10 +764,12 @@ impl Owner {
         // Without room for its content, the claim is a row without it, as an
         // evicted one: its session reads it when its turn comes.
         let bytes = carried_bytes(&topic, &payload, properties.as_deref());
+        let taken = self.pubsub.taken_bytes();
+        let held = self.pubsub.deliveries.session_bytes(claim.target);
         let room = !self.page_reads_wait
-            && self.pubsub.has_room(self.pubsub.taken_bytes(), bytes)
+            && self.pubsub.has_room(taken, bytes)
             && self.connection_of(claim.target).is_some()
-            && self.pubsub.deliveries.session_bytes(claim.target) < CLIENT_BYTES;
+            && self.pubsub.takes_more(held, taken, bytes);
         if let Some(existing_slot) = self.pubsub.delivery(claim.delivery) {
             if room
                 && self.connection_of(claim.target).is_some_and(|connection| {

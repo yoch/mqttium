@@ -1,9 +1,10 @@
 //! Online connections receiving outgoing deliveries, indexed by generation,
 //! active work-page read, and sparse pagination watermarks.
+use super::pubsub::carried_bytes;
 use crate::contract::capacity::{AllocationFailed, BoundedVec};
 use crate::contract::flat_map::{ScopedSeqMap, SegmentedMap};
 use crate::contract::ids::{ConnectionGeneration, EffectId, PublicationId, SessionId};
-use crate::contract::pubsub::{WorkCursor, WorkItem};
+use crate::contract::pubsub::{WORK_PAGE_LIMIT, WorkCursor, WorkItem};
 use crate::contract::step::CoreFault;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -140,6 +141,16 @@ pub(super) struct Connection {
     pub(super) attached: bool,
 }
 
+/// What a page says of the next one.
+#[derive(Clone, Copy, Debug, Default)]
+struct NextPage {
+    /// What its first message counts, when the page ended before it for want of
+    /// bytes (`WorkPage::left_out`).
+    left_out: u64,
+    /// What the longest message of the page counts.
+    longest: u64,
+}
+
 /// Encapsulated table of online outgoing connections and all derived indices.
 #[derive(Debug)]
 pub(super) struct Connections {
@@ -154,9 +165,9 @@ pub(super) struct Connections {
     /// The reads whose connection ended before their page came: each holds
     /// its room until then (`Owner::page_gone`).
     ended_reads: BTreeMap<EffectId, Read>,
-    /// What the next message of a connection needs, when its last page ended
-    /// before it for want of bytes (`WorkPage::left_out`).
-    left_out_by_gen: SegmentedMap<ConnectionGeneration, u64>,
+    /// What the last page of a connection says of its next one, if that is
+    /// longer than most.
+    next_by_gen: SegmentedMap<ConnectionGeneration, NextPage>,
     dirty_by_gen: SegmentedMap<ConnectionGeneration, DirtyDuringLoad>,
 }
 
@@ -175,7 +186,7 @@ impl Connections {
             loading_by_gen: SegmentedMap::with_limit(limit),
             reading: (0, 0),
             ended_reads: BTreeMap::new(),
-            left_out_by_gen: SegmentedMap::with_limit(limit),
+            next_by_gen: SegmentedMap::with_limit(limit),
             dirty_by_gen: SegmentedMap::with_limit(limit),
         })
     }
@@ -272,8 +283,8 @@ impl Connections {
     /// Nothing is to be read after the last page of `generation`.
     pub(super) fn leave_rest(&mut self, generation: ConnectionGeneration) {
         self.set_after(generation, None);
-        if !self.left_out_by_gen.is_empty() {
-            self.left_out_by_gen.remove(&generation);
+        if !self.next_by_gen.is_empty() {
+            self.next_by_gen.remove(&generation);
         }
     }
 
@@ -325,14 +336,27 @@ impl Connections {
         }
     }
 
-    /// The room the next read of `generation` takes.
-    pub(super) fn page_bytes(&self, generation: ConnectionGeneration) -> u64 {
-        let left_out = if self.left_out_by_gen.is_empty() {
-            None
+    fn next_page(&self, generation: ConnectionGeneration) -> NextPage {
+        if self.next_by_gen.is_empty() {
+            NextPage::default()
         } else {
-            self.left_out_by_gen.get(&generation).copied()
-        };
-        left_out.unwrap_or(0).max(PAGE_BYTES)
+            self.next_by_gen
+                .get(&generation)
+                .copied()
+                .unwrap_or_default()
+        }
+    }
+
+    /// The least room that the next read of `generation` takes.
+    pub(super) fn page_bytes(&self, generation: ConnectionGeneration) -> u64 {
+        self.next_page(generation).left_out.max(PAGE_BYTES)
+    }
+
+    /// What it takes for a page of as many messages as it may hold, if they are
+    /// as long as the last ones.
+    pub(super) fn whole_page_bytes(&self, generation: ConnectionGeneration) -> u64 {
+        let NextPage { left_out, longest } = self.next_page(generation);
+        left_out.max(longest) * u64::from(WORK_PAGE_LIMIT)
     }
 
     pub(super) fn set_after(
@@ -532,10 +556,15 @@ impl Connections {
         c.dirty_during_load = false;
         self.set_loading(generation, index, None);
         self.set_after(generation, next_after);
-        if left_out > 0 {
-            self.left_out_by_gen.insert(generation, left_out);
-        } else if !self.left_out_by_gen.is_empty() {
-            self.left_out_by_gen.remove(&generation);
+        let longest = (items.iter())
+            .map(|item| carried_bytes(&item.topic, &item.payload, item.properties.as_deref()))
+            .max()
+            .unwrap_or(0);
+        if left_out > 0 || longest > PAGE_BYTES / u64::from(WORK_PAGE_LIMIT) {
+            let next = NextPage { left_out, longest };
+            self.next_by_gen.insert(generation, next);
+        } else if !self.next_by_gen.is_empty() {
+            self.next_by_gen.remove(&generation);
         }
         Ok((generation, allow_advance))
     }
@@ -635,7 +664,7 @@ impl Connections {
             if let Some(read) = self.loading_by_gen.remove(&removed_gen) {
                 self.ended_reads.insert(read.effect, read);
             }
-            self.left_out_by_gen.remove(&removed_gen);
+            self.next_by_gen.remove(&removed_gen);
             self.after_by_gen.remove(&removed_gen);
             self.known_through_by_gen.remove(&removed_gen);
             if !self.dirty_by_gen.is_empty() {

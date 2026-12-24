@@ -18,9 +18,14 @@ pub fn outgoing_pi_candidate_limit(occupied: usize, maximum: u16) -> usize {
     occupied.saturating_add(1).min(usize::from(maximum))
 }
 
-/// What a connection holds before nothing more is read for it: one longer
-/// message still leaves, alone.
+/// What a connection holds before nothing more is read for it, if the part of
+/// the stored messages is more than half full: one longer message still leaves,
+/// alone.
 pub(super) const CLIENT_BYTES: u64 = 64 * 1024;
+
+/// The same as long as the part stays within its half (`State::takes_more`). A
+/// connection gets in a turn of the runtime what it holds, no more.
+pub(super) const CLIENT_MOST: u64 = 1024 * 1024;
 
 /// What a connection is given at most before it reports a write. The report
 /// costs a step of the owner, so one covers all that was given before it.
@@ -1304,28 +1309,26 @@ impl Deliveries {
         }
     }
 
-    /// Whether `connection` holds enough of the messages of `session`
-    /// (`CLIENT_BYTES`): the next read waits for its writes. What follows a
-    /// message without its content is not counted: it leaves after that read.
-    pub(super) fn holds_enough(
-        &self,
-        session: SessionId,
-        connection: ConnectionGeneration,
-    ) -> bool {
-        self.session(session).is_some_and(|sd| {
-            let rows = || sd.all.iter().map(|index| &self.rows[index]);
-            sd.loaded >= CLIENT_BYTES
-                && rows()
-                    .filter(|d| !d.retired && d.wants_content(connection))
-                    .map(Delivery::cursor)
-                    .min()
-                    .is_none_or(|missing| {
-                        rows()
-                            .filter(|d| d.cursor() < missing)
-                            .map(Delivery::loaded_bytes)
-                            .sum::<u64>()
-                            >= CLIENT_BYTES
-                    })
+    /// What `connection` holds of the messages of `session`. From
+    /// `CLIENT_BYTES` on, what follows a message without its content is not
+    /// counted: it leaves after the read of that one. O(rows) then.
+    pub(super) fn held(&self, session: SessionId, connection: ConnectionGeneration) -> u64 {
+        let Some(sd) = self.session(session) else {
+            return 0;
+        };
+        if sd.loaded < CLIENT_BYTES {
+            return sd.loaded;
+        }
+        let rows = || sd.all.iter().map(|index| &self.rows[index]);
+        let missing = rows()
+            .filter(|d| !d.retired && d.wants_content(connection))
+            .map(Delivery::cursor)
+            .min();
+        missing.map_or(sd.loaded, |missing| {
+            rows()
+                .filter(|d| d.cursor() < missing)
+                .map(Delivery::loaded_bytes)
+                .sum()
         })
     }
 

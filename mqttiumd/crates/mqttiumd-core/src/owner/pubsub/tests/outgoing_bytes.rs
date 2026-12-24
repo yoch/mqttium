@@ -448,10 +448,12 @@ fn a_page_holds_its_room_after_its_connection() {
 
 /// A page that is empty because its first message weighs more than it was to
 /// carry is asked for again from the same place, for the weight of that
-/// message, once: the next read is for an ordinary page.
+/// message if half of the room is not free for more, once: the next read is for
+/// an ordinary page.
 #[test]
 fn a_message_longer_than_a_page_is_read_alone() {
     let mut owner = world();
+    owner.pubsub.outgoing_limit = 6 * PAGE_BYTES;
     owner.mark_session_dirty(TARGET, true);
     let ask = |owner: &mut Owner| {
         owner.pubsub.rebuild_indices();
@@ -776,20 +778,28 @@ fn unwritten(owner: &mut Owner, store: &[WorkItem]) -> Vec<(EffectId, Connection
             let (effect, asked) = effects.remove(0);
             effects.extend(match asked {
                 Effect::Persist { command } => known(owner, effect, &command),
-                Effect::LoadWork { after, bytes, .. } => {
+                Effect::LoadWork {
+                    after,
+                    bytes,
+                    limit,
+                    ..
+                } => {
                     let mut room = bytes;
                     let rest: Vec<_> = (store.iter())
                         .filter(|item| after.is_none_or(|after| item.cursor() > after))
                         .cloned()
                         .collect();
                     let fit = (rest.iter())
+                        .take(limit as usize)
                         .take_while(|item| {
                             let left = room.checked_sub(carried(item));
                             room = left.unwrap_or(0);
                             left.is_some()
                         })
                         .count();
-                    let next = (fit < rest.len()).then(|| rest[fit - 1].cursor());
+                    let next = (0 < fit && fit < rest.len()).then(|| rest[fit - 1].cursor());
+                    let short = fit < rest.len().min(limit as usize);
+                    let left_out = if short { carried(&rest[fit]) } else { 0 };
                     apply(
                         owner,
                         Input::WorkPage {
@@ -797,7 +807,7 @@ fn unwritten(owner: &mut Owner, store: &[WorkItem]) -> Vec<(EffectId, Connection
                             session: TARGET,
                             items: BoundedVec::from_slice(&rest[..fit], fit).unwrap(),
                             next,
-                            left_out: 0,
+                            left_out,
                             frontier: None,
                             read_rev: Revision::new(99),
                         },
@@ -818,17 +828,103 @@ fn unwritten(owner: &mut Owner, store: &[WorkItem]) -> Vec<(EffectId, Connection
     panic!("the session never went idle");
 }
 
-/// Nothing is read for a client that holds 64 KiB, and no message is claimed
-/// for it with its content: it goes on once it wrote enough of them.
-#[test]
-fn a_client_that_holds_enough_is_read_for_once_it_wrote() {
-    let store: Vec<_> = (0..8)
+/// `count` messages of `kib` KiB for TARGET, as the store holds them.
+fn stored(count: u32, kib: usize) -> Vec<WorkItem> {
+    (0..count)
         .map(|index| WorkItem {
-            payload: payload(30),
+            payload: payload(kib),
             ..recovered(index, Qos::AtLeastOnce, None, b"").1
         })
-        .collect();
+        .collect()
+}
+
+/// A connection writes in a turn of the runtime what it holds, no more: up to
+/// 1 MiB of long messages, read by whole pages, where half of the room is free.
+#[test]
+fn a_client_that_reads_gets_long_stored_messages_in_few_turns() {
+    let store = stored(48, 60);
+    let mut owner = world_with_exchanges(64);
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 256;
+    owner.mark_session_dirty(TARGET, true);
+    let mut turns = Vec::new();
+    loop {
+        let frames = unwritten(&mut owner, &store);
+        if frames.is_empty() {
+            break;
+        }
+        turns.push(frames.len());
+        for (effect, connection) in frames {
+            whole(&mut owner, effect, connection);
+        }
+    }
+    assert_eq!(turns, [18, 18, 12]);
+}
+
+/// What a client holds past 64 KiB stays within half of the room, beside which
+/// a message of any length has some: it makes nobody wait.
+#[test]
+fn what_a_client_holds_past_its_first_limit_leaves_half_of_the_room() {
+    let store = stored(48, 40);
+    let mut owner = world_with_exchanges(64);
+    let limit = 16 * weight(40);
+    owner.pubsub.outgoing_limit = limit;
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 256;
+    owner.mark_session_dirty(TARGET, true);
+    assert_eq!(unwritten(&mut owner, &store).len(), 8);
+    let taken = owner.pubsub.taken_bytes();
+    assert!(taken <= limit / 2, "{taken} of {limit}");
+    assert!(owner.pubsub.has_room(taken, limit));
+}
+
+/// The limit of a client moves with what the others hold. One that was held by
+/// it is read for after its next write, even if the others made it room
+/// between two of its own.
+#[test]
+fn a_client_is_read_for_when_another_one_has_moved_its_limit() {
+    let store = stored(16, 40);
+    let mut owner = world_with_exchanges(64);
+    owner.pubsub.outgoing_limit = 12 * weight(40);
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 256;
+    other_resumes(&mut owner);
+    owner.mark_session_dirty(TARGET, true);
+    let frames = unwritten(&mut owner, &store);
+    assert_eq!(frames.len(), 6);
+    let (effect, other, _) = given(&mut owner, OTHER, 60, 40).unwrap();
+    for (effect, connection) in &frames[..2] {
+        whole(&mut owner, *effect, *connection);
+    }
+    assert!(!owner.has_ready_work(TARGET), "the other one has its room");
+    whole(&mut owner, effect, other);
+    assert_ne!(owner.last_inline_ready_target(), Some(TARGET));
+    whole(&mut owner, frames[2].0, frames[2].1);
+    assert_eq!(owner.last_inline_ready_target(), Some(TARGET));
+}
+
+/// While others wait for room, or for their turn to read, a client has no more
+/// than its first limit: it does not wait among them for the rest.
+#[test]
+fn a_client_does_not_wait_with_the_others_past_its_first_limit() {
+    for (count, reads) in [(1, true), (2, false)] {
+        let mut owner = world();
+        for index in 0..count {
+            given(&mut owner, TARGET, index, 40).unwrap();
+        }
+        owner.mark_session_dirty(TARGET, true);
+        owner.pubsub.rebuild_indices();
+        assert!(owner.has_ready_work(TARGET), "half of the room is free");
+        owner.set_page_reads_wait(true);
+        assert_eq!(owner.has_ready_work(TARGET), reads, "{count} messages");
+    }
+}
+
+/// Past half of the room, nothing is read for a client that holds 64 KiB, and
+/// no message is claimed for it with its content: it goes on once it wrote
+/// enough of them.
+#[test]
+fn a_client_that_holds_enough_is_read_for_once_it_wrote() {
+    let store = stored(8, 30);
     let mut owner = world();
+    owner.pubsub.outgoing_limit = 8 * weight(30);
     owner.enable_inline_claims();
     owner.mark_session_dirty(TARGET, true);
     // Two pages of two messages: the first leaves it below its share.
@@ -845,6 +941,7 @@ fn a_client_that_holds_enough_is_read_for_once_it_wrote() {
 #[test]
 fn a_client_that_holds_enough_is_given_no_claimed_content() {
     let mut owner = world();
+    owner.pubsub.outgoing_limit = 4 * weight(40);
     owner.enable_inline_claims();
     owner.mark_session_dirty(TARGET, true);
     let read = run(&mut owner, Vec::new()).1.unwrap().0;
@@ -856,7 +953,8 @@ fn a_client_that_holds_enough_is_given_no_claimed_content() {
             qos: Qos::AtLeastOnce,
             rap: false,
         };
-        owner.plan_inline_claim_target(target).is_some()
+        let taken = owner.pubsub.taken_bytes();
+        (owner.plan_inline_claim_target(target, taken, weight(1))).is_some()
     };
     let first = given(&mut owner, TARGET, 0, 40).unwrap();
     assert!(claimed(&owner));
@@ -875,6 +973,7 @@ fn a_client_that_holds_enough_is_given_no_claimed_content() {
 #[test]
 fn what_waits_for_the_window_counts_for_a_client() {
     let mut owner = world();
+    owner.pubsub.outgoing_limit = 4 * weight(40);
     owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
     for index in [0, 1] {
         assert!(given(&mut owner, TARGET, index, 1).is_some());

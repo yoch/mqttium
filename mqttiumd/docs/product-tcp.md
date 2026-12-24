@@ -235,8 +235,10 @@ that does not read costs the others nothing. The journal's `qos0_dropped`
 record gives the number of deliveries lost at a time (`receivers`), with the
 reason `output_saturated`. If what is being written fills the share by itself,
 the message reaches the receivers it has room for and is lost for the others,
-with the reason `capacity_exceeded`. One at QoS 1 or 2 waits in the store, and
-is read for a client once less than 64 KiB is being written to it.
+with the reason `capacity_exceeded`. One at QoS 1 or 2 waits in the store. It is
+read for a client that has less than 1 MiB to be written, as long as the
+messages loaded for all of them fill less than half of the share; past that
+half, for one that has less than 64 KiB.
 
 What is being written at QoS 0 does not give way to another message, so each
 client has a limit for it: 256 KiB, and the message that passes it. One that

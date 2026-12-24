@@ -3,7 +3,8 @@ pub(super) use super::connections::Connection;
 use super::connections::{Connections, Read};
 pub(super) use super::deliveries::Delivery;
 use super::deliveries::{
-    CLIENT_BYTES, Deliveries, Holder, Phase, REPORT_BYTES, Room, Sent, SessionDeliveries,
+    CLIENT_BYTES, CLIENT_MOST, Deliveries, Holder, Phase, REPORT_BYTES, Room, Sent,
+    SessionDeliveries,
 };
 use super::*;
 use crate::contract::command::{
@@ -1278,6 +1279,50 @@ impl State {
         has_room(self.outgoing_limit, taken, bytes)
     }
 
+    /// Whether a connection that holds `held` bytes of stored messages may have
+    /// `bytes` more loaded beside `taken`: up to `CLIENT_BYTES`, or to
+    /// `CLIENT_MOST` as long as the whole stays within half of the part. Beside
+    /// that half any message has room (`has_room`), so what is loaded past the
+    /// first limit never makes anybody wait, whoever holds it.
+    ///
+    /// The limit at QoS 0 (`QOS0_BYTES`) is another rule on purpose. What is
+    /// given there cannot be dropped any more, and nobody is closed before
+    /// messages are lost: a client that takes nothing must stay at the first
+    /// limit, so its limit grows only with what it takes.
+    pub(super) fn takes_more(&self, held: u64, taken: u64, bytes: u64) -> bool {
+        held < CLIENT_BYTES
+            || held < CLIENT_MOST && taken.saturating_add(bytes) <= self.outgoing_limit / 2
+    }
+
+    /// Whether nothing more is read for `generation` until it has written some
+    /// of what it holds. `wait`: sessions wait for room, or for their turn to
+    /// read; it has no more than the first limit then.
+    fn holds_enough(
+        &self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+        wait: bool,
+    ) -> bool {
+        let held = self.deliveries.held(session, generation);
+        let least = self.connections.page_bytes(generation);
+        held >= CLIENT_BYTES && (wait || !self.takes_more(held, self.taken_bytes(), least))
+    }
+
+    /// The room that the next read of `generation` takes: a page as long as it
+    /// may hold, no less than `Connections::page_bytes`.
+    fn read_bytes(&self, session: SessionId, generation: ConnectionGeneration, wait: bool) -> u64 {
+        let least = self.connections.page_bytes(generation);
+        if wait {
+            return least;
+        }
+        let held = self.deliveries.held(session, generation);
+        let free = (self.outgoing_limit / 2).saturating_sub(self.taken_bytes());
+        (self.connections.whole_page_bytes(generation))
+            .min(CLIENT_MOST.saturating_sub(held))
+            .min(free)
+            .max(least)
+    }
+
     pub(super) fn work_bound(&self, input: &Input) -> u64 {
         if let Input::MessagesExpired { deliveries } = input {
             let count = capacity_of(deliveries.len());
@@ -1680,11 +1725,11 @@ impl Owner {
                 }
             }
         }
-        (room && !self.read_held(session, generation) && needs_scan).then_some(generation)
+        (room && needs_scan && !self.read_held(session, generation)).then_some(generation)
     }
 
     /// Whether no read of `session`'s work may start now: one is in flight,
-    /// its connection has enough to write (`Deliveries::holds_enough`),
+    /// its connection has enough to write (`State::holds_enough`),
     /// its lease is published (`Owner::shard_lease_published`) and no message
     /// of it lost its content, or the delivery shard that owns the session
     /// fences it (`Owner::shard_fence_scans`). A held session waits as during
@@ -1693,7 +1738,7 @@ impl Owner {
         let connections = &self.pubsub.connections;
         connections.is_loading(generation)
             || connections.is_leased(generation) && !connections.needs_read(generation)
-            || (self.pubsub.deliveries).holds_enough(session, generation)
+            || (self.pubsub).holds_enough(session, generation, self.page_reads_wait)
             || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
@@ -3491,7 +3536,7 @@ impl Owner {
         let generation = connections.as_slice()[connection].generation;
         let rows = u32::try_from(self.pubsub.free_rows())
             .map_or(WORK_PAGE_LIMIT, |free| free.min(WORK_PAGE_LIMIT));
-        let bytes = connections.page_bytes(generation);
+        let bytes = (self.pubsub).read_bytes(session, generation, self.page_reads_wait);
         if rows == 0 || !self.pubsub.has_room(self.pubsub.taken_bytes(), bytes) {
             draft.page_refused = true;
             return Err(Stop::Need(CapacityNeed {
@@ -5146,16 +5191,17 @@ impl Owner {
         }
     }
 
-    /// `written` drops contents of `session`, which may be read for again.
+    /// `written` drops contents of `session`, which may be read for again. The
+    /// limit that held it may have moved since with what the others hold: it is
+    /// looked at each time that the session held as much as the least of them.
     fn gives_back(&mut self, session: SessionId, written: impl FnOnce(&mut Deliveries)) {
-        let enough = |owner: &Self| {
-            owner.connection_of(session).is_some_and(|connection| {
-                (owner.pubsub.deliveries).holds_enough(session, connection)
-            })
-        };
-        let held = enough(self);
+        let held = self.pubsub.deliveries.session_bytes(session) >= CLIENT_BYTES;
         written(&mut self.pubsub.deliveries);
-        if held && !enough(self) {
+        if held
+            && let Some(connection) = self.connection_of(session)
+            && self.pubsub.connections.needs_read(connection)
+            && !self.read_held(session, connection)
+        {
             self.push_ready_target_once(session);
         }
     }
@@ -5407,12 +5453,16 @@ impl Owner {
         {
             return None;
         }
-        self.plan_inline_claim_target(selected)
+        self.plan_inline_claim_target(selected, self.pubsub.taken_bytes(), bytes)
     }
 
+    /// `plan_inline_claim` for one of several targets: the message counts
+    /// `bytes`, and `taken` are taken already.
     pub(super) fn plan_inline_claim_target(
         &self,
         selected: routing::Selected,
+        taken: u64,
+        bytes: u64,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         if selected.qos == Qos::AtMostOnce || !self.session_claimable(selected.session) {
             return None;
@@ -5432,7 +5482,11 @@ impl Owner {
             || self.pubsub.connections.has_after(generation)
             || settings.rescan_needed
             || session_deliveries >= preclaim_cap
-            || (self.pubsub.deliveries).session_bytes(selected.session) >= CLIENT_BYTES
+            || !(self.pubsub).takes_more(
+                self.pubsub.deliveries.session_bytes(selected.session),
+                taken,
+                bytes,
+            )
         {
             return None;
         }
