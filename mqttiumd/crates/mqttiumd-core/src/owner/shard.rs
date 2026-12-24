@@ -496,6 +496,7 @@ impl Owner {
                         opened_by: None,
                         detached: None,
                         will_managed: false,
+                        will_armed: false,
                         acks: Default::default(),
                     },
                 )?;
@@ -520,6 +521,7 @@ impl Owner {
                 opened_by: None,
                 detached: None,
                 will_managed: false,
+                will_armed: false,
                 acks: Default::default(),
             })?;
         }

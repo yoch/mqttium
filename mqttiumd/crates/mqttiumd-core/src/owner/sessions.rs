@@ -2145,23 +2145,37 @@ impl Owner {
                     .position(|f| f.in_flight.operation == operation)
                     .ok_or(CoreFault::StalePlan)?;
                 let flight = self.lifecycle.remove(pos);
-                // An end that publishes the Will, a close, or the session an
-                // open retires may leave a Will Pending: the inventory owes
-                // a read.
-                let due = matches!(
-                    flight.command.action,
-                    SessionAction::EndWill { publish: true, .. }
-                );
-                self.wills.due |= due;
-                self.wills.rescan |= due
-                    || matches!(
-                        change,
-                        SessionChange::Closed { .. }
-                            | SessionChange::Opened {
-                                retired: Some(_),
-                                ..
-                            }
-                    );
+                // The end of a session that has a Will leaves it Pending,
+                // unless it cancels it: the inventory owes a read. No other
+                // end asks for one: with clients that come and go, each read
+                // would stand between the commands the writer commits
+                // together.
+                let ended = match (&flight.command.action, &change) {
+                    (SessionAction::EndWill { publish: false, .. }, _) => None,
+                    (SessionAction::EndWill { guard, .. }, _) => Some(guard.session),
+                    (_, SessionChange::Closed { session, .. }) => Some(*session),
+                    (_, SessionChange::Opened { retired, .. }) => *retired,
+                    (_, SessionChange::Detached { .. }) => None,
+                };
+                let left = ended
+                    .and_then(|session| self.session_by_id.get(&session))
+                    .and_then(|&index| self.sessions.as_slice().get(index))
+                    .is_some_and(|session| session.will_armed);
+                self.wills.due |= left;
+                self.wills.rescan |= left;
+                // A session that goes returns its routes and its stored
+                // deliveries: a Will put off for want of them may go now.
+                if matches!(
+                    change,
+                    SessionChange::Closed { .. }
+                        | SessionChange::Opened {
+                            retired: Some(_),
+                            ..
+                        }
+                ) {
+                    self.will_routes_removed();
+                    self.will_stored_released();
+                }
                 match change {
                     SessionChange::Opened {
                         session,
@@ -2201,6 +2215,10 @@ impl Owner {
                                 flight.command.action,
                                 SessionAction::OpenWillAt { .. }
                             ),
+                            will_armed: matches!(
+                                flight.command.action,
+                                SessionAction::OpenWillAt { will: Some(_), .. }
+                            ),
                             acks: Default::default(),
                         };
                         let bound = value.connection.is_some();
@@ -2229,6 +2247,7 @@ impl Owner {
                         let held = &mut self.sessions.as_mut_slice()[index];
                         held.expiry = expiry;
                         held.detached = Some(alloc::boxed::Box::new(detached));
+                        held.will_armed = false;
                     }
                     SessionChange::Closed {
                         session,

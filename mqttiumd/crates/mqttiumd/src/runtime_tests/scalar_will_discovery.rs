@@ -12,30 +12,22 @@ fn queued(runtime: &Runtime<'_>) -> bool {
         .any(|input| matches!(input, Input::DiscoverWills))
 }
 
-/// A session that ends without a Will leaves a read of the Will inventory
-/// owed, for a Will put off that may go now; the last read was 40 ms ago,
-/// so the wait ends 100 ms after it, not at the tick, and the read is queued
-/// at that instant, not a nanosecond before. Once read, nothing is owed and
-/// the coordinator rests.
+/// A Will is put off, sent to too many. A subscriber that ends its session,
+/// without a Will, leaves a read of the Will inventory owed, for that Will
+/// may go now; the last read was 40 ms ago, so the wait ends 100 ms after it,
+/// not at the tick, and the read is queued at that instant, not a nanosecond
+/// before. Once read, nothing is owed and the coordinator rests.
 #[test]
 fn an_owed_will_discovery_ends_the_wait_at_its_throttle() {
+    ADMISSION_TARGETS.with(|targets| targets.set(Some(will_fanout_reconnect::LIMIT)));
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
+        let subscribers = will_fanout_reconnect::deferred_will(runtime);
         let clock = crate::mono::Frozen::at(Instant::now());
-        let (generation, mut client) = peer(runtime);
-        let connect = codec::Connect {
-            keep_alive: 0,
-            expiry: SessionExpiry::OnDisconnect,
-            ..connect_packet(b"discovery-owed")
-        };
-        runtime.connect(generation, connect).unwrap();
-        until(runtime, |r| r.session_requests.is_empty());
-        assert_eq!(read_frame(&mut client).0, 0x20);
-        rest(runtime, &clock);
-        assert!(!runtime.owner.will_discovery_owed());
         runtime.last_will_scan = clock.now() - Duration::from_millis(40);
-        runtime.close(generation, "test_close").unwrap();
+        let expiry_0 = vec![0, 5, 0x11, 0, 0, 0, 0];
+        runtime.packet(subscribers[0].0, 0xe0, expiry_0).unwrap();
         owe_will_discovery(runtime, &clock);
         assert!(!queued(runtime), "queued before its throttle");
         let now = clock.now();
@@ -59,6 +51,7 @@ fn an_owed_will_discovery_ends_the_wait_at_its_throttle() {
         rest(runtime, &clock);
         assert!(!runtime.owner.will_discovery_owed());
     });
+    ADMISSION_TARGETS.with(|targets| targets.set(None));
 }
 
 /// The writer's business lane, replaced by one the test reads between
@@ -131,6 +124,72 @@ fn with_a_will(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGenera
     until(runtime, |r| r.session_requests.is_empty());
     assert_eq!(read_frame(&mut client).0, 0x20);
     (generation, client)
+}
+
+/// Clients without a Will leave one after the other, by a DISCONNECT or a
+/// loss, their sessions kept or not: none of their ends asks for a read of
+/// the Will inventory. The end of a client with a Will does.
+#[test]
+fn clients_that_leave_without_a_will_ask_for_no_read() {
+    with_runtime(1024, |runtime, _| {
+        let leaving: Vec<_> = (0..20)
+            .map(|n| {
+                let (generation, mut client) = peer(runtime);
+                let connect = codec::Connect {
+                    keep_alive: 0,
+                    expiry: if n % 4 < 2 {
+                        SessionExpiry::OnDisconnect
+                    } else {
+                        SessionExpiry::After(600)
+                    },
+                    ..connect_packet(format!("no-will-{n}").as_bytes())
+                };
+                runtime.connect(generation, connect).unwrap();
+                until(runtime, |r| r.session_requests.is_empty());
+                assert_eq!(read_frame(&mut client).0, 0x20);
+                (generation, client)
+            })
+            .collect();
+        let (last, _client) = with_a_will(runtime, b"with-a-will");
+        // The read owed since the start.
+        until(runtime, |r| {
+            !r.owner.will_discovery_owed() && !r.owner.will_status().reading
+        });
+        let mut reads = WillReads::on(runtime);
+        let ended = |runtime: &mut Runtime<'_>, reads: &mut WillReads| {
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                runtime.turn_at(crate::mono::now()).unwrap();
+                reads.forward(false);
+                let status = runtime.owner.will_status();
+                if runtime.closing_facts() == 0
+                    && runtime.lifecycle_inflight.is_empty()
+                    && runtime.owner.lifecycle_count() == 0
+                    && !runtime.owner.will_discovery_owed()
+                    && !status.reading
+                    && !status.admission_pending
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        for (n, (generation, _)) in leaving.iter().enumerate() {
+            if n % 2 == 0 {
+                runtime.packet(*generation, 0xe0, vec![0, 0]).unwrap();
+            } else {
+                runtime.close(*generation, "test_lost").unwrap();
+            }
+            ended(runtime, &mut reads);
+        }
+        assert!(runtime.peers.len() <= 1, "a client is still there");
+        assert_eq!(reads.sent, 0, "reads of the Wills for clients without one");
+        runtime.close(last, "test_lost").unwrap();
+        ended(runtime, &mut reads);
+        assert_ne!(reads.sent, 0, "the Will that is left is never read");
+        reads.release(runtime);
+    });
 }
 
 /// While a read of the Will inventory is in flight, the owner would

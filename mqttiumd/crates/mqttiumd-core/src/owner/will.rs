@@ -72,9 +72,9 @@ pub(super) struct State {
     flight: Option<Flight>,
     deferred: Option<(OperationId, WillDeferredReason)>,
     /// A read of the inventory from its start is owed: set when a Will
-    /// may have become Pending (the start, a session end, a retry
-    /// deadline), cleared when such a read begins. With no cursor either,
-    /// nothing is read: an idle owner reads no inventory.
+    /// may have become Pending (the start, the end of a session with one,
+    /// a retry deadline), cleared when such a read begins. With no cursor
+    /// either, nothing is read: an idle owner reads no inventory.
     pub(super) rescan: bool,
     /// A Will became Pending since the last read from the inventory's
     /// start, or one refused for its receipt may find one: the read owed
@@ -334,11 +334,12 @@ impl Owner {
         }
         self.selection_work().saturating_add(PAGE_WORK)
     }
-    /// A subscription change removed or replaced a route: a Will deferred
-    /// for its fan-out may fit now, so the inventory owes a read from its
-    /// start (record 0037: a capacity refusal is retried after route
-    /// changes), not only at the retry deadline. A reconnect of its
-    /// ClientID waits behind it, within the CONNECT deadline.
+    /// A subscription change removed or replaced a route, or a session went
+    /// with its own: a Will deferred for its fan-out may fit now, so the
+    /// inventory owes a read from its start (record 0037: a capacity refusal
+    /// is retried after route changes), not only at the retry deadline. A
+    /// reconnect of its ClientID waits behind it, within the CONNECT
+    /// deadline.
     pub(super) fn will_routes_removed(&mut self) {
         if self.wills.fanout {
             self.wills.rescan = true;
@@ -355,10 +356,11 @@ impl Owner {
             self.wills.due |= self.receipts.will_available();
         }
     }
-    /// A stored delivery ended, or a retained value was cleared or
-    /// replaced: a Will refused for message references or payload bytes
-    /// may fit now, and owes a read from the inventory's start (record
-    /// 0071). With no such Will, nothing: a delivery reads no inventory.
+    /// A stored delivery ended, a session went with its own, or a retained
+    /// value was cleared or replaced: a Will refused for message references
+    /// or payload bytes may fit now, and owes a read from the inventory's
+    /// start (record 0071). With no such Will, nothing: a delivery reads no
+    /// inventory.
     pub(super) fn will_stored_released(&mut self) {
         if self.wills.stored {
             self.wills.rescan = true;
@@ -896,6 +898,8 @@ mod behind_retained;
 mod beside_publications;
 #[cfg(test)]
 mod capacity_wake;
+#[cfg(test)]
+mod ends;
 #[cfg(test)]
 mod passes;
 #[cfg(test)]

@@ -348,6 +348,8 @@ struct Session {
     detached: Option<alloc::boxed::Box<crate::contract::session::SessionDetachment>>,
     /// Product closure authority carries an explicit Will disposition.
     will_managed: bool,
+    /// It was opened with a Will, and has not ended since.
+    will_armed: bool,
     /// The exchanges of this session whose PUBACK awaits its write on
     /// `connection`, the connection bound to it, in slot order: those its
     /// close ends besides the ones `Owner::slots_by_closing` lists under
@@ -3739,6 +3741,7 @@ impl Owner {
                 opened_by: None,
                 detached: None,
                 will_managed: false,
+                will_armed: false,
                 acks: SmallIndexSet::default(),
             }),
         })
@@ -6414,6 +6417,7 @@ impl Owner {
                     opened_by: *opened_by,
                     detached: detached.map(alloc::boxed::Box::new),
                     will_managed: false,
+                    will_armed: false,
                     acks: SmallIndexSet::default(),
                 };
                 self.push_session(session)?;

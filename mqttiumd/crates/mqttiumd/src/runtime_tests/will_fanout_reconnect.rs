@@ -48,7 +48,11 @@ fn frame_within(
 /// A connected session of `name` subscribed to `TOPIC` at QoS 1.
 fn subscriber(runtime: &mut Runtime<'_>, name: &[u8]) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut client) = peer(runtime);
-    runtime.connect(generation, connect_packet(name)).unwrap();
+    let connect = codec::Connect {
+        keep_alive: 0,
+        ..connect_packet(name)
+    };
+    runtime.connect(generation, connect).unwrap();
     until(runtime, |r| r.session_requests.is_empty());
     assert_eq!(read_frame(&mut client).0, 0x20);
     let mut subscribe = vec![0, 1, 0, 0, TOPIC.len() as u8];
