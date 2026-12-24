@@ -595,10 +595,15 @@ fn the_index_holds_each_deadline_at_its_instant() {
                 ),
             ]
         );
-        runtime.turn_at(clock.now()).unwrap();
-        let until = runtime.after_pass(true, true, clock.now()).wait_until();
+        // The store may answer the CONNECT during a pass, and another follows.
+        let until = loop {
+            runtime.turn_at(clock.now()).unwrap();
+            if let Some(until) = runtime.after_pass(true, true, clock.now()).wait_until() {
+                break until;
+            }
+        };
         assert!(
-            matches!(until, Some(Some(until)) if until <= clock.now() + Duration::from_millis(1500) + ns),
+            until.is_some_and(|until| until <= clock.now() + Duration::from_millis(1500) + ns),
             "{until:?}"
         );
     });
