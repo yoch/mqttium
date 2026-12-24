@@ -2123,7 +2123,7 @@ fn two_messages_given(world: &mut World) {
     world.applied(product_settings(CONN, 8));
     assert!(world.drain().is_empty());
     let mut reported = Vec::new();
-    for (index, length) in [(0, 6 << 10), (1, 12 << 10)] {
+    for (index, length) in [(0, 12 << 10), (1, 24 << 10)] {
         let publication = PublicationId::new(
             StoreIncarnation::new(INCARNATION),
             RunEpoch::new(EPOCH),
