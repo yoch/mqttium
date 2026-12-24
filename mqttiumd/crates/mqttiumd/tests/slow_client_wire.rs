@@ -476,6 +476,36 @@ fn nine_behind_a_long_one(run: (&str, &str), ends: bool) {
     }
 }
 
+/// The former connection of a device takes nothing any longer, as when its
+/// link is cut. In MQTT 5 it is owed a DISCONNECT, and two seconds for it. The
+/// device that comes back has its CONNACK at once: they have passed.
+#[test]
+fn a_device_that_comes_back_does_not_wait_for_its_blocked_connection() {
+    for run in QOS0_RUNS {
+        let broker = Broker::start(run);
+        // With this buffer and the segments of loopback, the system takes a
+        // last few bytes once it has said that it takes no more.
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        socket.set_recv_buffer_size(4 << 10).unwrap();
+        socket.connect(&broker.addr.into()).unwrap();
+        let mut former = Client::opened_as(5, socket.into(), "device");
+        let filter = [b"\0\x01\0".to_vec(), text("long"), vec![0]].concat();
+        former.send(0x82, &filter);
+        former.expect(0x90);
+        let mut source = Client::connect(&broker, "source");
+        for _ in 0..4 {
+            source.publish_qos0("long", &vec![b's'; LONG]);
+        }
+        former.0.read_exact(&mut [0]).unwrap();
+        // The attempt a second after the output stopped, then the two.
+        std::thread::sleep(Duration::from_millis(3_500));
+        let asked = Instant::now();
+        Client::connect(&broker, "device");
+        let waited = asked.elapsed();
+        assert!(waited < Duration::from_secs(1), "{run:?}: {waited:?}");
+    }
+}
+
 /// Clients publish at QoS 1 and read nothing: each has the answers of eight
 /// messages of 1 MiB behind a long one. Those messages are in the store, and
 /// are together the most that the messages being accepted ever take. The

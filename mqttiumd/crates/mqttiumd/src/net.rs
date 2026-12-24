@@ -79,6 +79,9 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// at 1 Mbit/s may leave it a second without one. The unit tests wait for it
 /// on real sockets: shorter there.
 const SHORT_WRITE_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 250 } else { 2_000 });
+/// The wait before the output that the socket stopped is attempted once more
+/// (`ConnCore::next_attempt`).
+const SOON: Duration = Duration::from_secs(1);
 
 /// How long a transport waits for its peer, and the count it shares with
 /// the others.
@@ -98,6 +101,16 @@ impl TransportLimits {
         write: WRITE_TIMEOUT,
         arriving: None,
     };
+
+    /// Those of a test: the time of a write, and room for every packet.
+    #[cfg(test)]
+    fn writing(write: Duration) -> Self {
+        Self {
+            write,
+            arriving: Some(Arc::new(Arriving::new(u64::MAX))),
+            ..Self::DEFAULT
+        }
+    }
 }
 
 /// When a packet in progress first waited, and when a byte of it last
@@ -1761,6 +1774,18 @@ impl ConnCore {
             general
         };
         advanced + idle
+    }
+
+    /// When a write is attempted again if the socket does not say before that
+    /// it takes more: its peer last took a byte at `advanced`, as far as is
+    /// known, and its last attempt is of `tried`. The system can have room
+    /// for a few bytes more without a word. One attempt soon after the output
+    /// stops takes that room, so that a peer that reads nothing any longer
+    /// does not have its time (`write_limit`) from the end of it.
+    fn next_attempt(&self, advanced: Instant, tried: Instant) -> Instant {
+        let limit = self.write_limit(advanced);
+        let soon = advanced + SOON;
+        if tried < soon { soon.min(limit) } else { limit }
     }
 
     /// The monotonic reading the time of a write is counted on
@@ -4237,11 +4262,7 @@ fn open_on(
     ready: Option<(Arc<ReadyQueue>, u64)>,
     is_tls: bool,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
-    let limits = TransportLimits {
-        write: TEST_WRITE_TIMEOUT,
-        arriving: Some(Arc::new(Arriving::new(u64::MAX))),
-        ..TransportLimits::DEFAULT
-    };
+    let limits = TransportLimits::writing(TEST_WRITE_TIMEOUT);
     open_with(pool, stream, wake, ready, is_tls, &limits)
 }
 
@@ -6113,17 +6134,21 @@ struct Active {
     offset: usize,
     /// When the peer last took a byte of it; its beginning, before the first.
     advanced: Instant,
+    /// Its last attempt; its beginning, before the first.
+    tried: Instant,
     /// Every byte left in time; only the receipts remain.
     written: bool,
 }
 
 impl Active {
     fn new(frame: Write) -> Self {
+        let now = Instant::now();
         Self {
             frame,
             batch: Vec::new(),
             offset: 0,
-            advanced: Instant::now(),
+            advanced: now,
+            tried: now,
             written: false,
         }
     }
@@ -6241,6 +6266,7 @@ fn write_attempt(
             Err(_) => return Err(WriteFailure::Failed("write_io")),
         };
         let now = now();
+        active.tried = now;
         if attempt == Attempt::Advanced {
             active.advanced = now;
         }
@@ -6380,15 +6406,15 @@ impl Task {
         false
     }
 
-    /// The earliest instant at which a turn fires a timer of the task: the
-    /// limit of an unfinished frame and, while none of its bytes has left,
-    /// its message expiry (`write_attempt`), the wait of refused
-    /// receipts (`ConnCore::flush_reports`) and, while the input turn
-    /// reaches the parser, the partial packet's (`Parser::packet`).
+    /// The earliest instant at which a turn fires a timer of the task: the next
+    /// attempt of an unfinished frame, at its limit at the latest, and, while
+    /// none of its bytes has left, its message expiry (`write_attempt`), the
+    /// wait of refused receipts (`ConnCore::flush_reports`) and, while the
+    /// input turn reaches the parser, the partial packet's (`Parser::packet`).
     fn deadline(&self, input_open: bool) -> Option<Instant> {
         let unfinished = self.active.as_ref().filter(|active| !active.written);
         let write = unfinished.map(|active| {
-            let limit = self.core.write_limit(active.advanced);
+            let limit = self.core.next_attempt(active.advanced, active.tried);
             let expiry = (active.offset == 0)
                 .then(|| active.frame.expiry.as_deref().copied())
                 .flatten()
@@ -9363,6 +9389,47 @@ mod tests {
             refused_at(&connection, &mut task, &mut scratch, limit),
             Err("write_timeout")
         );
+    }
+
+    /// The system can take a last few bytes of a client that reads nothing
+    /// any longer, and says nothing of it. The attempt made for them soon
+    /// after the output stopped starts the time again, not the one at the
+    /// limit. A connection closed after that does not wait.
+    #[test]
+    fn the_last_bytes_the_system_takes_start_the_time_again_soon_not_at_the_limit() {
+        for closed in [false, true] {
+            let (server, _peer) = socket_pair();
+            let limits = TransportLimits::writing(10 * SOON);
+            let pool = Reactors::shared().unwrap();
+            let (_, connection) =
+                open_with(pool, server, Wake::new(), None, false, &limits).unwrap();
+            let mut task = manual_task(&connection);
+            let mut scratch = ReactorScratch::new();
+            connection
+                .try_send_outgoing(tracked(1, &[0x30, 4, 0, 1, b't', 1]))
+                .unwrap();
+            let turn = refused_at(&connection, &mut task, &mut scratch, Instant::now()).unwrap();
+            let soon = task.active.as_ref().unwrap().advanced + SOON;
+            assert_eq!(turn.deadline, Some(soon));
+            connection.script_writes(&[ScriptedWrite::AtMost(1), ScriptedWrite::WouldBlock]);
+            connection.set_write_clock(&[soon]);
+            let turn = task.turn(&mut scratch).unwrap();
+            assert_eq!(turn.deadline, Some(soon + SOON));
+            let turn = refused_at(&connection, &mut task, &mut scratch, soon + SOON).unwrap();
+            let limit = soon + 10 * SOON;
+            assert_eq!(turn.deadline, Some(limit));
+            let ends = if closed {
+                connection.arm_flush();
+                soon + SOON
+            } else {
+                assert!(refused_at(&connection, &mut task, &mut scratch, limit - NS).is_ok());
+                limit
+            };
+            assert_eq!(
+                refused_at(&connection, &mut task, &mut scratch, ends),
+                Err("write_timeout")
+            );
+        }
     }
 
     /// Once the core began its closing flush, a write in progress has the

@@ -308,6 +308,8 @@ struct Encoded {
     sealed: usize,
     /// When the peer last took a byte of it; its beginning, before the first.
     advanced: Instant,
+    /// Its last attempt; its beginning, before the first.
+    tried: Instant,
 }
 
 impl Encoded {
@@ -379,6 +381,7 @@ fn spill(scratch: &mut ReactorScratch, offset: usize, advanced: Instant) -> Box<
         ciphertext: std::mem::take(&mut scratch.ciphertext),
         offset,
         advanced,
+        tried: advanced,
     })
 }
 
@@ -909,6 +912,7 @@ impl Task {
             offset: 0,
             sealed,
             advanced: time,
+            tried: time,
         })))
     }
 
@@ -957,6 +961,7 @@ impl Task {
     /// gets at most one attempt.
     fn unfinished(&self, encoded: &mut Encoded, advanced: bool) -> Result<(), &'static str> {
         let now = self.core.write_now();
+        encoded.tried = now;
         if advanced {
             encoded.advanced = now;
         }
@@ -1413,14 +1418,15 @@ impl Task {
     }
 
     /// The earliest instant at which an active turn fires a timer of the
-    /// task: the limit of the sealed frame and, while none of its
-    /// ciphertext has left, its message expiry (`output_turn`), the control
+    /// task: the next attempt of the sealed frame, at its limit at the
+    /// latest, and, while none of its ciphertext has left, its message expiry
+    /// (`output_turn`), the control
     /// output's (`active_turn`), the wait of refused receipts
     /// (`ConnCore::flush_reports`) and, while the input turn reaches the
     /// parser, the partial packet's (`Parser::packet`).
     fn deadline(&self, input_open: bool) -> Option<Instant> {
         let output = self.machine.output.as_ref().map(|encoded| {
-            let limit = self.core.write_limit(encoded.advanced);
+            let limit = self.core.next_attempt(encoded.advanced, encoded.tried);
             let expiry = (encoded.sealed == 0)
                 .then(|| encoded.frame.expiry.as_deref().copied())
                 .flatten()
@@ -2888,6 +2894,19 @@ pub(super) mod tests {
         rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
         ReactorScratch,
     ) {
+        direct_writing(pki, TEST_WRITE_TIMEOUT)
+    }
+
+    /// `direct`, `write` being the time of a write.
+    fn direct_writing(
+        pki: &Pki,
+        write: Duration,
+    ) -> (
+        Task,
+        Connection,
+        rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+        ReactorScratch,
+    ) {
         let security = Security::load(&TlsFiles {
             cert: pki.0.join("server.crt"),
             key: pki.0.join("server.key"),
@@ -2896,7 +2915,9 @@ pub(super) mod tests {
         })
         .unwrap();
         let (server, socket) = socket_pair();
-        let (core, connection) = open(server, Wake::new(), None, true).unwrap();
+        let limits = TransportLimits::writing(write);
+        let pool = Reactors::shared().unwrap();
+        let (core, connection) = open_with(pool, server, Wake::new(), None, true, &limits).unwrap();
         let mut task = Task {
             core,
             state: ServerConnection::new(security.tls).unwrap(),
@@ -3381,6 +3402,30 @@ pub(super) mod tests {
                 "{incoming:?}"
             );
         }
+    }
+
+    /// As on a plain connection: the last bytes the system takes are taken
+    /// soon after the output stopped, and do not start the time of a write
+    /// again at its limit.
+    #[test]
+    fn the_last_bytes_of_a_record_start_the_time_again_soon_not_at_the_limit() {
+        use super::ScriptedWrite::{AtMost, WouldBlock};
+        let pki = pki();
+        let (mut task, connection, _client, mut scratch) = direct_writing(&pki, 10 * SOON);
+        let mut at = |now: Instant, writes: &[super::ScriptedWrite]| {
+            connection.script_writes(writes);
+            connection.set_write_clock(&[now]);
+            task.turn(&mut scratch).map(|turn| turn.deadline)
+        };
+        connection.try_send_outgoing(pingresp()).unwrap();
+        let began = Instant::now();
+        let soon = began + SOON;
+        assert_eq!(at(began, &[WouldBlock]), Ok(Some(soon)));
+        let again = Ok(Some(soon + SOON));
+        assert_eq!(at(soon, &[AtMost(1), WouldBlock]), again);
+        let limit = soon + 10 * SOON;
+        assert_eq!(at(soon + SOON, &[WouldBlock]), Ok(Some(limit)));
+        assert_eq!(at(limit, &[WouldBlock]), Err("tls_write_timeout"));
     }
 
     /// A key update the client asks for while a long frame leaves is
