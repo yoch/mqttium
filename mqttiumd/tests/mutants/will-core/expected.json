@@ -30,6 +30,13 @@
       "patch": "no-local-lost.mutant",
       "test": "owner::will::tests::pending_will_admits_after_source_cleanup_without_a_fabricated_exchange",
       "reason": "no_local_must_compare_frozen_client_id_after_source_cleanup"
+    },
+    {
+      "name": "receipt-to-the-next-will",
+      "source": "mqttiumd/crates/mqttiumd-core/src/owner/will.rs",
+      "patch": "receipt-to-the-next-will.mutant",
+      "test": "owner::will::capacity_wake::a_will_put_off_for_a_receipt_goes_before_those_that_follow",
+      "reason": "another Will took the receipt"
     }
   ]
 }

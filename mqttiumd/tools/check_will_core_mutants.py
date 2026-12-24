@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile four kept Will controls in an isolated, exact-source worktree.
+"""Compile the kept Will controls in an isolated, exact-source worktree.
 
 Usage: python tools/check_will_core_mutants.py NEW_OUTPUT --target-dir PRIVATE_TARGET
 These are pure Owner transition tests. They are not proof that a client received

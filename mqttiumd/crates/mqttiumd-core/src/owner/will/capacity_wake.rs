@@ -287,9 +287,9 @@ fn collect(owner: &mut Owner) {
 }
 
 /// The receipt window registered and full, the first `consumed` receipts
-/// consumed: will 9 is deferred for it, and nothing owed until its retry
-/// deadline.
-fn deferred_for_receipts(owner: &mut Owner, consumed: usize) {
+/// consumed: will 9 is deferred for it, and nothing is read until its retry
+/// deadline, returned.
+fn deferred_for_receipts(owner: &mut Owner, consumed: usize) -> DeadlineToken {
     register(owner);
     // One Will published first leaves a consumed receipt in the window.
     let (effect, operation, facts) = admission(&read(owner, &[will(8)]));
@@ -306,12 +306,11 @@ fn deferred_for_receipts(owner: &mut Owner, consumed: usize) {
     // Another session ends with its Will: the inventory owes a read.
     owner.wills.rescan = true;
     let effects = read(owner, &[will(9)]);
-    assert!(armed(&effects).is_some(), "{effects:?}");
     assert_eq!(
         owner.will_status().deferred,
         Some((will(9).id, WillDeferredReason::ReceiptCapacity))
     );
-    settle(owner);
+    armed(&effects).expect("the Will put off has its retry deadline")
 }
 
 /// The facts the store commits for a delivery command.
@@ -617,7 +616,7 @@ fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_invento
 #[test]
 fn a_receipt_collection_reads_again_a_will_deferred_for_the_receipt_window() {
     let mut owner = world();
-    deferred_for_receipts(&mut owner, usize::MAX);
+    let _ = deferred_for_receipts(&mut owner, usize::MAX);
     collect(&mut owner);
     admitted_at_once(&mut owner, "a collection emptied the receipt window");
 }
@@ -640,7 +639,7 @@ fn claimed(owner: &mut Owner) -> bool {
 #[test]
 fn a_will_put_off_for_a_receipt_gets_the_next_one() {
     let mut owner = world();
-    deferred_for_receipts(&mut owner, 1);
+    let _ = deferred_for_receipts(&mut owner, 1);
     queued(&mut owner);
     collect(&mut owner);
     assert!(!claimed(&mut owner), "a delivery took the receipt");
@@ -651,11 +650,69 @@ fn a_will_put_off_for_a_receipt_gets_the_next_one() {
     admission(&read(&mut owner, &[will(9)]));
 }
 
+/// Two Wills find no receipt, and clients go on leaving: the first one takes
+/// the receipt that a collection returns, whenever it comes. Neither a newer
+/// Will takes it, nor one of a client that connected earlier.
+#[test]
+fn a_will_put_off_for_a_receipt_goes_before_those_that_follow() {
+    for late in [will(12), will(5)] {
+        let mut owner = world();
+        let _ = deferred_for_receipts(&mut owner, 1);
+        let mut pending = alloc::vec![will(9), will(10)];
+        // The pass goes on, if it does, before the receipt is back.
+        let read_on = asked(&mut owner);
+        pending.push(late);
+        pending.sort_by_key(|intent| intent.id);
+        owner.wills.rescan = true;
+        collect(&mut owner);
+        let read_on = read_on.or_else(|| asked(&mut owner));
+        let (effect, after) = read_on.expect("the Wills are read again");
+        let first = pending.iter().find(|intent| Some(intent.id) > after);
+        let first = first.expect("a Will after the place read from");
+        let page = Input::WillPage {
+            effect,
+            next: Some(first.id),
+            items: BoundedVec::from_slice(core::slice::from_ref(first), 1).expect("one"),
+        };
+        let (.., facts) = admission(&applied(&mut owner, page));
+        assert!(
+            matches!(facts, CommitFacts::WillPublished { will: gone, .. } if gone == will(9).id),
+            "another Will took the receipt: {facts:?}"
+        );
+    }
+}
+
+/// The read of the inventory the owner asks for, if any, and its place.
+fn asked(owner: &mut Owner) -> Option<(EffectId, Option<OperationId>)> {
+    let effects = applied(owner, Input::DiscoverWills);
+    effects.iter().find_map(|(effect, value)| match value {
+        Effect::LoadWills { after, .. } => Some((*effect, *after)),
+        _ => None,
+    })
+}
+
+/// While no receipt comes back, the Will that waits is read at its retry
+/// deadline only, and put off again.
+#[test]
+fn a_will_that_waits_for_a_receipt_is_read_at_its_deadline_only() {
+    let mut owner = world();
+    let token = deferred_for_receipts(&mut owner, 0);
+    owner.wills.rescan = true;
+    assert!(asked(&mut owner).is_none(), "a read for nothing");
+    let deadline = Input::Deadline {
+        token,
+        now: LogicalTime::new(10_000),
+    };
+    applied(&mut owner, deadline);
+    assert!(armed(&read(&mut owner, &[will(9)])).is_some());
+    assert!(asked(&mut owner).is_none(), "a read for nothing");
+}
+
 /// Once the inventory no longer holds the Will, that receipt is for all.
 #[test]
 fn a_receipt_is_kept_for_a_will_that_still_waits_only() {
     let mut owner = world();
-    deferred_for_receipts(&mut owner, 1);
+    let _ = deferred_for_receipts(&mut owner, 1);
     queued(&mut owner);
     collect(&mut owner);
     assert!(read(&mut owner, &[]).is_empty());

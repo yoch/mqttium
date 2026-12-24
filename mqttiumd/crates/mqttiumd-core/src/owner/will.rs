@@ -77,8 +77,8 @@ pub(super) struct State {
     /// nothing is read: an idle owner reads no inventory.
     pub(super) rescan: bool,
     /// A Will became Pending since the last read from the inventory's
-    /// start, or one that waits for a receipt finds one: the read owed is
-    /// not for nothing (`Owner::will_read_at_once`).
+    /// start, or one refused for its receipt may find one: the read owed
+    /// is not for nothing (`Owner::will_read_at_once`).
     pub(super) due: bool,
     /// The one deadline at which the deferred Wills are read again: after
     /// a fence (record 0071) or a decided refusal, one resolution delay
@@ -88,9 +88,12 @@ pub(super) struct State {
     /// inventory's start: a subscription change that removes or replaces
     /// a route may bring it within the limit, and owes that read.
     fanout: bool,
-    /// A Will was deferred for the receipt window of the owner, or refused
-    /// by the store for its receipt slots, since the last read from the
-    /// inventory's start: a collection of receipts owes that read.
+    /// The pass waits where it is, before a Will that found no receipt
+    /// (`Change::Wait`), for a collection of receipts.
+    waits: bool,
+    /// A Will was refused by the store for its receipt slots since the last
+    /// read from the inventory's start: a collection of receipts owes that
+    /// read.
     receipts: bool,
     /// A Will was refused by the store for its message references or its
     /// payload bytes, of its accounts or of its retained inventory (the
@@ -114,6 +117,7 @@ impl State {
             due: false,
             retry: None,
             fanout: false,
+            waits: false,
             receipts: false,
             stored: false,
             gated: false,
@@ -146,6 +150,14 @@ pub(super) enum Change {
         deferred: Option<(OperationId, WillDeferredReason)>,
         /// The Will is read again from the same place.
         again: bool,
+        retry: Option<DeadlineToken>,
+    },
+    /// The Will finds no receipt: the pass waits there, and goes on with it.
+    /// No Will behind it would find one now, and one of them would take the
+    /// next: with clients that leave without pause, this one would wait
+    /// without end.
+    Wait {
+        will: OperationId,
         retry: Option<DeadlineToken>,
     },
     Submit(Flight),
@@ -185,6 +197,16 @@ impl Waits {
             _ => None,
         }
     }
+}
+/// The place in the inventory just before `will`: read from there, it is the
+/// first.
+fn just_before(will: OperationId) -> OperationId {
+    OperationId::new(
+        will.incarnation(),
+        will.epoch(),
+        will.owner(),
+        OperationSeq::new(will.sequence().get() - 1),
+    )
 }
 fn changed(change: Change) -> super::Change {
     super::Change::Will(alloc::boxed::Box::new(change))
@@ -229,13 +251,15 @@ impl Owner {
     }
     /// Whether a read of the Will inventory is owed and the owner would
     /// start it now (`plan_will_discover`): no read and no admission of a
-    /// Will in flight, and no subscription change pending. The session
+    /// Will in flight, no subscription change pending, and no Will that
+    /// waits for a receipt. The session
     /// lifecycle operations neither hold it nor wait for it. A request for
     /// one meanwhile changes nothing.
     #[must_use]
     pub fn will_discovery_startable(&self) -> bool {
         !self.wills.gated
             && self.wills.owed()
+            && !self.wills.waits
             && self.wills.read.is_none()
             && self.wills.flight.is_none()
             && !self.pubsub.control_pending()
@@ -320,11 +344,12 @@ impl Owner {
             self.wills.rescan = true;
         }
     }
-    /// A collection of receipts confirmed: a Will deferred for the receipt
-    /// window, or refused for receipt slots, may fit now, and owes a read
+    /// A collection of receipts confirmed: the pass that waits for one goes
+    /// on, and a Will refused for receipt slots may fit now, and owes a read
     /// from the inventory's start (record 0071), not only at its retry
     /// deadline.
     pub(super) fn will_receipts_released(&mut self) {
+        self.wills.waits &= !self.receipts.will_available();
         if self.wills.receipts {
             self.wills.rescan = true;
             self.wills.due |= self.receipts.will_available();
@@ -418,6 +443,12 @@ impl Owner {
         if self.pubsub.control_pending() || self.lifecycle_mutates_routes() {
             return Err(super::pubsub::blocked());
         }
+        if !self.receipts.will_available() {
+            return Ok(changed(Change::Wait {
+                will: intent.id,
+                retry: self.retry_deadline(draft)?,
+            }));
+        }
         // A deferred Will is read again at the retry deadline.
         let mut defer = |reason| -> Result<super::Change, Stop> {
             let retry = self.retry_deadline(draft)?;
@@ -428,9 +459,6 @@ impl Owner {
                 retry,
             }))
         };
-        if !self.receipts.will_available() {
-            return defer(WillDeferredReason::ReceiptCapacity);
-        }
         // A Will its owner may not write now is consumed and published to
         // nobody, its retained copy included, as Mosquitto drops it when it
         // fires; the CONNECT that carried it was accepted. It selects nobody,
@@ -752,13 +780,20 @@ impl Owner {
                 self.wills.go_on(next);
                 self.wills.deferred = deferred;
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
-                self.wills.receipts |=
-                    matches!(deferred, Some((_, WillDeferredReason::ReceiptCapacity)));
-                // At the end of the pass, every Will has been tried again.
-                if self.wills.receipts || next.is_none() {
-                    self.receipts.will_waits = self.wills.receipts;
-                }
+                // The one that waited for a receipt is no longer there, or
+                // not for this.
+                self.receipts.will_waits &= again;
                 self.wills.rescan |= again && next.is_none();
+                if retry.is_some() {
+                    self.wills.retry = retry;
+                }
+            }
+            Change::Wait { will, retry } => {
+                self.wills.read = None;
+                self.wills.after = Some(just_before(will));
+                self.wills.waits = true;
+                self.receipts.will_waits = true;
+                self.wills.deferred = Some((will, WillDeferredReason::ReceiptCapacity));
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
@@ -848,6 +883,7 @@ impl Owner {
             Change::Retry => {
                 self.wills.retry = None;
                 self.wills.rescan = true;
+                self.wills.waits = false;
             }
         }
         Ok(())

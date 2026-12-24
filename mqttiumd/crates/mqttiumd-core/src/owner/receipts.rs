@@ -41,8 +41,9 @@ pub(super) struct State {
     bytes: [usize; ReceiptClass::ALL.len()],
     pending: Option<Flight>,
     sweep: bool,
-    /// A Will was put off for want of a receipt: the other continuations,
-    /// which never stop, leave it the last one.
+    /// The pass over the Wills waits for a receipt, or goes on with the Will
+    /// that waited: the other continuations, which never stop, leave it the
+    /// last one.
     pub(super) will_waits: bool,
 }
 
