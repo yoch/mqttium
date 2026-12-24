@@ -1,0 +1,122 @@
+{
+  "module": "MWideFanout.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The command of a message to more than 1,024 receivers (records 0065, 0066 and 0079): two in flight at most, a message to more receivers than the limit refused whole before anything is kept, one committed alone by the writer after the commands before it, a repeated command compared with the digest of the receivers in its receipt, places of the queues and the wait of the claims kept while an outcome is unknown, the leases of the receivers taken back in the step that ends that wait, shards that read a committed copy before the coordinator has its answer, and one place of the queue given back for each copy that expires.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/wide_commands.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+    "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MWideFanout-repaired-two-in-flight.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MaxTwoWideInFlight",
+        "StandaloneWideCommit",
+        "NoUnwindWhileUnknown",
+        "NoStaleLeaseAfterCommit",
+        "DigestMismatchDetected",
+        "QueueCountExact",
+        "TerminalDelivered"
+      ],
+      "disabled_actions": {
+        "ResolveWide": "tested in repaired-unknown-and-expiry",
+        "SubmitDupSame": "tested in repaired-unknown-and-expiry",
+        "SubmitDupMutated": "tested in repaired-unknown-and-expiry",
+        "ExpireObligation": "tested in repaired-unknown-and-expiry",
+        "DeliverMessagesExpired": "tested in repaired-unknown-and-expiry"
+      }
+    },
+    {
+      "config": "MWideFanout-repaired-unknown-and-expiry.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "MaxTwoWideInFlight",
+        "StandaloneWideCommit",
+        "NoUnwindWhileUnknown",
+        "NoStaleLeaseAfterCommit",
+        "DigestMismatchDetected",
+        "QueueCountExact",
+        "TerminalDelivered"
+      ],
+      "disabled_actions": {
+        "QueueOrd": "tested in repaired-two-in-flight",
+        "StoreCommitOrd": "tested in repaired-two-in-flight",
+        "ApplyOrdReply": "tested in repaired-two-in-flight",
+        "AttemptOverCap": "tested in repaired-two-in-flight"
+      }
+    },
+    {
+      "config": "MWideFanout-mut-release-barrier-before-invalidation.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoStaleLeaseAfterCommit",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/wide_commands.rs",
+          "test": "no_lease_survives_a_wide_commit"
+        }
+      ]
+    },
+    {
+      "config": "MWideFanout-mut-group-wide-with-ord.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "StandaloneWideCommit",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/writer/stepped_tests.rs",
+          "test": "a_wide_commit_is_alone"
+        }
+      ]
+    },
+    {
+      "config": "MWideFanout-mut-unwind-barrier-on-unknown.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoUnwindWhileUnknown",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/wide_commands.rs",
+          "test": "an_unknown_wide_keeps_its_reservations"
+        }
+      ]
+    },
+    {
+      "config": "MWideFanout-mut-skip-target-digest-check.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DigestMismatchDetected",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "test": "wide_publications_are_those_of_the_reference"
+        }
+      ]
+    },
+    {
+      "config": "MWideFanout-mut-double-release-queue.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "QueueCountExact",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/wide_commands.rs",
+          "test": "an_expired_wide_copy_is_released_once"
+        }
+      ]
+    }
+  ]
+}
