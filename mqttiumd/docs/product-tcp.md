@@ -903,8 +903,12 @@ connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
 a volatile queue of 32,768 entries. The memory of both is that of
 `mqttiumd_transit_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
-account has 65,536 references and 32,768 exchange slots, and the memory
-`mqttiumd_stored_messages_limit` gives the stored messages, shared by incoming QoS 2 and claimed outgoing QoS 1 and 2. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
+account has 65,536 references, 98,304 exchange slots and the memory
+`mqttiumd_stored_messages_limit` gives the stored messages. The slots are eight
+for each session, for incoming QoS 2, and one for each message the store may
+hold, which an outgoing QoS 1 or 2 message takes until its client has
+acknowledged it: what some clients leave unacknowledged takes no slot of the
+others. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
 eight announced by the broker is the incoming limit. QoS 0 uses no such slot.
 

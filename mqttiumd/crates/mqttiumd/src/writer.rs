@@ -765,7 +765,7 @@ pub const fn run_limits(stored_bytes: u64, capacities: &Capacities) -> Limits {
     Limits {
         budget: Budget::of(stored_bytes),
         references: Shares::of(capacities.stored_messages as u64),
-        exchange_slots: ExchangeSlots::new(capacities.exchange_slots() as u64),
+        exchange_slots: ExchangeSlots::new(capacities.stored_exchange_slots()),
         receipt_slots: ReceiptLimit::of(MAX_RECEIPTS),
         max_targets_per_admission: capacities.receivers as usize,
         max_topic_bytes: MAX_TOPIC,

@@ -113,6 +113,15 @@ impl Broker {
         Self::run(self.dir.clone(), self.extra.clone(), run)
     }
 
+    /// The broker stopped (SIGTERM), which keeps the volatile store too, then
+    /// started again on the same store.
+    fn stop_and_start(mut self) -> Self {
+        let child = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
+        nix::sys::signal::kill(child, nix::sys::signal::Signal::SIGTERM).unwrap();
+        assert!(self.child.wait().unwrap().success(), "a clean stop");
+        self.restart()
+    }
+
     fn run(dir: PathBuf, extra: Vec<String>, run: u64) -> Self {
         let events = dir.join(format!("events-{run}.jsonl"));
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
@@ -1023,6 +1032,75 @@ fn a_store_as_full_as_its_limit_is_delivered() {
             assert_eq!(away.next_message().payload, expected);
         }
     }
+}
+
+/// The messages that clients never acknowledge take nothing from the others.
+/// Sixteen clients allowed, whose QoS 2 publications may take 128 exchanges,
+/// and as many messages sent and not acknowledged: the other clients still
+/// receive and publish at QoS 1 and 2, then too when the silent ones left with
+/// their sessions kept, and after a start.
+#[test]
+fn messages_never_acknowledged_take_nothing_from_the_others() {
+    const SILENT: usize = 8;
+    const EACH: usize = 16;
+    for extra in [
+        &["--storage-mode", "durable"][..],
+        &["--storage-mode", "durable", "--delivery-shards", "2"],
+        &["--storage-mode", "log"],
+        &["--storage-mode", "volatile", "--snapshot-interval", "3600"],
+    ] {
+        eprintln!("{extra:?}");
+        let broker = Broker::configured("global_max_clients 16\n", extra);
+        let (mut source, _) = Client::session(broker.addr, "source", true, 0);
+        let silent: Vec<_> = (0..SILENT)
+            .map(|index| {
+                let name = format!("silent-{index}");
+                let (mut client, _) = Client::session(broker.addr, &name, true, KEEP);
+                assert_eq!(client.subscribe(1, &[(name.as_str(), 1)]), [1]);
+                let held = source.publish1_many(&name, false, None, &payloads("held", EACH));
+                assert!(held.iter().all(|&reason| reason == 0), "{held:02x?}");
+                for _ in 0..EACH {
+                    client.expect(0x30);
+                }
+                client
+            })
+            .collect();
+        others_are_served(broker.addr);
+        silent.into_iter().for_each(Client::disconnect);
+        others_are_served(broker.addr);
+        source.disconnect();
+        let broker = broker.stop_and_start();
+        others_are_served(broker.addr);
+        let (mut back, present) = Client::session(broker.addr, "silent-0", false, KEEP);
+        assert!(present);
+        for index in 0..EACH {
+            let expected = format!("held:{index}").into_bytes();
+            assert_eq!(back.next_message().payload, expected);
+        }
+    }
+}
+
+/// A client receives at QoS 1 and 2 what another publishes at each.
+fn others_are_served(addr: SocketAddr) {
+    let (mut target, _) = Client::session(addr, "target", true, 0);
+    assert_eq!(target.subscribe(1, &[("one", 1), ("two", 2)]), [1, 2]);
+    let (mut publisher, _) = Client::session(addr, "publisher", true, 0);
+    assert_eq!(publisher.publish1("one", false, 1, None, b"at 1"), 0);
+    assert_eq!(target.next_message().payload, b"at 1");
+    publisher.send(&publish("two", 2, false, 2, None, b"at 2"));
+    assert_eq!(accepted(ack_reason(&publisher.expect(0x50))), 0);
+    publisher.send(&packet(0x62, &2u16.to_be_bytes()));
+    publisher.expect(0x70);
+    let (first, body) = target.read();
+    let received = message(first, &body);
+    assert_eq!((received.qos, &received.payload[..]), (2, &b"at 2"[..]));
+    target.send(&packet(0x50, &received.id.to_be_bytes()));
+    let released = target.expect(0x60);
+    assert_eq!(&released[..2], &received.id.to_be_bytes());
+    target.send(&packet(0x70, &received.id.to_be_bytes()));
+    target.ping();
+    target.disconnect();
+    publisher.disconnect();
 }
 
 /// `mqttiumd_max_retained_messages` 2: a third topic is refused, a held one
