@@ -1,0 +1,167 @@
+//! The packets that have arrived and that the core has not admitted: their
+//! bytes stay in the room of `net` until it has, or drops them.
+
+use super::*;
+use crate::net::Owes;
+
+/// Those of a connection.
+#[derive(Default)]
+pub(super) struct Arrived {
+    /// The bytes of those that the core has, each with its ingress order.
+    in_core: VecDeque<(u64, u32)>,
+    /// The bytes of those admitted since the room was last told.
+    admitted: u32,
+    /// The core has had the CONNECT, and these of its bytes are held until its
+    /// session is open.
+    connected: bool,
+    connect: u32,
+}
+
+impl Arrived {
+    /// The bytes of `length` are not held any more.
+    pub(super) fn give_back(&mut self, length: u32) {
+        self.admitted += length;
+    }
+
+    /// The session is open: the bytes of the CONNECT are not held any more.
+    pub(super) fn open(&mut self) -> u32 {
+        self.connected = true;
+        std::mem::take(&mut self.connect)
+    }
+
+    /// Takes out the packet of `order`, if it counts.
+    fn take(&mut self, order: u64) -> Option<u32> {
+        let at = match self.in_core.front() {
+            Some((first, _)) if *first == order => 0,
+            // A PUBREL passes a publication that waits.
+            _ => self
+                .in_core
+                .binary_search_by_key(&order, |(order, _)| *order)
+                .ok()?,
+        };
+        self.in_core.remove(at).map(|(_, length)| length)
+    }
+
+    /// Its connection is idle.
+    pub(super) fn shrink(&mut self) {
+        self.in_core.shrink_to(0);
+    }
+}
+
+impl Runtime<'_> {
+    /// `packet_at` for a packet of the transport, which counts it. The core
+    /// holds its bytes until it has applied it, or served all its filters; and
+    /// those of a CONNECT until the session is open.
+    #[inline]
+    pub(super) fn arrived_packet(
+        &mut self,
+        generation: ConnectionGeneration,
+        first: u8,
+        body: net::FrameBytes,
+        observed: net::FrameObservation,
+    ) -> Result<(), Failure> {
+        let peer = self.peers.get_mut(&generation);
+        let (Some(length), Some(peer)) = (
+            net::counted(body.len()),
+            peer.filter(|peer| peer.io.counts_input()),
+        ) else {
+            return self.packet_at(generation, first, body, observed);
+        };
+        if !peer.arrived.connected {
+            peer.arrived.connected = true;
+            peer.arrived.connect = net::connect_own(body.len()) as u32;
+            return self.packet_at(generation, first, body, observed);
+        }
+        let order = peer.ingress + 1;
+        let length = length as u32;
+        peer.arrived.in_core.push_back((order, length));
+        self.packet_at(generation, first, body, observed)?;
+        let Some(peer) = self.peers.get_mut(&generation) else {
+            return Ok(());
+        };
+        let requests = peer
+            .cold
+            .as_deref_mut()
+            .and_then(|cold| cold.requests.as_mut());
+        if matches!(first >> 4, 8 | 10)
+            && let Some(requests) = requests
+        {
+            peer.arrived.take(order);
+            requests.length = length;
+        } else if peer.ingress < order || matches!(first >> 4, 4 | 5 | 7) {
+            // The core has nothing of it, or its identifier alone.
+            let given = peer.arrived.take(order);
+            peer.arrived.give_back(given.unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    /// The core has applied the packet of `order` of a connection.
+    #[inline]
+    pub(super) fn packet_admitted(&mut self, generation: ConnectionGeneration, order: u64) {
+        if let Some(peer) = self.peers.get_mut(&generation)
+            && let Some(length) = peer.arrived.take(order)
+        {
+            // Whoever gave bytes back before tells the room of them all.
+            if peer.arrived.admitted == 0 {
+                self.admitted_of.push(generation);
+            }
+            peer.arrived.give_back(length);
+        }
+    }
+
+    /// Tells the room what the core has admitted since the last time.
+    #[inline]
+    pub(super) fn settle_admitted(&mut self) {
+        while let Some(generation) = self.admitted_of.pop() {
+            self.settle_input(generation);
+        }
+    }
+
+    /// Tells the room what the core has admitted of a connection, and whether
+    /// the rest waits for its client: at the end of each of its visits, which
+    /// a full output brings too, and of each drain that admits a packet.
+    #[inline]
+    pub(super) fn settle_input(&mut self, generation: ConnectionGeneration) {
+        let Some(peer) = self.peers.get_mut(&generation) else {
+            return;
+        };
+        if !peer.io.counts_input() {
+            return;
+        }
+        let admitted = std::mem::take(&mut peer.arrived.admitted);
+        let owed = if peer.cold.is_some() {
+            self.owed_by_its_client(generation)
+        } else {
+            Owes::Nothing
+        };
+        if let Some(peer) = self.peers.get(&generation) {
+            peer.io.settle_input(admitted, owed);
+        }
+    }
+
+    /// What only its client can do, and that the packets of `generation` wait
+    /// for: to read, when its output is full and the next packet is owed an
+    /// answer; or to send a PUBREL, when its eight places all wait for one and
+    /// a publication waits for a place.
+    #[cold]
+    fn owed_by_its_client(&self, generation: ConnectionGeneration) -> Owes {
+        let Some(peer) = self.peers.get(&generation) else {
+            return Owes::Nothing;
+        };
+        let Some(cold) = peer.cold.as_deref() else {
+            return Owes::Nothing;
+        };
+        let next = cold.held_packet.as_ref().map(|&(first, ..)| first);
+        // A long SUBSCRIBE, all served, keeps its answer until it can leave.
+        let answered = (cold.requests.as_ref())
+            .is_some_and(|requests| !requests.awaiting && requests.left.is_read(&requests.body));
+        let full = (cold.blocked_output.is_some() || answered) && peer.output_awaited();
+        if full || next.is_some_and(|first| self.answer_held(generation, first, 0, &mut None)) {
+            return Owes::Reading;
+        }
+        let window = cold.deferred_publish.is_some()
+            && (peer.receiving.as_ref()).is_some_and(|window| window.all_wait_for_remote_pubrel());
+        if window { Owes::Pubrel } else { Owes::Nothing }
+    }
+}

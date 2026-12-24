@@ -189,7 +189,7 @@ impl Bounds {
         crate::net::TransportLimits {
             partial_packet: self.partial_packet,
             write: self.write,
-            arriving: None,
+            room: None,
         }
     }
 }

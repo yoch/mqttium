@@ -1,0 +1,242 @@
+//! The room of the packets that arrive, from the core's side: what it admits
+//! goes back, and what waits for its client alone is told as soon as it does.
+use super::*;
+
+/// The packet of `first` and `body`, as a client writes it.
+fn wire(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![first];
+    let mut rest = body.len();
+    loop {
+        let low = (rest % 128) as u8;
+        rest /= 128;
+        bytes.push(if rest > 0 { low | 0x80 } else { low });
+        if rest == 0 {
+            break;
+        }
+    }
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// A PUBLISH of MQTT 3.1.1 on `t`, whose payload has `length` bytes.
+pub(super) fn message(qos: u8, id: u8, length: usize) -> Vec<u8> {
+    let mut body = vec![0, 1, b't', 0, id];
+    body.resize(5 + length, b'p');
+    wire(0x30 | qos << 1, &body)
+}
+
+/// A room of 50,000 bytes for the connections made from now on.
+pub(super) fn small_room(runtime: &mut Runtime<'_>) -> Arc<net::InputRoom> {
+    let room = Arc::new(net::InputRoom::new(50_000, net::MAX_PACKET_BYTES));
+    runtime.input_room = Arc::clone(&room);
+    room
+}
+
+fn connected(
+    runtime: &mut Runtime<'_>,
+    name: &[u8],
+    version: codec::Version,
+) -> (ConnectionGeneration, TcpStream) {
+    connected_for(runtime, name, version, 0)
+}
+
+pub(super) fn connected_for(
+    runtime: &mut Runtime<'_>,
+    name: &[u8],
+    version: codec::Version,
+    keep_alive: u16,
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = peer(runtime);
+    let connect = codec::Connect {
+        version,
+        keep_alive,
+        ..connect_packet(name)
+    };
+    runtime.connect(generation, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut client).0, 0x20);
+    (generation, client)
+}
+
+/// Waits for the transports, the core doing nothing meanwhile.
+#[track_caller]
+pub(super) fn until_read(done: impl Fn() -> bool) {
+    let end = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < end, "the transports did not read it");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Each packet of more than nine bytes counts until the core has admitted it,
+/// or served its last filter, whatever it is and however it ends.
+#[test]
+fn what_the_core_admits_gives_its_room_back() {
+    with_runtime(128, |runtime, _| {
+        let room = Arc::clone(&runtime.input_room);
+        let (generation, mut client) = connected(runtime, b"sends-all", codec::Version::V5);
+        let mut filters = vec![0, 1, 0];
+        for index in 0..300u16 {
+            filters.extend_from_slice(&[0, 10]);
+            filters.extend_from_slice(format!("filter-{index:03}").as_bytes());
+            filters.push(1);
+        }
+        let mut names = vec![0, 2, 0];
+        for index in 0..300u16 {
+            names.extend_from_slice(&[0, 10]);
+            names.extend_from_slice(format!("filter-{index:03}").as_bytes());
+        }
+        let publish = |first: u8, id: &[u8]| {
+            let mut body = [&[0, 1, b't'][..], id, &[0]].concat();
+            body.resize(9_000, b'p');
+            wire(first, &body)
+        };
+        // A reason string of 3,000 bytes, in a PUBREL that ends the exchange
+        // and in one that ends nothing.
+        let pubrel = |id: u8| {
+            let mut body = vec![0, id, 0, 0xbb, 0x17, 0x1f, 0x0b, 0xb8];
+            body.resize(body.len() + 3_000, b'r');
+            wire(0x62, &body)
+        };
+        for (packet, answer) in [
+            (wire(0x82, &filters), 0x90),
+            (publish(0x32, &[0, 3]), 0x40),
+            (publish(0x34, &[0, 4]), 0x50),
+            (pubrel(4), 0x70),
+            (pubrel(5), 0x70),
+            (publish(0x30, &[]), 0),
+            (wire(0xa2, &names), 0xb0),
+        ] {
+            client.write_all(&packet).unwrap();
+            if answer != 0 {
+                assert_eq!(served_frame(runtime, &mut client).0, answer);
+            }
+        }
+        until(runtime, |_| room.count() == 0);
+        // Each on its own fills most of the 2 KiB of a connection, and none
+        // takes room: these are given back too.
+        for id in 6..=9 {
+            let body = [&[0, 1, b't', 0, id, 0][..], &[b'p'; 1_800]].concat();
+            client.write_all(&wire(0x32, &body)).unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x40);
+        }
+        until(runtime, |r| r.peers[&generation].io.held_input() == 0);
+        assert_eq!(room.count(), 0);
+    });
+}
+
+/// A client whose eight places wait for its PUBREL keeps the room of what it
+/// sent behind them: the first of those that wait is told when the last PUBREC
+/// is written, and goes past the limit.
+#[test]
+fn the_last_pubrec_wakes_the_first_in_the_line() {
+    with_runtime(128, |runtime, _| {
+        let room = small_room(runtime);
+        let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
+        let (waits, mut waiter) = connected(runtime, b"waits", codec::Version::V311);
+        let mut burst: Vec<u8> = (1..=8).flat_map(|id| message(2, id, 1)).collect();
+        burst.extend(message(2, 9, 45_000));
+        holder.write_all(&burst).unwrap();
+        until_read(|| runtime.peers[&holds].io.held_input() > 45_000);
+        waiter.write_all(&message(1, 1, 40_000)).unwrap();
+        until_read(|| room.is_short());
+        assert!(runtime.peers[&waits].io.held_input() < 40_000);
+        assert_eq!(served_frame(runtime, &mut waiter), (0x40, vec![0, 1]));
+        assert!(runtime.peers[&holds].deferred_publish().is_some());
+        until(runtime, |_| !room.is_short());
+        for id in 1..=8 {
+            assert_eq!(served_frame(runtime, &mut holder), (0x50, vec![0, id]));
+        }
+        // One PUBREL is enough for the ninth message.
+        holder.write_all(&[0x62, 2, 0, 1]).unwrap();
+        assert_eq!(served_frame(runtime, &mut holder), (0x70, vec![0, 1]));
+        assert_eq!(served_frame(runtime, &mut holder), (0x50, vec![0, 9]));
+        until(runtime, |_| room.count() == 0);
+    });
+}
+
+/// A client whose output is full keeps the room of the message that is owed the
+/// next answer: the first of those that wait is told, and goes past the limit.
+#[test]
+fn an_output_that_becomes_full_wakes_the_first_in_the_line() {
+    with_runtime(128, |runtime, _| {
+        let room = small_room(runtime);
+        let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
+        let (waits, mut waiter) = connected(runtime, b"waits", codec::Version::V311);
+        // The output lane of the client has no room: a full substitute.
+        let (full, _queued) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+        for _ in 0..net::OUTPUT_SLOTS {
+            full.try_send(net::Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
+                payload: None,
+                report: net::WriteReport::Complete,
+            })
+            .unwrap();
+        }
+        let output = &mut runtime.peers.get_mut(&holds).unwrap().io.outgoing;
+        let original = std::mem::replace(output, full.into());
+        holder.write_all(&message(1, 1, 1)).unwrap();
+        until(runtime, |r| r.peers[&holds].blocked_output().is_some());
+        holder.write_all(&message(1, 2, 45_000)).unwrap();
+        until_read(|| runtime.peers[&holds].io.held_input() > 45_000);
+        waiter.write_all(&message(1, 1, 40_000)).unwrap();
+        until_read(|| room.is_short());
+        assert!(runtime.peers[&waits].io.held_input() < 40_000);
+        assert_eq!(served_frame(runtime, &mut waiter), (0x40, vec![0, 1]));
+        assert!(runtime.peers[&holds].io.held_input() > 45_000);
+        // It reads again, and its message is admitted.
+        runtime.peers.get_mut(&holds).unwrap().io.outgoing = original;
+        for id in 1..=2 {
+            assert_eq!(served_frame(runtime, &mut holder), (0x40, vec![0, id]));
+        }
+        until(runtime, |_| room.count() == 0);
+    });
+}
+
+/// What a connection leaves goes back when the core drops it, the packets that
+/// waited for its client among them.
+#[test]
+fn a_client_that_leaves_gives_back_what_waited_for_it() {
+    with_runtime(128, |runtime, _| {
+        let room = small_room(runtime);
+        let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
+        let mut burst: Vec<u8> = (1..=8).flat_map(|id| message(2, id, 1)).collect();
+        burst.extend(message(2, 9, 20_000));
+        burst.extend(message(2, 10, 20_000));
+        holder.write_all(&burst).unwrap();
+        until(runtime, |r| {
+            r.peers[&holds].deferred_publish().is_some() && room.count() > 37_000
+        });
+        drop(holder);
+        until(runtime, |r| !r.peers.contains_key(&holds));
+        until(runtime, |_| room.count() == 0);
+    });
+}
+
+/// A CONNECT counts until its session is open, and what its client sends behind
+/// it waits for that.
+#[test]
+fn a_connect_gives_its_room_back_when_its_session_opens() {
+    with_runtime(128, |runtime, _| {
+        let room = Arc::clone(&runtime.input_room);
+        let (generation, mut client) = peer(runtime);
+        // A Will of 10,000 bytes.
+        let mut connect = b"\0\x04MQTT\x04\x06\0\0\0\x04will\0\x01w".to_vec();
+        connect.extend(10_000u16.to_be_bytes());
+        connect.resize(connect.len() + 10_000, b'w');
+        let length = connect.len() + 3;
+        let mut bytes = wire(0x10, &connect);
+        bytes.extend(message(1, 1, 20_000));
+        client.write_all(&bytes).unwrap();
+        until_read(|| room.connects() == length - 2_048);
+        until_read(|| runtime.peers[&generation].io.queued_incoming() == 1);
+        assert_eq!(runtime.peers[&generation].io.held_input(), 2_048);
+        assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
+        assert_eq!(room.connects(), 0);
+        assert_eq!(served_frame(runtime, &mut client), (0x40, vec![0, 1]));
+        until(runtime, |r| r.peers[&generation].io.held_input() == 0);
+        assert_eq!((room.count(), room.connects()), (0, 0));
+    });
+}

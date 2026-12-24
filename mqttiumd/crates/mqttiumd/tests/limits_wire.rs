@@ -1519,6 +1519,63 @@ fn many_clients_read_their_messages_within_the_limit() {
     }
 }
 
+/// Clients that owe eight PUBRELs and go on with twelve messages of 64 KiB: the
+/// broker cannot take these, and they need more than the part of the packets that
+/// arrive, 4 MiB here. Another client gets its own messages through, as those
+/// that keep the room for nothing lose their connection.
+#[test]
+fn clients_that_owe_their_pubrels_leave_the_room_to_the_others() {
+    const SILENT: usize = 6;
+    // What each may keep its room: 5 s from the last that it was given, and a
+    // second for each 32 KiB that have come since. The last to go ends after all
+    // the others.
+    const KEEPS: Duration = Duration::from_secs(5 + 2);
+    let broker = Broker::configured(
+        "mqttiumd_transit_messages_limit 12M\n",
+        &["--storage-mode", "volatile"],
+    );
+    // The longest packet, but for a few bytes.
+    let long = vec![b'l'; (1 << 20) - 16];
+    let (begun, passed) = (AtomicU64::new(0), AtomicU64::new(0));
+    let took = growth(&broker, SILENT + 1, |n| {
+        if n == SILENT {
+            reaches(&begun, SILENT as u64);
+            let (mut other, _) = Client::session(broker.addr, "other", true, 0);
+            for id in 1..=3 {
+                other.send(&publish("others", 1, false, id, None, &long));
+                let answer = other.read_within(KEEPS * SILENT as u32);
+                assert!(matches!(answer, Read1::Packet(0x40, _)), "{answer:?}");
+            }
+            passed.store(1, Ordering::Relaxed);
+            return;
+        }
+        let mut silent = Client::open(broker.addr, &format!("silent{n}"));
+        let mut connect = b"\0\x04MQTT\x04\x02\0\0".to_vec();
+        field(silent.name.as_bytes(), &mut connect);
+        silent.send(&packet(0x10, &connect));
+        assert_eq!(silent.expect(0x20), [0, 0]);
+        let publish = |id: u16, payload: &[u8]| {
+            let mut body = b"\0\x01t".to_vec();
+            body.extend_from_slice(&id.to_be_bytes());
+            body.extend_from_slice(payload);
+            packet(0x34, &body)
+        };
+        for id in 1..=8 {
+            silent.send(&publish(id, b"short"));
+            assert_eq!(silent.expect(0x50), id.to_be_bytes());
+        }
+        // Its system holds what the broker does not read.
+        for id in 9..=20 {
+            silent.send(&publish(id, &[b'k'; 64 << 10]));
+        }
+        begun.fetch_add(1, Ordering::Relaxed);
+        reaches(&passed, 1);
+    });
+    let closed = broker.count(|e| e.to_string().contains("packet_room_needed"));
+    assert!((1..=SILENT).contains(&closed), "{closed} closed");
+    assert!(took <= 16, "{took} MiB");
+}
+
 /// `mqttiumd_max_receivers` 2: a third subscriber of one filter is refused; a
 /// message that three subscribers would have through two filters goes to none,
 /// and to two once one gives up.

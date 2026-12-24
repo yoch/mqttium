@@ -112,7 +112,7 @@ in its `restart_required` record.
 | `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer. Keep it longer than `mqttiumd_credit_timeout`: the end of a connection may wait that long for what its client sent before it |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance, or on a TLS listener from the start of its handshake, to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`); also how long the end of a connection waits, without progress, for the packets received before it | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept, and gives up sooner what a client sent just before it left |
-| `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole. On TLS, a record a client has started has the same time, whatever its Keep Alive, 0 included; one that brings nothing to a packet does not start the time of that packet again. When unfinished packets hold more than their third of `mqttiumd_transit_messages_limit`, the largest have 5 s in all, counted from the first moment no more of their bytes were there to read (`packet_room_needed`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
+| `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole. On TLS, a record a client has started has the same time, whatever its Keep Alive, 0 included; one that brings nothing to a packet does not start the time of that packet again. When other clients wait for the memory that its packets hold, it has 5 s and 1 s more for each 32 KiB that it sends (`packet_room_needed`, see `mqttiumd_transit_messages_limit`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
 | `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 2 s at most once the broker has decided to close the connection, or the client has ended its input: in MQTT 5, a device that comes back when its link has just been cut can wait as long for its CONNACK. It can be closed sooner when others need the memory it holds (`write_room_needed`, see `mqttiumd_transit_messages_limit`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
 | `mqttiumd_tls_handshake_timeout` | Time a client of a TLS listener may take to send its first TLS record, from the accept, and then time its handshake may take, from the place it is given (`mqttiumd_tls_max_handshakes`); past either `tls_handshake_deadline` closes it. The wait for a place, between the two, is the broker's and is not counted | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a silent connection, or a handshake place for a client that never finishes, longer; lowering frees them sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the same place there: otherwise the start and `check-config` refuse the configuration |
 | `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next clients of that listener wait, accepted, for a place | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait for a place. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
@@ -210,13 +210,31 @@ written, it is 9%, and never less than 12 MiB, for each delivery shard if there
 are any; it is 192 MiB where the system does not tell its memory. With delivery
 shards, each has an equal share of the two first parts.
 
-A packet that is not whole yet counts for the room it was given, from 4 KiB:
-at most twice what has arrived of it. When these packets pass their part, the
-largest, as few as it takes, have 5 seconds in all, from the first moment when
-no more of their bytes were there to read. One that is not whole by then ends
-its connection (`packet_room_needed`). The others keep their time
-(`mqttiumd_partial_packet_timeout`), and one always does: a packet larger than
-the part can still arrive.
+The packets that arrive count from their first byte until the broker has taken
+them: stored, answered or refused. Each connection has 2 KiB of its own, which
+does not count in the part. A packet that is longer than what is left of them
+takes the room of its whole length, once, and is then read to its end. When the
+part is full, it waits, and the rest of it stays in the socket of its client,
+which TCP slows down. Those that wait are served in their order. A packet of 9
+bytes at most neither counts nor waits, so an acknowledgement or a PINGREQ
+always passes. Known limit: with delivery shards, a longer acknowledgement, one
+that has properties, does not count from the end of its packet to its shard.
+
+While a client waits, one that holds room and whose packets the broker cannot
+take without it, because one is not whole or it owes a PUBREL or does not read
+its answers, has 5 seconds, and 1 second more for each 32 KiB that it sends.
+Then its connection ends (`packet_room_needed`). The time that a client waits
+for room itself is not counted, there or in `mqttiumd_partial_packet_timeout`.
+When what the broker can store by itself would not be enough for the first that
+waits, that one goes past the part, one connection at a time and for two packets
+at most: a packet larger than the part can still arrive.
+
+A CONNECT never waits. Beyond the 2 KiB of its connection, it counts apart, as
+its bytes come and until its session is open: the CONNECTs have an eighth of the
+part, and never less than two of the longest packets. The connection of one that
+finds no room there ends at once (`connect_room_full`); a CONNECT of 2 KiB at
+most never does. What a client sends behind its CONNECT has the 2 KiB of its
+connection alone, and the rest waits for its session to be open.
 
 The messages being accepted, from their admission to the answer of the store, do
 not count in it. They have 3% of the memory, 4 MiB at least and 64 MiB at most,
@@ -232,10 +250,6 @@ dropped. Three quarters are for the messages at QoS 1 and 2. One quarter is for
 the retained messages at QoS 0: one that the store did not execute is kept until
 it is sent there again, and does not hold back the messages at QoS 1 and 2. The
 longest message has room as soon as half of that quarter is free.
-
-No limit in bytes counts the packets that are whole and wait for their
-admission. Their number is limited for each connection: one that sends messages
-of 1 MiB without waiting can make the broker hold 44 MiB.
 
 A QoS 0 message counts its payload once, and its topic, its properties and 320
 bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
@@ -926,25 +940,28 @@ others. Seven eighths of the references are for the messages, the whole for thos
 256 per connection and honors a smaller Receive Maximum from the peer. The
 twenty announced by the broker is the incoming limit. QoS 0 uses no such slot.
 
-A packet in progress takes the memory of the bytes that have arrived, twice
-at most and never more than the packet, not of the Remaining Length its header
-announces: a peer that announces 1 MiB and sends ten bytes holds almost
-nothing, connected or not. Socket
+A packet in progress takes 2 KiB at most until that much of it has arrived,
+then the memory of its whole length, which is counted: a peer that announces
+1 MiB and sends ten bytes holds almost nothing. A CONNECT takes the memory of
+the bytes that have arrived, twice at most. Socket
 send buffers keep the size the system gives them; the effective value is
 recorded. Separate
 reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
 never in the owner reactor. A packet that has begun to arrive has 60 seconds
 without a byte of it (`mqttiumd_partial_packet_timeout`), again after each
-byte, as a TLS record has, or 5 seconds in all when it is among the largest and unfinished packets
-hold more than their third of `mqttiumd_transit_messages_limit`
-(`packet_room_needed`); a packet counts there from 4 KiB of room. No socket is
-left unread to make room. CONNECT has 3 seconds from the accept
+byte, as a TLS record has, or 5 seconds and 1 more for each 32 KiB when others
+wait for the room that it holds (`packet_room_needed`). A socket is left unread
+while its packet waits for its part of `mqttiumd_transit_messages_limit`. CONNECT has 3 seconds from the accept
 (`mqttiumd_connect_timeout`), and each active write (a frame, a coalesced
 batch, or a TLS control output) 60 seconds without a byte taken
 (`mqttiumd_write_timeout`): the time counts from its activation, and starts
 again at each byte the socket takes. It is 2 s at most once the broker has
 decided to close the connection, or the client has ended its input, even if
-the broker has not read the bytes before that end. A connection whose memory
+the broker has not read the bytes before that end. While the broker leaves
+unread what the client sends, because that waits for room or for the store, the
+client may be blocked in its own send: the time stops, and starts again when the
+broker reads. It runs if that waits for the client itself, which does not read
+its answers or owes a PUBREL. A connection whose memory
 others need can end before that time (`write_room_needed`,
 `mqttiumd_transit_messages_limit`). That time is judged only
 immediately after a non-blocking write attempt that leaves bytes
@@ -989,13 +1006,25 @@ closed at its deadline.
 
 Keep Alive does not judge a client that the broker has stopped reading while
 its bytes wait, in the socket or in the transport: its messages wait for the
-store, for a place in its window or for a credit, and its PINGREQ behind them.
-The clock starts again when these bytes are read, so a client that is gone
+store, for room, for a place in its window or for a credit, and its PINGREQ behind
+them. The clock starts again when these bytes are read, and with each 256 KiB that
+the broker reads at once of a longer packet, so a client that is gone
 meanwhile is found one and a half Keep Alive after its last byte is read, and
 5 seconds at most if the broker was reading as it was judged. The write of its
 answers has its own limit (`mqttiumd_write_timeout`). A client
 whose bytes have all been read is judged, although its later packets would find
 no room.
+
+A client that is gone and waits for room is found one and a half Keep Alive after
+its turn comes. No single time bounds that turn: it depends on those that wait
+before it. Each of them has 5 seconds, and 1 second more for each 32 KiB that it
+sends: 39 seconds at most for the longest packet. As many have theirs at once as
+three quarters of the part hold, about twenty of the longest packets on a machine
+of 1 GiB. So a hundred clients before it, each in the middle of such a packet, take
+half a minute if they are gone too, and three minutes at most if they send as
+slowly as the broker allows. All the 4,096 of the default would take twenty minutes,
+and two hours at most. Meanwhile it keeps its connection and about 34 KiB, and its
+Will is not published; its own next connection takes its place at once.
 
 The CONNECT deadline has two parts. The
 peer's: its CONNECT received within the CONNECT timeout (3 s by default) of

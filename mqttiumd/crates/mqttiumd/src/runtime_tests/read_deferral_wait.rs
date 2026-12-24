@@ -171,6 +171,17 @@ fn on_own_reactor(
     pool: &Reactors,
 ) -> TcpStream {
     let (client, socket) = test_connection();
+    moved_to(runtime, generation, pool, socket);
+    client
+}
+
+/// The connection of `generation` has a transport on `pool`, for `socket`.
+fn moved_to(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    pool: &Reactors,
+    socket: TcpStream,
+) {
     let io = net::spawn_with_ready_on(
         pool,
         socket,
@@ -183,7 +194,6 @@ fn on_own_reactor(
     let previous = std::mem::replace(&mut runtime.peers.get_mut(&generation).unwrap().io, io);
     previous.close();
     runtime.retiring.push(previous);
-    client
 }
 
 /// `accepted_peer`, its transport on `pool`.
@@ -683,5 +693,108 @@ fn a_connect_recorded_within_the_grace_is_answered_after_a_stop() {
             readable(&mut client) || ended(r, generation)
         });
         assert_eq!(read_frame(&mut client), (0x20, vec![0, 0]), "CONNACK");
+    });
+}
+
+/// Keep Alive does not close a client that waits for room, and whose bytes the
+/// broker leaves in its socket, however long: it is judged again each second.
+/// One that waits too, and of which the broker has read all, is silent.
+#[test]
+fn keep_alive_spares_a_client_whose_bytes_are_left_unread() {
+    use super::arriving_room::{connected_for, message, small_room, until_read};
+    with_runtime(128, |runtime, _| {
+        let room = small_room(runtime);
+        let [
+            (holds, mut holder),
+            (sends, mut sender),
+            (stops, mut stopped),
+        ] = [
+            (&b"holds"[..], 0),
+            (&b"sends"[..], KEEP_ALIVE),
+            (&b"stops"[..], KEEP_ALIVE),
+        ]
+        .map(|(name, time)| connected_for(runtime, name, codec::Version::V311, time));
+        pump(runtime);
+        // The core does not see the packet that fills the room.
+        let mut held = runtime.peers.remove(&holds).unwrap();
+        (runtime.peer_deadlines).forget(holds, &held, runtime.started);
+        held.armed = 0;
+        holder.write_all(&message(1, 1, 45_000)).unwrap();
+        // Whole: one that still arrives is not for the store to give back.
+        until_read(|| held.io.has_pending_incoming() && room.count() > 40_000);
+        // It fits in the room once the store has given back that one. The first
+        // to wait has sent 2 KiB, what the broker reads of it without room, and
+        // in two parts, so that nothing of them waits in the transport.
+        let packet = message(1, 1, 30_000);
+        stopped.write_all(&packet[..1_000]).unwrap();
+        until_read(|| runtime.peers[&stops].io.held_input() > 900);
+        stopped.write_all(&packet[1_000..2_048]).unwrap();
+        until_read(|| runtime.peers[&stops].io.leaves_unread());
+        sender.write_all(&packet).unwrap();
+        until_read(|| runtime.peers[&sends].io.leaves_unread());
+        let due = [sends, stops].map(|generation| keep_alive_due(runtime, generation));
+        let clock = frozen_at(due[0].max(due[1]));
+        let end = clock.now() + Duration::from_secs(60);
+        let mut armed_later = ArmedLater::new(sends, PeerDeadline::KeepAlive);
+        let mut closed = None;
+        let passes = served_passes(runtime, &clock, end, |runtime, now| {
+            armed_later.check(runtime, now);
+            if ended(runtime, stops) {
+                closed.get_or_insert(now);
+            }
+        });
+        assert_eq!(closed, passes.first().copied(), "a silent client");
+        assert!(!ended(runtime, sends), "closed though it has sent more");
+        assert!(passes.len() < 60 * 10, "{} passes", passes.len());
+        armed_later.holds();
+        runtime.peers.insert(holds, held);
+    });
+}
+
+/// A client that sends a long packet without a pause is not silent, however late
+/// the broker reads it: each turn that leaves bytes of it in the socket gives its
+/// client time again. Here one turn every four seconds, from the end of its Keep
+/// Alive on.
+#[test]
+fn keep_alive_spares_a_client_whose_long_packet_is_read_slowly() {
+    use super::arriving_room::{connected_for, message};
+    const LATE: Duration = Duration::from_secs(4);
+    // More than a turn reads.
+    const PLENTY: usize = net::TURN_BYTES + net::READ_BUFFER;
+    net::reactor::count_reads_for_test();
+    with_runtime(128, |runtime, _| {
+        // It ends its transport with the test.
+        let owner = Reactors::inline_for_test();
+        let (generation, _) = connected_for(runtime, b"long", codec::Version::V311, KEEP_ALIVE);
+        let (mut client, socket) = test_connection();
+        (socket2::SockRef::from(&socket).set_recv_buffer_size(1 << 20)).unwrap();
+        let seen = socket.try_clone().unwrap();
+        moved_to(runtime, generation, &owner.0, socket);
+        let packet = message(0, 0, 1_000_000);
+        let length = packet.len();
+        let sends = thread::spawn(move || {
+            client.write_all(&packet).unwrap();
+            client
+        });
+        let read = |runtime: &Runtime<'_>| {
+            let progress = runtime.peers[&generation].io.output_progress();
+            progress.received as usize
+        };
+        let clock = frozen_at(keep_alive_due(runtime, generation));
+        let start = clock.now();
+        while read(runtime) < length {
+            let waits = PLENTY.min(length - read(runtime));
+            super::arriving_room::until_read(|| {
+                seen.peek(&mut vec![0; waits]).is_ok_and(|n| n == waits)
+            });
+            served_passes(runtime, &clock, clock.now() + LATE, |runtime, now| {
+                let late = now - start;
+                assert!(!ended(runtime, generation), "closed after {late:?}");
+            });
+            owner.pass(Duration::ZERO);
+        }
+        let late = clock.now() - start;
+        assert!(late > 2 * READ_DEFER_GRACE, "read in {late:?}");
+        sends.join().unwrap();
     });
 }

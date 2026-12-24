@@ -490,7 +490,8 @@ fn with_runtime_at(
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         room_wanted: true,
-        arriving: Arc::new(net::Arriving::new(u64::MAX)),
+        input_room: Arc::new(net::InputRoom::new(usize::MAX, net::MAX_PACKET_BYTES)),
+        admitted_of: Vec::new(),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
@@ -839,6 +840,7 @@ fn peer_with_budget(
     runtime.generation = runtime.generation.checked_next().unwrap();
     let generation = runtime.generation;
     let ready = (runtime.ready_peers.clone(), generation.get());
+    let limits = runtime.transport_limits();
     runtime.pending_peers.insert(generation);
     let now_ns = runtime.elapsed_ns(crate::mono::now());
     let created_ns =
@@ -852,13 +854,14 @@ fn peer_with_budget(
                 runtime.wake.clone(),
                 ready,
                 runtime.system_clock,
-                runtime.limits.settings.bounds.transport(),
+                limits,
             )
             .unwrap(),
             created_ns,
             connect_taken_ns: u64::MAX,
             last_packet_ns: now_ns,
             ingress: 0,
+            arrived: Arrived::default(),
             opened_by_seq: 0,
             session: None,
             receiving: None,
@@ -12261,7 +12264,8 @@ fn direct_runtime<'a>(
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         room_wanted: true,
-        arriving: Arc::new(net::Arriving::new(u64::MAX)),
+        input_room: Arc::new(net::InputRoom::new(usize::MAX, net::MAX_PACKET_BYTES)),
+        admitted_of: Vec::new(),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
@@ -13037,6 +13041,8 @@ mod writer_budget;
 #[path = "runtime_tests/written_room.rs"]
 mod written_room;
 // --- L17 slice D ---
+#[path = "runtime_tests/arriving_room.rs"]
+mod arriving_room;
 #[path = "runtime_tests/assigned_client_id.rs"]
 mod assigned_client_id;
 

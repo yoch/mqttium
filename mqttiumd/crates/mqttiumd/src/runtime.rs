@@ -1022,6 +1022,7 @@ struct Peer {
     connect_taken_ns: u64,
     last_packet_ns: u64,
     ingress: u64,
+    arrived: Arrived,
     opened_by_seq: u64,
     session: Option<SessionId>,
     receiving: Option<Box<crate::receiving::Window>>,
@@ -1659,6 +1660,8 @@ struct Requests {
     left: codec::FilterRequests,
     /// The packet, as it came.
     body: net::FrameBytes,
+    /// Its bytes in the room (`arrived`).
+    length: u32,
     /// The codes of the filters served so far, in order, as this protocol
     /// version writes them.
     codes: Vec<u8>,
@@ -2211,8 +2214,11 @@ struct Runtime<'a> {
     ready_peers: Arc<net::ReadyQueue>,
     /// What `ready_peers` was last told (`net::ReadyQueue::want_room`).
     room_wanted: bool,
-    /// The packets in progress of every connection.
-    arriving: Arc<net::Arriving>,
+    /// The room of the packets that arrive, of every connection.
+    input_room: Arc<net::InputRoom>,
+    /// The connections of which packets were admitted since the room was last
+    /// told (`arrived`).
+    admitted_of: Vec<ConnectionGeneration>,
     ready_raw: Vec<u64>,
     pending_peers: PendingPeers,
     capacity_waiters: usize,
@@ -5551,7 +5557,7 @@ impl Runtime<'_> {
 
     fn transport_limits(&self) -> net::TransportLimits {
         net::TransportLimits {
-            arriving: Some(self.arriving.clone()),
+            room: Some(self.input_room.clone()),
             ..self.limits.settings.bounds.transport()
         }
     }
@@ -5668,6 +5674,7 @@ impl Runtime<'_> {
                 connect_taken_ns: u64::MAX,
                 last_packet_ns: now_ns,
                 ingress: 0,
+                arrived: Arrived::default(),
                 opened_by_seq: 0,
                 session: None,
                 receiving: None,
@@ -6224,7 +6231,9 @@ impl Runtime<'_> {
         };
         if sent.is_ok() {
             let notify_session = (!unsubscribe).then_some(p.session).flatten();
-            cold.requests = None;
+            let served = cold.requests.take();
+            p.arrived
+                .give_back(served.map_or(0, |served| served.length));
             p.gc_cold();
             self.progress = self.progress.wrapping_add(1);
             if let Some(session) = notify_session
@@ -8296,6 +8305,7 @@ impl Runtime<'_> {
                         peer.session = Some(session);
                         peer.set_opened_by(changed_by, origin);
                         peer.connected = true;
+                        peer.io.open_input(peer.arrived.open());
                         // The ordered CONNACK, not cache installation, releases
                         // the bounded pre-CONNACK ingress gate.
                         peer.pending = true;
@@ -8622,6 +8632,12 @@ impl Runtime<'_> {
         Ok(())
     }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        self.step_inputs()?;
+        self.settle_admitted();
+        Ok(())
+    }
+
+    fn step_inputs(&mut self) -> Result<(), Failure> {
         // Without a queue bound nothing is skipped, so nothing is
         // journalled (the bound is set once, at start).
         if self.owner.queue_bounded() || !self.queue_dropped.pending.is_empty() {
@@ -9142,6 +9158,9 @@ impl Runtime<'_> {
                                 self.lifecycle_settle_due = true;
                             }
                         }
+                        if let Some((connection, order)) = facts.packet {
+                            self.packet_admitted(connection, order);
+                        }
                         if facts.stepped_release && self.owner.release_wake_owed() {
                             self.release_requested();
                         }
@@ -9646,8 +9665,11 @@ impl Runtime<'_> {
                 facts.ready_work = Some((connection.session, false));
             }
             Input::Packet {
-                connection, packet, ..
+                connection,
+                ingress_order,
+                packet,
             } => {
+                facts.packet = Some((*connection, *ingress_order));
                 if matches!(
                     packet,
                     InboundPacket::Puback { .. } | InboundPacket::Qos2Ack { .. }
@@ -13068,7 +13090,7 @@ impl Runtime<'_> {
                         break;
                     }
                     self.progress = self.progress.wrapping_add(1);
-                    self.packet_at(old, first, body, observed)?;
+                    self.arrived_packet(old, first, body, observed)?;
                 }
                 // A refused header ends the connection as on the ordinary
                 // path, with its own cause and reason code.
@@ -13923,6 +13945,7 @@ impl Runtime<'_> {
                 cold.requests = Some(Requests {
                     left: requests,
                     body,
+                    length: 0,
                     codes: Vec::with_capacity(requests.filters),
                     awaiting: false,
                     denied: false,
@@ -14509,7 +14532,7 @@ impl Runtime<'_> {
                                             break;
                                         }
                                         answers += usize::from(Self::answered_with_frame(first));
-                                        self.packet_at(generation, first, body, observed)?;
+                                        self.arrived_packet(generation, first, body, observed)?;
                                     }
                                     net::Incoming::Refused { code } => {
                                         hit_terminal = true;
@@ -14825,7 +14848,7 @@ impl Runtime<'_> {
                                     }
                                     answers += usize::from(Self::answered_with_frame(first));
                                     self.note_end_progress(generation);
-                                    self.packet_at(generation, first, body, observed)?
+                                    self.arrived_packet(generation, first, body, observed)?
                                 }
                                 Ok(net::Incoming::Refused { code }) => {
                                     self.header_refused(generation, code)?;
@@ -14975,6 +14998,7 @@ impl Runtime<'_> {
                         self.close(generation, code)?;
                     }
                 }
+                self.settle_input(generation);
                 if needs_deadline_check {
                     self.peer_deadline_check(generation, now, deadline_due, active)?;
                 }
@@ -15169,6 +15193,7 @@ impl Runtime<'_> {
                 && now.saturating_duration_since(p.idle_since(self.started))
                     >= peer_deadlines::IDLE_SHRINK
             {
+                p.arrived.shrink();
                 let _released = p.io.shrink_idle_queues();
                 #[cfg(test)]
                 start::census_shrink(_released);
@@ -16019,6 +16044,8 @@ struct StepFacts {
     /// issuing a fenced end again, a recovery): the live lifecycle is
     /// watched across it however quiet the queue.
     may_raise_lifecycle: bool,
+    /// A packet, and its ingress order.
+    packet: Option<(ConnectionGeneration, u64)>,
     business: Option<ConnectionGeneration>,
     ready_work: Option<(SessionId, bool)>,
     observed_puback: Option<(ConnectionKey, OutboundPacketId, u8, PubackTarget)>,
@@ -16470,6 +16497,7 @@ fn nz(v: u32) -> NonZeroU32 {
     NonZeroU32::new(v).expect("fixed nonzero budget")
 }
 
+mod arrived;
 mod behind;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
@@ -16493,6 +16521,7 @@ pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 pub(crate) mod waiting_frames;
+use arrived::Arrived;
 use behind::Behind;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use peer_deadlines::{PeerDeadline, PeerDeadlines};

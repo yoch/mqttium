@@ -1851,7 +1851,7 @@ thread_local! {
 
 /// Makes the calling test thread count as the single-owner thread does.
 #[cfg(test)]
-pub(super) fn count_reads_for_test() {
+pub(crate) fn count_reads_for_test() {
     COUNT_READS.with(|count| count.set(true));
 }
 

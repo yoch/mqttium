@@ -2,12 +2,16 @@
   "module": "MArrivingRoom.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "The memory of the packets that have arrived and that the core has not admitted yet: one account, one line for those that lack room, and what is done in a shortage, when neither the free room nor the store can serve the first in the line. That one goes past the limit, one connection at a time and two of the longest packets at most, and a client that holds room in vain is closed once it has had its time. With QoS 2 clients whose PUBREL is behind a packet that waits, clients that read no answer before their send returns, silent ones, and connections that end.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/arriving_room.rs"
+  ],
   "mutant_actions": {},
   "witnesses": {
     "WhoWaitsIsServed": [
@@ -401,10 +405,12 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhoHasRoomCanEnd",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_long_packet_asks_once_for_its_whole_length"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-what-waits-for-its-client-is-the-stores.cfg",
@@ -412,10 +418,12 @@
       "expect": "liveness",
       "property": "WhoWaitsIsServed",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "packets_that_wait_for_their_client_are_not_those_of_the_store"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-nobody-goes-past-the-limit.cfg",
@@ -423,10 +431,12 @@
       "expect": "liveness",
       "property": "WhoWaitsIsServed",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "clients_blocked_in_their_send_all_go_on"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-turn-only-for-a-pubrel.cfg",
@@ -434,10 +444,12 @@
       "expect": "liveness",
       "property": "WhoWaitsIsServed",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/arriving_room.rs",
+          "test": "an_output_that_becomes_full_wakes_the_first_in_the_line"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-turn-only-for-a-pubrel-flows.cfg",
@@ -445,40 +457,48 @@
       "expect": "liveness",
       "property": "WhoWaitsIsServed",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "clients_blocked_in_their_send_all_go_on"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-two-turns-at-once.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WithinTheLimit",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "one_connection_at_a_time_goes_past_the_limit"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-turn-ends-above-the-limit.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheWorstSum",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_turn_ends_within_the_limit_and_for_no_other_reason"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-turn-lasts-until-it-has-moved.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsClosedInVain",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_turn_that_ends_goes_behind_those_that_wait"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-turn-asks-in-the-line.cfg",
@@ -486,40 +506,48 @@
       "expect": "liveness",
       "property": "WhoWaitsIsServed",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "one_connection_at_a_time_goes_past_the_limit"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-two-packets-in-vain-close-at-once.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsWronged",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_turn_waits_for_a_long_packet_of_another_client"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-time-runs-while-the-store-has-them.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsWronged",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "only_the_time_of_a_client_that_can_act_is_used"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-time-runs-in-the-line.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsWronged",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "only_the_time_of_a_client_that_can_act_is_used"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-time-begins-again-at-each-shortage.cfg",
@@ -527,70 +555,84 @@
       "expect": "liveness",
       "property": "NobodyHoldsInVain",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_slow_client_is_kept_without_a_shortage"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-time-begins-again-at-each-wait.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "OneTimeForEachRoom",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "only_the_time_of_a_client_that_can_act_is_used"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-the-end-of-its-time-closes-it.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsWronged",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_slow_client_is_kept_without_a_shortage"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-the-new-first-is-not-looked-at.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsMissed",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "the_line_goes_on_when_its_first_leaves"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-wait-for-a-client-asks-no-look.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsMissed",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_connection_that_waits_for_its_client_wakes_the_first_of_the_line"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-an-end-keeps-the-room.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AllTheRoomComesBack",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_connection_that_ends_gives_all_its_room_back"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-whoever-fits-passes.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheOthersPassABoundedPart",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "the_line_goes_on_when_its_first_leaves"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-whoever-fits-passes-for-ever.cfg",
@@ -598,40 +640,52 @@
       "expect": "liveness",
       "property": "WhoSendsIsAdmitted",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "the_line_goes_on_when_its_first_leaves"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-short-pubrel-asks.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyIsClosedInVain",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs",
+          "test": "a_short_pubrel_is_read_though_the_room_is_short"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-long-pubrel-does-not-ask.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WithinTheLimit",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs",
+          "test": "a_pubrel_with_long_properties_asks_for_room"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-mut-a-long-pubrel-gives-a-new-time.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "OneTimeForEachRoom",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "The test that the README names is not written yet, and neither is the code."
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_long_pubrel_gives_no_new_time"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/room_tests.rs",
+          "test": "a_long_pubrel_that_waited_gives_no_new_time"
+        }
+      ]
     },
     {
       "config": "MArrivingRoom-reach-a-pubrel-behind-a-small-publish.cfg",

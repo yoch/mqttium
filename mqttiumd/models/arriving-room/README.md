@@ -1,10 +1,9 @@
 # The room of the packets that have arrived
 
 `MArrivingRoom` models the memory of the packets from their first byte until the
-core has admitted them. It is written before its code: `applies_to` is
-`proposed`, no test that it names exists yet, and every guard is pending. It is
-a TLA+ model of three connections at most. It proves nothing of the Rust code
-and replaces none of its tests.
+core has admitted them. The code is in `net/room.rs`, which decides, and in
+`net/intake.rs`, which counts. It is a TLA+ model of three connections at most.
+It proves nothing of the Rust code and replaces none of its tests.
 
 ## The rule
 
@@ -174,21 +173,22 @@ since the shortages come and go.
 
 ## Correspondence
 
-The tests do not exist yet. Their names say what each must show.
+The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
+`runtime_tests/arriving_room.rs`.
 
 | Model action | Rule | In the code | Replay |
 | - | - | - | - |
-| `Read` | 1, 2, 3, 5 | the transport has the length of the next packet: the parser asks for room, in the line or in its turn, or goes on | `a_long_packet_asks_once_for_its_whole_length` (`mut-the-room-comes-as-the-packet-grows`); `a_pubrel_with_long_properties_asks_for_room` (`mut-a-long-pubrel-does-not-ask`); `a_short_pubrel_is_read_though_the_room_is_short` (`mut-a-short-pubrel-asks`); `the_second_packet_of_a_turn_does_not_wait_in_the_line` (`mut-a-turn-asks-in-the-line`) |
+| `Read` | 1, 2, 3, 5 | the transport has the length of the next packet: the parser asks for room, in the line or in its turn, or goes on | `a_long_packet_asks_once_for_its_whole_length` (`mut-the-room-comes-as-the-packet-grows`); `a_pubrel_with_long_properties_asks_for_room` (`mut-a-long-pubrel-does-not-ask`); `a_short_pubrel_is_read_though_the_room_is_short` (`mut-a-short-pubrel-asks`); `one_connection_at_a_time_goes_past_the_limit` (`mut-a-turn-asks-in-the-line`) |
 | `Arrive` | 2 | the last byte of the packet comes, and it goes in the lane towards the core; a PUBREL passes the publication that waits for its place (`Peer::overtakes_deferred`) | `a_long_packet_asks_once_for_its_whole_length`; `long_pubrels_in_a_full_room_all_pass` |
-| `Serve` | 3 | the first in the line has room, and its transport is woken | `the_line_goes_on_when_its_first_leaves` (`mut-the-new-first-is-not-looked-at`); `a_short_packet_does_not_pass_the_line` (`mut-whoever-fits-passes`); `a_long_message_passes_among_short_ones_that_never_pause` (`mut-whoever-fits-passes-for-ever`) |
+| `Serve` | 3 | the first in the line has room, and its transport is woken | `the_line_goes_on_when_its_first_leaves` (`mut-the-new-first-is-not-looked-at`); `the_line_goes_on_when_its_first_leaves` (`mut-whoever-fits-passes`); `a_long_message_passes_among_short_ones_that_never_pause` (`mut-whoever-fits-passes-for-ever`) |
 | `Turn` | 5 | the first in the line goes past the limit | `clients_blocked_in_their_send_all_go_on` (`mut-nobody-goes-past-the-limit`, `mut-a-turn-only-for-a-pubrel`); `a_long_message_passes_beside_qos2_flows_that_never_pause` (`mut-a-turn-only-for-a-pubrel-flows`); `one_connection_at_a_time_goes_past_the_limit` (`mut-two-turns-at-once`) |
 | `TooMuch` | 6 | the two packets are used up, and no room can move | `a_turn_waits_for_a_long_packet_of_another_client` (`mut-two-packets-in-vain-close-at-once`); `one_client_is_closed_when_no_room_can_move` |
-| `Admit` | 1, 5 | the core admits the message: its room goes back | `a_turn_ends_within_the_limit` (`mut-a-turn-ends-above-the-limit`); `a_turn_ends_when_the_others_give_their_room_back` (`mut-a-turn-lasts-until-it-has-moved`) |
-| `Commit` | 4 | the store has the message, and its answer leaves; a QoS 2 place waits for the PUBREL from there on | `the_last_pubrec_wakes_the_first_in_the_line` (`mut-a-wait-for-a-client-asks-no-look`) |
+| `Admit` | 1, 5 | the core admits the message: its room goes back | `a_turn_ends_within_the_limit_and_for_no_other_reason` (`mut-a-turn-ends-above-the-limit`, `mut-a-turn-lasts-until-it-has-moved`) |
+| `Commit` | 4 | the store has the message, and its answer leaves; a QoS 2 place waits for the PUBREL from there on | `a_connection_that_waits_for_its_client_wakes_the_first_of_the_line`, `the_last_pubrec_wakes_the_first_in_the_line` (`mut-a-wait-for-a-client-asks-no-look`) |
 | `Fill` | 4 | the output of the client is full | `an_output_that_becomes_full_wakes_the_first_in_the_line`; `packets_that_wait_for_their_client_are_not_those_of_the_store` (`mut-what-waits-for-its-client-is-the-stores`); `a_slow_store_is_no_shortage` |
 | `Answer` | 4 | the client reads an answer, and sends its PUBREL or its next message | `a_pubrel_behind_a_small_publish_is_read` |
-| `Pass`, `Over` | 7 | the time of the client passes, and is over | `a_late_store_uses_nothing_of_the_time_of_a_client` (`mut-a-time-runs-while-the-store-has-them`); `no_time_runs_in_the_line` (`mut-a-time-runs-in-the-line`); `a_pubrel_at_the_last_moment_gives_no_new_time` (`mut-a-time-begins-again-at-each-wait`, `mut-a-long-pubrel-gives-a-new-time`) |
-| `Close` | 7 | the client is closed | `a_silent_client_is_closed_though_the_shortages_come_and_go` (`mut-a-time-begins-again-at-each-shortage`); `a_slow_client_is_kept_without_a_shortage` (`mut-the-end-of-its-time-closes-it`) |
+| `Pass`, `Over` | 7 | the time of the client passes, and is over | `a_late_store_uses_nothing_of_the_time_of_a_client` (`mut-a-time-runs-while-the-store-has-them`); `only_the_time_of_a_client_that_can_act_is_used` (the same, `mut-a-time-runs-in-the-line`, `mut-a-time-begins-again-at-each-wait`, `mut-a-time-begins-again-at-each-shortage`); `a_long_pubrel_gives_no_new_time`, `a_long_pubrel_that_waited_gives_no_new_time` (`mut-a-long-pubrel-gives-a-new-time`) |
+| `Close` | 7 | the client is closed | `a_silent_client_is_closed_and_a_slow_one_is_kept`; `a_slow_client_is_kept_without_a_shortage` (`mut-the-end-of-its-time-closes-it`) |
 | `Leave` | 3 | the connection ends or is taken over, and gives back all it has, with the room that comes at that moment | `a_connection_that_ends_gives_all_its_room_back` (`mut-an-end-keeps-the-room`) |
 | `Rest` | - | nobody sends any more | - |
 
