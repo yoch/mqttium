@@ -1234,6 +1234,9 @@ pub(super) struct ConnCore {
     /// `recv` calls on the socket, counted for the tests of the read turn.
     #[cfg(test)]
     socket_reads: AtomicUsize,
+    /// The buffer of the TLS state after each release (`tls::Nothing`).
+    #[cfg(test)]
+    tls_buffers: Mutex<Vec<usize>>,
     /// Results the next TLS `recv` calls give instead of, or before, the
     /// socket's, for the tests of the read turn.
     #[cfg(test)]
@@ -1718,11 +1721,19 @@ impl ConnCore {
         }
     }
 
-    /// At the end of a turn: tells the core what `parser` has read, and when
-    /// the input stops or goes on. Returns whether the next turn reads the
-    /// socket, as `StalledState::input_open` says.
-    fn note_input(&self, parser: &Parser, stalled: Option<&StalledState>) -> bool {
-        (self.received).store(parser.consumed as u64, Ordering::Relaxed);
+    /// The socket gave `count` more bytes of the peer. They count as they
+    /// come, on TLS too: a client that sends a long record slowly is not
+    /// silent.
+    #[inline]
+    fn note_received(&self, count: usize) {
+        let before = self.received.load(Ordering::Relaxed);
+        (self.received).store(before.wrapping_add(count as u64), Ordering::Relaxed);
+    }
+
+    /// At the end of a turn: tells the core when the input stops or goes on.
+    /// Returns whether the next turn reads the socket, as
+    /// `StalledState::input_open` says.
+    fn note_input(&self, stalled: Option<&StalledState>) -> bool {
         let open = stalled.is_none_or(StalledState::input_open);
         let changes = self.input_changes.load(Ordering::Relaxed);
         if open != changes.is_multiple_of(2) {
@@ -1909,6 +1920,8 @@ impl ConnCore {
             written_before_arm: AtomicBool::new(false),
             #[cfg(test)]
             socket_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            tls_buffers: Mutex::default(),
             #[cfg(test)]
             scripted_reads: Mutex::new(VecDeque::new()),
             #[cfg(test)]
@@ -5371,6 +5384,14 @@ fn is_shard_ack(item: &Incoming) -> bool {
 /// Where a parser takes its bytes. Zero means none is available now; the
 /// end of the stream is an error named by the source.
 trait Source {
+    /// The bytes at hand that stand together, without taking them, for a
+    /// packet that begins. Without any, one read asks for more: the time that
+    /// `observed` holds, of the read before, ends with it. Empty: none now.
+    fn ahead(&mut self, observed: &mut Option<FrameObservation>) -> Result<&[u8], &'static str>;
+
+    /// Takes `count` of the bytes `ahead` gave.
+    fn pass(&mut self, count: usize);
+
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str>;
 
     /// Pulls bytes of a packet body that has `filled` of its `total` bytes.
@@ -5442,23 +5463,6 @@ struct ScratchSource<'a> {
 }
 
 impl ScratchSource<'_> {
-    #[inline]
-    fn has_leftover(&self) -> bool {
-        self.leftover
-            .as_ref()
-            .is_some_and(|l| l.start < l.bytes.len())
-    }
-
-    #[inline]
-    fn scratch_slice(&self) -> &[u8] {
-        &self.scratch[self.scratch_start..self.scratch_end]
-    }
-
-    #[inline]
-    fn advance_scratch(&mut self, n: usize) {
-        self.scratch_start += n;
-    }
-
     #[inline]
     fn refill_scratch(&mut self, partial: bool) -> Result<usize, &'static str> {
         self.scratch_start = 0;
@@ -5564,6 +5568,7 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome
     match result {
         Ok(0) => Err(if partial { "truncated_packet" } else { "eof" }),
         Ok(count) => {
+            core.note_received(count);
             reactor::note_bytes(count);
             Ok(ReadSome::Bytes(count))
         }
@@ -5578,6 +5583,32 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome
 }
 
 impl Source for ScratchSource<'_> {
+    #[inline]
+    fn ahead(&mut self, observed: &mut Option<FrameObservation>) -> Result<&[u8], &'static str> {
+        if self.leftover.is_none()
+            && self.scratch_start == self.scratch_end
+            && self.refill_scratch(false)? > 0
+        {
+            *observed = None;
+        }
+        Ok(match self.leftover.as_deref() {
+            Some(left) => &left.bytes[left.start..],
+            None => &self.scratch[self.scratch_start..self.scratch_end],
+        })
+    }
+
+    #[inline]
+    fn pass(&mut self, count: usize) {
+        let Some(left) = self.leftover.as_deref_mut() else {
+            self.scratch_start += count;
+            return;
+        };
+        left.start += count;
+        if left.start == left.bytes.len() {
+            *self.leftover = None;
+        }
+    }
+
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
         if let Some(left) = self.leftover.as_mut()
             && left.start < left.bytes.len()
@@ -5838,71 +5869,48 @@ impl Parser {
                 .is_none_or(|c| c.ended || c.refused.is_none())
     }
 
-    /// Zero-copy fast path for complete packets sitting contiguously in the
-    /// reactor scratch buffer: avoids byte-by-byte header pulls, zero-filling
-    /// `FrameBytes`, and allocating `PartialParse`.
-    fn packet_from_scratch(
+    /// The next packet, or none until more bytes come. One that is whole in
+    /// the bytes at hand is taken at once: its header is read in one look, and
+    /// nothing is kept for a packet in progress.
+    fn packet(
         &mut self,
-        source: &mut ScratchSource<'_>,
+        source: &mut impl Source,
         clock: &BrokerClock,
         observed: &mut Option<FrameObservation>,
     ) -> Result<Option<Incoming>, &'static str> {
-        if self.partial.is_none()
-            && self.cold.as_ref().is_none_or(|c| c.refused.is_none())
-            && !source.has_leftover()
-        {
-            if source.scratch_slice().is_empty() {
-                if source.refill_scratch(false)? == 0 {
-                    return Ok(None);
-                }
-                // A fresh socket read invalidates any previous batch timestamp.
-                *observed = None;
+        if self.partial.is_none() && self.cold.as_ref().is_none_or(|c| c.refused.is_none()) {
+            let ahead = source.ahead(observed)?;
+            if ahead.is_empty() {
+                return Ok(None);
             }
-            let avail = source.scratch_slice();
-            match codec::header(&avail[..avail.len().min(5)], MAX_PACKET_BYTES) {
-                Ok(Some(header)) => {
-                    let total = header.encoded_len + header.remaining;
-                    if avail.len() >= total {
-                        let mut body = FrameBytes::try_with_capacity(header.remaining)
-                            .map_err(|_| "allocation_failed")?;
-                        body.extend_from_slice(&avail[header.encoded_len..total]);
-                        source.advance_scratch(total);
-                        self.consumed = self.consumed.wrapping_add(total);
-                        #[cfg(feature = "mutants")]
-                        {
-                            let rest = source.scratch_slice().len();
-                            if rest > 0 && crate::mutant::drop_concatenated_tail() {
-                                source.advance_scratch(rest);
-                                self.consumed = self.consumed.wrapping_add(rest);
-                            }
-                        }
-                        let observed = *observed.get_or_insert_with(|| clock.now());
-                        return Ok(Some(Incoming::Packet {
-                            first: header.first,
-                            body,
-                            observed,
-                        }));
-                    }
-                }
-                Ok(None) => {}
-                Err(error) if error.kind() == ErrorKind::Oversized => {
-                    let skip = avail.len().min(5);
-                    source.advance_scratch(skip);
-                    self.consumed = self.consumed.wrapping_add(skip);
-                    return Ok(Some(self.refuse("packet_too_large")));
-                }
-                Err(_) => {
-                    let skip = avail.len().min(5);
-                    source.advance_scratch(skip);
-                    self.consumed = self.consumed.wrapping_add(skip);
-                    return Ok(Some(self.refuse("malformed_header")));
-                }
+            // A header that is refused is so below.
+            if let Ok(Some(header)) = codec::header(&ahead[..ahead.len().min(5)], MAX_PACKET_BYTES)
+                && ahead.len() >= header.encoded_len + header.remaining
+            {
+                let total = header.encoded_len + header.remaining;
+                let mut body = FrameBytes::try_with_capacity(header.remaining)
+                    .map_err(|_| "allocation_failed")?;
+                body.extend_from_slice(&ahead[header.encoded_len..total]);
+                #[cfg(feature = "mutants")]
+                let total = if ahead.len() > total && crate::mutant::drop_concatenated_tail() {
+                    ahead.len()
+                } else {
+                    total
+                };
+                source.pass(total);
+                self.consumed = self.consumed.wrapping_add(total);
+                return Ok(Some(Incoming::Packet {
+                    first: header.first,
+                    body,
+                    observed: *observed.get_or_insert_with(|| clock.now()),
+                }));
             }
         }
-        self.packet(source, clock, observed)
+        self.packet_in_parts(source, clock, observed)
     }
 
-    fn packet(
+    /// A packet that is not whole in the bytes at hand, taken as they come.
+    fn packet_in_parts(
         &mut self,
         source: &mut impl Source,
         clock: &BrokerClock,
@@ -6881,9 +6889,9 @@ impl Task {
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
             let before = self.parser.consumed;
-            let parsed =
-                self.parser
-                    .packet_from_scratch(&mut source, self.clock.as_ref(), &mut observed);
+            let parsed = self
+                .parser
+                .packet(&mut source, self.clock.as_ref(), &mut observed);
             match parsed {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
@@ -7042,7 +7050,7 @@ impl Driven for Task {
             && self.stalled.is_none()
             && self.parser.is_idle()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
-        let input_open = self.core.note_input(&self.parser, self.stalled.as_deref()) && !input_held;
+        let input_open = self.core.note_input(self.stalled.as_deref()) && !input_held;
         Ok(Turn {
             progress,
             deadline: self.deadline(input_open),
@@ -10635,6 +10643,17 @@ mod tests {
     struct Held(std::collections::VecDeque<u8>);
 
     impl Source for Held {
+        fn ahead(
+            &mut self,
+            _observed: &mut Option<FrameObservation>,
+        ) -> Result<&[u8], &'static str> {
+            Ok(self.0.make_contiguous())
+        }
+
+        fn pass(&mut self, count: usize) {
+            self.0.drain(..count);
+        }
+
         fn pull(&mut self, into: &mut [u8], _partial: bool) -> Result<usize, &'static str> {
             let count = into.len().min(self.0.len());
             for (slot, byte) in into.iter_mut().zip(self.0.drain(..count)) {
