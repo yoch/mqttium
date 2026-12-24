@@ -2,9 +2,10 @@
 //! they are given. While some is missing, each client that holds some has 2 s
 //! from the moment there is something to write for it. If it has hardly taken
 //! or sent anything then, its connection is asked to try once more, then to
-//! end; if it has, its 2 s start again. What it sends counts, and so does the
-//! time when the broker leaves it unread: it may read only once its own write
-//! is over.
+//! end; if it has, its 2 s start again, until a read has waited twice as long
+//! for room (`RoomWatch::everyone`). What it sends counts, and so does the time
+//! when the broker leaves it unread: it may read only once its own write is
+//! over.
 
 use super::turns::ReadLine;
 use crate::net::OutputProgress;
@@ -97,13 +98,18 @@ impl RoomWatch {
     }
 
     /// Whether those that advance are asked for their room too: the first read
-    /// is `unserved` for 2 s, and none of them is a stop of the broker. A stop
-    /// changes nothing for the silent ones, whose last try is a new one, so a
-    /// broker that stops again and again still gets their room back.
+    /// is `unserved` for twice 2 s, and none of them is a stop of the broker.
+    /// Once its output has stopped, the system may still take some bytes for a
+    /// client that reads nothing (`ConnCore::next_attempt`), and more than one
+    /// that sends slowly has sent: it advances in its first time, not in the
+    /// second, and goes first. If its socket took some again in the second time,
+    /// that order would be wrong. A stop changes nothing for the silent ones,
+    /// whose last try is a new one, so a broker that stops again and again still
+    /// gets their room back.
     fn everyone(&self, now: Instant, unserved: Option<Instant>) -> bool {
         unserved.is_some_and(|since| {
             let since = self.resumed.map_or(since, |resumed| resumed.max(since));
-            now >= since + ROOM_WAIT
+            now >= since + 2 * ROOM_WAIT
         })
     }
 
@@ -728,12 +734,32 @@ mod tests {
         assert_eq!(world.look(TRY_WAIT, 60 * KIB, false), [2]);
     }
 
+    /// The system still takes some bytes for a client that reads nothing: it is
+    /// closed before one that sends slowly, though this one advances less.
+    #[test]
+    fn one_for_which_only_the_system_takes_bytes_is_closed_before_one_that_sends() {
+        let mut world = World::new(&[620 * KIB; 3]);
+        world.clients.gone.set(true);
+        let (watch, begun) = (RoomWatch::default(), world.clock.now());
+        world.clients.takes(1, 53 * KIB);
+        let mut closed = Vec::new();
+        while closed.len() < 2 {
+            world.clients.sends(3, 400);
+            let later = world.clock.now() + TRY_WAIT;
+            let everyone = watch.everyone(later, Some(begun));
+            let missing = (2 - closed.len() as u64) * 620 * KIB;
+            closed.extend(world.look_once(TRY_WAIT, missing, everyone));
+            assert!(later <= begun + 2 * ROOM_WAIT + 2 * TRY_WAIT, "{closed:?}");
+        }
+        assert_eq!(closed, [2, 1]);
+    }
+
     /// The broker was stopped, and served no read meanwhile: those that
-    /// advance have 2 s again to give their room back.
+    /// advance have twice 2 s again to give their room back.
     #[test]
     fn a_stop_of_the_broker_is_not_a_wait_of_the_first_read() {
         let begun = Instant::now();
-        let next = begun + ROOM_WAIT;
+        let next = begun + 2 * ROOM_WAIT;
         let mut watch = RoomWatch {
             next: Some(next),
             ..RoomWatch::default()
@@ -744,10 +770,10 @@ mod tests {
         assert!(watch.everyone(next + STOPPED, Some(begun)));
         let resumed = next + STOPPED + MS;
         assert!(watch.is_due(resumed));
-        assert!(!watch.everyone(resumed + ROOM_WAIT - MS, Some(begun)));
-        assert!(watch.everyone(resumed + ROOM_WAIT, Some(begun)));
-        assert!(!watch.everyone(resumed + ROOM_WAIT, Some(resumed + MS)));
-        assert!(!watch.everyone(resumed + ROOM_WAIT, None));
+        assert!(!watch.everyone(resumed + 2 * ROOM_WAIT - MS, Some(begun)));
+        assert!(watch.everyone(resumed + 2 * ROOM_WAIT, Some(begun)));
+        assert!(!watch.everyone(resumed + 2 * ROOM_WAIT, Some(resumed + MS)));
+        assert!(!watch.everyone(resumed + 2 * ROOM_WAIT, None));
     }
 
     /// A client writes all it had, and is given more: its 2 s start again,

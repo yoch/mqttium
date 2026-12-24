@@ -275,12 +275,14 @@ counts like what it takes, and so does any stop of the broker in reading it,
 because its packets wait. For the others, the
 connection tries to write once more, and a tenth of a second later it is closed
 after one last attempt (`write_room_needed`): the least advanced first, no more
-of them than the need asks for. If a stored message has waited 2 s for room and
+of them than the need asks for. If a stored message has waited 4 s for room and
 none could be read for anybody meanwhile, the broker goes on with the clients
 that advance or that it does not read, in the same order, once each has had its
-2 s. A message at QoS 1 or 2 thus waits a little
-over 2 s for clients that take nothing, as many times as they fill the share,
-and 4 s at most for those that advance. Known limit: if tens of thousands of
+2 s. The system may still take some bytes for a client that reads nothing: it
+advances in its first 2 s, not in the next ones. A message at QoS 1 or 2 thus
+waits a little over 2 s for clients that take nothing, or over 4 s in that case,
+as many times as they fill the share,
+and 6 s at most for those that advance. Known limit: if tens of thousands of
 clients hold messages at that moment, it can be twice as long, and the broker
 may stop for some tenths of a second when it looks for room. At QoS 0 nothing
 waits, and the broker looks at the clients only when a message is lost for want

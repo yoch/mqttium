@@ -3384,7 +3384,7 @@ fn the_tls_connection_limit() {
 
 /// Three TLS clients take nothing of what they are sent, and the message of
 /// another needs the room of two of them. One sends a long record meanwhile,
-/// 4 KiB per second: it is not silent, and stays. The two that are closed send
+/// 2 KiB per second: it is not silent, and stays. The two that are closed send
 /// nothing, and 200 bytes of their record per second.
 #[test]
 fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
@@ -3400,16 +3400,19 @@ fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
     let pki = tls::pki(&dir, &ids);
     // 2 MiB for the stored messages: three of `all`, or one and that of `other`.
     let broker = tls::broker(&pki, "mqttiumd_transit_messages_limit 6M\n");
-    let open = |id: &str, expiry: u32| {
+    let secured = || {
         let tcp = TcpStream::connect(broker.addr).unwrap();
         // Small, so that the sockets hold less than what is sent.
         let socket = socket2::SockRef::from(&tcp);
         socket.set_recv_buffer_size(65_536).unwrap();
-        let mut client = tls::TlsClient::open_on(tcp, &pki.config).unwrap();
+        tls::TlsClient::open_on(tcp, &pki.config).unwrap()
+    };
+    let enter = |mut client: tls::TlsClient, id: &str, expiry: u32| {
         client.send(&connect(id, expiry == 0, expiry, None));
         assert_eq!(client.read().expect("CONNACK").0, 0x20);
         client
     };
+    let open = |id: &str, expiry: u32| enter(secured(), id, expiry);
     let subscribed = |id: &str, expiry: u32, topic: &str| {
         let mut client = open(id, expiry);
         client.send(&subscribe(1, &[(&format!("{TOPIC}/{topic}"), 1)]));
@@ -3435,14 +3438,17 @@ fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
     let message = publish("atelier/capteur-1/etat", 1, false, 1, None, &[b'x'; 20_000]);
     let (sent, few) = (sender.seal(&message), little.seal(&message));
     let (first, rest) = sent.split_at(16 * 1024 + 22);
+    // Its handshake can be long on a machine that is busy.
+    let other = secured();
     std::thread::scope(|scope| {
         let other = scope.spawn(|| {
-            std::thread::sleep(PAUSE);
-            let first = open("other", 3_600).read().expect("its message");
+            let mut other = enter(other, "other", 3_600);
+            let first = other.read().expect("its message");
             assert_eq!(first.0, 0x32);
         });
-        // Four seconds for a record; the silent have two.
-        for (part, few) in first.chunks(first.len().div_ceil(16)).zip(few.chunks(50)) {
+        // Eight seconds for a record: the second client is closed after four, a
+        // little later on a machine that is busy.
+        for (part, few) in first.chunks(first.len().div_ceil(32)).zip(few.chunks(50)) {
             sender.send_sealed(part).expect("closed while it sends");
             // This one is closed on the way.
             let _ = little.send_sealed(few);
