@@ -12828,10 +12828,10 @@ mod unread_output;
 mod wait_bound_oracle;
 #[path = "runtime_tests/wait_bound_registry.rs"]
 mod wait_bound_registry;
-#[path = "runtime_tests/will_barrier_once.rs"]
-mod will_barrier_once;
 #[path = "runtime_tests/wide_expiry.rs"]
 mod wide_expiry;
+#[path = "runtime_tests/will_barrier_once.rs"]
+mod will_barrier_once;
 #[path = "runtime_tests/will_barrier_quiet.rs"]
 mod will_barrier_quiet;
 #[path = "runtime_tests/will_barrier_wake.rs"]
