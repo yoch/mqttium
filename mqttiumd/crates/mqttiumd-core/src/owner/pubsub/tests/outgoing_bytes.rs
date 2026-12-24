@@ -737,6 +737,16 @@ fn given(
     index: u8,
     kib: usize,
 ) -> Option<(EffectId, ConnectionKey, bool)> {
+    given_payload(owner, session, index, payload(kib))
+}
+
+/// The same with `payload`.
+fn given_payload(
+    owner: &mut Owner,
+    session: SessionId,
+    index: u8,
+    payload: SharedBytes,
+) -> Option<(EffectId, ConnectionKey, bool)> {
     let claim = super::super::super::shard::DelegatedClaim {
         delivery: delivery(u32::from(index)),
         target: session,
@@ -746,8 +756,7 @@ fn given(
         packet_id: claimed(index).claim.unwrap().packet_id,
         generation: owner.connection_of(session).unwrap(),
     };
-    let outcome =
-        owner.step_shard_inline_committed(&claim, bytes(b"topic"), payload(kib), None, None);
+    let outcome = owner.step_shard_inline_committed(&claim, bytes(b"topic"), payload, None, None);
     assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
     match drain(owner).pop() {
         Some((
@@ -761,14 +770,14 @@ fn given(
     }
 }
 
-/// Below half of the room, one write in 16 KiB is reported, and its report is
+/// Below half of the room, one write in 32 KiB is reported, and its report is
 /// that of those before it, even if its own message was acknowledged first.
 #[test]
 fn one_report_covers_the_writes_before_it() {
     for early in [false, true] {
         let mut owner = world();
         let frames: Vec<_> = (0..4)
-            .map(|index| given(&mut owner, TARGET, index, 6).unwrap())
+            .map(|index| given(&mut owner, TARGET, index, 12).unwrap())
             .collect();
         let reported: Vec<_> = frames.iter().map(|frame| frame.2).collect();
         assert_eq!(reported, [false, false, true, false]);
@@ -781,7 +790,7 @@ fn one_report_covers_the_writes_before_it() {
             assert_eq!(owner.pubsub.deliveries.len(), 3);
         }
         whole(&mut owner, frames[2].0, frames[2].1);
-        assert_eq!(owner.pubsub.loaded_bytes(), weight(6), "the last one");
+        assert_eq!(owner.pubsub.loaded_bytes(), weight(12), "the last one");
     }
 }
 
@@ -791,7 +800,7 @@ fn one_report_covers_the_writes_before_it() {
 fn a_frame_that_is_not_written_covers_the_writes_before_it() {
     let mut owner = world();
     let frames: Vec<_> = (0..3)
-        .map(|index| given(&mut owner, TARGET, index, 6).unwrap())
+        .map(|index| given(&mut owner, TARGET, index, 12).unwrap())
         .collect();
     let (effect, connection, true) = frames[2] else {
         panic!("a report: {frames:?}");
@@ -804,7 +813,7 @@ fn a_frame_that_is_not_written_covers_the_writes_before_it() {
             progress: FrameProgress::Expired,
         },
     );
-    assert_eq!(owner.pubsub.loaded_bytes(), weight(6), "its own content");
+    assert_eq!(owner.pubsub.loaded_bytes(), weight(12), "its own content");
 }
 
 /// A message that brings the room above its half is reported once written:
@@ -817,6 +826,35 @@ fn every_write_is_reported_above_half_of_the_room() {
         .map(|index| given(&mut owner, TARGET, index, 1).unwrap().2)
         .collect();
     assert_eq!(reported, [false, false, true, true]);
+}
+
+/// A client that wrote all it was given is read for again, without an
+/// acknowledgement, even if the others came to wait for room meanwhile: what no
+/// report tells is less than its first limit. Only the writes that are to be
+/// reported are. Four messages weigh that limit to the byte, or nine weigh more.
+#[test]
+fn a_client_that_wrote_all_it_was_given_is_read_for() {
+    let quarter = (16 << 10) - b"topic".len();
+    for (count, length) in [(4, quarter), (9, 31 << 10)] {
+        let mut owner = world_with_exchanges(16);
+        owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 16;
+        let frames: Vec<_> = (0..count)
+            .map(|index| {
+                let payload = SharedBytes::copy_from(&vec![b'p'; length], length).unwrap();
+                given_payload(&mut owner, TARGET, index, payload).unwrap()
+            })
+            .collect();
+        assert!(owner.pubsub.loaded_bytes() >= CLIENT_BYTES);
+        owner.mark_session_dirty(TARGET, true);
+        owner.pubsub.rebuild_indices();
+        owner.set_page_reads_wait(true);
+        assert!(!owner.has_ready_work(TARGET));
+        for (effect, connection, _) in frames.into_iter().filter(|frame| frame.2) {
+            whole(&mut owner, effect, connection);
+        }
+        assert!(owner.has_ready_work(TARGET), "{count} messages");
+        assert_eq!(owner.last_inline_ready_target(), Some(TARGET));
+    }
 }
 
 /// TARGET's turns until it has nothing to do, its store holding `store`: each
@@ -1165,8 +1203,8 @@ fn a_message_of_the_last_connection_is_waited_for_unless_it_is_over() {
 fn a_read_that_lacks_room_knows_who_holds_it() {
     let mut owner = world();
     other_resumes(&mut owner);
-    let (effect, target, _) = given(&mut owner, TARGET, 0, 20).unwrap();
-    let (_, other, _) = given(&mut owner, OTHER, 1, 40).unwrap();
+    let (effect, target, _) = given(&mut owner, TARGET, 0, 40).unwrap();
+    let (_, other, _) = given(&mut owner, OTHER, 1, 60).unwrap();
     // Its end is not reported: another, whose end is, tells it.
     given(&mut owner, OTHER, 2, 1).unwrap();
     let holder = |connection, bytes| Holder {
@@ -1174,14 +1212,14 @@ fn a_read_that_lacks_room_knows_who_holds_it() {
         room: Room { bytes, places: 0 },
     };
     let both = [
-        holder(target, weight(20)),
-        holder(other, weight(40) + weight(1)),
+        holder(target, weight(40)),
+        holder(other, weight(60) + weight(1)),
     ];
     let mut holders = owner.page_holders();
     holders.sort_by_key(|holder| holder.connection.generation);
     assert_eq!(holders, both);
 
-    let taken = weight(20) + weight(40) + weight(1);
+    let taken = weight(40) + weight(60) + weight(1);
     owner.pubsub.outgoing_limit = taken + PAGE_BYTES;
     assert_eq!(owner.page_lack(PAGE_BYTES), None);
     owner.pubsub.outgoing_limit = taken;

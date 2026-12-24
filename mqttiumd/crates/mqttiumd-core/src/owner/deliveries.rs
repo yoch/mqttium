@@ -29,7 +29,12 @@ pub(super) const CLIENT_MOST: u64 = 1024 * 1024;
 
 /// What a connection is given at most before it reports a write. The report
 /// costs a step of the owner, so one covers all that was given before it.
-pub(super) const REPORT_BYTES: u64 = 16 * 1024;
+///
+/// It is less than `CLIENT_BYTES`: a connection that holds that much is read for
+/// again after a report. With as much given and no report to come, one that
+/// wrote it all would wait for an acknowledgement.
+pub(super) const REPORT_BYTES: u64 = 32 * 1024;
+const _: () = assert!(REPORT_BYTES < CLIENT_BYTES);
 
 /// Room of a part of the outgoing messages: what is missing of it, or what a
 /// connection holds.
