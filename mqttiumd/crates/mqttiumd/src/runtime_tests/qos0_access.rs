@@ -149,6 +149,79 @@ fn a_waiting_qos0_message_is_not_sent_once_its_topic_is_revoked() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+fn sharded(test: impl Fn(&mut Runtime<'_>, &Path)) {
+    let writer = TestWriter::Sharded(NonZeroUsize::new(2).unwrap());
+    with_runtime_layout(ROOM, writer, Hooks::default(), test);
+}
+
+/// The shard of the session of `subscriber`.
+fn its_shard(runtime: &Runtime<'_>) -> usize {
+    let session = runtime.sessions.get(b"subscriber".as_slice()).unwrap().id;
+    runtime.shards.as_ref().unwrap().shard_index(session)
+}
+
+/// Replaces the rules, no more: the shards may be stopped.
+fn swap(runtime: &mut Runtime<'_>, rules: &[u8]) {
+    begin(runtime, rules);
+    until_reconciled(runtime, |r| {
+        r.access.can_read(None, b"subscriber", &[TOPIC]) == (rules == GIVEN)
+    });
+}
+
+/// A shard finds the end of a write, which makes room for the message that
+/// waits, in the same pass as rules replaced before it: the new ones decide,
+/// whether they take the right away or give it back.
+#[test]
+fn a_write_that_ended_after_a_reload_sends_nothing_by_the_former_rules() {
+    for (former, new, expected) in [(GIVEN, REVOKED, ("c", 1)), (REVOKED, GIVEN, ("bc", 0))] {
+        sharded(|runtime, directory| {
+            let (publisher, _publishing) = client(runtime, b"publisher", 8);
+            let (subscriber, mut subscribed) =
+                behind_a_full_window(runtime, directory, publisher, Message::Plain);
+            reload(runtime, former);
+            quiet(runtime);
+            let shard = its_shard(runtime);
+            let held = (runtime.shards.as_mut().unwrap()).hold_before_a_pass(shard);
+            swap(runtime, new);
+            runtime.peers[&subscriber].io.hold_output(false);
+            until(runtime, |r| {
+                r.shards.as_ref().unwrap().ended_write_waits(shard)
+            });
+            drop(held);
+            publish(runtime, publisher, PLAIN, OTHER, b'c');
+            let count = QOS0_WINDOW + expected.0.len();
+            let read = payloads(runtime, &mut subscribed, count, true).replace('y', "");
+            assert_eq!((read.as_str(), revoked_drops(directory)), expected);
+        });
+    }
+}
+
+/// A shard takes a message in the same pass as one published after a
+/// reload: the reload came before it leaves, and decides.
+#[test]
+fn a_message_a_shard_takes_after_a_reload_is_judged_by_the_new_rules() {
+    sharded(|runtime, directory| {
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+        for topic in [OTHER, TOPIC] {
+            subscribe(runtime, subscriber, topic, 0);
+            settle(runtime);
+            assert_eq!(read_frame(&mut subscribed).0, 0x90);
+        }
+        quiet(runtime);
+        let shard = its_shard(runtime);
+        let held = (runtime.shards.as_mut().unwrap()).hold_in_the_lane(shard);
+        publish(runtime, publisher, PLAIN, TOPIC, b'b');
+        settle(runtime);
+        swap(runtime, REVOKED);
+        publish(runtime, publisher, PLAIN, OTHER, b'c');
+        settle(runtime);
+        drop(held);
+        let read = payloads(runtime, &mut subscribed, 1, true);
+        assert_eq!((read.as_str(), revoked_drops(directory)), ("c", 1));
+    });
+}
+
 /// The rules in force as it leaves decide: a right taken and given back
 /// while the message waits changes nothing.
 #[test]

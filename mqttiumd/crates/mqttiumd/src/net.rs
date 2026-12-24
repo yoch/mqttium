@@ -908,6 +908,13 @@ impl ShardInbox {
         self.wake.wake();
     }
 
+    /// Whether the end of a write waits in it.
+    #[cfg(test)]
+    pub fn holds_an_ended_write(&self) -> bool {
+        let queue = self.queue.lock().expect("shard inbox");
+        (queue.iter()).any(|event| matches!(event, ShardIoEvent::Written { .. }))
+    }
+
     pub fn drain_into(&self, out: &mut VecDeque<ShardIoEvent>, limit: usize) -> usize {
         if !self.pending.load(Ordering::Acquire) {
             return 0;
