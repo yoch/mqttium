@@ -1127,6 +1127,37 @@ fn a_client_is_read_for_whatever_waits_behind_the_message_it_lacks() {
     assert!(owner.has_ready_work(TARGET));
 }
 
+/// What a session holds is what its connection may still be sent. A message of
+/// the last one that was acknowledged, and that the store has still to know,
+/// hides nothing. One that was not is read again first: what waits behind it
+/// does not count.
+#[test]
+fn a_message_of_the_last_connection_is_waited_for_unless_it_is_over() {
+    for over in [true, false] {
+        let mut owner = world();
+        let (effect, last, _) = given(&mut owner, TARGET, 0, 1).unwrap();
+        whole(&mut owner, effect, last);
+        if over {
+            let finish = acknowledged(&mut owner, 1, &claimed(0));
+            assert!(matches!(finish[..], [(_, Effect::Persist { .. }), ..]));
+        }
+        apply(
+            &mut owner,
+            Input::ConnectionClosed {
+                connection: CONNECTION,
+            },
+        );
+        let connection = ConnectionGeneration::new(11);
+        resume(&mut owner, connection);
+        for index in [1, 2] {
+            assert_eq!(given(&mut owner, TARGET, index, 40).is_some(), over);
+        }
+        assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40));
+        let held = owner.pubsub.deliveries.held(TARGET, connection);
+        assert_eq!(held, if over { 2 * weight(40) } else { 0 });
+    }
+}
+
 /// A read that finds no room is told how much it lacks, with a sixteenth more,
 /// and who holds it: the connections that have something to write, with all
 /// that their sessions hold. One that wrote what it was given is not there.

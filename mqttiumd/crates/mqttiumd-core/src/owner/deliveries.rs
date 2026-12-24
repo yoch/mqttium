@@ -1310,9 +1310,9 @@ impl Deliveries {
     }
 
     /// What `connection` holds of the messages of `session`. From
-    /// `CLIENT_BYTES` on, what follows a message without its content is not
-    /// counted: it leaves after the read of that one. O(rows not sent) then, and
-    /// O(rows) if there is such a message.
+    /// `CLIENT_BYTES` on, what waits behind a message without its content is not
+    /// counted: it leaves after the read of that one. O(rows not sent) then, or
+    /// O(rows) where `SessionDeliveries::waiting_candidates` gives them all.
     pub(super) fn held(&self, session: SessionId, connection: ConnectionGeneration) -> u64 {
         let Some(sd) = self.session(session) else {
             return 0;
@@ -1320,18 +1320,22 @@ impl Deliveries {
         if sd.loaded < CLIENT_BYTES {
             return sd.loaded;
         }
-        let missing = (sd.waiting_candidates(connection).iter())
-            .map(|index| &self.rows[index])
-            .filter(|d| !d.retired && d.wants_content(connection))
+        let waiting = || {
+            (sd.waiting_candidates(connection).iter())
+                .map(|index| &self.rows[index])
+                .filter(|d| !d.retired)
+        };
+        let missing = waiting()
+            .filter(|d| d.wants_content(connection))
             .map(Delivery::cursor)
             .min();
-        missing.map_or(sd.loaded, |missing| {
-            (sd.all.iter())
-                .map(|index| &self.rows[index])
-                .filter(|d| d.cursor() < missing)
+        let behind: u64 = missing.map_or(0, |missing| {
+            waiting()
+                .filter(|d| d.cursor() > missing)
                 .map(Delivery::loaded_bytes)
                 .sum()
-        })
+        });
+        sd.loaded.saturating_sub(behind)
     }
 
     /// The connections that have a content to write whose end they report, and
