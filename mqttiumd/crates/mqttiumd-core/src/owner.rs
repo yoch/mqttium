@@ -4509,7 +4509,8 @@ impl Owner {
             if let Ok(target_index) = u16::try_from(idx)
                 && remaining_slots > 0
                 && self.pubsub.has_room(running_bytes, bytes)
-                && let Some((target_gen, out_packet_id)) = self.plan_inline_claim_target(*target, running_bytes, bytes)
+                && let Some((target_gen, out_packet_id)) =
+                    self.plan_inline_claim_target(*target, running_bytes, bytes)
             {
                 remaining_slots -= 1;
                 running_bytes = running_bytes.saturating_add(bytes);
