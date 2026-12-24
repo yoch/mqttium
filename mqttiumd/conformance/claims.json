@@ -6575,10 +6575,10 @@
       },
       "excludes": "Excludes losing, changing, or reordering payload bytes when an MQTT 3.1.1 PUBLISH body arrives across three TCP writes.",
       "reviewed": {
-        "by": "independent review, one time of the broker",
-        "at": "a730b6ebb5fd",
+        "by": "independent review, a packet whole at hand",
+        "at": "637f9a565",
         "witness": "c517909b19bfd687a5531199c96db1e464ca1e4b7ac47c16621c7a14ff1582c3",
-        "mutant": "b9d20f6af4204c449c0a3e595e5bb2786b7006f0148fd1f8f395d9e63171e6eb"
+        "mutant": "8389d36d3827c2e78209fc90e8f7ea0da86d05ce88115db24bfb2ecde6eaa727"
       }
     },
     {
@@ -7463,10 +7463,10 @@
       },
       "excludes": "Excludes losing or reversing either of two MQTT 5 QoS 0 PUBLISH packets sent in a single TCP write.",
       "reviewed": {
-        "by": "independent review, one time of the broker",
-        "at": "a730b6ebb5fd",
+        "by": "independent review, a packet whole at hand",
+        "at": "637f9a565",
         "witness": "6dc808b47a05a800f578a41777e4872789e27656191e55b7fd9adb01bddb9b12",
-        "mutant": "9b02325de38e5c7a97713688134f22210a9476655f5cde1366ccbd77bae8d7b9"
+        "mutant": "04e52eaa7db7072f3c5596178cd0e612734d33f12e1f2ee3c2257c42a9dc2077"
       }
     },
     {
