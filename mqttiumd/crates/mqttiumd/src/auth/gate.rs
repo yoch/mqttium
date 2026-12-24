@@ -555,10 +555,11 @@ impl AuthState {
         cancel: &crate::sync::Arc<AtomicBool>,
         wake: &crate::wake::Wake,
     ) -> Result<(), Refused> {
+        let credentials = &waiting.connect.credentials;
         let (Some(table), Some(user), Some(password)) = (
             self.scope(waiting.listener).passwords.clone(),
-            waiting.connect.credentials.user_name.clone(),
-            waiting.connect.credentials.password.clone(),
+            credentials.user_name.as_ref().map(Arc::downgrade),
+            credentials.password.as_ref().map(Arc::downgrade),
         ) else {
             return Err(Refused::Stopped);
         };

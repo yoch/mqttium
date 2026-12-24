@@ -894,7 +894,7 @@ fn a_will_due_during_an_event_is_published_once_the_event_ends() {
         let bob = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("bob".into()),
-                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"watcher")

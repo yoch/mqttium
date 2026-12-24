@@ -487,7 +487,7 @@ fn a_connect_that_waits_is_checked_once_under_the_table_a_reload_installed() {
         let (new, mut new_client) = peer(runtime);
         runtime.peers.get_mut(&new).unwrap().source = Some(A);
         let mut connect = alice(b"new-password", codec::Version::V5);
-        connect.credentials.password = Some(zeroize::Zeroizing::new(b"alice-new".to_vec()));
+        connect.credentials.password = Some(zeroize::Zeroizing::new(b"alice-new".to_vec()).into());
         runtime.wait_for_credentials(new, connect).unwrap();
         write_config_of(directory, &[&cheap_line("alice", "alice-new")], None);
         runtime.reload.request.raise();

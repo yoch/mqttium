@@ -78,11 +78,11 @@ pub struct Connect {
 /// The User Name and Password of a CONNECT. An empty field counts as
 /// absent, as Mosquitto counts it: an empty User Name is no User Name, an
 /// empty Password no Password. The Password is wiped when dropped and never
-/// printed.
+/// printed. Both are shared with the thread that checks them.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Credentials {
-    pub user_name: Option<Box<str>>,
-    pub password: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub user_name: Option<std::sync::Arc<str>>,
+    pub password: Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>>,
     /// The User Name or Password Flag was set, whatever the fields held.
     pub flagged: bool,
 }
@@ -96,10 +96,10 @@ impl Credentials {
             user_name: user_name
                 .filter(|name| !name.is_empty())
                 .and_then(|name| std::str::from_utf8(name).ok())
-                .map(Box::from),
+                .map(std::sync::Arc::from),
             password: password
                 .filter(|password| !password.is_empty())
-                .map(|password| zeroize::Zeroizing::new(password.to_vec())),
+                .map(|password| zeroize::Zeroizing::new(password.to_vec()).into()),
         }
     }
 }

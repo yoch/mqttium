@@ -725,7 +725,7 @@ pub(super) fn alice(client: &[u8], version: codec::Version) -> codec::Connect {
         version,
         credentials: codec::Credentials {
             user_name: Some("alice".into()),
-            password: Some(zeroize::Zeroizing::new(b"alice-pw".to_vec())),
+            password: Some(zeroize::Zeroizing::new(b"alice-pw".to_vec()).into()),
             flagged: true,
         },
         ..connect_packet(client)
@@ -973,7 +973,7 @@ fn reconcile_removed_users_will_is_handled_once() {
         let bob = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("bob".into()),
-                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"watcher")
@@ -1304,7 +1304,7 @@ fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_
         let connect = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("alice".into()),
-                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"a")
@@ -1365,7 +1365,7 @@ fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
         let connect = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("alice".into()),
-                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"a")
@@ -1441,7 +1441,7 @@ fn reconcile_a_user_with_nothing_at_sighup_gets_no_copy_she_may_no_longer_read()
         let bob = |client: &[u8]| codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("bob".into()),
-                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(client)
@@ -1558,7 +1558,7 @@ fn reconcile_a_user_connecting_between_swap_and_purge_is_held() {
         let bob = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("bob".into()),
-                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"publisher")
@@ -1702,7 +1702,7 @@ fn logged_in(
     let mut connect = codec::Connect {
         credentials: codec::Credentials {
             user_name: Some(user.into()),
-            password: Some(zeroize::Zeroizing::new(b"pw".to_vec())),
+            password: Some(zeroize::Zeroizing::new(b"pw".to_vec()).into()),
             flagged: true,
         },
         ..connect_packet(client)
@@ -1981,7 +1981,7 @@ fn reconcile_a_session_owner_reconnecting_between_swap_and_purge_is_held() {
                 codec::Connect {
                     credentials: codec::Credentials {
                         user_name: Some("bob".into()),
-                        password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                        password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                         flagged: true,
                     },
                     ..connect_packet(b"publisher")

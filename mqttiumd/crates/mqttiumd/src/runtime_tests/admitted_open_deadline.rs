@@ -3694,7 +3694,7 @@ fn a_chained_reload_keeps_the_admission_order_of_the_holds_it_carries() {
                 codec::Connect {
                     credentials: codec::Credentials {
                         user_name: Some("bob".into()),
-                        password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                        password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                         flagged: true,
                     },
                     ..connect_packet(b"carried-bob")
