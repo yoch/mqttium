@@ -342,9 +342,10 @@ connections that hold the most is dropped, the oldest first
 leaves a gap.
 
 Abstracted away: the limit in bytes, which moves. It is `QOS0_BYTES` =
-256 KiB, twice as many each time the client has taken all that was in flight
-while others waited, as far as half of the queue goes for all the connections,
-and 256 KiB again once nothing is left for the client. The properties below hold whatever it is,
+256 KiB, twice as many each time the client was given as much as its limit and
+has taken it all while others waited, as far as half of the queue goes for all
+the connections, and 256 KiB again once nothing is left for the client. The
+properties below hold whatever it is,
 because a lane with nothing in flight always has room, one that is among those
 to serve sends a message even if its limit fell since, and the plan and the
 application of the end of a frame ask the same function

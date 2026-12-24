@@ -241,14 +241,22 @@ messages loaded for all of them fill less than half of the share; past that
 half, for one that has less than 64 KiB.
 
 What is being written at QoS 0 does not give way to another message, so each
-client has a limit for it: 256 KiB, and the message that passes it. One that
-has taken all it was given while others waited for it may have twice as much the
-next time. All of them together never have more than half of the share that way,
-nor one of them more than it leaves to the others: a quarter of the share if it
-is alone. It is back at 256 KiB when nothing is left for it. A client that read
-quickly and stops can thus keep a quarter of the share, until it is closed as
-below or takes it. What the system keeps for its connection counts as taken,
-even if the client reads nothing.
+client has a limit for it: 256 KiB, and the message that passes it. One that was
+given as much as its limit, and has taken it all while others waited for it, may
+have twice as much the next time. What goes past 256 KiB each stays within half
+of the share for all of them together. One of them gets no more than it leaves
+to the others: a quarter of the share if it is alone. Each may pass these limits
+by one message. A client is back at 256 KiB when nothing is left for it. One
+that read quickly and stops can thus keep a quarter of the share, until it is
+closed as below or takes it.
+
+What the system keeps for its connection counts as taken, even if the client
+reads nothing. The broker then has at most 256 KiB and one message more being
+written for it than the system keeps: together, about twice what the system
+keeps. Measured with messages of 64 KiB for a client that never reads, on the
+machine of the broker, with the default buffers and two I/O threads, this was
+256 KiB with a steady 50 MiB/s, and 1,600 to 2,048 KiB after bursts of 64
+messages at once. The system kept 2.6 to 4.1 MiB in the first case.
 
 That limit is also what a client can get in one turn of the broker, in which a
 publisher can send 32 messages. A quarter of the share is that many messages of
