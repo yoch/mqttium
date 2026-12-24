@@ -6133,13 +6133,15 @@ impl Runtime<'_> {
         }
         // A wake serves the oldest packet that waits, ahead of everything
         // else and without moving the others. A subscription change lets
-        // what waits for the end of the last one go before it.
+        // what waits for the end of the last one go before it. That may
+        // hand the box on, which may close a client and serve this line:
+        // the wake is read again.
+        if self.change_is_next()
+            && let Some(input) = self.before_change()?
+        {
+            return Ok(Some(input));
+        }
         if self.deferred_retries > 0 {
-            if self.change_is_next()
-                && let Some(input) = self.before_change()?
-            {
-                return Ok(Some(input));
-            }
             self.deferred_retries -= 1;
             if let Some(head) = self.deferred_inputs.front() {
                 self.others_went &= !Self::is_subscription_change(head);

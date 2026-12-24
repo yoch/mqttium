@@ -392,6 +392,87 @@ fn a_read_without_room_stops_the_line_of_subscriptions_until_room_returns() {
     });
 }
 
+/// One change is with the store. Another waits, and a session end behind it.
+/// The box of 64 effects holds 17 for a client that does not read, and this
+/// client is lost: the next pass finds it out when the change that waits
+/// gives way, as it hands the box on to make room for the session end. The
+/// change that waits is of the lost client (`own`), or of another.
+fn a_client_lost_as_a_subscription_gives_way(own: bool) {
+    let gate = Arc::new(TurnGate::default());
+    let writer = TestWriter::DurableGated(Arc::clone(&gate));
+    with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
+        let renewed = runtime.owner.renew_box(
+            &mut runtime._authority,
+            NonZeroUsize::new(64).unwrap(),
+            NonZeroU32::new(65_536).unwrap(),
+        );
+        assert!(renewed.is_ok(), "{renewed:?}");
+        let (first, mut receiving) = qos0_order::client(runtime, b"first", 8);
+        let (other, mut other_receiving) = qos0_order::client(runtime, b"other", 8);
+        let (leaving, _leaving) = connected(runtime, b"leaving");
+        let (slow, _slow) = qos0_order::client(runtime, b"slow", 8);
+        until(runtime, |r| {
+            r.frames.is_empty() && !r.owner.will_discovery_owed()
+        });
+        gate.close();
+        runtime.packet(first, 0x82, subscribe(1)).unwrap();
+        until(runtime, |r| {
+            !r.inflight.is_empty() && r.owner.outbox_is_empty()
+        });
+        runtime.peers[&slow].io.hold_output(true);
+        if !own {
+            // A frame of it not written yet: its close serves the line.
+            runtime.packet(slow, 0xc0, Vec::new()).unwrap();
+            runtime.drain_inputs().unwrap();
+            assert!(runtime.frames_of(slow));
+        }
+        let output = &runtime.peers[&slow].io;
+        while output
+            .try_send_outgoing(reply_permits::unreported())
+            .is_ok()
+        {}
+        for _ in 0..17 {
+            runtime.packet(slow, 0xc0, Vec::new()).unwrap();
+        }
+        let waits = if own { slow } else { other };
+        runtime.packet(waits, 0x82, subscribe(2)).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.close(leaving, "test_close").unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.peers[&slow].io.close();
+        // The wake of the line, which a dispatch that gives places back
+        // grants it.
+        runtime.retry_deferred();
+        assert_eq!(runtime.owner.outbox().free_slots(), 64 - 17);
+        assert!(runtime.change_gives_way() && runtime.lifecycle.has_candidates());
+        runtime.drain_inputs().unwrap();
+        assert!(
+            (runtime.peers.get(&slow)).is_none_or(|peer| peer.retire_code().is_some()),
+            "the lost client is still there: {}",
+            runtime.rest_report()
+        );
+        assert_eq!(left(runtime), usize::from(!own));
+        gate.free();
+        assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
+        if !own {
+            assert_eq!(served_frame(runtime, &mut other_receiving).0, 0x90);
+        }
+        until(runtime, |r| {
+            r.lifecycle.is_empty() && r.lifecycle_inflight.is_empty()
+        });
+    });
+}
+
+#[test]
+fn a_subscription_that_gives_way_may_leave_the_line_with_its_client() {
+    a_client_lost_as_a_subscription_gives_way(true);
+}
+
+#[test]
+fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
+    a_client_lost_as_a_subscription_gives_way(false);
+}
+
 /// The operations the owner drew before `operation`, of any kind.
 fn drawn_before(operation: OperationId) -> u64 {
     operation.sequence().get()

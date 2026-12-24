@@ -363,7 +363,7 @@ fn a_collection_behind_thirty_two_injected_copies_is_applied() {
 
 /// A frame that reports nothing when it is written (a PINGRESP), to fill
 /// a connection's output queue.
-fn unreported() -> net::Write {
+pub(super) fn unreported() -> net::Write {
     net::Write {
         expiry: None,
         correlation: None,

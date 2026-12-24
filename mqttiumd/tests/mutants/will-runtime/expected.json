@@ -1,0 +1,14 @@
+{
+  "format": "mqttiumd.will-runtime-mutants",
+  "schema_version": 1,
+  "scope": "steps of the runtime that serve the Wills beside the session commands and the subscription changes; not network qualification",
+  "mutants": [
+    {
+      "name": "turn-read-before-giving-way",
+      "source": "mqttiumd/crates/mqttiumd/src/runtime.rs",
+      "patch": "turn-read-before-giving-way.mutant",
+      "test": "runtime::tests::will_behind_subscription::a_subscription_that_gives_way_may_leave_the_line_with_its_client",
+      "reason": "attempt to subtract with overflow"
+    }
+  ]
+}
