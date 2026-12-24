@@ -1195,6 +1195,15 @@ fn broker_own_close(code: &str) -> bool {
     matches!(code, "outgoing_packet_limit" | "outgoing_encode_failed")
 }
 
+/// What the journal says of a SUBSCRIBE with a filter that its client may not
+/// use, once for each.
+fn subscribe_denied(generation: ConnectionGeneration) -> serde_json::Value {
+    json!({
+        "connection": generation.get().to_string(),
+        "details": {"stage": "subscribe", "reason": 0x87},
+    })
+}
+
 /// A DISCONNECT may not raise a Session Expiry Interval of zero set by the
 /// CONNECT: a protocol error.
 fn disconnect_expiry_forbidden(connect: SessionExpiry, disconnect: Option<SessionExpiry>) -> bool {
@@ -1649,18 +1658,17 @@ impl Peer {
 /// order, and acknowledged once (codec `Packet::Requests`). No other packet
 /// of its connection is taken while it lasts.
 struct Requests {
-    packet_id: mqttiumd_contract::ids::InboundPacketId,
-    unsubscribe: bool,
-    /// The unit requests the core has not been given yet.
-    parts: VecDeque<InboundPacket>,
-    /// One entry per filter of the request: a code the codec decided, or
-    /// `None` for a filter a unit request answers.
-    answers: Vec<Option<u8>>,
-    /// The codes the unit requests were answered with so far, in order, as
-    /// this protocol version writes them.
-    served: Vec<u8>,
+    /// What the core has not been given yet, read from `body`.
+    left: codec::FilterRequests,
+    /// The packet, as it came.
+    body: net::FrameBytes,
+    /// The codes of the filters served so far, in order, as this protocol
+    /// version writes them.
+    codes: Vec<u8>,
     /// A unit request is with the core and its answer has not come back.
     awaiting: bool,
+    /// The journal says that this client may not use one of the filters.
+    denied: bool,
 }
 struct DeferredPublish {
     packet: InboundPacket,
@@ -6211,11 +6219,31 @@ impl Runtime<'_> {
         if requests.awaiting {
             return Ok(());
         }
-        if !requests.parts.is_empty() {
-            if room < 2 {
-                return Ok(());
+        if !requests.left.is_read(&requests.body) && room < 2 {
+            return Ok(());
+        }
+        if let Some(mut packet) = requests
+            .left
+            .next_request(&requests.body, &mut requests.codes)
+            .map_err(|error| Failure::plain(error.code()))?
+        {
+            // Each unit request is authorized as a request of its own. An
+            // UNSUBSCRIBE was, whole, when it came (`packet_at`).
+            if let Some(security) = &self.security
+                && let InboundPacket::Subscribe {
+                    filters, denied, ..
+                } = &mut packet
+            {
+                let Some(principal) = p.io.principal() else {
+                    return self.close(generation, "tls_principal_missing");
+                };
+                *denied = security.policy.denied_filters(principal, filters);
+                if *denied != 0 && !std::mem::replace(&mut requests.denied, true) {
+                    self.events
+                        .emit("authorization_refused", subscribe_denied(generation))
+                        .map_err(event_failure)?;
+                }
             }
-            let packet = requests.parts.pop_front().expect("checked above");
             requests.awaiting = true;
             p.ingress = p
                 .ingress
@@ -6233,26 +6261,24 @@ impl Runtime<'_> {
         // Every unit request is answered: one code per filter, in the order
         // of the request.
         let version = p.version.unwrap_or_default();
-        let mut served = requests.served.iter().copied();
-        let codes: Vec<u8> = requests
-            .answers
-            .iter()
-            .filter_map(|answer| answer.or_else(|| served.next()))
-            .collect();
-        let silent = requests.unsubscribe && version == codec::Version::V311;
-        if (!silent && codes.len() != requests.answers.len()) || served.next().is_some() {
+        let unsubscribe = requests.left.unsubscribe;
+        let silent = unsubscribe && version == codec::Version::V311;
+        if !silent && requests.codes.len() != requests.left.filters {
             return Err(Failure::plain("requests_answers_mismatch"));
         }
-        let Ok(bytes) =
-            codec::encode_filter_ack(version, requests.packet_id, requests.unsubscribe, &codes)
-        else {
+        let Ok(bytes) = codec::encode_filter_ack(
+            version,
+            requests.left.packet_id,
+            unsubscribe,
+            &requests.codes,
+        ) else {
             return self.close(generation, "failure_without_wire_ack");
         };
         if bytes.len() > p.max_packet as usize {
             return self.close(generation, "outgoing_packet_limit");
         }
         #[cfg(feature = "mutants")]
-        let bytes = crate::mutant::assembled_suback(version, requests.unsubscribe, bytes);
+        let bytes = crate::mutant::assembled_suback(version, unsubscribe, bytes);
         let write = net::Write {
             expiry: None,
             correlation: None,
@@ -6260,13 +6286,13 @@ impl Runtime<'_> {
             payload: None,
             report: net::WriteReport::None,
         };
-        let sent = if shards_active && !requests.unsubscribe {
+        let sent = if shards_active && !unsubscribe {
             p.io.try_send_suback(write)
         } else {
             p.io.try_send_outgoing(write)
         };
         if sent.is_ok() {
-            let notify_session = (!requests.unsubscribe).then_some(p.session).flatten();
+            let notify_session = (!unsubscribe).then_some(p.session).flatten();
             cold.requests = None;
             p.gc_cold();
             self.progress = self.progress.wrapping_add(1);
@@ -7066,23 +7092,25 @@ impl Runtime<'_> {
             if let Some((policy, principal)) = policy
                 && let Some(packet) = &decoded
             {
-                let parts: &[InboundPacket] = match packet {
-                    codec::Packet::Core(packet) | codec::Packet::TimedPublish { packet, .. } => {
-                        std::slice::from_ref(packet)
-                    }
-                    codec::Packet::Requests { parts, .. } => parts,
-                    _ => &[],
+                let Some(principal) = principal else {
+                    return refused("tls_principal_missing");
                 };
-                if !parts.is_empty() {
-                    let Some(principal) = principal else {
-                        return refused("tls_principal_missing");
-                    };
-                    if parts.iter().any(|part| {
-                        !matches!(part, InboundPacket::Subscribe { .. })
-                            && !policy.allows_packet(principal, part)
-                    }) {
-                        return refused("not_authorized");
+                let allowed = match packet {
+                    // A SUBSCRIBE is refused by filter, not whole.
+                    codec::Packet::Core(InboundPacket::Subscribe { .. }) => true,
+                    codec::Packet::Core(packet) | codec::Packet::TimedPublish { packet, .. } => {
+                        policy.allows_packet(principal, packet)
                     }
+                    codec::Packet::Requests(requests) => {
+                        !requests.unsubscribe
+                            || requests
+                                .stored(body)
+                                .all(|filter| policy.allows_filter(principal, filter))
+                    }
+                    _ => true,
+                };
+                if !allowed {
+                    return refused("not_authorized");
                 }
             }
             if first >> 4 == 3
@@ -13916,7 +13944,7 @@ impl Runtime<'_> {
         if let Some(security) = &self.security {
             let needs_auth = matches!(
                 decoded,
-                Packet::Core(_) | Packet::TimedPublish { .. } | Packet::Requests { .. }
+                Packet::Core(_) | Packet::TimedPublish { .. } | Packet::Requests(_)
             );
             if needs_auth {
                 let Some(principal) = self
@@ -13926,48 +13954,35 @@ impl Runtime<'_> {
                 else {
                     return self.close(generation, "tls_principal_missing");
                 };
-                let mut filters_denied = false;
-                let mut authorize = |packet: &mut InboundPacket| -> Option<&'static str> {
-                    if let InboundPacket::Subscribe {
+                let policy = &security.policy;
+                let refused_stage = match &mut decoded {
+                    Packet::Core(InboundPacket::Subscribe {
                         filters, denied, ..
-                    } = packet
-                    {
-                        for (index, filter) in filters.as_slice().iter().enumerate() {
-                            if !security
-                                .policy
-                                .allows_filter(principal, filter.filter.as_slice())
-                            {
-                                *denied |= 1 << index;
-                            }
+                    }) => {
+                        *denied = policy.denied_filters(principal, filters);
+                        if *denied != 0 {
+                            self.events
+                                .emit("authorization_refused", subscribe_denied(generation))
+                                .map_err(event_failure)?;
                         }
-                        filters_denied |= *denied != 0;
                         None
-                    } else if !security.policy.allows_packet(principal, packet) {
-                        Some(if matches!(packet, InboundPacket::Publish { .. }) {
-                            "publish"
-                        } else {
-                            "unsubscribe"
-                        })
+                    }
+                    Packet::Core(packet) | Packet::TimedPublish { packet, .. } => (!policy
+                        .allows_packet(principal, packet))
+                    .then_some(if matches!(packet, InboundPacket::Publish { .. }) {
+                        "publish"
                     } else {
-                        None
-                    }
+                        "unsubscribe"
+                    }),
+                    // The unit requests of a SUBSCRIBE are authorized as they
+                    // are served (`serve_requests`).
+                    Packet::Requests(requests) => (requests.unsubscribe
+                        && !requests
+                            .stored(&body)
+                            .all(|filter| policy.allows_filter(principal, filter)))
+                    .then_some("unsubscribe"),
+                    _ => None,
                 };
-                let mut refused_stage: Option<&'static str> = None;
-                match &mut decoded {
-                    Packet::Core(packet) | Packet::TimedPublish { packet, .. } => {
-                        refused_stage = authorize(packet);
-                    }
-                    // Each unit request is authorized as a request of its own.
-                    Packet::Requests { parts, .. } => {
-                        for packet in parts.iter_mut() {
-                            if let Some(stage) = authorize(packet) {
-                                refused_stage = Some(stage);
-                                break;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
                 if let Some(stage) = refused_stage {
                     #[cfg(feature = "mutants")]
                     if stage == "publish"
@@ -13979,17 +13994,6 @@ impl Runtime<'_> {
                         return Ok(());
                     }
                     return self.authorization_refusal(generation, stage, None);
-                }
-                if filters_denied {
-                    self.events
-                        .emit(
-                            "authorization_refused",
-                            json!({
-                                "connection":generation.get().to_string(),
-                                "details":{"stage":"subscribe","reason":0x87}
-                            }),
-                        )
-                        .map_err(event_failure)?;
                 }
             }
         }
@@ -14055,16 +14059,11 @@ impl Runtime<'_> {
                 ConnectAdmission::Pending => self.wait_for_credentials(generation, connect),
                 ConnectAdmission::Answered => Ok(()),
             },
-            Packet::Requests {
-                packet_id,
-                unsubscribe,
-                parts,
-                answers,
-            } => {
+            Packet::Requests(requests) => {
                 if !p.connected {
                     return self.close(generation, "packet_before_connack");
                 }
-                if shards_active && !unsubscribe {
+                if shards_active && !requests.unsubscribe {
                     p.io.owe_suback();
                 }
                 let cold = p.cold_mut();
@@ -14072,12 +14071,11 @@ impl Runtime<'_> {
                     return Err(Failure::plain("requests_overlap"));
                 }
                 cold.requests = Some(Requests {
-                    packet_id,
-                    unsubscribe,
-                    parts: parts.into(),
-                    answers,
-                    served: Vec::new(),
+                    left: requests,
+                    body,
+                    codes: Vec::with_capacity(requests.filters),
                     awaiting: false,
+                    denied: false,
                 });
                 self.pending_peers.insert(generation);
                 self.serve_requests(generation)

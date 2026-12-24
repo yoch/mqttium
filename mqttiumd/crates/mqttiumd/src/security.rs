@@ -3,6 +3,7 @@
 use crate::capacities::Capacities;
 use crate::codec;
 use mqttiumd_contract::packet::InboundPacket;
+use mqttiumd_contract::pubsub::{FilterList, SubscriptionFilter};
 use mqttiumd_store_sqlite::StoragePolicy;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
@@ -634,6 +635,19 @@ impl Policy {
                 .subscribe_exact
                 .binary_search_by(|rule| rule.as_bytes().cmp(filter))
                 .is_ok()
+    }
+
+    /// Which `filters` of a SUBSCRIBE the client may not use, a bit for each.
+    pub fn denied_filters(
+        &self,
+        principal: Principal,
+        filters: &FilterList<SubscriptionFilter>,
+    ) -> u8 {
+        (0..)
+            .zip(filters.as_slice())
+            .fold(0, |denied, (index, item)| {
+                denied | (u8::from(!self.allows_filter(principal, item.filter.as_slice())) << index)
+            })
     }
 
     pub fn allows_packet(&self, principal: Principal, packet: &InboundPacket) -> bool {

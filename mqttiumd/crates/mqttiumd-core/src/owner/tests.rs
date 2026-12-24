@@ -277,6 +277,9 @@ fn authority(incarnation: u64, epoch: u64) -> OwnerAuthority {
     OwnerAuthority::from_grant(grant, bound(2)).expect("small")
 }
 
+/// What the topic of the publications, `p1/example`, counts beside the payload.
+const TOPIC_BYTES: u64 = 10;
+
 fn config() -> OwnerConfig {
     OwnerConfig {
         max_sessions: bound(3),
@@ -286,7 +289,7 @@ fn config() -> OwnerConfig {
         session_qos2_exchanges: NonZeroU32::MAX,
         account: AccountId::new(9),
         outgoing_bytes: 1 << 26,
-        payload_bytes: PayloadBytes::new(16),
+        payload_bytes: PayloadBytes::new(16 + 3 * TOPIC_BYTES),
         resolution_delay: LogicalDuration::new(5),
         retained_operations: bound(4),
         remembered_connections: bound(4),
@@ -1902,7 +1905,7 @@ fn qos1_admission_is_durable_without_a_pubrel_slot() {
     );
     assert_eq!(
         used(&world),
-        (4, 1),
+        (14, 1),
         "pending operations still cost volatile credits"
     );
     assert_eq!(world.phase(7), PENDING);
@@ -1928,7 +1931,7 @@ fn qos1_unknown_admission_uses_the_same_operation_and_emits_no_ack() {
             operation: flight.operation
         }
     );
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
     assert_eq!(
         world.flights.len(),
         1,
@@ -2004,7 +2007,7 @@ fn qos1_reused_identifier_precedes_the_old_puback_write_receipt() {
     let mut world = World::connected();
     let first = world.submit(qos1_publish(7, 11, false));
     let old_ack = qos1_commit(&mut world, &first, 11);
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
     assert_eq!(
         world.phase(7),
         None,
@@ -2019,11 +2022,11 @@ fn qos1_reused_identifier_precedes_the_old_puback_write_receipt() {
         first.facts, second.facts,
         "equal bytes and DUP still form a new publication"
     );
-    assert_eq!(used(&world), (8, 2));
+    assert_eq!(used(&world), (28, 2));
     world.applied(written(&old_ack));
     assert_eq!(
         used(&world),
-        (4, 1),
+        (14, 1),
         "only the old occurrence released its lease"
     );
     assert_eq!(world.in_flight(7).operation, second.operation);
@@ -2031,7 +2034,7 @@ fn qos1_reused_identifier_precedes_the_old_puback_write_receipt() {
     let new_ack = qos1_commit(&mut world, &second, 12);
     assert_ne!(old_ack.0, new_ack.0);
     absorbed(&mut world, written(&old_ack));
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
     world.applied(written(&new_ack));
     assert_eq!(used(&world), (0, 0));
     assert!(world.owner.slots.is_empty());
@@ -2062,7 +2065,7 @@ fn qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does() {
         connection.generation = ConnectionGeneration::new(11);
     }
     absorbed(&mut world, wrong);
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
     world.applied(written(&ack));
     assert_eq!(used(&world), (0, 0));
     absorbed(&mut world, written(&ack));
@@ -2108,7 +2111,7 @@ fn qos1_refusal_uses_a_puback_reason_and_retains_its_credit_until_terminal() {
                 pubrel: None,
             }
         );
-        assert_eq!(used(&world), (4, 1));
+        assert_eq!(used(&world), (14, 1));
         world.applied(written(&effects[0]));
         assert_eq!(used(&world), (0, 0));
         let next = world.submit(qos1_publish(7, 2, true));
@@ -2198,13 +2201,13 @@ fn qos1_ack_slots_are_bounded_and_a_matching_receipt_reclaims_exactly_one() {
     ));
     assert_eq!(world.snapshot(), before);
     world.applied(written(&first_ack));
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
     let third = world.submit(qos1_publish(7, 3, false));
     assert_ne!(second.operation, third.operation);
     absorbed(&mut world, written(&first_ack));
-    assert_eq!(used(&world), (8, 2));
+    assert_eq!(used(&world), (28, 2));
     world.applied(written(&second_ack));
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
     assert_eq!(world.in_flight(7).operation, third.operation);
 }
 
@@ -2237,7 +2240,7 @@ fn qos1_closed_generation_finishes_unaccepted_ack_but_keeps_unknown_admission() 
     world.applied(Input::ConnectionClosed {
         connection: ConnectionGeneration::new(CONN),
     });
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
     assert_eq!(world.in_flight(7).operation, unknown_admission.operation);
     assert!(world.sent(committed(&unknown_admission)).is_empty());
     assert_eq!(
@@ -2262,7 +2265,7 @@ fn qos1_takeover_releases_old_ack_but_not_a_new_generation_occurrence() {
     assert_ne!(first.operation, second.operation);
     absorbed(&mut world, written(&old_ack));
     assert_eq!(world.in_flight(7).operation, second.operation);
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
 }
 
 #[test]
@@ -2308,7 +2311,7 @@ fn qos1_and_qos2_share_active_packet_identifiers_but_not_old_frame_receipts() {
     let second = world.submit(publish(7));
     world.applied(written(&old_ack));
     assert_eq!(world.in_flight(7).operation, second.operation);
-    assert_eq!(used(&world), (7, 1));
+    assert_eq!(used(&world), (17, 1));
     assert_eq!(world.sent(committed(&second)), ["EmitPubrec"]);
     absorbed(&mut world, written(&old_ack));
     assert_eq!(world.phase(7), AWAIT);
@@ -2322,7 +2325,7 @@ fn qos1_and_qos2_share_active_packet_identifiers_but_not_old_frame_receipts() {
     let qos1 = world.submit(qos1_publish(7, 20, false));
     let new_ack = qos1_commit(&mut world, &qos1, 20);
     absorbed(&mut world, written(&old_comp));
-    assert_eq!(used(&world), (4, 1));
+    assert_eq!(used(&world), (14, 1));
     world.applied(written(&new_ack));
     assert_eq!(used(&world), (0, 0));
 }
@@ -2342,7 +2345,7 @@ fn qos1_cannot_change_the_qos_of_an_active_identifier_or_accept_pubrel() {
         assert_eq!(world.in_flight(7).operation, admission.operation);
         assert_eq!(
             used(&world),
-            (4, 1),
+            (14, 1),
             "uncertain work survives transport rejection"
         );
     }
@@ -2371,7 +2374,7 @@ fn qos1_retained_puback_keeps_its_frozen_publish_occurrence_after_pi_reuse() {
         "late adapter acceptance cannot infer the reused PI's new order"
     );
     assert_eq!(world.owner.slots.len(), 2);
-    assert_eq!(used(&world), (8, 2));
+    assert_eq!(used(&world), (28, 2));
 }
 
 fn qos1_pending_world() -> World {
@@ -2543,7 +2546,7 @@ fn rule_inbound_qos2_absent_publish_admit() {
         }
     );
     // The exchange is charged to the account of the owner.
-    assert_eq!(used(&world), (7, 1));
+    assert_eq!(used(&world), (17, 1));
 }
 
 #[test]
@@ -3447,7 +3450,7 @@ fn held_acknowledgements_leave_one_after_the_other_with_the_receipts() {
             max_deliveries: bound(3),
             session_qos2_exchanges: NonZeroU32::MAX,
             outgoing_bytes: 1 << 26,
-            payload_bytes: PayloadBytes::new(32),
+            payload_bytes: PayloadBytes::new(32 + 3 * TOPIC_BYTES),
             ..config()
         };
         let mut world = World::with(roomy, EPOCH, CAPACITY);
@@ -3541,7 +3544,7 @@ fn a_session_holds_a_bounded_number_of_exchanges_across_its_connections() {
         max_deliveries: bound(8),
         session_qos2_exchanges: bound(2),
         outgoing_bytes: 1 << 26,
-        payload_bytes: PayloadBytes::new(64),
+        payload_bytes: PayloadBytes::new(64 + 8 * TOPIC_BYTES),
         ..config()
     };
     let mut world = World::with(bounded, EPOCH, CAPACITY);
@@ -3638,9 +3641,9 @@ fn an_exchange_that_awaits_its_pubrel_holds_no_payload() {
     let mut world = World::connected();
     let earlier = world.submit(ordered(CONN, 7, Qos::ExactlyOnce, 1));
     let later = world.submit(ordered(CONN, 8, Qos::ExactlyOnce, 2));
-    assert_eq!(used(&world), (14, 2));
+    assert_eq!(used(&world), (34, 2));
     assert!(world.sent(committed(&later)).is_empty());
-    assert_eq!(used(&world), (14, 2), "a held answer keeps its payload");
+    assert_eq!(used(&world), (34, 2), "a held answer keeps its payload");
     world.applied(committed(&earlier));
     assert_eq!(
         answered(&world.drain()),
@@ -3665,7 +3668,7 @@ fn an_exchange_that_awaits_its_pubrel_holds_no_payload() {
     world.applied(transport_closed(CONN));
     assert_eq!(world.phase(8), AWAIT);
     // The admission still pending keeps its seven bytes.
-    assert_eq!(used(&world), (7, 2));
+    assert_eq!(used(&world), (17, 2));
 }
 
 /// Only publications of the same connection precede one another: an
@@ -3849,7 +3852,7 @@ fn a_topic_without_a_route_is_admitted_with_no_target() {
     assert!(admit.targets.is_empty());
     assert_eq!(admit.costs.references, References::ZERO);
     assert_eq!(admit.costs.payload_bytes, PayloadBytes::ZERO);
-    assert_eq!(used(&world), (0, 1));
+    assert_eq!(used(&world), (9, 1), "its topic");
 }
 
 #[test]
@@ -3859,7 +3862,7 @@ fn an_admission_waits_for_the_credits_of_its_owner() {
         amount,
         wake: WakeCondition::ResourceReleased,
     };
-    // Payload bytes: 16 for the owner, 7 for each exchange.
+    // Bytes: 46 for the owner, 17 for each exchange, its topic included.
     let mut world = World::connected();
     let first = world.submit(publish(7));
     let _ = world.submit(publish_with(CONN, 8, Qos::ExactlyOnce, b"abc"));
@@ -3887,7 +3890,87 @@ fn an_admission_waits_for_the_credits_of_its_owner() {
     // The end of an exchange is the release that was waited for.
     assert_eq!(world.sent(rejected(&first)), ["EmitPubrecRefusal"]);
     let _ = world.submit(publish(9));
-    assert_eq!(used(&world), (10, 2));
+    assert_eq!(used(&world), (30, 2));
+}
+
+/// A publication holds all that its packet carries while the store has not
+/// answered: one byte of payload with a topic and 60 KiB of properties counts
+/// them, at QoS 1 and 2 in the account of the publications, retained at QoS 0
+/// in the room of the list. The third finds no room, and enters once an answer
+/// gives it. What the store counts for each is its payload.
+#[test]
+fn a_publication_counts_its_topic_and_its_properties() {
+    use crate::contract::properties::{PublishProperties, UserProperties};
+    let pair = (&b"name"[..], &[b'v'; 60 << 10][..]);
+    let properties = PublishProperties {
+        user_properties: UserProperties::from_pairs([pair]).expect("short"),
+        ..PublishProperties::default()
+    };
+    let one = TOPIC_BYTES + 1 + properties.wire_len() as u64;
+    let publication = |order: u16, qos| {
+        let mut input = ordered(CONN, order, qos, u64::from(order));
+        if let Input::Packet {
+            packet:
+                InboundPacket::Publish {
+                    properties: to,
+                    payload,
+                    retain,
+                    packet_id,
+                    ..
+                },
+            ..
+        } = &mut input
+        {
+            *to = Some(properties.clone().into());
+            *payload = bytes(b"x");
+            if qos == Qos::AtMostOnce {
+                (*retain, *packet_id) = (true, None);
+            }
+        }
+        input
+    };
+    for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        let roomy = OwnerConfig {
+            max_exchanges: bound(8),
+            max_deliveries: bound(8),
+            payload_bytes: PayloadBytes::new(2 * one + 1),
+            ..config()
+        };
+        let mut world = World::with(roomy, EPOCH, CAPACITY);
+        world.applied(page(&fixture(EPOCH), true));
+        assert_eq!(world.sent(connect(CONN, b"p1-producer")), ["EmitConnack"]);
+        assert!(world.sent(product_settings(CONN, 8)).is_empty());
+        world.owner.lifecycle_enabled = true;
+        let mut commands = Vec::new();
+        for order in [1, 2] {
+            world.applied(publication(order, qos));
+            commands.extend(world.drain().into_iter().filter_map(|(id, effect)| {
+                let Effect::Persist { command } = effect else {
+                    return None;
+                };
+                Some((id, command.recipe.operation()))
+            }));
+        }
+        assert_eq!(commands.len(), 2, "{qos:?}");
+        let StepOutcome::NeedCapacity { input, .. } = world.step(publication(3, qos)) else {
+            panic!("{qos:?}: it takes room that is not there")
+        };
+        assert_eq!(input, publication(3, qos), "{qos:?}");
+        let (effect, operation) = commands[0];
+        let refused = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
+        world.applied(Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(refused),
+        });
+        // An exchange at QoS 1 ends once its PUBACK is written.
+        for sent in world.drain() {
+            if answer_of(qos) == "PUBACK" && kinds(core::slice::from_ref(&sent)) == ["EmitPuback"] {
+                world.applied(written(&sent));
+            }
+        }
+        world.applied(input);
+    }
 }
 
 #[test]
@@ -3922,10 +4005,10 @@ fn a_publish_no_credit_can_ever_cover_closes_its_connection() {
             topic(b"p1/example/longer"),
         ),
         (
-            "a payload above the account of the owner",
+            "a publication above the account of the owner",
             OwnerConfig {
                 outgoing_bytes: 1 << 26,
-                payload_bytes: PayloadBytes::new(6),
+                payload_bytes: PayloadBytes::new(6 + TOPIC_BYTES),
                 ..config()
             },
             publish(7),

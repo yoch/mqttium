@@ -777,8 +777,8 @@ impl EffectSink for Sink<'_, '_> {
                     let part_of = matches!(frame, OutboundFrame::Unsuback { .. });
                     let part = cold.requests.as_mut().filter(|requests| {
                         requests.awaiting
-                            && Some(requests.packet_id.get()) == packet_id
-                            && requests.unsubscribe == part_of
+                            && Some(requests.left.packet_id.get()) == packet_id
+                            && requests.left.unsubscribe == part_of
                     });
                     if given_up || part.is_some() {
                         let version = peer.version.unwrap_or_default();
@@ -788,7 +788,7 @@ impl EffectSink for Sink<'_, '_> {
                         };
                         if let Some(requests) = part {
                             requests
-                                .served
+                                .codes
                                 .extend_from_slice(codec::filter_ack_codes(version, &bytes));
                             requests.awaiting = false;
                         }

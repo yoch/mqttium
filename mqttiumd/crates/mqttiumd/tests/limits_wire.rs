@@ -2917,6 +2917,69 @@ mod tls {
     }
 }
 
+/// The rules of a client apply to each filter of a SUBSCRIBE, whatever their
+/// number, and the journal says it once. An UNSUBSCRIBE with a filter that the
+/// client may not use is refused whole, wherever that filter stands: nothing
+/// before it is removed.
+#[test]
+fn the_rules_of_a_client_apply_to_every_filter_of_a_long_request() {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-limits-rules-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pki = tls::pki(&dir, &["sensor".to_owned()]);
+    let args = tls::args(&pki);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let broker = Broker::start(&args);
+    // It may read under `atelier`, the sensor may publish this topic.
+    let topic = "atelier/capteur-1";
+    let mut dashboard = tls::TlsClient::open_as(broker.addr, &pki.dashboard).expect("handshake");
+    dashboard.send(&connect("dashboard", true, 600, None));
+    let (first, connack) = dashboard.read().expect("CONNACK");
+    assert_eq!((first, connack[1]), (0x20, 0));
+
+    let mut names: Vec<String> = (0..20).map(|i| format!("atelier/{i}")).collect();
+    let mut codes = vec![0; 20];
+    names[0] = topic.to_owned();
+    for i in [2, 9, 19] {
+        (names[i], codes[i]) = (format!("other/{i}"), 0x87);
+    }
+    (names[12], codes[12]) = (format!("atelier/{}", "f".repeat(2_000)), 0x97);
+    let filters: Vec<_> = names.iter().map(|name| (name.as_str(), 0)).collect();
+    dashboard.send(&subscribe(1, &filters));
+    let (first, suback) = dashboard.read().expect("SUBACK");
+    assert_eq!((first, &suback[3..]), (0x90, &codes[..]));
+    let refused = || broker.count(|e| kind(e) == "authorization_refused");
+    let start = Instant::now();
+    while refused() == 0 && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(refused(), 1);
+
+    let mut names: Vec<String> = (0..11).map(|i| format!("atelier/{i}")).collect();
+    names[0] = topic.to_owned();
+    names[10] = "other/2".to_owned();
+    let filters: Vec<_> = names.iter().map(String::as_str).collect();
+    dashboard.send(&unsubscribe(2, &filters));
+    assert_eq!(dashboard.read(), Some((0xe0, vec![0x87, 0])));
+    assert_eq!(dashboard.read(), None);
+
+    let mut dashboard = tls::TlsClient::open_as(broker.addr, &pki.dashboard).expect("handshake");
+    dashboard.send(&connect("dashboard", false, 0, None));
+    let (first, connack) = dashboard.read().expect("CONNACK");
+    assert_eq!((first, &connack[..2]), (0x20, &[1, 0][..]));
+    let mut sensor = tls::TlsClient::open(broker.addr, &pki).expect("handshake");
+    assert_eq!(sensor.connect("sensor"), 0);
+    sensor.send(&publish(topic, 0, false, 0, None, b"kept"));
+    let (first, body) = dashboard.read().expect("PUBLISH");
+    assert_eq!(first, 0x30);
+    assert!(body.ends_with(b"kept"));
+    drop(broker);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The TLS handshake limit (64 connections authenticating at once): with
 /// 63 clients that sent their ClientHello and nothing more, a 64th
 /// completes its handshake and is served; with 64 such clients, the next one

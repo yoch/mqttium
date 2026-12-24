@@ -155,17 +155,89 @@ pub enum Packet {
     },
     /// A valid SUBSCRIBE or UNSUBSCRIBE the core does not take as one
     /// request: more filters than its request holds, or a filter longer
-    /// than the profile stores. It is served as the unit requests `parts`,
-    /// in order, and acknowledged once. `answers` has one entry per filter
-    /// of the request: the code of a filter the profile cannot store, or
-    /// `None` for a filter given to the core. The size of the packet is the
-    /// only bound on the number of filters.
-    Requests {
-        packet_id: InboundPacketId,
-        unsubscribe: bool,
-        parts: Vec<InboundPacket>,
-        answers: Vec<Option<u8>>,
-    },
+    /// than the profile stores.
+    Requests(FilterRequests),
+}
+
+/// A SUBSCRIBE or UNSUBSCRIBE served as several unit requests, in order, and
+/// acknowledged once. Its body, checked whole, stays as it came: each unit
+/// request is read from it when its turn comes, so the size of the packet
+/// bounds both the number of filters and what they hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilterRequests {
+    pub packet_id: InboundPacketId,
+    pub unsubscribe: bool,
+    /// Its filters, and so the codes of its acknowledgement.
+    pub filters: usize,
+    version: Version,
+    longest: usize,
+    /// Where the next filter begins in the body.
+    at: usize,
+}
+
+impl FilterRequests {
+    /// Whether every filter of `body` was read.
+    #[must_use]
+    pub fn is_read(&self, body: &[u8]) -> bool {
+        self.at == body.len()
+    }
+
+    /// The next unit request, of `MAX_FILTERS` filters at most, none after
+    /// the last. The codes of the filters before it that the profile cannot
+    /// store go to `codes`: those of the request before are there already.
+    pub fn next_request(
+        &mut self,
+        body: &[u8],
+        codes: &mut Vec<u8>,
+    ) -> Result<Option<InboundPacket>, Error> {
+        let mut input = Cursor {
+            bytes: body,
+            at: self.at,
+        };
+        let mut unit = Vec::with_capacity(MAX_FILTERS);
+        while unit.len() < MAX_FILTERS && !input.is_empty() {
+            let filter = Filter::read(self.version, self.unsubscribe, &mut input)?;
+            if filter.storable(self.longest) {
+                unit.push(filter);
+            } else if unit.is_empty() {
+                codes.push(unstorable(self.version, self.unsubscribe));
+            } else {
+                // Read again after the codes of this request.
+                break;
+            }
+            self.at = input.at;
+        }
+        if unit.is_empty() {
+            return Ok(None);
+        }
+        unit_request(
+            self.version,
+            self.packet_id,
+            self.unsubscribe,
+            &unit,
+            self.longest,
+        )
+        .map(Some)
+    }
+
+    /// The filters left in `body` that go to the core.
+    pub fn stored<'a>(&self, body: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        let Self {
+            version,
+            unsubscribe,
+            longest,
+            at,
+            ..
+        } = *self;
+        let mut input = Cursor { bytes: body, at };
+        std::iter::from_fn(move || {
+            (!input.is_empty())
+                .then(|| Filter::read(version, unsubscribe, &mut input).ok())
+                .flatten()
+        })
+        .filter(move |filter| filter.storable(longest))
+        .map(|filter| filter.text)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1719,6 +1791,152 @@ pub fn disconnect_reason(reason: u8) -> Vec<u8> {
     vec![0xe0, 2, reason, 0]
 }
 
+/// A filter of a SUBSCRIBE or UNSUBSCRIBE, as its packet carries it.
+struct Filter<'a> {
+    text: &'a [u8],
+    separators: usize,
+    qos: Qos,
+    options: SubscriptionOptions,
+}
+
+impl<'a> Filter<'a> {
+    fn read(version: Version, unsubscribe: bool, input: &mut Cursor<'a>) -> Result<Self, Error> {
+        #[cfg(feature = "mutants")]
+        let text = if crate::mutant::filter_utf8_unchecked(version, unsubscribe) {
+            input.binary()?
+        } else {
+            input.string()?
+        };
+        #[cfg(not(feature = "mutants"))]
+        let text = input.string()?;
+        let (shared, separators) = filter(version, text)?;
+        if unsubscribe {
+            return Ok(Self {
+                text,
+                separators,
+                qos: Qos::AtLeastOnce,
+                options: SubscriptionOptions::DEFAULT,
+            });
+        }
+        let options = input.byte()?;
+        #[cfg(feature = "mutants")]
+        let options = if version == Version::V5
+            && options & 0xc0 != 0
+            && crate::mutant::active(crate::mutant::Mutant::SubscribeReservedOptionBitsAccepted)
+        {
+            options & !0xc0
+        } else {
+            options
+        };
+        let reserved = if version == Version::V311 {
+            options & !3
+        } else {
+            options & 0xc0
+        };
+        if reserved != 0 {
+            return Err(malformed("ReservedSubscriptionOptionBits"));
+        }
+        #[cfg(feature = "mutants")]
+        let options = crate::mutant::retain_handling(version, options);
+        #[cfg(feature = "mutants")]
+        let options = if version == Version::V5
+            && options & 4 != 0
+            && crate::mutant::active(crate::mutant::Mutant::NoLocalIgnored)
+        {
+            options & !4
+        } else {
+            options
+        };
+        #[cfg(feature = "mutants")]
+        let shared_no_local = shared
+            && options & 4 != 0
+            && !crate::mutant::active(crate::mutant::Mutant::SharedNoLocalAccepted);
+        #[cfg(not(feature = "mutants"))]
+        let shared_no_local = shared && options & 4 != 0;
+        if options & 3 == 3 || (options >> 4) & 3 == 3 || shared_no_local {
+            return Err(protocol("InvalidSubscriptionOptions"));
+        }
+        if shared {
+            // Shared Subscription Available 0 was announced.
+            return Err(Error {
+                reason: 0x9e,
+                ..protocol("SharedSubscriptionsNotSupported")
+            });
+        }
+        Ok(Self {
+            text,
+            separators,
+            qos: Qos::from_wire(options & 3).ok_or_else(|| protocol("InvalidSubscriptionQos"))?,
+            options: SubscriptionOptions::from_bits(options & !3)
+                .ok_or_else(|| protocol("InvalidSubscriptionOptions"))?,
+        })
+    }
+
+    fn storable(&self, longest: usize) -> bool {
+        self.text.len() <= longest && self.separators <= MAX_SEPARATORS
+    }
+}
+
+/// What a filter of more levels than a store keeps is answered, which holds
+/// no subscription and can hold none, and one longer than a SUBSCRIBE may
+/// carry: a limit of the broker for every client (0x97), not a filter that
+/// this one may not use (0x8F).
+fn unstorable(version: Version, unsubscribe: bool) -> u8 {
+    #[cfg(feature = "mutants")]
+    if !unsubscribe
+        && version == Version::V311
+        && crate::mutant::active(crate::mutant::Mutant::SubackV311UnstorableCode)
+    {
+        return 0x97;
+    }
+    match (unsubscribe, version) {
+        (false, Version::V5) => 0x97,
+        (false, Version::V311) => 0x80,
+        (true, _) => 0x11,
+    }
+}
+
+/// The request of the core for the filters of `unit`, `MAX_FILTERS` at most.
+#[cfg_attr(not(feature = "mutants"), expect(unused_variables))]
+fn unit_request(
+    version: Version,
+    packet_id: InboundPacketId,
+    unsubscribe: bool,
+    unit: &[Filter<'_>],
+    longest: usize,
+) -> Result<InboundPacket, Error> {
+    if unsubscribe {
+        let mut filters = Vec::with_capacity(unit.len());
+        for Filter { text, .. } in unit {
+            #[cfg(feature = "mutants")]
+            let generalized = crate::mutant::unsubscribe_filter(version, text);
+            #[cfg(feature = "mutants")]
+            let text = &generalized.as_deref().unwrap_or(text);
+            filters.push(
+                SharedBytes::copy_from(text, longest).map_err(|_| oversized("FilterTooLarge"))?,
+            );
+        }
+        return Ok(InboundPacket::Unsubscribe {
+            packet_id,
+            filters: FilterList::copy_from(&filters).map_err(|_| oversized("TooManyFilters"))?,
+        });
+    }
+    let mut filters = Vec::with_capacity(unit.len());
+    for filter in unit {
+        filters.push(SubscriptionFilter {
+            filter: SharedBytes::copy_from(filter.text, longest)
+                .map_err(|_| oversized("FilterTooLarge"))?,
+            qos: filter.qos,
+            options: filter.options,
+        });
+    }
+    Ok(InboundPacket::Subscribe {
+        packet_id,
+        filters: FilterList::copy_from(&filters).map_err(|_| oversized("TooManyFilters"))?,
+        denied: 0,
+    })
+}
+
 fn subscribe(
     version: Version,
     body: &[u8],
@@ -1744,161 +1962,41 @@ fn subscribe(
     if input.is_empty() && !empty_accepted {
         return Err(protocol("EmptySubscriptionList"));
     }
-    let mut parsed = Vec::with_capacity(MAX_FILTERS);
     let outside = props.unsupported;
-    // What a filter of more levels than a store keeps is answered, which holds
-    // no subscription and can hold none, and one longer than a SUBSCRIBE may
-    // carry: a limit of the broker for every client (0x97), not a filter that
-    // this one may not use (0x8F). An UNSUBSCRIBE may name a longer one,
+    // An UNSUBSCRIBE may name a filter longer than a SUBSCRIBE may carry,
     // stored under a larger bound.
-    let unstorable = match (unsubscribe, version) {
-        (false, Version::V5) => 0x97,
-        (false, Version::V311) => 0x80,
-        (true, _) => 0x11,
-    };
     let longest = if unsubscribe {
         MAX_TOPIC_BYTES
     } else {
         bounds.max_topic
     };
-    let mut count = 0usize;
-    let mut answers = Vec::with_capacity(MAX_FILTERS);
+    // Every filter is checked before the first is served; the first ones
+    // alone are kept, for the ordinary case.
+    let mut requests = FilterRequests {
+        packet_id,
+        unsubscribe,
+        filters: 0,
+        version,
+        longest,
+        at: input.at,
+    };
+    let mut unit = Vec::with_capacity(MAX_FILTERS);
     while !input.is_empty() {
-        #[cfg(feature = "mutants")]
-        let text = if crate::mutant::filter_utf8_unchecked(version, unsubscribe) {
-            input.binary()?
-        } else {
-            input.string()?
-        };
-        #[cfg(not(feature = "mutants"))]
-        let text = input.string()?;
-        let (shared, separators) = filter(version, text)?;
-        let mut qos = Qos::AtLeastOnce;
-        let mut subscription_options = SubscriptionOptions::DEFAULT;
-        if !unsubscribe {
-            let options = input.byte()?;
-            #[cfg(feature = "mutants")]
-            let options = if version == Version::V5
-                && options & 0xc0 != 0
-                && crate::mutant::active(crate::mutant::Mutant::SubscribeReservedOptionBitsAccepted)
-            {
-                options & !0xc0
-            } else {
-                options
-            };
-            let reserved = if version == Version::V311 {
-                options & !3
-            } else {
-                options & 0xc0
-            };
-            if reserved != 0 {
-                return Err(malformed("ReservedSubscriptionOptionBits"));
-            }
-            #[cfg(feature = "mutants")]
-            let options = crate::mutant::retain_handling(version, options);
-            #[cfg(feature = "mutants")]
-            let options = if version == Version::V5
-                && options & 4 != 0
-                && crate::mutant::active(crate::mutant::Mutant::NoLocalIgnored)
-            {
-                options & !4
-            } else {
-                options
-            };
-            #[cfg(feature = "mutants")]
-            let shared_no_local = shared
-                && options & 4 != 0
-                && !crate::mutant::active(crate::mutant::Mutant::SharedNoLocalAccepted);
-            #[cfg(not(feature = "mutants"))]
-            let shared_no_local = shared && options & 4 != 0;
-            if options & 3 == 3 || (options >> 4) & 3 == 3 || shared_no_local {
-                return Err(protocol("InvalidSubscriptionOptions"));
-            }
-            if shared {
-                // Shared Subscription Available 0 was announced.
-                return Err(Error {
-                    reason: 0x9e,
-                    ..protocol("SharedSubscriptionsNotSupported")
-                });
-            }
-            qos = Qos::from_wire(options & 3).ok_or_else(|| protocol("InvalidSubscriptionQos"))?;
-            subscription_options = SubscriptionOptions::from_bits(options & !3)
-                .ok_or_else(|| protocol("InvalidSubscriptionOptions"))?;
-        }
-        count += 1;
-        let storable = text.len() <= longest && separators <= MAX_SEPARATORS;
-        #[cfg(feature = "mutants")]
-        if !storable
-            && !unsubscribe
-            && version == Version::V311
-            && crate::mutant::active(crate::mutant::Mutant::SubackV311UnstorableCode)
-        {
-            answers.push(Some(0x97));
-            continue;
-        }
-        if storable {
-            answers.push(None);
-            parsed.push((text, qos, subscription_options));
-        } else {
-            answers.push(Some(unstorable));
+        let filter = Filter::read(version, unsubscribe, &mut input)?;
+        requests.filters += 1;
+        if unit.len() < MAX_FILTERS && filter.storable(longest) {
+            unit.push(filter);
         }
     }
     if outside {
         return Err(unsupported("SubscriptionOptionsOutsideProfile"));
     }
-    let whole = parsed.len() == count && count <= MAX_FILTERS;
-    let mut parts = Vec::with_capacity(parsed.len().div_ceil(MAX_FILTERS));
-    for unit in parsed.chunks(MAX_FILTERS) {
-        let part = if unsubscribe {
-            let mut filters = Vec::with_capacity(unit.len());
-            for (text, _, _) in unit {
-                #[cfg(feature = "mutants")]
-                let generalized = crate::mutant::unsubscribe_filter(version, text);
-                #[cfg(feature = "mutants")]
-                let text = &generalized.as_deref().unwrap_or(text);
-                filters.push(
-                    SharedBytes::copy_from(text, longest)
-                        .map_err(|_| oversized("FilterTooLarge"))?,
-                );
-            }
-            InboundPacket::Unsubscribe {
-                packet_id,
-                filters: FilterList::copy_from(&filters)
-                    .map_err(|_| oversized("TooManyFilters"))?,
-            }
-        } else {
-            let mut filters = Vec::with_capacity(unit.len());
-            for (text, qos, options) in unit {
-                filters.push(SubscriptionFilter {
-                    filter: SharedBytes::copy_from(text, longest)
-                        .map_err(|_| oversized("FilterTooLarge"))?,
-                    qos: *qos,
-                    options: *options,
-                });
-            }
-            InboundPacket::Subscribe {
-                packet_id,
-                filters: FilterList::copy_from(&filters)
-                    .map_err(|_| oversized("TooManyFilters"))?,
-                denied: 0,
-            }
-        };
-        parts.push(part);
+    // An empty list, read by a mutant alone, is answered with no code.
+    if unit.is_empty() || unit.len() < requests.filters {
+        return Ok(Packet::Requests(requests));
     }
-    // Only an empty list read by a mutant has no part: it goes the way of
-    // a request of several parts, answered with no code.
-    #[cfg(feature = "mutants")]
-    let whole = whole && !parts.is_empty();
-    if whole {
-        // The ordinary case: one request the core takes as it is.
-        return Ok(Packet::Core(parts.remove(0)));
-    }
-    Ok(Packet::Requests {
-        packet_id,
-        unsubscribe,
-        parts,
-        answers,
-    })
+    // The ordinary case: one request the core takes as it is.
+    unit_request(version, packet_id, unsubscribe, &unit, longest).map(Packet::Core)
 }
 
 fn puback(version: Version, body: &[u8]) -> Result<Packet, Error> {
@@ -3337,51 +3435,61 @@ mod tests {
         // A valid request the core does not take as one is served as unit
         // requests, in order, and answered once.
         let id = InboundPacketId::new(1).unwrap();
-        let split = |packet: Packet| -> (bool, Vec<usize>, Vec<Option<u8>>) {
-            let Packet::Requests {
-                packet_id,
-                unsubscribe,
-                parts,
-                answers,
-            } = packet
-            else {
+        // Their sizes, and the codes in the order of the filters: 1 for each
+        // that the core is given.
+        let split = |packet: Packet, body: &[u8]| -> (bool, Vec<usize>, Vec<u8>) {
+            let Packet::Requests(mut requests) = packet else {
                 panic!("unit requests expected, got {packet:?}");
             };
-            assert_eq!(packet_id, id);
-            let sizes = parts
-                .iter()
-                .map(|part| match part {
+            assert_eq!(requests.packet_id, id);
+            let stored: Vec<_> = requests.stored(body).collect();
+            let (mut sizes, mut codes, mut served) = (vec![], vec![], vec![]);
+            while let Some(part) = requests.next_request(body, &mut codes).unwrap() {
+                let filters: Vec<_> = match part {
                     InboundPacket::Subscribe {
                         packet_id, filters, ..
-                    } if !unsubscribe => {
-                        assert_eq!(*packet_id, id);
-                        filters.as_slice().len()
+                    } if !requests.unsubscribe => {
+                        assert_eq!(packet_id, id);
+                        let filters = filters.as_slice().iter();
+                        filters.map(|item| item.filter.clone()).collect()
                     }
-                    InboundPacket::Unsubscribe { packet_id, filters } if unsubscribe => {
-                        assert_eq!(*packet_id, id);
-                        filters.as_slice().len()
+                    InboundPacket::Unsubscribe { packet_id, filters } if requests.unsubscribe => {
+                        assert_eq!(packet_id, id);
+                        filters.as_slice().to_vec()
                     }
                     other => panic!("a unit request of another kind: {other:?}"),
-                })
-                .collect();
-            (unsubscribe, sizes, answers)
+                };
+                sizes.push(filters.len());
+                codes.extend(filters.iter().map(|_| 1));
+                served.extend(filters);
+            }
+            assert!(requests.is_read(body));
+            assert_eq!(codes.len(), requests.filters);
+            assert!(served.iter().map(SharedBytes::as_slice).eq(stored));
+            (requests.unsubscribe, sizes, codes)
         };
         assert_eq!(
-            split(super::decode(0x82, &too_many, BOUNDS).unwrap()),
-            (false, vec![8, 1], vec![None; 9])
+            split(super::decode(0x82, &too_many, BOUNDS).unwrap(), &too_many),
+            (false, vec![8, 1], vec![1; 9])
         );
         let mut unsubscribed = vec![0, 1, 0];
         for _ in 0..9 {
             unsubscribed.extend_from_slice(&[0, 1, b't']);
         }
         assert_eq!(
-            split(super::decode(0xa2, &unsubscribed, BOUNDS).unwrap()),
-            (true, vec![8, 1], vec![None; 9])
+            split(
+                super::decode(0xa2, &unsubscribed, BOUNDS).unwrap(),
+                &unsubscribed
+            ),
+            (true, vec![8, 1], vec![1; 9])
         );
         let legacy = [&[0u8, 1][..], &[0, 1, b't'].repeat(9)].concat();
         assert_eq!(
-            split(super::decode_for(Version::V311, 0xa2, &legacy, BOUNDS).unwrap()),
-            (true, vec![8, 1], vec![None; 9])
+            split(
+                super::decode_for(Version::V311, 0xa2, &legacy, BOUNDS).unwrap(),
+                &legacy
+            ),
+            (true, vec![8, 1], vec![1; 9])
         );
         // The one acknowledgement, of any length, in both versions.
         let codes = [0, 1, 2, 0x80, 0, 0, 0, 0, 0x97];
@@ -3420,13 +3528,35 @@ mod tests {
         ]
         .concat();
         assert_eq!(
-            split(super::decode(0x82, &long, BOUNDS).unwrap()),
-            (false, vec![], vec![Some(0x97)])
+            split(super::decode(0x82, &long, BOUNDS).unwrap(), &long),
+            (false, vec![], vec![0x97])
         );
         let both = [&long[..], &[0, 1, b't', 1]].concat();
         assert_eq!(
-            split(super::decode(0x82, &both, BOUNDS).unwrap()),
-            (false, vec![1], vec![Some(0x97), None])
+            split(super::decode(0x82, &both, BOUNDS).unwrap(), &both),
+            (false, vec![1], vec![0x97, 1])
+        );
+        // Wherever such a filter stands, its code keeps its place.
+        let some = |n: u8| -> Vec<u8> {
+            let filters = (0..n).map(|i| [0, 1, b'a' + i, 1]);
+            filters.flatten().collect()
+        };
+        let mixed = [
+            &[0u8, 1, 0][..],
+            &some(3),
+            &long[3..],
+            &some(9),
+            &long[3..],
+            &long[3..],
+        ]
+        .concat();
+        assert_eq!(
+            split(super::decode(0x82, &mixed, BOUNDS).unwrap(), &mixed),
+            (
+                false,
+                vec![3, 8, 1],
+                [&[1; 3][..], &[0x97], &[1; 9], &[0x97; 2]].concat()
+            )
         );
         let gone = [&[0u8, 1, 0][..], &2_000u16.to_be_bytes(), &[b'f'; 2_000]].concat();
         assert!(matches!(
@@ -3440,27 +3570,28 @@ mod tests {
                 let size = u16::try_from(separators).unwrap().to_be_bytes();
                 let filter = vec![b'/'; separators];
                 let body = [&[0u8, 1, 0][..], &size, &filter, options].concat();
-                super::decode(first, &body, BOUNDS).unwrap()
+                (super::decode(first, &body, BOUNDS).unwrap(), body)
             };
-            let whole = request(MAX_SEPARATORS);
-            assert!(!matches!(whole, Packet::Requests { .. }), "{whole:?}");
-            assert_eq!(
-                split(request(MAX_SEPARATORS + 1)),
-                (first == 0xa2, vec![], vec![Some(code)])
-            );
+            let (whole, _) = request(MAX_SEPARATORS);
+            assert!(!matches!(whole, Packet::Requests(_)), "{whole:?}");
+            let (refused, body) = request(MAX_SEPARATORS + 1);
+            assert_eq!(split(refused, &body), (first == 0xa2, vec![], vec![code]));
         }
         // The size of the packet is the only bound: sixty-five filters are
         // nine unit requests.
         let many = [&[0u8, 1, 0][..], &[0, 1, b't', 1].repeat(65)].concat();
         assert_eq!(
-            split(super::decode(0x82, &many, BOUNDS).unwrap()),
-            (false, vec![8, 8, 8, 8, 8, 8, 8, 8, 1], vec![None; 65])
+            split(super::decode(0x82, &many, BOUNDS).unwrap(), &many),
+            (false, vec![8, 8, 8, 8, 8, 8, 8, 8, 1], vec![1; 65])
         );
         let legacy = [&[0u8, 1][..], &[0, 1, b't'].repeat(65)].concat();
         assert_eq!(
-            split(super::decode_for(Version::V311, 0xa2, &legacy, BOUNDS).unwrap())
-                .1
-                .len(),
+            split(
+                super::decode_for(Version::V311, 0xa2, &legacy, BOUNDS).unwrap(),
+                &legacy
+            )
+            .1
+            .len(),
             9
         );
         let bytes = super::encode_publish(

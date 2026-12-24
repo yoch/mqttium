@@ -217,15 +217,18 @@ its connection (`packet_room_needed`). The others keep their time
 (`mqttiumd_partial_packet_timeout`), and one always does: a packet larger than
 the part can still arrive.
 
-The messages being accepted, from the end of their packet to the answer of the
-store, do not count in it. They have 3% of the memory, 4 MiB at least and
-64 MiB at most, and no setting changes it. A message that finds no room there
-waits. Three quarters are for the messages at QoS 1 and 2, which count their
-payload. One quarter is for the retained messages at QoS 0, which count their
-payload, their topic and their properties: one that the store did not execute
-is kept until it is sent there again, and does not hold back the messages at
-QoS 1 and 2. The longest message has room as soon as half of that quarter is
-free.
+The messages being accepted, from their admission to the answer of the store,
+do not count in it. They have 3% of the memory, 4 MiB at least and 64 MiB at
+most, and no setting changes it. Each counts its payload, its topic and its
+properties, and one that finds no room there waits. Three quarters are for the
+messages at QoS 1 and 2. One quarter is for the retained messages at QoS 0: one
+that the store did not execute is kept until it is sent there again, and does
+not hold back the messages at QoS 1 and 2. The longest message has room as soon
+as half of that quarter is free.
+
+No limit in bytes counts the packets that are whole and wait for their
+admission. Their number is limited for each connection: one that sends messages
+of 1 MiB without waiting can make the broker hold 44 MiB.
 
 A QoS 0 message counts its payload once, and its topic, its properties and 320
 bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
@@ -703,17 +706,18 @@ what the peer still sends until the connection closes, with
 names no protocol version and MQTT 3.1.1 has no packet for it: both are closed
 without one.
 
-A SUBSCRIBE or an UNSUBSCRIBE may carry as many filters as its packet holds.
-The core takes eight in one request, so a larger one is served as the sequence
-of its unit requests, in order, each authorized as a request of its own, and
-acknowledged once with one code per filter: what it leaves subscribed or
-removed is what the unit requests would leave (MQTT-3.8.4-5, MQTT-3.10.4-6).
-No other packet of the connection is taken while it lasts. A filter of a
-SUBSCRIBE longer than `mqttiumd_max_topic_bytes`, 1,024 by default, or with
-more than 200 `/`, is refused for itself (0x97, 0x80 in MQTT 3.1.1) and its
-neighbours are served: 0x97 names a limit of the broker, the same for every
-client, where 0x8F would say that this client may not use the filter. An
-UNSUBSCRIBE takes a filter of any length, which may be stored since a larger
+A SUBSCRIBE or an UNSUBSCRIBE may carry as many filters as its packet holds. The
+core takes eight in one request, so a larger one is served as the sequence of
+its unit requests, in order, each authorized as a request of its own, and
+acknowledged once with one code per filter: what it leaves subscribed or removed
+is what the unit requests would leave (MQTT-3.8.4-5, MQTT-3.10.4-6). No other
+packet of the connection is taken while it lasts. The packet is checked whole
+first, then kept as it came: each unit request is read from it when its turn
+comes. A filter of a SUBSCRIBE longer than `mqttiumd_max_topic_bytes`, 1,024 by
+default, or with more than 200 `/`, is refused for itself (0x97, 0x80 in MQTT
+3.1.1) and its neighbours are served: 0x97 names a limit of the broker, the same
+for every client, where 0x8F would say that this client may not use the filter.
+An UNSUBSCRIBE takes a filter of any length, which may be stored since a larger
 setting; one with more than 200 `/` holds no subscription (0x11 in MQTT 5). A
 topic name has the same two bounds: a PUBLISH past one closes the connection
 (0x90), and a CONNECT whose Will is past one is refused (0x90, return code 3 in
