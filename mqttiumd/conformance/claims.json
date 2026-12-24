@@ -3117,9 +3117,16 @@
       "mutant_does": "A connection closed without DISCONNECT does not publish its Will",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the test is unchanged. A lost connection still carries no decision on its Will, so the planted defect decides it: the end of the session then deletes the Will where it should make it due, and no page of Wills finds it. Covers a QoS 1 Will without RETAIN after the client closes its socket."
       },
       "excludes": "Excludes publishing the Will while the connection is alive or omitting it after connection loss in the scoped zero-Will-Delay, zero-Session-Expiry case.",
+      "reviewed": {
+        "by": "independent review, line of the Wills",
+        "at": "97f38669a",
+        "witness": "edcfc2e0ad2acc9f54639a2e879e7912b9abdf8285d4d522a7ddc7995e6750b9",
+        "mutant": "5f70a1ead7945c461872aec42957cb11bdc56f60fc1fd861c77ea3b08985b9cb"
+      },
       "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here."
     },
     {
