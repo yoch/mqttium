@@ -653,6 +653,39 @@ fn the_oldest_message_that_waits_gives_its_room() {
     assert_eq!(both(&sent), each(&[b"a", b"b3"]));
 }
 
+/// Up to a sixteenth of the room goes at once. The oldest messages leave from
+/// behind a line of commands, and what stays keeps its order.
+#[test]
+fn several_messages_give_way_behind_a_line_of_commands() {
+    use crate::contract::pubsub::Qos0DropReason::CapacityExceeded;
+    let mut world = readers_with(3 * held(TOPIC, 1) + 40 * weight(1));
+    let line = [(1, b"a"), (2, b"b"), (3, b"c")].map(|(raw, text)| given(&mut world, raw, text));
+    let texts: Vec<_> = (b'0'..).take(41).map(|text| [text]).collect();
+    let mut lost = Vec::new();
+    for (order, text) in (1..).zip(&texts) {
+        let said = live(&mut world, CONN, order, TOPIC, text);
+        assert_eq!(both(&said), nothing());
+        lost.extend(losses(&said));
+    }
+    assert_eq!(lost, [(None, 2 * 4, CapacityExceeded)]);
+    let mut sent = Vec::new();
+    for command in &line {
+        sent.extend(answered(&mut world, committed(command)));
+    }
+    // The readers take one frame after the other.
+    let mut next = 0;
+    while let Some((id, effect)) = sent.get(next) {
+        if let Effect::EmitQos0 { connection, .. } = effect {
+            let written = frame_written(*id, *connection);
+            sent.extend(answered(&mut world, written));
+        }
+        next += 1;
+    }
+    let mut all: Vec<&[u8]> = vec![b"a", b"b", b"c"];
+    all.extend(texts[4..].iter().map(|text| &text[..]));
+    assert_eq!(both(&sent), each(&all));
+}
+
 /// A message at QoS 1 is refused while the one before it, which is committed,
 /// has not left: it has the only room. The step that gives it back says so.
 #[test]

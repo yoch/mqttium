@@ -79,13 +79,31 @@ struct Queue {
     waiting: u64,
 }
 
-impl Queue {
-    /// Where the oldest message that may give way is.
-    fn oldest(&self) -> Option<usize> {
-        let mut behind = self.entries.iter().skip(1);
-        behind
-            .position(|entry| entry.state == State::Live)
-            .map(|at| at + 1)
+/// A queue whose oldest messages at QoS 0 give way. Those that stay before the
+/// next one are put aside once, however many go.
+struct Giving<'a> {
+    queue: &'a mut Queue,
+    stay: Vec<Entry>,
+}
+
+impl Giving<'_> {
+    /// The oldest message that may give way, which is then the first here. The
+    /// first of the queue is leaving.
+    fn oldest(&mut self) -> Option<&Entry> {
+        while let Some(first) = self.queue.entries.front()
+            && (self.stay.is_empty() || first.state != State::Live)
+        {
+            self.stay.extend(self.queue.entries.pop_front());
+        }
+        self.queue.entries.front()
+    }
+}
+
+impl Drop for Giving<'_> {
+    fn drop(&mut self) {
+        while let Some(entry) = self.stay.pop() {
+            self.queue.entries.push_front(entry);
+        }
     }
 }
 
@@ -241,21 +259,25 @@ impl Qos0Queues {
         let more = room / 16;
         let mut queues: Vec<_> = (self.queues.values_mut())
             .filter(|queue| queue.waiting > 0)
+            .map(|queue| Giving {
+                queue,
+                stay: Vec::new(),
+            })
             .collect();
         let mut most: BinaryHeap<_> = (queues.iter().enumerate())
-            .map(|(index, queue)| (queue.waiting, index))
+            .map(|(index, giving)| (giving.queue.waiting, index))
             .collect();
         let mut lost: Option<(Qos0Origin, u32)> = None;
         while let Some((_, index)) = most.pop() {
-            let queue = &mut *queues[index];
-            let Some(at) = queue.oldest() else {
+            let giving = &mut queues[index];
+            let Some(bytes) = giving.oldest().map(|entry| entry.bytes) else {
                 continue;
             };
-            let bytes = queue.entries[at].bytes;
             if self.taken <= room && (bytes > more || self.taken <= room - more) {
                 break;
             }
-            if let Some(entry) = queue.entries.remove(at) {
+            let queue = &mut *giving.queue;
+            if let Some(entry) = queue.entries.pop_front() {
                 let receivers = pubsub::number(entry.batch.targets.len());
                 let (_, count) = lost.get_or_insert((entry.batch.message.origin, 0));
                 *count = count.saturating_add(receivers);
