@@ -12411,8 +12411,8 @@ impl Runtime<'_> {
     /// message selected under it.
     fn swap_access(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         self.owner.set_access(policy.clone());
-        if let Some(shards) = self.shards.as_mut() {
-            shards.set_access(&policy, self.owner.access_revision());
+        if let Some(shards) = &self.shards {
+            shards.set_access(policy.clone(), self.owner.access_revision());
         }
         self.access = policy;
     }

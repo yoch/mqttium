@@ -118,6 +118,10 @@ pub(super) fn harness_sized(name: &str, room: u64, max_sessions: u32, limits: Li
         coord_rx,
         ShardInbox::new(wake.clone(), 8, 8),
         Arc::new(Notices::new(wake)),
+        SyncArc::new(CurrentAccess::new(
+            Arc::new(mqttiumd_contract::access::AllowAll),
+            0,
+        )),
         events,
         crate::session_time::testing::system(),
         limits,
