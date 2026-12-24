@@ -74,7 +74,8 @@ pub(super) struct State {
     /// nothing is read: an idle owner reads no inventory.
     pub(super) rescan: bool,
     /// A Will became Pending since the last read from the inventory's
-    /// start: the read owed finds one (`Owner::will_read_at_once`).
+    /// start, or one that waits for a receipt finds one: the read owed is
+    /// not for nothing (`Owner::will_read_at_once`).
     pub(super) due: bool,
     /// The one deadline at which the deferred Wills are read again: after
     /// a fence (record 0071) or a decided refusal, one resolution delay
@@ -339,6 +340,7 @@ impl Owner {
     pub(super) fn will_receipts_released(&mut self) {
         if self.wills.receipts {
             self.wills.rescan = true;
+            self.wills.due |= self.receipts.will_available();
         }
     }
     /// A stored delivery ended, or a retained value was cleared or
@@ -781,6 +783,10 @@ impl Owner {
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
                 self.wills.receipts |=
                     matches!(deferred, Some((_, WillDeferredReason::ReceiptCapacity)));
+                // At the end of the pass, every Will has been tried again.
+                if self.wills.receipts || next.is_none() {
+                    self.receipts.will_waits = self.wills.receipts;
+                }
                 self.wills.rescan |= again && next.is_none();
                 if retry.is_some() {
                     self.wills.retry = retry;
@@ -789,6 +795,7 @@ impl Owner {
             Change::Submit(mut flight) => {
                 self.wills.read = None;
                 self.wills.held = false;
+                self.receipts.will_waits = false;
                 if let Some(queue) = flight.queue.take() {
                     self.apply_queue(flight.in_flight.operation, *queue, oracle);
                 }

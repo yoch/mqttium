@@ -8202,7 +8202,7 @@ fn receipt_full_window_consumes_a_fenced_release_before_preparing_its_retry() {
     gc_register(&mut world);
     let release = world.submit(pubrel(7));
     assert_eq!(release.operation.sequence().get(), 1);
-    world.owner.receipts.test_fill_consumed_window();
+    world.owner.receipts.test_fill_window(usize::MAX);
     let window = crate::contract::receipts::RECEIPT_WINDOW;
     world.owner.counters.operation = Some(OperationSeq::new(window as u64 + 1));
     assert_eq!(world.owner.receipt_status().unwrap().1, window);

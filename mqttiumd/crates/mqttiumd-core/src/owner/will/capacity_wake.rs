@@ -285,9 +285,10 @@ fn collect(owner: &mut Owner) {
     );
 }
 
-/// The receipt window full of consumed receipts, the window registered:
-/// will 9 is deferred for it, and nothing owed until its retry deadline.
-fn deferred_for_receipts(owner: &mut Owner) {
+/// The receipt window registered and full, the first `consumed` receipts
+/// consumed: will 9 is deferred for it, and nothing owed until its retry
+/// deadline.
+fn deferred_for_receipts(owner: &mut Owner, consumed: usize) {
     register(owner);
     // One Will published first leaves a consumed receipt in the window.
     let (effect, operation, facts) = admission(&read(owner, &[will(8)]));
@@ -300,7 +301,7 @@ fn deferred_for_receipts(owner: &mut Owner) {
         },
     );
     settle(owner);
-    owner.receipts.test_fill_consumed_window();
+    owner.receipts.test_fill_window(consumed);
     // Another session ends with its Will: the inventory owes a read.
     owner.wills.rescan = true;
     let effects = read(owner, &[will(9)]);
@@ -615,9 +616,49 @@ fn a_published_retained_will_reads_again_a_will_refused_for_the_retained_invento
 #[test]
 fn a_receipt_collection_reads_again_a_will_deferred_for_the_receipt_window() {
     let mut owner = world();
-    deferred_for_receipts(&mut owner);
+    deferred_for_receipts(&mut owner, usize::MAX);
     collect(&mut owner);
     admitted_at_once(&mut owner, "a collection emptied the receipt window");
+}
+
+/// Whether the delivery queued to `subscriber` is claimed, or waits for a
+/// receipt.
+fn claimed(owner: &mut Owner) -> bool {
+    match owner.step(Input::WorkAvailable { session: TARGET }, WHOLE) {
+        StepOutcome::NeedCapacity { need, .. } if need.resource == Resource::ReceiptSlots => false,
+        StepOutcome::Applied { .. } => taken(owner)
+            .iter()
+            .any(|(_, effect)| matches!(effect, Effect::Persist { .. })),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A Will put off for want of a receipt gets the next one: the commands
+/// that go on with the work of the other clients take one each and never
+/// stop, and leave it that one.
+#[test]
+fn a_will_put_off_for_a_receipt_gets_the_next_one() {
+    let mut owner = world();
+    deferred_for_receipts(&mut owner, 1);
+    queued(&mut owner);
+    collect(&mut owner);
+    assert!(!claimed(&mut owner), "a delivery took the receipt");
+    assert!(
+        owner.will_read_at_once(),
+        "the Will has nothing to wait for"
+    );
+    admission(&read(&mut owner, &[will(9)]));
+}
+
+/// Once the inventory no longer holds the Will, that receipt is for all.
+#[test]
+fn a_receipt_is_kept_for_a_will_that_still_waits_only() {
+    let mut owner = world();
+    deferred_for_receipts(&mut owner, 1);
+    queued(&mut owner);
+    collect(&mut owner);
+    assert!(read(&mut owner, &[]).is_empty());
+    assert!(claimed(&mut owner), "a receipt is kept for no Will");
 }
 
 #[test]

@@ -41,6 +41,9 @@ pub(super) struct State {
     bytes: [usize; ReceiptClass::ALL.len()],
     pending: Option<Flight>,
     sweep: bool,
+    /// A Will was put off for want of a receipt: the other continuations,
+    /// which never stop, leave it the last one.
+    pub(super) will_waits: bool,
 }
 
 #[derive(Debug)]
@@ -66,6 +69,7 @@ impl State {
             bytes: [0; ReceiptClass::ALL.len()],
             pending: None,
             sweep: false,
+            will_waits: false,
         })
     }
 
@@ -77,14 +81,21 @@ impl State {
     /// continuation as long as its topic and its targets, it waits for the
     /// bytes too.
     pub(super) fn will_available(&self) -> bool {
-        self.control_available() && self.bytes[ReceiptClass::Control as usize] < RECEIPT_WILL_BYTES
+        self.room(ReceiptClass::Control) > 0
+            && self.bytes[ReceiptClass::Control as usize] < RECEIPT_WILL_BYTES
     }
 
     /// The receipts that commands of `class` can still take, `usize::MAX`
     /// without receipts: the one bound of `check`, which refuses the
     /// command that finds none, and of the lifecycle choice, which offers
-    /// none (`Owner::lifecycle_room`).
+    /// none (`Owner::lifecycle_room`). The publication of a Will finds one
+    /// more while it waits for one (`will_available`).
     pub(super) fn free(&self, class: ReceiptClass) -> usize {
+        let kept = self.will_waits && class == ReceiptClass::Control;
+        self.room(class).saturating_sub(usize::from(kept))
+    }
+
+    fn room(&self, class: ReceiptClass) -> usize {
         if !self.enabled {
             return usize::MAX;
         }
@@ -456,7 +467,12 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<(), Stop> {
         let class = ReceiptClass::of(recipe);
-        self.receipts.check(class)?;
+        // A Will is planned once it finds one, which may be the one kept.
+        if matches!(recipe, Recipe::WillPublication(_)) {
+            debug_assert!(self.receipts.will_available());
+        } else {
+            self.receipts.check(class)?;
+        }
         if self.receipts.enabled {
             let operation = recipe.operation();
             draft.receipt_issued = Some(Entry {
@@ -489,7 +505,9 @@ impl Owner {
 mod test_support {
     use super::*;
     impl State {
-        pub(crate) fn test_fill_consumed_window(&mut self) {
+        /// Fills the window; the results of the first `consumed` commands
+        /// are consumed.
+        pub(crate) fn test_fill_window(&mut self, consumed: usize) {
             let first = self.entries[0].boundary;
             // The new work took its parts last: a collection of the oldest
             // returns what the continuations had.
@@ -505,7 +523,7 @@ mod test_support {
                             through: OperationSeq::new(sequence),
                             ..first
                         },
-                        consumed: true,
+                        consumed: self.entries.len() < consumed,
                         class,
                         bytes: 0,
                     }))

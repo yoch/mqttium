@@ -4063,7 +4063,7 @@ fn message_expiry_full_receipt_window_consumes_started_before_preparing_early_ac
         key,
         FrameProgress::Started,
     ));
-    owner.receipts.test_fill_consumed_window();
+    owner.receipts.test_fill_window(usize::MAX);
     owner.counters.operation = Some(OperationSeq::new(
         crate::contract::receipts::RECEIPT_WINDOW as u64 + 1,
     ));

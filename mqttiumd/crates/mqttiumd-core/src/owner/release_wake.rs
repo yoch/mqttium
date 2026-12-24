@@ -387,7 +387,7 @@ fn a_fenced_retry_takes_precedence_over_a_requested_release() {
     assert!(applied(&mut owner, pubrel_of(1, 1)).is_empty());
     owner.set_reply_room(ReplyRoom::UNBOUNDED);
     assert_eq!(phase_of(&owner, 1), Some(ExchangePhase::ReleaseRequested));
-    owner.receipts.test_fill_consumed_window();
+    owner.receipts.test_fill_window(usize::MAX);
     owner.counters.operation = Some(OperationSeq::new(RECEIPT_WINDOW as u64 + 1));
     let kept = applied(
         &mut owner,

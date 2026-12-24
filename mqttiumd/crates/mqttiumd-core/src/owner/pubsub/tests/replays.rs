@@ -903,7 +903,7 @@ fn a_page_waits_for_a_receipt() {
     let mut owner = world();
     message_register_receipts(&mut owner);
     let mut owner = replaying_in(owner, &[(b"a", 5)]);
-    owner.receipts.test_fill_consumed_window();
+    owner.receipts.test_fill_window(usize::MAX);
     let window = crate::contract::receipts::RECEIPT_WINDOW as u64;
     owner.counters.operation = Some(OperationSeq::new(window + 1));
     assert!(asks(&mut owner, Some(5)).is_none());
