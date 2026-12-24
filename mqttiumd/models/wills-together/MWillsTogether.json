@@ -1,0 +1,360 @@
+{
+  "acceptance": 2,
+  "module": "MWillsTogether.tla",
+  "status": "specification",
+  "applies_to": "proposed",
+  "summary": "The order in which receivers and the store see several Wills that are with the store at once, and the retained QoS 0 messages that share their commits: each Will is a command of its own, given once its commit is known, and whatever comes behind a retained Will of its topic waits for its answer. With commits that fail or whose answers are lost, Wills refused alone, one whose outcome is never known, pages cut in two, and a client that comes back while its Will is due.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MWillsTogether-repaired-a-page.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "OnlyItsTopicHoldsAMessage"
+      ],
+      "property": "EveryWillComes",
+      "disabled_actions": {
+        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-messages.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "OnlyItsTopicHoldsAMessage"
+      ],
+      "property": "EveryWillComes",
+      "disabled_actions": {
+        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-two-failures.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "OnlyItsTopicHoldsAMessage"
+      ],
+      "property": "EveryWillComes",
+      "disabled_actions": {
+        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-another-topic.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "OnlyItsTopicHoldsAMessage"
+      ],
+      "property": "EveryWillComes",
+      "disabled_actions": {
+        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-the-client-comes-back.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "OnlyItsTopicHoldsAMessage"
+      ],
+      "property": "TheClientGetsIn",
+      "disabled_actions": {
+        "Again": "no message; tested in repaired-messages",
+        "MessageComes": "no message; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-the-client-of-a-retained-will.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "OnlyItsTopicHoldsAMessage"
+      ],
+      "property": "TheClientGetsIn",
+      "disabled_actions": {
+        "Again": "no message; tested in repaired-messages",
+        "MessageComes": "no message; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-an-outcome-never-known.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "OnlyItsTopicHoldsAMessage"
+      ],
+      "property": "TheOthersCome",
+      "disabled_actions": {
+        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-a-small-table.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "OnlyItsTopicHoldsAMessage"
+      ],
+      "property": "EveryWillComes",
+      "disabled_actions": {
+        "Again": "no message; tested in repaired-messages",
+        "MessageComes": "no message; tested in repaired-messages",
+        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-gives-before-the-answer.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoWillComesTwice",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-forgets-the-unknown.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoWillIsLost",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-two-on-one-topic.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-message-passes-will.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-waits-for-any-will.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OnlyItsTopicHoldsAMessage",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-asks-only-the-store.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OwnWillFirst",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-another-lane.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-takes-a-row-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneCommandEach",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-old-message-comes-back.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ReaderEndsOnTheValue",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-forgets-the-refused.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWillComes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-forgets-who-waits.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWillComes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-mut-unknown-holds-all.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "TheOthersCome",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsTogether-reach-two-wills-in-a-commit.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoWillsInACommitWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-failure-together.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFailureTogetherWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-refusal-alone.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusalAloneWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-page-in-two.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageInTwoWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-will-behind.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillBehindWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-row-passed-over.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowPassedOverWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-answer-on-its-way.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoAnswerOnItsWayWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-old-message-ended.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOldMessageEndedWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-older-value.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOlderValueWitness"
+    }
+  ]
+}

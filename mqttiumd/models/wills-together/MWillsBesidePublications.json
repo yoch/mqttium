@@ -1,0 +1,171 @@
+{
+  "acceptance": 2,
+  "module": "MWillsBesidePublications.tla",
+  "status": "specification",
+  "applies_to": "proposed",
+  "summary": "Pages of Wills and publications in one lane of the writer, neither of which ever pauses: the next read is asked for after the answers of the last page and stands in the line behind the publications that wait, so one page at most goes before each of them. With a narrow lane, and a publication that waits aside for a Will of unknown outcome.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryPublicationGoes": [
+      "MWillsBesidePublications-reach-mine-behind-a-page.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MWillsBesidePublications-repaired-every-publication.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APublicationWaitsForOnePage",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "EveryPublicationGoes",
+      "disabled_actions": {
+        "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
+        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome"
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-repaired-every-page.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APublicationWaitsForOnePage",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "ThePagesGoOn",
+      "disabled_actions": {
+        "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
+        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome"
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-repaired-an-unknown-outcome.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APublicationWaitsForOnePage",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "EveryPublicationGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWillsBesidePublications-repaired-an-unknown-outcome-page.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APublicationWaitsForOnePage",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "ThePagesGoOn",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWillsBesidePublications-repaired-a-narrow-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APublicationWaitsForOnePage",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "EveryPublicationGoes",
+      "disabled_actions": {
+        "OnTheTopic": "every outcome is known; tested in repaired-an-unknown-outcome",
+        "Settles": "every outcome is known; tested in repaired-an-unknown-outcome"
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-mut-reads-before-the-answers.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "APublicationWaitsForOnePage",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-mut-the-read-goes-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "APublicationWaitsForOnePage",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-mut-the-line-goes-first.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ThePagesGoOn",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-mut-passes-the-line.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryPublicationGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-mut-waits-in-the-line.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryPublicationGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "pending": {
+        "date": "2026-12-24",
+        "reason": "The test that the README names is not written yet, and neither is the code."
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-reach-mine-behind-a-page.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoMineBehindAPageWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-read-behind-others.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadBehindOthersWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-read-before-others.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadBeforeOthersWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-line-beside-the-one-aside.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLineBesideTheOneAsideWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-commit-of-both.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCommitOfBothWitness"
+    }
+  ]
+}
