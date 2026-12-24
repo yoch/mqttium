@@ -124,8 +124,10 @@ fn loom_activity_unfenced_mutant_fails() {
 /// Two reports of messages that only give room back (`ConnCore::mark_room`),
 /// while the coordinator, which said before an earlier wait that nothing waits
 /// for room, is about to wait for some (`Runtime::tell_if_room_waits`). It
-/// reads both before its wait or is woken from it.
-fn room_seen(say: fn(&ReadyQueue) -> bool) {
+/// reads both before its wait or is woken from it. `held`: the thread of the
+/// transport holds the connection back to the end of its pass
+/// (`CoreWakeBatch`), and asks whether room is wanted then.
+fn room_seen(held: bool, say: fn(&ReadyQueue) -> bool) {
     model(move || {
         let (ready, wake) = (ReadyQueue::new(), Wake::new());
         ready.want_room(false);
@@ -135,13 +137,25 @@ fn room_seen(say: fn(&ReadyQueue) -> bool) {
             let (ready, wake) = (ready.clone(), wake.clone());
             let (activity, reports) = (Arc::clone(&activity), Arc::clone(&reports));
             loom::thread::spawn(move || {
+                let mut batch = Vec::new();
                 for written in 1..=2 {
                     reports.store(written, Ordering::Release);
-                    if raise_activity(&activity) {
-                        ready.push(1);
-                        if ready.wanted() {
-                            wake.wake();
-                        }
+                    if !raise_activity(&activity) {
+                        continue;
+                    }
+                    if held {
+                        batch.push(1);
+                        continue;
+                    }
+                    ready.push(1);
+                    if ready.wanted() {
+                        wake.wake();
+                    }
+                }
+                if held {
+                    ready.push_batch(&mut batch);
+                    if ready.wanted() {
+                        wake.wake();
                     }
                 }
             })
@@ -167,7 +181,12 @@ fn room_seen(say: fn(&ReadyQueue) -> bool) {
 
 #[test]
 fn loom_a_report_of_room_is_read_before_the_wait_or_ends_it() {
-    room_seen(|ready| ready.want_room(true));
+    room_seen(false, |ready| ready.want_room(true));
+}
+
+#[test]
+fn loom_a_report_of_room_held_back_is_read_before_the_wait_or_ends_it() {
+    room_seen(true, |ready| ready.want_room(true));
 }
 
 /// Looking at the list before it says that room is wanted, the coordinator
@@ -178,7 +197,7 @@ fn loom_a_look_before_room_is_wanted_mutant_fails() {
     lost_signal(
         "net::activity_loom_tests::loom_a_look_before_room_is_wanted_mutant_fails",
         || {
-            room_seen(|ready| {
+            room_seen(false, |ready| {
                 let listed = !ready.queue.lock().unwrap().is_empty();
                 ready.wanted.store(true, Ordering::SeqCst);
                 listed

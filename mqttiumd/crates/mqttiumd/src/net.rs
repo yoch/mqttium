@@ -2007,8 +2007,12 @@ impl ConnCore {
     /// `mark_active` for reports that only give room back: the connection is
     /// listed as ready, and the core woken only if something waits for that
     /// room (`ReadyQueue::wanted`). A connection that is listed already takes
-    /// no wake: whatever listed it woke the core, or the core finds it before
-    /// it waits.
+    /// no wake: whatever listed it woke the core, the core finds it before it
+    /// waits, or this thread still holds it back (`CoreWakeBatch`), and asks
+    /// when it publishes it. So what a connection reports aloud comes from the
+    /// thread that may hold it back: a wake from another one would find no
+    /// connection listed. The core's own `Connection::close` is the exception,
+    /// and the end of the task follows it.
     #[cfg_attr(test, track_caller)]
     fn mark_room(&self) {
         let Some((ready, id)) = self.ready.as_ref() else {
