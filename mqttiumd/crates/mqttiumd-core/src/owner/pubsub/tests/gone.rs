@@ -1,6 +1,6 @@
 //! A command on a message that the store no longer has. The client did nothing
 //! wrong: it stays, and the message leaves the memory.
-use super::fenced_delivery::closes;
+use super::fenced_delivery::{closes, key, persisted, qos2_ack, sent};
 use super::*;
 use crate::contract::message_expiry::ExpiredDelivery;
 
@@ -80,4 +80,55 @@ fn a_message_removed_before_its_claim_closes_no_client() {
             assert!(sends(&effects, 1), "{case:?}: not sent: {effects:?}");
         }
     }
+}
+
+/// A PUBACK for a message that has already ended in the store.
+#[test]
+fn an_acknowledgement_of_a_message_that_has_ended_closes_no_client() {
+    let mut owner = world();
+    let packet_id = sent(&mut owner, Qos::AtLeastOnce);
+    let target = owner.puback_target(key(), packet_id);
+    let puback = apply(
+        &mut owner,
+        Input::ObservedPuback {
+            connection: key(),
+            packet_id,
+            reason: 0,
+            target,
+        },
+    );
+    let (effect, finish) = persisted(&puback).expect("finish");
+    let refused = apply(&mut owner, outcome(effect, &finish, NONE));
+    assert!(!closes(&refused), "{refused:?}");
+    assert!(owner.pubsub.deliveries.is_empty(), "it stays in memory");
+    assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), Some(packet_id));
+
+    // It holds back nothing of what comes after it.
+    queued(&mut owner, 1);
+    let (effect, next) = asked(&turn(&mut owner), 1).expect("the next message");
+    assert!(sends(&known(&mut owner, effect, &next), 1), "not sent");
+}
+
+/// The same with a PUBREC: the client receives its PUBREL, and the message
+/// leaves the memory at the PUBCOMP.
+#[test]
+fn a_pubrec_of_a_message_that_has_ended_is_answered() {
+    let mut owner = world();
+    let packet_id = sent(&mut owner, Qos::ExactlyOnce);
+    let pubrec = qos2_ack(&mut owner, Qos2Ack::Pubrec, packet_id);
+    let (effect, prepare) = persisted(&pubrec).expect("PUBREL readiness");
+    let mut effects = apply(&mut owner, outcome(effect, &prepare, NONE));
+    assert!(!closes(&effects), "{effects:?}");
+    effects.extend(turn(&mut owner));
+    assert!(
+        effects.iter().any(|(_, e)| matches!(e, Effect::EmitFrame {
+            frame: OutboundFrame::Pubrel { packet_id: observed }, ..
+        } if *observed == packet_id)),
+        "{effects:?}"
+    );
+    let pubcomp = qos2_ack(&mut owner, Qos2Ack::Pubcomp, packet_id);
+    let (effect, finish) = persisted(&pubcomp).expect("finish after PUBCOMP");
+    let refused = apply(&mut owner, outcome(effect, &finish, NONE));
+    assert!(!closes(&refused), "{refused:?}");
+    assert!(owner.pubsub.deliveries.is_empty());
 }

@@ -4589,11 +4589,11 @@ impl Owner {
                         finished: done,
                     })));
                 }
-                // The store no longer has the message: it expired, or a policy
-                // reload removed it, and the answer to that comes after this
-                // one, or the page that showed the message came after that
-                // answer. The client did nothing wrong: the message leaves
-                // the memory.
+                // The store no longer has the message. It had ended, it
+                // expired, or a policy reload removed it, and the answer to
+                // that comes after this one, or the page that showed the
+                // message came after that answer. The client did nothing
+                // wrong: the message leaves the memory.
                 //
                 // A store that refused a message which it still holds would
                 // contradict the owner, and nothing here would tell. The
@@ -4602,15 +4602,23 @@ impl Owner {
                 // Packet Identifier until then. The event `store_result` shows
                 // each refusal.
                 if reason == RejectReason::PreconditionFailed
-                    && matches!(
-                        d.phase,
-                        Phase::ClaimPending(_) | Phase::ConsumePending(_, _)
-                    )
+                    && !matches!(d.phase, Phase::ExpirePending(_))
                 {
-                    return Ok(Some(changed(Change::Finished {
-                        slot,
-                        finished: done,
-                    })));
+                    let change = if matches!(d.phase, Phase::PubrelPending(_)) {
+                        // The PUBREC is answered first, in its turn
+                        // (MQTT-4.3.3-4): the end of the exchange is refused
+                        // in the same way.
+                        Change::PubrelReady {
+                            slot,
+                            finished: done,
+                        }
+                    } else {
+                        Change::Finished {
+                            slot,
+                            finished: done,
+                        }
+                    };
+                    return Ok(Some(changed(change)));
                 }
                 // A fenced finish or PUBREL readiness never executed, and
                 // the acknowledgement the client sent is still to be made

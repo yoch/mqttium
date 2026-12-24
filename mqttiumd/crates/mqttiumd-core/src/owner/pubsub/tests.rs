@@ -5625,20 +5625,16 @@ fn a_fenced_discard_closes_nothing_and_is_decided_again() {
 
 #[test]
 fn a_discard_refused_for_another_reason_keeps_the_rule_of_a_refused_finish() {
-    let mut owner = limited(18, 8);
-    sized(&mut owner, 0, Qos::AtLeastOnce, false, 7);
-    let (claim, _) = claim_next(&mut owner, TARGET);
-    let (effect, discard, _) = discard_next(&mut owner, TARGET, &claim);
-    let refused = apply(
-        &mut owner,
-        Input::StoreResult {
-            effect,
-            operation: discard.recipe.operation(),
-            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed,
-            )),
-        },
-    );
+    let refuse = |reason| {
+        let mut owner = limited(18, 8);
+        sized(&mut owner, 0, Qos::AtLeastOnce, false, 7);
+        let (claim, _) = claim_next(&mut owner, TARGET);
+        let (effect, discard, _) = discard_next(&mut owner, TARGET, &claim);
+        let refusal = outcome(effect, &discard, StoreOutcome::RejectedCertain(reason));
+        let effects = apply(&mut owner, refusal);
+        (owner, effects)
+    };
+    let (owner, refused) = refuse(RejectReason::EpochClosed);
     assert!(matches!(
         &refused[..],
         [(
@@ -5651,6 +5647,14 @@ fn a_discard_refused_for_another_reason_keeps_the_rule_of_a_refused_finish() {
     ));
     assert_eq!(owner.pubsub.deliveries.len(), 1);
     assert_eq!(owner.pubsub.free_packet_id(TARGET, 4).unwrap().get(), 2);
+
+    // The message is gone: nothing is left to discard.
+    let (owner, refused) = refuse(RejectReason::PreconditionFailed);
+    assert!(
+        !(refused.iter()).any(|(_, effect)| matches!(effect, Effect::CloseConnection { .. })),
+        "{refused:?}"
+    );
+    assert!(owner.pubsub.deliveries.is_empty());
 }
 
 #[test]
