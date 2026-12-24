@@ -185,11 +185,8 @@ fn initial_compatible(conn: &Connection, origin: ReceiptOrigin) -> Result<bool, 
         )?;
         let operation = OperationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
             .map_err(|_| Fault::Corrupt)?;
-        let record = OperationRecord {
-            recipe: reader::copy_blob(row, 1, budget.max_field_bytes)?,
-            decision: decision_of(row, 2)?.decode()?,
-        };
-        if let Some(admit) = retained::receipt_bounds(operation, &record)?
+        let decision = decision_of(row, 2)?.decode()?;
+        if let Some(admit) = retained::receipt_bounds(operation, bytes, decision)?
             && (admit.first.sequence().get() == 0
                 || admit.payload.is_some_and(|p| p.sequence().get() == 0))
         {
@@ -234,18 +231,32 @@ fn receipt_keys(
     Ok(keys)
 }
 
+/// Removes the receipts and the fences of `keys`, which come in order and are
+/// all those between the first and the last of them: one range of each table,
+/// whose count is checked.
 fn remove_keys(
     conn: &Connection,
     meta: &mut Meta,
     keys: &[(OperationId, bool)],
 ) -> Result<u64, Fault> {
-    for &(operation, fence) in keys {
-        let table = if fence { "fences" } else { "operations" };
-        let count = conn
-            .prepare_cached(&format!("DELETE FROM {table} WHERE id=?1"))?
-            .execute([operation.to_be_bytes().as_slice()])?;
-        if count != 1 {
-            return Err(Fault::Corrupt);
+    if let (Some((first, _)), Some((last, _))) = (keys.first(), keys.last()) {
+        let fences = keys.iter().filter(|(_, fence)| *fence).count();
+        for (count, sql) in [
+            (
+                keys.len() - fences,
+                "DELETE FROM operations WHERE id>=?1 AND id<=?2",
+            ),
+            (fences, "DELETE FROM fences WHERE id>=?1 AND id<=?2"),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let removed = conn
+                .prepare_cached(sql)?
+                .execute([first.to_be_bytes(), last.to_be_bytes()])?;
+            if removed != count {
+                return Err(Fault::Corrupt);
+            }
         }
     }
     let removed = u64::try_from(keys.len()).map_err(|_| Fault::Corrupt)?;
@@ -318,34 +329,8 @@ pub(crate) fn prepare(
         {
             return refused(ReceiptCollectionRefusal::InvalidFrontier);
         }
-        let mut meter = reader::Meter::new(ReadBudget::COLLECTION);
-        for seq in prior.through.get() + 1..=request.through.get() {
-            let operation = OperationId::new(
-                origin.incarnation,
-                origin.epoch,
-                origin.owner,
-                OperationSeq::new(seq),
-            );
-            let record = read_operation_bounded(conn, operation, &mut meter)?;
-            let fence = fenced(conn, operation)?;
-            if record.is_some() && fence {
-                return Err(Fault::Corrupt);
-            }
-            let Some(record) = record else {
-                if !fence {
-                    return refused(ReceiptCollectionRefusal::Gap);
-                }
-                meter.charge(32)?;
-                continue;
-            };
-            if let Some(admit) = retained::receipt_bounds(operation, &record)?
-                && (admit.last.sequence() > request.publication_through
-                    || admit
-                        .payload
-                        .is_some_and(|p| p.sequence() > request.payload_through))
-            {
-                return refused(ReceiptCollectionRefusal::InvalidFrontier);
-            }
+        if let Some(why) = refusal(conn, &prior, &request)? {
+            return refused(why);
         }
         request
     };
@@ -375,28 +360,69 @@ pub(crate) fn prepare(
     ))
 }
 
-fn read_operation_bounded(
+/// Why the receipts after `prior` cannot be closed as `request` asks: each
+/// number up to `request.through` has a receipt or a fence, and no receipt
+/// witnesses an identity above the ones it closes. Both tables are read once,
+/// side by side.
+fn refusal(
     conn: &Connection,
-    operation: OperationId,
-    meter: &mut reader::Meter,
-) -> Result<Option<OperationRecord>, Fault> {
-    let mut statement=conn.prepare_cached("SELECT \
-                                           recipe,decision,publication,exchange,reason,resource,facts \
-                                           FROM operations WHERE id=?1")?;
-    let mut rows = statement.query([operation.to_be_bytes().as_slice()])?;
-    let Some(row) = rows.next()? else {
-        return Ok(None);
+    prior: &ReceiptClosure,
+    request: &ReceiptClosure,
+) -> Result<Option<ReceiptCollectionRefusal>, Fault> {
+    let origin = request.origin;
+    let operation = |seq| {
+        OperationId::new(
+            origin.incarnation,
+            origin.epoch,
+            origin.owner,
+            OperationSeq::new(seq),
+        )
     };
-    let recipe = reader::borrow_blob(row, 0, ReadBudget::COLLECTION.max_field_bytes)?;
-    meter.charge(
-        128usize
-            .checked_add(recipe.len())
-            .ok_or(ReadError::LimitExceeded)?,
+    let numbers = prior.through.get() + 1..=request.through.get();
+    let range = [numbers.start(), numbers.end()].map(|seq| operation(*seq).to_be_bytes());
+    let mut receipts = conn.prepare_cached(
+        "SELECT id,recipe,decision,publication,exchange,reason,resource,facts \
+         FROM operations WHERE id>=?1 AND id<=?2 ORDER BY id",
     )?;
-    Ok(Some(OperationRecord {
-        recipe: reader::copy_blob(row, 0, ReadBudget::COLLECTION.max_field_bytes)?,
-        decision: decision_of(row, 1)?.decode()?,
-    }))
+    let mut receipts = receipts.query(range)?;
+    let mut fences =
+        conn.prepare_cached("SELECT id FROM fences WHERE id>=?1 AND id<=?2 ORDER BY id")?;
+    let mut fences = fences.query(range)?;
+    let (mut receipt, mut fence) = (receipts.next()?, fences.next()?);
+    let mut meter = reader::Meter::new(ReadBudget::COLLECTION);
+    for operation in numbers.map(operation) {
+        let id = operation.to_be_bytes();
+        let is_next = |row: Option<&rusqlite::Row<'_>>| -> Result<bool, Fault> {
+            row.map_or(Ok(false), |row| Ok(reader::borrow_blob(row, 0, 32)? == id))
+        };
+        match (is_next(receipt)?, is_next(fence)?, receipt) {
+            (true, true, _) => return Err(Fault::Corrupt),
+            (true, false, Some(row)) => {
+                let recipe = reader::borrow_blob(row, 1, ReadBudget::COLLECTION.max_field_bytes)?;
+                meter.charge(
+                    128usize
+                        .checked_add(recipe.len())
+                        .ok_or(ReadError::LimitExceeded)?,
+                )?;
+                let decision = decision_of(row, 2)?.decode()?;
+                if let Some(admit) = retained::receipt_bounds(operation, recipe, decision)?
+                    && (admit.last.sequence() > request.publication_through
+                        || admit
+                            .payload
+                            .is_some_and(|p| p.sequence() > request.payload_through))
+                {
+                    return Ok(Some(ReceiptCollectionRefusal::InvalidFrontier));
+                }
+                receipt = receipts.next()?;
+            }
+            (false, true, _) => {
+                meter.charge(32)?;
+                fence = fences.next()?;
+            }
+            _ => return Ok(Some(ReceiptCollectionRefusal::Gap)),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn prepare_closed(

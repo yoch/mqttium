@@ -2,7 +2,12 @@
 //! and is what the same commands take one by one.
 
 use mqttiumd_contract::command::{ClaimDelivery, FinishDelivery, FrozenRecipe};
-use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId};
+use mqttiumd_contract::ids::{
+    DeliveryId, OperationSeq, OutboundPacketId, PayloadSeq, PublicationSeq,
+};
+use mqttiumd_contract::receipts::{
+    MAX_COLLECTION_ROWS, ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
+};
 use mqttiumd_lab::store::conformance::{
     accounts_match_what_is_held, admission_in, altered, fixture_limits, operation_id,
     publication_id,
@@ -295,5 +300,59 @@ fn an_acknowledgement_undone_alone_gives_its_reference_back() {
             .publications
             .contains_key(&publication_id(ids.epoch, 1));
         assert_eq!(kept, free < 2);
+    }
+}
+
+/// A collection reads and deletes the receipts by range: its statements do
+/// not grow with their number.
+#[test]
+fn receipts_are_collected_by_range() {
+    let dir = Dir::new("range");
+    let (mut store, ids) = create(&dir.db("store"), limits());
+    let rev = route(&store);
+    let origin = ReceiptOrigin::of(operation_id(ids.epoch, 1));
+    let mut closure = ReceiptClosure::empty(origin);
+    assert!(collect(&mut store, closure).is_some());
+    let run = Statements::of(&mut store);
+    let mut statements = [0; 2];
+    for (count, statements) in [8, 128].into_iter().zip(&mut statements) {
+        let from = closure.through.get() + 1;
+        let through = closure.through.get() + count;
+        for seq in from..=through {
+            // One number of eight has a fence in place of a receipt.
+            if seq % 8 == 0 {
+                assert!(
+                    store
+                        .resolve_and_fence(operation_id(ids.epoch, seq))
+                        .fenced_now
+                );
+            } else {
+                let live = admission_in(ids.epoch, rev, ids.producer, seq, 7, b"live", &[]);
+                let live = altered(&live, |admit| {
+                    admit.qos = Qos::AtLeastOnce;
+                    admit.costs.exchange_slots = ExchangeSlots::ZERO;
+                });
+                assert!(store.apply(&live).committed_now());
+            }
+        }
+        closure.through = OperationSeq::new(through);
+        closure.publication_through = PublicationSeq::new(through);
+        closure.payload_through = PayloadSeq::new(through);
+        run.take("");
+        assert_eq!(collect(&mut store, closure), Some(count as u16));
+        *statements = run.take("");
+    }
+    assert_eq!(statements[0], statements[1], "for 8 receipts, then for 128");
+    let state = store.snapshot().expect("snapshot");
+    assert!(state.operations.is_empty() && state.fences.is_empty());
+    assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+}
+
+/// How many receipts and fences the collection removed.
+fn collect(store: &mut SqliteStore, closure: ReceiptClosure) -> Option<u16> {
+    let limit = MAX_COLLECTION_ROWS;
+    match store.collect_receipts(ReceiptCollection { closure, limit }) {
+        Ok(ReceiptCollectionReply::Applied { removed, .. }) => Some(removed),
+        _ => None,
     }
 }
