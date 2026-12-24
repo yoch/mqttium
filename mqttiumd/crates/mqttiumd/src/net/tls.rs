@@ -3121,11 +3121,11 @@ pub(super) mod tests {
                     connection.script_writes(&[super::ScriptedWrite::WouldBlock]);
                     let code = task.turn(&mut scratch).expect_err(&what);
                     Box::new(task).finish(code);
-                    let mut expected = vec!["Failed 1 tls_write_timeout"];
-                    if boxed {
-                        expected.insert(0, "Started 1");
-                    }
-                    assert_eq!(receipt_names(&connection), expected, "{what}");
+                    assert_eq!(
+                        receipt_names(&connection),
+                        ["Failed 1 tls_write_timeout"],
+                        "{what}"
+                    );
                     assert_eq!(raw_to_end(&mut client).len(), 5, "{what}");
                     continue;
                 }
@@ -3278,6 +3278,90 @@ pub(super) mod tests {
             task.turn(&mut scratch).unwrap();
             assert!(task.machine.output.is_none(), "{payload}");
             assert_eq!(receipt_names(&connection), ["Complete 1"], "{payload}");
+        }
+    }
+
+    /// The first bytes of a PUBLISH have left when the lifetime of its message
+    /// ends. The rest leaves, its later records with it and its value as it
+    /// was, though nothing tells the time any more; and the PUBACK is received.
+    #[test]
+    fn a_publish_begun_within_its_lifetime_is_finished_after_it_and_acknowledged() {
+        let pki = pki();
+        for payload in [7, 2 * RECORD_BODY] {
+            let (mut task, connection, mut client, mut scratch) = direct(&pki);
+            let start = mqttiumd_store_api::SessionClockReading {
+                domain: [7; 32],
+                tick: 10_000_000_000,
+                civil: 0,
+            };
+            let fake = Arc::new(crate::session_time::testing::FakeClock::new(start));
+            task.clock = ticks_of(fake.clone());
+            let encoded = crate::codec::encode_publish_expiring(
+                mqttiumd_contract::ids::OutboundPacketId::new(7).unwrap(),
+                &SharedBytes::copy_from(b"t", 1).unwrap(),
+                &SharedBytes::copy_from(&vec![b'p'; payload], payload).unwrap(),
+                false,
+                false,
+                Some(1),
+            )
+            .unwrap();
+            let whole = encoded.bytes.clone();
+            connection
+                .try_send_outgoing(Write {
+                    correlation: correlation(1),
+                    bytes: FrameBytes::from(encoded.bytes),
+                    payload: None,
+                    expiry: Some(Box::new(WriteExpiry {
+                        expiry: MessageExpiry {
+                            observed: MessageTime {
+                                logical: start.tick,
+                            },
+                            interval: 1,
+                        },
+                        value_offset: encoded.expiry_value_offset,
+                        started: false,
+                    })),
+                    report: WriteReport::Complete,
+                })
+                .unwrap();
+            connection.script_writes(&[
+                super::ScriptedWrite::AtMost(3),
+                super::ScriptedWrite::WouldBlock,
+            ]);
+            task.turn(&mut scratch).unwrap();
+            assert_eq!(connection.output_progress().taken, 3);
+            fake.fail(crate::session_time::TimeError::ClockUnavailable);
+            let mut received = Vec::new();
+            let end = Instant::now() + SET_UP;
+            while received.len() < whole.len() {
+                assert!(Instant::now() < end, "{} bytes", received.len());
+                task.turn(&mut scratch).unwrap();
+                let mut part = vec![0u8; 1 << 16];
+                match client.read(&mut part) {
+                    Ok(count) => received.extend_from_slice(&part[..count]),
+                    Err(error) if retryable(&error) => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            assert!(received == whole, "the client read another frame");
+            assert_eq!(receipt_names(&connection), ["Complete 1"]);
+            fake.set(mqttiumd_store_api::SessionClockReading {
+                tick: start.tick + 2_000_000_000,
+                ..start
+            });
+            client.write_all(&[0x40, 2, 0, 7]).unwrap();
+            client.flush().unwrap();
+            let mut incoming = VecDeque::new();
+            while incoming.is_empty() {
+                assert!(Instant::now() < end, "no PUBACK");
+                task.machine.read_owed = true;
+                task.turn(&mut scratch).unwrap();
+                connection.drain_incoming(&mut incoming, 1);
+            }
+            assert!(
+                matches!(&incoming[0], Incoming::Packet { first: 0x40, body, .. } if body[..] == [0, 7]),
+                "{incoming:?}"
+            );
         }
     }
 
