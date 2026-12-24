@@ -177,7 +177,7 @@ The queue only adds delays to what it does.
 | `repaired-one-owner` | A session absent first, four messages, one SUBSCRIBE, a lane of one, without shards | the same |
 | `repaired-stream` | Three of the same, a lane of two; the SUBSCRIBE may open a replay stream that brings one copy or none | the same |
 | `repaired-stream-one-owner` | The same, without shards | the same |
-| `repaired-cut` | Three of the same, one connection lost and a return | the same |
+| `repaired-cut` | Three of the same, one connection lost, before its attach or after it, and a return | the same |
 | `repaired-restart` | Three of the same, one restart | the same |
 | `mut-close-with-the-suback` | The hold leaves with the SUBACK, behind a live message | `InOrder` violated |
 | `mut-coordinator-ends-the-hold` | The request to read ends the hold | `InOrder` violated |

@@ -97,7 +97,7 @@ VARIABLES
     retained,       \* the last message with RETAIN that is committed
     conn,           \* the connection of the session, or 0
     given,          \* the last connection given out
-    attached,       \* the shard was told of it
+    attached,       \* the shard was told of it, and has not let it go
     closing,        \* it ended, and the shard has not let it go yet
     owed,           \* a SUBACK is not queued yet
     left,           \* a connection, or the process, ended once
@@ -180,7 +180,7 @@ Revision == MaxOf({rev[i] : i \in Items})
 RowOpen(ans) == \E i \in Items : kind[i] \in Stored /\ store[i] # "none" /\ i \notin ans
 
 \* Whether a message goes to the lane of the session, and not to the store.
-ByTheLane == IF Mutation = "live-before-the-attach" THEN conn # 0 ELSE attached \/ closing
+ByTheLane == IF Mutation = "live-before-the-attach" THEN conn # 0 ELSE attached
 
 \* A message published at QoS 0 while the session is connected. While a SUBSCRIBE
 \* waits for its answer, none is taken; one with RETAIN waits for the one before.
@@ -199,7 +199,7 @@ ReceiveCommand ==
     /\ next <= N /\ Waiting("copy") = {}
     /\ \/ AllowRow /\ ~ByTheLane /\ Waiting("row") = {} /\ kind' = [kind EXCEPT ![next] = "row"]
        \/ AllowWill /\ ~ByTheLane /\ Waiting("row") = {} /\ kind' = [kind EXCEPT ![next] = "will"]
-       \/ /\ attached /\ ~owed
+       \/ /\ attached /\ ~closing /\ ~owed
           /\ Cardinality({i \in Items : kind[i] \in {"copy", "page"}}) < Subscribes
           /\ kind' = [kind EXCEPT ![next] = "copy"]
     /\ next' = next + 1
@@ -303,19 +303,21 @@ Attach ==
     /\ UNCHANGED <<next, kind, value, retained, conn, given, closing, owed, left, storeVars,
                    shardVars, outVars>>
 
-\* Its transport has ended. The session is absent only when the shard has let the
-\* connection go: until then it gets live messages, and they are lost.
+\* Its transport has ended, perhaps before the shard knew it. If it did, the session
+\* is absent only when the shard has let the connection go: until then it gets live
+\* messages, and they are lost.
 Disconnect ==
-    /\ Leave = "cut" /\ attached /\ ~left
-    /\ attached' = FALSE /\ closing' = TRUE /\ owed' = FALSE /\ left' = TRUE
+    /\ Leave = "cut" /\ conn # 0 /\ ~closing /\ ~left
+    /\ closing' = TRUE /\ owed' = FALSE /\ left' = TRUE
     /\ Tell(<<Detach>>)
-    /\ UNCHANGED <<next, kind, value, retained, conn, given, storeVars, shardVars, outVars>>
+    /\ UNCHANGED <<next, kind, value, retained, conn, given, attached, storeVars, shardVars,
+                   outVars>>
 
 Closed ==
     /\ closing /\ \A x \in 1..Len(queue) : queue[x].type # "detach"
-    /\ closing' = FALSE /\ conn' = 0
-    /\ UNCHANGED <<next, kind, value, retained, given, attached, owed, left, storeVars,
-                   queue, shardVars, outVars>>
+    /\ closing' = FALSE /\ attached' = FALSE /\ conn' = 0
+    /\ UNCHANGED <<next, kind, value, retained, given, owed, left, storeVars, queue,
+                   shardVars, outVars>>
 
 NoReads ==
     /\ dirty' = FALSE /\ page' = {} /\ seen' = 0 /\ more' = FALSE /\ stopped' = FALSE
@@ -470,7 +472,7 @@ EndHold ==
 
 -----------------------------------------------------------------------------
 Terminal ==
-    /\ next > N /\ attached /\ ~owed /\ queue = <<>>
+    /\ next > N /\ attached /\ ~closing /\ ~owed /\ queue = <<>>
     /\ \A i \in Items : store[i] \in {"none", "refused", "gone"}
     /\ \A i \in Items : store[i] # "none" => i \in answered
     /\ live = <<>> /\ lane = <<>> /\ ~held /\ ~dirty /\ ~reading /\ cursor = 0
@@ -513,7 +515,7 @@ Asks(m) == m.type \in {"dirty", "attach"} \/ (~Shards /\ m.type = "hold" /\ m.st
 Comes(i) ==
     IF reading THEN more /\ \A j \in page : rev[i] > rev[j] ELSE cursor # 0 /\ rev[i] > cursor
 EveryRowIsRead ==
-    attached => \A i \in answered : store[i] = "stored" =>
+    attached /\ ~closing => \A i \in answered : store[i] = "stored" =>
         \/ i \in table \cup page \/ Comes(i) \/ dirty \/ owed
         \/ \E s \in Items : /\ rev[s] < rev[i]
                             /\ store[s] = "stream" \/ (kind[s] = "page" /\ s \notin answered)
@@ -532,7 +534,7 @@ BoundIsAfterTheRows ==
 \* not know: it is lost only with a connection that ends.
 AttachGoesFirst ==
     \A x \in 1..Len(queue) : queue[x].type = "live" =>
-        /\ queue[x].for = conn => attached \/ closing
+        /\ queue[x].for = conn => attached
         /\ \A y \in (x + 1)..Len(queue) :
                queue[y].type = "attach" => queue[y].for # queue[x].for
 
