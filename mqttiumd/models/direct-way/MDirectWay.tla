@@ -24,7 +24,8 @@ CONSTANTS
     Room,      \* the messages in memory
     Window,    \* the messages sent and not acknowledged
     Page,      \* the most messages in a page
-    Faults,    \* how many publications the store refuses, or answers "unknown"
+    Faults,    \* how many publications the store refuses, answers "unknown", or removes
+               \* before they are claimed
     Mutation   \* "none", "the-rule-of-today", or the name of a planted defect
 
 ASSUME /\ Ids \subseteq Nat \ {0} /\ Calm \in 1..Cardinality(Ids) /\ Room >= 2 /\ Page >= 1
@@ -36,7 +37,8 @@ ASSUME /\ Ids \subseteq Nat \ {0} /\ Calm \in 1..Cardinality(Ids) /\ Room >= 2 /
                         "an-end-given-up-ends-the-gap", "a-page-brings-back",
                         "a-refused-row-stays", "kept-rows-hold-the-room",
                         "a-message-waits-for-the-claims", "claims-wait-for-the-window",
-                        "room-is-given-before-it-is-needed"}
+                        "room-is-given-before-it-is-needed",
+                        "a-page-whose-end-is-over-is-the-last"}
 
 VARIABLES
     queue,    \* the messages from admission to the end, in the order of admission
@@ -173,6 +175,13 @@ Settles(c) ==
        \/ at[c] = "lost" /\ Ends(c)
     /\ UNCHANGED <<lane, page, rest>>
 
+\* A stored message that nobody has claimed ends: its time is over, or a reload of the
+\* access policy removes it. A read or its page may be under way.
+Expires(c) ==
+    /\ faults > 0 /\ faults' = faults - 1
+    /\ at[c] = "stored" /\ c \notin claimed /\ Ends(c)
+    /\ UNCHANGED <<lane, page, calm>>
+
 ---------------------------------------------------------------------------
 \* The last message kept leaves the memory: it is then behind those kept.
 Waiting == Only(line, kept)
@@ -213,7 +222,8 @@ StoreReads ==
 \* or shows a message kept since the read was asked. What it shows before that one
 \* goes in front of those kept, and what it shows behind it goes behind them all:
 \* nothing is kept behind a second gap, so they follow each other in the store. The
-\* messages that ended since the read was asked for are left out.
+\* messages that ended since the read was asked for are left out. A page whose end is
+\* over says nothing of what is behind that place.
 PageComes ==
     /\ page.at = "read" /\ page' = None
     /\ IF page.left
@@ -242,7 +252,10 @@ PageComes ==
                /\ kept' = IF closed THEN {} ELSE kept
                /\ tail' = (tail /\ ~closed)
                /\ open' = IF closed THEN tail /\ Lacks(queue, memory, read)
-                          ELSE kept # {} \/ Lacks(queue, memory, read)
+                          ELSE \/ kept # {}
+                               \/ /\ Lacks(queue, memory, read)
+                                  /\ Mutation = "a-page-whose-end-is-over-is-the-last" =>
+                                         ~page.reached
     /\ UNCHANGED <<queue, at, lane, claimed, step, direct, rest>>
 
 ---------------------------------------------------------------------------
@@ -261,7 +274,7 @@ Finish(c) ==
 
 Next ==
     \/ Admit \/ KeepsUp \/ AsksClaim \/ Commit \/ GivesUp \/ Read \/ StoreReads \/ PageComes
-    \/ \E c \in Ids : Settles(c) \/ Send(c) \/ Acknowledged(c) \/ Finish(c)
+    \/ \E c \in Ids : Settles(c) \/ Expires(c) \/ Send(c) \/ Acknowledged(c) \/ Finish(c)
 
 \* Nothing is assumed of the publishers: they may go on for ever without a pause.
 Spec == Init /\ [][Next]_vars
@@ -303,6 +316,8 @@ NoPageBeyondThoseKeptWitness ==
 NoEndDuringAReadWitness == ~(\E k \in 1..Len(page.ids) : at[page.ids[k]] = "free")
 NoNothingBeforeTheEndWitness == ~(page.reached /\ page.most = 0)
 NoEndGivenUpWitness == ~(page.reached /\ page.end \notin kept /\ kept # {})
+NoLastOneKeptOverWitness ==
+    ~(page.reached /\ at[page.end] = "free" /\ kept = {} /\ Lacks(queue, line, passed))
 NoRoomGivenBackWitness == ~(page.left /\ ~Free /\ kept # {})
 NoClaimBeforeTheOutcomeWitness ==
     ~(\E k, l \in 1..Len(lane) : k < l /\ lane[k].does = "store" /\ lane[l].id = lane[k].id)

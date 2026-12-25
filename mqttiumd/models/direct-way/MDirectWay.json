@@ -30,7 +30,8 @@
       ],
       "property": "ComesBack",
       "disabled_actions": {
-        "Settles": "every outcome is known; tested in repaired-a-refusal"
+        "Settles": "every outcome is known; tested in repaired-a-refusal",
+        "Expires": "no stored message ends before its claim; tested in repaired-a-refusal"
       }
     },
     {
@@ -46,7 +47,8 @@
       ],
       "property": "EveryMessageGoes",
       "disabled_actions": {
-        "Settles": "every outcome is known; tested in repaired-a-refusal"
+        "Settles": "every outcome is known; tested in repaired-a-refusal",
+        "Expires": "no stored message ends before its claim; tested in repaired-a-refusal"
       }
     },
     {
@@ -90,7 +92,8 @@
       ],
       "property": "ComesBack",
       "disabled_actions": {
-        "Settles": "every outcome is known; tested in repaired-a-refusal"
+        "Settles": "every outcome is known; tested in repaired-a-refusal",
+        "Expires": "no stored message ends before its claim; tested in repaired-a-refusal"
       }
     },
     {
@@ -106,7 +109,8 @@
       ],
       "property": "EveryMessageGoes",
       "disabled_actions": {
-        "Settles": "every outcome is known; tested in repaired-a-refusal"
+        "Settles": "every outcome is known; tested in repaired-a-refusal",
+        "Expires": "no stored message ends before its claim; tested in repaired-a-refusal"
       }
     },
     {
@@ -122,7 +126,8 @@
       ],
       "property": "ComesBack",
       "disabled_actions": {
-        "Settles": "every outcome is known; tested in repaired-a-refusal"
+        "Settles": "every outcome is known; tested in repaired-a-refusal",
+        "Expires": "no stored message ends before its claim; tested in repaired-a-refusal"
       }
     },
     {
@@ -255,6 +260,18 @@
       ]
     },
     {
+      "config": "MDirectWay-mut-a-page-whose-end-is-over-is-the-last.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheGapIsKnown",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_message_that_is_over_when_its_page_comes_hides_nothing_behind_it"
+        }
+      ]
+    },
+    {
       "config": "MDirectWay-mut-a-refused-row-stays.cfg",
       "kind": "guard",
       "expect": "liveness",
@@ -354,6 +371,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoEndGivenUpWitness"
+    },
+    {
+      "config": "MDirectWay-reach-last-one-kept-over.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoLastOneKeptOverWitness"
     },
     {
       "config": "MDirectWay-reach-room-given-back.cfg",

@@ -26,8 +26,9 @@ claimed only while no other is stored without a claim, and there is always one.
 3. **A read goes up to the first message kept, and no further.** It names that
    message as its end, and the store says whether it has met it. Then nothing is
    left before it, and the gap is closed, unless the end has left the memory in
-   the meantime: the gap then goes on behind it. What the page read goes in
-   front of those kept.
+   the meantime: the gap then goes on behind it, and the next read too, whether
+   another message is still kept or not. What the page read goes in front of
+   those kept.
 
    A page may still show a message kept: the read was asked while none was, or
    the store does not have its end. This closes the gap too. Nothing is kept
@@ -95,6 +96,10 @@ and the model has neither of them.
 - An end that has left the memory, and is taken for the end of the gap
   (`mut-an-end-given-up-ends-the-gap`): that message is lacking now, and the one
   kept after it is claimed before it.
+- An end that is over when the page comes, the last one kept, and a page that is
+  taken for the last of what is stored
+  (`mut-a-page-whose-end-is-over-is-the-last`): what was stored behind that
+  message is read by nobody, and a later message goes before it.
 - A page without an end that is taken for the end of the gap
   (`mut-the-gap-ends-with-the-page`): a message may have been stored since its
   read.
@@ -134,10 +139,11 @@ The last column names the tests, and the mutant that each was seen to catch.
 | `AsksClaim` | 4 | the claim of a message in memory, up to the limit of the claims at admission | `the_claims_of_the_messages_kept_do_not_wait_for_the_window` (`mut-claims-wait-for-the-window`) |
 | `Commit` | 4, 5 | the store does the first command of the lane | `a_message_kept_that_the_store_refuses_leaves_the_memory` (`mut-a-refused-row-stays`) |
 | `Settles` | 5 | the receipt of an unknown outcome is known | the same |
+| `Expires` | 5 | the time of a stored message is over, or a reload removes it: `Input::MessagesExpired`, `Owner::evict_expired_cache` | `the_end_of_a_gap_whose_time_is_over_leaves_it_to_the_next_one`, `the_end_of_a_gap_removed_by_a_reload_leaves_it_to_the_next_one` (none) |
 | `GivesUp` | 6 | the content of what cannot be sent now is given back (`Deliveries::evict_session`) | none |
 | `Read` | 3, 6 | `LoadWork`, which names the first message kept as its end | `a_read_that_finds_nothing_takes_no_room_from_those_kept` (`mut-room-is-given-before-it-is-needed`) |
 | `StoreReads` | 3, 6 | the store reads the page of `LoadWork`, up to its end or its bound | none |
-| `PageComes` | 3, 6 | `Owner::plan_work_page`, `Connections::complete_page` | `a_gap_is_read_though_those_kept_fill_the_room` (`mut-a-page-goes-past-those-kept`); `a_page_that_shows_a_message_kept_ends_the_gap` (`mut-a-row-kept-enters-twice`); `what_a_page_reads_goes_in_front_of_those_kept` (`mut-a-row-read-goes-last`); `a_message_stored_since_the_read_is_still_lacking` (`mut-the-gap-ends-with-the-page`, `mut-an-end-given-up-ends-the-gap`); `an_empty_page_does_not_close_the_gap` (`mut-an-empty-page-ends-the-gap`); `the_messages_kept_give_their_room_to_the_read_of_the_gap` (`mut-kept-rows-hold-the-room`) |
+| `PageComes` | 3, 6 | `Owner::plan_work_page`, `Connections::complete_page` | `a_gap_is_read_though_those_kept_fill_the_room` (`mut-a-page-goes-past-those-kept`); `a_page_that_shows_a_message_kept_ends_the_gap` (`mut-a-row-kept-enters-twice`); `what_a_page_reads_goes_in_front_of_those_kept` (`mut-a-row-read-goes-last`); `a_message_stored_since_the_read_is_still_lacking` (`mut-the-gap-ends-with-the-page`, `mut-an-end-given-up-ends-the-gap`); `an_empty_page_does_not_close_the_gap` (`mut-an-empty-page-ends-the-gap`); `a_message_that_is_over_when_its_page_comes_hides_nothing_behind_it` (`mut-a-page-whose-end-is-over-is-the-last`); `the_messages_kept_give_their_room_to_the_read_of_the_gap` (`mut-kept-rows-hold-the-room`) |
 | `Send`, `Acknowledged` | none | `Owner::plan_delivery_emit`, then PUBACK | none |
 | `Finish` | 3 | `FinishDelivery`; a read under way notes the message, and its page leaves it out | `a_page_under_way_does_not_bring_back_a_message_that_ended` (`mut-a-page-brings-back`) |
 
@@ -158,11 +164,8 @@ The last column names the tests, and the mutant that each was seen to catch.
 - The end of a connection and a restart: `ClaimsComeFirst` says that they find
   the messages in the order that they find today. More of those claimed may
   never have been sent: up to 256 behind the window.
-- Messages that expire. None is claimed before it has its place in the window:
-  after a restart a claimed message is sent whatever its age.
-- The removal of a message kept, by a reload of the access policy. If it ended
-  the gap, the next one kept ends it, and a read is asked for once that one is
-  in the store.
+- The clock of the messages that expire. None is claimed before it has its place
+  in the window: after a restart a claimed message is sent whatever its age.
 - The copies of retained messages: while a replay is under way nothing goes by
   the direct way.
 - A claim whose outcome is unknown.
