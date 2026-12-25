@@ -3926,7 +3926,7 @@ receipt_limits = env("mqttiumd.product-event", seq="1", pid=1, kind="receipt_pol
  'receipt_collection_bytes': 25165824,
  'receipt_collection_field_bytes': 2097152,
  'receipt_collection_rows': 512,
- 'receipt_collection_trigger': 64,
+ 'receipt_collection_trigger': 512,
  'receipt_control_reserve': 512,
  'receipt_data_window': 3584,
  'receipt_window': 4096,
