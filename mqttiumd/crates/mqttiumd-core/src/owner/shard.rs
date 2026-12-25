@@ -669,6 +669,9 @@ impl Owner {
             }
             let _ = self.remove_session_at(idx)?;
         }
+        // It may have ended without coming back since the start, which gave its
+        // claims to this shard.
+        self.pubsub.drop_session_cache(session);
         Ok(())
     }
 
@@ -3059,6 +3062,27 @@ mod tests {
             let all: Vec<u8> = (2..=10).collect();
             assert_eq!(run.sent, all, "with shards: {sharded}");
         }
+    }
+
+    /// A session ends that has not come back since the start: nothing is left of
+    /// it on the shard that was given its claims.
+    #[test]
+    fn a_session_that_never_came_back_leaves_nothing_on_its_shard() {
+        let rows = [Shelf::message(1, Some(1)), Shelf::message(2, Some(2))];
+        let [box0, box1, _] = boxes();
+        let mut coord = recovered(box0, true, &rows);
+        let access = (Arc::new(crate::contract::access::AllowAll) as _, 0);
+        let limits = coord.shard_limits().unwrap();
+        let claims = coord.hand_over_claims();
+        let mut shard =
+            Owner::new_delivery_shard(test_config(), box1, limits, access, claims).unwrap();
+        let held = |shard: &Owner| {
+            let deliveries = shard.pubsub.deliveries.session(Shelf::TARGET);
+            deliveries.map(|session| session.all.len())
+        };
+        assert_eq!(held(&shard), Some(2));
+        shard.shard_retire_session(Shelf::TARGET).unwrap();
+        assert_eq!(held(&shard), None);
     }
 
     /// The same messages after the same start. The client acknowledges one while
