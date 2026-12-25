@@ -820,6 +820,40 @@ fn a_message_under_the_identifier_of_one_that_waits_for_its_pubrel_is_stored_too
     }
 }
 
+/// The first message stays owed to a reader that is away when the second takes
+/// its identifier: the reader has each once.
+#[test]
+fn a_message_whose_identifier_was_taken_is_still_owed_to_its_reader() {
+    for run in [RETURNS[0], RETURNS[2]] {
+        let level = run.0;
+        let broker = Broker::start_with(&["--delivery-shards", run.1]);
+        let session = |client_id: &[u8]| {
+            let mut client = Client::resuming(&broker, level, client_id);
+            assert!(client.resumed(Duration::from_secs(5)).is_some());
+            client
+        };
+        session(b"away").subscribe(level, b"back/t", 1);
+        for payload in [&b"first"[..], b"second"] {
+            // Its PUBREL never comes: the client starts again.
+            let mut publisher = session(b"back");
+            publisher.send(&publish(level, 2, b"back/t", 7, payload));
+            let answer = publisher.read(Duration::from_secs(5));
+            assert!(accepting(&answer, 0x50), "level {level}: {answer:02x?}");
+        }
+        let mut reader = session(b"away");
+        let mut read = Vec::new();
+        for _ in 0..2 {
+            let Read1::Packet(_, body) = reader.read(Duration::from_secs(5)) else {
+                break;
+            };
+            // `back/t`, the identifier, then no property.
+            read.push(body[2 + 6 + 2 + usize::from(level == V5)..].to_vec());
+        }
+        assert_eq!(read, [&b"first"[..], b"second"], "level {level}");
+        assert_eq!(reader.until_pong(), [], "level {level}: once each");
+    }
+}
+
 /// The same bytes again at QoS 2 are a copy, with DUP or without it, as some
 /// clients send them: one PUBREC, and the message is delivered once.
 #[test]
