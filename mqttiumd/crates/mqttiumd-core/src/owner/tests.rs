@@ -18,6 +18,7 @@ use crate::contract::pubsub::LiveOrigin;
 use crate::contract::step::PlanStamp;
 
 mod retained_order;
+mod reused_identifier;
 pub(super) mod wire;
 
 /// A refused plan, with the work its planning spent.
@@ -2129,21 +2130,15 @@ fn a_pubrec_goes_only_to_the_connection_of_its_publish() {
     let _ = world.submit(on(11, publish(7)));
 }
 
-/// The copy of a PUBLISH that finds its command under way joins it, and takes
-/// the answer to its own connection.
+/// The copy of a PUBLISH at QoS 2 that finds its command under way joins it, and
+/// takes the answer to its own connection.
 #[test]
 fn the_copy_of_a_publish_takes_the_answer_with_it() {
-    for (qos, answer) in [
-        (Qos::AtLeastOnce, "EmitPuback"),
-        (Qos::ExactlyOnce, "EmitPubrec"),
-    ] {
-        let mut world = World::connected();
-        let first = world.submit(ordered(CONN, 7, qos, 1));
-        world.sent(connect(11, b"p1-producer"));
-        assert!(world.sent(ordered(11, 7, qos, 1)).is_empty(), "{qos:?}");
-        world.applied(committed(&first));
-        assert_eq!(frames(&mut world), [(answer, 11)], "{qos:?}");
-    }
+    let mut world = World::admission_pending();
+    world.sent(connect(11, b"p1-producer"));
+    assert!(world.sent(on(11, publish(7))).is_empty());
+    world.applied(committed(&world.flights[0].clone()));
+    assert_eq!(frames(&mut world), [("EmitPubrec", 11)]);
 }
 
 /// An exchange with the PUBREL of its client, received on `connection`, in each
@@ -2472,41 +2467,6 @@ fn qos1_takeover_releases_old_ack_but_not_a_new_generation_occurrence() {
     absorbed(&mut world, written(&old_ack));
     assert_eq!(world.in_flight(7).operation, second.operation);
     assert_eq!(used(&world), (14, 1));
-}
-
-#[test]
-fn qos1_pending_admission_follows_a_replayed_publish_on_the_new_generation() {
-    let mut world = World::connected();
-    let first = world.submit(qos1_publish(7, 1, false));
-    assert_eq!(
-        world.sent(connect(11, b"p1-producer")),
-        ["CloseConnection", "EmitConnack"]
-    );
-    assert!(
-        world
-            .sent(publish_with(11, 7, Qos::AtLeastOnce, b"same"))
-            .is_empty()
-    );
-    assert_eq!(world.in_flight(7).operation, first.operation);
-    world.applied(committed(&first));
-    let ack = world.drain().remove(0);
-    assert_eq!(
-        ack.1,
-        Effect::EmitFrame {
-            connection: ConnectionKey {
-                session: SessionId::new(PRODUCER),
-                generation: ConnectionGeneration::new(11)
-            },
-            frame: OutboundFrame::Puback {
-                packet_id: packet_id(7),
-                reason: PubackReason::Success
-            },
-            publish_order: Some(0),
-            pubrel: None,
-        }
-    );
-    world.applied(written(&ack));
-    assert_eq!(used(&world), (0, 0));
 }
 
 #[test]

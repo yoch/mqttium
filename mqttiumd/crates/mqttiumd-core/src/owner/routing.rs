@@ -284,6 +284,11 @@ impl RouteIndex {
         }
     }
 
+    /// The secret of the run (`OwnerConfig::filter_key`).
+    pub(super) const fn key(&self) -> FilterKey {
+        self.key
+    }
+
     pub(super) fn uncovered(&self) -> usize {
         self.uncovered
     }

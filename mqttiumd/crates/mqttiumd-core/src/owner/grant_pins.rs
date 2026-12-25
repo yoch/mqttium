@@ -671,6 +671,7 @@ fn beyond(input: &Input) -> Option<u64> {
         | Input::WorkAvailable { .. }
         | Input::WorkPage { .. }
         | Input::Packet { .. }
+        | Input::ReplaceExchange { .. }
         | Input::ObservedPuback { .. }
         | Input::ObservedQos2Ack { .. }
         | Input::FrameResult { .. }
@@ -894,6 +895,10 @@ fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
             },
         ),
         publish(Qos::ExactlyOnce, Some(1)),
+        Input::ReplaceExchange {
+            connection,
+            packet_id: InboundPacketId::new(1).unwrap(),
+        },
         Input::ObservedPuback {
             connection: key,
             packet_id: outbound,

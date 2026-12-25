@@ -10094,6 +10094,12 @@ impl Runtime<'_> {
                 facts.unbounded_work = true;
                 facts.may_change_timers = has_timers;
             }
+            // As a PUBREL (`classify_input`).
+            Input::ReplaceExchange { .. } => {
+                facts.fast_batch_step = true;
+                facts.may_change_timers = has_timers;
+                facts.stepped_release = true;
+            }
             Input::ConnectionSettings { connection, .. } => {
                 facts.settings = Some(*connection);
                 facts.may_change_timers = has_timers;
@@ -10675,6 +10681,14 @@ impl Runtime<'_> {
                     self.peer_deadlines
                         .arm(key, peer, self.started, self.progress_at);
                     self.pending_peers.insert(key);
+                }
+                // An exchange that its client has forgotten has the identifier
+                // of the packet: no PUBREL ends it. It ends at the next step,
+                // and the packet waits for that like for any other.
+                if need.resource == Resource::ExchangeSlots
+                    && let Some(end) = self.owner.replaced_by(&packet)
+                {
+                    self.inputs.push_front(end);
                 }
                 self.defer(packet, need, from_retry)
             }
