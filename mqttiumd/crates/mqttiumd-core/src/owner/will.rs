@@ -14,10 +14,15 @@ pub(super) const PAGE_WORK: u64 = 256;
 /// The most Wills without a last answer at once. No Will is read beyond: one
 /// whose outcome is unknown keeps its place until its receipt is known.
 pub(super) const MAX_UNANSWERED: usize = 64;
+/// The most receivers that they have together, or as many as one message may
+/// have if that is more: the owner keeps the list of each until then.
+const MAX_UNANSWERED_RECEIVERS: usize = super::routing::DEFAULT_TARGETS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WillDeferredReason {
     Fanout,
+    /// Those without a last answer have too many receivers beside its own.
+    Unanswered,
     ReceiptCapacity,
     StoreRefusal,
 }
@@ -110,6 +115,9 @@ pub(super) struct State {
     /// inventory's start: a subscription change that removes or replaces
     /// a route may bring it within the limit, and owes that read.
     fanout: bool,
+    /// A Will was put off since then for the receivers of those without a last
+    /// answer: the next last answer owes that read.
+    crowded: bool,
     /// The pass waits where it is, before a Will that found no receipt
     /// (`Change::Wait`), for a collection of receipts.
     waits: bool,
@@ -148,6 +156,7 @@ impl State {
             due: false,
             retry: None,
             fanout: false,
+            crowded: false,
             waits: false,
             receipts: false,
             stored: false,
@@ -168,6 +177,12 @@ impl State {
     }
     pub(super) fn has_flight(&self) -> bool {
         !self.flights.is_empty()
+    }
+    /// Whether a Will to `receivers` may join those without a last answer, when
+    /// a message may have `most`: one alone always may.
+    fn has_room_for(&self, receivers: usize, most: u32) -> bool {
+        let kept = self.flights.iter().map(|flight| flight.unclaimed.len());
+        kept.sum::<usize>() + receivers <= MAX_UNANSWERED_RECEIVERS.max(most as usize)
     }
     /// Whether a Will is with the store, or on its way to it, and nothing
     /// is known of it yet: its command names the routes.
@@ -573,6 +588,15 @@ impl Owner {
         let queue = self.plan_queue(&mut selected, oracle.as_deref());
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let connected = self.take_connected(&mut selected, retain);
+        if !self.wills.has_room_for(selected.len(), max_targets) {
+            // Without a delay: the next last answer owes the read.
+            return Ok(changed(Change::Page {
+                next,
+                deferred: Some((intent.id, WillDeferredReason::Unanswered)),
+                again: false,
+                retry: None,
+            }));
+        }
         let received = selected.len() > 0 || !connected.is_empty();
         let operation = self.operation(draft)?;
         let publication = PublicationId::new(
@@ -835,6 +859,7 @@ impl Owner {
                     self.wills.rescan = false;
                     self.wills.due = false;
                     self.wills.fanout = false;
+                    self.wills.crowded = false;
                     self.wills.receipts = false;
                     self.wills.stored = false;
                     let (incarnation, epoch) = (self.incarnation, self.epoch);
@@ -853,7 +878,9 @@ impl Owner {
                 self.wills.read = None;
                 self.wills.go_on(next);
                 self.wills.deferred = deferred;
-                self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
+                let reason = deferred.map(|(_, reason)| reason);
+                self.wills.fanout |= reason == Some(WillDeferredReason::Fanout);
+                self.wills.crowded |= reason == Some(WillDeferredReason::Unanswered);
                 // The one that waited for a receipt is no longer there, or
                 // not for this.
                 self.receipts.will_waits &= again;
@@ -924,6 +951,8 @@ impl Owner {
                 retry,
             } => {
                 let flight = self.wills.leaves(finished.operation)?;
+                self.wills.rescan |= self.wills.crowded;
+                self.wills.due |= self.wills.crowded;
                 self.settle_queue(flight.in_flight.operation, !deferred);
                 self.retained_decided(flight.in_flight.operation, !deferred);
                 self.pubsub.close_stored(

@@ -10431,6 +10431,7 @@ impl Runtime<'_> {
         if let Some((id, reason)) = deferred {
             let code = match reason {
                 mqttiumd_core::owner::WillDeferredReason::Fanout => "fanout_capacity",
+                mqttiumd_core::owner::WillDeferredReason::Unanswered => "unanswered_receivers",
                 mqttiumd_core::owner::WillDeferredReason::ReceiptCapacity => "receipt_capacity",
                 mqttiumd_core::owner::WillDeferredReason::StoreRefusal => "store_refusal",
             };

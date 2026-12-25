@@ -79,7 +79,7 @@ fn connect(owner: &mut Owner, session: u64) {
 /// An owner whose sessions 2 to `receivers + 1` subscribe to `a` at QoS 2, the
 /// even ones with Retain As Published, and session 2 to `b` too. Session 1,
 /// which publishes, is connected.
-fn world(receivers: usize) -> Owner {
+pub(super) fn world(receivers: usize) -> Owner {
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(INCARNATION, StartupNonce::new([8; 16]));
     let command = opening.submit(RunEpoch::new(1)).expect("first");

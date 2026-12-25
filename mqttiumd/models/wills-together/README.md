@@ -42,6 +42,8 @@ They prove nothing of the Rust code and replace none of its tests.
    more, and the owner holds no command of it.
 8. **A Will that cannot go.** If the cause is its own, it is put off alone, and
    read again after a delay: the store refuses it, or it has too many receivers.
+   If those without a last answer have too many receivers beside its own, it is
+   put off until the next last answer: the owner keeps the lists.
    If it finds no receipt, the page ends there, and the rest goes back to its
    place. The other commands leave the last receipt to a Will that waits.
 9. **A page waits for what may move the routes**, a change or session commands
