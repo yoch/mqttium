@@ -10,6 +10,7 @@ use crate::contract::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECO
 use crate::contract::pubsub::{Qos0DropReason, WorkCursor, WorkItem};
 use crate::contract::replay_page::ReplayPage;
 use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
+use crate::contract::wide::MIN_WIDE_TARGETS;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
 use crate::owner::shard::InlineClaimOracle;
 use std::collections::VecDeque;
@@ -2577,6 +2578,64 @@ fn a_second_issue_counts_all_the_clients_it_leaves_out() {
     flow.refuse();
     assert_eq!((flow.dropped, flow.missed), (2, 3));
     assert_eq!((flow.in_flight(), flow.frames.len()), (0, 0));
+}
+
+/// The producer and session 3 are connected. The sessions from 4 on, `absent`
+/// of them, are subscribed to `ASKED` and away.
+fn beside_absent(absent: u64) -> Flow {
+    let more = u32::try_from(absent).expect("few");
+    let mut large = config();
+    large.max_sessions = bound(3 + more);
+    large.max_routes = bound(3 + more);
+    large.payload_bytes = PayloadBytes::new(1 << 22);
+    let mut world = World::with(large, EPOCH, CAPACITY);
+    let mut facts = fixture(EPOCH);
+    facts[1] = RecoveredFact::Limits {
+        max_targets_per_admission: 3 + more,
+        max_topic_bytes: 16,
+        max_payload_bytes: PayloadBytes::new(8),
+    };
+    let away = 4..4 + absent;
+    facts.splice(3..3, away.clone().map(|session| route_fact(ASKED, session)));
+    facts.extend(away.map(|n| session_fact(n, std::format!("p1-{n}").as_bytes())));
+    let grant = TurnGrant {
+        work_limit: WorkUnits::new(1 << 24),
+    };
+    let outcome = world.owner.step_checked(page(&facts, true), grant);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    let mut flow = Flow::of(world);
+    for (connection, client) in [(CONN, &b"p1-producer"[..]), (12, b"p1-c")] {
+        assert!(flow.offer(connect(connection, client), None));
+        assert!(flow.offer(product_settings(connection, 8), None));
+    }
+    flow
+}
+
+/// The second issue of a message for as many receivers as a wide command has at
+/// least. A client that subscribed meanwhile and left is one more, and its
+/// session is older than theirs: the command names it first, in the order of the
+/// sessions that this form requires.
+#[test]
+fn a_second_issue_to_many_receivers_names_them_in_the_order_of_their_sessions() {
+    let absent = MIN_WIDE_TARGETS as u64;
+    let mut flow = beside_absent(absent);
+    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"value"));
+    let sent = flow.newest();
+    asks(&mut flow, 0);
+    let _ = flow.lane.pop_front();
+    flow.commit();
+    close_wide(&mut flow.world, 12);
+    let _ = flow.world.drain();
+    flow.fire(sent);
+    flow.fire(sent);
+    let Recipe::WideRetainedQos0(again) = flow.lane[0].1.recipe.get() else {
+        panic!("a wide command")
+    };
+    let sessions = again.message.targets.iter().map(|to| to.session.get());
+    assert!(sessions.eq(3..4 + absent));
 }
 
 /// A client comes back, and its lane is closed until it has read what was

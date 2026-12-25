@@ -4974,7 +4974,8 @@ impl Owner {
     /// 3.1.1, [MQTT-3.3.1-8]). A clear answers none: it has the bit of a
     /// message for an established subscription (MQTT 5.0, [MQTT-3.3.1-12] and
     /// [MQTT-3.3.1-13]; MQTT 3.1.1, [MQTT-3.3.1-9]). `recorded` says whether
-    /// the message has its record of a loss.
+    /// the message has its record of a loss. `stored` stays in the order of the
+    /// sessions, that of every command (`receivers::packed` takes no other).
     fn noted_subscribers(
         &self,
         kept: &RetainedFlight,
@@ -5027,6 +5028,7 @@ impl Owner {
             kept.dropped(left_out, Qos0DropReason::CapacityExceeded, draft)?;
             *recorded = true;
         }
+        stored.sort_unstable_by_key(|copy| copy.session);
         Ok(lanes)
     }
 
