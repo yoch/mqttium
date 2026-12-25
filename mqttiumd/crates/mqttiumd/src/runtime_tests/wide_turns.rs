@@ -5,6 +5,7 @@ use super::qos0_beside_commands::{AT_LEAST_ONCE, DISCONNECT, Held, passing};
 use super::qos0_order::{KEPT, PLAIN, client, payloads, publish, settle, subscribe};
 use super::*;
 use mqttiumd_contract::wide::MIN_WIDE_TARGETS;
+use std::sync::OnceLock;
 
 /// The topic of the wide messages, and that of the others.
 const WIDE: u8 = b'w';
@@ -28,23 +29,59 @@ struct World<'r, 'w> {
     passed: usize,
 }
 
-/// As many sessions as a wide command needs subscribe to `WIDE`, and leave.
-/// Then the store takes nothing more. The store in memory has no turns to
-/// take: `a_flow_of_wide_messages_holds_nobody_for_more_than_one`, on the
-/// executable, plays the three.
+/// The files of a store, by name.
+type Files = Vec<(std::ffi::OsString, Vec<u8>)>;
+
+/// On a store where as many sessions as a wide command needs subscribe to
+/// `WIDE`, and are away. The store in memory has no turns to take:
+/// `a_flow_of_wide_messages_holds_nobody_for_more_than_one`, on the executable,
+/// plays the three.
 fn with_receivers(test: impl Fn(World<'_, '_>)) {
+    // Made once for all the tests, which would spend most of their time on it.
+    static STORES: [OnceLock<Files>; 2] = [const { OnceLock::new() }; 2];
     let gated: [fn(Arc<TurnGate>) -> TestWriter; 2] =
         [TestWriter::LogGated, TestWriter::DurableGated];
-    for (mode, writer) in ["log", "durable"].into_iter().zip(gated) {
+    let modes = ["log", "durable"].into_iter().zip(gated).zip(&STORES);
+    for ((mode, writer), store) in modes {
         eprintln!("{mode}");
+        let directory = Directory::new();
+        for (name, bytes) in store.get_or_init(|| receivers(writer)) {
+            std::fs::write(directory.0.join(name), bytes).unwrap();
+        }
         let gate = Arc::new(TurnGate::default());
-        with_receivers_in(Arc::clone(&gate), writer(gate), &test);
+        on_store(&directory, writer(Arc::clone(&gate)), |runtime| {
+            let sessions = runtime.owner.session_status().sessions;
+            assert_eq!(sessions, MIN_WIDE_TARGETS, "all recovered");
+            let _held = Held(Arc::clone(&gate));
+            test(World {
+                runtime,
+                gate,
+                stored: 0,
+                passed: 0,
+            });
+        });
     }
 }
 
-fn with_receivers_in(gate: Arc<TurnGate>, writer: TestWriter, test: impl Fn(World<'_, '_>)) {
+fn on_store(directory: &Directory, writer: TestWriter, test: impl FnOnce(&mut Runtime<'_>)) {
     let sessions = MIN_WIDE_TARGETS as u32 + 64;
-    with_runtime_sessions(1 << 15, sessions, writer, Hooks::default(), |runtime, _| {
+    let hooks = Hooks::default();
+    with_runtime_at(
+        &directory.0,
+        1 << 15,
+        sessions,
+        writer,
+        hooks,
+        |runtime, _| {
+            test(runtime);
+        },
+    );
+}
+
+/// The store that the receivers leave.
+fn receivers(writer: fn(Arc<TurnGate>) -> TestWriter) -> Files {
+    let directory = Directory::new();
+    on_store(&directory, writer(Arc::default()), |runtime| {
         for first in (0..MIN_WIDE_TARGETS).step_by(BATCH) {
             let last = MIN_WIDE_TARGETS.min(first + BATCH);
             let batch: Vec<_> = (first..last)
@@ -69,14 +106,13 @@ fn with_receivers_in(gate: Arc<TurnGate>, writer: TestWriter, test: impl Fn(Worl
             }
             until(runtime, |r| r.peers.is_empty());
         }
-        let _held = Held(Arc::clone(&gate));
-        test(World {
-            runtime,
-            gate,
-            stored: 0,
-            passed: 0,
-        });
+        settle(runtime);
     });
+    let files = std::fs::read_dir(&directory.0).unwrap().map(Result::unwrap);
+    files
+        .filter(|file| file.file_type().unwrap().is_file() && file.file_name() != "events.jsonl")
+        .map(|file| (file.file_name(), std::fs::read(file.path()).unwrap()))
+        .collect()
 }
 
 impl World<'_, '_> {
