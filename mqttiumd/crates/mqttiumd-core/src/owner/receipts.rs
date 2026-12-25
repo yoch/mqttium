@@ -857,6 +857,7 @@ mod tests {
                 RECEIPT_WINDOW - RECEIPT_DATA_WINDOW,
             ];
             for (kind, part) in ReceiptClass::ALL.into_iter().zip(parts) {
+                let part = kind.within(part, 0);
                 assert!(state.free(kind) >= part, "{kind:?} behind {class:?}");
             }
         }

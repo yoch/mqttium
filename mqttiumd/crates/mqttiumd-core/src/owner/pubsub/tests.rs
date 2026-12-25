@@ -1960,7 +1960,8 @@ fn product_subscribe() -> Input {
 }
 #[test]
 fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmation() {
-    use crate::contract::receipts::ReceiptCollectionReply;
+    use crate::contract::receipts::{RECEIPT_COLLECTION_TRIGGER, ReceiptCollectionReply};
+    let collected = RECEIPT_COLLECTION_TRIGGER as u64;
     let mut owner = world();
     owner.lifecycle_enabled = true;
     let collection = apply(&mut owner, Input::MaintainReceipts);
@@ -2031,7 +2032,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
     // Result consumption is separate from the replay obligations' lifetime.
     let status = owner.receipt_status().unwrap();
     assert_eq!((status.1, status.2), (1, 0));
-    for revision in 2..=64 {
+    for revision in 2..=collected {
         let effects = apply(&mut owner, product_subscribe());
         let (effect, operation) = effects
             .iter()
@@ -2067,7 +2068,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
         .unwrap();
     assert_eq!(
         closure.publication_through.get(),
-        first + 64 * crate::contract::retained::MAX_REPLAYS as u64 - 1,
+        first + collected * crate::contract::retained::MAX_REPLAYS as u64 - 1,
         "receipt_closure_lost_burned_replay_suffix"
     );
     // The issue record itself proves the entire range belongs to this op;
@@ -2085,7 +2086,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
     };
     assert_eq!(
         next.publication.sequence().get(),
-        first + 64 * crate::contract::retained::MAX_REPLAYS as u64
+        first + collected * crate::contract::retained::MAX_REPLAYS as u64
     );
 }
 #[test]

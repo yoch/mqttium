@@ -8814,12 +8814,13 @@ fn gc_complete_qos1(world: &mut World, flight: &Flight) {
 
 #[test]
 fn receipt_frontier_waits_for_consumption_and_ignores_finished_history_eviction() {
+    const COLLECTED: usize = crate::contract::receipts::RECEIPT_COLLECTION_TRIGGER;
     let mut world = World::connected();
     gc_register(&mut world);
     let hole = gc_admit(&mut world, 7, Qos::ExactlyOnce);
     gc_apply(&mut world, unknown(&hole));
     assert!(world.owner.deadline_is_live(hole.deadline));
-    for _ in 0..64 {
+    for _ in 1..COLLECTED {
         let flight = gc_admit(&mut world, 8, Qos::AtLeastOnce);
         gc_complete_qos1(&mut world, &flight);
         assert!(!world.owner.deadline_is_live(flight.deadline));
@@ -8828,7 +8829,7 @@ fn receipt_frontier_waits_for_consumption_and_ignores_finished_history_eviction(
     gc_apply(&mut world, Input::MaintainReceipts);
     assert!(world.drain().is_empty(), "closure_crossed_unknown");
     let (closure, span, holes) = world.owner.receipt_status().unwrap();
-    assert_eq!((closure.through.get(), span, holes), (0, 65, 1));
+    assert_eq!((closure.through.get(), span, holes), (0, COLLECTED, 1));
     gc_apply(&mut world, committed(&hole));
     assert!(!world.owner.deadline_is_live(hole.deadline));
     assert_eq!(kinds(&world.drain()), ["EmitPubrec"]);
@@ -8837,8 +8838,11 @@ fn receipt_frontier_waits_for_consumption_and_ignores_finished_history_eviction(
     let Effect::CollectReceipts { collection } = effects[0].1 else {
         panic!("collection")
     };
-    assert_eq!(collection.closure.through.get(), 65);
-    assert_eq!(collection.closure.publication_through.get(), 65);
+    assert_eq!(collection.closure.through.get(), COLLECTED as u64);
+    assert_eq!(
+        collection.closure.publication_through.get(),
+        COLLECTED as u64
+    );
     gc_apply(
         &mut world,
         Input::ReceiptsCollected {
@@ -8846,7 +8850,7 @@ fn receipt_frontier_waits_for_consumption_and_ignores_finished_history_eviction(
             collection,
             reply: crate::contract::receipts::ReceiptCollectionReply::Applied {
                 closure: collection.closure,
-                removed: 65,
+                removed: u16::try_from(COLLECTED).unwrap(),
                 retained: 0,
                 more: false,
             },
