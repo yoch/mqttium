@@ -35,7 +35,7 @@ use mqttiumd_lab::workspace::Workspace;
 /// The limits of the corpus's examples.
 fn fixture_limits() -> Limits {
     Limits {
-        budget: Budget::of(4_096),
+        budget: Budget::of(8_192),
         ..conformance::fixture_limits()
     }
 }

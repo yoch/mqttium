@@ -83,7 +83,33 @@ pub fn run_scenario_on(scenario: &str, seed: u64, name: &str, backend: &str) -> 
         process: "in-process".to_owned(),
     };
     let report = execute(&request).unwrap_or_else(|error| panic!("{scenario}: {error}"));
-    Campaign { out, report }
+    let campaign = Campaign { out, report };
+    commits_what_it_plays(&campaign, scenario);
+    campaign
+}
+
+/// The scenarios play messages that the store has room for, and each answer that
+/// one of them loses is that of a commit: a refusal would pass for it.
+fn commits_what_it_plays(campaign: &Campaign, scenario: &str) {
+    let trace = records(&campaign.trace());
+    let answers = || trace.iter().filter(|r| r.kind == "StoreResultReady");
+    for answer in answers() {
+        let reason = &answer.payload["reject_reason"];
+        assert_ne!(reason, "CapacityExceeded", "{scenario}: no room");
+    }
+    let document = fs::read(root().join(scenario)).expect("the scenario");
+    let document: Value = serde_json::from_slice(&document).expect("JSON");
+    let faults = document["faults"].as_array().expect("the faults");
+    for lost in faults.iter().filter(|f| f["action"] == "drop_result") {
+        let hits = trace
+            .iter()
+            .filter(|r| r.kind == "FaultHit" && r.payload["fault_id"] == lost["id"]);
+        for hit in hits {
+            let answer = answers().find(|a| a.payload["effect_id"] == hit.payload["effect_id"]);
+            let answer = answer.expect("the store answered");
+            assert_eq!(answer.payload["outcome"], "Committed", "{scenario}: {lost}");
+        }
+    }
 }
 
 /// One record of a trace, as the tests read it.

@@ -31,7 +31,7 @@ fn the_plan_holds_what_the_fixture_declares() {
     assert_eq!(
         plan.limits,
         Limits {
-            budget: Budget::of(4096),
+            budget: Budget::of(8192),
             references: Shares::of(16),
             exchange_slots: ExchangeSlots::new(4),
             receipt_slots: ReceiptLimit::of(8),
