@@ -682,7 +682,7 @@ trait Staging {
     fn charge_after(&mut self, before: &Accounts, costs: Accounts) -> Guard<()>;
     fn stage_publication(
         &mut self,
-        mut admit: Admission<'_>,
+        admit: Admission<'_>,
         payload: Option<&SharedBytes>,
     ) -> Guard<CommitFacts>;
     fn stage_release(&mut self, release: &ReleaseInbound) -> Guard<CommitFacts>;
@@ -831,7 +831,7 @@ impl Staging for DurableState {
     /// its guard passes; the caller drops the copy on the first failure.
     fn stage_publication(
         &mut self,
-        admit: Admission<'_>,
+        mut admit: Admission<'_>,
         payload: Option<&SharedBytes>,
     ) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
