@@ -39,6 +39,16 @@ fn asleep(runtime: &mut Runtime<'_>, standing: impl Fn(&Runtime<'_>) -> bool) {
     }
 }
 
+/// The message of `held` waits in its output, and nothing else is under way: no
+/// frame, no command, no read. The PUBACK of its publisher is a frame too until
+/// its report is served, and that message may still be read from the store then.
+fn only_its_message_waits(runtime: &Runtime<'_>, held: ConnectionGeneration) -> bool {
+    runtime.peers[&held].io.queued_first_bytes().len() == 1
+        && runtime.frames.len() == 1
+        && runtime.inflight.is_empty()
+        && runtime.work_reads.is_empty()
+}
+
 /// The output of `held` is let go: the coordinator, which waits, is woken.
 fn its_report_wakes(runtime: &mut Runtime<'_>, held: ConnectionGeneration) {
     runtime.peers[&held].io.hold_output(false);
@@ -82,6 +92,7 @@ fn a_read_without_room(writers: Writers) {
         let mut publisher = Publisher::new(runtime, b"room-publisher");
         runtime.peers[&a].io.hold_output(true);
         publisher.publish(runtime, b'a', b"012345678a");
+        asleep(runtime, |r| only_its_message_waits(r, a));
         publisher.publish(runtime, b'b', b"0123456789");
         asleep(runtime, |r| r.read_line.len() == 1);
         its_report_wakes(runtime, a);
@@ -137,7 +148,7 @@ fn a_report_wakes_for_an_effect_in_the_box() {
         let mut publisher = Publisher::new(runtime, b"box-publisher");
         runtime.peers[&a].io.hold_output(true);
         publisher.publish(runtime, b'a', &long(40, b'9'));
-        asleep(runtime, |r| r.frames.len() == 1 && r.inflight.is_empty());
+        asleep(runtime, |r| only_its_message_waits(r, a));
         runtime.limits.frames = 1;
         runtime.packet(b, 0xc0, Vec::new()).unwrap();
         asleep(runtime, |r| !r.owner.outbox_is_empty());
@@ -159,7 +170,7 @@ fn a_report_wakes_for_a_retained_message() {
         assert_eq!(publisher.next_frame(runtime).0, 0x40);
         runtime.peers[&a].io.hold_output(true);
         publisher.publish(runtime, b'a', &long(40, b'9'));
-        asleep(runtime, |r| r.frames.len() == 1 && r.inflight.is_empty());
+        asleep(runtime, |r| only_its_message_waits(r, a));
         // The SUBACK takes the last slot of the output of B.
         let (sender, full) = std::sync::mpsc::sync_channel(1);
         let output = std::mem::replace(
@@ -193,7 +204,7 @@ fn a_report_that_woke_nobody_is_found_before_the_wait(writers: Writers) {
         publisher.publish(runtime, b'a', b"012345678a");
         // Its frame waits in the output, and the core sleeps with nothing in flight.
         let (quiet, end) = served(runtime, PATIENCE, |r| {
-            r.frames.len() == 1 && r.inflight.is_empty() && !r.room_wanted
+            only_its_message_waits(r, a) && !r.room_wanted
         });
         assert!(quiet, "something waits: {}", page_state(runtime, &end));
         // The report of the PUBACK would wake the coordinator: it is not written.
