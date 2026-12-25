@@ -354,6 +354,9 @@ struct ListenerAcc {
     /// This listener's security settings, in force with
     /// `per_listener_settings true`.
     security: SecurityScope,
+    /// `listener_allow_anonymous` of this listener, whatever
+    /// `per_listener_settings` says.
+    allow_anonymous: Option<bool>,
     /// `accept_protocol_versions` of this listener.
     versions: Versions,
     /// `max_connections` of this listener (a listener setting in
@@ -422,10 +425,11 @@ struct Accumulator {
     io_threads: Option<usize>,
     delivery_shards: Option<usize>,
     reports: Vec<DirectiveReport>,
-    /// Each `allow_anonymous false` line: its report, and the listener it
-    /// follows under `per_listener_settings true` (`None`: the broker's
-    /// scope). Its reason says who can connect once the listeners are
-    /// resolved (`resolve_listeners`).
+    /// Each `allow_anonymous false` and `listener_allow_anonymous false`
+    /// line: its report, and the listener it is about (`None`: the broker's
+    /// scope, for the listeners without a line of their own). Its reason
+    /// says who can connect once the listeners are resolved
+    /// (`resolve_listeners`).
     anonymous_off: Vec<(usize, Option<usize>)>,
     errors: Vec<String>,
     total_lines: usize,
@@ -468,12 +472,34 @@ impl Accumulator {
         }
     }
 
-    /// The security settings in force on the listener `index`.
-    fn effective_scope(&self, index: usize) -> &SecurityScope {
-        match self.listeners.get(index) {
-            Some(listener) if self.per_listener_settings => &listener.security,
-            _ => &self.security,
+    /// The security settings in force on the listener `index`. Its own
+    /// `listener_allow_anonymous` goes before the `allow_anonymous` that
+    /// covers it.
+    fn effective_scope(&self, index: usize) -> SecurityScope {
+        let Some(listener) = self.listeners.get(index) else {
+            return self.security.clone();
+        };
+        let mut scope = if self.per_listener_settings {
+            listener.security.clone()
+        } else {
+            self.security.clone()
+        };
+        if let Some(own) = listener.allow_anonymous {
+            scope.allow_anonymous = Some(own && !self.contradicts_itself(listener));
         }
+        scope
+    }
+
+    /// With `per_listener_settings true`, `allow_anonymous` and
+    /// `listener_allow_anonymous` are two names of one setting: whether
+    /// `listener` has both, one true and the other false. Mosquitto keeps the
+    /// last one; here the start is refused (`resolve_listeners`).
+    fn contradicts_itself(&self, listener: &ListenerAcc) -> bool {
+        self.per_listener_settings
+            && matches!(
+                (listener.allow_anonymous, listener.security.allow_anonymous),
+                (Some(own), Some(other)) if own != other
+            )
     }
 
     fn record(
@@ -1350,6 +1376,49 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "allow_anonymous expects `true` or `false`",
             ),
         },
+        "listener_allow_anonymous" => {
+            let value = parse_bool(rest);
+            let refusal = if value.is_none() {
+                Some("listener_allow_anonymous expects `true` or `false`")
+            } else if acc.current.is_none() {
+                Some("listener_allow_anonymous follows the `listener` line that it belongs to")
+            } else if acc
+                .listener()
+                .allow_anonymous
+                .is_some_and(|own| Some(own) != value)
+            {
+                Some(
+                    "this listener has a `listener_allow_anonymous` line that says the contrary: keep one",
+                )
+            } else {
+                None
+            };
+            let (Some(value), None) = (value, refusal) else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    refusal.unwrap_or_default(),
+                );
+                return true;
+            };
+            acc.listener().allow_anonymous = Some(value);
+            if !value {
+                acc.anonymous_off.push((acc.reports.len(), acc.current));
+            }
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                if value {
+                    "anonymous clients (a CONNECT without a User Name) accepted on this listener, whatever `allow_anonymous` says, plain TCP and TLS alike"
+                } else {
+                    "anonymous clients refused"
+                },
+            );
+        }
         // Explicitly diagnosed security/routing/bridge directives (CFG-002 / SEC-005):
         "password_file" => {
             if rest.is_empty() {
@@ -2491,7 +2560,12 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         };
         let transport = resolve_transport(acc, index, &name);
         resolve_identity_options(acc, index, &name, &transport);
-        let mut security = acc.effective_scope(index).clone();
+        if acc.contradicts_itself(&acc.listeners[index]) {
+            acc.errors.push(format!(
+                "{name}: `allow_anonymous` and `listener_allow_anonymous` contradict each other (with `per_listener_settings true` both are about this listener): keep one"
+            ));
+        }
+        let mut security = acc.effective_scope(index);
         security.allow_anonymous.get_or_insert(local_only);
         security.allow_zero_length_clientid.get_or_insert(true);
         security
@@ -2518,13 +2592,16 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
     // listeners its scope covers.
     for (report, listener) in std::mem::take(&mut acc.anonymous_off) {
         let mut cases: Vec<&str> = Vec::new();
-        for (_, admitted) in admitted_by
-            .iter()
-            .filter(|(index, _)| listener.is_none_or(|l| l == *index))
-        {
+        for (_, admitted) in admitted_by.iter().filter(|(index, _)| match listener {
+            Some(listener) => listener == *index,
+            None => acc.listeners[*index].allow_anonymous.is_none(),
+        }) {
             if !cases.contains(admitted) {
                 cases.push(admitted);
             }
+        }
+        if cases.is_empty() && listener.is_none() {
+            cases.push("each listener has its own `listener_allow_anonymous`, which goes before");
         }
         if let Some(report) = acc.reports.get_mut(report)
             && !cases.is_empty()
@@ -4488,11 +4565,17 @@ log_dest file ./events.jsonl
     /// does not follow.
     #[test]
     fn a_rule_belongs_to_the_listener_that_its_file_names_last() {
+        for open in ["allow_anonymous true\n", "listener_allow_anonymous true\n"] {
+            entered_by_a_rule_of_its_listener(open);
+        }
+    }
+
+    /// Who enters with the line `open` at each place of a file.
+    fn entered_by_a_rule_of_its_listener(open: &str) {
         let own = "per_listener_settings true\n";
         let a = "listener 1884 127.0.0.1\n";
         let b = "listener 1885 127.0.0.1\n";
         let default = "port 1885\nbind_address 127.0.0.1\n";
-        let open = "allow_anonymous true\n";
         let files: [&[&str]; 4] = [&[], &[open], &[a, open], &[b]];
         // The main file, the included ones, and the ports that anonymous
         // clients enter: none of them, where the start is refused.
@@ -4736,6 +4819,152 @@ log_dest file ./events.jsonl
         assert!(late.reports.iter().any(
             |r| r.directive == "per_listener_settings" && r.status == DirectiveStatus::Blocking
         ));
+    }
+
+    /// Every mix of `per_listener_settings`, `allow_anonymous` before and
+    /// after the listeners, and `listener_allow_anonymous`: who gets in
+    /// without a User Name, as Mosquitto 2.1.4 decides it on the same files.
+    /// A listener's own line goes before the broker's; without a line it is
+    /// closed. Two lines about one listener that contradict each other are
+    /// refused, where Mosquitto keeps the last.
+    #[test]
+    fn a_listener_of_its_own_mind_on_anonymous_clients() {
+        const VALUES: [Option<bool>; 3] = [None, Some(false), Some(true)];
+        let line = |name: &str, value: Option<bool>| {
+            value.map_or_else(String::new, |value| format!("{name} {value}\n"))
+        };
+        let contradict = |a: Option<bool>, b: Option<bool>| a.is_some() && b.is_some() && a != b;
+        let dir = temp_dir("own-anonymous");
+        let mut started = 0;
+        for mix in 0..3_usize.pow(6) {
+            let value = |place: u32| VALUES[mix / 3_usize.pow(place) % 3];
+            let (scoped, before) = (value(0), value(1));
+            let (first, after_first) = (value(2), value(3));
+            let (second, after_second) = (value(4), value(5));
+            let body = [
+                line("per_listener_settings", scoped),
+                line("allow_anonymous", before),
+                "listener 1883 127.0.0.1\n".to_owned(),
+                line("listener_allow_anonymous", first),
+                line("allow_anonymous", after_first),
+                "listener 1884 127.0.0.1\n".to_owned(),
+                line("listener_allow_anonymous", second),
+                line("allow_anonymous", after_second),
+            ]
+            .concat();
+            let expected = if scoped == Some(true) {
+                (before.is_none()
+                    && !contradict(first, after_first)
+                    && !contradict(second, after_second))
+                .then(|| [first.or(after_first), second.or(after_second)])
+            } else {
+                let broker = after_second.or(after_first).or(before);
+                Some([first.or(broker), second.or(broker)])
+            }
+            .map(|listeners| listeners.map(|value| value == Some(true)));
+            let (report, parsed) = check(&dir, "m.conf", &body);
+            let got = parsed.map(|parsed| {
+                assert_eq!(parsed.auth.len(), 2);
+                [0, 1].map(|index| {
+                    let open = parsed.auth[index].allow_anonymous;
+                    assert_eq!(parsed.listeners[index].security.allow_anonymous, Some(open));
+                    open
+                })
+            });
+            assert_eq!(got, expected, "{body}{:?}", report.errors);
+            started += usize::from(got.is_some());
+        }
+        // 486 without `per_listener_settings true`, and 7 mixes of 9 on each
+        // of two listeners with it.
+        assert_eq!(started, 486 + 49);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `listener_allow_anonymous` belongs to the listener that it follows:
+    /// refused without one, or when two lines of a listener contradict each
+    /// other. The report of an `allow_anonymous false` speaks of the
+    /// listeners that it decides for.
+    #[test]
+    fn listener_allow_anonymous_needs_its_listener() {
+        for (body, reason) in [
+            ("listener_allow_anonymous true\n", "follows the `listener`"),
+            (
+                "listener_allow_anonymous true\nlistener 1883\n",
+                "follows the `listener`",
+            ),
+            (
+                "listener_allow_anonymous false\nport 1883\n",
+                "follows the `listener`",
+            ),
+            (
+                "listener 1883\nlistener_allow_anonymous yes\n",
+                "`true` or `false`",
+            ),
+            (
+                "listener 1883\nlistener_allow_anonymous false\nlistener_allow_anonymous true\n",
+                "says the contrary",
+            ),
+            (
+                "listener 1883\nlistener_allow_anonymous true\nlistener_allow_anonymous false\n",
+                "says the contrary",
+            ),
+        ] {
+            let report = refused("own-anonymous-refused", body);
+            assert!(
+                report.reports.iter().any(|r| {
+                    r.directive == "listener_allow_anonymous"
+                        && r.status == DirectiveStatus::Blocking
+                        && r.reason.contains(reason)
+                }),
+                "{body}: {:?}",
+                report.reports
+            );
+        }
+        let port = accepted(
+            "own-anonymous-port",
+            "port 1883\nlistener_allow_anonymous 1\n",
+        );
+        assert_eq!(port.listeners[0].security.allow_anonymous, Some(true));
+
+        let said = |body: &str| -> Vec<String> {
+            accepted("own-anonymous-said", body)
+                .reports
+                .into_iter()
+                .filter(|r| r.directive.ends_with("allow_anonymous"))
+                .map(|r| r.reason)
+                .collect()
+        };
+        let open = "listener 1883\nlistener_allow_anonymous true\n";
+        let one = said(&format!("allow_anonymous false\n{open}"));
+        assert!(one[0].contains("each listener has its own"), "{one:?}");
+        assert!(one[1].contains("accepted on this listener"), "{one:?}");
+        let two = said(&format!("allow_anonymous false\n{open}listener 1884\n"));
+        assert!(two[0].contains("no client can connect"), "{two:?}");
+        let closed = said("allow_anonymous true\nlistener 1883\nlistener_allow_anonymous false\n");
+        assert!(closed[1].contains("no client can connect"), "{closed:?}");
+    }
+
+    /// A pinned-certificate listener takes no anonymous client: its own line
+    /// decides, not the broker's.
+    #[test]
+    fn a_pinned_listener_reads_its_own_anonymous_line() {
+        let pinned = "listener 8883\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate true\nmqttiumd_identities ids.json\n";
+        accepted(
+            "pinned-own-false",
+            &format!("allow_anonymous true\n{pinned}listener_allow_anonymous false\n"),
+        );
+        let report = refused(
+            "pinned-own-true",
+            &format!("allow_anonymous false\n{pinned}listener_allow_anonymous true\n"),
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("cannot be combined with pinned client certificates")),
+            "{:?}",
+            report.errors
+        );
     }
 
     /// `accept_protocol_versions`: each list of Mosquitto's own test that

@@ -406,6 +406,36 @@ fn per_listener_anonymous_scoped() {
     }
 }
 
+/// `listener_allow_anonymous` decides for its listener and leaves the others
+/// to `allow_anonymous`, wherever that line stands.
+#[test]
+fn a_listener_decides_for_itself_on_anonymous_clients() {
+    let listeners = "listener 0 127.0.0.1\nlistener_allow_anonymous true\nlistener 0 127.0.0.1\nlistener_allow_anonymous false\nlistener 0 127.0.0.1\n";
+    for (name, body, rest) in [
+        (
+            "own-before",
+            format!("allow_anonymous false\n{listeners}"),
+            false,
+        ),
+        (
+            "own-after",
+            format!("{listeners}allow_anonymous true\n"),
+            true,
+        ),
+    ] {
+        let broker = Broker::start(name, &body, 3);
+        for (socket, open) in broker.sockets.iter().zip([true, false, rest]) {
+            for (version, refusal) in [(5, 0x87), (4, 5)] {
+                assert_eq!(
+                    plain_connack(*socket, &connect_packet(version, "anyone", true, None)),
+                    Some((if open { 0 } else { refusal }, None)),
+                    "{name}, MQTT {version}"
+                );
+            }
+        }
+    }
+}
+
 /// `accept_protocol_versions`: a client of another version is refused with
 /// the code of its own version, whatever else its CONNECT says, and the
 /// other listeners serve it.

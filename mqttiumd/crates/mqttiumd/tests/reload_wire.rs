@@ -447,6 +447,33 @@ fn anonymous_off_closes_without_will() {
     assert_eq!(ack, NOT_AUTHORIZED);
 }
 
+/// `listener_allow_anonymous` turned off closes the anonymous connections of
+/// its listener, whatever `allow_anonymous` says; a file whose two lines
+/// contradict each other opens nothing: the rules in force stay.
+#[test]
+fn a_listener_closed_to_anonymous_clients_closes_them() {
+    let users = [("watch", "w-pw", 2)];
+    let open_to_all = "allow_anonymous true\npassword_file @PASSWD@\n";
+    let broker = Broker::start(open_to_all, &users);
+    let (mut anon, ack) = open(broker.addr, &connect("n", true, None, None));
+    assert_eq!(ack, ACCEPTED);
+    broker.write_conf(0, &format!("listener_allow_anonymous false\n{open_to_all}"));
+    let done = broker.hup_until("policy_reload_completed", 1);
+    assert!(
+        closed_within(&mut anon, Duration::from_secs(2)),
+        "anonymous still connected"
+    );
+    assert!(done.contains("\"closed_sessions\":1"), "{done}");
+    let refused = || open(broker.addr, &connect("n", true, None, None)).1;
+    assert_eq!(refused(), NOT_AUTHORIZED);
+    broker.write_conf(
+        0,
+        &format!("listener_allow_anonymous false\nlistener_allow_anonymous true\n{open_to_all}"),
+    );
+    broker.hup_until("policy_reload_failed", 1);
+    assert_eq!(refused(), NOT_AUTHORIZED);
+}
+
 /// A user added to the password file connects after SIGHUP.
 #[test]
 fn added_user_connects_after_reload() {
