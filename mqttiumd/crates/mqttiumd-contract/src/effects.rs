@@ -479,6 +479,10 @@ pub enum Effect {
     /// A live message waits for the output of `connection`: `OutputGone` once
     /// the messages that it was given have got to `point`, at once if they have
     /// already. A newer point takes the place of the one before.
+    ///
+    /// It passes the frames of its connection that wait in the box. The answer
+    /// is what the output has written, so these frames and those that the
+    /// output has never make more than one window.
     AwaitOutput {
         connection: ConnectionKey,
         point: OutputMark,
@@ -546,7 +550,10 @@ pub enum Effect {
         /// Identity to bind when the first PUBREL of a generation is queued.
         pubrel: Option<(DeliveryId, OperationId)>,
     },
-    /// Close the designated connection.
+    /// Close the designated connection. It passes the frames of this connection
+    /// that wait in the box, an acknowledgement among them: the close must not
+    /// wait for a client that reads nothing. The client that gets no
+    /// acknowledgement sends its message again.
     CloseConnection {
         connection: ConnectionGeneration,
         reason: CloseReason,

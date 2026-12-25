@@ -6619,12 +6619,10 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
     assert!(!owner.has_ready_work(TARGET));
 }
 
-#[test]
-fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
-    let mut owner = world();
+/// `TARGET` reads `t/direct` at QoS 0, on `CONNECTION`. Returns the owner and
+/// the connection of another client.
+fn a_reader_at_qos0(mut owner: Owner) -> (Owner, ConnectionGeneration) {
     owner.enable_inline_claims();
-    owner.pubsub.volatile = VolatileQueue::new(512, 8);
-    owner.pubsub.outgoing_limit = 1_048_576;
     let pub_conn = ConnectionGeneration::new(11);
     let sub_conn = CONNECTION;
     let sub_session = TARGET;
@@ -6685,6 +6683,16 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
             )),
         },
     );
+
+    (owner, pub_conn)
+}
+
+#[test]
+fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
+    let mut owner = world();
+    owner.pubsub.volatile = VolatileQueue::new(512, 8);
+    owner.pubsub.outgoing_limit = 1_048_576;
+    let (mut owner, pub_conn) = a_reader_at_qos0(owner);
 
     // First QOS0_WINDOW publishes emit Effect::EmitQos0 directly without Effect::Continue.
     for seq in 1..=(QOS0_WINDOW as u64) {
@@ -8032,6 +8040,7 @@ mod fenced_delivery {
 }
 
 mod any_order;
+mod full_output;
 mod gone;
 mod lent_bytes;
 mod order;
