@@ -157,6 +157,9 @@ pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// over its grace, and a packet recorded meanwhile is served at the
 /// signal of its lane, not at the step.
 pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
+/// The same while the transport leaves unread what the peer sent, whose end the
+/// step does not decide.
+pub(crate) const UNREAD_DEFER_STEP: Duration = Duration::from_secs(1);
 /// How long a deadline charged to the peer, past its instant, may wait
 /// for the transport to read what the peer sent (`Peer::read_grace`),
 /// from its first deferral. Fixed, and independent of the partial-packet
@@ -1330,15 +1333,21 @@ impl Peer {
     /// is later than `now` and never moves earlier: the coordinator's wait
     /// ends there, not at once.
     ///
+    /// The grace starts when the broker reads: a deferral has no end while it
+    /// leaves `unread` what the peer sent, and is judged again a second later.
+    /// The standard counts from the last packet that the server receives
+    /// (MQTT-3.1.2-22). One that the broker holds and has not read, in the
+    /// socket or in the transport, is received.
+    ///
     /// The first deferral's instant is read from the clock when it is
     /// recorded, not taken from `now`: the pass read `now` before the
     /// process may have stopped, and a grace counted from it could be spent
     /// before the broker runs again to read. Whether the deferral is within
     /// the grace is judged at `now`, the instant the pass read what it saw.
-    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
+    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant, unread: bool) -> bool {
         let (basis, now) = (ns_since(started, basis), ns_since(started, now));
         let mut from = now;
-        if self.read_deferred.basis != basis {
+        if unread || self.read_deferred.basis != basis {
             from = now.max(ns_since(started, crate::mono::now()));
             self.read_deferred = ReadDeferral {
                 basis,
@@ -1351,7 +1360,12 @@ impl Peer {
             .first
             .saturating_add(span_ns(READ_DEFER_GRACE))
             .saturating_add(1);
-        let step = from.saturating_add(span_ns(READ_DEFER_STEP));
+        let step = if unread {
+            UNREAD_DEFER_STEP
+        } else {
+            READ_DEFER_STEP
+        };
+        let step = from.saturating_add(span_ns(step));
         let within = now < grace_end;
         let recheck = if within { step.min(grace_end) } else { step };
         self.read_deferred.recheck = self.read_deferred.recheck.max(recheck);
@@ -15180,6 +15194,10 @@ impl Runtime<'_> {
         // The deferral lets the broker read; it lasts the grace of
         // `Peer::read_grace` unless a packet is recorded: bytes that frame
         // no packet (TLS records without application data) do not hold it.
+        // A transport that has stopped reading, its lane full, may take
+        // longer: while bytes wait there (`Connection::leaves_unread`), a
+        // packet has reached the server and only the broker has not looked at
+        // it, so the grace has not begun.
         // A deferred deadline is judged again a step later
         // (`READ_DEFER_STEP`), not at the next pass: its instant, the same
         // here and in the index (`Peer::keep_alive_at`, `Peer::connect_at`),
@@ -15195,14 +15213,15 @@ impl Runtime<'_> {
         let judged = expired;
         let expired = expired.filter(|&code| match code {
             "keep_alive" => !self.peers.get_mut(&generation).is_some_and(|p| {
+                let unread = p.io.leaves_unread();
                 p.io.may_have_heard_since(heard_mark)
-                    && (p.read_grace(last_heard_or_pkt, now, started)
+                    && (p.read_grace(last_heard_or_pkt, now, started, unread)
                         || p.io.heard_mark() != heard_mark)
             }),
             "connect_deadline" => !self.peers.get_mut(&generation).is_some_and(|p| {
                 !p.connect_taken()
                     && (heard_mark != 0 || p.io.may_have_heard_since(heard_mark))
-                    && (p.read_grace(p.created_instant(started), now, started)
+                    && (p.read_grace(p.created_instant(started), now, started, false)
                         || p.io.heard_mark() != heard_mark)
             }),
             _ => true,

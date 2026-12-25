@@ -985,7 +985,19 @@ deferred deadline costs at most about 250 judgments of its connection, and a
 peer that keeps one deferred does not keep the broker busy. A packet that
 arrives meanwhile is served at once, as any packet is; a peer whose bytes have
 all been read, a byte of a packet and silence included, is not deferred and is
-closed at its deadline. The CONNECT deadline has two parts. The
+closed at its deadline.
+
+Keep Alive does not judge a client that the broker has stopped reading while
+its bytes wait, in the socket or in the transport: its messages wait for the
+store, for a place in its window or for a credit, and its PINGREQ behind them.
+The clock starts again when these bytes are read, so a client that is gone
+meanwhile is found one and a half Keep Alive after its last byte is read, and
+5 seconds at most if the broker was reading as it was judged. The write of its
+answers has its own limit (`mqttiumd_write_timeout`). A client
+whose bytes have all been read is judged, although its later packets would find
+no room.
+
+The CONNECT deadline has two parts. The
 peer's: its CONNECT received within the CONNECT timeout (3 s by default) of
 the acceptance, judged the same
 way (bytes in the socket, a transport reading them, or a packet the transport

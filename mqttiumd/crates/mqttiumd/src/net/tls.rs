@@ -1309,6 +1309,7 @@ impl Task {
             self.core.reading.store(true, Ordering::SeqCst);
         }
         let mut heard_packet = false;
+        let mut took = !self.state.wants_read();
         let mut observed: Option<FrameObservation> = None;
         let mut parse_err: Option<&'static str> = None;
         let mut iterations = 0usize;
@@ -1372,6 +1373,7 @@ impl Task {
                 Ok(CipherRead::Bytes { count: 0, .. }) => {}
                 Ok(CipherRead::Bytes { short: less, .. }) => {
                     self.machine.record_since = None;
+                    took = true;
                     short = less;
                     observed = None;
                     progressed = true;
@@ -1398,9 +1400,7 @@ impl Task {
             parse_err = self.machine.waited(late);
         }
         self.release_buffer();
-        if heard_packet {
-            record_heard(&self.core);
-        }
+        self.core.record_read(heard_packet, took);
         if reading {
             self.core.reading.store(false, Ordering::Release);
             #[cfg(test)]
@@ -1535,7 +1535,8 @@ impl Task {
                 .map_err(|_| "tls_control_encode")?;
             settled = !self.state.wants_write();
         }
-        let input_open = self.core.note_input(self.stalled.as_deref());
+        let holding = !self.machine.parser.input_ended() && !self.state.wants_read();
+        let input_open = self.core.note_input(self.stalled.as_deref(), holding);
         Ok(Turn {
             progress,
             deadline: self.deadline(input_open),

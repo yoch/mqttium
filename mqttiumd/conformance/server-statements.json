@@ -745,6 +745,18 @@
             "test": "keep_alive_is_not_extended_by_taking_an_old_packet"
           },
           {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+            "test": "keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+            "test": "a_silent_client_is_closed_although_its_lane_is_full"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+            "test": "a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/configured_connect_wire.rs",
             "test": "the_server_keep_alive_is_the_one_enforced",
             "assertion": "server-keep-alive-enforced"
@@ -754,7 +766,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
         ],
-        "note": "With the broker's Keep Alive (`max_keepalive 1`, then 2, announced as the Server Keep Alive to an MQTT 5 client that asked for 60 s, and to one that asked for 0, each with a retained Will), each silent connection is closed at or after one and a half times that value and less than 1 s later, timed from before its TCP connect (1.5 to 2.5 s, then 3 to 4 s: twice the value is refused at 2), and its Will is then read by a later subscriber (`configured_connect_wire.rs::the_server_keep_alive_is_the_one_enforced`, `server-keep-alive-enforced`, runtime mutant `server-keep-alive-not-enforced`: the connection is held to the value its CONNECT asked). With the client's own value: With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there; the wire witness asserts it. Both tests drive MQTT 5 connections. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it."
+        "note": "With the broker's Keep Alive (`max_keepalive 1`, then 2, announced as the Server Keep Alive to an MQTT 5 client that asked for 60 s, and to one that asked for 0, each with a retained Will), each silent connection is closed at or after one and a half times that value and less than 1 s later, timed from before its TCP connect (1.5 to 2.5 s, then 3 to 4 s: twice the value is refused at 2), and its Will is then read by a later subscriber (`configured_connect_wire.rs::the_server_keep_alive_is_the_one_enforced`, `server-keep-alive-enforced`, runtime mutant `server-keep-alive-not-enforced`: the connection is held to the value its CONNECT asked). With the client's own value: With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there; the wire witness asserts it. Both tests drive MQTT 5 connections. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it. While the broker has stopped reading the connection (its messages wait for the store, or for a place) and bytes wait there, the client is not judged, for as long as that lasts: the statement closes a client from which the server receives no packet, and here a packet has reached the server, which has not looked at it. The clock starts again when these bytes are read, so a client that is gone is closed one and a half Keep Alive after that; one whose bytes have all been read is closed at its deadline, although its lane is full. A store that stops answering keeps such a client connected until it answers again; the other limits of the connection still hold: a write that makes no progress, the wait for a credit (`runtime_tests/keep_alive_stopped_reading.rs`, model `MStoppedReading`)."
       },
       {
         "id": "MQTT-3.1.2-23",
@@ -5634,13 +5646,25 @@
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "keep_alive_is_not_extended_by_taking_an_old_packet"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+            "test": "keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+            "test": "a_silent_client_is_closed_although_its_lane_is_full"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+            "test": "a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read"
           }
         ],
         "evidence_kind": "partial",
         "code": [
           "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
         ],
-        "note": "With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there. Both tests drive MQTT 5 connections; the check has no branch on the protocol version. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it."
+        "note": "With Keep Alive 1, a peer that sent one PINGREQ and then nothing for 1.7 s is closing with the code `keep_alive` at the next check, also while the core has not taken that packet (`keep_alive_expires_a_silent_peer_although_its_last_packet_is_still_held`), and a peer heard every 0.4 s is not closed (`keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing`). Any threshold between 0.4 s and 1.7 s passes both tests: the factor one and a half is read in the code (`keep_alive * 1500` ms since the last complete packet heard, in `connections`), not established by a test. That the closure is handled as a network failure, with the Will published, is not asserted there. Both tests drive MQTT 5 connections; the check has no branch on the protocol version. The compatibility scenario `connect/keepalive-timeout-v4` observes a closure within 5 s of silence on a MQTT 3.1.1 socket, not timed. The deadline belongs to the reception of a packet: a packet heard 1.2 s ago and taken by the core only now does not move it. While the broker has stopped reading the connection (its messages wait for the store, or for a place) and bytes wait there, the client is not judged, for as long as that lasts: the statement closes a client from which the server receives no packet, and here a packet has reached the server, which has not looked at it. The clock starts again when these bytes are read, so a client that is gone is closed one and a half Keep Alive after that; one whose bytes have all been read is closed at its deadline, although its lane is full. A store that stops answering keeps such a client connected until it answers again; the other limits of the connection still hold: a write that makes no progress, the wait for a credit (`runtime_tests/keep_alive_stopped_reading.rs`, model `MStoppedReading`)."
       },
       {
         "id": "MQTT-3.1.3-1",

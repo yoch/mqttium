@@ -1201,7 +1201,8 @@ pub(super) struct ConnCore {
     pub(super) heard: crate::sync::AtomicU64,
     /// An input turn may have taken bytes from the socket whose packets
     /// are not yet recorded in `heard`: set before a turn that may read,
-    /// cleared after its record (`Connection::may_have_heard_since`).
+    /// cleared after its record (`Connection::may_have_heard_since`), and set
+    /// while the input is stopped with such bytes in its hands (`note_input`).
     pub(super) reading: crate::sync::AtomicBool,
     /// The watermark: every frame admitted up to this sequence number
     /// (`OutgoingState::admitted`) finished on the wire, written or expired
@@ -1771,14 +1772,25 @@ impl ConnCore {
 
     /// At the end of a turn: tells the core when the input stops or goes on.
     /// Returns whether the next turn reads the socket, as
-    /// `StalledState::input_open` says.
-    fn note_input(&self, stalled: Option<&StalledState>) -> bool {
+    /// `StalledState::input_open` says. `holding`: the turn leaves bytes that
+    /// it has taken and not framed.
+    fn note_input(&self, stalled: Option<&StalledState>, holding: bool) -> bool {
         let open = stalled.is_none_or(StalledState::input_open);
         let changes = self.input_changes.load(Ordering::Relaxed);
-        if open != changes.is_multiple_of(2) {
-            (self.input_changes).store(changes.wrapping_add(1), Ordering::Relaxed);
+        let was_open = changes.is_multiple_of(2);
+        if !(open && was_open) {
+            self.reading.store(!open && holding, Ordering::Release);
+        }
+        if open != was_open {
+            (self.input_changes).store(changes.wrapping_add(1), Ordering::Release);
         }
         open
+    }
+
+    /// Whether the input is stopped, for want of room towards the core.
+    #[inline]
+    fn input_unread(&self) -> bool {
+        !(self.input_changes.load(Ordering::Acquire)).is_multiple_of(2)
     }
 
     /// `Connection::end_for_room`.
@@ -2274,6 +2286,16 @@ impl ConnCore {
             return Err(kind.into());
         }
         self.stream.peek(&mut [0u8; 1])
+    }
+
+    /// Records what the input turn heard, before it clears `reading`: a
+    /// `packet`, or any byte (`took`) once the input was stopped. The clock of
+    /// a client that waited for the broker starts again from there.
+    #[inline]
+    pub(super) fn record_read(&self, packet: bool, took: bool) {
+        if packet || (took && self.input_unread()) {
+            record_heard(self);
+        }
     }
 
     #[inline]
@@ -5187,6 +5209,13 @@ impl Connection {
         )
     }
 
+    /// Whether the transport leaves unread what the peer sends, for want of
+    /// room towards the core. With bytes that wait (`may_have_heard_since`),
+    /// the peer has spoken and the broker has not listened.
+    pub fn leaves_unread(&self) -> bool {
+        self.core.input_unread()
+    }
+
     /// Ends the connection. A plain task is stopped here: its socket is
     /// shut on this thread. A TLS task owns the state that seals the
     /// close_notify alert (RFC 8446 §6.1), so it is only cancelled here: it
@@ -5359,8 +5388,8 @@ fn record_heard(core: &ConnCore) {
 /// mark changes at every record (`Connection::heard_mark`), two records in
 /// one tick of the clock among them. The load and the store are not one
 /// atomic step: the transport's input turn is the only writer outside
-/// the tests' `Connection::heard_at` (`record_heard` is called only from
-/// the input turns of `Task` and `tls::Task`, which hold their task by
+/// the tests' `Connection::heard_at` (`ConnCore::record_read` is called only
+/// from the input turns of `Task` and `tls::Task`, which hold their task by
 /// `&mut self`).
 ///
 /// Relaxed is enough: the record is sequenced before the turn's clear of
@@ -7060,6 +7089,7 @@ impl Task {
         let mut heard_packet = false;
         // The packets of one read were received together.
         let mut observed: Option<FrameObservation> = None;
+        let held = self.leftover.is_some();
         let mut source = ScratchSource {
             core: &self.core,
             leftover: &mut self.leftover,
@@ -7100,6 +7130,7 @@ impl Task {
         let source_short = source.short;
         let source_retry = source.retry;
         let drained = source.drained;
+        let took = held || source.taken != 0;
         drop(source);
         // On Linux/Android with default 1-byte SO_RCVLOWAT, a short read proves
         // the receive queue held no more at that instant unless an edge also
@@ -7107,16 +7138,14 @@ impl Task {
         if drained || (source_short && self.short_rests && !source_retry) {
             self.read_owed = false;
         }
+        #[cfg(test)]
         if heard_packet {
-            #[cfg(test)]
-            {
-                let hook = self.core.before_heard.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
+            let hook = self.core.before_heard.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
             }
-            record_heard(&self.core);
         }
+        self.core.record_read(heard_packet, took);
         if reading {
             self.core.reading.store(false, Ordering::Release);
             #[cfg(test)]
@@ -7236,7 +7265,8 @@ impl Driven for Task {
             && self.stalled.is_none()
             && self.parser.is_idle()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
-        let input_open = self.core.note_input(self.stalled.as_deref()) && !input_held;
+        let input_open =
+            (self.core).note_input(self.stalled.as_deref(), self.leftover.is_some()) && !input_held;
         Ok(Turn {
             progress,
             deadline: self.deadline(input_open),
