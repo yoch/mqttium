@@ -1562,9 +1562,11 @@ separate ordinary work and recovery page budget allows 10 MiB per read
 and 2 MiB per field. The startup `receipt_policy` event reports the
 collection row, byte and field limits. A known absolute closure
 returns issuance capacity once; repeated/lost replies never grant credits twice.
-The usual trigger is 64 consumed results. Hole-blocked or empty producers do
-not spin. A deferred fenced Release can consume its terminal result at a full
-window and prepare its new attempt only after collection makes room.
+The usual trigger is 512 consumed results, as many as one pass collects: a
+pass has a commit of its own, which the commands behind it wait for. A kind of
+command without room for one more triggers it sooner. Hole-blocked or empty
+producers do not spin. A deferred fenced Release can consume its terminal result
+at a full window and prepare its new attempt only after collection makes room.
 
 SQLite atomically installs all three monotone guards, deletes bounded receipt/
 fence rows and updates actual receipt accounting. Old OperationIds return
