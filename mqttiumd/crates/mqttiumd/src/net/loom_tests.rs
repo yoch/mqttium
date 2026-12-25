@@ -158,31 +158,55 @@ impl Conn {
     }
 }
 
-/// The transport runs `turns` input turns that hand over what they read,
-/// racing one take-over. When it finds nothing left to read, what the client
-/// had sent is in the lane. `clears_first`: a turn that says it no longer
-/// reads before it hands its packet over.
-fn takeover_look(turns: u32, clears_first: bool) {
+/// The order at the end of a turn, or one of its defects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    /// The packets go to the lane, the input says that it stops, then
+    /// `reading` is cleared (`ConnCore::note_input`).
+    InOrder,
+    ClearsBeforeTheLane,
+    ClearsBeforeItStops,
+}
+
+/// The transport runs `turns` input turns of one packet each into a lane of
+/// `room` packets, racing one take-over. A turn that finds the lane full keeps
+/// its packet and stops the input. A take-over that finds nothing left
+/// (`Connection::may_hold_input`) has in the lane all that the client had sent.
+fn takeover_look(turns: u32, room: u32, ends: Ends) {
     model(move || {
         let conn = Conn::new(turns, 1);
         let lane = Arc::new(Mutex::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
         let transport = {
             let (conn, lane) = (Arc::clone(&conn), Arc::clone(&lane));
+            let stopped = Arc::clone(&stopped);
             loom::thread::spawn(move || {
+                let clear = || conn.reading.store(false, PRODUCT.clear);
                 for turn in 0..turns {
                     conn.set_reading(PRODUCT);
                     assert!(conn.take());
                     conn.record(PRODUCT, 2 + u64::from(turn));
-                    if clears_first {
-                        conn.reading.store(false, PRODUCT.clear);
+                    if ends == Ends::ClearsBeforeTheLane {
+                        clear();
                     }
-                    *lane.lock().unwrap() += 1;
-                    conn.reading.store(false, PRODUCT.clear);
+                    let full = {
+                        let mut lane = lane.lock().unwrap();
+                        let full = *lane == room;
+                        *lane += u32::from(!full);
+                        full
+                    };
+                    if ends == Ends::ClearsBeforeItStops {
+                        clear();
+                    }
+                    if full {
+                        stopped.store(true, Release);
+                    }
+                    clear();
                 }
             })
         };
         let (_, left) = conn.judge(PRODUCT);
-        if !left {
+        if !left && !stopped.load(Acquire) {
             assert_eq!(*lane.lock().unwrap(), turns, "a packet is on its way");
         }
         transport.join().unwrap();
@@ -191,14 +215,22 @@ fn takeover_look(turns: u32, clears_first: bool) {
 
 #[test]
 fn loom_a_takeover_that_finds_nothing_left_has_every_packet_in_the_lane() {
-    takeover_look(1, false);
-    takeover_look(2, false);
+    takeover_look(1, 1, Ends::InOrder);
+    takeover_look(2, 2, Ends::InOrder);
+    takeover_look(1, 0, Ends::InOrder);
+    takeover_look(2, 1, Ends::InOrder);
 }
 
 #[test]
 #[should_panic(expected = "a packet is on its way")]
 fn loom_a_turn_that_clears_reading_before_it_hands_over_fails() {
-    takeover_look(1, true);
+    takeover_look(1, 1, Ends::ClearsBeforeTheLane);
+}
+
+#[test]
+#[should_panic(expected = "a packet is on its way")]
+fn loom_a_turn_that_clears_reading_before_it_says_that_it_stops_fails() {
+    takeover_look(1, 0, Ends::ClearsBeforeItStops);
 }
 
 /// The transport runs `turns` input turns over a socket holding as many

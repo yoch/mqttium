@@ -13069,7 +13069,7 @@ impl Runtime<'_> {
             if (peer.cold.as_deref()).is_some_and(|cold| cold.takeover_look.is_some()) {
                 return Ok(());
             }
-            if peer.io.may_have_heard_since(peer.io.heard_mark()) {
+            if peer.io.may_hold_input() {
                 peer.cold_mut().takeover_look = Some(until);
                 self.peer_deadlines.touch(old);
                 self.peer_deadlines
@@ -15265,7 +15265,7 @@ impl Runtime<'_> {
         let closing = p.closing();
         if closing.is_none()
             && let Some(until) = p.cold.as_deref().and_then(|c| c.takeover_look)
-            && (now >= until || !p.io.may_have_heard_since(p.io.heard_mark()))
+            && (now >= until || !p.io.may_hold_input())
         {
             return self.take_over(generation);
         }

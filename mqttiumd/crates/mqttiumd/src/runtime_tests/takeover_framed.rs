@@ -12,6 +12,7 @@
 //! the coordinator.
 use super::read_record_gap::{Release, on_pool, stop_in_gap};
 use super::*;
+use crate::mono::Frozen;
 use crate::net::reactor::Reactors;
 
 const CLIENT: &[u8] = b"framed-takeover";
@@ -322,6 +323,17 @@ fn on_the_pool(runtime: &mut Runtime<'_>, pool: &Reactors) -> World {
     }
 }
 
+/// The client comes back, and `release` lets the thread of its old connection go
+/// on within the time that it has: the clock stands still until that connection
+/// is gone.
+fn back_in_time(runtime: &mut Runtime<'_>, world: &World, release: Option<Release>) -> TcpStream {
+    let _clock = Frozen::at(Instant::now());
+    let (_, client) = connect_again(runtime);
+    drop(release);
+    until(runtime, |r| !r.peers.contains_key(&world.old));
+    client
+}
+
 /// The client says DISCONNECT, closes, and comes back while the thread of its
 /// old connection is busy: the DISCONNECT, in the socket, is read first.
 #[test]
@@ -335,8 +347,7 @@ fn a_disconnect_not_read_yet_cancels_the_will_before_a_takeover() {
             .old_client
             .shutdown(std::net::Shutdown::Write)
             .unwrap();
-        let (_, mut client) = connect_again(runtime);
-        drop(release);
+        let mut client = back_in_time(runtime, &world, Some(release));
         assert_eq!(after_connack(runtime, &world, &mut client), None);
         assert_eq!(published(directory, world.will), 0, "it left in good order");
     });
@@ -351,11 +362,32 @@ fn a_disconnect_on_its_way_from_the_transport_cancels_the_will_before_a_takeover
         let (stopped, release) = stop_in_gap(runtime, world.old);
         world.old_client.write_all(&[0xe0, 0]).unwrap();
         stopped.recv_timeout(PATIENCE).expect("it is read");
-        let (_, mut client) = connect_again(runtime);
-        drop(release);
+        let mut client = back_in_time(runtime, &world, Some(release));
         assert_eq!(after_connack(runtime, &world, &mut client), None);
         assert_eq!(published(directory, world.will), 0, "it left in good order");
     });
+}
+
+/// More packets than the lane holds come with the DISCONNECT. The transport
+/// keeps it behind the lane, framed or not, and has read the whole socket.
+#[test]
+fn a_disconnect_behind_a_full_lane_cancels_the_will_before_a_takeover() {
+    for before in [net::INPUT_SLOTS, net::INPUT_SLOTS + 9] {
+        with_runtime(128, |runtime, directory| {
+            let mut world = world(runtime);
+            let mut sent = [0xc0, 0].repeat(before);
+            sent.extend([0xe0, 0]);
+            framed(runtime, &mut world, &sent, net::INPUT_SLOTS);
+            let deadline = Instant::now() + PATIENCE;
+            while !runtime.peers[&world.old].io.leaves_unread() {
+                assert!(Instant::now() < deadline, "the transport did not stop");
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut client = back_in_time(runtime, &world, None);
+            after_connack(runtime, &world, &mut client);
+            assert_eq!(published(directory, world.will), 0, "{before} before it");
+        });
+    }
 }
 
 /// What the old connection holds back does not hold the new one: the thread

@@ -930,9 +930,9 @@ impl Task {
     /// CONNECT), which the TLS state decrypts and only the first input turn
     /// of the active phase frames and records heard: from its first read
     /// the turn counts as reading (`Connection::may_have_heard_since`), and
-    /// it still does when it ends the handshake with plaintext waiting, the
-    /// read owed then making that input turn clear it once it has recorded
-    /// what it framed. Every other end of the turn clears it: one waiting
+    /// it still does when it ends the handshake with plaintext waiting: the
+    /// turn that frames it clears it at its end (`ConnCore::note_input`).
+    /// Every other end of the turn clears it: one waiting
     /// for the client, a failure (the transport then ends), or the switch
     /// to the active phase with nothing decrypted.
     fn handshake_turn(&mut self, start: Instant, received: usize) -> Result<Turn, &'static str> {
@@ -1555,16 +1555,13 @@ impl Task {
             .count_input(&mut self.machine.parser, behind, allowed)?;
         // The end the turn read, a TLS error among them, prevails over the
         // input lane's refusal of what it read before.
-        let pushed = if scratch.incoming_batch.is_empty() {
-            Ok(true)
-        } else {
-            self.core
-                .push_incoming_batch(&mut scratch.incoming_batch, &mut self.stalled, credit)
-        };
-        if reading {
-            self.core.reading.store(false, Ordering::Release);
-        }
-        if let Err(code) = pushed {
+        if !scratch.incoming_batch.is_empty()
+            && let Err(code) = self.core.push_incoming_batch(
+                &mut scratch.incoming_batch,
+                &mut self.stalled,
+                credit,
+            )
+        {
             return Err(parse_err.unwrap_or(code));
         }
         if let Some(code) = parse_err {

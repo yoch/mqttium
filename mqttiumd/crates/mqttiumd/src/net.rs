@@ -1319,11 +1319,10 @@ pub(super) struct ConnCore {
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     pub(super) heard: crate::sync::AtomicU64,
-    /// An input turn may have taken bytes from the socket whose packets are
+    /// The transport may have taken bytes from the socket whose packets are
     /// not yet recorded in `heard`, or not yet in the lane: set before a turn
-    /// that may read, cleared once they are
-    /// (`Connection::may_have_heard_since`), and set while the input is stopped
-    /// with such bytes in its hands (`note_input`).
+    /// that may read, and at the end of every turn as long as it leaves such
+    /// bytes in its hands (`note_input`, `Connection::may_have_heard_since`).
     pub(super) reading: crate::sync::AtomicBool,
     /// The watermark: every frame admitted up to this sequence number
     /// (`OutgoingState::admitted`) finished on the wire, written or expired
@@ -1863,7 +1862,8 @@ impl ConnCore {
     /// Returns whether the next turn reads the socket, as
     /// `StalledState::input_open` says, unless the next packet of `parser`
     /// waits for room. `holding`: the turn leaves bytes that it has taken and
-    /// not framed.
+    /// not framed. `reading` says so last: who finds it clear sees the packets
+    /// of the turn in the lane, and the input stopped if some did not go there.
     fn note_input(&self, parser: &Parser, stalled: Option<&StalledState>, holding: bool) -> bool {
         let in_line = parser.reading.waits();
         let open = stalled.is_none_or(StalledState::input_open) && !in_line;
@@ -1873,11 +1873,11 @@ impl ConnCore {
         if leaves_line || (open && !was_open) {
             self.read_again.store(epoch_mark(), Ordering::Relaxed);
         }
-        if !(open && was_open) {
-            self.reading.store(!open && holding, Ordering::Release);
-        }
         if open != was_open {
             (self.input_changes).store(changes.wrapping_add(1), Ordering::Release);
+        }
+        if self.reading.load(Ordering::Relaxed) != holding {
+            self.reading.store(holding, Ordering::Release);
         }
         open
     }
@@ -4911,11 +4911,11 @@ impl Connection {
     }
 
     /// Runs `hook` once on the transport's thread, at the end of its next
-    /// TLS input turn that may read, after the turn cleared `reading`, or
-    /// at the end of the handshake turn that completes the handshake; on a
-    /// plain transport, at the end of its next input turn that frames a
-    /// packet, after its record and the clear of `reading`. In both, before
-    /// what the turn framed is offered to the coordinator's input lane.
+    /// TLS input turn that may read, or at the end of the handshake turn that
+    /// completes the handshake; on a plain transport, at the end of its next
+    /// input turn that frames a packet. In both, after the record, and before
+    /// what the turn framed is offered to the coordinator's input lane:
+    /// `reading` is still set.
     #[cfg(test)]
     pub(crate) fn after_read_turn(&self, hook: impl FnOnce() + Send + 'static) {
         *self.core.after_read_turn.lock().unwrap() = Some(Box::new(hook));
@@ -5359,10 +5359,6 @@ impl Connection {
     /// from the socket. Packets already framed count from the instant they
     /// were read (`last_heard`), taken by the core or not.
     ///
-    /// When none holds, what the transport has read is also in the lane, up to
-    /// the slots of the lane: a turn hands its packets over before it says
-    /// that it no longer reads. A take-over is decided then.
-    ///
     /// The order makes the answer exact: bytes taken from the socket
     /// before the peek were taken by a turn that had set `reading`, and
     /// clears it only after its record in `heard`. A peek proves the
@@ -5375,6 +5371,14 @@ impl Connection {
             &self.core.heard,
             mark,
         )
+    }
+
+    /// Whether something that the peer sent may still be on its way to the lane:
+    /// in the socket, in the hands of the transport, or kept behind a full lane.
+    /// A take-over is decided when nothing is. Keep Alive asks less: a packet
+    /// kept behind the lane was heard, and its client may be silent since.
+    pub fn may_hold_input(&self) -> bool {
+        self.may_have_heard_since(self.heard_mark()) || self.leaves_unread()
     }
 
     /// Whether the transport leaves unread what the peer sends, for want of
@@ -7277,8 +7281,7 @@ impl Task {
         progressed |= !scratch.incoming_batch.is_empty();
         // Bytes this turn takes from the socket are not yet recorded heard,
         // nor their packets in the lane (`Connection::may_have_heard_since`).
-        let reading = self.read_owed;
-        if reading {
+        if self.read_owed {
             self.core.reading.store(true, Ordering::SeqCst);
         }
         let mut heard_packet = false;
@@ -7344,7 +7347,7 @@ impl Task {
         }
         self.core.record_read(heard_packet, held, &allowed);
         #[cfg(test)]
-        if reading && heard_packet {
+        if heard_packet {
             let hook = self.core.after_read_turn.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
@@ -7371,16 +7374,13 @@ impl Task {
             record: 0,
         };
         progressed |= (self.core).count_input(&mut self.parser, behind, allowed)?;
-        let pushed = if scratch.incoming_batch.is_empty() {
-            Ok(true)
-        } else {
-            self.core
-                .push_incoming_batch(&mut scratch.incoming_batch, &mut self.stalled, credit)
-        };
-        if reading {
-            self.core.reading.store(false, Ordering::Release);
+        if !scratch.incoming_batch.is_empty() {
+            self.core.push_incoming_batch(
+                &mut scratch.incoming_batch,
+                &mut self.stalled,
+                credit,
+            )?;
         }
-        pushed?;
         if ended {
             self.core.enter_input_end("read_io")?;
         }
