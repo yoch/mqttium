@@ -216,7 +216,13 @@ fn change(owner: &mut Owner, packet: InboundPacket) {
         },
     );
     let (effect, operation) = {
-        let flight = &owner.pubsub.control.as_ref().expect("in flight").in_flight;
+        let flight = &owner
+            .pubsub
+            .changes
+            .iter()
+            .next()
+            .expect("in flight")
+            .in_flight;
         (flight.answers.persist_id(), flight.operation)
     };
     applied(

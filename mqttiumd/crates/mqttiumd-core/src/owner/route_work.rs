@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 /// session 1 is the same beside either.
 const OTHERS: [u32; 2] = [16, 16_000];
 const CONN: u64 = 1;
-const WHOLE: TurnGrant = TurnGrant {
+pub(super) const WHOLE: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(u64::MAX),
 };
 
@@ -39,24 +39,29 @@ fn bound(count: u32) -> NonZeroU32 {
     NonZeroU32::new(count).expect("at least one")
 }
 
-fn bytes(content: &[u8]) -> SharedBytes {
+pub(super) fn bytes(content: &[u8]) -> SharedBytes {
     SharedBytes::copy_from(content, 64).expect("short")
 }
 
 /// The bytes of `prefix` followed by `n`, a name of a fixture.
-fn named(prefix: &str, n: u32) -> SharedBytes {
+pub(super) fn named(prefix: &str, n: u32) -> SharedBytes {
     use core::fmt::Write;
     let mut name = alloc::string::String::new();
     write!(name, "{prefix}{n:05}").expect("written");
     bytes(name.as_bytes())
 }
 
-fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
+pub(super) fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
     let outcome = owner.step_checked(input, WHOLE);
     assert!(
         matches!(outcome, StepOutcome::Applied { .. }),
         "{outcome:?}"
     );
+    emitted(owner)
+}
+
+/// What waits in the box of `owner`, taken out.
+pub(super) fn emitted(owner: &mut Owner) -> Vec<(EffectId, Effect)> {
     let mut sink = Taking(Vec::new());
     let _ = owner.dispatch(&mut sink);
     sink.0.into_iter().map(OwnedEffect::into_parts).collect()
@@ -65,6 +70,25 @@ fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
 /// An owner that recovered `mine` routes of session 1, then `others` of
 /// session 2, session 1 connected on `CONN`.
 fn subscribed(mine: &[SharedBytes], others: u32) -> Owner {
+    let routes = u32::try_from(mine.len()).expect("few") + others + 1_024;
+    let mut owner = recovered(mine, others, 2, routes);
+    connect(&mut owner, CONN, client(1));
+    owner
+}
+
+/// The client of session `n`.
+pub(super) fn client(n: u64) -> SharedBytes {
+    bytes(alloc::format!("{n}").as_bytes())
+}
+
+/// An owner of at most `max_routes` routes that recovered `mine` of session 1,
+/// `others` of session 2, and the sessions 1 to `sessions`, none connected.
+pub(super) fn recovered(
+    mine: &[SharedBytes],
+    others: u32,
+    sessions: u64,
+    max_routes: u32,
+) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([6; 16]));
@@ -83,10 +107,9 @@ fn subscribed(mine: &[SharedBytes], others: u32) -> Owner {
             bound(64),
         )
         .expect("first box");
-    let routes = u32::try_from(mine.len()).expect("few") + others + 1_024;
     let config = OwnerConfig {
-        max_sessions: bound(4),
-        max_routes: bound(routes),
+        max_sessions: bound(u32::try_from(sessions).expect("few") + 2),
+        max_routes: bound(max_routes),
         max_exchanges: bound(64),
         max_deliveries: bound(64),
         session_qos2_exchanges: NonZeroU32::MAX,
@@ -119,10 +142,10 @@ fn subscribed(mine: &[SharedBytes], others: u32) -> Owner {
     ];
     facts.extend(mine.iter().map(|topic| route(topic.clone(), 1)));
     facts.extend((0..others).map(|n| route(named("other/", n), 2)));
-    for id in [1u8, 2] {
+    for id in 1..=sessions {
         facts.push(RecoveredFact::Session {
-            session: SessionId::new(u64::from(id)),
-            client_id: bytes(&[b'0' + id]),
+            session: SessionId::new(id),
+            client_id: client(id),
             revision: Revision::new(1),
             expiry: crate::contract::session::SessionExpiry::Never,
             opened_by: None,
@@ -135,12 +158,11 @@ fn subscribed(mine: &[SharedBytes], others: u32) -> Owner {
         last: true,
     };
     assert!(applied(&mut owner, page).is_empty());
-    connect(&mut owner, CONN, bytes(b"1"));
     owner
 }
 
 /// Binds the session of `client_id` to the connection `connection`.
-fn connect(owner: &mut Owner, connection: u64, client_id: SharedBytes) {
+pub(super) fn connect(owner: &mut Owner, connection: u64, client_id: SharedBytes) {
     let connection = ConnectionGeneration::new(connection);
     applied(
         owner,
@@ -164,7 +186,7 @@ fn connect(owner: &mut Owner, connection: u64, client_id: SharedBytes) {
 /// `revision`.
 fn commit(owner: &mut Owner, revision: u64) -> Vec<(EffectId, Effect)> {
     let (session, effect, operation) = {
-        let control = owner.pubsub.control.as_ref().expect("in flight");
+        let control = owner.pubsub.changes.iter().next().expect("in flight");
         let flight = &control.in_flight;
         (
             control.session,
@@ -202,7 +224,7 @@ fn request(owner: &mut Owner, connection: u64, order: u64, packet: InboundPacket
     );
 }
 
-fn at(filter: SharedBytes, qos: Qos) -> SubscriptionFilter {
+pub(super) fn at(filter: SharedBytes, qos: Qos) -> SubscriptionFilter {
     SubscriptionFilter {
         filter,
         qos,
@@ -214,14 +236,14 @@ fn packet_id(order: u64) -> InboundPacketId {
     InboundPacketId::new(u16::try_from(order).expect("small")).expect("non-zero")
 }
 
-fn unsubscribe(filters: &[SharedBytes], order: u64) -> InboundPacket {
+pub(super) fn unsubscribe(filters: &[SharedBytes], order: u64) -> InboundPacket {
     InboundPacket::Unsubscribe {
         packet_id: packet_id(order),
         filters: FilterList::copy_from(filters).expect("few"),
     }
 }
 
-fn subscribe(filters: &[SubscriptionFilter], order: u64) -> InboundPacket {
+pub(super) fn subscribe(filters: &[SubscriptionFilter], order: u64) -> InboundPacket {
     InboundPacket::Subscribe {
         denied: 0,
         packet_id: packet_id(order),

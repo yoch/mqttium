@@ -2348,7 +2348,9 @@ impl VolatileStore {
     }
 
     /// What `changes` leave of the subscriptions of `session`, if they are
-    /// valid and there is room for them.
+    /// valid and there is room for them. Changes of other sessions may have
+    /// moved the number of all the subscriptions since this one was sent.
+    /// Only a number that was never reached is wrong.
     fn plan_routes<'a>(
         &self,
         session: SessionId,
@@ -2356,7 +2358,7 @@ impl VolatileStore {
         changes: &'a [GrantedSubscriptionChange],
     ) -> Step<RoutePlan<'a>> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
-        if route_revision != self.route_revision {
+        if route_revision > self.route_revision {
             return Err(failed);
         }
         let mut changed: BTreeMap<&SharedBytes, Changed> = BTreeMap::new();

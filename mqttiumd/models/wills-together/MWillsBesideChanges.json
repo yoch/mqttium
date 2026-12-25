@@ -3,11 +3,12 @@
   "module": "MWillsBesideChanges.tla",
   "status": "specification",
   "applies_to": "head",
-  "summary": "Pages of Wills beside subscription changes and session commands, none of which ever pauses: a page waits for what may move the routes, what comes after it goes behind it, the read of the Wills stands behind one change of the line at most, a change lets the session commands go before it once, whoever leaves the line without a command lets the next one try, and the session commands that may go are handed over before the next read is asked for.",
+  "summary": "Pages of Wills beside subscription changes, which go in groups, and session commands, none of which ever pauses: a page waits for what may move the routes, what comes after it goes behind it, a group of changes closes as soon as something waits for its end and stays closed until its last answer, the read of the Wills stands behind one change of the line at most, the first change of a group lets the session commands go before it once, whoever leaves the line without a command lets the next one try, and the session commands that may go are handed over before the next read is asked for.",
   "issues": [
     648
   ],
   "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_session_ends.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs",
@@ -30,11 +31,11 @@
       "invariants": [
         "TypeOK",
         "NoWillIsRefused",
-        "ChangeGoesAlone",
+        "NoChangeBesideSessions",
         "NobodyIsLeft",
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
-        "AWillWaitsForThreeCommits",
+        "AWillWaitsForFiveCommits",
         "ASessionWaitsForTwoPages"
       ],
       "property": "EveryChangeGoes",
@@ -47,15 +48,17 @@
       "invariants": [
         "TypeOK",
         "NoWillIsRefused",
-        "ChangeGoesAlone",
+        "NoChangeBesideSessions",
         "NobodyIsLeft",
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
-        "AWillWaitsForThreeCommits",
+        "AWillWaitsForFiveCommits",
         "ASessionWaitsForTwoPages"
       ],
       "property": "EverySessionGoes",
-      "disabled_actions": {}
+      "disabled_actions": {
+        "ChangePasses": "one client changes its subscriptions: tested in repaired-every-change"
+      }
     },
     {
       "config": "MWillsBesideChanges-repaired-every-page.cfg",
@@ -64,11 +67,11 @@
       "invariants": [
         "TypeOK",
         "NoWillIsRefused",
-        "ChangeGoesAlone",
+        "NoChangeBesideSessions",
         "NobodyIsLeft",
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
-        "AWillWaitsForThreeCommits",
+        "AWillWaitsForFiveCommits",
         "ASessionWaitsForTwoPages"
       ],
       "property": "ThePagesGoOn",
@@ -81,12 +84,43 @@
       "invariants": [
         "TypeOK",
         "NoWillIsRefused",
-        "ChangeGoesAlone",
+        "NoChangeBesideSessions",
         "NobodyIsLeft",
         "AChangeWaitsForAPageEach",
         "AReadWaitsForOneChange",
-        "AWillWaitsForThreeCommits",
+        "AWillWaitsForFiveCommits",
         "ASessionWaitsForTwoPages"
+      ],
+      "disabled_actions": {
+        "GivesWay": "no session here: tested in repaired-two-sessions",
+        "SessionsGo": "no session here: tested in repaired-two-sessions"
+      }
+    },
+    {
+      "config": "MWillsBesideChanges-repaired-two-sessions.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoWillIsRefused",
+        "NoChangeBesideSessions",
+        "NobodyIsLeft",
+        "AChangeWaitsForAPageEach",
+        "AReadWaitsForOneChange",
+        "AWillWaitsForFiveCommits",
+        "ASessionWaitsForTwoPages"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWillsBesideChanges-repaired-all-together.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "NoWillIsRefused",
+        "NoChangeBesideSessions",
+        "NobodyIsLeft",
+        "AWillWaitsForFiveCommits"
       ],
       "disabled_actions": {}
     },
@@ -215,6 +249,31 @@
       ]
     },
     {
+      "config": "MWillsBesideChanges-mut-changes-pass-the-page.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ThePagesGoOn",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+          "test": "no_change_joins_a_group_that_a_page_waits_for"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-opens-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AWillWaitsForFiveCommits",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+          "test": "a_connect_that_is_withdrawn_does_not_open_the_changes_again"
+        }
+      ]
+    },
+    {
       "config": "MWillsBesideChanges-reach-page-behind-sessions.cfg",
       "kind": "reach",
       "expect": "violation",
@@ -257,10 +316,16 @@
       "invariant": "NoReadBehindAChangeWitness"
     },
     {
-      "config": "MWillsBesideChanges-reach-will-behind-three-commits.cfg",
+      "config": "MWillsBesideChanges-reach-will-behind-five-commits.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoWillBehindThreeCommitsWitness"
+      "invariant": "NoWillBehindFiveCommitsWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-commit-of-two.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCommitOfTwoWitness"
     }
   ]
 }

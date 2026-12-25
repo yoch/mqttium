@@ -34,8 +34,8 @@ struct SessionReplays {
     /// It refused even one copy: it has another that has expired, which the
     /// owner has let go. Nothing is asked before the store has removed it. It
     /// cannot be one that the owner has still to read: a SUBSCRIBE stores no
-    /// copy itself while a replay is under way, and the changes of
-    /// subscriptions go to the store one at a time.
+    /// copy itself while a replay is under way, and a session has one change of
+    /// its subscriptions with the store at a time.
     expired_copy: bool,
 }
 

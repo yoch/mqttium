@@ -241,7 +241,7 @@ first (`reach-copy-before-suback`). MQTT permits a PUBLISH before the SUBACK,
 and the order of the deliveries holds.
 
 The code does less than the model lets it: while a SUBSCRIBE is open every
-publication waits (`Owner::routes_may_move`), where the model stores one without
+publication waits (`Owner::routes_at_rest`), where the model stores one without
 a claim.
 
 | Configuration | Workload | Expected |
@@ -452,11 +452,12 @@ those of `MShardReplayHold`. The memory of the shard has room for every row: wha
 a read does without it is not here. A copy finishes in the store and in the shard's
 memory in one step.
 
-The coordinator makes one change of subscriptions at a time (`Control`), and the
-wait for a removal relies on it. Were a SUBSCRIBE applied before the answer to an
-earlier UNSUBSCRIBE, the count of the replay that this one ended would pass to the
-next: a page of one copy would be asked, and refused, beside copies that have not
-expired, and the coordinator would wait for a removal that is not to come.
+A client has one change of its subscriptions with the store at a time
+(`Changes::of`), and the wait for a removal relies on it. Were a SUBSCRIBE applied
+before the answer to an earlier UNSUBSCRIBE of the same client, the count of the
+replay that this one ended would pass to the next: a page of one copy would be
+asked, and refused, beside copies that have not expired, and the coordinator would
+wait for a removal that is not to come.
 
 ## MLeaseOwnRead: a read the shard decides by itself
 

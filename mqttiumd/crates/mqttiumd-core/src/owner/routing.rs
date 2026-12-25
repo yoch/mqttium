@@ -1769,7 +1769,7 @@ mod tests {
     }
     fn answer_control(owner: &mut Owner, reply: StoreOutcome) -> Vec<(EffectId, Effect)> {
         let (effect, operation) = {
-            let flight = &owner.pubsub.control.as_ref().unwrap().in_flight;
+            let flight = &owner.pubsub.changes.iter().next().unwrap().in_flight;
             (flight.answers.persist_id(), flight.operation)
         };
         apply(

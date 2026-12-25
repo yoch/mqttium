@@ -30,11 +30,10 @@ They prove nothing of the Rust code and replace none of its tests.
    later message at QoS 1 or 2 before it.
 5. **One page at a time.** The next read is asked for once every Will of the
    last page has a first answer, and stands in the line behind what waits
-   already, but behind one subscription change at most: publications share a
-   commit, each change has its own. Its page goes at the head of the line. So a
-   page waits for three subscription changes at most, however many wait. If the
-   first of the line lacks an exchange, the read goes past the line: a client
-   may keep one as long as it likes, and a Will takes none.
+   already, but behind one subscription change at most. Its page goes at the head
+   of the line. So a page waits for five commits of subscription changes at most,
+   however many wait. If the first of the line lacks an exchange, the read goes
+   past the line: a client may keep one as long as it likes, and a Will takes none.
 6. **The order of a page.** The next Will of the pass, then those of the clients
    that wait for theirs, in the order of their CONNECTs, then more of the pass.
    A CONNECT brings its Will forward once.
@@ -152,12 +151,39 @@ for, and for one lane more while it comes back (`APageWaitsForABoundedPart`).
 
 ## Beside the subscription changes
 
-A subscription change is a commit of its own. A read that stood behind a line of
-them would wait for as many commits, and the clients that come back with it
-(`mut-the-read-goes-last`). So it stands behind one of them at most, and the line
-gives one turn to a change, one to a page. The other half of the same rule: a
-change waits for one page, and for one more for each change that was before it
-(`AChangeWaitsForAPageEach`), and only while Wills are due.
+The subscription changes of several clients go together, and a commit takes
+those that it finds. A read that stood behind a long line of them would wait for
+as many commits as the line has groups, and the clients that come back with it
+(`mut-the-read-goes-last`). So it stands behind one of them at most. It closes no
+group: the changes behind it follow it to the store. The other half of the same
+rule: a change waits for one page, and for one more for each change that was
+before it (`AChangeWaitsForAPageEach`), and only while Wills are due.
+
+The change before the read may wait for the former change of its client, or for a
+place among those in flight. Neither closes the group, so changes of other
+clients that come meanwhile pass both. With them, five commits at most go before
+a page (`AWillWaitsForFiveCommits`):
+
+1. the one under way when the read is asked for;
+2. the one of the former change of the client at the head of the line;
+3. the one of the changes that passed meanwhile;
+4. the one of the change before the read;
+5. the one of the changes that follow the read before its page comes.
+
+Once the page is there it closes the group: no change goes before it
+(`mut-changes-pass-the-page`). A session command that waits closes it too; what
+that is for is in `MChangesWithoutPause` (`models/changes-together`), as here the
+pages would close the groups anyway.
+
+A group stays closed until its last change is answered. A CONNECT that waits may
+be withdrawn, as its client leaves. If that opened the group again, the changes
+that come would pass the first one of the line, which was refused when the group
+was closed and is tried again after an answer only. Each CONNECT that comes and
+goes would then cost one more commit (`mut-opens-again`).
+
+A commit is counted for a group. The store takes 64 commands in one, as many as
+a group has changes, and 256 with the log. If other commands stand between the
+changes of a full group, it may take one commit more.
 
 An answer of the store wakes the line: each of those that wait is tried in its
 turn, until one must wait. Some need no command, as a SUBSCRIBE that the broker
@@ -200,10 +226,10 @@ the read.
 | `EveryPublicationGoes`, `ThePagesGoOn` | Neither the publications nor the pages stop for the others. |
 | `NoWillIsRefused` | No Will is with the store on routes that have moved since it was planned. |
 | `NobodyIsLeft` | Who waits in the line and is not being tried waits for an answer that wakes the line. |
-| `ChangeGoesAlone` | No session command is with the store beside a change. |
+| `NoChangeBesideSessions` | No session command is with the store beside a change. |
 | `AChangeWaitsForAPageEach` | A change waits for one page, and for one more for each change that was before it in the line. |
 | `AReadWaitsForOneChange` | A read of the Wills waits for one change of the line at most, however many wait. |
-| `AWillWaitsForThreeCommits` | Three changes at most are stored while a page is waited for: the one with the store already, the one of the line, and the one that goes behind the read. |
+| `AWillWaitsForFiveCommits` | Five commits of changes at most are made while a page is waited for. |
 | `ASessionWaitsForTwoPages` | How many pages go before a session command. |
 | `EveryChangeGoes`, `EverySessionGoes` | None of them waits for ever. |
 
@@ -247,12 +273,13 @@ The last column names the tests, and the mutant that each catches.
 | Model action | Rule | In the code | Replay |
 | - | - | - | - |
 | `ChangeComes`, `SessionAsks` | 9 | a SUBSCRIBE or an UNSUBSCRIBE comes; a session is to open or end | none |
+| `SessionLeaves` | 9 | a CONNECT that waits is withdrawn; the changes in flight stay closed until the last answer | `a_connect_that_is_withdrawn_does_not_open_the_changes_again` (`mut-opens-again`) |
 | `AsksToRead`, `ReadGoes` | 5, 9 | the next read stands in the line behind one change at most (`Runtime::ask_for_wills`), and goes in its turn, once the session commands that may go are handed over | `the_read_of_a_will_waits_for_one_change_of_the_line` (`mut-the-read-goes-last`); `the_read_of_the_wills_waits_in_the_line` (`mut-the-read-goes-first`); `a_session_command_is_handed_over_before_the_read_of_a_will` (`mut-reads-before-the-sessions`) |
 | `PageGoes` | 9 | the page is admitted once no change and no session command is with the store | `a_will_waits_for_the_session_that_ended_while_it_was_read` (`mut-page-passes-sessions`); `a_subscription_during_the_read_of_a_will_refuses_neither_the_will_nor_its_client` (`mut-page-passes-a-change`) |
-| `GivesWay`, `ChangeGoes` | 9 | the change at the head lets the session commands that wait go once, then goes alone (`Runtime::head_lets_others_go`) | `clients_that_subscribe_without_pause_hold_no_open` (`mut-never-gives-way`); `a_subscription_is_not_passed_by_session_commands_without_end` (`mut-always-gives-way`) |
+| `GivesWay`, `ChangesGo`, `ChangePasses` | 9 | the first change of a group lets the session commands that wait go once (`Runtime::head_lets_others_go`), then goes with those for which there is a place; none joins them once a page or a session command waits | `clients_that_subscribe_without_pause_hold_no_open` (`mut-never-gives-way`); `a_subscription_is_not_passed_by_session_commands_without_end` (`mut-always-gives-way`); `no_change_joins_a_group_that_a_page_waits_for` (`mut-changes-pass-the-page`) |
 | `TriesTheRest`, `FirstWaits` | 9 | the line is tried until it is empty or its head must wait (`Runtime::pop_selected_input`, `Runtime::defer`) | `the_read_of_a_will_goes_after_a_packet_that_needs_no_command` (`mut-the-tries-are-counted`) |
 | `SessionsGo` | 9 | session commands go, unless a page or a change waits | `a_page_is_not_passed_by_new_sessions` (`mut-sessions-join-before-the-page`) |
-| `LaneIsServed` | 1 | the writer takes the first command of its lane | none |
+| `StoreTakes`, `StoreAnswers` | 1 | the writer takes the first command of its lane, or all the changes that it finds there, in one commit | none |
 | `SessionIsServed` | 9 | the store answers a session command; one that came behind Wills is held until they are answered | `a_session_command_waits_for_the_wills_before_it` (`mut-session-passes-wills`) |
 
 ## What is not here

@@ -170,6 +170,43 @@ fn one_subscription_alone_goes_before_a_will_that_is_read() {
     });
 }
 
+/// The change of a client is with the store as the page of a Will comes, and
+/// another client subscribes: its change goes behind the Will, not with the
+/// first one.
+#[test]
+fn no_change_joins_a_group_that_a_page_waits_for() {
+    let gate = Arc::new(TurnGate::default());
+    let writer = TestWriter::DurableGated(Arc::clone(&gate));
+    with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
+        let clients = [b"one", b"two"].map(|id| qos0_order::client(runtime, id, 8));
+        lost_sensor(runtime);
+        runtime.hold_will_page = true;
+        until(runtime, |r| {
+            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+        });
+        gate.close();
+        runtime.packet(clients[0].0, 0x82, subscribe(1)).unwrap();
+        until(runtime, |r| !r.inflight.is_empty());
+        let page = runtime.held_results.pop().unwrap();
+        runtime.inputs.push_back(page);
+        until(runtime, |r| r.will_page_waits());
+        runtime.packet(clients[1].0, 0x82, subscribe(1)).unwrap();
+        until(runtime, |r| r.inputs.is_empty());
+        assert_eq!(left(runtime), 1, "it joined the first");
+        gate.grant();
+        until(runtime, |r| {
+            r.owner.will_status().admission_pending && left(r) == 0
+        });
+        let (will, _) = runtime.owner.will_dispatch().expect("the Will");
+        assert!(
+            (runtime.inflight.values()).any(|id| drawn_before(*id) > drawn_before(will)),
+            "both changes went before the Will"
+        );
+        gate.free();
+        until(runtime, |r| left(r) == 0 && r.inflight.is_empty());
+    });
+}
+
 /// The SUBSCRIBE packets that wait.
 fn left(runtime: &Runtime<'_>) -> usize {
     (runtime.inputs.all().chain(&runtime.deferred_inputs))
@@ -526,12 +563,13 @@ fn a_read_without_room_stops_the_line_of_subscriptions_until_room_returns() {
     });
 }
 
-/// One change is with the store, another waits, and a session ends. The box of
-/// 64 effects holds 17 for a client that did not read, and whose transport has
-/// ended since. The next pass finds that out as the change that waits gives
-/// way: it hands the box on, to make room for the session end, and the close
-/// of the lost client takes the turn of the change. It is refused, as the first
-/// one has no answer yet, and it is not tried again for the same wake.
+/// The end of a session waits for a change that is with the store, and the
+/// next change waits for both. The box of 64 effects holds 17 for a client that
+/// did not read, and whose transport has ended since. The next pass finds that
+/// out as the change that waits gives way: it hands the box on, to make room
+/// for the session end, and the close of the lost client takes the turn of the
+/// change. It is refused, as the session end has no answer yet, and it is not
+/// tried again for the same wake.
 #[test]
 fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
     let gate = Arc::new(TurnGate::default());
@@ -556,6 +594,11 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         until(runtime, |r| {
             !r.inflight.is_empty() && r.owner.outbox_is_empty()
         });
+        runtime.close(leaving, "test_close").unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.packet(other, 0x82, subscribe(2)).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(runtime.deferred_inputs.len(), 1, "it joined the first");
         runtime.peers[&slow].io.hold_output(true);
         // A frame of it that is not written: its close drains the inputs.
         runtime.packet(slow, 0xc0, Vec::new()).unwrap();
@@ -569,7 +612,6 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         for _ in 0..17 {
             runtime.packet(slow, 0xc0, Vec::new()).unwrap();
         }
-        runtime.packet(other, 0x82, subscribe(2)).unwrap();
         runtime.drain_inputs().unwrap();
         runtime.peers[&slow].io.close();
         let deadline = Instant::now() + PATIENCE;
@@ -577,10 +619,9 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
             assert!(Instant::now() < deadline, "the transport ends");
             thread::sleep(Duration::from_millis(1));
         }
-        runtime.close(leaving, "test_close").unwrap();
-        // The wake of the line, which a dispatch that gives places back
-        // grants it.
-        runtime.retry_deferred();
+        // The first change is answered, which wakes the line.
+        gate.grant();
+        runtime.writer_results().unwrap();
         let lost =
             |r: &Runtime<'_>| (r.peers.get(&slow)).is_none_or(|peer| peer.retire_code().is_some());
         let state = format!(
@@ -590,7 +631,7 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
             runtime.owner.outbox().free_slots(),
             runtime.rest_report()
         );
-        assert_eq!(runtime.owner.outbox().free_slots(), 64 - 17, "{state}");
+        assert!(runtime.owner.outbox().free_slots() <= 64 - 17, "{state}");
         assert!(runtime.head_lets_others_go() && !lost(runtime), "{state}");
         assert!(!runtime.lifecycle.is_empty(), "{state}");
         DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));

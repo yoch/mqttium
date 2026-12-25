@@ -41,7 +41,7 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{InlineClaimOracle as _, Owner, OwnerConfig};
+use mqttiumd_core::owner::{ChangesInFlight, InlineClaimOracle as _, Owner, OwnerConfig};
 use mqttiumd_store_api::{
     ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
 };
@@ -3625,11 +3625,13 @@ impl Runtime<'_> {
     /// Whether what is to be tried next lets the lifecycle operations that
     /// may go do so before it.
     ///
-    /// A subscription change does so once. One change is with the store at a
-    /// time, and no lifecycle operation starts beside it: clients that
-    /// subscribe without pause would hold them for ever. So a change that
-    /// waited gives way to one group of them, and goes after that group: no
-    /// operation joins it.
+    /// The changes of several clients are with the store together, and no
+    /// lifecycle operation starts beside them. No change joins them once one
+    /// waits (`lifecycle_plan`), but those of the line would follow at once,
+    /// and clients that subscribe without pause would hold it for ever. So the
+    /// first change of the next group gives way once, to one group of
+    /// operations, and goes after that group: no operation joins it. The
+    /// changes behind it go with it: what waits closes their group after them.
     ///
     /// The read of the Wills does so each time: the page that it brings
     /// holds the operations that come meanwhile, and would hold these too.
@@ -3637,7 +3639,11 @@ impl Runtime<'_> {
         self.deferred_retries > 0
             && match self.deferred_inputs.front() {
                 Some(Input::DiscoverWills) => true,
-                Some(head) => !self.others_went && Self::is_subscription_change(head),
+                Some(head) => {
+                    !self.others_went
+                        && Self::is_subscription_change(head)
+                        && self.owner.changes_in_flight() == ChangesInFlight::None
+                }
                 None => false,
             }
     }
@@ -3645,6 +3651,30 @@ impl Runtime<'_> {
     /// it empty, unless what goes next lets it go first.
     fn route_packet_holds_lifecycle(&self) -> bool {
         self.route_admission_deferred() && !self.head_lets_others_go()
+    }
+    /// What goes before the head of the line, which lets it go: the ends to be
+    /// sent again if it is a change, then the lifecycle operations that the
+    /// choice admits.
+    #[cold]
+    #[inline(never)]
+    fn before_head(&mut self) -> Result<Option<Input>, Failure> {
+        let change = (self.deferred_inputs.front()).is_some_and(Self::is_subscription_change);
+        if change {
+            let owner = &self.owner;
+            let again = self.control_inputs.take_untried(|input| {
+                matches!(input, Input::Deadline { token, .. }
+                    if owner.lifecycle_deadline_is_live(*token))
+            });
+            if again.is_some() {
+                return Ok(again);
+            }
+        }
+        if !self.lifecycle_goes()? {
+            return Ok(None);
+        }
+        // This group only, even if the change is tried in a later pass.
+        self.others_went |= change;
+        Ok(self.lifecycle.take_planned())
     }
     /// Whether a deferred packet may wait for the session lifecycle to
     /// empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the page of a Will
@@ -4403,7 +4433,7 @@ impl Runtime<'_> {
             persist_room: persist > 0,
             // No count beyond a whole set changes a decision: it must not
             // change the signature either.
-            room: if room.control_pending {
+            room: if room.changes == ChangesInFlight::Closed {
                 0
             } else {
                 persist.min(outbox_ops).min(LIFECYCLE_LIMITS.places)
@@ -4436,7 +4466,9 @@ impl Runtime<'_> {
     /// set was admitted, its members in the planned set, each open given
     /// the clock read for its step. The box is first handed on while the
     /// lifecycle is empty and lacks room for a whole set; a set is never
-    /// held for room: what fits is admitted.
+    /// held for room: what fits is admitted. The subscription changes in
+    /// flight hold it, and no other joins them once a set waits for their
+    /// end alone.
     fn lifecycle_plan(&mut self) -> Result<bool, Failure> {
         #[cfg(test)]
         if self.hold_lifecycle_plan {
@@ -4470,11 +4502,23 @@ impl Runtime<'_> {
         // The persist room the steps will be given, and the one the
         // choice reads.
         self.owner.set_persist_room(self.persist_room(None));
-        let signature = self.lifecycle_signature();
-        let ext = signature.external;
-        let decided = self
+        let mut signature = self.lifecycle_signature();
+        let mut ext = signature.external;
+        let mut decided = self
             .lifecycle
             .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
+        if matches!(
+            decided.decision,
+            lifecycle_queue::waiting::Decision::Admit(_)
+        ) && self.owner.changes_in_flight() == ChangesInFlight::Open
+        {
+            self.owner.close_changes();
+            signature = self.lifecycle_signature();
+            ext = signature.external;
+            decided = self
+                .lifecycle
+                .decide(&self.owner, &ext, Some(now), LIFECYCLE_LIMITS);
+        }
         #[cfg(test)]
         {
             self.lifecycle.check_consistent();
@@ -6108,8 +6152,10 @@ impl Runtime<'_> {
         // else and without moving the others, but for the lifecycle
         // operations that it lets go. That may hand the box on, which may
         // close a client and serve this line: the wake is read again.
-        if self.head_lets_others_go() && self.lifecycle_goes()? {
-            return Ok(self.lifecycle.take_planned());
+        if self.head_lets_others_go()
+            && let Some(other) = self.before_head()?
+        {
+            return Ok(Some(other));
         }
         if self.deferred_retries > 0 {
             if let Some(head) = self.deferred_inputs.front() {
@@ -6292,7 +6338,7 @@ impl Runtime<'_> {
         // let them go before it.
         if (retried || self.deferred_inputs.is_empty())
             && Self::is_subscription_change(&packet)
-            && !self.owner.lifecycle_room().control_pending
+            && self.owner.changes_in_flight() == ChangesInFlight::None
         {
             self.others_went = true;
         }
@@ -6321,7 +6367,7 @@ impl Runtime<'_> {
         (self.deferred_inputs).retain(|input| !matches!(input, Input::DiscoverWills));
         self.control_inputs.push_back(Input::DiscoverWills);
     }
-    /// The page of a Will that waits for a subscription change, for a
+    /// The page of a Will that waits for the subscription changes, for a
     /// lifecycle operation which may move the routes, or for room, waits as
     /// a PUBLISH does, at the head: one Will at a time is read, so at most
     /// one passes each packet.
@@ -9777,6 +9823,7 @@ impl Runtime<'_> {
             return Ok(false);
         };
         facts.other = true;
+        facts.changes_closed = self.owner.changes_in_flight() == ChangesInFlight::Closed;
         match input {
             // The open of a connection gone or closing is dropped with its
             // session request: nothing of it reached the owner, and a
@@ -10200,6 +10247,11 @@ impl Runtime<'_> {
         }
         if facts.wakes_business && self.owner.collection_ready() {
             self.maintenance_needed = true;
+        }
+        // What waited for the last of the subscription changes in flight goes
+        // before the next one (`before_head`), which is tried in this pass.
+        if facts.changes_closed && self.owner.changes_in_flight() == ChangesInFlight::None {
+            self.control_inputs.forget_refusals();
         }
         if let Some(collected) = facts.collected.take() {
             self.receipt_collection_applied(collected)?;
@@ -11853,10 +11905,11 @@ impl Runtime<'_> {
         self.owner.will_discovery_startable()
     }
     /// Asks for the read of the Wills: it stands in the line behind what
-    /// waits already, but behind one subscription change at most. Each
-    /// change is a commit of its own: a client that returns would wait for as
-    /// many as there are before its Will. With nobody there, or if the first one
-    /// waits for a client, it is the next control input.
+    /// waits already, but behind one subscription change at most: a client that
+    /// returns would wait for as many commits as the changes before its Will
+    /// have groups. It closes no group itself, only its page does. With nobody
+    /// there, or if the first one waits for a client, it is the next control
+    /// input.
     fn ask_for_wills(&mut self) {
         let read = Input::DiscoverWills;
         if self.deferred_inputs.is_empty() || self.head_waits_for_a_client() {
@@ -16239,6 +16292,8 @@ struct StepFacts {
     finish: Option<(OperationId, DeliveryId)>,
     collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)>,
     will_progress: bool,
+    /// Something waited for the end of the subscription changes in flight.
+    changes_closed: bool,
     opening: Option<ConnectionGeneration>,
     settings: Option<ConnectionGeneration>,
     previous_lifecycle: Option<OperationId>,

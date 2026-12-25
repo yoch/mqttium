@@ -140,8 +140,8 @@ pub struct LifecycleRoom {
     pub open_receipts: usize,
     /// Sessions that can still be created.
     pub fresh_sessions: usize,
-    /// A subscription change holds every lifecycle command.
-    pub control_pending: bool,
+    /// The subscription changes in flight, which hold every lifecycle command.
+    pub changes: super::ChangesInFlight,
 }
 
 /// A step whose lifecycle `Persist` finds no room for its answer:
@@ -941,7 +941,7 @@ impl Owner {
             control_receipts: self.receipts.free(ReceiptClass::of_lifecycle(false)),
             open_receipts: self.receipts.free(ReceiptClass::of_lifecycle(true)),
             fresh_sessions: self.sessions.capacity().saturating_sub(self.sessions.len()),
-            control_pending: self.pubsub.control_pending(),
+            changes: self.changes_in_flight(),
         }
     }
     /// A digest of the live lifecycle flights and fenced ends: it changes
@@ -1078,9 +1078,6 @@ impl Owner {
         if self.is_closed(connection) {
             return Ok(super::Change::Nothing);
         }
-        if self.pubsub.control_pending() {
-            return Err(waiting());
-        }
         if self.session_of(connection).is_some() {
             return Self::plan_close(
                 connection,
@@ -1142,6 +1139,7 @@ impl Owner {
         }) {
             return Err(waiting());
         }
+        self.no_change_in_flight(draft)?;
         if let Some(previous) = known.and_then(|s| s.connection) {
             draft.close(previous, CloseReason::SessionTakenOver)?;
         }
@@ -1246,15 +1244,14 @@ impl Owner {
         if self.end_fenced(session.id) {
             return Ok(super::Change::Nothing);
         }
-        if self.pubsub.control_pending()
-            || !self.lifecycle_admits(Joining::end(
-                &session.client_id,
-                session.id,
-                Some(connection.generation),
-            ))
-        {
+        if !self.lifecycle_admits(Joining::end(
+            &session.client_id,
+            session.id,
+            Some(connection.generation),
+        )) {
             return Err(waiting());
         }
+        self.no_change_in_flight(draft)?;
         draft.end(connection.generation)?;
         let flight = self.session_flight(
             SessionAction::EndWill {
@@ -1300,15 +1297,14 @@ impl Owner {
         if self.end_fenced(session.id) {
             return Ok(super::Change::Nothing);
         }
-        if self.pubsub.control_pending()
-            || !self.lifecycle_admits(Joining::end(
-                &session.client_id,
-                session.id,
-                Some(connection.generation),
-            ))
-        {
+        if !self.lifecycle_admits(Joining::end(
+            &session.client_id,
+            session.id,
+            Some(connection.generation),
+        )) {
             return Err(waiting());
         }
+        self.no_change_in_flight(draft)?;
         draft.end(connection.generation)?;
         let flight = self.session_flight(
             SessionAction::Close {
@@ -1357,15 +1353,14 @@ impl Owner {
         if self.end_fenced(session.id) {
             return Ok(super::Change::Nothing);
         }
-        if self.pubsub.control_pending()
-            || !self.lifecycle_admits(Joining::end(
-                &session.client_id,
-                session.id,
-                Some(connection.generation),
-            ))
-        {
+        if !self.lifecycle_admits(Joining::end(
+            &session.client_id,
+            session.id,
+            Some(connection.generation),
+        )) {
             return Err(waiting());
         }
+        self.no_change_in_flight(draft)?;
         draft.end(connection.generation)?;
         let flight = self.session_flight(
             SessionAction::Detach {
@@ -1407,11 +1402,10 @@ impl Owner {
         {
             return Ok(super::Change::Nothing);
         }
-        if self.pubsub.control_pending()
-            || !self.lifecycle_admits(Joining::end(&session.client_id, session.id, None))
-        {
+        if !self.lifecycle_admits(Joining::end(&session.client_id, session.id, None)) {
             return Err(waiting());
         }
+        self.no_change_in_flight(draft)?;
         // This transportless flight never emits a frame/close or exposes the
         // placeholder generation; its SessionChanged effect carries None.
         let flight = self.session_flight(
@@ -1451,11 +1445,10 @@ impl Owner {
         {
             return Ok(super::Change::Nothing);
         }
-        if self.pubsub.control_pending()
-            || !self.lifecycle_admits(Joining::end(&session.client_id, session.id, None))
-        {
+        if !self.lifecycle_admits(Joining::end(&session.client_id, session.id, None)) {
             return Err(waiting());
         }
+        self.no_change_in_flight(draft)?;
         let flight = self.session_flight(
             SessionAction::Close {
                 guard,
@@ -2070,19 +2063,18 @@ impl Owner {
         }
         // It leaves the fenced ends for the live flights: no room among
         // the fenced ends is taken, it joins as any end of its session.
-        if self.pubsub.control_pending()
-            || !self.lifecycle_joins(Joining {
-                client_id: &end.client_id,
-                session: Self::target_session(&end.action),
-                connection: (!transportless(&end.action)).then_some(end.connection),
-                exclusive: false,
-                creates_session: false,
-                may_fence: true,
-                opens: false,
-            })
-        {
+        if !self.lifecycle_joins(Joining {
+            client_id: &end.client_id,
+            session: Self::target_session(&end.action),
+            connection: (!transportless(&end.action)).then_some(end.connection),
+            exclusive: false,
+            creates_session: false,
+            may_fence: true,
+            opens: false,
+        }) {
             return Err(waiting());
         }
+        self.no_change_in_flight(draft)?;
         let flight = self.session_flight(
             end.action.clone(),
             end.client_id.clone(),

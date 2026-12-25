@@ -69,6 +69,7 @@ impl Owner {
             queue_resolved: None,
             queue_planned: None,
             page_refused: false,
+            changes_awaited: false,
             qos0_queues: None,
         };
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
@@ -208,7 +209,7 @@ struct Snapshot {
     retained_qos0: Vec<pubsub::RetainedFlight>,
     qos0_queues: Vec<(super::qos0_queue::Source, Vec<super::qos0_queue::Entry>)>,
     continuation: (Option<crate::contract::ids::ContinuationId>, bool),
-    subscription: Option<ControlSnapshot>,
+    subscriptions: Vec<ControlSnapshot>,
     leases: (Credits, Vec<crate::leases::LeaseSlotView>),
     receipts: ReceiptSnapshot,
     release_continuation: (Option<ContinuationId>, bool),
@@ -753,18 +754,20 @@ impl World {
                 owner.pubsub.continuation,
                 owner.pubsub.continuations_started,
             ),
-            subscription: owner.pubsub.control.as_ref().map(|c| ControlSnapshot {
-                session: c.session,
-                connection: c.connection,
-                packet_id: c.packet_id,
-                packet: c.packet.clone(),
-                results: c.results,
-                projected: owner
-                    .project_routes(c.session, c.session_revision, c.changes.as_slice())
-                    .map(|r| r.as_slice().to_vec())
-                    .unwrap_or_default(),
-                in_flight: c.in_flight.clone(),
-            }),
+            subscriptions: (owner.pubsub.changes.iter())
+                .map(|c| ControlSnapshot {
+                    session: c.session,
+                    connection: c.connection,
+                    packet_id: c.packet_id,
+                    packet: c.packet.clone(),
+                    results: c.results,
+                    projected: owner
+                        .project_routes(c.session, c.session_revision, c.changes.as_slice())
+                        .map(|r| r.as_slice().to_vec())
+                        .unwrap_or_default(),
+                    in_flight: c.in_flight.clone(),
+                })
+                .collect(),
             leases: owner.leases.snapshot(),
             finished: owner.finished.iter().cloned().collect(),
             closed: owner.closed.iter().copied().collect(),
@@ -6882,6 +6885,8 @@ fn goes_behind(world: &mut World, command: &Command, kept: DeadlineToken, answer
         "{refused:?}"
     );
     assert!(world.owner.retained_kept_until(kept));
+    // No change joins those that it waits for.
+    assert_ne!(world.owner.changes_in_flight(), ChangesInFlight::Open);
     gc_apply(world, answer);
     let _ = run_volatile(world);
     world.applied(due());
@@ -8382,8 +8387,9 @@ fn product_pubsub_identical_pending_control_packet_still_reuses_a_live_identifie
             world
                 .owner
                 .pubsub
-                .control
-                .as_ref()
+                .changes
+                .iter()
+                .next()
                 .unwrap()
                 .in_flight
                 .operation,

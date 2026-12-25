@@ -91,8 +91,9 @@ once, by the lane, before the commit, or behind the open Will of its topic; the
 copies of a client that is away are written by the message's own command.
 
 With `Client = "stays"` it is connected and subscribed, and the other
-clients change the routes without a pause, one change at a time: an
-UNSUBSCRIBE, which goes behind the commands in flight, a fenced command or
+clients change the routes without a pause, one change at a time (the broker
+gives several to the store together: a fenced command waits for all of them as
+for one, `models/changes-together`): an UNSUBSCRIBE, which goes behind the commands in flight, a fenced command or
 not; or the end of a session, which overtakes them in the writer and is
 therefore sent once none is left there. Both are free to come at any time
 but one: when the turn of a fenced command has come.

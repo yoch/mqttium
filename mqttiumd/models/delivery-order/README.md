@@ -140,7 +140,7 @@ the rule of the product.
 | `PlanClaim` | `Owner::plan_inline_claim_target` (the conditions), `Owner::apply_inline_claim_insert` (the row, its place, its place of the window) | `a_claim_goes_after_every_row_held` |
 | `PlanLive` | An admission stored for the session (`Owner::plan_admission`, `non_inline_by_session`) | `no_claim_behind_a_stored_publication` |
 | `PlanWill` | `Owner::plan_will_page`, for the receivers that the Will has no claim for: no inline claim for them while its admission is pending (`Owner::non_inline_by_session`). For the others it is `PlanClaim` | `a_pending_will_refuses_claims_of_its_receivers_only` |
-| `PlanSubscribe` | A SUBSCRIBE whose retained values spill to a replay stream; one change of subscriptions at a time | `the_replays_follow_the_subscriptions` (`pubsub/tests/replays.rs`) |
+| `PlanSubscribe` | A SUBSCRIBE whose retained values spill to a replay stream; one change of the subscriptions of a client at a time | `the_replays_follow_the_subscriptions` (`pubsub/tests/replays.rs`) |
 | `PlanPage` | The replay page of the active stream of the lowest cutoff, one in flight | `no_claim_before_the_last_copy_is_sent`, `a_replay_is_served_after_the_ones_before_it` (`pubsub/tests/replays.rs`) |
 | `CommitGroup` | The writer commits consecutive commands of the ordinary lane in one transaction, one revision each | `varied_groups_equal_their_sequential_application` (SQLite, `tests/group_commit.rs`) |
 | `CommitWill` | Only the defect `will-overtakes-claim` has it: a Will takes its place in the box and in the ordinary lane (`Owner::dispatch`, `Sink::try_submit`), and `CommitGroup` commits it | `a_will_keeps_its_place_in_the_box`; in the runtime, `a_will_goes_behind_the_publications_before_it` |

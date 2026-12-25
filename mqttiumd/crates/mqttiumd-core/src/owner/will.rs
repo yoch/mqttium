@@ -325,10 +325,10 @@ impl Owner {
     /// Whether a read of the Will inventory is owed and the owner would
     /// start it now (`plan_will_discover`): no read in flight, a first answer
     /// to every Will, a place for one more, and no Will that waits for a
-    /// receipt. A Will of unknown outcome holds no other. A subscription
-    /// change and the session lifecycle operations do not hold it: the page
-    /// that it brings waits for them. A request for one meanwhile changes
-    /// nothing.
+    /// receipt. A Will of unknown outcome holds no other. The subscription
+    /// changes in flight and the session lifecycle operations do not hold it:
+    /// the page that it brings waits for them. A request for one meanwhile
+    /// changes nothing.
     #[must_use]
     pub fn will_discovery_startable(&self) -> bool {
         !self.wills.gated
@@ -510,11 +510,11 @@ impl Owner {
             }));
         }
         // Its command names its receivers and the revision of the routes, as
-        // that of a publication does: it waits for the subscription change
+        // that of a publication does: it waits for the subscription changes
         // and the lifecycle operations in flight that may move them. The
         // changes that follow are behind it on its lane, and those operations
         // wait for its first answer (`has_pending_route_admissions`).
-        if self.pubsub.control_pending() || self.lifecycle_mutates_routes() {
+        if self.lifecycle_mutates_routes() {
             return Err(super::pubsub::blocked());
         }
         if !self.receipts.will_available() {
@@ -523,6 +523,7 @@ impl Owner {
                 retry: self.retry_deadline(draft)?,
             }));
         }
+        self.no_change_in_flight(draft)?;
         // A deferred Will is read again at the retry deadline.
         let mut defer = |reason| -> Result<super::Change, Stop> {
             let retry = self.retry_deadline(draft)?;

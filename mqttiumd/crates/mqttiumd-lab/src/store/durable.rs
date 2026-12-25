@@ -1117,7 +1117,7 @@ impl Staging for DurableState {
     ) -> Guard<CommitFacts> {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(session, revision)?;
-        if route_revision != self.route_revision {
+        if route_revision > self.route_revision {
             return Err(failed);
         }
         let before = subscriptions(self, session);

@@ -1662,7 +1662,8 @@ fn a_log_of_another_version_is_refused_and_left_as_it_is() {
     short[6..8].copy_from_slice(&0u16.to_be_bytes());
     let mut with_a_frame = short.clone();
     with_a_frame.extend_from_slice(&[0, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8]);
-    for (version, header) in [(1, short), (1, with_a_frame), (2, whole(2)), (4, whole(4))] {
+    let short = [(1, short), (1, with_a_frame)];
+    for (version, header) in short.into_iter().chain([2, 3, 5].map(|v| (v, whole(v)))) {
         for base in [revision, revision - 1] {
             let mut other = header.clone();
             other[16..24].copy_from_slice(&base.to_be_bytes());

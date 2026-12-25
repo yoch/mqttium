@@ -63,6 +63,7 @@ use crate::leases::{LeaseRefused, LeaseTable};
 use crate::contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 
+mod changes;
 mod connections;
 mod deliveries;
 mod filter_tree;
@@ -76,6 +77,7 @@ mod routing;
 mod sessions;
 mod shard;
 mod will;
+pub use changes::{ChangesInFlight, MAX_CHANGES_TOGETHER};
 pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
 pub use pubsub::{
     Freed, LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
@@ -1338,6 +1340,8 @@ struct Draft {
     queue_planned: Option<(OperationId, alloc::boxed::Box<queue_bound::QueuePlan>)>,
     /// Whether the plan is refused for the read of stored work it selected.
     page_refused: bool,
+    /// Whether only the subscription changes in flight hold it.
+    changes_awaited: bool,
     /// What the step does to the queues of the QoS 0 receivers.
     qos0_queues: Option<alloc::boxed::Box<qos0_queue::Step>>,
 }
@@ -1405,6 +1409,7 @@ impl Draft {
         self.qos0_queues = None;
         self.effects.pubrel = None;
         self.page_refused = false;
+        self.changes_awaited = false;
     }
 
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
@@ -2408,19 +2413,12 @@ impl Owner {
         }
     }
 
-    /// Whether the answer to an open subscription change or session command
-    /// may move the route revision: the command of a publication names it,
-    /// and waits, when it is submitted and when it is issued again.
-    fn routes_may_move(&self) -> bool {
-        self.pubsub.control_pending() || !self.lifecycle.is_empty()
-    }
-
     /// Whether any pending admission or subscription update depends on the
     /// current `route_revision` and target session set.
     fn has_pending_route_admissions(&self) -> bool {
         self.pending_admissions > 0
             || self.pubsub.retained.any_submitted()
-            || self.pubsub.control_pending()
+            || !self.pubsub.changes.is_empty()
             || self.wills.awaits_first_answer()
     }
 
@@ -3068,6 +3066,7 @@ impl Owner {
             queue_resolved: None,
             queue_planned: None,
             page_refused: false,
+            changes_awaited: false,
             qos0_queues: None,
         }
     }
@@ -3214,6 +3213,9 @@ impl Owner {
             Ok(change) => change,
             Err(stop) => {
                 self.last_step_page_refused = draft.page_refused;
+                if draft.changes_awaited {
+                    self.close_changes();
+                }
                 return (stopped(*stop), 0);
             }
         };
@@ -3934,16 +3936,15 @@ impl Owner {
             session: session.id,
             generation: connection,
         };
-        if self.control_collision(connection, packet) {
+        if self.control_collision(session.id, connection, packet) {
             return protocol_error(draft);
         }
         // At QoS 0 without RETAIN the store is told nothing of it: it waits
         // for less (`plan_qos0_packet`).
         if let InboundPacket::Publish { qos, retain, .. } = packet
             && (*qos != Qos::AtMostOnce || *retain)
-            && self.routes_may_move()
         {
-            return Err(pubsub::blocked());
+            self.routes_at_rest(draft)?;
         }
         match packet {
             InboundPacket::Subscribe { .. }
@@ -6711,6 +6712,8 @@ impl Owner {
     }
 }
 
+#[cfg(test)]
+mod changes_together;
 #[cfg(test)]
 mod close_work;
 #[cfg(test)]
