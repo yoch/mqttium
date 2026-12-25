@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. The store of the tests answers every form of publication in one branch, with the same publication and the same exchange as before. The test checks by itself that the second command is a plain or claimed admission with another operation, so another form would fail it. Its message has no Message Expiry Interval, so the rule on when such a message is claimed with its commit does not reach it. It calls nothing in the file of tests beside it that changed."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. The store of the tests answers every form of publication in one branch, with the same publication and the same exchange as before. The test checks by itself that the second command is a plain or claimed admission with another operation, so another form would fail it. Its message has no Message Expiry Interval, so the rule on when such a message is claimed with its commit does not reach it. It calls nothing in the file of tests beside it that changed. Since the reading before, its file changed in one helper only, `burst_world_with`, which this test does not reach."
       },
       "reviewed": {
         "by": "independent review, line A",
-        "at": "8044113f8",
-        "witness": "af5ce8bb882ea63376ec22cead37bc8940525770ed72bc2112ce234d19ae5feb",
+        "at": "18db47361",
+        "witness": "0677869ac2e92d616e6ebdc8c7df7fd4f95656a3e44a794d5454739aa9ffba5c",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
