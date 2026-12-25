@@ -816,6 +816,9 @@ struct PeerCold {
     /// the attempt since (a policy reload included): it is no longer one
     /// the broker can withdraw as if nothing had been done for it.
     takeover_begun: bool,
+    /// A CONNECT takes this connection's session over once what its client sent
+    /// is read, at this instant at the latest. Set once.
+    takeover_look: Option<Instant>,
     /// The ingress order of the waiting publication whose wire progress
     /// deadline fired.
     wire_fired: Option<u64>,
@@ -906,6 +909,7 @@ impl PeerCold {
             && self.assigned_client_id.is_none()
             && self.connack_values.is_none()
             && !self.takeover_begun
+            && self.takeover_look.is_none()
     }
 
     #[inline]
@@ -5299,6 +5303,7 @@ impl Runtime<'_> {
                 ),
             );
         }
+        owe(PeerDeadline::Takeover, cold.and_then(|c| c.takeover_look));
         owe(
             PeerDeadline::KeepAlive,
             peer.keep_alive_at(peer.last_heard_or_packet(self.started), self.started),
@@ -13051,7 +13056,30 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
-        // What the old connection sent before this CONNECT precedes it;
+        // What the client sent on it may wait for its transport to read it: the
+        // take-over is then decided by a visit of that connection
+        // (`peer_deadline_check`), whatever becomes of this CONNECT.
+        let until = self.clock_now() + READ_DEFER_STEP;
+        if let Some(peer) = self.peers.get_mut(&old) {
+            if (peer.cold.as_deref()).is_some_and(|cold| cold.takeover_look.is_some()) {
+                return Ok(());
+            }
+            if peer.io.may_have_heard_since(peer.io.heard_mark()) {
+                peer.cold_mut().takeover_look = Some(until);
+                self.peer_deadlines.touch(old);
+                self.peer_deadlines
+                    .arm(old, peer, self.started, self.progress_at);
+                self.no_longer_reads(old);
+                return Ok(());
+            }
+        }
+        self.take_over(old)
+    }
+
+    /// Takes over the session of `old`, whose transport has read what its client
+    /// sent, or had the time to.
+    fn take_over(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
+        // What the old connection sent before the CONNECT precedes it;
         // a DISCONNECT among it ends the connection itself.
         let present = self.peers.contains_key(&old);
         self.apply_framed_before_takeover(old)?;
@@ -14365,8 +14393,11 @@ impl Runtime<'_> {
                         let needs_deadline = deadline_due
                             || peer.pending
                             || !peer.connected
-                            || cold
-                                .is_some_and(|c| c.closing.is_some() || c.capacity_wait.is_some());
+                            || cold.is_some_and(|c| {
+                                c.closing.is_some()
+                                    || c.capacity_wait.is_some()
+                                    || c.takeover_look.is_some()
+                            });
                         (
                             state_active,
                             needs_deadline,
@@ -15251,6 +15282,12 @@ impl Runtime<'_> {
             return Ok(());
         };
         let closing = p.closing();
+        if closing.is_none()
+            && let Some(until) = p.cold.as_deref().and_then(|c| c.takeover_look)
+            && (now >= until || !p.io.may_have_heard_since(p.io.heard_mark()))
+        {
+            return self.take_over(generation);
+        }
         let capacity_wait = p.cold.as_deref().and_then(|c| c.capacity_wait);
         // Read before the instant Keep Alive runs from: a packet recorded
         // after it defers the judgment.

@@ -121,6 +121,9 @@ pub(super) enum PeerDeadline {
     /// end of a connection waiting for what its client sent before it while
     /// none of it is taken (`EndWait`) (`CAPACITY_WAIT`, strict).
     CapacityWait,
+    /// A take-over that waits for what the client sent on this connection to
+    /// be read (`PeerCold::takeover_look`, not strict).
+    Takeover,
     /// One and a half Keep Alive of silence (strict).
     KeepAlive,
     /// Queues idle long enough to be shrunk (`IDLE_SHRINK`, not strict).
@@ -128,12 +131,13 @@ pub(super) enum PeerDeadline {
 }
 
 impl PeerDeadline {
-    pub(super) const ALL: [Self; 7] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::CloseFlush,
         Self::TlsGrace,
         Self::Connect,
         Self::DeferredWire,
         Self::CapacityWait,
+        Self::Takeover,
         Self::KeepAlive,
         Self::IdleShrink,
     ];
@@ -195,6 +199,7 @@ pub(super) fn deadline_of(
                 .and_then(|since| fire_instant(since.max(progress.credit), bounds.credit, true));
             [credit, end()].into_iter().flatten().min()
         }
+        PeerDeadline::Takeover => cold.and_then(|c| c.takeover_look),
         PeerDeadline::Connect => (peer.pending || !peer.connected)
             .then(|| peer.connect_at(started, bounds.connect))
             .flatten(),
@@ -229,6 +234,9 @@ fn may_owe(peer: &Peer) -> u8 {
         }
         if cold.capacity_wait.is_some() || cold.end_wait.is_some() {
             kinds |= PeerDeadline::CapacityWait.bit();
+        }
+        if cold.takeover_look.is_some() {
+            kinds |= PeerDeadline::Takeover.bit();
         }
     }
     kinds

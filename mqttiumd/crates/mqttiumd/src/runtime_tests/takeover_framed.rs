@@ -10,7 +10,9 @@
 //! The runtime is the real one, with its SQLite writer; the old
 //! connection's packets are framed by its real task while the test holds
 //! the coordinator.
+use super::read_record_gap::{Release, on_pool, stop_in_gap};
 use super::*;
+use crate::net::reactor::Reactors;
 
 const CLIENT: &[u8] = b"framed-takeover";
 
@@ -289,5 +291,90 @@ fn a_refusal_framed_before_a_takeover_keeps_its_cause_and_reason() {
             "the refusal is answered with the reason of a takeover"
         );
         assert_eq!(cause, Some("malformed_header"));
+    });
+}
+
+/// The one thread of `pool` is busy with another connection: what the client
+/// of `old` sends stays in its socket until the guard is dropped.
+fn busy(runtime: &mut Runtime<'_>, pool: &Reactors) -> (TcpStream, Release) {
+    let (other, _) = peer(runtime);
+    let mut client = on_pool(runtime, other, pool);
+    let (stopped, release) = stop_in_gap(runtime, other);
+    client.write_all(&[0xc0, 0]).unwrap();
+    stopped.recv_timeout(PATIENCE).expect("the thread is busy");
+    (client, release)
+}
+
+/// A client with a Will, served by the thread of `pool`.
+fn on_the_pool(runtime: &mut Runtime<'_>, pool: &Reactors) -> World {
+    let (old, _) = peer(runtime);
+    let mut old_client = on_pool(runtime, old, pool);
+    runtime
+        .connect(old, will_connect(CLIENT, SessionExpiry::Never))
+        .unwrap();
+    assert_eq!(served_frame(runtime, &mut old_client).0, 0x20);
+    let will = runtime.peers[&old].opened_by(runtime.origin()).unwrap();
+    World {
+        old,
+        old_client,
+        will,
+        packet_id: [0; 2],
+    }
+}
+
+/// The client says DISCONNECT, closes, and comes back while the thread of its
+/// old connection is busy: the DISCONNECT, in the socket, is read first.
+#[test]
+fn a_disconnect_not_read_yet_cancels_the_will_before_a_takeover() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, directory| {
+        let mut world = on_the_pool(runtime, &pool);
+        let (_other, release) = busy(runtime, &pool);
+        world.old_client.write_all(&[0xe0, 0]).unwrap();
+        world
+            .old_client
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        let (_, mut client) = connect_again(runtime);
+        drop(release);
+        assert_eq!(after_connack(runtime, &world, &mut client), None);
+        assert_eq!(published(directory, world.will), 0, "it left in good order");
+    });
+}
+
+/// The DISCONNECT is read, and not yet handed over.
+#[test]
+fn a_disconnect_on_its_way_from_the_transport_cancels_the_will_before_a_takeover() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, directory| {
+        let mut world = on_the_pool(runtime, &pool);
+        let (stopped, release) = stop_in_gap(runtime, world.old);
+        world.old_client.write_all(&[0xe0, 0]).unwrap();
+        stopped.recv_timeout(PATIENCE).expect("it is read");
+        let (_, mut client) = connect_again(runtime);
+        drop(release);
+        assert_eq!(after_connack(runtime, &world, &mut client), None);
+        assert_eq!(published(directory, world.will), 0, "it left in good order");
+    });
+}
+
+/// What the old connection holds back does not hold the new one: the thread
+/// that would read it stays busy, and the takeover goes on.
+#[test]
+fn a_takeover_does_not_wait_for_a_thread_that_stays_busy() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, directory| {
+        let mut world = on_the_pool(runtime, &pool);
+        let (_other, release) = busy(runtime, &pool);
+        world.old_client.write_all(&[0xe0, 0]).unwrap();
+        let (_, mut client) = connect_again(runtime);
+        until(runtime, |r| {
+            r.peers.get(&world.old).is_none_or(|peer| {
+                peer.closing().is_some() || peer.retire_code() == Some("session_taken_over")
+            })
+        });
+        drop(release);
+        assert_eq!(after_connack(runtime, &world, &mut client), None);
+        assert_eq!(published(directory, world.will), 1, "a loss");
     });
 }

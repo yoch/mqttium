@@ -1379,14 +1379,11 @@ impl Task {
         if heard_packet {
             record_heard(&self.core);
         }
+        #[cfg(test)]
         if reading {
-            self.core.reading.store(false, Ordering::Release);
-            #[cfg(test)]
-            {
-                let hook = self.core.after_read_turn.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
+            let hook = self.core.after_read_turn.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
             }
         }
         super::ConnCore::park_unpaid_ack(
@@ -1409,13 +1406,16 @@ impl Task {
         }
         // The end the turn read, a TLS error among them, prevails over the
         // input lane's refusal of what it read before.
-        if !scratch.incoming_batch.is_empty()
-            && let Err(code) = self.core.push_incoming_batch(
-                &mut scratch.incoming_batch,
-                &mut self.stalled,
-                credit,
-            )
-        {
+        let pushed = if scratch.incoming_batch.is_empty() {
+            Ok(true)
+        } else {
+            self.core
+                .push_incoming_batch(&mut scratch.incoming_batch, &mut self.stalled, credit)
+        };
+        if reading {
+            self.core.reading.store(false, Ordering::Release);
+        }
+        if let Err(code) = pushed {
             return Err(parse_err.unwrap_or(code));
         }
         if let Some(code) = parse_err {

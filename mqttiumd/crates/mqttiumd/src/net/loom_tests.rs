@@ -158,6 +158,49 @@ impl Conn {
     }
 }
 
+/// The transport runs `turns` input turns that hand over what they read,
+/// racing one take-over. When it finds nothing left to read, what the client
+/// had sent is in the lane. `clears_first`: a turn that says it no longer
+/// reads before it hands its packet over.
+fn takeover_look(turns: u32, clears_first: bool) {
+    model(move || {
+        let conn = Conn::new(turns, 1);
+        let lane = Arc::new(Mutex::new(0));
+        let transport = {
+            let (conn, lane) = (Arc::clone(&conn), Arc::clone(&lane));
+            loom::thread::spawn(move || {
+                for turn in 0..turns {
+                    conn.set_reading(PRODUCT);
+                    assert!(conn.take());
+                    conn.record(PRODUCT, 2 + u64::from(turn));
+                    if clears_first {
+                        conn.reading.store(false, PRODUCT.clear);
+                    }
+                    *lane.lock().unwrap() += 1;
+                    conn.reading.store(false, PRODUCT.clear);
+                }
+            })
+        };
+        let (_, left) = conn.judge(PRODUCT);
+        if !left {
+            assert_eq!(*lane.lock().unwrap(), turns, "a packet is on its way");
+        }
+        transport.join().unwrap();
+    });
+}
+
+#[test]
+fn loom_a_takeover_that_finds_nothing_left_has_every_packet_in_the_lane() {
+    takeover_look(1, false);
+    takeover_look(2, false);
+}
+
+#[test]
+#[should_panic(expected = "a packet is on its way")]
+fn loom_a_turn_that_clears_reading_before_it_hands_over_fails() {
+    takeover_look(1, true);
+}
+
 /// The transport runs `turns` input turns over a socket holding as many
 /// packets (heard values 2, 3), racing one judgment. Unless the mark
 /// already holds the last record, the judgment defers.

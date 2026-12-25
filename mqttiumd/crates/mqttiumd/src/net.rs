@@ -5360,6 +5360,10 @@ impl Connection {
     /// from the socket. Packets already framed count from the instant they
     /// were read (`last_heard`), taken by the core or not.
     ///
+    /// When none holds, what the transport has read is also in the lane, up to
+    /// the slots of the lane: a turn hands its packets over before it says
+    /// that it no longer reads. A take-over is decided then.
+    ///
     /// The order makes the answer exact: bytes taken from the socket
     /// before the peek were taken by a turn that had set `reading`, and
     /// clears it only after its record in `heard`. A peek proves the
@@ -7189,8 +7193,8 @@ impl Task {
             return Ok(progressed);
         };
         progressed |= !scratch.incoming_batch.is_empty();
-        // Bytes this turn takes from the socket are not yet recorded heard
-        // (`Connection::may_have_heard_since`).
+        // Bytes this turn takes from the socket are not yet recorded heard,
+        // nor their packets in the lane (`Connection::may_have_heard_since`).
         let reading = self.read_owed;
         if reading {
             self.core.reading.store(true, Ordering::SeqCst);
@@ -7254,11 +7258,8 @@ impl Task {
                 }
             }
             record_heard(&self.core);
-        }
-        if reading {
-            self.core.reading.store(false, Ordering::Release);
             #[cfg(test)]
-            if heard_packet {
+            if reading {
                 let hook = self.core.after_read_turn.lock().unwrap().take();
                 if let Some(hook) = hook {
                     hook();
@@ -7281,13 +7282,16 @@ impl Task {
             progressed = true;
             ended = true;
         }
-        if !scratch.incoming_batch.is_empty() {
-            self.core.push_incoming_batch(
-                &mut scratch.incoming_batch,
-                &mut self.stalled,
-                credit,
-            )?;
+        let pushed = if scratch.incoming_batch.is_empty() {
+            Ok(true)
+        } else {
+            self.core
+                .push_incoming_batch(&mut scratch.incoming_batch, &mut self.stalled, credit)
+        };
+        if reading {
+            self.core.reading.store(false, Ordering::Release);
         }
+        pushed?;
         if ended {
             self.core.enter_input_end("read_io")?;
         }
