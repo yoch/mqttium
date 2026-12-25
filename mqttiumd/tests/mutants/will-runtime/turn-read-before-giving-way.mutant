@@ -1,22 +1,21 @@
 --- a/mqttiumd/crates/mqttiumd/src/runtime.rs
 +++ b/mqttiumd/crates/mqttiumd/src/runtime.rs
-@@ -6136,12 +6136,14 @@
-         // what waits for the end of the last one go before it. That may
-         // hand the box on, which may close a client and serve this line:
-         // the wake is read again.
--        if self.change_is_next()
--            && let Some(input) = self.before_change()?
--        {
--            return Ok(Some(input));
--        }
-+        // MUTANT turn-read-before-giving-way: the turn counted is the one
-+        // read before the change gave way.
-         if self.deferred_retries > 0 {
-+            if self.change_is_next()
-+                && let Some(input) = self.before_change()?
-+            {
-+                return Ok(Some(input));
-+            }
-             self.deferred_retries -= 1;
+@@ -6108,10 +6108,17 @@ impl Runtime<'_> {
+         // else and without moving the others, but for the lifecycle
+         // operations that it lets go. That may hand the box on, which may
+         // close a client and serve this line: the wake is read again.
++        // MUTANT turn-read-before-giving-way: the wake counted is the one read
++        // before the change gave way.
++        let woken = self.deferred_retries > 0;
+         if self.head_lets_others_go() && self.lifecycle_goes()? {
+             return Ok(self.lifecycle.take_planned());
+         }
+-        if self.deferred_retries > 0 {
++        if woken {
++            assert!(
++                !self.deferred_inputs.is_empty(),
++                "no packet waits at the wake that was read"
++            );
              if let Some(head) = self.deferred_inputs.front() {
                  self.others_went &= !Self::is_subscription_change(head);
+                 *from_retry = true;
