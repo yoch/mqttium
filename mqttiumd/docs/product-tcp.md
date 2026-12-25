@@ -1111,8 +1111,15 @@ socket:
 - the client could have sent more, since at least half of the memory of its socket is
   free and the system refused nothing of what it sent: it is silent, and is closed;
 - it may be blocked, since the broker does not read it: its system is asked whether it
-  is there, once a second for five seconds. Without an answer it is closed. With one
-  it is not, and is judged again after another one and a half Keep Alive.
+  is there, for a little more than half a Keep Alive, 6 seconds at least. A link that is
+  cut for less than half a Keep Alive ends no client. Without an answer it is closed.
+  With one it is not, and is judged again after another one and a half Keep Alive.
+
+A client that only waits for a PINGRESP, and sends nothing meanwhile, is silent too: the
+answer to its PINGREQ may wait behind packets that the broker does not read yet.
+
+Linux answers through its module `tcp_diag`, which it loads by itself. Where it is not
+there, the start says so (`startup_warning`), and the broker does as on another system.
 
 A client that ends its connection, or whose system resets it, in the middle of a packet
 that waits for room is known at once. In two cases a client that waits for room is

@@ -33,7 +33,7 @@ use crate::wake::Wake;
 mod activity_loom_tests;
 mod arrival;
 #[cfg(target_os = "linux")]
-mod diag;
+pub(crate) mod diag;
 #[cfg(test)]
 mod half_close_tests;
 mod intake;

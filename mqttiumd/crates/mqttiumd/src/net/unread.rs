@@ -10,12 +10,34 @@ use super::Connection;
 use socket2::{SockRef, TcpKeepalive};
 use std::time::Duration;
 
-/// How long the system of a client may take to answer.
-const ANSWERS_IN: Duration = Duration::from_secs(5);
-/// Between two questions.
-const QUESTION: Duration = Duration::from_secs(1);
-/// Those of them without an answer after which there is nobody.
+/// Between two looks at a client of which nothing can be said.
+const LATER: Duration = Duration::from_secs(1);
+/// The questions without an answer after which there is nobody.
 const UNANSWERED: u32 = 3;
+/// `TCP_KEEPCNT`, the most that Linux takes: it is the broker that judges, and
+/// never the system that ends the connection.
+const NEVER: u32 = 127;
+
+/// Between two questions to the system of a client that may be silent for `span`,
+/// which is one and a half times its Keep Alive.
+///
+/// The client is silent because the broker does not read it: a link that is cut
+/// for less than half its Keep Alive must not end it, as it would not if it were
+/// read. The first question goes at once, the last one half a Keep Alive later,
+/// 5 seconds at least.
+fn question(span: Duration) -> Duration {
+    let each = (span / 3).max(Duration::from_secs(5)) / QUESTIONS;
+    // Linux counts them in whole seconds.
+    Duration::from_secs(each.as_secs() + u64::from(each.subsec_nanos() > 0))
+}
+/// After the first one.
+const QUESTIONS: u32 = 5;
+
+/// How long the system of that client has to answer: the last question has the
+/// time of one.
+fn answers_in(span: Duration) -> Duration {
+    question(span) * (QUESTIONS + 1)
+}
 
 /// What the system says of a socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +71,7 @@ enum Judged {
 
 impl Look {
     /// For a client that may be silent for `span`, and whose system may have been
-    /// `asked` for `ANSWERS_IN`.
+    /// `asked`, for the time that it has.
     fn judged(self, span: Duration, asked: bool) -> Judged {
         if self.bytes < span {
             Judged::Speaks
@@ -57,7 +79,7 @@ impl Look {
             // Linux shuts a window for want of memory only once less than half
             // of it is free (`__tcp_select_window`).
             Judged::Silent
-        } else if self.answer < ANSWERS_IN {
+        } else if self.answer < answers_in(span) {
             Judged::Blocked
         } else if asked && self.unanswered >= UNANSWERED {
             Judged::Silent
@@ -89,7 +111,7 @@ impl Connection {
             self.ask_no_more();
         }
         let Some(look) = look else {
-            return Some(JudgedAgain::After(QUESTION));
+            return Some(JudgedAgain::After(LATER));
         };
         match look.judged(span, asked) {
             // To the end of the millisecond that the system counts in.
@@ -100,10 +122,11 @@ impl Connection {
             Judged::Blocked => Some(JudgedAgain::After(span)),
             Judged::Ask => {
                 let questions = TcpKeepalive::new()
-                    .with_time(QUESTION)
-                    .with_interval(QUESTION);
+                    .with_time(question(span))
+                    .with_interval(question(span))
+                    .with_retries(NEVER);
                 let _ = SockRef::from(&core.stream).set_tcp_keepalive(&questions);
-                Some(JudgedAgain::Asked(ANSWERS_IN))
+                Some(JudgedAgain::Asked(answers_in(span)))
             }
         }
     }
@@ -121,7 +144,7 @@ impl Connection {
         let hour = Duration::from_secs(3_600);
         let look = Look {
             bytes: hour,
-            answer: if unanswered == 0 { QUESTION } else { hour },
+            answer: if unanswered == 0 { LATER } else { hour },
             taken: 1,
             most: 1,
             refused: 0,
@@ -141,7 +164,8 @@ mod tests {
     use super::*;
 
     /// What Linux said of clients that a broker did not read, 41 s after their
-    /// last byte, or while they sent one each second.
+    /// last byte, or while they sent one each second. Their Keep Alive is 20 s,
+    /// and they have 12 s to answer.
     #[test]
     fn a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone() {
         const OPEN: u32 = 3_960;
@@ -155,7 +179,9 @@ mod tests {
             ("gone", 40_800, 38_900, OPEN, 0, 19, silent, silent),
             ("blocked", 40_800, 400, SHUT, 3, 0, blocked, blocked),
             // The same, a while after the last question.
-            ("still", 40_800, 9_000, SHUT, 3, 0, ask, ask),
+            ("still", 40_800, 13_000, SHUT, 3, 0, ask, ask),
+            // Its link was cut for a while, and the last question has an answer.
+            ("cut", 40_800, 1_900, SHUT, 3, 0, blocked, blocked),
             ("gone, shut", 40_800, 38_900, SHUT, 3, 19, ask, silent),
             // An answer of the broker was on its way.
             ("gone, owed", 40_800, 38_900, SHUT, 3, 7, ask, silent),
@@ -175,6 +201,19 @@ mod tests {
             assert_eq!(look.judged(span, true), asked, "{what}, asked");
             let in_time = Duration::from_secs(90);
             assert_eq!(look.judged(in_time, true), speaks, "{what}, in time");
+        }
+    }
+    /// A cut of less than half a Keep Alive covers all the questions but one, and
+    /// that one has time for its answer.
+    #[test]
+    fn a_cut_of_less_than_half_a_keep_alive_leaves_a_question_that_is_answered() {
+        for keep_alive in [1, 10, 15, 60, 65_535] {
+            let keep_alive = Duration::from_secs(keep_alive);
+            let span = keep_alive * 3 / 2;
+            let last = question(span) * QUESTIONS;
+            assert!(last >= keep_alive / 2 && last >= Duration::from_secs(5));
+            assert_eq!(answers_in(span) - last, question(span));
+            assert_eq!(question(span).subsec_nanos(), 0);
         }
     }
 }

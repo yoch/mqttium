@@ -5,7 +5,8 @@ use super::unread::Look;
 use nix::libc;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const NETLINK_SOCK_DIAG: i32 = 4;
@@ -16,10 +17,38 @@ const INFO: u16 = 2;
 const MEMORY: u16 = 7;
 /// What comes before them: a `struct nlmsghdr`, a `struct inet_diag_msg`.
 const HEADERS: usize = 16 + 72;
+/// The place of the state of the socket there, and `TCP_ESTABLISHED`.
+const STATE: usize = 16 + 1;
+const ESTABLISHED: u8 = 1;
 
-/// Asks for the socket of `stream`: its answer waits when the question returns.
-/// `None`: the system does not know, or does not let the broker ask.
+/// The system has no answer (`answers`).
+static MUTE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the system answers for `listener`, asked once, at the start. Where it
+/// does not, it is asked no more: each question looks for its module again, for
+/// milliseconds.
+pub(crate) fn answers(listener: &TcpListener) -> bool {
+    let none = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let mut answer = [0; 2_048];
+    let answers = (listener.local_addr().ok())
+        .and_then(|local| ask(&question(local, none), &mut answer))
+        .is_some_and(|answer| kind(answer) == Some(SOCK_DIAG_BY_FAMILY));
+    MUTE.store(!answers, Ordering::Relaxed);
+    answers
+}
+
+/// What the system says of the socket of `stream`. `None`: it does not know, does
+/// not let the broker ask, or the connection has ended, from one side at least.
 pub(super) fn look(stream: &TcpStream) -> Option<Look> {
+    if MUTE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let question = question(stream.local_addr().ok()?, stream.peer_addr().ok()?);
+    read(ask(&question, &mut [0; 2_048])?)
+}
+
+/// The answer waits when the question returns.
+fn ask<'a>(question: &[u8], answer: &'a mut [u8]) -> Option<&'a [u8]> {
     let system = Socket::new(
         Domain::from(libc::AF_NETLINK),
         Type::DGRAM,
@@ -27,11 +56,9 @@ pub(super) fn look(stream: &TcpStream) -> Option<Look> {
     )
     .ok()?;
     system.set_nonblocking(true).ok()?;
-    let question = question(stream.local_addr().ok()?, stream.peer_addr().ok()?);
-    system.send(&question).ok()?;
-    let mut answer = [0; 2_048];
-    let length = (&system).read(&mut answer).ok()?;
-    read(&answer[..length])
+    system.send(question).ok()?;
+    let length = (&system).read(answer).ok()?;
+    answer.get(..length)
 }
 
 /// A `struct nlmsghdr` and a `struct inet_diag_req_v2`.
@@ -72,10 +99,20 @@ fn question(local: SocketAddr, peer: SocketAddr) -> Vec<u8> {
     bytes
 }
 
+fn two(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_ne_bytes(*bytes.get(at..)?.first_chunk()?))
+}
+
+/// What the message is: the answer, or an error.
+fn kind(answer: &[u8]) -> Option<u16> {
+    two(answer, 4)
+}
+
 fn read(answer: &[u8]) -> Option<Look> {
-    let two = |bytes: &[u8], at: usize| Some(u16::from_ne_bytes(*bytes.get(at..)?.first_chunk()?));
     let four = |bytes: &[u8], at: usize| Some(u32::from_ne_bytes(*bytes.get(at..)?.first_chunk()?));
-    if two(answer, 4)? != SOCK_DIAG_BY_FAMILY {
+    // A client that has ended its input is not silent: what it said last, a
+    // DISCONNECT perhaps, may wait.
+    if kind(answer)? != SOCK_DIAG_BY_FAMILY || *answer.get(STATE)? != ESTABLISHED {
         return None;
     }
     let (mut info, mut memory) = (None, None);
@@ -107,7 +144,7 @@ fn read(answer: &[u8]) -> Option<Look> {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::net::TcpListener;
+    use std::net::Shutdown;
     use std::thread;
 
     /// The figures follow what the client does, whatever the addresses: IPv4,
@@ -124,7 +161,12 @@ mod tests {
             let mut client = TcpStream::connect((reaches, port)).unwrap();
             let (server, _) = listener.accept().unwrap();
             client.write_all(&[0; 3_000]).unwrap();
+            let mut ends = TcpStream::connect((reaches, port)).unwrap();
+            let (ended, _) = listener.accept().unwrap();
+            ends.write_all(&[0; 3_000]).unwrap();
+            ends.shutdown(Shutdown::Write).unwrap();
             thread::sleep(Duration::from_millis(300));
+            assert_eq!(look(&ended), None, "its end waits behind what it sent");
             let before = look(&server).expect("no answer of the system");
             assert!(before.bytes >= Duration::from_millis(280), "{before:?}");
             assert!((3_000..before.most / 2).contains(&before.taken));
@@ -134,6 +176,7 @@ mod tests {
             let after = look(&server).expect("no answer of the system");
             assert!(after.bytes < before.bytes, "{after:?}");
             assert!(after.taken > after.most / 2, "{after:?}");
+            assert!(answers(&listener), "asked for a listener");
         }
     }
 
@@ -142,6 +185,7 @@ mod tests {
     fn an_answer_that_is_not_whole_tells_nothing() {
         let mut answer = vec![0; HEADERS];
         answer[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
+        answer[STATE] = ESTABLISHED;
         for (kind, length) in [(MEMORY, 36_u16), (INFO, 60)] {
             answer.extend((length + 4).to_ne_bytes());
             answer.extend(kind.to_ne_bytes());
@@ -157,7 +201,10 @@ mod tests {
         for length in 0..answer.len() {
             assert_eq!(read(&answer[..length]), None, "{length}");
         }
-        answer[4] = 2;
-        assert_eq!(read(&answer), None);
+        for (at, other) in [(STATE, 8), (4, 2)] {
+            let kept = std::mem::replace(&mut answer[at], other);
+            assert_eq!(read(&answer), None, "byte {at}");
+            answer[at] = kept;
+        }
     }
 }

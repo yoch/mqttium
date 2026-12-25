@@ -2842,6 +2842,19 @@ pub(super) fn run_inner_with(
         );
         check_startup_cancel(&cancel)?;
         let sockets = bind_listeners(&binds)?;
+        #[cfg(target_os = "linux")]
+        if !sockets
+            .iter()
+            .all(|(_, socket)| crate::net::diag::answers(socket))
+        {
+            let warning = "the system does not say what waits in a socket (module tcp_diag): a \
+                           client that falls silent while the broker does not read it is found \
+                           only once it is read";
+            crate::console::err(format_args!("mqttiumd: warning: {warning}"));
+            events
+                .emit("startup_warning", json!({"details": {"warning": warning}}))
+                .map_err(event_failure)?;
+        }
         // Once the listeners are bound: an instance refused its port never
         // touches the `pid_file` of the one that holds it.
         if let Some(pid_file) = pid_file
