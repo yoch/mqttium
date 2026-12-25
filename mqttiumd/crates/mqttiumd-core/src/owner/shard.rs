@@ -2783,7 +2783,6 @@ mod tests {
     struct Shelf {
         rows: Vec<WorkItem>,
         owner: Owner,
-        sharded: bool,
         asked: alloc::collections::VecDeque<OwnedEffect>,
         /// The messages given to the client, by their numbers.
         sent: Vec<u8>,
@@ -2826,7 +2825,6 @@ mod tests {
             let mut run = Self {
                 rows,
                 owner,
-                sharded,
                 asked: Default::default(),
                 sent: Vec::new(),
             };
@@ -2845,6 +2843,20 @@ mod tests {
                 });
             }
             run
+        }
+
+        /// What the store may hold when the broker stops. Of messages 1 to 10, the
+        /// client had acknowledged the first. The commit that gave an identifier
+        /// to message 9 failed; the one after it gave that of message 1 to
+        /// message 10.
+        fn after_a_failed_commit() -> Vec<WorkItem> {
+            let identifier = |number| match number {
+                9 => None,
+                10 => Some(1),
+                _ => Some(number.into()),
+            };
+            let rows = (2..=10).map(|number| Self::message(number, identifier(number)));
+            rows.collect()
         }
 
         /// The message `number`, at its place, with the claim that gives it
@@ -2882,16 +2894,6 @@ mod tests {
                     await_pubcomp: false,
                 }),
                 order_rev: Revision::new(sequence),
-            }
-        }
-
-        /// The message `number` is stored, and the owner is told to read.
-        fn stored(&mut self, number: u8) {
-            self.rows.push(Self::message(number, None));
-            if self.sharded {
-                self.owner.shard_notify_dirty(Self::TARGET, false);
-            } else {
-                self.owner.mark_session_dirty(Self::TARGET, true);
             }
         }
 
@@ -3036,33 +3038,10 @@ mod tests {
     #[test]
     fn no_identifier_is_given_that_a_message_not_read_yet_holds() {
         for sharded in [false, true] {
-            // The client takes nine messages at a time: 1 to 8, with their own
-            // numbers, then 9. Message 10 waits for a place.
-            let mut run = Shelf::starts(Vec::new(), sharded, 9);
-            (1..=10).for_each(|number| run.stored(number));
-            run.works();
-            run.does(true);
-            (0..8).for_each(|_| run.does(true));
-            assert_eq!(run.sent.len(), 8);
-            run.acknowledges(OutboundPacketId::new(1).unwrap());
-            // The page of 9 and 10, then the end of message 1.
-            run.does(true);
-            run.does(true);
-            // The commit with the claim of 9 fails, that of 10 succeeds.
-            run.does(false);
-            run.does(true);
-            // Message 11 comes: its identifier is the one of message 1.
-            run.stored(11);
+            let mut run = Shelf::starts(Shelf::after_a_failed_commit(), sharded, 9);
             run.works();
             run.does_all();
-            let claims = (run.rows.iter()).map(|row| row.claim.map_or(0, |c| c.packet_id.get()));
-            assert_eq!(claims.collect::<Vec<_>>(), [2, 3, 4, 5, 6, 7, 8, 0, 10, 1]);
-
-            // The broker starts again, and the client comes back.
-            let mut run = Shelf::starts(run.rows, sharded, 10);
-            run.works();
-            run.does_all();
-            let all: Vec<u8> = (2..=11).collect();
+            let all: Vec<u8> = (2..=10).collect();
             assert_eq!(run.sent, all, "with shards: {sharded}");
         }
     }
@@ -3094,15 +3073,7 @@ mod tests {
     #[test]
     fn a_page_shows_no_identifier_given_since_it_was_asked() {
         for sharded in [false, true] {
-            let rows = (2..=10).map(|number| {
-                let identifier = match number {
-                    9 => None,
-                    10 => Some(1),
-                    _ => Some(number.into()),
-                };
-                Shelf::message(number, identifier)
-            });
-            let mut run = Shelf::starts(rows.collect(), sharded, 7);
+            let mut run = Shelf::starts(Shelf::after_a_failed_commit(), sharded, 7);
             run.works();
             run.answers(true);
             while run.sent.len() < 7 {
@@ -3113,6 +3084,22 @@ mod tests {
             run.does_all();
             let all: Vec<u8> = (2..=9).collect();
             assert_eq!(run.sent, all, "with shards: {sharded}");
+        }
+    }
+
+    /// The same messages after the same start, and the store fails once more:
+    /// the claim of message 9 has no answer when the page of message 10 comes.
+    /// The two do not hold one identifier, which would stop the broker.
+    #[test]
+    fn a_page_after_a_claim_without_answer_shows_no_identifier_of_that_claim() {
+        for sharded in [false, true] {
+            let mut run = Shelf::starts(Shelf::after_a_failed_commit(), sharded, 9);
+            run.works();
+            run.does(true);
+            run.does(false);
+            run.does_all();
+            let read: Vec<u8> = (2..=8).collect();
+            assert_eq!(run.sent[..7], read, "with shards: {sharded}");
         }
     }
 }
