@@ -206,7 +206,7 @@ fn a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer() {
             check(runtime, answered_by - Duration::from_nanos(1));
             assert_eq!(closing(runtime, generation), None);
             match then {
-                Then::Gone => runtime.peers[&generation].io.script_blocked(3),
+                Then::Gone => runtime.peers[&generation].io.script_blocked(6),
                 Then::Answers => runtime.peers[&generation].io.script_blocked(0),
                 Then::Read => {
                     for _ in 0..PAST_THE_LANE {

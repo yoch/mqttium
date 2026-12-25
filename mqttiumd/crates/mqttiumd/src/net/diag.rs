@@ -1,11 +1,12 @@
 //! What Linux knows of a TCP socket: the question that `ss` puts to it, and its
 //! answer (`sock_diag(7)`).
 
-use super::unread::Look;
+use super::unread::{Look, Unanswered};
 use nix::libc;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -24,10 +25,23 @@ const ESTABLISHED: u8 = 1;
 /// The system has no answer (`answers`).
 static MUTE: AtomicBool = AtomicBool::new(false);
 
+/// The longest wait of Linux before it asks once more for room (`tcp_rto_max_ms`,
+/// since Linux 6.15). The connections have the one of their listener, read at the
+/// start.
+fn longest_wait() -> Duration {
+    static WAIT: OnceLock<Duration> = OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let set = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_rto_max_ms").ok();
+        let set = set.and_then(|value| value.trim().parse().ok());
+        set.map_or(Duration::from_secs(120), Duration::from_millis)
+    })
+}
+
 /// Whether the system answers for `listener`, asked once, at the start. Where it
 /// does not, it is asked no more: each question looks for its module again, for
 /// milliseconds.
 pub(crate) fn answers(listener: &TcpListener) -> bool {
+    longest_wait();
     let none = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
     let mut answer = [0; 2_048];
     let answers = (listener.local_addr().ok())
@@ -103,13 +117,16 @@ fn two(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_ne_bytes(*bytes.get(at..)?.first_chunk()?))
 }
 
+fn four(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(*bytes.get(at..)?.first_chunk()?))
+}
+
 /// What the message is: the answer, or an error.
 fn kind(answer: &[u8]) -> Option<u16> {
     two(answer, 4)
 }
 
 fn read(answer: &[u8]) -> Option<Look> {
-    let four = |bytes: &[u8], at: usize| Some(u32::from_ne_bytes(*bytes.get(at..)?.first_chunk()?));
     // A client that has ended its input is not silent: what it said last, a
     // DISCONNECT perhaps, may wait.
     if kind(answer)? != SOCK_DIAG_BY_FAMILY || *answer.get(STATE)? != ESTABLISHED {
@@ -135,9 +152,30 @@ fn read(answer: &[u8]) -> Option<Look> {
         taken: four(memory, 0)?,
         most: four(memory, 4)?,
         refused: four(memory, 32)?,
-        // Sent again, or asked of a peer that owes nothing.
-        unanswered: (*info.get(2)?).max(*info.get(3)?).into(),
+        unanswered: unanswered(info, longest_wait())?,
     })
+}
+
+/// Linux asks nothing while some output waits for the peer. It sends that again, or
+/// asks for room if the peer has none, each time after twice as long.
+fn unanswered(info: &[u8], longest: Duration) -> Option<Unanswered> {
+    let [again, asked, doubled] = [2, 3, 4].map(|at| info.get(at).copied().map(u32::from));
+    let (again, asked, doubled) = (again?, asked?, doubled?);
+    let (unacknowledged, unsent) = (four(info, 24)?, four(info, 144)?);
+    if unacknowledged == 0 && unsent == 0 {
+        return Some(Unanswered::Questions(asked));
+    }
+    let wait = Duration::from_micros(four(info, 8)?.into());
+    let (times, next) = if unacknowledged != 0 {
+        (again + 1, wait)
+    } else {
+        let next = wait * 2_u32.saturating_pow(doubled);
+        (asked, next.min(longest))
+    };
+    // From the first of these times to the last one: each wait is the double of the
+    // one before, so `next` is their sum and the first of them once more.
+    let first = next / 2_u32.saturating_pow(times.saturating_sub(1));
+    Some(Unanswered::Output(next - first))
 }
 
 #[cfg(test)]
@@ -170,7 +208,8 @@ mod tests {
             let before = look(&server).expect("no answer of the system");
             assert!(before.bytes >= Duration::from_millis(280), "{before:?}");
             assert!((3_000..before.most / 2).contains(&before.taken));
-            assert_eq!((before.refused, before.unanswered), (0, 0));
+            assert_eq!(before.refused, 0);
+            assert_eq!(before.unanswered, Unanswered::Questions(0));
             client.set_nonblocking(true).unwrap();
             while client.write(&[0; 65_536]).is_ok() {}
             let after = look(&server).expect("no answer of the system");
@@ -186,7 +225,7 @@ mod tests {
         let mut answer = vec![0; HEADERS];
         answer[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
         answer[STATE] = ESTABLISHED;
-        for (kind, length) in [(MEMORY, 36_u16), (INFO, 60)] {
+        for (kind, length) in [(MEMORY, 36_u16), (INFO, 148)] {
             answer.extend((length + 4).to_ne_bytes());
             answer.extend(kind.to_ne_bytes());
             answer.extend((0..length).map(|at| at as u8));
@@ -197,7 +236,6 @@ mod tests {
         assert_eq!(look.answer, Duration::from_millis(word(56).into()));
         assert_eq!((look.taken, look.most), (word(0), word(4)));
         assert_eq!(look.refused, word(32));
-        assert_eq!(look.unanswered, 3);
         for length in 0..answer.len() {
             assert_eq!(read(&answer[..length]), None, "{length}");
         }
@@ -205,6 +243,31 @@ mod tests {
             let kept = std::mem::replace(&mut answer[at], other);
             assert_eq!(read(&answer), None, "byte {at}");
             answer[at] = kept;
+        }
+    }
+
+    /// What Linux counted for clients whose link was cut, and how long a cut must be
+    /// to explain it. The first wait is 200 ms.
+    #[test]
+    fn what_is_sent_again_tells_how_long_nobody_has_answered() {
+        let output = |ms| Unanswered::Output(Duration::from_millis(ms));
+        for (what, counts, unacknowledged, unsent, wait, expected) in [
+            ("asked", [0, 5, 0], 0, 0, 200, Unanswered::Questions(5)),
+            ("sent once", [0, 0, 0], 1, 0, 200, output(0)),
+            ("sent again", [4, 0, 4], 1, 0, 3_200, output(3_000)),
+            // The peer has no room: the wait has grown while it answered.
+            ("no room", [0, 0, 3], 0, 117_080, 200, output(0)),
+            ("no room, once", [0, 1, 4], 0, 117_080, 200, output(0)),
+            ("no room, twice", [0, 2, 5], 0, 117_080, 200, output(3_200)),
+            ("the longest wait", [0, 3, 15], 0, 1, 200, output(90_000)),
+        ] {
+            let mut info = [0; 148];
+            info[2..5].copy_from_slice(&counts);
+            for (at, value) in [(8, wait * 1_000), (24, unacknowledged), (144, unsent)] {
+                info[at..at + 4].copy_from_slice(&u32::to_ne_bytes(value));
+            }
+            let longest = Duration::from_secs(120);
+            assert_eq!(unanswered(&info, longest), Some(expected), "{what}");
         }
     }
 }

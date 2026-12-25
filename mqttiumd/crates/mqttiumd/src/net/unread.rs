@@ -12,8 +12,6 @@ use std::time::Duration;
 
 /// Between two looks at a client of which nothing can be said.
 const LATER: Duration = Duration::from_secs(1);
-/// The questions without an answer after which there is nobody.
-const UNANSWERED: u32 = 3;
 /// `TCP_KEEPCNT`, the most that Linux takes: it is the broker that judges, and
 /// never the system that ends the connection.
 const NEVER: u32 = 127;
@@ -39,6 +37,27 @@ fn answers_in(span: Duration) -> Duration {
     question(span) * (QUESTIONS + 1)
 }
 
+/// What the system has sent to that of the client without an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unanswered {
+    /// So many questions.
+    Questions(u32),
+    /// Some output of the broker, again and again. So long went by from the first
+    /// time to the last.
+    Output(Duration),
+}
+
+impl Unanswered {
+    /// Whether no cut of the link explains it that is shorter than half a Keep Alive,
+    /// 5 seconds at least.
+    fn is_gone(self, span: Duration) -> bool {
+        match self {
+            Self::Questions(count) => count > QUESTIONS,
+            Self::Output(cut) => cut >= question(span) * QUESTIONS,
+        }
+    }
+}
+
 /// What the system says of a socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Look {
@@ -52,8 +71,7 @@ pub(super) struct Look {
     /// The segments that the system has refused, for want of memory or of a
     /// window.
     pub(super) refused: u32,
-    /// How many times what waits for an answer of the peer was sent.
-    pub(super) unanswered: u32,
+    pub(super) unanswered: Unanswered,
 }
 
 /// What that says of its client.
@@ -81,7 +99,7 @@ impl Look {
             Judged::Silent
         } else if self.answer < answers_in(span) {
             Judged::Blocked
-        } else if asked && self.unanswered >= UNANSWERED {
+        } else if asked && self.unanswered.is_gone(span) {
             Judged::Silent
         } else {
             Judged::Ask
@@ -137,18 +155,18 @@ impl Connection {
     }
 
     /// From now on, the system says that nothing came for an hour, that no more
-    /// can come, and that what the peer was asked `unanswered` times has no
-    /// answer: none ever came if there is one of these.
+    /// can come, and that so many `questions` to the peer have no answer: none ever
+    /// came if there is one of these.
     #[cfg(test)]
-    pub fn script_blocked(&self, unanswered: u32) {
+    pub fn script_blocked(&self, questions: u32) {
         let hour = Duration::from_secs(3_600);
         let look = Look {
             bytes: hour,
-            answer: if unanswered == 0 { LATER } else { hour },
+            answer: if questions == 0 { LATER } else { hour },
             taken: 1,
             most: 1,
             refused: 0,
-            unanswered,
+            unanswered: Unanswered::Questions(questions),
         };
         *self.core.scripted_look.lock().unwrap() = Some(look);
     }
@@ -173,21 +191,36 @@ mod tests {
         let span = Duration::from_secs(30);
         let (speaks, silent) = (Judged::Speaks, Judged::Silent);
         let (blocked, ask) = (Judged::Blocked, Judged::Ask);
+        let asks = Unanswered::Questions;
+        let sent = |ms| Unanswered::Output(Duration::from_millis(ms));
+        let none = asks(0);
         for (what, bytes, answer, taken, refused, unanswered, first, asked) in [
-            ("sends", 800, 800, OPEN, 0, 0, speaks, speaks),
-            ("hangs", 40_800, 500, OPEN, 0, 0, silent, silent),
-            ("gone", 40_800, 38_900, OPEN, 0, 19, silent, silent),
-            ("blocked", 40_800, 400, SHUT, 3, 0, blocked, blocked),
+            ("sends", 800, 800, OPEN, 0, none, speaks, speaks),
+            ("hangs", 40_800, 500, OPEN, 0, none, silent, silent),
+            ("gone", 40_800, 38_900, OPEN, 0, asks(19), silent, silent),
+            ("blocked", 40_800, 400, SHUT, 3, none, blocked, blocked),
             // The same, a while after the last question.
-            ("still", 40_800, 13_000, SHUT, 3, 0, ask, ask),
-            // Its link was cut for a while, and the last question has an answer.
-            ("cut", 40_800, 1_900, SHUT, 3, 0, blocked, blocked),
-            ("gone, shut", 40_800, 38_900, SHUT, 3, 19, ask, silent),
-            // An answer of the broker was on its way.
-            ("gone, owed", 40_800, 38_900, SHUT, 3, 7, ask, silent),
+            ("still", 40_800, 13_000, SHUT, 3, none, ask, ask),
+            ("gone, shut", 40_800, 38_900, SHUT, 3, asks(6), ask, silent),
+            // Its link was cut after the first question, for all the others.
+            ("cut", 40_800, 12_010, SHUT, 3, asks(5), ask, ask),
+            // The same, but it is there again, and the last one has an answer.
+            ("back", 40_800, 1_900, SHUT, 3, none, blocked, blocked),
+            // An answer of the broker was on its way: Linux asks nothing then.
+            (
+                "gone, owed",
+                40_800,
+                38_900,
+                SHUT,
+                3,
+                sent(12_600),
+                ask,
+                silent,
+            ),
+            ("cut, owed", 40_800, 38_900, SHUT, 3, sent(6_200), ask, ask),
             // The system had no memory left for what it sent.
-            ("refused", 40_800, 400, OPEN, 1, 0, blocked, blocked),
-            ("asked twice", 40_800, 38_900, OPEN, 1, 2, ask, ask),
+            ("refused", 40_800, 400, OPEN, 1, none, blocked, blocked),
+            ("asked twice", 40_800, 38_900, OPEN, 1, asks(2), ask, ask),
         ] {
             let look = Look {
                 bytes: Duration::from_millis(bytes),
@@ -203,6 +236,7 @@ mod tests {
             assert_eq!(look.judged(in_time, true), speaks, "{what}, in time");
         }
     }
+
     /// A cut of less than half a Keep Alive covers all the questions but one, and
     /// that one has time for its answer.
     #[test]
@@ -214,6 +248,12 @@ mod tests {
             assert!(last >= keep_alive / 2 && last >= Duration::from_secs(5));
             assert_eq!(answers_in(span) - last, question(span));
             assert_eq!(question(span).subsec_nanos(), 0);
+            // The shortest cut that covers so many questions.
+            let cut = |count: u32| question(span) * (count - 1);
+            let gone = (1..20).find(|&count| Unanswered::Questions(count).is_gone(span));
+            assert!(cut(gone.unwrap()) >= keep_alive / 2);
+            assert!(!Unanswered::Output(keep_alive / 2 - LATER / 100).is_gone(span));
+            assert!(Unanswered::Output(last).is_gone(span));
         }
     }
 }
