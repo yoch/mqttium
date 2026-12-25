@@ -195,6 +195,18 @@ fn held(tls: &mut ServerConnection) -> usize {
         .map_or(0, |state| state.plaintext_bytes_to_read())
 }
 
+/// The memory of what `tls` holds so. rustls keeps a record until its last byte
+/// is taken, and does not tell what has been taken of the first one: this one
+/// counts as the `longest` of the last read.
+fn memory(tls: &mut ServerConnection, longest: usize) -> usize {
+    let held = held(tls);
+    let first = tls.reader().into_first_chunk().map_or(0, <[u8]>::len);
+    if first == 0 {
+        return held;
+    }
+    held + longest.saturating_sub(first)
+}
+
 impl Source for Plaintext<'_> {
     /// The first of the records opened: a turn reads the socket itself, and
     /// ends the time of the read before.
@@ -282,6 +294,8 @@ struct Records {
     missing: usize,
     /// One has ended since `Records::ended`.
     ended: bool,
+    /// The length of the longest that the last read has ended.
+    longest: usize,
 }
 
 impl Records {
@@ -324,7 +338,10 @@ impl Records {
             if self.missing > 0 {
                 take = bytes.len().min(self.missing);
                 self.missing -= take;
-                self.ended |= self.missing == 0;
+                if self.missing == 0 {
+                    self.ended = true;
+                    self.longest = self.longest.max(self.length);
+                }
             } else {
                 take = bytes.len().min(header.len() - *came);
                 header[*came..*came + take].copy_from_slice(&bytes[..take]);
@@ -768,6 +785,8 @@ impl Task {
         if !self.state.wants_read() || (!handshake && !self.machine.read_owed) {
             return Ok(CipherRead::Drained);
         }
+        // It reads only once all the plaintext has been taken.
+        self.machine.records.longest = 0;
         let mut reader = Ciphertext {
             core: &self.core,
             records: &mut self.machine.records,
@@ -1552,7 +1571,8 @@ impl Task {
         }
         let mut behind = Behind::default();
         if !ended {
-            behind.held = held(&mut self.state) + self.machine.buffer.saturating_sub(BUFFER_OWN);
+            behind.held = memory(&mut self.state, self.machine.records.longest)
+                + self.machine.buffer.saturating_sub(BUFFER_OWN);
             behind.record = self.machine.records.came();
         }
         progressed |= self
@@ -3367,6 +3387,30 @@ pub(super) mod tests {
         whole(&connection, &bytes[header..]);
         let held = crate::net::room::Holder::held(&*task.core);
         assert_eq!(held.whole, bytes.len());
+    }
+
+    /// A record is kept until its last byte is taken, and counts until then
+    /// (`a_read_counts_until_its_last_byte_is_taken`).
+    #[test]
+    fn a_record_counts_until_its_last_byte_is_taken() {
+        use crate::net::intake_tests::{BEHIND, stopped_behind};
+        let pki = pki();
+        let (mut task, connection, mut client, mut scratch) = direct(&pki);
+        connection.open_input(0);
+        let bytes = stopped_behind(10_000);
+        client.write_all(&bytes).unwrap();
+        for (left, kept) in [(BEHIND, bytes.len() + RECORD_OVERHEAD), (0, 0)] {
+            let end = Instant::now() + SET_UP;
+            while held(&mut task.state) != left {
+                assert!(Instant::now() < end, "{left} bytes are not left");
+                task.readable(false);
+                task.turn(&mut scratch).unwrap();
+            }
+            let held = crate::net::room::Holder::held(&*task.core);
+            assert_eq!(held.read, kept);
+            let mut lane = VecDeque::new();
+            connection.drain_incoming(&mut lane, crate::net::INPUT_SLOTS);
+        }
     }
 
     /// Runs `task` on the bytes that `client` sends, until it has read them.

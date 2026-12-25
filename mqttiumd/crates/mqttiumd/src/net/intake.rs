@@ -252,7 +252,8 @@ enum What {
 /// What a transport holds behind the packet in progress.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Behind {
-    /// The memory of it.
+    /// The memory of it: all that was read at once, until its last byte is
+    /// taken.
     pub(super) held: usize,
     /// The bytes that have come of a TLS record that is not whole.
     pub(super) record: usize,

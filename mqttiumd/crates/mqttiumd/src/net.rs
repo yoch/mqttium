@@ -5646,7 +5646,8 @@ fn grow_body(body: &mut FrameBytes, arrived: usize, total: usize) -> Result<(), 
         .map_err(|_| "allocation_failed")
 }
 
-/// Unread partial-packet tail bytes stashed between reactor turns.
+/// Unread partial-packet tail bytes stashed between reactor turns. All of them
+/// are kept until the last one is taken.
 struct Leftover {
     bytes: Vec<u8>,
     start: usize,
@@ -5686,8 +5687,8 @@ struct ScratchSource<'a> {
 }
 
 impl ScratchSource<'_> {
-    #[inline]
     /// The bytes read that no packet has taken.
+    #[inline]
     fn buffered(&self) -> usize {
         let leftover = self.leftover.as_deref();
         leftover.map_or(0, Leftover::len) + self.scratch_end - self.scratch_start
@@ -7226,7 +7227,7 @@ impl Task {
             ended = true;
         }
         let behind = intake::Behind {
-            held: self.leftover.as_deref().map_or(0, Leftover::len),
+            held: (self.leftover.as_deref()).map_or(0, |left| left.bytes.capacity()),
             record: 0,
         };
         progressed |= (self.core).count_input(&mut self.parser, behind, allowed)?;

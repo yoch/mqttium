@@ -65,7 +65,8 @@ const RESERVE: usize = 4;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Held {
     /// The bytes read that are of no whole packet yet: the start of the next
-    /// one, or all of it and more.
+    /// one, or all of it and more. Then those read with them count too: their
+    /// memory comes back once the last one is taken.
     pub read: usize,
     /// The room that the next packet was given: its whole length. None: 0.
     pub room: usize,

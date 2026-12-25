@@ -211,7 +211,9 @@ are any; it is 192 MiB where the system does not tell its memory. With delivery
 shards, each has an equal share of the two first parts.
 
 The packets that arrive count from their first byte until the broker has taken
-them: stored, answered or refused. The answer to a long SUBSCRIBE or UNSUBSCRIBE,
+them: stored, answered or refused. Those that were read at once, 32 KiB at most,
+or came in one TLS record, count until the last of them is taken: the broker keeps
+them together. The answer to a long SUBSCRIBE or UNSUBSCRIBE,
 if it has more than 30 bytes, then counts in the place of its request until it
 has left. A packet kept behind a publication that waits for a place in the window
 counts 58 bytes more, whatever its length. Each connection has 2 KiB of its own,

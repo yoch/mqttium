@@ -25,6 +25,17 @@ pub(super) fn whole(length: usize) -> Vec<u8> {
     announced(length, length)
 }
 
+/// Packets that fill the lane, a long one that waits for a place there, and
+/// `BEHIND` bytes that nothing takes meanwhile.
+pub(super) fn stopped_behind(length: usize) -> Vec<u8> {
+    let mut bytes = [0xC0, 0].repeat(INPUT_SLOTS);
+    bytes.extend(whole(length));
+    bytes.extend([0xC0, 0].repeat(BEHIND / 2));
+    bytes
+}
+
+pub(super) const BEHIND: usize = 16;
+
 fn limits(limit: usize) -> (TransportLimits, Arc<InputRoom>) {
     limits_for(limit, PACKET_ROOM)
 }
@@ -198,6 +209,25 @@ fn each_byte_counts_once_however_its_packet_is_taken() {
         });
         side.ends();
     }
+}
+
+/// What was read at once is kept until its last byte is taken, and counts until
+/// then: a client that is stopped near its end holds all of it.
+#[test]
+fn a_read_counts_until_its_last_byte_is_taken() {
+    const LENGTH: usize = 20_000;
+    let (limits, room) = limits(50_000);
+    let mut side = Side::new(&limits);
+    side.sends(&stopped_behind(LENGTH));
+    let left = side.task.leftover.as_deref().unwrap();
+    let kept = left.bytes.capacity();
+    assert_eq!((left.len(), kept > LENGTH), (BEHIND, true));
+    assert_eq!(side.holds().read, kept);
+    assert_eq!(room.count(), LENGTH + 4 + kept - OWN);
+    side.takes();
+    side.runs();
+    assert_eq!((side.holds().read, room.count()), (0, LENGTH + 4 - OWN));
+    side.ends();
 }
 
 /// A packet without room is left in its socket, for as long as it takes, and
