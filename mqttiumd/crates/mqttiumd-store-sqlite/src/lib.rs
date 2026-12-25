@@ -52,6 +52,7 @@
 mod codec;
 #[cfg(all(test, feature = "kill-points"))]
 mod commit_error_tests;
+mod contents;
 mod counts;
 mod group;
 mod message_expiry;
@@ -688,7 +689,7 @@ struct Meta {
     sessions_staged: i64,
     routes_staged: i64,
     /// The references released, whose counts are not written yet. Not a
-    /// column: `write_meta` writes them in the rows of their payloads.
+    /// column: `write_meta` writes them beside their payloads.
     released: released::Released,
 }
 
@@ -1684,7 +1685,6 @@ fn stage_publication(
         return refused(failed);
     }
     let check_pub_pk = !kept || (admit.retained && !retained_warm);
-    let check_payload_pk = reference_count == 0 || (admit.retained && !retained_warm);
     if retained::single_identity_was_used(
         conn,
         meta,
@@ -1694,7 +1694,6 @@ fn stage_publication(
         admit.publication,
         admit.payload.id,
         check_pub_pk,
-        check_payload_pk,
     )? {
         return refused(failed);
     }
@@ -1746,10 +1745,18 @@ fn stage_publication(
     } else {
         None
     };
+    // Its bytes are kept, and charged, while an obligation or a retained
+    // value refers to them.
+    let content = if reference_count > 0 {
+        let bytes = bytes.as_slice();
+        Some(contents::add(conn, &payload_id, reference_count, bytes)?)
+    } else {
+        None
+    };
     if kept {
         conn.prepare_cached(
-            "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_from, expiry_interval, properties)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_from, expiry_interval, properties, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             publication.as_slice(),
@@ -1762,30 +1769,13 @@ fn stage_publication(
             admit.expiry.map(|e| u64_blob(e.observed.logical)),
             admit.expiry.map(|e| i64::from(e.interval)),
             props_blob.as_deref(),
+            content,
         ])
         .map(|_| ())
         .or_else(|e| map_publication_pk_conflict(conn, &publication, e, failed))?;
         if admit.expiry.is_some() {
             meta.expiring_staged += 1;
         }
-    }
-    // Its bytes are kept, and charged, while an obligation or a retained
-    // value refers to them.
-    if reference_count > 0
-        && conn
-            .prepare_cached(
-                "INSERT INTO payloads (id, refs, length, bytes) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(id) DO NOTHING",
-            )?
-            .execute(params![
-                payload_id.as_slice(),
-                u64_blob(reference_count).as_slice(),
-                u64_blob(length).as_slice(),
-                bytes.as_slice(),
-            ])?
-            == 0
-    {
-        return refused(failed);
     }
     let mut sessions = target_sessions::TargetSessions::new();
     for index in 0..targets.len() {
@@ -1934,6 +1924,7 @@ fn stage_publication(
             admit.source_session,
             admit.qos,
             admit.payload.id,
+            content.ok_or(Abort::Fault)?,
             length,
             own_bytes,
             admit.expiry,
@@ -2053,9 +2044,8 @@ fn release_copies(
             return Ok(held.length);
         }
     } else {
-        meta.released.forget(&held.payload);
-        conn.prepare_cached("DELETE FROM payloads WHERE id = ?1")?
-            .execute([held.payload.as_slice()])?;
+        meta.released.forget(held.content);
+        contents::remove(conn, held.content)?;
         if !message.exactly_once && !message.retain {
             let deleted = conn
                 .prepare_cached(
@@ -2331,7 +2321,11 @@ fn recognise_with_meta(
                         .and_then(|b| b.payload)
                         .expect("guarded publication payload");
                     let stored: Result<Option<Vec<u8>>, _> = conn
-                        .prepare_cached("SELECT bytes FROM payloads WHERE id = ?1")
+                        .prepare_cached(
+                            "SELECT y.bytes FROM publications p \
+                             JOIN payloads y ON y.number=p.content AND y.id=p.payload \
+                             WHERE p.payload = ?1 LIMIT 1",
+                        )
                         .and_then(|mut statement| {
                             statement
                                 .query_row([payload_id.to_be_bytes().as_slice()], |row| row.get(0))
@@ -2780,7 +2774,7 @@ fn connect(path: &Path) -> Result<Connection, OpenError> {
 }
 
 /// The pages of a tree `quick_check` reads between two steps. One of
-/// `payloads` leads to some six payloads, read whole: 24 MiB at most.
+/// `payloads` leads to eight payloads at most, read whole: 32 MiB.
 const CHECKED_PAGES: std::ffi::c_int = 4;
 
 /// The instructions of SQLite a statement runs between two steps. A row takes
@@ -4409,7 +4403,7 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
         ..meta.accounts
     };
     if counted == meta.accounts {
-        Ok(())
+        contents::check_names(conn)
     } else {
         Err(Fault::Corrupt)
     }
@@ -5086,7 +5080,7 @@ mod counts_tests;
 mod work_tests;
 
 #[cfg(all(test, target_os = "linux"))]
-mod contents_tests;
+mod start_reads_tests;
 
 #[cfg(test)]
 mod retained_cache_tests;
@@ -5096,6 +5090,9 @@ mod target_sessions_tests;
 
 #[cfg(test)]
 mod references_tests;
+
+#[cfg(test)]
+mod contents_tests;
 
 #[cfg(test)]
 mod review_tests {
@@ -6539,13 +6536,15 @@ mod recovery_scan_tests {
         INSERT INTO replay_streams(session,filter,cutoff_rev)
           SELECT unhex(printf('%016x', 1000 + i)), CAST('bulk/' || (i % 50) AS BLOB),
                  (SELECT revision FROM meta) FROM n;
-        INSERT INTO publications(id,operation,source,qos,retain,payload,topic)
+        INSERT INTO payloads VALUES (1, zeroblob(32), unhex(printf('%016x', 3000)), x'');
+        INSERT INTO publications(id,operation,source,qos,retain,payload,topic,content)
           SELECT CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
                  CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
-                 zeroblob(8), 1, 0, zeroblob(32), x'61' FROM n WHERE i <= 1500;
-        UPDATE meta SET used_publication_bytes = unhex(printf('%016x', 1500));
+                 zeroblob(8), 1, 0, zeroblob(32), x'61', 1 FROM n WHERE i <= 1500;
+        UPDATE meta SET used_publication_bytes = unhex(printf('%016x', 1500)),
+                        used_payloads = unhex(printf('%016x', 1));
         INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase,order_rev)
           SELECT p.id, k.i - 1, unhex(printf('%016x', 1000 + ((2 * n.i + k.i) % 3000) + 1)),
                  (SELECT revision FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)), 1, 1, 1,

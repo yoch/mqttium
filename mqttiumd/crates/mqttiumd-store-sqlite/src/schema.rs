@@ -1,11 +1,12 @@
-//! The schema of version 20. Every table is `STRICT`; identities and 64-bit
+//! The schema of version 22. Every table is `STRICT`; identities and 64-bit
 //! values are 8-byte big-endian BLOBs (32 bytes for an operation-scoped
 //! identity, 16 for an exchange, 24 for an opening attempt); large BLOBs
-//! come last in their row.
+//! come last in their row. A content is the one row a number leads to
+//! (`contents`).
 
 /// `PRAGMA user_version` of the schema below. Any other version is
 /// refused before anything is written.
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// The format named in `meta`.
 pub const FORMAT: &str = "mqttiumd-store-sqlite";
@@ -126,6 +127,7 @@ CREATE TABLE publications (
     qos INTEGER NOT NULL,
     retain INTEGER NOT NULL CHECK (retain IN (0, 1)),
     payload BLOB NOT NULL CHECK (length(payload) = 32),
+    content INTEGER,
     retained_version BLOB CHECK (retained_version IS NULL OR length(retained_version) = 32),
     expiry_from BLOB,
     expiry_interval INTEGER,
@@ -145,11 +147,11 @@ CREATE TABLE retained (
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE payloads (
-    id BLOB PRIMARY KEY CHECK (length(id) = 32),
+    number INTEGER PRIMARY KEY,
+    id BLOB NOT NULL CHECK (length(id) = 32),
     refs BLOB NOT NULL CHECK (length(refs) = 8),
-    length BLOB NOT NULL CHECK (length(length) = 8),
     bytes BLOB NOT NULL
-) STRICT, WITHOUT ROWID;
+) STRICT;
 
 CREATE TABLE obligations (
     publication BLOB NOT NULL CHECK (length(publication) = 32),

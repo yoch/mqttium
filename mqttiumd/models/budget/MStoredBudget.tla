@@ -19,9 +19,9 @@
 (*   * an opening under the same limits accepts every store a run makes;   *)
 (* - universal capacity rule: a limit refuses an operation only if the     *)
 (*   operation raises that total and the total after it exceeds the limit; *)
-(* - read-only fit_check: compares a limit only if strictly lowered (or    *)
-(*   for the three budgets only when (M, E) changes; calculated budgets    *)
-(*   never refuse start-up and drain downward under the capacity rule);    *)
+(* - read-only fit_check: compares a limit only if strictly lowered. The   *)
+(*   same size under changed (M, E), and calculated budgets, never refuse  *)
+(*   start-up and drain downward under the capacity rule;                  *)
 (* - replays of retained messages in pages: the text of the cursor of a    *)
 (*   replay counts with the text of the publications, and is given back    *)
 (*   each time the cursor moves or the replay ends. A session has one      *)
@@ -57,7 +57,7 @@ CONSTANTS
                         \* "page-keeps-the-old-cursor", "last-page-keeps-the-cursor",
                         \* "unsubscribe-keeps-the-cursor", "subscribe-keeps-the-cursor",
                         \* "session-end-keeps-the-cursor", "page-skips-expired-copies",
-                        \* "compares-what-is-not-raised"
+                        \* "compares-what-is-not-raised", "compares-what-counts-more"
 
 Mutations == {
     "none",
@@ -76,7 +76,8 @@ Mutations == {
     "subscribe-keeps-the-cursor",
     "session-end-keeps-the-cursor",
     "page-skips-expired-copies",
-    "compares-what-is-not-raised"
+    "compares-what-is-not-raised",
+    "compares-what-counts-more"
 }
 
 FillModes == {"none", "bytes", "refs"}
@@ -344,12 +345,14 @@ ReplaySeq(st0, rev0, seq, lim, c) ==
                  IN [st |-> st2, rev |-> rv2]
 
 \* Read-only fit_check (record 0048):
-\* - compares a limit only if strictly lowered (or for the 3 budgets only when (M,E) changed);
+\* - compares a limit only if strictly lowered: the 3 budgets are shares of one size, so
+\*   changed (M,E) refuse nothing under the same size;
+\* Mutant "compares-what-counts-more" compares the 3 budgets also when (M,E) changed.
 \* - stored_memory_budget compares the whole (messages + wills <= budget);
 \* - max_stored_messages compares the whole (refs + wills <= refs);
 \* - calculated budgets never refuse start-up.
 FitCheck(st, metaLim, metaC, runLim, runC, isCalc) ==
-    LET constsChanged == (runC # metaC)
+    LET constsChanged == Mutation = "compares-what-counts-more" /\ runC # metaC
         bOk == (isCalc \/ (~(runLim.budget < metaLim.budget) /\ ~constsChanged))
                \/ (TotalBudget(st.acc, runC) <= runLim.budget)
         rOk == (isCalc \/ (~(runLim.retBudget < metaLim.retBudget) /\ ~constsChanged))
@@ -369,9 +372,10 @@ VARIABLES
     ramRev,                 \* Current live revision
     ramLim,                 \* Current active limits
     ramC,                   \* Current active formula constants (M, E)
-    ramCalcLow,             \* Whether current run opened under a lowered calculated budget
-    calcPeakBudget,         \* Upper watermark after calculated lower open (must only decrease)
-    calcGrewUnderExcess,    \* Safety latch: a run with a lowered calculated budget raised usage
+    ramCalcLow,             \* Whether current run opened above its budget: a lowered calculated
+                            \* one, or the same size under raised (M, E)
+    calcPeakBudget,         \* Upper watermark after such an open (must only decrease)
+    calcGrewUnderExcess,    \* Safety latch: a run above its budget raised usage
     img,                    \* Disk checkpoint image: [rev, limits, consts, st]
     walPending,             \* Uncheckpointed SQLite -wal holding walImg
     walImg,                 \* State committed in SQLite -wal
@@ -1136,10 +1140,11 @@ OpenReadOnlyPass ==
                    THEN /\ openStatus' = "refused"
                         /\ openAttempts' = openAttempts + 1
                         /\ diskMutatedOnOpen' = (Mutation = "refused-open-writes")
+                        /\ openLim' = tgt.lim
                         /\ UNCHANGED <<phase, ram, ramRev, ramLim, ramC, ramCalcLow,
                                        calcPeakBudget, calcGrewUnderExcess,
                                        img, walPending, walImg, mlog, mlogNext,
-                                       openLim, openC, openCalc,
+                                       openC, openCalc,
                                        recState, recRev, recR1Img,
                                        didCmd1, didCmd2, didRetV1, didRetV2,
                                        didEmergencyReplay, didWillArm, didWillFire,
@@ -1301,7 +1306,7 @@ Step2e_OpenEpoch ==
     /\ ramRev' = recRev
     /\ ramLim' = openLim
     /\ ramC' = openC
-    /\ ramCalcLow' = (openCalc /\ TotalBudget(recState.acc, openC) > openLim.budget)
+    /\ ramCalcLow' = (TotalBudget(recState.acc, openC) > openLim.budget)
     /\ calcPeakBudget' = TotalBudget(recState.acc, openC)
     /\ UNCHANGED <<calcGrewUnderExcess, img, walPending, walImg, mlog, mlogNext,
                    openLim, openC, openCalc, recState, recRev, recR1Img,
@@ -1405,7 +1410,7 @@ BudgetExact ==
     /\ (phase = "running") => (ram.acc = RecomputeAcc(ram))
     /\ img.st.acc = RecomputeAcc(img.st)
 
-\* Retained and armed-Will sub-caps hold (except a lowered calculated budget draining down).
+\* Retained and armed-Will sub-caps hold (except a store opened above its budget draining down).
 SubCapsHold ==
     (phase = "running" /\ ~ramCalcLow) =>
         /\ RetainedBudget(ram.acc, ramC) <= ramLim.retBudget
@@ -1413,7 +1418,7 @@ SubCapsHold ==
         /\ ram.acc.wills <= ramLim.willRefs
 
 \* The whole stored_budget and whole max_stored_messages are never passed across
-\* repeated cuts, returns, and Will firings (except a lowered calculated budget
+\* repeated cuts, returns, and Will firings (except a store opened above its budget
 \* draining down or an active single-copy emergency replay excess).
 SumWithinBudget ==
     (phase = "running" /\ ~ramCalcLow /\ ~ram.replay) =>
@@ -1455,6 +1460,11 @@ NoRefusedAccepted ==
     /\ (phase = "running") => (refusedCmds \cap ram.live = {})
     /\ (refusedCmds \cap img.st.live = {})
 
+\* Only a limit that was lowered refuses an opening, whatever a message counts for.
+SameSizeOpens ==
+    openStatus = "refused" => \/ openLim.budget < img.limits.budget
+                              \/ openLim.refs < img.limits.refs
+
 \* A refused opening leaves the store content on disk completely unchanged.
 RefusedOpenWritesNothing ==
     (openStatus = "refused") => ~diskMutatedOnOpen
@@ -1463,7 +1473,8 @@ RefusedOpenWritesNothing ==
 NeverCorrupt ==
     openStatus # "corrupt"
 
-\* Lowered calculated budget never refuses start-up and held total only drains downward.
+\* Lowered calculated budget never refuses start-up, and what a run opened above its budget
+\* holds only drains downward.
 CalculatedDrainsDown ==
     /\ (AllowCalcLower => openStatus # "refused")
     /\ ~calcGrewUnderExcess

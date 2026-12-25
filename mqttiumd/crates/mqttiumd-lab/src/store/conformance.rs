@@ -9,6 +9,8 @@
 //! The builders at the top are public: the tests of the adapter use the
 //! same commands.
 
+use std::collections::BTreeMap;
+
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -38,8 +40,9 @@ use mqttiumd_contract::wide::{
 
 use super::durable::{
     Accounts, AdminCommand, AdminDone, AdminRefused, Applied, Budget, Decision, DurableState,
-    DurableStore, Limits, MAX_CLIENT_ID_BYTES, MESSAGE_BYTES, ObligationPhase, ReadBudget,
-    ReadError, ReceiptLimit, RecoveryRefused, Resolved, RetainedRecord, Shares, UnknownCause,
+    DurableStore, Limits, MAX_CLIENT_ID_BYTES, MESSAGE_BYTES, ObligationPhase, RECIPIENT_BYTES,
+    ReadBudget, ReadError, ReceiptLimit, RecoveryRefused, Resolved, RetainedRecord, Shares,
+    UnknownCause,
 };
 
 /// The incarnation every check creates its data set with.
@@ -52,7 +55,7 @@ pub const TOPIC: &[u8] = b"p1/example";
 #[must_use]
 pub fn fixture_limits() -> Limits {
     Limits {
-        budget: Budget::of(64 * 1024),
+        budget: Budget::of(64 * MESSAGE_BYTES),
         references: Shares::of(16),
         exchange_slots: ExchangeSlots::new(4),
         receipt_slots: ReceiptLimit::of(8),
@@ -815,7 +818,9 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     let cases: [(Tighten, Resource); 3] = [
         (
             |limits| {
-                limits.budget = Budget::of(budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256 - 1));
+                limits.budget = Budget::of(budget_for(
+                    (7 + TOPIC.len()) as u64 + MESSAGE_BYTES + RECIPIENT_BYTES - 1,
+                ));
             },
             Resource::PayloadBytes,
         ),
@@ -861,7 +866,9 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     );
     // An account at its limit exactly is not exceeded.
     let mut limits = fixture_limits();
-    limits.budget = Budget::of(budget_for((7 + TOPIC.len()) as u64 + 1_024 + 256));
+    limits.budget = Budget::of(budget_for(
+        (7 + TOPIC.len()) as u64 + MESSAGE_BYTES + RECIPIENT_BYTES,
+    ));
     limits.references = Shares::of(2);
     limits.exchange_slots = ExchangeSlots::new(1);
     limits.receipt_slots = ReceiptLimit::of(1);
@@ -1180,6 +1187,17 @@ pub fn accounts_match_what_is_held(state: &DurableState) -> Result<(), &'static 
     }
     if accounts.receipt_slots != held.receipt_slots {
         return Err("receipt slots");
+    }
+    let mut holders = BTreeMap::new();
+    let copies = state.obligations.keys().map(|copy| copy.publication);
+    for publication in copies.chain(state.retained.values().map(|row| row.publication)) {
+        let message = state.publications.get(&publication);
+        let message = message.ok_or("the message of a copy or of a retained value")?;
+        *holders.entry(message.payload).or_insert(0) += 1;
+    }
+    let counted = state.payloads.iter().map(|(id, row)| (*id, row.references));
+    if !counted.eq(holders) {
+        return Err("the references of a payload");
     }
     Ok(())
 }
@@ -1736,7 +1754,7 @@ pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
     let mut limits = fixture_limits();
-    limits.budget = Budget::of(budget_for((1_000 + TOPIC.len()) as u64 + 1_024));
+    limits.budget = Budget::of(budget_for((1_000 + TOPIC.len()) as u64 + MESSAGE_BYTES));
     limits.receipt_slots = ReceiptLimit::of(16);
     let mut world = World::with_limits(make, limits);
     let payload = [7u8; 1000];

@@ -318,7 +318,7 @@ fn furnished() -> Furnished {
         packet_id: OutboundPacketId::new(1).unwrap(),
         claim: will,
     };
-    store.outbound.insert(claimed, outbound);
+    store.obligations.set_claim(claimed, outbound);
     let inline = conformance::publication_id(epoch, 3);
     store.inline_live.insert(
         inline,
@@ -390,8 +390,13 @@ impl Furnished {
         self.store.obligations.get_mut(&id).unwrap()
     }
 
-    fn claim(&mut self) -> &mut OutboundRecord {
-        self.store.outbound.get_mut(&self.claimed).unwrap()
+    fn change_claim(&mut self, change: impl FnOnce(&mut OutboundRecord)) {
+        let held = &mut self.store.obligations;
+        let (record, claim) = held.remove(&self.claimed).unwrap();
+        let mut claim = claim.unwrap();
+        change(&mut claim);
+        held.insert(self.claimed, record);
+        held.set_claim(self.claimed, claim);
     }
 
     fn message(&mut self, id: PublicationId) -> &mut VPublication {
@@ -399,7 +404,7 @@ impl Furnished {
     }
 
     fn payload(&mut self, id: PublicationId) -> &mut VPayload {
-        let payload = self.message(id).payload;
+        let payload = self.message(id).payload(id);
         self.store.payloads.get_mut(&payload).unwrap()
     }
 
@@ -505,6 +510,11 @@ const REFUSED: &[(&str, Damage)] = &[
     ("a copy of no message", |f| {
         f.store.publications.remove(&f.claimed.publication);
     }),
+    ("a copy of a message without its payload", |f| {
+        let id = f.claimed.publication;
+        let payload = f.message(id).payload(id);
+        f.store.payloads.remove(&payload);
+    }),
     ("a retained copy of a message that is not", |f| {
         f.copy(f.waiting).retain = true;
     }),
@@ -512,7 +522,8 @@ const REFUSED: &[(&str, Damage)] = &[
         f.copy(f.waiting).cause = DeliveryCause::RetainedReplay;
     }),
     ("a live copy of a replayed message", |f| {
-        f.message(f.claimed.publication).retained_version = Some(f.retained);
+        let (id, version) = (f.claimed.publication, f.retained);
+        f.message(id).copies(id, version);
     }),
     ("a copy for a session that ended", |f| {
         f.copy(f.waiting).target = SessionId::new(77);
@@ -529,21 +540,24 @@ const REFUSED: &[(&str, Damage)] = &[
         f.copy(f.claimed).phase = ObligationPhase::AwaitPubcomp;
     }),
     ("a claim of no copy", |f| {
-        f.store.obligations.remove(&f.claimed);
+        let (_, claim) = f.store.obligations.remove(&f.claimed).unwrap();
+        f.store.obligations.set_claim(f.claimed, claim.unwrap());
     }),
     ("a claim of a copy of QoS 0", |f| {
         f.copy(f.claimed).qos = Qos::AtMostOnce;
     }),
     ("a claim for another session than its copy", |f| {
-        f.claim().target = f.owner;
+        let owner = f.owner;
+        f.change_claim(|claim| claim.target = owner);
     }),
     ("a claim at another revision than its copy", |f| {
-        f.claim().target_revision = Revision::new(7);
+        f.change_claim(|claim| claim.target_revision = Revision::new(7));
     }),
     ("a claim of another store", |f| {
         let (_, epoch, owner) = f.will.scope();
         let other = StoreIncarnation::new(77);
-        f.claim().claim = OperationId::new(other, epoch, owner, f.will.sequence());
+        let of_another = OperationId::new(other, epoch, owner, f.will.sequence());
+        f.change_claim(|claim| claim.claim = of_another);
     }),
     ("an inline claim of a session since taken over", |f| {
         let inline = f.store.inline_live.get_mut(&f.inline).unwrap();
@@ -622,7 +636,8 @@ const REFUSED: &[(&str, Damage)] = &[
         f.store.publications.remove(&f.retained);
     }),
     ("a retained message without its payload", |f| {
-        let payload = f.message(f.retained).payload;
+        let id = f.retained;
+        let payload = f.message(id).payload(id);
         f.store.payloads.remove(&payload);
     }),
     ("a retained message of an empty payload", |f| {
@@ -638,7 +653,8 @@ const REFUSED: &[(&str, Damage)] = &[
         f.message(f.retained).retain = false;
     }),
     ("a retained message that is a replay", |f| {
-        f.message(f.retained).retained_version = Some(f.claimed.publication);
+        let (id, version) = (f.retained, f.claimed.publication);
+        f.message(id).copies(id, version);
     }),
     ("a retained message of no client", |f| {
         f.change_kept(|kept| kept.producer_client_id.clear());
@@ -721,10 +737,6 @@ const ACCEPTED: &[(&str, Damage)] = &[
     }),
     ("a message that nothing holds", |f| {
         f.store.retained.remove(conformance::TOPIC);
-    }),
-    ("a message without its payload, not retained", |f| {
-        let payload = f.message(f.claimed.publication).payload;
-        f.store.payloads.remove(&payload);
     }),
 ];
 

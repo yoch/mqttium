@@ -18,9 +18,8 @@ use crate::VolatileStore;
 
 /// A set of numbers in order, 64 to a word. The highest word is in place:
 /// identities are issued in ascending order, so that is where most numbers
-/// arrive, and a set of numbers below 64 (the deliveries of a publication to
-/// at most 64 targets) is that word alone.
-#[derive(Debug, Default)]
+/// arrive.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct NumberSet {
     /// The highest word used, above every word of `lower`.
     word: u64,
@@ -80,15 +79,84 @@ impl NumberSet {
                 if word == first / 64 {
                     bits &= u64::MAX << (first % 64);
                 }
-                std::iter::from_fn(move || {
-                    #[cfg(test)]
-                    STEPS.with(|steps| steps.set(steps.get() + 1));
-                    let bit = (bits != 0).then(|| bits.trailing_zeros())?;
-                    bits &= bits - 1;
-                    Some(word * 64 + u64::from(bit))
-                })
+                numbers(word, bits)
             })
     }
+}
+
+/// The indexes of the live deliveries of a publication: a word for the first
+/// 64, and a set for those of a message to more targets.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Deliveries {
+    first: u64,
+    further: Option<Box<NumberSet>>,
+}
+
+impl FromIterator<u32> for Deliveries {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = u32>>(indexes: I) -> Self {
+        let mut deliveries = Self::default();
+        indexes
+            .into_iter()
+            .for_each(|index| deliveries.insert(index));
+        deliveries
+    }
+}
+
+impl Deliveries {
+    #[inline]
+    pub(crate) fn insert(&mut self, index: u32) {
+        if index < 64 {
+            self.first |= 1 << index;
+        } else {
+            let further = self.further.get_or_insert_default();
+            further.insert(u64::from(index));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, index: u32) {
+        if index < 64 {
+            self.first &= !(1 << index);
+        } else if let Some(further) = &mut self.further {
+            further.remove(u64::from(index));
+            if further.is_empty() {
+                self.further = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first == 0 && self.further.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        let further = self.further.as_deref().map_or(0, NumberSet::len);
+        self.first.count_ones() as usize + further
+    }
+
+    /// The indexes from `first` on, ascending.
+    fn from(&self, first: u64) -> impl Iterator<Item = u64> + '_ {
+        let further = self.further.iter().flat_map(move |set| set.from(first));
+        (first < 64)
+            .then(|| numbers(0, self.first & (u64::MAX << first)))
+            .into_iter()
+            .flatten()
+            .chain(further)
+    }
+}
+
+/// The numbers of a word, ascending.
+fn numbers(word: u64, mut bits: u64) -> impl Iterator<Item = u64> {
+    std::iter::from_fn(move || {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get() + 1));
+        let bit = (bits != 0).then(|| bits.trailing_zeros())?;
+        bits &= bits - 1;
+        Some(word * 64 + u64::from(bit))
+    })
 }
 
 #[cfg(test)]
@@ -172,8 +240,7 @@ impl VolatileStore {
         publication: PublicationId,
         first: u64,
     ) -> impl Iterator<Item = DeliveryId> + '_ {
-        self.obligations_by_pub
-            .get(&publication)
+        self.live_deliveries(&publication)
             .into_iter()
             .flat_map(move |indexes| indexes.from(first))
             .map(move |index| DeliveryId {

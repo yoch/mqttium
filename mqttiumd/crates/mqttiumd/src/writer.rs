@@ -1004,8 +1004,9 @@ pub struct Boot {
     pub civil: CivilClock,
     pub(crate) system_clock: bool,
     pub clock_anchor: SessionClockAnchor,
-    /// The shares of its budget the store is over: the budget of this run is
-    /// calculated from the machine, and lower than before.
+    /// The shares of its budget the store is over: that of this run is
+    /// calculated from the machine, and lower than before, or this version
+    /// counts more for each message.
     pub over_budget: Vec<OverLimit>,
 }
 pub enum Request {
@@ -7028,7 +7029,7 @@ mod tests {
 
     /// A store that holds more than the budget calculated for this run starts,
     /// and its boot names each share it is over; the same budget written as an
-    /// amount refuses it.
+    /// amount refuses it, unless it was the last one too.
     #[test]
     fn a_store_over_a_calculated_budget_starts_and_says_so() {
         use mqttiumd_contract::command::{Command, FrozenRecipe};
@@ -7102,15 +7103,15 @@ mod tests {
 
             let refused = open(2_000, false).err().expect("it holds more");
             assert_eq!(refused.code, "store_over_limit", "{mode}");
-            // 1,024, the topic, the payload and the ClientID.
+            // 1,280, the topic, the payload and the ClientID.
             let expected = [OverLimit {
                 limit: "will_bytes",
-                held: 1_024 + 6 + 4 + 6,
+                held: 1_280 + 6 + 4 + 6,
                 allowed: 250,
             }];
-            // The second start finds the limits of the first in the store.
-            for _ in 0..2 {
-                let (mut store, boot) = open(2_000, true).unwrap();
+            // The next starts find the limits of the first in the store.
+            for calculated in [true, true, false] {
+                let (mut store, boot) = open(2_000, calculated).unwrap();
                 assert_eq!(boot.over_budget, expected, "{mode}");
                 if let StoreBackend::Volatile { handle, .. } = &mut store {
                     handle.save_snapshot().unwrap();
@@ -7176,7 +7177,7 @@ mod tests {
             assert_eq!(refused.code, "store_format_unsupported");
             let names = [
                 ("format", format!("schema {version}")),
-                ("reads", "schema 20 or 21".to_owned()),
+                ("reads", "schema 22 or 23".to_owned()),
             ];
             assert_eq!(refused.names, names);
             assert_eq!(std::fs::read(&path).unwrap(), file, "schema {version}");

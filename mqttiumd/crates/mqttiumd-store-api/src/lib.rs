@@ -430,9 +430,14 @@ impl SessionClockAnchor {
 
 /// What a stored message takes beside its content, its first recipient
 /// included.
-pub const MESSAGE_BYTES: u64 = 1_024;
-/// What each recipient of a message after the first takes.
-pub const RECIPIENT_BYTES: u64 = 256;
+pub const MESSAGE_BYTES: u64 = 1_280;
+/// What each recipient of a message after the first takes. Not less for one
+/// that is away: what waits for it would find no room to be sent to it, and
+/// only that sending makes room.
+pub const RECIPIENT_BYTES: u64 = 960;
+// The whole broker, `log` store, at the number of messages where it takes most,
+// all sent, none acknowledged: 1,180 at 180,000 of 16 bytes, 62 more with 1 KiB;
+// 960 a recipient at 174,080. The image of the log is not in them.
 
 /// A limit of the stored messages, of which the Wills have a part.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -620,11 +625,12 @@ impl From<Limits> for RunLimits {
 impl RunLimits {
     /// Whether a store that holds `held`, last under the limits `last`, opens
     /// under these; if not, the first one it is over. A limit is compared when
-    /// it is lower than the last one, and one of the budget also when a message
-    /// no longer takes the same part of it. With the same or a higher one the
-    /// store opens also when it holds more, as a page of a replay may leave it,
-    /// or a calculated budget: it only goes down (`exceeds`). The bounds of one
-    /// message are not compared: they are those of the next ones.
+    /// it is lower than the last one, and the shares of the budget when its
+    /// size is. With the same or a higher one the store opens also when it
+    /// holds more, as a page of a replay may leave it, a calculated budget, or
+    /// a program that counted less for each message: it only goes down
+    /// (`exceeds`). The bounds of one message are not compared: they are those
+    /// of the next ones.
     pub fn admit(&self, last: &Limits, held: &Held) -> Result<(), OverLimit> {
         let Self { limits, calculated } = self;
         let accounts = &held.accounts;
@@ -692,25 +698,10 @@ impl RunLimits {
                 });
             }
         }
-        if *calculated {
+        if *calculated || limits.budget.stored >= last.budget.stored {
             return Ok(());
         }
-        let (now, last) = (limits.budget, last.budget);
-        let counted_alike = (now.message, now.recipient) == (last.message, last.recipient);
-        let compared = |now, last| {
-            if now < last || !counted_alike {
-                now
-            } else {
-                u64::MAX
-            }
-        };
-        let budget = Budget {
-            stored: compared(now.stored, last.stored),
-            retained: compared(now.retained, last.retained),
-            wills: compared(now.wills, last.wills),
-            ..now
-        };
-        let over = held.accounts.over_budget(&budget).next();
+        let over = accounts.over_budget(&limits.budget).next();
         over.map_or(Ok(()), Err)
     }
 }
@@ -2126,8 +2117,8 @@ mod tests {
         assert_eq!(budget.check_totals(most.facts(), usize::MAX), Ok(()));
     }
 
-    /// A message takes its content and 1 KiB with its first recipient, and
-    /// 256 bytes for each other one; a Will what a message for one does.
+    /// A message takes its content and 1,280 bytes with its first recipient,
+    /// and 960 for each other one; a Will what a message for one does.
     #[test]
     fn a_stored_message_takes_its_content_and_what_surrounds_it() {
         let message = |length, references| {
@@ -2136,19 +2127,19 @@ mod tests {
         };
         assert_eq!(message(0, 0), 0);
         assert_eq!(message(1_000, 0), 0, "nobody holds it: it is not stored");
-        assert_eq!(message(0, 1), 1_024);
-        assert_eq!(message(1_000, 1), 2_024);
-        assert_eq!(message(1_000, 4), 2_024 + 3 * 256);
+        assert_eq!(message(0, 1), 1_280);
+        assert_eq!(message(1_000, 1), 2_280);
+        assert_eq!(message(1_000, 4), 2_280 + 3 * 960);
         assert_eq!(Accounts::will(1_000).stored_bytes(&OURS), message(1_000, 1));
         assert_eq!(Accounts::RECEIPT.stored_bytes(&OURS), 0);
         // A topic and properties count in full, with a payload or without.
         let mut described = Accounts::message(PayloadBytes::new(1), References::new(1));
         described.publication_bytes = 16_384;
-        assert_eq!(described.stored_bytes(&OURS), 16_384 + 1_025);
+        assert_eq!(described.stored_bytes(&OURS), 16_384 + 1_281);
         // The recipients of a message end one by one: the last one returns
         // what the first one took.
         let mut held = Accounts::message(PayloadBytes::new(1_000), References::new(3));
-        for left in [2_280, 2_024, 0] {
+        for left in [3_240, 2_280, 0] {
             let last = held.references == References::new(1);
             held = held
                 .released(if last {
@@ -2170,16 +2161,16 @@ mod tests {
     fn a_charge_names_the_first_resource_without_room() {
         let mut limits = limits();
         limits.budget = Budget::of(4_681);
-        limits.references = Shares::of(3);
+        limits.references = Shares::of(2);
         limits.receipt_slots = ReceiptLimit::of(1);
-        let one = Accounts::message(PayloadBytes::new(1_024), References::new(1));
+        let one = Accounts::message(PayloadBytes::new(768), References::new(1));
         let two = one
             .charged(one, &one, &limits)
             .expect("4096 bytes are its room");
         assert_eq!(two.stored_bytes(&OURS), 4_096);
         assert_eq!(two.payloads, 2);
         assert_eq!(two.charged(one, &two, &limits), Err(Resource::PayloadBytes));
-        let small = Accounts::message(PayloadBytes::ZERO, References::new(4));
+        let small = Accounts::message(PayloadBytes::ZERO, References::new(3));
         assert_eq!(
             Accounts::NONE.charged(small, &Accounts::NONE, &limits),
             Err(Resource::References)
@@ -2272,7 +2263,7 @@ mod tests {
     #[test]
     fn an_account_over_its_limits_only_goes_down() {
         let mut limits = limits();
-        let one = Accounts::message(PayloadBytes::new(1_024), References::new(1));
+        let one = Accounts::message(PayloadBytes::new(768), References::new(1));
         let mut held = (0..3).fold(Accounts::NONE, |held, _| {
             held.charged(one, &held, &limits).unwrap()
         });
@@ -2327,8 +2318,8 @@ mod tests {
     }
 
     /// A store opens under the limits it had, or higher ones, and under a
-    /// calculated budget, whatever it holds. A lower amount that someone wrote
-    /// refuses one that holds more.
+    /// calculated budget, whatever it holds and however its messages are
+    /// counted. A lower amount that someone wrote refuses one that holds more.
     #[test]
     fn a_calculated_budget_refuses_no_store() {
         let last = limits();
@@ -2370,18 +2361,18 @@ mod tests {
             budget: Budget::of(stored),
             ..last
         };
-        assert_eq!(run(budget(4_048), false).admit(&last, &held), Ok(()));
+        assert_eq!(run(budget(4_560), false).admit(&last, &held), Ok(()));
         for (stored_bytes, over) in [
-            (4_047, vec![("retained_bytes", 2_023)]),
+            (4_559, vec![("retained_bytes", 2_279)]),
             (
-                2_023,
-                vec![("stored_bytes", 2_023), ("retained_bytes", 1_011)],
+                2_279,
+                vec![("stored_bytes", 2_279), ("retained_bytes", 1_139)],
             ),
         ] {
             let limits = budget(stored_bytes);
             let over = over.into_iter().map(|(limit, allowed)| OverLimit {
                 limit,
-                held: 2_024,
+                held: 2_280,
                 allowed,
             });
             let over: Vec<_> = over.collect();
@@ -2400,8 +2391,9 @@ mod tests {
             assert_eq!(run(raised, false).admit(&limits, &held), Ok(()));
             let mut counted = limits;
             counted.budget.recipient += 1;
-            assert_eq!(run(counted, false).admit(&limits, &held), Err(over[0]));
-            assert_eq!(run(counted, true).admit(&limits, &held), Ok(()));
+            for calculated in [false, true] {
+                assert_eq!(run(counted, calculated).admit(&limits, &held), Ok(()));
+            }
         }
     }
 

@@ -8,7 +8,7 @@ anonymous plain TCP listener (`--listen`, 127.0.0.1:1883 by default). The
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
 ClientID ownership and static topic grants; for setup, see the [secure preview guide](../preview/SECURE.md)
 and [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
-schema 21 and a database separate from the schema 20 of the other listeners.
+schema 23 and a database separate from the schema 22 of the other listeners.
 The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
 effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
@@ -70,7 +70,7 @@ output. The limit is on the receivers: a retained message at QoS 0 dropped for
 all of them still replaces the retained value of its topic. It is the limit of
 the subscribers of one filter too, and the total subscription limit
 (`mqttiumd_max_subscriptions`) remains in force. [ADR 0031](decisions/0031-hierarchical-subscriptions.md) records
-the decision and versioned canonical options; current schema 20 and schema 21 (pinned certificates) refuse older formats
+the decision and versioned canonical options; current schema 22 and schema 23 (pinned certificates) refuse older formats
 without modification or implicit migration.
 
 ## Launch and external clients
@@ -151,7 +151,7 @@ what bounds the connections (`written`, `global_max_clients`, `open files` or
 how many it has room for:
 
 ```text
-mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024, connections 8192 (memory); the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 203889 messages of one receiver and 29127 Wills
+mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 1024, connections 8192 (memory); the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 163111 messages of one receiver and 23301 Wills
 ```
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
@@ -166,12 +166,12 @@ that size (the memory, on macOS; a file system that reports none), the stored
 messages may take 256 MiB if nothing is written, and a percentage that is
 written refuses the start (`stored_messages_limit_unmeasured`): a size must be
 given. A message counts its content (its payload, its topic and its
-properties) and 1,024 bytes, and 256 bytes for each receiver after the first.
+properties) and 1,280 bytes, and 960 bytes for each receiver after the first.
 A retained message counts, besides, the ClientID and the user of the client
-that sent it. One sent to a new subscriber counts 256 bytes, its topic and
+that sent it. One sent to a new subscriber counts 960 bytes, its topic and
 its properties again, not its payload; a QoS 2 message that waits for its
 PUBREL once every receiver has it, its topic and its properties; a Will, its
-payload, its topic, the ClientID and the user of its client, and 1,024 bytes.
+payload, its topic, the ClientID and the user of its client, and 1,280 bytes.
 
 The messages may take seven ninths of the limit, the retained ones, which are
 among them, four ninths: a new message past that is refused, those accepted are
@@ -189,7 +189,7 @@ Wills. The last ninth is set apart for the retained messages that are replaced
 while a new subscriber has yet to receive them; nothing takes it in this
 version. Once the Wills fill theirs, a CONNECT with a Will is refused (0x97, or
 return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
-to wait, each of them after the first counting 256 bytes more. The number of
+to wait, each of them after the first counting 960 bytes more. The number of
 the stored messages is limited too (`mqttiumd_max_stored_messages`): of
 65,536, a message counting for one with each of its receivers and a Will for
 one, seven eighths (57,344) are for the messages, the last for the Wills. The
@@ -333,6 +333,14 @@ arrive, `shares`, the number of shares of each of the two others, `share_bytes`,
 what one share is, and `accepting_bytes`, the room of the messages being
 accepted.
 
+On a machine of 1 GiB the default 25% has room for 161,000 messages of 16
+bytes, topic included, for one receiver, 90,600 of 1 KiB or 18,100 of 10 KiB:
+of the small ones the default number, 57,344, comes first. Where
+`mqttiumd_max_stored_messages` is raised, the bytes decide. A message of 16
+bytes for 800 receivers counts 768,336: that machine keeps 271 of them, and
+71 at the default number. A new one past that is refused, 0x97 at QoS 1 or 2
+in MQTT 5; in MQTT 3.1.1 its connection is closed without an acknowledgement.
+
 In the `log` mode, what an image of the store takes while it is written is not
 in the limit: until then the messages that end keep their memory, and the rows
 that change are copied. That is at most as much again as the state took when
@@ -361,11 +369,12 @@ stopped halfway is undone first, which gives back its last committed content.
 
 A percentage never refuses a start: the machine may be smaller than at the last
 one, or measure its memory otherwise, with nothing changed in the
-configuration. A store that holds more than it now gives opens, with a start-up
-warning for the limit and for each share it is over (`limit`, `held`,
-`allowed`). It delivers, acknowledges and removes what it holds, and takes a
-message that replaces a larger retained one; it refuses what adds to them until
-enough is released. A retained message sent to a new subscriber adds to it: a SUBSCRIBE
+configuration. A size that is still the same does not either, when a new
+version counts more for each message. A store that holds more than the limit
+now gives opens, with a start-up warning for the limit and for each share it is
+over (`limit`, `held`, `allowed`). It delivers, acknowledges and removes what it
+holds, and takes a message that replaces a larger retained one; it refuses what
+adds to them until enough is released. A retained message sent to a new subscriber adds to it: a SUBSCRIBE
 with a filter that matches one is refused whole (0x97 for each filter, 0x80 in
 MQTT 3.1.1). Retained messages do not leave by themselves: where they fill the
 share, clients have to clear some of them, or the limit has to be raised.
@@ -1414,7 +1423,7 @@ their bytes and meanings; kind 3 remains implicit QoS 1 rather than silently
 being reinterpreted. [ADR 0026](decisions/0026-qos0-volatile-and-consumed.md)
 specifies the layouts and separate volatile/consumed cycles.
 
-The SQLite schema, 16, and 17 for the pinned-certificate listener,
+The SQLite schema, 22, and 23 for the pinned-certificate listener,
 stores among the rest compact receipt guards, retention/attachment, durable
 detachment/deadline and one temporal anchor. A file of any other schema
 version, older or newer, is refused with a typed schema-version error before
@@ -2099,7 +2108,7 @@ is unlimited, zero expires at reception and every positive value including
 The interval and the instant of reception, in the broker's time, are frozen at
 TCP frame completion before the reader channel, pending CONNECT or core input
 deferral and copied unchanged through retained replay and old owed versions.
-Tags13..16 preserve all historical tags1..12. Current SQLite schema 20/21 refuses older formats before modification.
+Tags13..16 preserve all historical tags1..12. Current SQLite schema 22/23 refuses older formats before modification.
 
 A stored message is fresh or has expired, whatever stopped in between: the time
 that the broker is stopped counts, as [the broker's

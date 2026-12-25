@@ -1,10 +1,8 @@
 //! The payloads whose references this transaction releases one copy at a
 //! time, kept in memory until its commit.
 //!
-//! The row of a payload holds its bytes beside the count of its references,
-//! so that writing the count writes the whole payload again. The copies of
-//! one message are often acknowledged in one group: the count is read by the
-//! first, and written once.
+//! The copies of one message are often acknowledged in one group: the count is
+//! read by the first, and written once.
 //!
 //! This is part of [`Meta`], which each command of a group works on a copy
 //! of: a command that is undone alone loses the references it released with
@@ -27,6 +25,8 @@ pub(crate) struct Released {
 /// A payload that references are left to, and the last of its messages.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Held {
+    /// The number of the content (`contents`).
+    pub(crate) content: i64,
     pub(crate) payload: [u8; 32],
     pub(crate) refs: u64,
     pub(crate) length: u64,
@@ -55,25 +55,23 @@ impl Released {
         if let Some(held) = kept.find(|held| held.message.id == publication) {
             return Ok(Some(*held));
         }
-        let Some((payload, message)) = read_message(conn, publication)? else {
+        let Some((content, payload, message)) = read_message(conn, publication)? else {
             return Ok(None);
         };
         // The copies that replays made of one retained message have each a
         // publication, and share its payload.
         let mut kept = self.kept.iter().flatten();
-        if let Some(held) = kept.find(|held| held.payload == payload) {
+        if let Some(held) =
+            kept.find(|held| Some(held.content) == content && held.payload == payload)
+        {
             return Ok(Some(Held { message, ..*held }));
         }
-        let mut statement =
-            conn.prepare_cached("SELECT refs, length FROM payloads WHERE id = ?1")?;
-        let mut rows = statement.query([payload.as_slice()])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        Ok(Some(Held {
+        let held = contents::held(conn, content, &payload)?;
+        Ok(held.zip(content).map(|((refs, length), content)| Held {
+            content,
             payload,
-            refs: blob_u64(reader::borrow_blob(row, 0, 8)?)?,
-            length: blob_u64(reader::borrow_blob(row, 1, 8)?)?,
+            refs,
+            length,
             message,
         }))
     }
@@ -81,21 +79,21 @@ impl Released {
     /// Keeps the references left to a payload.
     pub(crate) fn keep(&mut self, conn: &Connection, held: Held) -> Result<(), Fault> {
         let mut kept = self.kept.iter_mut().flatten();
-        if let Some(place) = kept.find(|kept| kept.payload == held.payload) {
+        if let Some(place) = kept.find(|kept| kept.content == held.content) {
             *place = held;
             return Ok(());
         }
         if let Some(oldest) = self.kept[self.next].replace(held) {
-            oldest.write(conn)?;
+            contents::count(conn, oldest.content, oldest.refs)?;
         }
         self.next = (self.next + 1) % KEPT;
         Ok(())
     }
 
-    /// The row of a payload is deleted: nothing is left to write.
-    pub(crate) fn forget(&mut self, payload: &[u8; 32]) {
+    /// The content `number` is deleted: nothing is left to write.
+    pub(crate) fn forget(&mut self, number: i64) {
         for place in &mut self.kept {
-            if place.is_some_and(|held| held.payload == *payload) {
+            if place.is_some_and(|held| held.content == number) {
                 *place = None;
             }
         }
@@ -113,30 +111,19 @@ impl Released {
         self.kept
             .iter()
             .flatten()
-            .try_for_each(|held| held.write(conn))
+            .try_for_each(|held| contents::count(conn, held.content, held.refs))
     }
 }
 
-impl Held {
-    fn write(&self, conn: &Connection) -> Result<(), Fault> {
-        let written = conn
-            .prepare_cached("UPDATE payloads SET refs = ?2 WHERE id = ?1")?
-            .execute(params![self.payload, u64_blob(self.refs)])?;
-        if written == 1 {
-            Ok(())
-        } else {
-            Err(Fault::Corrupt)
-        }
-    }
-}
-
+/// The message `publication`, with the number and the identity of its content.
+#[allow(clippy::type_complexity)]
 fn read_message(
     conn: &Connection,
     publication: &[u8],
-) -> Result<Option<([u8; 32], Message)>, Fault> {
+) -> Result<Option<(Option<i64>, [u8; 32], Message)>, Fault> {
     let mut statement = conn.prepare_cached(
         "SELECT payload, qos, retain, expiry_interval IS NOT NULL, \
-         length(topic)+coalesce(length(properties),0) \
+         length(topic)+coalesce(length(properties),0), content \
          FROM publications WHERE id = ?1",
     )?;
     let mut rows = statement.query([publication])?;
@@ -145,6 +132,7 @@ fn read_message(
     };
     let payload = reader::borrow_blob(row, 0, 32)?;
     Ok(Some((
+        row.get(5)?,
         payload.try_into().map_err(|_| Corrupt)?,
         Message {
             id: publication.try_into().map_err(|_| Corrupt)?,

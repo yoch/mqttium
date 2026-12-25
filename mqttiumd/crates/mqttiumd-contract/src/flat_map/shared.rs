@@ -18,14 +18,16 @@ use alloc::vec::Vec;
 use core::mem;
 use core::ops::Deref;
 
-use super::{FlatKey, FlatMap, MIN_CAPACITY, combine64, mix64};
+use super::{FlatKey, combine64, mix64};
 use crate::ids::{PayloadSeq, PublicationSeq};
 use crate::scoped_map::ScopedKey;
 
 mod part;
 mod places;
+mod table;
 use part::Part;
 pub use places::SharedPlaces;
+use table::Table;
 
 const BLOCK_PLACES: usize = 64;
 
@@ -89,60 +91,6 @@ impl BlockKey for (PublicationSeq, u32) {
     }
 }
 
-/// A table that gives back the places that removals left.
-#[derive(Clone, Debug)]
-struct Table<K: FlatKey, V> {
-    map: FlatMap<K, V>,
-    /// The rows removed since the table last shrank.
-    removed: usize,
-}
-
-impl<K: FlatKey, V> Default for Table<K, V> {
-    fn default() -> Self {
-        Self {
-            map: FlatMap::new(),
-            removed: 0,
-        }
-    }
-}
-
-impl<K: FlatKey, V> Default for Part<Table<K, V>> {
-    fn default() -> Self {
-        Self::Own(Table::default())
-    }
-}
-
-impl<K: FlatKey, V> Table<K, V> {
-    /// Shrinks the table once at most a quarter of its places is used and as
-    /// many rows were removed, since it last shrank, as are left to move. A
-    /// removal then moves one row on average at most: rows that come and go
-    /// do not resize the table at every turn.
-    #[inline]
-    fn remove(&mut self, place: usize) -> Option<V> {
-        let removed = self.map.take_at(place)?;
-        let places = self.map.slots.len();
-        if places > MIN_CAPACITY {
-            self.removed += 1;
-            if self.map.len * 4 <= places && self.map.len <= self.removed {
-                self.shrink();
-            }
-        }
-        Some(removed)
-    }
-
-    /// Halves the places until more than a quarter is used.
-    #[cold]
-    #[inline(never)]
-    fn shrink(&mut self) {
-        let mut places = self.map.slots.len();
-        while places > MIN_CAPACITY && self.map.len * 4 <= places {
-            places /= 2;
-        }
-        self.map.resize(places);
-        self.removed = 0;
-    }
-}
-
 /// The rows for which a map has one table more.
 const TABLE_ROWS: usize = 256;
 
@@ -174,6 +122,13 @@ impl<K: BlockKey, V> Default for SharedMap<K, V> {
 /// ```
 #[derive(Debug)]
 pub struct View<M>(M);
+
+impl<M> View<M> {
+    /// The same rows in what `with` makes of them.
+    pub fn map<N>(self, with: impl FnOnce(M) -> N) -> View<N> {
+        View(with(self.0))
+    }
+}
 
 impl<M> Deref for View<M> {
     type Target = M;
@@ -221,8 +176,7 @@ impl<K: BlockKey, V> SharedMap<K, V> {
     #[inline]
     fn find(&self, key: &K) -> Option<(usize, usize)> {
         let at = Self::at(*key, self.tables.len());
-        let table = &self.tables.get(at)?.read().map;
-        Some((at, table.find_slot(key.flat_hash(), *key)?))
+        Some((at, self.tables.get(at)?.read().find(key.flat_hash(), key)?))
     }
 
     #[inline]
@@ -235,16 +189,14 @@ impl<K: BlockKey, V> SharedMap<K, V> {
     #[must_use]
     pub fn get(&self, key: &K) -> Option<&V> {
         let (at, place) = self.find(key)?;
-        let row = self.tables[at].read().map.slots[place].as_ref();
-        row.map(|(_, value)| value)
+        Some(self.tables[at].read().row(place))
     }
 
     #[inline]
     #[must_use]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let (at, place) = self.find(key)?;
-        let row = self.tables[at].write().map.slots[place].as_mut();
-        row.map(|(_, value)| value)
+        Some(self.tables[at].write().row_mut(place))
     }
 
     #[inline]
@@ -253,7 +205,7 @@ impl<K: BlockKey, V> SharedMap<K, V> {
             self.add_table();
         }
         let at = Self::at(key, self.tables.len());
-        let old = self.tables[at].write().map.insert(key, value);
+        let old = self.tables[at].write().insert(key, value);
         self.len += usize::from(old.is_none());
         old
     }
@@ -278,9 +230,9 @@ impl<K: BlockKey, V> SharedMap<K, V> {
             let parent = Self::parent(added);
             let split = mem::take(&mut self.tables[parent]);
             // Each takes about half of the rows.
-            let places = split.read().map.slots.len() / 2;
+            let places = split.read().places() / 2;
             for at in [parent, added] {
-                self.tables[at].write().map.resize(places);
+                self.tables[at] = Part::Own(Table::with_places(places));
             }
             self.place(split);
         }
@@ -296,18 +248,18 @@ impl<K: BlockKey, V> SharedMap<K, V> {
 
     /// Puts the rows of a table where they belong now.
     fn place(&mut self, table: Part<Table<K, V>>) {
-        for (key, value) in table.into_inner().map.into_entries() {
+        for (key, value) in table.into_inner().into_rows() {
             let at = Self::at(key, self.tables.len());
-            self.tables[at].write().map.insert(key, value);
+            self.tables[at].write().insert(key, value);
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
-        self.tables.iter().flat_map(|table| table.read().map.iter())
+        self.tables.iter().flat_map(|table| table.read().iter())
     }
 
     pub fn into_entries(self) -> impl Iterator<Item = (K, V)> {
-        (self.tables.into_iter()).flat_map(|table| table.into_inner().map.into_entries())
+        (self.tables.into_iter()).flat_map(|table| table.into_inner().into_rows())
     }
 
     /// The same rows, for a reader. None is copied: this map copies a table
@@ -324,7 +276,7 @@ impl<K: BlockKey, V> SharedMap<K, V> {
         V: Clone,
     {
         let share = |table: &mut Part<Table<K, V>>| {
-            if table.read().map.is_empty() {
+            if table.read().is_empty() {
                 Part::default()
             } else {
                 table.share()

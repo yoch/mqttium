@@ -165,7 +165,7 @@ fn initial_compatible(conn: &Connection, origin: ReceiptOrigin) -> Result<bool, 
         &zero.to_be_bytes(),
     )? || fenced(conn, zero)?
         || exists(conn, "SELECT 1 FROM publications WHERE id=?1", &first)?
-        || exists(conn, "SELECT 1 FROM payloads WHERE id=?1", &first)?
+        || exists(conn, "SELECT 1 FROM publications WHERE payload=?1", &first)?
     {
         return Ok(false);
     }

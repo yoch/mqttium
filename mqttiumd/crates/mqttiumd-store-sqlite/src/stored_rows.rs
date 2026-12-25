@@ -44,7 +44,7 @@ pub(crate) trait ReadPayload: Clone {
 }
 
 impl ReadPayload for PayloadRecord {
-    const SELECT: &'static str = "SELECT id, refs, bytes FROM payloads ORDER BY id";
+    const SELECT: &'static str = "SELECT id, refs, bytes FROM payloads ORDER BY number";
     const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8), (2, STORED_PAYLOAD_BYTES)];
 
     fn read(row: &Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault> {
@@ -57,7 +57,7 @@ impl ReadPayload for PayloadRecord {
 
 /// SQLite finds the length of a value without its pages.
 impl ReadPayload for PayloadSize {
-    const SELECT: &'static str = "SELECT id, refs, length(bytes) FROM payloads ORDER BY id";
+    const SELECT: &'static str = "SELECT id, refs, length(bytes) FROM payloads ORDER BY number";
     const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8)];
 
     fn read(row: &Row<'_>, references: u64, _: ReadBudget) -> Result<Self, Fault> {
@@ -206,7 +206,9 @@ impl<'c> StoredRows<'c> {
             Ok(())
         })?;
         self.payloads_as(|id, row: &P| {
-            state.payloads.insert(id, row.clone());
+            if state.payloads.insert(id, row.clone()).is_some() {
+                return Err(Fault::Corrupt.into());
+            }
             Ok(())
         })?;
         self.obligations(|id, row| {

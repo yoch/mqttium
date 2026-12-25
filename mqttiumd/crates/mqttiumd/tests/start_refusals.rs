@@ -232,8 +232,8 @@ impl Drop for Broker {
 /// limit that has room for it.
 #[test]
 fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
-    // Each has its payload, its topic, the ClientID of its publisher and 1,024.
-    const HELD: usize = 2 * (900_000 + 1 + 1 + 1_024);
+    // Each has its payload, its topic, the ClientID of its publisher and 1,280.
+    const HELD: usize = 2 * (900_000 + 1 + 1 + 1_280);
     for mode in ["durable", "log", "volatile"] {
         let dir = temp_dir(&format!("limit-{mode}"));
         let db = dir.join("store.sqlite");
@@ -439,7 +439,7 @@ fn a_store_of_another_format_is_refused_by_its_name() {
             serde_json::json!({
                 "code": "store_format_unsupported",
                 "format": "schema 18",
-                "reads": "schema 20 or 21",
+                "reads": "schema 22 or 23",
             }),
             "{mode}"
         );

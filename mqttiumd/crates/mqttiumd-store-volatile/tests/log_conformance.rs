@@ -855,6 +855,84 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The copies of a QoS 2 message have ended: it waits for its PUBREL without
+/// its content, whose number the SQLite store gives to the next message. A log
+/// has no such number, and its image gives new ones: replayed after a crash,
+/// then read from its image, it holds what the SQLite store does.
+#[test]
+fn a_message_that_lost_its_content_is_replayed_beside_the_next() {
+    let dir = temp_dir("number-again");
+    let path = dir.join("log.sqlite");
+    let limits = fixture_limits();
+    let mut log = World::with_limits(
+        &|incarnation, limits| open_log(&path, incarnation, limits, None, false).expect("log"),
+        limits,
+    );
+    let mut sql = World::with_limits(
+        &|incarnation, limits| {
+            SqliteStore::create(&dir.join("sql.sqlite"), incarnation, limits).expect("sqlite")
+        },
+        limits,
+    );
+    let (epoch, target) = (log.epoch, log.b);
+    let delivery = DeliveryId {
+        publication: publication_id(epoch, 1),
+        index: 0,
+    };
+    let packet_id = OutboundPacketId::new(11).unwrap();
+    let ends = [
+        Recipe::ClaimDelivery(ClaimDelivery {
+            operation: operation_id(epoch, 2),
+            delivery,
+            target,
+            target_revision: Revision::new(1),
+            packet_id,
+        }),
+        Recipe::FinishDelivery(FinishDelivery {
+            operation: operation_id(epoch, 3),
+            delivery,
+            target,
+            target_revision: Revision::new(1),
+            packet_id,
+            claim: operation_id(epoch, 2),
+        }),
+    ]
+    .map(|recipe| Command {
+        recipe: FrozenRecipe::freeze(recipe).unwrap(),
+        payload: None,
+    });
+    let [claim, finish] = &ends;
+    let first = log.admission(1, 7, b"first", &[target]);
+    let next = log.admission(4, 8, b"next", &[target]);
+    let release = log.release(5, 7, 1);
+    for command in [&first, claim, finish, &next] {
+        assert!(log.store.apply(command).committed_now());
+        assert!(sql.store.apply(command).committed_now());
+    }
+    let expected = sql.store.snapshot().expect("state");
+    assert_eq!(
+        (expected.publications.len(), expected.payloads.len()),
+        (2, 1)
+    );
+    let reopen = |store: LogStore| {
+        drop(store);
+        open_log(&path, StoreIncarnation::new(999), limits, None, true).expect("log")
+    };
+    let mut store = reopen(log.store);
+    assert_eq!(store.snapshot().expect("state"), expected);
+    store.compact().expect("the checkpoint is made");
+    let mut store = reopen(store);
+    assert_eq!(store.snapshot().expect("state"), expected);
+    assert_eq!(store.apply(&release), sql.store.apply(&release));
+    let store = reopen(store);
+    assert_eq!(
+        store.snapshot().expect("state"),
+        sql.store.snapshot().expect("state")
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
     use mqttiumd_contract::capacity::{BoundedVec, ExchangeSlots};
@@ -2795,6 +2873,11 @@ fn a_log_over_a_limit_is_refused_by_its_name() {
 #[test]
 fn a_log_over_a_calculated_budget_opens() {
     under_other_limits(limits_conformance::a_calculated_budget_refuses_no_start);
+}
+
+#[test]
+fn a_log_that_counted_less_opens_under_the_same_limit() {
+    under_other_limits(limits_conformance::the_same_budget_counted_otherwise_refuses_no_start);
 }
 
 #[test]
