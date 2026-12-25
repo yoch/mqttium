@@ -526,3 +526,248 @@ fn a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message() {
         );
     }
 }
+
+/// The protocol level and the delivery shards of the brokers a client comes
+/// back to.
+const RETURNS: [(u8, &str); 3] = [(V5, "0"), (V311, "0"), (V311, "2")];
+
+/// A publisher that comes back on a second connection while its message
+/// waits in the store.
+struct ComesBack {
+    broker: Broker,
+    level: u8,
+    /// Subscribed to `back/t` at QoS 1.
+    reader: Client,
+    other: Client,
+    /// The second connection of the publisher.
+    back: Client,
+    /// The admissions let through.
+    admitted: usize,
+}
+
+impl ComesBack {
+    /// The publisher sends "first" with identifier 7 at `qos`, then resumes
+    /// its session on another connection. That connection is answered first,
+    /// then the message is stored and `reader` has it. `back` has read its
+    /// CONNACK only.
+    fn before_its_copy((level, shards): (u8, &str), qos: u8) -> Self {
+        // Messages that keep the store busy: a session comes back between two
+        // of them, before the message of the publisher that waits behind.
+        const AHEAD: u16 = 4;
+        let broker = Broker::start_with(&[
+            "--test-pause",
+            "admission.prepared",
+            "--delivery-shards",
+            shards,
+        ]);
+        let mut reader = Client::connected(&broker, level, b"back-reader");
+        reader.subscribe(level, b"back/t", 1);
+        let mut other = Client::connected(&broker, level, b"back-other");
+        let mut before = Client::resuming(&broker, level, b"back");
+        assert!(
+            before.resumed(Duration::from_secs(5)).is_some(),
+            "conformance-guard: publisher-connected"
+        );
+        for packet_id in 1..=AHEAD {
+            other.send(&publish(level, 1, b"back/other", packet_id, b"ahead"));
+        }
+        // Its PINGRESP says that the broker has what it sent.
+        other.until_pong();
+        before.send(&publish(level, qos, b"back/t", 7, b"first"));
+        assert_eq!(before.until_pong(), [], "conformance-guard: message-waits");
+        let mut back = Client::resuming(&broker, level, b"back");
+        let mut comes = Self {
+            broker,
+            level,
+            reader,
+            other,
+            back,
+            admitted: 0,
+        };
+        let mut present = None;
+        for left in (0..AHEAD).rev() {
+            comes.admits();
+            let patience = Duration::from_millis(if left == 0 { 3_000 } else { 300 });
+            present = present.or_else(|| comes.back.resumed(patience));
+        }
+        assert_eq!(
+            present,
+            Some(true),
+            "conformance-guard: resumed-before-the-message-is-stored"
+        );
+        comes.admits();
+        assert_eq!(
+            comes.read(1),
+            [b"first"],
+            "conformance-guard: message-stored"
+        );
+        comes
+    }
+
+    /// Lets the next admission through, once it is held.
+    fn admits(&mut self) {
+        self.admitted += 1;
+        assert!(
+            self.broker.held(PREPARED, self.admitted).is_some(),
+            "conformance-guard: admission-held ({})",
+            self.admitted
+        );
+        self.broker.release(PREPARED);
+    }
+
+    /// The next `count` payloads of `reader`.
+    fn read(&mut self, count: usize) -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|_| match self.reader.read(Duration::from_secs(5)) {
+                Read1::Packet(first, body) if first >> 4 == 3 => {
+                    // `back/t`, the identifier, then no property.
+                    let at = 2 + 6 + 2 + usize::from(self.level == V5);
+                    body[at..].to_vec()
+                }
+                read => panic!("conformance-guard: reader-publish ({read:02x?})"),
+            })
+            .collect()
+    }
+
+    /// What `reader` still has, up to a last message of another client.
+    fn rest(mut self) -> Vec<Vec<u8>> {
+        self.other
+            .send(&publish(self.level, 1, b"back/t", 9, b"last"));
+        self.admits();
+        let mut rest = Vec::new();
+        while rest.last().is_none_or(|payload| payload != b"last") {
+            rest.append(&mut self.read(1));
+        }
+        rest.pop();
+        rest
+    }
+}
+
+impl Client {
+    /// A connection that resumes the session of `client_id`, its CONNACK not
+    /// read. The session outlives it.
+    fn resuming(broker: &Broker, level: u8, client_id: &[u8]) -> Self {
+        let stream = TcpStream::connect(broker.addr).expect("connect");
+        let mut client = Self { stream };
+        let mut body = Vec::new();
+        bytes_field(b"MQTT", &mut body);
+        body.extend_from_slice(&[level, 0, 0, 60]);
+        if level == V5 {
+            // A Session Expiry Interval of 300 seconds.
+            body.extend_from_slice(&[5, 0x11, 0, 0, 1, 0x2c]);
+        }
+        bytes_field(client_id, &mut body);
+        client.send(&packet(0x10, &body));
+        client
+    }
+
+    /// Whether the CONNACK says that the session was present; `None` if it does
+    /// not come within `limit`.
+    fn resumed(&mut self, limit: Duration) -> Option<bool> {
+        match self.read(limit) {
+            Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0 => Some(body[0] == 1),
+            Read1::Silent => None,
+            read => panic!("conformance-guard: connack ({read:02x?})"),
+        }
+    }
+
+    /// What comes before the answer to a PINGREQ: the broker has read what was
+    /// sent before it.
+    fn until_pong(&mut self) -> Vec<Read1> {
+        self.send(&[0xc0, 0]);
+        let mut before = Vec::new();
+        loop {
+            match self.read(Duration::from_secs(5)) {
+                Read1::Packet(0xd0, _) => return before,
+                Read1::Packet(first, body) => before.push(Read1::Packet(first, body)),
+                ended => panic!("conformance-guard: pingresp ({ended:02x?})"),
+            }
+        }
+    }
+}
+
+/// The copy (DUP 1) of a PUBLISH.
+fn copy_of(mut publish: Vec<u8>) -> Vec<u8> {
+    publish[0] |= 0x08;
+    publish
+}
+
+/// The PUBACK of a message goes to the connection that carried it. Sent to the
+/// next connection of its publisher, before the copy, it frees the identifier
+/// for a new message that the broker takes for one more copy: the new message
+/// is acknowledged and lost.
+#[test]
+fn a_message_sent_after_a_copy_is_not_taken_for_it() {
+    for run in RETURNS {
+        let level = run.0;
+        let mut comes = ComesBack::before_its_copy(run, 1);
+        let first = publish(level, 1, b"back/t", 7, b"first");
+        let second = publish(level, 1, b"back/t", 7, b"second");
+        comes.back.send(&copy_of(first));
+        // The copy is in the store: an answer now is not its own.
+        let early = comes.back.until_pong();
+        if early.iter().any(|read| accepting(read, 0x40)) {
+            comes.back.send(&second);
+            comes.back.until_pong();
+            comes.admits();
+        } else {
+            comes.admits();
+            let answer = comes.back.read(Duration::from_secs(5));
+            assert!(
+                accepting(&answer, 0x40),
+                "level {level}: the copy is answered ({answer:02x?})"
+            );
+            comes.back.send(&second);
+            comes.admits();
+        }
+        let answer = comes.back.read(Duration::from_secs(5));
+        assert!(
+            accepting(&answer, 0x40),
+            "level {level}: the second message is acknowledged ({answer:02x?})"
+        );
+        // QoS 1: the copy may be delivered again.
+        assert_eq!(
+            comes.rest(),
+            [b"first".to_vec(), b"second".to_vec()],
+            "level {level}: what is acknowledged is delivered ({early:02x?} before the copy was stored)"
+        );
+    }
+}
+
+/// The same for the PUBREC of a message at QoS 2: the copy gets the only one,
+/// and a new message with the identifier has its own exchange.
+#[test]
+fn the_copy_of_a_stored_message_gets_the_only_pubrec() {
+    for run in RETURNS {
+        let level = run.0;
+        let mut comes = ComesBack::before_its_copy(run, 2);
+        let pubrel = packet(0x62, &7u16.to_be_bytes());
+        let early = comes.back.until_pong();
+        comes
+            .back
+            .send(&copy_of(publish(level, 2, b"back/t", 7, b"first")));
+        let answers = comes.back.until_pong();
+        assert!(
+            early.is_empty() && answers.len() == 1 && accepting(&answers[0], 0x50),
+            "level {level}: one PUBREC, after the copy ({early:02x?} before it, then {answers:02x?})"
+        );
+        comes.back.send(&pubrel);
+        let ended = comes.back.read(Duration::from_secs(5));
+        assert!(
+            accepting(&ended, 0x70),
+            "level {level}: the exchange ends ({ended:02x?})"
+        );
+        comes.back.send(&publish(level, 2, b"back/t", 7, b"second"));
+        comes.admits();
+        let answer = comes.back.read(Duration::from_secs(5));
+        assert!(
+            accepting(&answer, 0x50),
+            "level {level}: the second message is received ({answer:02x?})"
+        );
+        assert_eq!(
+            comes.rest(),
+            [b"second".to_vec()],
+            "level {level}: each message once"
+        );
+    }
+}

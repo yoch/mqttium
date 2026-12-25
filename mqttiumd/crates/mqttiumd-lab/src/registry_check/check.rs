@@ -262,7 +262,6 @@ fn history(shadow: &Shadow, op: usize, pending: bool, outcome: OutcomeChoice) ->
 pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
     let shadow = &world.shadow;
     let mut out = Facts::default();
-    let attached = shadow.conn.is_some();
     let held = matches!(
         class,
         "AnswerHeldAccept" | "AnswerHeldRefusal" | "AnswerHeldResent"
@@ -363,7 +362,11 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
             out.set("history", history(shadow, op, out.pending, outcome));
             out.set(
                 "session_connection",
-                if attached { "attached" } else { "detached" },
+                if shadow.carried(op) {
+                    "attached"
+                } else {
+                    "detached"
+                },
             );
             let preceded = preceded_at(shadow.place(pid));
             out.set("answer_order", if preceded { "preceded" } else { "first" });

@@ -163,11 +163,11 @@
       "values": [
         {
           "value": "attached",
-          "meaning": "The session of the exchange has a current connection when the result arrives: an answer the result makes eligible leaves on it, or is held there for reception order (ADR 0001; record 0050)."
+          "meaning": "The session of the exchange has a current connection when the result arrives, and that connection carried the packet the result answers (the last copy of the PUBLISH for an admission, of the PUBREL for a release): an answer the result makes eligible leaves on it, or is held there for reception order (ADR 0001; record 0050)."
         },
         {
           "value": "detached",
-          "meaning": "The session of the exchange has no current connection when the result arrives: the result is reconciled in the state of the exchange all the same, no answer is emitted and none is held, and no held answer of another exchange is released; the step takes no place of the effect box (ADR 0001; record 0078)."
+          "meaning": "The session of the exchange has no current connection when the result arrives, or one that has not carried the packet the result answers: the result is reconciled in the state of the exchange all the same, no answer is emitted and none is held, and no held answer of another exchange is released; the step takes no place of the effect box (ADR 0001; record 0078)."
         }
       ]
     },

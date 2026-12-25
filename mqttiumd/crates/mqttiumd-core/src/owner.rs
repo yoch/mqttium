@@ -910,12 +910,15 @@ struct Slot {
     /// its answer is correlated to. Recovery supplies no invented network
     /// ingress order.
     publish_origin: Option<(ConnectionGeneration, u64)>,
-    /// The PUBLISH that places the answer of this exchange in the order of
-    /// its connection: the first one received on that connection. A copy
-    /// received again on the same connection refreshes `publish_origin`
+    /// The packet that the next answer of this exchange answers: only its
+    /// connection gets that answer (`Owner::plan_answer_frame`).
+    ///
+    /// Until the PUBREL, it is the PUBLISH that places the answer in the
+    /// order of its connection: the first one received on that connection. A
+    /// copy received again on the same connection refreshes `publish_origin`
     /// and keeps this place; one received on another connection takes a
     /// place there; a PUBREC sent again is placed after its copy (record
-    /// 0050).
+    /// 0050). Then it is the PUBREL, the first one received on its connection.
     place_origin: Option<(ConnectionGeneration, u64)>,
     /// The admission of this exchange named no target: its PUBACK says
     /// that no subscription matched (record 0049). `false` for an exchange
@@ -1219,15 +1222,24 @@ enum Change {
     ReleaseYield,
     /// A PUBREL whose release cannot be submitted for a temporary lack:
     /// the exchange records the request (`SlotState::ReleaseRequested`),
-    /// with no effect.
+    /// with no effect. `pubrel` is that PUBREL.
     ReleaseRequested {
         slot: usize,
+        pubrel: (ConnectionGeneration, u64),
     },
+    /// `pubrel` is the PUBREL that asks for it, absent when it is submitted
+    /// later or again.
     Release {
         resumed: bool,
         slot: usize,
         in_flight: InFlight,
-        refused: Option<Finished>,
+        refused: Option<alloc::boxed::Box<Finished>>,
+        pubrel: Option<(ConnectionGeneration, u64)>,
+    },
+    /// A PUBREL received again, on another connection: the PUBCOMP goes there.
+    PubrelAgain {
+        slot: usize,
+        pubrel: (ConnectionGeneration, u64),
     },
 }
 
@@ -1268,6 +1280,8 @@ struct Effects {
 #[derive(Clone, Copy, Debug)]
 struct PubrelPlan {
     slot: usize,
+    /// The PUBREL (`Slot::place_origin`).
+    origin: (ConnectionGeneration, u64),
     waived: bool,
 }
 
@@ -3263,7 +3277,7 @@ impl Owner {
             {
                 return (StepResult::reservation_refused(refusal, planned_work), 0);
             }
-            *change = self.release_requested(plan.slot, draft);
+            *change = self.release_requested(plan.slot, plan.origin, draft);
         }
         let direct_sink =
             sink.filter(|_| self.outbox.is_empty() && !self.outbox.has_live_reservations());
@@ -4057,6 +4071,7 @@ impl Owner {
                     return Ok(Change::Nothing);
                 };
                 let held = &self.slots[slot];
+                let origin = (connection, ingress_order);
                 if held.qos != Qos::ExactlyOnce {
                     return protocol_error(draft);
                 }
@@ -4072,7 +4087,7 @@ impl Owner {
                     // request instead (`ReleaseRequested`,
                     // `Owner::records_release`).
                     SlotState::AnswerHeld { resent: true, .. } => {
-                        let change = match self.plan_pubrel(slot, draft)? {
+                        let change = match self.plan_pubrel(slot, origin, draft)? {
                             Ok(change) => change,
                             Err(requested) => return Ok(requested),
                         };
@@ -4084,13 +4099,25 @@ impl Owner {
                         self.plan_held_release(session.id, Some(seen), draft)?;
                         Ok(change)
                     }
-                    SlotState::AwaitPubrel => match self.plan_pubrel(slot, draft)? {
+                    SlotState::AwaitPubrel => match self.plan_pubrel(slot, origin, draft)? {
                         Ok(change) | Err(change) => Ok(change),
                     },
-                    // No second release, and no PUBCOMP before the commit.
+                    // No second release, and no PUBCOMP before the commit:
+                    // it goes to the connection of this copy.
                     SlotState::ReleaseRequested
                     | SlotState::ReleasePending(_)
-                    | SlotState::ReleaseRetry(_) => Ok(Change::Nothing),
+                    | SlotState::ReleaseRetry(_) => {
+                        if held
+                            .place_origin
+                            .is_some_and(|(asked, _)| asked == connection)
+                        {
+                            return Ok(Change::Nothing);
+                        }
+                        Ok(Change::PubrelAgain {
+                            slot,
+                            pubrel: origin,
+                        })
+                    }
                     SlotState::AckPending { .. } => Err(IMPOSSIBLE),
                 }
             }
@@ -4663,9 +4690,14 @@ impl Owner {
     /// the request. Nothing is issued: no operation, no receipt, no
     /// deadline, no PUBCOMP (rule `inbound_qos2.await_pubrel.pubrel.request`).
     #[cold]
-    fn release_requested(&self, slot: usize, draft: &mut Draft) -> Change {
+    fn release_requested(
+        &self,
+        slot: usize,
+        pubrel: (ConnectionGeneration, u64),
+        draft: &mut Draft,
+    ) -> Change {
         draft.reset(self.counters);
-        Change::ReleaseRequested { slot }
+        Change::ReleaseRequested { slot, pubrel }
     }
 
     /// The pressures on the release of a PUBREL of a known exchange under
@@ -4685,20 +4717,30 @@ impl Owner {
     /// Refused only for the room of its answer, it is planned again without
     /// that room: its step records the request, whether or not its effects
     /// find room (`Owner::pubrel_refused`).
-    fn plan_pubrel(&self, slot: usize, draft: &mut Draft) -> Result<Result<Change, Change>, Stop> {
+    fn plan_pubrel(
+        &self,
+        slot: usize,
+        origin: (ConnectionGeneration, u64),
+        draft: &mut Draft,
+    ) -> Result<Result<Change, Change>, Stop> {
         draft.effects.pubrel = Some(PubrelPlan {
             slot,
+            origin,
             waived: false,
         });
         match self.plan_release(slot, None, draft) {
             Ok(change) => Ok(Ok(change)),
             Err(stop) if stop == sessions::no_reply_room() => {
                 draft.reset(self.counters);
-                draft.effects.pubrel = Some(PubrelPlan { slot, waived: true });
+                draft.effects.pubrel = Some(PubrelPlan {
+                    slot,
+                    origin,
+                    waived: true,
+                });
                 self.plan_release(slot, None, draft).map(Ok)
             }
             Err(stop) if Self::records_release(&stop) => {
-                Ok(Err(self.release_requested(slot, draft)))
+                Ok(Err(self.release_requested(slot, origin, draft)))
             }
             Err(stop) => Err(stop),
         }
@@ -4724,7 +4766,7 @@ impl Owner {
     #[cold]
     fn pubrel_refused(&self, stop: &Stop, draft: &mut Draft) -> Option<Change> {
         let plan = draft.effects.pubrel?;
-        Self::records_release(stop).then(|| self.release_requested(plan.slot, draft))
+        Self::records_release(stop).then(|| self.release_requested(plan.slot, plan.origin, draft))
     }
 
     /// One counted wake represents all deferred known-fenced releases and
@@ -4809,6 +4851,7 @@ impl Owner {
             packet_id: held.packet_id,
             exchange: held.exchange,
         });
+        let pubrel = draft.effects.pubrel.map(|plan| plan.origin);
         let in_flight = self.plan_submission(operation, recipe, None, draft)?;
         Ok(Change::Release {
             resumed: matches!(
@@ -4817,7 +4860,8 @@ impl Owner {
             ),
             slot,
             in_flight,
-            refused,
+            refused: refused.map(alloc::boxed::Box::new),
+            pubrel,
         })
     }
 
@@ -4888,7 +4932,8 @@ impl Owner {
     /// and only while the plan has room for its frame and the box could
     /// ever hold the plan with it. The receipt of the frame, or a later
     /// result of the session, is an input of its own, which releases the
-    /// next (record 0050).
+    /// next (record 0050). The end of a connection ends the answers held for
+    /// it (`finish_closed_ack`), so all of them are for the current one.
     fn plan_held_release(
         &self,
         session: SessionId,
@@ -4969,9 +5014,7 @@ impl Owner {
         self.outbox.capacity().saturating_sub(kept)
     }
 
-    /// The frame that answers an exchange goes to the connection that is
-    /// current when its operation completes; without one nothing is
-    /// emitted, and the commit is reconciled all the same (ADR 0001).
+    /// `plan_answer_frame`, for an answer whose write nothing waits for.
     fn plan_answer(
         &self,
         slot: &Slot,
@@ -4981,13 +5024,25 @@ impl Owner {
         self.plan_answer_frame(slot, frame, draft).map(|_| ())
     }
 
+    /// The frame that answers an exchange goes to the connection of the packet
+    /// that it answers (`Slot::place_origin`), and to no other. If the client
+    /// has left it, nothing is emitted, and the commit is reconciled all the
+    /// same (ADR 0001): the client sends that packet again (MQTT-4.4.0-1), and
+    /// the copy gets the answer.
+    ///
+    /// On the next connection, an answer that comes before the copy ends the
+    /// exchange for the client, which gives the identifier to its next message.
+    /// The copy arrives, then that message, which passes for another copy: the
+    /// answer to the copy acknowledges it, and it is lost.
     fn plan_answer_frame(
         &self,
         slot: &Slot,
         frame: OutboundFrame,
         draft: &mut Draft,
     ) -> Result<Option<(EffectId, ConnectionKey)>, Stop> {
-        let Some(generation) = self.connection_of(slot.session) else {
+        let current = self.connection_of(slot.session);
+        let asked = slot.place_origin.map(|(origin, _)| origin);
+        let Some(generation) = current.filter(|_| current == asked) else {
             return Ok(None);
         };
         let connection = ConnectionKey {
@@ -6259,7 +6314,7 @@ impl Owner {
                 self.release_continuations_started = true;
             }
             Change::ReleaseYield => self.release_continuation = None,
-            Change::ReleaseRequested { slot } => {
+            Change::ReleaseRequested { slot, pubrel } => {
                 if !matches!(
                     self.slots.get(slot).map(|h| &h.state),
                     Some(SlotState::AwaitPubrel | SlotState::AnswerHeld { resent: true, .. })
@@ -6268,6 +6323,7 @@ impl Owner {
                 }
                 self.unindex_slot_state(slot);
                 self.slots[slot].state = SlotState::ReleaseRequested;
+                self.slots[slot].place_origin = Some(pubrel);
                 self.index_slot_state(slot);
                 debug_assert!(self.requested_releases_consistent());
             }
@@ -6276,6 +6332,7 @@ impl Owner {
                 slot,
                 in_flight,
                 refused,
+                pubrel,
             } => {
                 if self.slots.get(slot).is_none() {
                     return Err(STALE);
@@ -6286,6 +6343,9 @@ impl Owner {
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
                 held.state = SlotState::ReleasePending(in_flight);
+                if pubrel.is_some() {
+                    held.place_origin = pubrel;
+                }
                 if resumed {
                     self.release_continuation = None;
                 }
@@ -6293,8 +6353,11 @@ impl Owner {
                 self.index_slot_state(slot);
                 debug_assert!(!resumed || self.requested_releases_consistent());
                 if let Some(refused) = refused {
-                    self.remember_finished(refused)?;
+                    self.remember_finished(*refused)?;
                 }
+            }
+            Change::PubrelAgain { slot, pubrel } => {
+                self.slots.get_mut(slot).ok_or(STALE)?.place_origin = Some(pubrel);
             }
         }
         Ok(())

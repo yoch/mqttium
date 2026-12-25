@@ -2067,6 +2067,183 @@ fn qos1_reused_identifier_precedes_the_old_puback_write_receipt() {
     assert!(world.owner.slots.is_empty());
 }
 
+/// The frames that leave, each with its connection.
+fn frames(world: &mut World) -> Vec<(&'static str, u64)> {
+    let effects = world.drain();
+    let frames = effects.iter().filter_map(|(_, effect)| match effect {
+        Effect::EmitFrame { connection, .. } => Some((kind(effect), connection.generation.get())),
+        _ => None,
+    });
+    frames.collect()
+}
+
+/// `input`, a packet, received on `connection`.
+fn on(connection: u64, mut input: Input) -> Input {
+    let Input::Packet { connection: on, .. } = &mut input else {
+        panic!("a packet")
+    };
+    *on = ConnectionGeneration::new(connection);
+    input
+}
+
+/// The client comes back before its message is stored: the PUBACK goes to no
+/// connection but that of the PUBLISH. On the next one it would free the
+/// identifier for a second message, which would pass for one more copy of the
+/// first, be acknowledged and be lost.
+#[test]
+fn a_puback_goes_only_to_the_connection_of_its_publish() {
+    let mut world = World::connected();
+    let first = world.submit(qos1_publish(7, 11, false));
+    assert_eq!(
+        world.sent(connect(11, b"p1-producer")),
+        ["CloseConnection", "EmitConnack"]
+    );
+    assert!(world.sent(committed(&first)).is_empty());
+    // The copy is a new publication, and has the only PUBACK.
+    let copy = world.submit(on(11, qos1_publish(7, 0, true)));
+    world.applied(committed(&copy));
+    assert_eq!(frames(&mut world), [("EmitPuback", 11)]);
+    // The identifier is free: the next message is no copy.
+    let second = world.submit(on(11, qos1_publish(7, 1, false)));
+    assert_ne!(copy.facts, second.facts);
+    world.applied(committed(&second));
+    assert_eq!(frames(&mut world), [("EmitPuback", 11)]);
+}
+
+/// The same for a PUBREC, that of a refusal too. The exchange that a message
+/// has once stored waits for its copy.
+#[test]
+fn a_pubrec_goes_only_to_the_connection_of_its_publish() {
+    let mut world = World::admission_pending();
+    world.sent(connect(11, b"p1-producer"));
+    assert!(world.sent(committed(&world.flights[0].clone())).is_empty());
+    assert_eq!(world.phase(7), AWAIT);
+    world.applied(on(11, publish(7)));
+    assert_eq!(frames(&mut world), [("EmitPubrec", 11)]);
+    assert_eq!(world.flights.len(), 1, "the message is stored once");
+
+    let mut world = World::admission_pending();
+    world.sent(connect(11, b"p1-producer"));
+    assert!(world.sent(rejected(&world.flights[0].clone())).is_empty());
+    assert_eq!(world.phase(7), None);
+    let _ = world.submit(on(11, publish(7)));
+}
+
+/// The copy of a PUBLISH that finds its command under way joins it, and takes
+/// the answer to its own connection.
+#[test]
+fn the_copy_of_a_publish_takes_the_answer_with_it() {
+    for (qos, answer) in [
+        (Qos::AtLeastOnce, "EmitPuback"),
+        (Qos::ExactlyOnce, "EmitPubrec"),
+    ] {
+        let mut world = World::connected();
+        let first = world.submit(ordered(CONN, 7, qos, 1));
+        world.sent(connect(11, b"p1-producer"));
+        assert!(world.sent(ordered(11, 7, qos, 1)).is_empty(), "{qos:?}");
+        world.applied(committed(&first));
+        assert_eq!(frames(&mut world), [(answer, 11)], "{qos:?}");
+    }
+}
+
+/// An exchange with the PUBREL of its client, received on `connection`, in each
+/// state of the release that it asks for. The last operation is that release, if
+/// there is one.
+fn releases(connection: u64) -> [(&'static str, World); 3] {
+    let awaiting = || {
+        let mut world = World::await_pubrel();
+        if connection != CONN {
+            world.sent(connect(connection, b"p1-producer"));
+        }
+        world
+    };
+    let pubrel = || on(connection, pubrel(7));
+    let mut requested = awaiting();
+    let hold = nonzero(requested.outbox().free_slots() - 1);
+    let held = requested.outbox().reserve(hold).expect("free");
+    requested.applied(pubrel());
+    assert_eq!(requested.outbox().release(held), Ok(hold.get()));
+    assert_eq!(requested.phase(7), Some(ExchangePhase::ReleaseRequested));
+    let mut pending = awaiting();
+    let _ = pending.submit(pubrel());
+    let mut fenced_once = awaiting();
+    let release = fenced_once.submit(pubrel());
+    fenced_once.applied(fenced(&release));
+    fenced_once.drain();
+    [
+        ("requested", requested),
+        ("pending", pending),
+        ("fenced", fenced_once),
+    ]
+}
+
+/// Goes through the release of the exchange, whatever its state.
+fn released(world: &mut World, state: &str) {
+    match state {
+        "requested" => {
+            world.applied(Input::MaintainReceipts);
+            let [(_, Effect::Continue { continuation })] = world.drain()[..] else {
+                panic!("a wake")
+            };
+            let _ = world.submit(Input::Continue {
+                continuation,
+                budget: WorkUnits::new(64),
+            });
+        }
+        "fenced" => {
+            let _ = world.submit(deadline(world.in_flight(7).deadline));
+        }
+        _ => {}
+    }
+    let release = *world.flights.last().expect("a release");
+    world.applied(committed(&release));
+}
+
+/// A PUBCOMP goes to the connection of the PUBREL, the last one received if
+/// the client has come back: a copy of the PUBREL takes the answer with it,
+/// and without one no connection has it.
+#[test]
+fn a_pubcomp_goes_only_to_the_connection_of_the_last_pubrel() {
+    // The PUBLISH came on the connection before: only the PUBREL counts.
+    for (state, mut world) in releases(11) {
+        released(&mut world, state);
+        assert_eq!(frames(&mut world), [("EmitPubcomp", 11)], "{state}");
+    }
+    for copied in [false, true] {
+        for (state, mut world) in releases(CONN) {
+            world.sent(connect(11, b"p1-producer"));
+            if copied {
+                assert!(world.sent(on(11, pubrel(7))).is_empty(), "{state}");
+                // Received again there, it changes nothing.
+                absorbed(&mut world, on(11, pubrel(7)));
+            }
+            released(&mut world, state);
+            let answer: &[_] = if copied { &[("EmitPubcomp", 11)] } else { &[] };
+            assert_eq!(frames(&mut world), answer, "{state}, copied: {copied}");
+            assert_eq!(world.phase(7), None, "{state}");
+            if !copied {
+                // The copy finds no exchange, and is answered there.
+                assert_eq!(world.sent(on(11, pubrel(7))), ["EmitPubcompNotFound"]);
+            }
+        }
+    }
+}
+
+/// An answer held behind an earlier one ends with its connection, whatever ends
+/// the wait: the next one does not have it (record 0050).
+#[test]
+fn a_held_answer_goes_only_to_the_connection_of_its_publish() {
+    for qos in [Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        let mut world = World::connected();
+        let earlier = world.submit(ordered(CONN, 7, qos, 1));
+        let later = world.submit(ordered(CONN, 8, qos, 2));
+        assert!(world.sent(committed(&later)).is_empty());
+        world.sent(connect(11, b"p1-producer"));
+        world.applied(committed(&earlier));
+        assert_eq!(frames(&mut world), [], "{qos:?}");
+    }
+}
+
 #[test]
 fn qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does() {
     let mut world = World::connected();
@@ -2602,7 +2779,7 @@ fn rule_inbound_qos2_admission_pending_publish_replay_after_reconnect() {
         "only the PUBLISH correlation and its place changed"
     );
     assert_eq!(world.flights.len(), 1);
-    // PUBREC goes to the connection that is current at the commit.
+    // PUBREC goes to the connection of the copy.
     world.applied(committed(&world.flights[0]));
     assert_eq!(world.drain()[0].1, frame_to(11, pubrec(AckReason::Success)));
 }
