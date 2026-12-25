@@ -274,7 +274,7 @@ The last column names the tests, and the mutant that each catches.
 | `Dies` | 6 | the end of a connection leaves its Will in the store, and owes a pass | `a_will_behind_the_cursor_does_not_wait_for_the_end_of_newer_ones` (`mut-the-pass-never-ends`) |
 | `ComesBack` | 7 | the CONNECT goes on once the Will of its client has gone | none |
 | `Read` | 5, 6 | `Owner::plan_will_discover`: a page of the pass under way, or the first of the next one | `the_wills_of_a_page_go_together`, `a_page_has_no_more_wills_than_the_table_has_places` |
-| `DelayEnds` | 6 | the delay between two passes is over (`Runtime::discover_work_at`, `Owner::will_read_at_once`) | `a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause` (`mut-delay-inside-a-pass`) |
+| `DelayEnds` | 6 | the delay between two passes is over (`Runtime::discover_work_at`, `Owner::will_read_at_once`) | `the_next_page_of_a_pass_is_read_at_once` (`mut-delay-inside-a-pass`) |
 | `PlanWill` | 8 | `Owner::plan_will_page` finds a receipt or not, or the Will cannot go | `the_rest_of_a_page_without_receipt_keeps_its_place` (`mut-rest-loses-its-place`, `mut-goes-on-without-a-receipt`); `one_refused_will_does_not_end_its_page` (`mut-refusal-ends-the-page`) |
 | `Answer` | 5 | the Wills of the page have their first answers | `the_next_page_waits_for_the_first_answers_only` |
 | `Settles` | 4 | the receipt of a Will of unknown outcome is known | `the_others_go_beside_a_will_of_unknown_outcome` |

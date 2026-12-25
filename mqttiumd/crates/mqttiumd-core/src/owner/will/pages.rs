@@ -76,16 +76,38 @@ fn the_wills_of_a_page_go_together() {
     assert!(owner.will_discovery_startable());
 }
 
-/// A page has 32 Wills at most, and no more than the table has places.
-#[test]
-fn a_page_has_no_more_wills_than_the_table_has_places() {
-    let stored: Vec<_> = (0..100)
+/// The Wills of `count` clients that died together, none of them retained.
+fn many(count: u64) -> Vec<WillIntent> {
+    (0..count)
         .map(|n| {
             let mut value = of(9 + n, alloc::format!("client-{n}").as_bytes(), PUMP);
             value.spec.retain = false;
             value
         })
-        .collect();
+        .collect()
+}
+
+/// More Wills came due than a page has: the pass goes on with the next page at
+/// once. The delay between two passes comes after its last page, not before.
+#[test]
+fn the_next_page_of_a_pass_is_read_at_once() {
+    let stored = many(u64::from(MAX_WILLS_READ) + 1);
+    let mut owner = world();
+    owner.wills.due = true;
+    for (wills, goes_on) in [(MAX_WILLS_READ, true), (1, false)] {
+        let mut page = page(&mut owner, &stored);
+        for _ in 0..wills {
+            sent(&mut owner, &mut page).stored(&mut owner);
+        }
+        assert!(page.is_none());
+        assert_eq!(owner.will_read_at_once(), goes_on);
+    }
+}
+
+/// A page has 32 Wills at most, and no more than the table has places.
+#[test]
+fn a_page_has_no_more_wills_than_the_table_has_places() {
+    let stored = many(100);
     let mut owner = world();
     let mut sizes = Vec::new();
     while owner.will_discovery_startable() {
