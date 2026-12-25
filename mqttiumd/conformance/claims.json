@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. The store of the tests now answers every form of publication in one branch, with the same publication and the same exchange as before. The test checks by itself that the second command is a plain or claimed admission with another operation, so another form would fail it. It has no delivery at QoS 0 and calls nothing in the file of tests beside it that changed. In the owner, a publication under way now keeps its topic too, which nothing here reads."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. The store of the tests answers every form of publication in one branch, with the same publication and the same exchange as before. The test checks by itself that the second command is a plain or claimed admission with another operation, so another form would fail it. Its message has no Message Expiry Interval, so the rule on when such a message is claimed with its commit does not reach it. It calls nothing in the file of tests beside it that changed."
       },
       "reviewed": {
         "by": "independent review, line A",
-        "at": "3899cff6f",
-        "witness": "18ae0c4c582c8394e98677c1d2e4a1d89a25c64dfd7b39db43baff4a726b2154",
+        "at": "9637bfdd4",
+        "witness": "a0692b1f2a94b2ff2e290e0aaf55874793a2c25c105b8d415e3201ec0568ebf2",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
