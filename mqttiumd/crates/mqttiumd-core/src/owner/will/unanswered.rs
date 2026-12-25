@@ -144,7 +144,7 @@ fn ends(owner: &mut Owner, token: DeadlineToken) -> Effects {
 }
 
 /// The messages that the connections get from `effects` and what follows them.
-fn given(owner: &mut Owner, effects: &Effects) -> usize {
+pub(super) fn given(owner: &mut Owner, effects: &Effects) -> usize {
     (effects.iter())
         .map(|(_, effect)| match effect {
             Effect::EmitFrame { .. } | Effect::EmitQos0 { .. } => 1,
@@ -341,10 +341,9 @@ fn no_will_is_read_while_the_table_is_full() {
     Sent::next(&mut owner, &stored);
 }
 
-/// A connected receiver gets a Will at QoS 0 by its connection, once the Will
-/// is stored: not when it is sent, nor when the store refuses it.
-#[test]
-fn a_will_that_is_not_stored_is_given_once() {
+/// The world, where the connected client receives at QoS 0 what is sent to
+/// [`PUMP`].
+pub(super) fn receiver() -> Owner {
     let mut owner = world();
     let asked = applied(
         &mut owner,
@@ -370,6 +369,14 @@ fn a_will_that_is_not_stored_is_given_once() {
         replayed_qos0: 0,
         cutoff_rev: None,
     });
+    owner
+}
+
+/// A connected receiver gets a Will at QoS 0 by its connection, once the Will
+/// is stored: not when it is sent, nor when the store refuses it.
+#[test]
+fn a_will_that_is_not_stored_is_given_once() {
+    let mut owner = receiver();
     let mut value = of(9, b"pump", PUMP);
     value.spec.qos = Qos::AtMostOnce;
     let stored = [value];

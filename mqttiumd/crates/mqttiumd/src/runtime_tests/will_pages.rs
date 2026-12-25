@@ -80,14 +80,14 @@ fn watcher(runtime: &mut Runtime<'_>) -> TcpStream {
     watching
 }
 
-/// One commit takes the Wills of a page, and a receiver gets them in the order
-/// that the store has them.
+/// One pass gives the Wills of a page to the writer, though the broker has
+/// nothing else to do. One commit takes them, and a receiver gets them in the
+/// order that the store has them.
 #[test]
 fn the_wills_of_a_page_share_a_commit() {
     lost(5, |runtime, gate, _| {
         let mut watching = watcher(runtime);
         read(runtime, gate, |_| {});
-        until(runtime, |r| r.inflight.len() == 5);
         assert_eq!(commands(runtime), [true; 5]);
         let commits = gate.commits.load(Ordering::Acquire);
         gate.grant();
@@ -135,9 +135,10 @@ fn a_publication_waits_for_one_page_of_wills() {
 #[test]
 fn a_page_goes_on_as_the_places_come_back() {
     lost(5, |runtime, gate, directory| {
-        read(runtime, gate, |_| {
+        read(runtime, gate, |runtime| {
             // One more place is that of the page.
-            REPLY_STORAGE_TAKEN.with(|taken| taken.set(WRITER_INPUTS - 3));
+            let reads = page_quota(runtime.limits.in_flight);
+            REPLY_STORAGE_TAKEN.with(|taken| taken.set(WRITER_INPUTS - reads - 3));
         });
         until(runtime, |r| r.inflight.len() == 2);
         for _ in 0..3 {
@@ -192,11 +193,16 @@ fn a_page_cut_by_two_commits_keeps_its_order() {
     lost(PAGE, |runtime, gate, _| {
         let messages = mqttiumd_store_sqlite::MAX_GROUP - PAGE / 2;
         let mut watching = watcher(runtime);
-        let (sender, _sending) = connected(runtime, b"sender");
+        let senders: Vec<_> = (0..messages.div_ceil(crate::receiving::MAXIMUM))
+            .map(|n| connected(runtime, format!("sender-{n}").as_bytes()))
+            .collect();
         read(runtime, gate, |runtime| {
-            for n in 1..=messages {
-                let message = publish_body(u16::try_from(n).unwrap());
-                runtime.packet(sender, 0x32, message).unwrap();
+            for n in 0..messages {
+                let (sender, _) = senders[n % senders.len()];
+                let packet_id = u16::try_from(n / senders.len() + 1).unwrap();
+                runtime
+                    .packet(sender, 0x32, publish_body(packet_id))
+                    .unwrap();
             }
             until(runtime, |r| r.inflight.len() == messages);
         });

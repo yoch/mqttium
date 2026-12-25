@@ -6,7 +6,7 @@ use super::capacity_wake::{
     CONN, WHOLE, applied, bytes, collect, deferred_for_receipts, register, taken, world,
 };
 use super::route_wake::subscribed;
-use super::unanswered::{Effects, FENCED, PUMP, Sent, delay, of, three};
+use super::unanswered::{Effects, FENCED, PUMP, Sent, delay, given, of, receiver, three};
 use super::{MAX_UNANSWERED, MAX_WILLS_READ, WillDeferredReason};
 use crate::contract::ids::LogicalTime;
 use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
@@ -248,6 +248,36 @@ fn a_reload_leaves_the_rest_of_a_page_for_another_read() {
     owner.set_will_gated(false);
     let mut next_page = page(&mut owner, &stored);
     assert_eq!(sent(&mut owner, &mut next_page).will(), stored[1].id);
+}
+
+/// A page has a Will of unknown outcome, and its receipt says "stored" before
+/// its turn. It has a command for nothing: the store refuses it, nobody gets the
+/// Will twice, and the pass after the delay no longer finds it.
+#[test]
+fn a_will_found_stored_after_its_page_was_read_is_given_once() {
+    let stored = &mut three()[..2];
+    stored[0].spec.topic = bytes(PUMP);
+    stored[0].spec.qos = Qos::AtMostOnce;
+    let mut owner = receiver();
+    let mut first_page = page(&mut owner, stored);
+    let first = sent(&mut owner, &mut first_page).unknown(&mut owner);
+    sent(&mut owner, &mut first_page).stored(&mut owner);
+    owner.wills.rescan = true;
+    let mut second_page = page(&mut owner, &stored[..1]);
+    let effects = first.receipt(&mut owner, StoreOutcome::Committed(first.facts));
+    assert_eq!(given(&mut owner, &effects), 1, "{effects:?}");
+    let again = sent(&mut owner, &mut second_page);
+    assert_eq!(again.will(), stored[0].id);
+    let refused = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
+    let effects = again.answered(&mut owner, refused);
+    assert_eq!(given(&mut owner, &effects), 0, "{effects:?}");
+    let token = delay(&effects);
+    let now = LogicalTime::new(10_000);
+    applied(&mut owner, Input::Deadline { token, now });
+    let mut last_page = page(&mut owner, &[]);
+    assert!(step(&mut owner, &mut last_page).is_empty());
+    assert_eq!(owner.will_status().deferred, None);
+    assert!(!owner.will_discovery_owed());
 }
 
 /// Receipts come back between two Wills of a page, and the store has refused

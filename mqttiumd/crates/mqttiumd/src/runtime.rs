@@ -9305,6 +9305,10 @@ impl Runtime<'_> {
                             && let Some(page) = input_slot.take()
                         {
                             self.will_page_goes_on(page)?;
+                            // The rest of the page has its step in this pass:
+                            // its Wills reach the writer together.
+                            step_budget =
+                                step_budget.saturating_add(1).min(self.limits.drain_steps);
                         }
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
