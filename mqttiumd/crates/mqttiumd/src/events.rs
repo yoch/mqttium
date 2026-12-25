@@ -157,7 +157,6 @@ const OPS_KINDS: &[&str] = &[
     "policy_reload_failed",
     "policy_reload_started",
     "policy_startup_pass",
-    "publish_refused",
     "ready",
     "receipt_policy",
     "receipt_window_pressure",

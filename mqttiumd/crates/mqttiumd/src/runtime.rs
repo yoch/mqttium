@@ -14080,8 +14080,8 @@ impl Runtime<'_> {
                     // The owner refuses it for its size (`publish_refusal`).
                     // A client of MQTT 3.1.1 is not told: the journal is.
                     self.events
-                        .emit(
-                            "publish_refused",
+                        .counted(&self.local_tallies)
+                        .emit_with("publish_refused", || {
                             json!({
                                 "connection": generation.get().to_string(),
                                 "details": {
@@ -14090,8 +14090,8 @@ impl Runtime<'_> {
                                     "payload_bytes": payload.len().to_string(),
                                     "limit_bytes": limit.to_string(),
                                 },
-                            }),
-                        )
+                            })
+                        })
                         .map_err(event_failure)?;
                 }
                 if let InboundPacket::Publish {

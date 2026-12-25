@@ -273,12 +273,13 @@ fn sized_publish(level: u8, qos: u8, id: u8, payload: usize) -> Vec<u8> {
 
 /// A message over `message_size_limit` reaches nobody, and its client keeps
 /// its connection at both levels: MQTT 5 reads Quota exceeded, MQTT 3.1.1,
-/// which has no code for it, the plain acknowledgement. The journal names
-/// each message refused. A message of exactly the limit passes.
+/// which has no code for it, the plain acknowledgement. The journal at `audit`
+/// names each message refused. A message of exactly the limit passes.
 #[test]
 fn a_message_over_the_size_limit_is_answered_and_dropped_and_its_client_stays() {
     let dir = temp_dir("message-size");
-    let broker = Broker::start(&dir, "message_size_limit 50\n");
+    let directives = "message_size_limit 50\nmqttiumd_event_level audit\n";
+    let broker = Broker::start(&dir, directives);
     let (mut reader, _) = connect(broker.addr, b"reader", 5);
     reader
         .write_all(&[0x82, 9, 0, 1, 0, 0, 3, b's', b'/', b't', 0])
@@ -325,6 +326,37 @@ fn a_message_over_the_size_limit_is_answered_and_dropped_and_its_client_stays() 
         })
     };
     assert_eq!(refused, [one(1), one(2), one(0), one(1), one(2), one(0)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// At the default level of the journal the messages over
+/// `message_size_limit` are counted: a client that sends nothing else does
+/// not turn the file over.
+#[test]
+fn the_messages_over_the_size_limit_are_counted_and_not_written_one_by_one() {
+    let dir = temp_dir("message-size-counted");
+    let broker = Broker::start(&dir, "message_size_limit 50\nmqttiumd_event_level ops\n");
+    let (mut client, _) = connect(broker.addr, b"sensor", 4);
+    let sent = [sized_publish(4, 0, 0, 51).repeat(20), vec![0xc0, 0]].concat();
+    client.write_all(&sent).unwrap();
+    assert_eq!(read_packet(&mut client).unwrap(), (0xd0, vec![]));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut counted = 0;
+    while counted < 20 {
+        assert!(std::time::Instant::now() < deadline, "{counted} counted");
+        std::thread::sleep(Duration::from_millis(50));
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let rows = (journal.lines())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect::<Vec<_>>();
+        assert!(rows.iter().all(|row| row["kind"] != "publish_refused"));
+        counted = (rows.iter())
+            .filter_map(|row| row["details"]["counts"]["publish_refused"].as_str())
+            .map(|count| count.parse::<u32>().unwrap())
+            .sum();
+    }
+    assert_eq!(counted, 20);
+    drop(broker);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
