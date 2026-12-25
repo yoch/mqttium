@@ -92,7 +92,7 @@ fn waiting(runtime: &Runtime<'_>) -> Vec<EffectId> {
         .collect()
 }
 
-/// The PUBACK of a stored message and a PINGRESP.
+/// The PUBACK of a stored message, this message to its reader, and a PINGRESP.
 #[test]
 fn answers_leave_while_the_end_of_a_session_waits() {
     while_an_end_waits(|waiting| {
@@ -109,7 +109,8 @@ fn answers_leave_while_the_end_of_a_session_waits() {
             client.set_read_timeout(Some(SOON)).unwrap();
         }
         assert_eq!(read_frame(&mut publisher), (0x40, vec![0, 2]));
-        assert_eq!(read_frame(&mut reading).0, 0xd0);
+        let had = [(); 2].map(|()| read_frame(&mut reading).0);
+        assert_eq!(had, [0x32, 0xd0]);
         assert!(close_in_box(runtime), "the end waits for the last message");
 
         assert_eq!(served_frame(runtime, &mut publisher), (0x40, vec![0, 3]));
