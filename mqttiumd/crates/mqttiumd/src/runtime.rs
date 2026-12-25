@@ -8,6 +8,7 @@ use crate::{
     receiving::Terminal,
     security::{self, ListenerId, ListenerRuntime, Security, SecurityMode},
     service_manager::ServiceManager,
+    topic_aliases::TopicAliases,
     writer::{
         Boot, ControlRequest, ControlResponse, DirectWriter, Failure, Hooks, Request, Response,
         Session, StoreHandle, Writer,
@@ -1104,6 +1105,9 @@ struct Peer {
     source: Option<std::net::IpAddr>,
     /// The principal its CONNECT established (`connect_authorize`).
     auth: security::PeerAuth,
+    /// As the packets read so far leave them: those kept behind a publication
+    /// (`PeerCold::behind`) have changed none yet.
+    aliases: TopicAliases,
 }
 /// A deadline charged to the peer deferred to read what it sent
 /// (`Peer::read_grace`), in nanoseconds since `Runtime::started`.
@@ -5702,12 +5706,17 @@ impl Runtime<'_> {
         let sendbuf = io.send_buffer_bytes();
         let now_ns = self.elapsed_ns(crate::mono::now());
         self.pending_peers.insert(self.generation);
+        let mut max_topic_alias = 0;
         if let Some(on) = self.listeners.get_mut(listener.index()) {
             on.open += 1;
             if tls {
                 on.arriving += 1;
             }
+            max_topic_alias = on.max_topic_alias;
         }
+        let aliases = TopicAliases::new(max_topic_alias);
+        #[cfg(feature = "mutants")]
+        let aliases = crate::mutant::aliases_at_start(aliases);
         self.peers.insert(
             self.generation,
             Peer {
@@ -5743,6 +5752,7 @@ impl Runtime<'_> {
                 listener,
                 source,
                 auth: security::PeerAuth::Anonymous,
+                aliases,
             },
         );
         if let Some(peer) = self.peers.get_mut(&self.generation) {
@@ -7022,7 +7032,8 @@ impl Runtime<'_> {
         if prefix.is_empty() {
             return None;
         }
-        let decided = self.judge_prefix(generation, 0, prefix.iter());
+        let mut aliases = self.peers.get(&generation)?.aliases.clone();
+        let decided = self.judge_prefix(generation, 0, &mut aliases, prefix.iter());
         // What the lane had before that packet is read once and goes with it.
         let end = decided.map_or(prefix.len(), |(at, _)| at);
         for &(first, ..) in prefix.get(kept..end).unwrap_or_default() {
@@ -7084,11 +7095,13 @@ impl Runtime<'_> {
     /// publication would leave it (`ShadowWindow`, the releases those of
     /// `Runtime::packet_at`), once the session is open. The first `judged` of
     /// them were judged before and end nothing: they only take their places in
-    /// the window.
+    /// the window. `aliases` are those that these leave, and then those that
+    /// all of them do.
     fn judge_prefix<'b>(
         &self,
         generation: ConnectionGeneration,
         judged: usize,
+        aliases: &mut TopicAliases,
         packets: impl Iterator<Item = &'b behind::Packet>,
     ) -> Option<(usize, PrefixDecision)> {
         let peer = self.peers.get(&generation)?;
@@ -7124,7 +7137,7 @@ impl Runtime<'_> {
             .map(|security| (&security.policy, peer.io.principal()));
         let bounds = self.bounds();
         let refused = |code| Some(PrefixDecision::Refused(code));
-        let judge = |first: u8, body: &[u8]| -> Option<PrefixDecision> {
+        let mut judge = |first: u8, body: &[u8]| -> Option<PrefixDecision> {
             if first >> 4 == 1 {
                 return refused("second_connect");
             }
@@ -7138,12 +7151,12 @@ impl Runtime<'_> {
             // A PUBLISH is decoded only when the policy needs its packet:
             // its payload is not copied otherwise.
             let decoded = if first >> 4 == 3 && policy.is_none() {
-                if !codec::well_formed(version, first, body, bounds) {
+                if !codec::well_formed(version, first, body, bounds, aliases) {
                     return refused("packet_refused");
                 }
                 None
             } else {
-                match codec::decode_for(version, first, body, bounds) {
+                match codec::decode_for_with(version, first, body, bounds, None, Some(aliases)) {
                     Err(_) => return refused("packet_refused"),
                     Ok(codec::Packet::Disconnect {
                         expiry,
@@ -7213,14 +7226,17 @@ impl Runtime<'_> {
         &mut self,
         generation: ConnectionGeneration,
     ) -> Option<(usize, PrefixDecision)> {
-        let behind = &self.peers.get(&generation)?.cold.as_deref()?.behind;
+        let peer = self.peers.get(&generation)?;
+        let behind = &peer.cold.as_deref()?.behind;
         if behind.all_judged() {
             return None;
         }
-        let decided = self.judge_prefix(generation, behind.judged(), behind.iter());
+        let (judged, aliases) = behind.judged();
+        let mut aliases = aliases.unwrap_or(&peer.aliases).clone();
+        let decided = self.judge_prefix(generation, judged, &mut aliases, behind.iter());
         if decided.is_none() {
             let peer = self.peers.get_mut(&generation)?;
-            peer.cold.as_deref_mut()?.behind.note_judged();
+            peer.cold.as_deref_mut()?.behind.note_judged(aliases);
         }
         decided
     }
@@ -13720,15 +13736,19 @@ impl Runtime<'_> {
                 peer.bridge = codec::of_a_bridge(&body);
             }
         }
+        let bounds = Bounds {
+            bridge,
+            ..self.bounds()
+        };
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
             &mut body,
-            Bounds {
-                bridge,
-                ..self.bounds()
-            },
+            bounds,
             Some(&mut self.topic_cache),
+            self.peers
+                .get_mut(&generation)
+                .map(|peer| &mut peer.aliases),
         ) {
             Ok(v) => v,
             Err(error) => {
@@ -14752,12 +14772,17 @@ impl Runtime<'_> {
                                     body,
                                     observed,
                                 }) => {
-                                    if let Some(cold) = self
-                                        .peers
-                                        .get_mut(&generation)
-                                        .and_then(|peer| peer.cold.as_deref_mut())
+                                    if let Some(peer) = self.peers.get_mut(&generation)
+                                        && let Some(cold) = peer.cold.as_deref_mut()
                                         && cold.gives_up(first)
                                     {
+                                        // The aliases that it gives are not
+                                        // read: with MQTT 5 no publication is
+                                        // taken after one that is given up.
+                                        debug_assert!(
+                                            cold.end_overdue()
+                                                || peer.version == Some(codec::Version::V311)
+                                        );
                                         cold.note_not_taken(first);
                                         continue;
                                     }

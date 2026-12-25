@@ -208,6 +208,9 @@ pub struct ParsedListener {
     /// What it asks of its clients, which speak MQTT over WebSocket
     /// (`protocol websockets`); `None` for MQTT alone.
     pub websocket: Option<WebSocket>,
+    /// `max_topic_alias` of this listener; `None`: the default, or fewer
+    /// (`topic_aliases::maxima`).
+    pub max_topic_alias: Option<u16>,
 }
 
 /// What a listener asks of the HTTP request that opens a connection of MQTT
@@ -475,6 +478,8 @@ struct ListenerAcc {
     websocket: bool,
     /// Each `websockets_origin` line, and the index of its report.
     origins: Vec<(String, usize)>,
+    /// `max_topic_alias` of this listener, of the same kind.
+    max_topic_alias: Option<u16>,
 }
 
 /// Mosquitto's two options that name a client by its certificate:
@@ -1862,6 +1867,25 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             ),
         },
+        "max_topic_alias" => match rest.parse::<u16>() {
+            Ok(n) => {
+                acc.listener().max_topic_alias = Some(n);
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    format!("Topic Alias Maximum {n} announced in the MQTT 5 CONNACK on the listener it follows (0: a client gives none); the start is refused when the topics of all of them could take more than an eighth of the memory"),
+                );
+            }
+            Err(_) => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "max_topic_alias expects 0..=65535",
+            ),
+        },
         // Mosquitto has no limit then, and this broker sizes its tables from
         // one: the value is as if it were not written.
         "global_max_clients" if rest == "-1" => {
@@ -2879,6 +2903,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             versions: acc.listeners[index].versions,
             max_connections: acc.listeners[index].max_connections,
             websocket,
+            max_topic_alias: acc.listeners[index].max_topic_alias,
         });
     }
     if let Some((_, line)) = &acc.request_bytes
@@ -4339,6 +4364,34 @@ log_dest file ./events.jsonl
             let last = report.reports.last().unwrap();
             assert_eq!(last.status, DirectiveStatus::Blocking, "{line}");
             assert!(last.reason.contains(why), "{line}: {}", last.reason);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_topic_alias_is_a_listener_setting() {
+        let dir = temp_dir("max-topic-alias");
+        let first = "listener 1883 127.0.0.1\nallow_anonymous true\n";
+        let maxima = |lines: &str| {
+            let (report, parsed) = check(&dir, "a.conf", &format!("{first}{lines}"));
+            let listeners = parsed.filter(|_| report.ok).map(|parsed| parsed.listeners);
+            listeners.map(|all| {
+                all.iter()
+                    .map(|one| one.max_topic_alias)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(maxima(""), Some(vec![None]));
+        assert_eq!(
+            maxima("max_topic_alias 0\nlistener 1884 127.0.0.1\nmax_topic_alias 65535\n"),
+            Some(vec![Some(0), Some(65_535)])
+        );
+        assert_eq!(
+            maxima("max_topic_alias 4\nlistener 1884 127.0.0.1\n"),
+            Some(vec![Some(4), None])
+        );
+        for refused in ["-1", "65536", "ten", ""] {
+            assert_eq!(maxima(&format!("max_topic_alias {refused}\n")), None);
         }
         let _ = fs::remove_dir_all(&dir);
     }

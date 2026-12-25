@@ -26,6 +26,7 @@ pub mod settings;
 mod shared_parts_loom_tests;
 pub mod signals;
 pub mod stored_memory;
+pub mod topic_aliases;
 pub mod wake;
 pub mod writer;
 

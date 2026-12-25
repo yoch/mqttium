@@ -25,6 +25,7 @@ fn config(dir: &Path, name: &str, storage_mode: StorageMode) -> Config {
             versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
             websocket: None,
+            max_topic_alias: None,
         }],
         user: None,
         events: Some(dir.join(format!("{name}.jsonl"))),

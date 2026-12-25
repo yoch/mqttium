@@ -626,8 +626,7 @@ fn one_char_topic_works(level: u8) -> bool {
 
 /// An empty Topic Filter in a SUBSCRIBE and in an UNSUBSCRIBE, and an
 /// empty Topic Name in a QoS 1 PUBLISH without properties (so without a
-/// Topic Alias, which the broker's CONNACK does not allow anyway), each
-/// sent on a connection of its own: the first packet read after each.
+/// Topic Alias), each sent on a connection of its own: the first packet read after each.
 fn empty_names_answered(level: u8) -> Vec<(&'static str, Read1)> {
     let broker = Broker::start();
     [

@@ -417,6 +417,8 @@ fn a_changed_user_or_listener_bound_is_named() {
         "user broker\nlistener 1884 127.0.0.1\nallow_anonymous true\nmax_connections 10\nlistener 1885 127.0.0.1\n",
     );
     assert_eq!(restart_required(&old, &bounded), vec!["max_connections"]);
+    let aliases = parsed(&dir, &format!("user broker\n{two}max_topic_alias 4\n"));
+    assert_eq!(restart_required(&old, &aliases), vec!["max_topic_alias"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -821,6 +821,7 @@ fn peer_with_budget(
     runtime.peers.insert(
         generation,
         Peer {
+            aliases: TopicAliases::new(crate::topic_aliases::DEFAULT),
             io: net::spawn_with_ready(
                 socket,
                 runtime.clock.clone(),
@@ -12001,7 +12002,7 @@ fn a_pubrel_judges_what_came_behind_since_the_last_one() {
         };
         let judged = |runtime: &Runtime<'_>| {
             let cold = runtime.peers[&generation].cold.as_deref().unwrap();
-            cold.behind.judged()
+            cold.behind.judged().0
         };
         for kept in 1..=3 {
             keep(runtime, 0x30, b"\0\x01t");

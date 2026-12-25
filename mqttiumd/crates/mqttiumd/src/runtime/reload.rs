@@ -1529,6 +1529,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         asks(|a, b| a.request_bytes != b.request_bytes),
         "packet_buffer_size",
     );
+    check(
+        any(&|a, b| a.max_topic_alias != b.max_topic_alias),
+        "max_topic_alias",
+    );
     check(old.io_threads != new.io_threads, "mqttiumd_io_threads");
     check(
         any(&|a, b| a.versions != b.versions),

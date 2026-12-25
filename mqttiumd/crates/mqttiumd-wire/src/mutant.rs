@@ -561,6 +561,10 @@ mutants! {
         "The answer to a WebSocket request names no subprotocol (MQTT-6.0.0-4).";
     LegacyWebsocketSubprotocolOld => "legacy-websocket-subprotocol-old",
         "The answer to a WebSocket request names the subprotocol `mqttv3.1` (MQTT 3.1.1 MQTT-6.0.0-4).";
+    TopicAliasesSurvive => "topic-aliases-survive",
+        "A connection starts with the Topic Aliases that the last client to give one had given (MQTT-3.3.2-7).";
+    TopicAliasMaximumRefused => "topic-alias-maximum-refused",
+        "A Topic Alias equal to the announced maximum is refused as if it were above it (MQTT-3.3.2-12).";
 }
 
 impl Mutant {
@@ -698,8 +702,10 @@ pub fn insert_property(mutants: &[Mutant], frame: &mut Vec<u8>, properties: usiz
 // -- The product's mutation points that need more than one line ---------
 
 use crate::codec::{EncodedSegments, Version};
+use crate::topic_aliases::TopicAliases;
 use mqttiumd_contract::packet::{OutboundFrame, SharedBytes};
 use mqttiumd_contract::properties::UserProperties;
+use std::num::NonZeroU16;
 
 /// The CONNACK the selected mutant writes instead of the product's, for
 /// [`crate::codec::encode_frame_bytes`]: Response Information, which needs
@@ -1359,6 +1365,30 @@ pub fn pubrel_header(version: Version) -> u8 {
         Version::V311 => Mutant::LegacyPubrelHeader60,
     };
     if active(mutant) { 0x60 } else { 0x62 }
+}
+
+/// The table as the last alias given left it, whoever gave it.
+static LAST_ALIASES: std::sync::Mutex<Option<TopicAliases>> = std::sync::Mutex::new(None);
+
+/// A client has just given an alias of `aliases`.
+pub fn alias_given(aliases: &TopicAliases) {
+    *LAST_ALIASES.lock().unwrap() = Some(aliases.clone());
+}
+
+/// The table of a connection that starts, empty in the product.
+pub fn aliases_at_start(empty: TopicAliases) -> TopicAliases {
+    let last = LAST_ALIASES.lock().unwrap().clone();
+    last.filter(|_| active(Mutant::TopicAliasesSurvive))
+        .unwrap_or(empty)
+}
+
+/// The highest `alias` accepted under this `maximum`.
+pub fn topic_alias_maximum(maximum: u16, alias: Option<NonZeroU16>) -> u16 {
+    if alias.is_some_and(|alias| alias.get() == maximum) && active(Mutant::TopicAliasMaximumRefused)
+    {
+        return maximum - 1;
+    }
+    maximum
 }
 
 /// The Topic Alias the selected mutant puts on every outgoing MQTT 5

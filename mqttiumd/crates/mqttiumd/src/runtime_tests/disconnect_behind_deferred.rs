@@ -1510,3 +1510,95 @@ fn an_own_close_before_the_pubrel_is_applied_refuses_the_second_publication() {
         assert_eq!(outcome.code.as_deref(), Some("receive_maximum"));
     });
 }
+
+/// An MQTT 5 PUBLISH at QoS 0 of one byte, with a Topic Alias.
+fn with_alias(topic: &[u8], alias: u8, payload: u8) -> Vec<u8> {
+    let mut packet = vec![0x30, 7 + topic.len() as u8, 0, topic.len() as u8];
+    packet.extend_from_slice(topic);
+    packet.extend_from_slice(&[3, 0x23, 0, alias, payload]);
+    packet
+}
+
+/// A Topic Alias read behind the waiting publication names what the packets
+/// before it have left it, whether that publication is taken first or a later
+/// packet decides the close: the two readings agree.
+#[test]
+fn the_topic_aliases_behind_a_waiting_publication_agree_in_both_readings() {
+    let (a, b) = (with_alias(b"a", 1, 1), with_alias(b"b", 1, 2));
+    let (used, other) = (with_alias(b"", 1, 3), with_alias(b"", 2, 4));
+    for (between, code) in [
+        ([&a[..], &used, &b, &used].concat(), "client_disconnect"),
+        ([&used[..], &a].concat(), "packet_refused"),
+        ([&a[..], &other].concat(), "packet_refused"),
+    ] {
+        let (ordinary, scan) = both_readings(&between);
+        assert_eq!(ordinary.as_deref(), Some(code), "{between:02x?}");
+        assert_eq!(scan, ordinary, "{between:02x?}");
+    }
+}
+
+/// The aliases given behind the waiting publication are those of the
+/// connection only once their packets are read again after it. Until then they
+/// are judged from the ones that the judged packets left, and change nothing.
+#[test]
+fn a_topic_alias_waits_with_its_packet() {
+    with_runtime(128, |runtime, directory| {
+        let (reading, mut reader) = peer(runtime);
+        runtime
+            .connect(reading, connect_packet(b"behind-reader"))
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut reader).0, 0x20);
+        let both = vec![0, 1, 0, 0, 1, b'a', 0, 0, 1, b'b', 0];
+        runtime.packet(reading, 0x82, both).unwrap();
+        assert_eq!(served_frame(runtime, &mut reader).0, 0x90);
+
+        let (source, mut client) = peer(runtime);
+        runtime.connect(source, persistent_5()).unwrap();
+        assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+        for id in 1..LAST {
+            runtime.packet(source, 0x34, publish_body(id)).unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x50);
+        }
+        until(runtime, |r| r.frames.is_empty());
+        runtime.peers[&source].io.pause_wire_progress(true);
+        runtime.packet(source, 0x32, publish_body(LAST)).unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x40, unmatched(LAST)));
+        client.write_all(&wire_publish(1, OVER, true)).unwrap();
+        until(runtime, |r| r.peers[&source].deferred_publish().is_some());
+
+        let one = std::num::NonZeroU16::new(1).unwrap();
+        let kept = |r: &Runtime<'_>| {
+            r.peers[&source]
+                .cold
+                .as_deref()
+                .unwrap()
+                .behind
+                .iter()
+                .count()
+        };
+        let mut count = 0;
+        for (packets, ends) in [
+            (vec![with_alias(b"a", 1, 1), with_alias(b"", 1, 2)], None),
+            (vec![with_alias(b"", 1, 3), with_alias(b"b", 1, 4)], None),
+            (vec![with_alias(b"", 1, 5), with_alias(b"", 2, 6)], Some(5)),
+        ] {
+            client.write_all(&packets.concat()).unwrap();
+            count += packets.len();
+            until(runtime, |r| kept(r) == count);
+            let decided = runtime.blocking_decision(source);
+            assert_eq!(decided.map(|(at, _)| at), ends);
+            assert!(runtime.peers[&source].aliases.topic(one).is_none());
+        }
+
+        runtime.peers[&source].io.pause_wire_progress(false);
+        until(runtime, |r| !r.peers.contains_key(&source));
+        assert_eq!(
+            close_code(directory, source).as_deref(),
+            Some("packet_refused")
+        );
+        for (topic, payload) in [(b'a', 1), (b'a', 2), (b'a', 3), (b'b', 4), (b'b', 5)] {
+            let read = frame_within(runtime, &mut reader, PATIENCE);
+            assert_eq!(read, Some((0x30, vec![0, 1, topic, 0, payload])));
+        }
+    });
+}

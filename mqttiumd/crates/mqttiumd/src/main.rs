@@ -73,6 +73,7 @@ fn command_line_listeners(
             versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
             websocket: None,
+            max_topic_alias: None,
         }]);
     };
     if listen.is_none() && pinned.is_none() {

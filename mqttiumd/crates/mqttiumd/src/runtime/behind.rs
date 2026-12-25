@@ -1,6 +1,7 @@
 //! The packets read past a publication that waits for a place.
 
 use super::{BEHIND_BYTES, BEHIND_PACKETS, net, raw_publish_id};
+use crate::topic_aliases::TopicAliases;
 use std::collections::{VecDeque, vec_deque};
 
 pub(super) type Packet = (u8, net::FrameBytes, net::FrameObservation);
@@ -21,6 +22,8 @@ pub(super) struct Behind {
     /// How many of them, from the first, were judged and end nothing
     /// (`Runtime::judge_prefix`).
     judged: usize,
+    /// The aliases as the last of these leaves them.
+    aliases: TopicAliases,
 }
 
 impl Behind {
@@ -61,7 +64,8 @@ impl Behind {
     }
 
     /// Puts the packet that `pop_front` gave in its place again: `judged` then
-    /// counts one less than it could.
+    /// counts one less than it could. That one is judged again with the aliases
+    /// that it leaves, which says the same.
     pub(super) fn put_back(&mut self, packet: Packet) {
         self.bytes += packet.1.len();
         self.ids.push_front(id_of(&packet));
@@ -91,13 +95,16 @@ impl Behind {
         self.ids.contains(&id)
     }
 
-    pub(super) fn judged(&self) -> usize {
-        self.judged
+    /// How many were judged, and the aliases that these leave.
+    pub(super) fn judged(&self) -> (usize, Option<&TopicAliases>) {
+        (self.judged, (self.judged > 0).then_some(&self.aliases))
     }
 
-    /// All of them were judged, and none ends the connection.
-    pub(super) fn note_judged(&mut self) {
+    /// All of them were judged, none ends the connection, and they leave these
+    /// `aliases`.
+    pub(super) fn note_judged(&mut self, aliases: TopicAliases) {
         self.judged = self.packets.len();
+        self.aliases = aliases;
     }
 }
 

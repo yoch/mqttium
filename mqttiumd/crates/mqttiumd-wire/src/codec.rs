@@ -1,6 +1,7 @@
 //! Bounded MQTT framing and validation for the documented product profiles.
 
 use std::borrow::Cow;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use mqttiumd_contract::ids::{InboundPacketId, OutboundPacketId};
@@ -17,6 +18,7 @@ use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, Will
 use mqttiumd_contract::window::Acknowledgement;
 
 use crate::FrameBytes;
+use crate::topic_aliases::TopicAliases;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Version {
@@ -738,6 +740,7 @@ struct Properties<'a> {
     max_packet: Option<u32>,
     receive_maximum: Option<u16>,
     alias_maximum: Option<u16>,
+    topic_alias: Option<NonZeroU16>,
     problem_information: Option<bool>,
     payload_format_indicator: Option<u8>,
     content_type: Option<&'a [u8]>,
@@ -837,12 +840,7 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
                 user_end = cursor.at;
             }
             (Context::Will, 0x18, Property::Four(n)) => result.will_delay = Some(n),
-            (Context::Publish, 0x23, _) => {
-                return Err(Error {
-                    reason: 0x94,
-                    ..protocol("TopicAliasesDisabled")
-                });
-            }
+            (Context::Publish, 0x23, Property::Two(n)) => result.topic_alias = NonZeroU16::new(n),
             (Context::Subscribe, 0x0b, _) => {
                 // Subscription Identifiers Available 0 was announced.
                 return Err(Error {
@@ -1274,6 +1272,7 @@ fn valid_publish(
     body: &[u8],
     bounds: Bounds,
     mut topic_cache: Option<&mut TopicCache>,
+    aliases: Option<&mut TopicAliases>,
 ) -> Result<ValidPublish, Error> {
     let mut input = Cursor::new(body);
     let topic_bytes = input.binary()?;
@@ -1347,13 +1346,28 @@ fn valid_publish(
         });
     }
     let props = versioned_properties(version, &mut input, Context::Publish)?;
-    // No Topic Alias reaches this point: Topic Alias Maximum 0 was announced
-    // and the properties refused any. An empty name therefore designates
-    // nothing, a Protocol Error and not an invalid name (MQTT 5 §3.3.2.1).
-    if topic_bytes.is_empty() {
-        return Err(protocol("EmptyTopicName"));
+    let maximum = aliases.as_deref().map_or(0, TopicAliases::maximum);
+    #[cfg(feature = "mutants")]
+    let maximum = crate::mutant::topic_alias_maximum(maximum, props.topic_alias);
+    if props.topic_alias.is_some_and(|alias| alias.get() > maximum) {
+        return Err(Error {
+            reason: 0x94,
+            ..protocol("TopicAliasAboveMaximum")
+        });
     }
-    publish_topic(version, topic_bytes)?;
+    // An empty name designates the topic of the alias, which was valid. With
+    // no such topic it designates nothing, a Protocol Error and not an invalid
+    // name (MQTT 5 §3.3.2.1).
+    let aliased = if topic_bytes.is_empty() {
+        let Some(alias) = props.topic_alias else {
+            return Err(protocol("EmptyTopicName"));
+        };
+        let topic = aliases.as_deref().and_then(|aliases| aliases.topic(alias));
+        Some(topic.ok_or(protocol("UnknownTopicAlias"))?.clone())
+    } else {
+        publish_topic(version, topic_bytes)?;
+        None
+    };
     let payload = input.take(body.len() - input.at)?;
     if props.unsupported {
         return Err(unsupported("PublishPropertiesOutsideProfile"));
@@ -1405,11 +1419,17 @@ fn valid_publish(
     } else {
         None
     };
-    let topic = match topic_cache {
-        Some(cache) => cache.intern(topic_bytes, bounds.max_topic)?,
-        None => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
+    let topic = match (aliased, topic_cache) {
+        (Some(topic), _) => topic,
+        (None, Some(cache)) => cache.intern(topic_bytes, bounds.max_topic)?,
+        (None, None) => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
             .map_err(|_| topic_refused("TopicTooLarge"))?,
     };
+    if !topic_bytes.is_empty()
+        && let Some((alias, aliases)) = props.topic_alias.zip(aliases)
+    {
+        aliases.give(alias, topic.clone());
+    }
     Ok(ValidPublish {
         topic,
         qos,
@@ -1492,8 +1512,9 @@ fn publish(
     body: &[u8],
     bounds: Bounds,
     topic_cache: Option<&mut TopicCache>,
+    aliases: Option<&mut TopicAliases>,
 ) -> Result<Packet, Error> {
-    let valid = valid_publish(version, first, body, bounds, topic_cache)?;
+    let valid = valid_publish(version, first, body, bounds, topic_cache, aliases)?;
     #[cfg(feature = "mutants")]
     if valid.reused_identifier_dropped(version) {
         return Ok(Packet::Core(InboundPacket::Pingreq));
@@ -1722,11 +1743,12 @@ const CONNACK_PROPERTIES: usize = 20;
 
 /// The properties of an MQTT 5 success CONNACK, preceded by their length:
 /// Receive Maximum, Maximum Packet Size, Retain Available, Topic Alias
-/// Maximum 0, Wildcard Subscription Available, no Subscription Identifiers,
-/// no Shared Subscriptions.
+/// Maximum, Wildcard Subscription Available, no Subscription Identifiers, no
+/// Shared Subscriptions.
 fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
     let _ = info;
     let [high, low] = crate::DEFAULT_RECEIVE_MAXIMUM.to_be_bytes();
+    let [alias_high, alias_low] = crate::topic_aliases::DEFAULT.to_be_bytes();
     [
         19,
         0x21,
@@ -1740,8 +1762,8 @@ fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
         0x25,
         1,
         0x22,
-        0,
-        0,
+        alias_high,
+        alias_low,
         0x28,
         1,
         0x29,
@@ -1807,34 +1829,39 @@ const ANNOUNCED: [u8; 4] = ANNOUNCED_PACKET_BYTES.to_be_bytes();
 /// An MQTT 5 success CONNACK as `encode_frame_bytes` or `encode_connack`
 /// writes it (the fixed properties first, then any Session Expiry
 /// Interval, Server Keep Alive or Assigned Client Identifier, with lengths
-/// of any size), announcing `receive_maximum` (`max_inflight_messages`) and
-/// `max_packet` (`max_packet_size`) instead of the broker's defaults; `None`
-/// for any other frame.
+/// of any size), announcing `receive_maximum` (`max_inflight_messages`),
+/// `max_packet` (`max_packet_size`) and `max_topic_alias` instead of the
+/// broker's defaults; `None` for any other frame.
 #[must_use]
 pub fn announcing(
     bytes: &[u8],
     receive_maximum: u16,
     max_packet: u32,
+    max_topic_alias: u16,
 ) -> Option<crate::FrameBytes> {
     // The fixed header and its Remaining Length, the flags, the reason
-    // (success), the properties' length, Receive Maximum (3 bytes), then
-    // Maximum Packet Size: identifier and four bytes.
+    // (success), the properties' length, Receive Maximum (3 bytes), Maximum
+    // Packet Size (5), Retain Available (2), then Topic Alias Maximum:
+    // identifier and two bytes.
     if bytes.first() != Some(&0x20) {
         return None;
     }
     let flags = 1 + leading_varint_bytes(bytes.get(1..)?)?;
     let properties = flags + 2 + leading_varint_bytes(bytes.get(flags + 2..)?)?;
     let at = properties + 3;
+    let alias = at + 7;
     if bytes.get(flags + 1) != Some(&0)
         || bytes.get(properties) != Some(&0x21)
         || bytes.get(at) != Some(&0x27)
-        || bytes.len() < at + 5
+        || bytes.get(alias) != Some(&0x22)
+        || bytes.len() < alias + 3
     {
         return None;
     }
     let mut copy = crate::FrameBytes::from_slice(bytes);
     copy.as_mut_slice()[properties + 1..at].copy_from_slice(&receive_maximum.to_be_bytes());
     copy.as_mut_slice()[at + 1..at + 5].copy_from_slice(&max_packet.to_be_bytes());
+    copy.as_mut_slice()[alias + 1..alias + 3].copy_from_slice(&max_topic_alias.to_be_bytes());
     Some(copy)
 }
 
@@ -2185,22 +2212,23 @@ fn qos2_ack(version: Version, kind: Qos2Ack, body: &[u8]) -> Result<Packet, Erro
 /// Decode a complete packet body the decoder may keep. A PUBLISH payload
 /// shares the frame's allocation where `ValidPublish::shares_frame` allows
 /// it, and the frame is taken only on success: after an error `body` is
-/// unchanged. Any other packet is decoded as `decode_for_with_cache` does.
+/// unchanged. Any other packet is decoded as `decode_for_with` does.
 pub fn decode_frame(
     version: Version,
     first: u8,
     body: &mut FrameBytes,
     bounds: Bounds,
     topic_cache: Option<&mut TopicCache>,
+    aliases: Option<&mut TopicAliases>,
 ) -> Result<Packet, Error> {
     let FrameBytes::Heap(frame) = body else {
-        return decode_for_with_cache(version, first, body, bounds, topic_cache);
+        return decode_for_with(version, first, body, bounds, topic_cache, aliases);
     };
     if first >> 4 != 3 {
-        return decode_for_with_cache(version, first, frame, bounds, topic_cache);
+        return decode_for_with(version, first, frame, bounds, topic_cache, aliases);
     }
     frame_admitted(first, frame.len(), bounds)?;
-    let valid = valid_publish(version, first, frame, bounds, topic_cache)?;
+    let valid = valid_publish(version, first, frame, bounds, topic_cache, aliases)?;
     #[cfg(feature = "mutants")]
     if valid.reused_identifier_dropped(version) {
         return Ok(Packet::Core(InboundPacket::Pingreq));
@@ -2251,12 +2279,18 @@ fn frame_admitted(first: u8, len: usize, bounds: Bounds) -> Result<(), Error> {
 
 /// Whether a complete packet decodes, without taking or copying the
 /// payload of a PUBLISH.
-pub fn well_formed(version: Version, first: u8, body: &[u8], bounds: Bounds) -> bool {
+pub fn well_formed(
+    version: Version,
+    first: u8,
+    body: &[u8],
+    bounds: Bounds,
+    aliases: &mut TopicAliases,
+) -> bool {
     if first >> 4 != 3 {
         return decode_for(version, first, body, bounds).is_ok();
     }
     frame_admitted(first, body.len(), bounds).is_ok()
-        && valid_publish(version, first, body, bounds, None)
+        && valid_publish(version, first, body, bounds, None, Some(aliases))
             .is_ok_and(|valid| body.len() - valid.payload_start <= bounds.max_payload)
 }
 
@@ -2272,20 +2306,23 @@ pub fn decode_for(
     body: &[u8],
     bounds: Bounds,
 ) -> Result<Packet, Error> {
-    decode_for_with_cache(version, first, body, bounds, None)
+    decode_for_with(version, first, body, bounds, None, None)
 }
 
-pub fn decode_for_with_cache(
+/// `decode_for` with the topics seen of late, and those that the client of the
+/// connection has given an alias: without the last, it may give none.
+pub fn decode_for_with(
     version: Version,
     first: u8,
     body: &[u8],
     bounds: Bounds,
     topic_cache: Option<&mut TopicCache>,
+    aliases: Option<&mut TopicAliases>,
 ) -> Result<Packet, Error> {
     frame_admitted(first, body.len(), bounds)?;
     match first >> 4 {
         1 => client_connect(body, bounds),
-        3 => publish(version, first, body, bounds, topic_cache),
+        3 => publish(version, first, body, bounds, topic_cache, aliases),
         4 => puback(version, body),
         5 => qos2_ack(version, Qos2Ack::Pubrec, body),
         6 => pubrel(version, body),
@@ -4089,7 +4126,7 @@ mod tests {
             decode_for(Version::V311, 0x30, b"\0\0payload", BOUNDS),
             ErrorKind::Protocol,
         );
-        // Topic Alias Maximum 0 was announced: the alias is refused first.
+        // Without `TopicAliases` none is allowed: it is refused first.
         let alias = decode(0x30, b"\0\0\x03\x23\0\x01payload", BOUNDS).unwrap_err();
         assert_eq!(alias.reason_code(), 0x94);
         let wildcard = decode(0x30, b"\0\x03a/+\0payload", BOUNDS).unwrap_err();
@@ -4875,7 +4912,7 @@ mod tests {
                 1,
                 0x22,
                 0,
-                0,
+                10,
                 0x28,
                 1,
                 0x29,
@@ -5009,7 +5046,7 @@ mod tests {
         let mut body = b"\0\x01t\0\x01\0".to_vec();
         body.extend_from_slice(&[7; 64]);
         let mut frame = FrameBytes::from(body.clone());
-        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).expect("valid");
+        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None, None).expect("valid");
         assert_eq!(kept, decode(0x32, &body, BOUNDS).expect("valid"));
         assert!(frame.is_empty(), "the frame became the payload");
 
@@ -5019,7 +5056,7 @@ mod tests {
         body.extend_from_slice(&[b'a'; 80]);
         body.extend_from_slice(b"\0\x01\0p");
         let mut frame = FrameBytes::from(body.clone());
-        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).expect("valid");
+        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None, None).expect("valid");
         assert_eq!(kept, decode(0x32, &body, BOUNDS).expect("valid"));
         assert_eq!(frame.as_slice(), body.as_slice());
 
@@ -5027,9 +5064,54 @@ mod tests {
         let mut body = b"\0\x01#\0\x01\0".to_vec();
         body.extend_from_slice(&[7; 64]);
         let mut frame = FrameBytes::from(body.clone());
-        assert!(decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).is_err());
+        assert!(decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None, None).is_err());
         assert_eq!(frame.as_slice(), body.as_slice());
     }
+    /// A Topic Alias is given by a valid PUBLISH only, and read by all the
+    /// decoders alike; the frame that is kept has its topic elsewhere.
+    #[test]
+    fn a_topic_alias_names_the_last_topic_it_was_given_with() {
+        let mut aliases = TopicAliases::new(2);
+        for (body, expected) in [
+            (&b"\0\0\x03\x23\0\x01"[..], Err(0x82)),
+            (b"\0\x01a\x03\x23\0\x01", Ok(&b"a"[..])),
+            (b"\0\0\x03\x23\0\x01", Ok(b"a")),
+            (b"\0\0\x03\x23\0\x02", Err(0x82)),
+            (b"\0\x01b\x03\x23\0\x02", Ok(b"b")),
+            // Refused: the alias keeps its topic.
+            (b"\0\x01#\x03\x23\0\x01", Err(0x90)),
+            (b"\0\x01c\x06\x23\0\x01\x23\0\x01", Err(0x82)),
+            (b"\0\x01c\x03\x23\0\x03", Err(0x94)),
+            (b"\0\0\x03\x23\0\x03", Err(0x94)),
+            (b"\0\x01c\x03\x23\0\0", Err(0x94)),
+            (b"\0\0\x03\x23\0\x01", Ok(b"a")),
+            // Given again; a topic without an alias changes none.
+            (b"\0\x01c\x03\x23\0\x01", Ok(b"c")),
+            (b"\0\x01d\0", Ok(b"d")),
+            (b"\0\0\x03\x23\0\x01", Ok(b"c")),
+            (b"\0\0\x03\x23\0\x02", Ok(b"b")),
+        ] {
+            let body = [body, &[7; 64]].concat();
+            let mut frame = FrameBytes::from(body.clone());
+            let (mut copy, mut other) = (aliases.clone(), aliases.clone());
+            let version = Version::V5;
+            let kept = decode_frame(version, 0x30, &mut frame, BOUNDS, None, Some(&mut aliases));
+            let read = decode_for_with(version, 0x30, &body, BOUNDS, None, Some(&mut copy));
+            let judged = well_formed(version, 0x30, &body, BOUNDS, &mut other);
+            assert_eq!((&read, judged), (&kept, kept.is_ok()), "{body:02x?}");
+            let topic = match &kept {
+                Ok(Packet::Core(InboundPacket::Publish { topic, .. })) => Ok(topic.as_slice()),
+                Ok(other) => panic!("{other:?}"),
+                Err(error) => Err(error.reason_code()),
+            };
+            assert_eq!(topic, expected, "{body:02x?}");
+            for alias in [1, 2].map(|alias| NonZeroU16::new(alias).unwrap()) {
+                let topics = [&aliases, &copy, &other].map(|table| table.topic(alias).cloned());
+                assert!(topics.iter().all(|topic| *topic == topics[0]), "{topics:?}");
+            }
+        }
+    }
+
     /// A PUBLISH body of `prefix` bytes before a payload of `payload`
     /// bytes: a topic of `prefix - 5` bytes, Packet Identifier 1, no
     /// property (MQTT 5).
@@ -5048,7 +5130,7 @@ mod tests {
     fn shared(prefix: usize, payload: usize) -> bool {
         let body = publish_body(prefix, payload);
         let mut frame = FrameBytes::from(body.clone());
-        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).expect("valid");
+        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None, None).expect("valid");
         assert_eq!(kept, decode(0x32, &body, BOUNDS).expect("valid"));
         frame.is_empty()
     }

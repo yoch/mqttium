@@ -31,6 +31,7 @@ fn config(dir: &Path, name: &str, pid_file: PathBuf) -> Config {
             versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
             websocket: None,
+            max_topic_alias: None,
         }],
         user: None,
         events: Some(dir.join(format!("{name}.jsonl"))),

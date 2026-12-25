@@ -33,6 +33,7 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
             versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
             websocket: None,
+            max_topic_alias: None,
         }],
         user: None,
         events: Some(dir.join(format!("{name}.jsonl"))),

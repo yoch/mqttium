@@ -456,6 +456,8 @@ fn prepare_listeners(
                 scope: listener.security.clone(),
                 versions: listener.versions,
                 max_connections: listener.max_connections,
+                // As many as the memory has room for, once it is known.
+                max_topic_alias: 0,
                 // As many as the settings say once the run has them.
                 open: 0,
                 places: crate::net::Places::new(security::MAX_UNAUTHENTICATED),
@@ -739,7 +741,7 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
     }
-    let (endpoints, security, out_of_date) = match prepare_listeners(
+    let (mut endpoints, security, out_of_date) = match prepare_listeners(
         &config.listeners,
         config.reload.as_ref().map(|source| &source.loaded),
         &config.auth,
@@ -776,6 +778,11 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
         limits = Limits::new(served.connections).with_settings(limits.settings);
     }
     limits.connections_bound = served.bound;
+    let maxima = topic_alias_maxima(&config.listeners, &limits, memory)
+        .map_err(|failure| refused(&events, failure))?;
+    for (endpoint, maximum) in endpoints.iter_mut().zip(&maxima) {
+        endpoint.runtime.max_topic_alias = *maximum;
+    }
     events
         .emit(
             "starting",
@@ -821,10 +828,15 @@ pub fn run(mut config: Config) -> Result<(), Failure> {
         )
         .map_err(event_failure)?;
     let mut line = format!(
-        "{}, connections {} ({}), {}",
+        "{}, connections {} ({}), max_topic_alias {}, {}",
         config.settings.capacities.line(),
         served.connections,
         served.bound,
+        maxima
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
         clean.line()
     );
     if let Some(short) = stored.short_of(limits.capacities()) {
@@ -1405,6 +1417,31 @@ fn stop_acceptors(acceptors: Vec<Acceptor>, events: &Events, stop: &mut StopWait
         }
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// `topic_aliases::maxima` for the `listeners` of a run of these `limits`.
+fn topic_alias_maxima(
+    listeners: &[crate::config::ParsedListener],
+    limits: &Limits,
+    memory: Option<u64>,
+) -> Result<Vec<u16>, Failure> {
+    let written: Vec<_> = listeners
+        .iter()
+        .map(|listener| crate::topic_aliases::Written {
+            max_connections: listener.max_connections,
+            max_topic_alias: listener.max_topic_alias,
+        })
+        .collect();
+    let longest = limits.settings.max_topic_bytes;
+    let maxima = crate::topic_aliases::maxima(&written, limits.connections, longest, memory);
+    maxima.map_err(|(held, allowed)| Failure {
+        names: vec![
+            ("held", held.to_string()),
+            ("allowed", allowed.to_string()),
+            ("setting", "max_topic_alias".to_owned()),
+        ],
+        ..Failure::plain("topic_aliases_over_memory")
+    })
 }
 
 /// A start-up refused before the run: its refusal is journalled.
@@ -2777,6 +2814,9 @@ pub(super) fn run_inner_with(
             },
         });
         if let Some(details) = readiness["details"].as_object_mut() {
+            let listeners = runtime.listeners.iter();
+            let aliases: Vec<_> = listeners.map(|l| l.max_topic_alias).collect();
+            details.insert("topic_alias_maximum".into(), json!(aliases));
             // Keep the ready event compatible with existing journal readers.
             details.insert("delivery_shards".into(), json!(0));
             details.insert("storage_mode".into(), json!(storage_mode.mode_name()));

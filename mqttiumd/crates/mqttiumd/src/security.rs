@@ -496,6 +496,8 @@ pub struct ListenerRuntime {
     /// is refused at once, as Mosquitto refuses it. `None`: only the
     /// broker's bound.
     pub max_connections: Option<usize>,
+    /// The Topic Alias Maximum of its connections (`topic_aliases::maxima`).
+    pub(crate) max_topic_alias: u16,
     /// Its open connections.
     pub(crate) open: usize,
     /// Its places for TLS handshakes.
@@ -527,6 +529,7 @@ impl ListenerRuntime {
             },
             versions: crate::codec::Versions::default(),
             max_connections: None,
+            max_topic_alias: crate::topic_aliases::DEFAULT,
             open: 0,
             places: crate::net::Places::new(MAX_UNAUTHENTICATED),
             arriving: 0,
