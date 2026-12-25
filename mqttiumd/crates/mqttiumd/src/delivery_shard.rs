@@ -12,7 +12,7 @@ pub(crate) mod lease_trace;
 mod notices;
 
 use notices::Notices;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -386,22 +386,22 @@ pub(crate) enum ShardTest {
         reached: mpsc::SyncSender<()>,
         release: mpsc::Receiver<()>,
     },
-    /// Park one volatile QoS 0 message in `pending_qos0` with `NeedCapacity`
+    /// Park one volatile QoS 0 message before the core with `NeedCapacity`
     /// held active so shutdown must decide its outcome cleanly.
     ParkQos0BehindNeedCapacity {
         origin: Qos0Origin,
         target: SessionId,
     },
-    /// Park one committed inline claim in `pending_inline` with
+    /// Park one committed inline claim before the core with
     /// `NeedCapacity` held active so shutdown must decide its outcome.
     ParkInlineBehindNeedCapacity { claim: DelegatedClaim },
     /// Hold every committed inline claim the shard receives from now on
-    /// in `pending_inline`, behind `NeedCapacity`.
+    /// before the core, behind `NeedCapacity`.
     HoldInlineBehindNeedCapacity,
     /// Stop holding the committed inline claims: those held are applied
     /// from the next pass.
     ReleaseHeldInline,
-    /// Send the packet identifiers of the claims in `pending_inline`.
+    /// Send the packet identifiers of the claims that wait for the core.
     PendingInline(mpsc::SyncSender<Vec<u16>>),
     /// Offer a request (`Request::Stop`, which commits nothing) to the
     /// writer on this shard's request lane, and send whether the lane took
@@ -882,11 +882,11 @@ impl SteppedShard {
             .and_then(|worker| worker.timers.earliest())
     }
 
-    /// The committed inline claims the shard holds in `pending_inline`.
+    /// The committed inline claims that wait for the core of the shard.
     pub(crate) fn pending_inline_for_test(&self) -> usize {
         self.worker
             .as_ref()
-            .map_or(0, |worker| worker.pending_inline.len())
+            .map_or(0, |worker| worker.waiting.claims().count())
     }
 }
 
@@ -2131,6 +2131,69 @@ struct PendingInlineItem {
     properties: Option<Arc<PublishProperties>>,
 }
 
+/// What the coordinator has for the core of a shard, and it has not taken yet.
+enum Waits {
+    Claim(PendingInlineItem),
+    Message(DelegatedQos0Batch),
+}
+
+/// The line of what waits for the core, in the order it came: a client gets what
+/// is published at QoS 1 and at QoS 0 in one order.
+#[derive(Default)]
+struct WaitingLine {
+    line: VecDeque<Waits>,
+    /// The messages at QoS 0 in it, and what they count.
+    messages: usize,
+    bytes: u64,
+}
+
+impl WaitingLine {
+    fn is_empty(&self) -> bool {
+        self.line.is_empty()
+    }
+
+    fn claims(&self) -> impl Iterator<Item = &DelegatedClaim> {
+        self.line.iter().filter_map(|waits| match waits {
+            Waits::Claim(item) => Some(&item.claim),
+            Waits::Message(_) => None,
+        })
+    }
+
+    fn has_claim_of(&self, session: SessionId) -> bool {
+        self.claims().any(|claim| claim.target == session)
+    }
+
+    fn insert(&mut self, at: usize, waits: Waits) {
+        if let Waits::Message(batch) = &waits {
+            self.messages += 1;
+            self.bytes += batch.message.bytes(batch.targets.len());
+        }
+        self.line.insert(at, waits);
+    }
+
+    fn push(&mut self, waits: Waits) {
+        self.insert(self.line.len(), waits);
+    }
+
+    fn remove(&mut self, at: usize) -> Option<Waits> {
+        let waits = self.line.remove(at)?;
+        if let Waits::Message(batch) = &waits {
+            self.messages -= 1;
+            self.bytes -= batch.message.bytes(batch.targets.len());
+        }
+        Some(waits)
+    }
+
+    fn remove_oldest_message(&mut self) -> Option<DelegatedQos0Batch> {
+        let mut line = self.line.iter();
+        let at = line.position(|waits| matches!(waits, Waits::Message(_)))?;
+        match self.remove(at) {
+            Some(Waits::Message(batch)) => Some(batch),
+            _ => None,
+        }
+    }
+}
+
 struct DeliveryShardWorker {
     owner: Owner,
     store: ShardStoreHandle,
@@ -2191,13 +2254,9 @@ struct DeliveryShardWorker {
     terminal_by_conn: SegmentedMap<ConnectionKey, usize>,
     queued_work_sessions: SegmentedSet<SessionId>,
     /// Sessions not read from the store while a committed inline claim of
-    /// theirs waits in `pending_inline` (`fence_after_message`).
+    /// theirs waits for the core (`fence_after_message`).
     inline_fenced: SegmentedSet<SessionId>,
-    pending_inline: VecDeque<PendingInlineItem>,
-    /// The delegated QoS 0 messages the core has not taken yet, and what
-    /// they count.
-    pending_qos0: VecDeque<DelegatedQos0Batch>,
-    pending_qos0_bytes: u64,
+    waiting: WaitingLine,
     io_scratch: VecDeque<ShardIoEvent>,
     /// The owner's completions of a pass, moved to the sessions' leases.
     completions: Vec<(SessionId, u32)>,
@@ -2279,9 +2338,7 @@ impl DeliveryShardWorker {
             terminal_by_conn: SegmentedMap::with_limit(sessions),
             queued_work_sessions: SegmentedSet::with_limit(sessions),
             inline_fenced: SegmentedSet::with_limit(sessions),
-            pending_inline: VecDeque::new(),
-            pending_qos0: VecDeque::new(),
-            pending_qos0_bytes: 0,
+            waiting: WaitingLine::default(),
             io_scratch: VecDeque::new(),
             completions: Vec::new(),
             message_last_time: None,
@@ -2395,8 +2452,7 @@ impl DeliveryShardWorker {
             self.drain_inputs()?;
             self.drain_coord_messages()?;
             self.take_access();
-            self.drain_pending_inline()?;
-            self.drain_pending_qos0()?;
+            self.drain_waiting()?;
             self.due_deadlines(now)?;
             self.drain_inputs()?;
             self.dispatch()?;
@@ -2417,8 +2473,7 @@ impl DeliveryShardWorker {
                 + self.work_reads.len()
                 + self.control_inputs.len()
                 + self.retained_output.owed()
-                + self.pending_inline.len()
-                + self.pending_qos0.len();
+                + self.waiting.line.len();
             if left < self.fewest_at_stop {
                 self.fewest_at_stop = left;
                 self.notices.ending.completed();
@@ -2428,8 +2483,7 @@ impl DeliveryShardWorker {
                 && self.control_inputs.is_empty()
                 && self.owner.outbox_is_empty()
                 && self.retained_output.is_empty()
-                && self.pending_inline.is_empty()
-                && self.pending_qos0.is_empty()
+                && self.waiting.is_empty()
             {
                 crate::model_trace::emit(|| Some(self.trace_exit("drained")));
                 return Ok(ShardPass::Exit);
@@ -2438,7 +2492,7 @@ impl DeliveryShardWorker {
             // with its entry: one pass sheds at most its drain budget.
             if self.cancel.load(Ordering::Relaxed)
                 && self.inflight.is_empty()
-                && self.pending_qos0.is_empty()
+                && self.waiting.messages == 0
             {
                 crate::model_trace::emit(|| Some(self.trace_exit("cancelled")));
                 return Ok(ShardPass::Exit);
@@ -2448,8 +2502,7 @@ impl DeliveryShardWorker {
         if self.progress == before {
             let wait = if !self.owner.outbox_is_empty()
                 || !self.retained_output.is_empty()
-                || !self.pending_inline.is_empty()
-                || !self.pending_qos0.is_empty()
+                || !self.waiting.is_empty()
                 || self.stopping
             {
                 BACKPRESSURE_TICK
@@ -2677,14 +2730,10 @@ impl DeliveryShardWorker {
     /// claims are pending: one may commit, and a read would deliver its
     /// row before the claim arrives, then again. A message with a sequence
     /// comes after every claim committed for the session; those still
-    /// waiting in `pending_inline` are applied before the session is read.
+    /// waiting for the core are applied before the session is read.
     fn fence_after_message(&mut self, session: SessionId, dirty_seq: u64) {
         let pending = dirty_seq == 0;
-        let waiting = !pending
-            && self
-                .pending_inline
-                .iter()
-                .any(|item| item.claim.target == session);
+        let waiting = !pending && self.waiting.has_claim_of(session);
         if waiting {
             self.inline_fenced.insert(session);
         } else if !self.inline_fenced.is_empty() {
@@ -2699,12 +2748,7 @@ impl DeliveryShardWorker {
             .inline_fenced
             .iter()
             .copied()
-            .filter(|&session| {
-                !self
-                    .pending_inline
-                    .iter()
-                    .any(|item| item.claim.target == session)
-            })
+            .filter(|&session| !self.waiting.has_claim_of(session))
             .collect();
         for session in drained {
             self.inline_fenced.remove(&session);
@@ -2737,11 +2781,7 @@ impl DeliveryShardWorker {
         }
         // A committed inline claim not yet applied is no row of the core:
         // published now, the lease would not count its identifier.
-        if self
-            .pending_inline
-            .iter()
-            .any(|item| item.claim.target == session)
-        {
+        if self.waiting.has_claim_of(session) {
             return;
         }
         let generation = sess.generation;
@@ -3348,8 +3388,8 @@ impl DeliveryShardWorker {
             "control_inputs": self.control_inputs.len(),
             "outbox_empty": self.owner.outbox_is_empty(),
             "retained_output_empty": self.retained_output.is_empty(),
-            "pending_inline": self.pending_inline.len(),
-            "pending_qos0": self.pending_qos0.len(),
+            "pending_inline": self.waiting.claims().count(),
+            "pending_qos0": self.waiting.messages,
         });
         record.send(crate::model_trace::Cause::Named(format!("exit{owner}")))
     }
@@ -3538,29 +3578,16 @@ impl DeliveryShardWorker {
                 properties,
                 claims,
             } => {
-                // These and the messages at QoS 0 leave in the order they came,
-                // also when one pass takes both.
-                if !self.pending_qos0.is_empty() {
-                    self.take_access();
-                    self.drain_pending_qos0()?;
-                    self.drain_inputs()?;
-                }
                 for claim in claims {
-                    self.pending_inline.push_back(PendingInlineItem {
+                    self.waiting.push(Waits::Claim(PendingInlineItem {
                         claim,
                         topic: topic.clone(),
                         payload: payload.clone(),
                         properties: properties.clone(),
-                    });
+                    }));
                 }
             }
-            CoordToShard::Qos0Deliver(batch) => {
-                if !self.pending_inline.is_empty() {
-                    self.take_access();
-                    self.drain_pending_inline()?;
-                }
-                self.wait_qos0(batch)?;
-            }
+            CoordToShard::Qos0Deliver(batch) => self.wait_qos0(batch)?,
             CoordToShard::MessagesExpired { deliveries } => {
                 if !deliveries.is_empty()
                     && let Some(bv) = BoundedVec::from_slice(&deliveries, deliveries.len())
@@ -3596,12 +3623,12 @@ impl DeliveryShardWorker {
                 }
                 ShardTest::ParkInlineBehindNeedCapacity { claim } => {
                     self.force_inline_need_capacity = true;
-                    self.pending_inline.push_back(PendingInlineItem {
+                    self.waiting.push(Waits::Claim(PendingInlineItem {
                         claim,
                         topic: SharedBytes::copy_from(b"inline/parked", 64).unwrap(),
                         payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
                         properties: None,
-                    });
+                    }));
                 }
                 ShardTest::HoldInlineBehindNeedCapacity => {
                     self.force_inline_need_capacity = true;
@@ -3615,9 +3642,9 @@ impl DeliveryShardWorker {
                 }
                 ShardTest::PendingInline(reply) => {
                     let _ = reply.send(
-                        self.pending_inline
-                            .iter()
-                            .map(|item| item.claim.packet_id.get())
+                        self.waiting
+                            .claims()
+                            .map(|claim| claim.packet_id.get())
                             .collect(),
                     );
                 }
@@ -3700,103 +3727,149 @@ impl DeliveryShardWorker {
         }
     }
 
-    fn drain_pending_inline(&mut self) -> Result<(), Failure> {
+    /// Gives the core what waits for it, in the order it came. A claim that it
+    /// has no room for keeps back the later ones, and the messages at QoS 0 for
+    /// the clients of these: the room may come from another client only.
+    fn drain_waiting(&mut self) -> Result<(), Failure> {
         let mut budget = 1024usize;
+        let mut at = 0;
+        let mut kept_back = BTreeSet::new();
         while budget > 0
-            && let Some(item) = self.pending_inline.pop_front()
+            && let Some(next) = self.waiting.line.get(at)
         {
-            budget -= 1;
-            #[cfg(feature = "model-trace")]
-            let rows_before = self.lease_rows(&item.claim);
-            let mut close_notices = Vec::new();
-            let mut sink = ShardSink {
-                store: &mut self.store,
-                sessions: &mut self.sessions,
-                outgoing_bindings: &mut self.outgoing_bindings,
-                frames: &mut self.frames,
-                inflight: &mut self.inflight,
-                work_reads: &mut self.work_reads,
-                planned_reads: &mut self.planned_reads,
-                timers: &mut self.timers,
-                inputs: &mut self.inputs,
-                terminal_inputs: &mut self.terminal_inputs,
-                terminal_by_conn: &mut self.terminal_by_conn,
-                events: &self.events,
-                limits: &self.limits,
-                close_notices: &mut close_notices,
-                error: None,
-            };
-            #[cfg(feature = "model-trace")]
-            lease_trace::apply_begin(&item.claim);
-            #[cfg(test)]
-            let outcome = if self.force_inline_need_capacity {
-                ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
-                    resource: mqttiumd_contract::capacity::Resource::EffectSlots,
-                    amount: 1,
-                    wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
-                })
-            } else {
-                self.owner.step_shard_inline_committed(
-                    &item.claim,
-                    item.topic.clone(),
-                    item.payload.clone(),
-                    item.properties.clone(),
-                    Some(&mut self.retained_output.sink(&mut sink)),
-                )
-            };
-            #[cfg(not(test))]
-            let outcome = self.owner.step_shard_inline_committed(
-                &item.claim,
-                item.topic.clone(),
-                item.payload.clone(),
-                item.properties.clone(),
-                Some(&mut self.retained_output.sink(&mut sink)),
-            );
-            let sink_err = sink.error.take();
-            #[cfg(feature = "model-trace")]
-            lease_trace::apply_end(
-                matches!(outcome, ShardStepOutcome::Applied { .. }),
-                rows_before,
-                self.lease_rows(&item.claim),
-            );
-            for notice in close_notices {
-                self.notify_coord(notice);
-            }
-            if let Some(err) = sink_err {
-                return Err(err);
-            }
-            match outcome {
-                ShardStepOutcome::Applied { .. } => {
-                    self.progress = self.progress.wrapping_add(1);
-                    if self.owner.last_step_may_unblock_work()
-                        && self.owner.has_ready_work(item.claim.target)
-                    {
-                        self.queue_work_front(item.claim.target);
+            match next {
+                Waits::Claim(item) => {
+                    let target = item.claim.target;
+                    if kept_back.is_empty() {
+                        // It goes to its connection in its step, a message at
+                        // QoS 0 in a later one: those before it go first.
+                        if !self.owner.live_qos0_is_served() {
+                            self.drain_inputs()?;
+                            if !self.owner.live_qos0_is_served() && !self.stopping {
+                                break;
+                            }
+                        }
+                        if self.apply_claim(at)? {
+                            budget -= 1;
+                            continue;
+                        }
                     }
-                    // The claim is a row now: the lease it held back may be
-                    // published, with its identifier.
-                    self.try_publish_lease(item.claim.target);
+                    kept_back.insert(target);
+                    at += 1;
                 }
-                ShardStepOutcome::NeedCapacity(_) => {
-                    if self.stopping {
-                        // Each queued claim is an outbound row committed
-                        // with its publication: a stopping shard drops its
-                        // copies, and the delivery is sent from the store on
-                        // the next connection (ADR 0066).
-                        self.pending_inline.clear();
+                Waits::Message(batch) => {
+                    let targets = || batch.targets.iter().map(|to| to.target);
+                    if !kept_back.is_empty() && targets().any(|to| kept_back.contains(&to)) {
+                        kept_back.extend(targets());
+                        at += 1;
+                        continue;
+                    }
+                    budget = budget.saturating_sub(batch.targets.len());
+                    if !self.apply_message(at)? {
                         break;
                     }
-                    self.pending_inline.push_front(item);
-                    break;
                 }
-                ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
-                ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
             }
         }
         if !self.inline_fenced.is_empty() {
             self.open_drained_fences();
         }
         Ok(())
+    }
+
+    /// Gives the core the claim at `at` of the line. `false`: it has no room, and
+    /// the claim stays.
+    fn apply_claim(&mut self, at: usize) -> Result<bool, Failure> {
+        let Some(Waits::Claim(item)) = self.waiting.remove(at) else {
+            return Err(Failure::plain("shard_core_fault"));
+        };
+        #[cfg(feature = "model-trace")]
+        let rows_before = self.lease_rows(&item.claim);
+        let mut close_notices = Vec::new();
+        let mut sink = ShardSink {
+            store: &mut self.store,
+            sessions: &mut self.sessions,
+            outgoing_bindings: &mut self.outgoing_bindings,
+            frames: &mut self.frames,
+            inflight: &mut self.inflight,
+            work_reads: &mut self.work_reads,
+            planned_reads: &mut self.planned_reads,
+            timers: &mut self.timers,
+            inputs: &mut self.inputs,
+            terminal_inputs: &mut self.terminal_inputs,
+            terminal_by_conn: &mut self.terminal_by_conn,
+            events: &self.events,
+            limits: &self.limits,
+            close_notices: &mut close_notices,
+            error: None,
+        };
+        #[cfg(feature = "model-trace")]
+        lease_trace::apply_begin(&item.claim);
+        #[cfg(test)]
+        let outcome = if self.force_inline_need_capacity {
+            ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
+                resource: mqttiumd_contract::capacity::Resource::EffectSlots,
+                amount: 1,
+                wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
+            })
+        } else {
+            self.owner.step_shard_inline_committed(
+                &item.claim,
+                item.topic.clone(),
+                item.payload.clone(),
+                item.properties.clone(),
+                Some(&mut self.retained_output.sink(&mut sink)),
+            )
+        };
+        #[cfg(not(test))]
+        let outcome = self.owner.step_shard_inline_committed(
+            &item.claim,
+            item.topic.clone(),
+            item.payload.clone(),
+            item.properties.clone(),
+            Some(&mut self.retained_output.sink(&mut sink)),
+        );
+        let sink_err = sink.error.take();
+        #[cfg(feature = "model-trace")]
+        lease_trace::apply_end(
+            matches!(outcome, ShardStepOutcome::Applied { .. }),
+            rows_before,
+            self.lease_rows(&item.claim),
+        );
+        for notice in close_notices {
+            self.notify_coord(notice);
+        }
+        if let Some(err) = sink_err {
+            return Err(err);
+        }
+        match outcome {
+            ShardStepOutcome::Applied { .. } => {
+                self.progress = self.progress.wrapping_add(1);
+                if self.owner.last_step_may_unblock_work()
+                    && self.owner.has_ready_work(item.claim.target)
+                {
+                    self.queue_work_front(item.claim.target);
+                }
+                // The claim is a row now: the lease it held back may be
+                // published, with its identifier.
+                self.try_publish_lease(item.claim.target);
+            }
+            ShardStepOutcome::NeedCapacity(_) => {
+                if self.stopping {
+                    // Each queued claim is an outbound row committed
+                    // with its publication: a stopping shard drops its
+                    // copies, and the delivery is sent from the store on
+                    // the next connection (ADR 0066).
+                    self.progress = self.progress.wrapping_add(1);
+                    return Ok(true);
+                }
+                self.waiting.insert(at, Waits::Claim(item));
+                return Ok(false);
+            }
+            ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
+            ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
+        }
+        Ok(true)
     }
 
     /// Drops a delegated QoS 0 message the shard has no room to keep, as
@@ -3814,95 +3887,88 @@ impl DeliveryShardWorker {
             .map_err(|_| Failure::plain("events_unavailable"))
     }
 
-    /// Puts `batch` behind those the core has not taken yet. They count
-    /// what they will in its queue, and with it, within one limit. Beyond it
-    /// what waits there at the slowest clients gives way, then the oldest of
+    /// Puts `batch` behind what the core has not taken yet. The messages there
+    /// count what they will in its queue, and with it, within one limit. Beyond
+    /// it what waits there at the slowest clients gives way, then the oldest of
     /// the line are lost: like the queue, it keeps the newest. The first of
     /// the line is for the queue to judge.
     fn wait_qos0(&mut self, batch: DelegatedQos0Batch) -> Result<(), Failure> {
-        self.pending_qos0_bytes += batch.message.bytes(batch.targets.len());
-        self.pending_qos0.push_back(batch);
-        while self.pending_qos0.len() > 1
-            && !(self.owner.make_live_room(self.pending_qos0_bytes))
+        self.waiting.push(Waits::Message(batch));
+        while self.waiting.messages > 1
+            && !(self.owner.make_live_room(self.waiting.bytes))
                 .map_err(|_| Failure::plain("shard_core_fault"))?
-            && let Some(oldest) = self.pending_qos0.pop_front()
+            && let Some(oldest) = self.waiting.remove_oldest_message()
         {
-            self.pending_qos0_bytes -= oldest.message.bytes(oldest.targets.len());
             self.shed_qos0(&oldest)?;
         }
         Ok(())
     }
 
-    fn drain_pending_qos0(&mut self) -> Result<(), Failure> {
-        let mut budget = 1024usize;
-        while budget > 0
-            && let Some(batch) = self.pending_qos0.pop_front()
-        {
-            budget = budget.saturating_sub(batch.targets.len());
-            let bytes = batch.message.bytes(batch.targets.len());
-            self.pending_qos0_bytes -= bytes;
-            let mut close_notices = Vec::new();
-            let mut sink = ShardSink {
-                store: &mut self.store,
-                sessions: &mut self.sessions,
-                outgoing_bindings: &mut self.outgoing_bindings,
-                frames: &mut self.frames,
-                inflight: &mut self.inflight,
-                work_reads: &mut self.work_reads,
-                planned_reads: &mut self.planned_reads,
-                timers: &mut self.timers,
-                inputs: &mut self.inputs,
-                terminal_inputs: &mut self.terminal_inputs,
-                terminal_by_conn: &mut self.terminal_by_conn,
-                events: &self.events,
-                limits: &self.limits,
-                close_notices: &mut close_notices,
-                error: None,
-            };
-            #[cfg(test)]
-            let outcome = if self.force_qos0_need_capacity {
-                ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
-                    resource: mqttiumd_contract::capacity::Resource::EffectSlots,
-                    amount: 1,
-                    wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
-                })
-            } else {
-                self.owner
-                    .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)))
-            };
-            #[cfg(not(test))]
-            let outcome = self
-                .owner
-                .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)));
-            let sink_err = sink.error.take();
-            for notice in close_notices {
-                self.notify_coord(notice);
-            }
-            if let Some(err) = sink_err {
-                return Err(err);
-            }
-            match outcome {
-                ShardStepOutcome::Applied { .. } => {
-                    self.progress = self.progress.wrapping_add(1);
-                }
-                ShardStepOutcome::NeedCapacity(_) => {
-                    if self.stopping {
-                        // A volatile QoS 0 message is never worth a stop
-                        // deadline: it is shed with its journal entry, as the
-                        // core sheds one its queue cannot hold (review R5).
-                        self.shed_qos0(&batch)?;
-                        self.progress = self.progress.wrapping_add(1);
-                    } else {
-                        self.pending_qos0_bytes += bytes;
-                        self.pending_qos0.push_front(batch);
-                        break;
-                    }
-                }
-                ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
-                ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
-            }
+    /// Gives the core the message at `at` of the line, as `apply_claim`.
+    fn apply_message(&mut self, at: usize) -> Result<bool, Failure> {
+        let Some(Waits::Message(batch)) = self.waiting.remove(at) else {
+            return Err(Failure::plain("shard_core_fault"));
+        };
+        let mut close_notices = Vec::new();
+        let mut sink = ShardSink {
+            store: &mut self.store,
+            sessions: &mut self.sessions,
+            outgoing_bindings: &mut self.outgoing_bindings,
+            frames: &mut self.frames,
+            inflight: &mut self.inflight,
+            work_reads: &mut self.work_reads,
+            planned_reads: &mut self.planned_reads,
+            timers: &mut self.timers,
+            inputs: &mut self.inputs,
+            terminal_inputs: &mut self.terminal_inputs,
+            terminal_by_conn: &mut self.terminal_by_conn,
+            events: &self.events,
+            limits: &self.limits,
+            close_notices: &mut close_notices,
+            error: None,
+        };
+        #[cfg(test)]
+        let outcome = if self.force_qos0_need_capacity {
+            ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
+                resource: mqttiumd_contract::capacity::Resource::EffectSlots,
+                amount: 1,
+                wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
+            })
+        } else {
+            self.owner
+                .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)))
+        };
+        #[cfg(not(test))]
+        let outcome = self
+            .owner
+            .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)));
+        let sink_err = sink.error.take();
+        for notice in close_notices {
+            self.notify_coord(notice);
         }
-        Ok(())
+        if let Some(err) = sink_err {
+            return Err(err);
+        }
+        match outcome {
+            ShardStepOutcome::Applied { .. } => {
+                self.progress = self.progress.wrapping_add(1);
+            }
+            ShardStepOutcome::NeedCapacity(_) => {
+                if self.stopping {
+                    // A volatile QoS 0 message is never worth a stop
+                    // deadline: it is shed with its journal entry, as the
+                    // core sheds one its queue cannot hold (review R5).
+                    self.shed_qos0(&batch)?;
+                    self.progress = self.progress.wrapping_add(1);
+                } else {
+                    self.waiting.insert(at, Waits::Message(batch));
+                    return Ok(false);
+                }
+            }
+            ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
+            ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
+        }
+        Ok(true)
     }
 
     fn due_deadlines(&mut self, now: Instant) -> Result<(), Failure> {

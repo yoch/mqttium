@@ -693,11 +693,18 @@ impl Owner {
         self.qos0_queues.is_ready()
     }
 
+    /// Whether no message at QoS 0 that may leave its lane, or has yet to reach it,
+    /// waits for a step of the continuation.
+    #[must_use]
+    pub fn live_qos0_is_served(&self) -> bool {
+        self.pubsub.volatile.is_served()
+    }
+
     /// Whether the next step of the continuation takes a message out of its
     /// queue. It gives back a room that one at QoS 1 or 2 may wait for.
     #[must_use]
     pub fn queued_qos0_leaves(&self) -> bool {
-        self.qos0_queues.is_ready() && self.pubsub.volatile.is_served()
+        self.qos0_queues.is_ready() && self.live_qos0_is_served()
     }
 
     /// The first message that can leave a queue goes to the lanes of its

@@ -216,7 +216,7 @@ fn a_shard_drains_a_message_enqueued_between_empty_and_stop() {
     });
 }
 
-/// Review R5: a volatile QoS 0 delivery parked in `pending_qos0` behind
+/// Review R5: a volatile QoS 0 delivery parked in the shard's line behind
 /// `NeedCapacity` at shutdown MUST NOT turn clean shutdown into
 /// `shard_shutdown_deadline`; the shard sheds it with an explicit
 /// `qos0_dropped` journal entry and exits cleanly.
@@ -245,7 +245,7 @@ fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
         let stopped = shards.shutdown(Duration::from_millis(400));
         assert!(
             stopped.is_ok(),
-            "shutdown with pending_qos0 behind NeedCapacity must exit cleanly, got {:?}",
+            "shutdown with a message behind NeedCapacity must exit cleanly, got {:?}",
             stopped.err().map(|f| f.code)
         );
 
@@ -258,7 +258,7 @@ fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
         assert_eq!(
             dropped.len(),
             1,
-            "parked pending_qos0 shed at shutdown must emit one qos0_dropped entry: {dropped:?}"
+            "a parked message shed at shutdown must emit one qos0_dropped entry: {dropped:?}"
         );
     });
 }
@@ -314,7 +314,7 @@ fn a_cancelled_shard_sheds_every_parked_qos0_beyond_one_drain_budget() {
     });
 }
 
-/// A committed inline claim parked in `pending_inline` behind
+/// A committed inline claim parked in the shard's line behind
 /// `NeedCapacity` at shutdown must not turn a clean stop into
 /// `shard_shutdown_deadline`: the claim is a row of the store already
 /// (an outbound record committed with its publication), so the stopping
