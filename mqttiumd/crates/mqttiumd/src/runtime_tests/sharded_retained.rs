@@ -146,7 +146,7 @@ fn a_live_message_between_two_requests_of_a_subscribe_waits_for_the_suback() {
                     .is_some_and(|requests| !requests.awaiting && requests.codes.len() == 8)
             };
             until(runtime, between);
-            let live = [b'v', b'w'].map(|byte| (0x30, vec![0, 1, b't', 0, byte]));
+            let live = b"vw".map(|byte| (0x30, vec![0, 1, b't', 0, byte]));
             for (first, body) in &live {
                 runtime.packet(source, *first, body.clone()).unwrap();
                 runtime.drain_inputs().unwrap();
