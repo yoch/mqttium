@@ -593,6 +593,23 @@ impl World {
         });
     }
 
+    /// The store cannot tell what becomes of the first command that it was given,
+    /// and does it later: the reads asked for meanwhile show nothing of it.
+    pub(super) fn read_before_the_first_command(&mut self) {
+        let (effect, command) = self.commands.front().expect("a command");
+        let unknown = Input::StoreResult {
+            effect: *effect,
+            operation: command.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        };
+        self.step(unknown);
+        while let Some(read) = self.reads.front_mut() {
+            read.behind = self.done;
+            self.read();
+            self.page();
+        }
+    }
+
     /// The first read is done, on what the store holds.
     pub(super) fn read(&mut self) {
         let Some(read) = self.reads.pop_front() else {

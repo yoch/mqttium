@@ -5,8 +5,9 @@ use super::*;
 
 /// With all their messages, more than the box of the owner takes.
 const PUBLISHERS: u8 = 58;
-/// The publications that each one has unanswered: as many as it may.
-const UNANSWERED: usize = crate::settings::DEFAULT_INFLIGHT as usize;
+/// The publications that each one has unanswered. With all of them, the broker
+/// still takes the packets that it is given at once.
+const UNANSWERED: usize = 8;
 
 struct Publisher {
     generation: ConnectionGeneration,

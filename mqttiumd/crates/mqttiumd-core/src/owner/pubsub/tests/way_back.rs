@@ -200,6 +200,23 @@ fn a_message_that_expires_is_claimed_only_with_its_place_in_the_window() {
     }
 }
 
+/// A SUBACK goes before the messages, and one that expires waits for it
+/// unclaimed.
+#[test]
+fn a_message_that_expires_is_not_claimed_before_a_suback() {
+    for expires in [true, false] {
+        let mut world = World::new(Qos::AtLeastOnce, 8);
+        world.wait(1);
+        world.interval = expires.then_some(3_600);
+        world.owner.owe_suback(TARGET, true);
+        assert_eq!(world.publish(), !expires);
+        world.owner.owe_suback(TARGET, false);
+        world.work();
+        world.settle();
+        world.all_arrived();
+    }
+}
+
 /// The first message kept behind a gap is removed from the store by a reload of
 /// the access policy, and the read of the gap does not meet it. The core hears
 /// of it after the next one is committed: a read is asked for that ends there.
@@ -650,9 +667,9 @@ fn a_will_kept_that_the_store_refuses_leaves_the_memory() {
     }
 }
 
-/// A message or a Will kept gives its room before the store has answered: it is
-/// read once it is stored, and nothing is claimed before it meanwhile, though a
-/// read that shows nothing has passed.
+/// A message or a Will kept gives its room before the store has done its command,
+/// of which it cannot tell anything yet. It is read once it is stored, and
+/// nothing is claimed before it meanwhile, though the reads have ended.
 #[test]
 fn what_gave_its_room_is_read_once_it_is_stored() {
     for will in [false, true] {
@@ -668,9 +685,11 @@ fn what_gave_its_room_is_read_once_it_is_stored() {
         assert_eq!(world.behind(), 1);
         assert!(world.need(1) > 0);
         assert_eq!(world.behind(), 0);
-        world.read();
-        world.page();
-        assert!(!world.publish(), "{will}: the one before it has not been read");
+        world.read_before_the_first_command();
+        assert!(
+            !world.publish(),
+            "{will}: the one before it has not been read"
+        );
         world.settle();
         world.all_arrived();
         assert!(world.publish(), "{will}: the direct way again");
