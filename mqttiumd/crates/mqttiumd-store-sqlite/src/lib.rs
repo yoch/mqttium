@@ -496,7 +496,7 @@ pub enum OpenError {
     LogHoldsMore,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
-    /// `PRAGMA quick_check` found the file damaged; its first lines.
+    /// `PRAGMA quick_check` found the file damaged: the first thing it names.
     Integrity(String),
     /// A setting read back is not the one that was set.
     Setting {
@@ -2864,41 +2864,42 @@ fn settle(conn: &Connection) -> Result<Settings, OpenError> {
     })
 }
 
-/// `PRAGMA quick_check`: its first lines, `["ok"]` for a sound file. A
-/// damage the check itself trips over is a report too, not an SQL error.
-fn quick_check(conn: &Connection) -> Result<Vec<String>, OpenError> {
-    let run = || -> rusqlite::Result<Vec<String>> {
-        let mut report = Vec::new();
-        let mut statement = conn.prepare("PRAGMA quick_check")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            if report.len() < 8 {
-                let value = row.get_ref(0)?;
-                let ok = matches!(value, rusqlite::types::ValueRef::Text(bytes) if bytes == b"ok");
-                report.push(
-                    if ok {
-                        "ok"
-                    } else {
-                        "SQLite integrity check rejected the image"
-                    }
-                    .to_owned(),
-                );
-            }
-        }
-        Ok(report)
-    };
-    match run() {
-        Ok(report) => Ok(report),
+/// `PRAGMA quick_check`: the first thing it finds wrong, none in a sound file.
+/// A damage the check itself trips over is a finding too, not an SQL error.
+fn quick_check(conn: &Connection) -> Result<Option<String>, OpenError> {
+    let first = conn.query_row("PRAGMA quick_check", [], |row| {
+        let line = row.get_ref(0)?.as_str()?;
+        Ok((line != "ok").then(|| finding(line)))
+    });
+    match first {
         Err(rusqlite::Error::SqliteFailure(failure, _))
             if matches!(
                 failure.code,
                 rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
             ) =>
         {
-            Ok(vec!["SQLite integrity check rejected the image".to_owned()])
+            let code = failure.extended_code;
+            Ok(Some(format!("the check ends with the code {code}")))
         }
-        Err(error) => Err(OpenError::Sql(error)),
+        first => Ok(first?),
     }
+}
+
+/// The first line of a report of SQLite that says where the damage is, for an
+/// operator. It names a page, a table or an index, never a value. A damaged
+/// schema may hold anything: what is printed is bounded, and in plain letters.
+fn finding(report: &str) -> String {
+    const MOST: usize = 160;
+    let line = report.lines().find(|line| !line.starts_with("***"));
+    (line.unwrap_or_default().chars().take(MOST))
+        .map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// Aggregated per-SQL statement profile counters (`stmt-trace` feature only).
@@ -3029,9 +3030,8 @@ impl StoredState {
             policy.verify(&conn)?;
         }
         count_steps(&mut conn, CHECKED_PAGES)?;
-        let report = quick_check(&conn)?;
-        if report != ["ok"] {
-            return Err(OpenError::Integrity(report.join("\n")));
+        if let Some(found) = quick_check(&conn)? {
+            return Err(OpenError::Integrity(found));
         }
         let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
         let stored = Self {

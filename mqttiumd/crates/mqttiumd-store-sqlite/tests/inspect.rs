@@ -181,7 +181,9 @@ fn a_damaged_file_is_refused_at_restart() {
     file[start] = 0xFF;
     std::fs::write(&path, &file).expect("damaged");
     match SqliteStore::open(&path) {
-        Err(OpenError::Integrity(report)) => assert!(!report.is_empty()),
+        Err(OpenError::Integrity(found)) => {
+            assert!(found.contains(&format!("page {page}")), "{found}");
+        }
         other => panic!("a damaged file was opened: {other:?}"),
     }
 }

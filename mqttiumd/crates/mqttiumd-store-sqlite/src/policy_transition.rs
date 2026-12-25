@@ -292,7 +292,7 @@ fn check_references(state: &DurableState<PayloadSize>) -> Result<(), PolicyMaint
 }
 
 fn inventory(conn: &Connection) -> Result<PolicyInventory, PolicyMaintenanceError> {
-    if quick_check(conn)? != ["ok"] {
+    if quick_check(conn)?.is_some() {
         return Err(PolicyMaintenanceError::Read(ReadError::InvalidData));
     }
     let state = read_snapshot(conn, ReadBudget::complete())

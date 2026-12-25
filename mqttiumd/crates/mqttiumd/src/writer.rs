@@ -976,6 +976,49 @@ impl Failure {
             ..Self::plain("durable_read")
         }
     }
+    /// For a store of `mode` at `db` that is damaged, or whose disk returned an
+    /// error, what the operator needs beside the refusal: the file, what was
+    /// found, what to do and what it costs.
+    #[must_use]
+    pub fn what_to_do(&self, db: &Path, mode: StorageMode) -> Option<String> {
+        let (cause, phase) = self.read.filter(|_| self.code == "durable_read")?;
+        let db = db.display();
+        if cause == ReadError::Io {
+            return Some(format!(
+                "mqttiumd: the disk returned an error while the broker read or wrote the store \
+                 {db}. The file may be whole: do not replace it before you have looked at the \
+                 disk (free space, cable, system log)."
+            ));
+        }
+        // What the other modes save comes from their memory: refused, it says
+        // nothing of the file.
+        let from_memory = phase == ReadPhase::Snapshot && mode != StorageMode::Durable;
+        if cause != ReadError::InvalidData || from_memory {
+            return None;
+        }
+        let found = (self.names.iter())
+            .find(|(name, _)| *name == "found")
+            .map_or(String::new(), |(_, found)| format!(": {found}"));
+        let last_checkpoint = if mode == StorageMode::Log {
+            format!(
+                "put {db} back without {db}.mlog and {db}.mlog.next. If it is whole, the broker \
+                 starts from its last checkpoint: what was acknowledged since is lost. If not, "
+            )
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "mqttiumd: the store {db} is damaged{found}\n\
+             1. Stop the service, so that it is not started again and again.\n\
+             2. Move {db} and every file whose name begins with it to another place, and keep \
+             them: messages may be nowhere else.\n\
+             3. Put a backup in their place. What was stored since is lost, and what was \
+             delivered since may be delivered again.\n\
+             4. Without a backup, {last_checkpoint}start with an empty store. The retained \
+             messages, the messages not yet delivered and the sessions are lost: the clients \
+             must subscribe again."
+        ))
+    }
     pub fn fields(&self) -> serde_json::Value {
         let mut details = json!({ "code": self.code });
         for (name, value) in &self.names {
@@ -6239,6 +6282,10 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
             format!("log {version}"),
             format!("log {}", mqttiumd_store_volatile::log::WAL_VERSION),
         ),
+        OpenError::Integrity(found) => Failure {
+            names: vec![("found", found)],
+            ..Failure::read(ReadError::InvalidData, ReadPhase::Open)
+        },
         error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }

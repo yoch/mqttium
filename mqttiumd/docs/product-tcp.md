@@ -1764,10 +1764,41 @@ does not start: the open's recovery must write that image first. The
 error names that directory; both segments are kept, and the next start
 after space is freed recovers every acknowledged write.
 
-A `log` store whose start is refused with `"code":"durable_read"`,
-`"cause":"InvalidData"` and `"phase":"Open"` has a file that is damaged. **Do
-not delete `<db>.mlog` nor `<db>.mlog.next`:** messages that were
-acknowledged may be nowhere else. The refused start changed neither.
+### A damaged store
+
+A start that is refused with `"code":"durable_read"`, `"cause":"InvalidData"`
+and `"phase":"Open"` has a file that is damaged. So has a `durable` broker that
+stops with the same code and cause and another phase, as `Work`: it met the
+damage while it was serving. After its refusal it prints the file, what the
+check of the file found (`found` in the record) and what to do, with what each
+way costs. **Do not delete the store:** messages that were acknowledged may be
+nowhere else.
+
+With `"cause":"Io"` the disk returned an error while the broker read or wrote
+the store. The files may be whole: do not replace them before you have looked at
+the disk, its free space, its cable and the system log. The steps below are for
+a file that is damaged.
+
+In `durable`:
+
+1. Stop the service, so that it is not started again and again. A broker that
+   stopped while it was serving may start again and stop at the same place: the
+   check at the start reads the structure of every page, and does not compare
+   an index with its table.
+2. Move the database and every file whose name begins with that of the database
+   to another place, and keep them. None of them may stay beside a backup: the
+   old `-wal` would be read into it. Look at the disk too, before it holds the
+   store again: the damage may come from it.
+3. Put a backup in their place, made while the broker was stopped. What was
+   stored since is lost, and what was delivered since may be delivered again.
+4. Without a backup, start with an empty store (`--db`: `--existing-db` refuses
+   one that is missing). The retained messages, the messages not yet delivered
+   and the sessions are lost. The clients must subscribe again, and one that
+   counts on its session does so only if it looks at Session Present in the
+   CONNACK.
+
+In `log`, the damage may be in the log alone, `<db>.mlog` and `<db>.mlog.next`.
+The refused start changed neither.
 
 1. Stop the broker, copy every file whose name begins with that of the
    database, and keep the copy. Compare the size of each file with its
@@ -1779,7 +1810,8 @@ acknowledged may be nowhere else. The refused start changed neither.
 3. If it refuses too, restore a backup. Without one, the last resort is to
    remove `<db>.mlog` and `<db>.mlog.next`, once they are copied. If the
    database itself is whole, the broker starts from its last checkpoint. What
-   was acknowledged since is lost.
+   was acknowledged since is lost. If the database is damaged, only an empty
+   store is left, at the price given above.
 
 ## System reception
 

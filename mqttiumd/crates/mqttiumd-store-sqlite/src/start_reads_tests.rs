@@ -123,3 +123,12 @@ fn a_start_passes_once_over_the_short_contents_beside_the_check_of_the_file() {
         "after it, the start asks for {after} bytes, and the contents are {contents}"
     );
 }
+
+/// What the check of the file found is printed for an operator: the first line
+/// that names a place, bounded, in plain letters.
+#[test]
+fn a_finding_is_one_bounded_line() {
+    let report = "*** in database main ***\nTree 7 page 9: free\u{1b}[2J\nTree 8 page 1: more";
+    assert_eq!(finding(report), "Tree 7 page 9: free?[2J");
+    assert_eq!(finding(&"é".repeat(1000)), "?".repeat(160));
+}
