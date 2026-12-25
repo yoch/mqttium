@@ -951,6 +951,59 @@ fn another_mode_makes_the_name_of_the_log_durable_before_it_writes() {
     crashed.refused("the name of the log undone, and the later image kept");
 }
 
+/// A change of the access policy writes the image in place, and leaves its
+/// revision. A power loss that then gives the log and the one before it their
+/// names back leaves a rotation to complete, like one that nothing followed.
+#[test]
+fn a_policy_changed_before_the_names_of_the_log_are_undone_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("policy-names");
+    let path = dir.join("store.sqlite");
+    let (wal, sealed) = (suffixed(&path, ".mlog"), suffixed(&path, ".sealed"));
+    let mut old = StoragePolicy {
+        fingerprint: [0x5a; 32],
+        owners: std::collections::BTreeMap::new(),
+    };
+    for (client, owner) in [("p1-producer", "alice"), ("p1-b", "bob"), ("p1-c", "carol")] {
+        old.owners.insert(client.into(), owner.to_owned());
+    }
+    let mut new = old.clone();
+    new.fingerprint = [0x5b; 32];
+    new.owners.insert(b"p1-d".to_vec(), "dave".to_owned());
+
+    let script = Arc::new(Mutex::new(Script {
+        copy_at: vec![(StorePoint::Promoting, wal.clone(), sealed.clone())],
+        ..Script::default()
+    }));
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            let policy = Some(old.clone());
+            open_log_hooked(&path, incarnation, limits, policy, false, hook(&script)).expect("log")
+        },
+        limits(),
+    );
+    let admission = world.admission(1, 7, b"payload", &[world.b]);
+    assert!(world.store.apply(&admission).committed_now());
+    world.store.compact().expect("a whole rotation");
+    let expected = world.store.snapshot().unwrap();
+    drop(world);
+    assert!(!LogStore::holds_more(&path).unwrap());
+
+    settle();
+    let backup = dir.join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::set_permissions(&backup, PermissionsExt::from_mode(0o700)).unwrap();
+    let state = SqliteStore::inspect_policy(&path, &old).unwrap();
+    let copy = backup.join("before.sqlite");
+    SqliteStore::apply_policy(&path, &old, &new, &state, &copy, |_| {}).unwrap();
+
+    std::fs::rename(&wal, suffixed(&path, ".mlog.next")).unwrap();
+    std::fs::rename(&sealed, &wal).unwrap();
+    assert_eq!(header_of(&wal).0, FLAGS_SEALED);
+    let store = open_log(&path, StoreIncarnation::new(9), limits(), Some(new), true).unwrap();
+    assert_eq!(store.snapshot().unwrap(), expected);
+}
+
 /// Damage in each segment. With the checkpoint at `R0`: a torn tail of
 /// either segment is cut when the sealed one still reaches `R1`; a sealed
 /// segment that falls short of `R1`, or interior damage in either, is
