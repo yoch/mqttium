@@ -35,6 +35,9 @@ struct Shards {
     /// know, and the receivers that had none.
     lost: usize,
     absent: usize,
+    /// The sessions whose lease was taken back, although a claim is still
+    /// granted to them here.
+    taken_back: Vec<SessionId>,
 }
 
 impl InlineClaimOracle for Shards {
@@ -48,7 +51,9 @@ impl InlineClaimOracle for Shards {
         let to = self.known.iter().find(|known| known.session == session)?;
         Some((to.generation, OutboundPacketId::new(1)?))
     }
-    fn mark_ineligible(&mut self, _: SessionId) {}
+    fn mark_ineligible(&mut self, session: SessionId) {
+        self.taken_back.push(session);
+    }
     fn rollback(&mut self, _: SessionId, _: OutboundPacketId) {}
     fn hold_qos0(&mut self, _: SessionId, _: bool, _: bool) {}
 }
@@ -1389,7 +1394,9 @@ fn a_message_beside_a_return_is_stored_or_sent_and_never_both() {
 }
 
 /// With delivery shards, which do not know the list, the coordinator asks them
-/// for no claim for a session that may still get a copy.
+/// for no claim for a session that may still get a copy. The commit of the copy
+/// takes the lease of the session back in its own step: a packet that waits
+/// already may come before the shard is woken, and its claim would pass the copy.
 #[test]
 fn a_shard_is_asked_for_no_claim_for_who_may_still_get_a_copy() {
     let mut flow = Flow::with_shards();
@@ -1406,9 +1413,35 @@ fn a_shard_is_asked_for_no_claim_for_who_may_still_get_a_copy() {
         claimed(flow.lane.back().expect("a command").1.recipe.get())
     };
     assert_eq!(live(&mut flow), [SessionId::new(3)]);
+    assert!(flow.shards.taken_back.is_empty());
     flow.commit();
+    assert_eq!(flow.shards.taken_back, [SessionId::new(2)]);
     flow.commit();
     assert_eq!(live(&mut flow), [2, 3].map(SessionId::new));
+}
+
+/// The same at the end of a replay, whose last copies are read after it.
+#[test]
+fn the_end_of_a_replay_takes_the_lease_of_its_session_back() {
+    let mut flow = Flow::with_shards();
+    flow.in_pages = true;
+    flow.applied(Input::MessageClock {
+        now: MessageTime { logical: 1 },
+    });
+    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"kept"));
+    flow.commit();
+    asks(&mut flow, 0);
+    flow.commit();
+    let session = SessionId::new(3);
+    assert!(flow.world.owner.replaying(session));
+    assert!(flow.world.owner.take_replay_room_request(session).is_some());
+    flow.world.owner.replay_room_given(session);
+    flow.applied(Input::WorkAvailable { session });
+    assert_eq!(flow.lane.len(), 1, "the page");
+    flow.shards.taken_back.clear();
+    flow.commit();
+    assert!(!flow.world.owner.replaying(session));
+    assert!(flow.shards.taken_back.contains(&session));
 }
 
 /// A topic without a subscriber yet, and the SUBSCRIBE of session 3 to it.
