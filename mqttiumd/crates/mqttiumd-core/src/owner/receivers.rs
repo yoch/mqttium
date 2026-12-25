@@ -61,12 +61,12 @@ pub(super) fn packed<'a>(
 const MAX_WIDE_COMMANDS: usize = 1;
 
 /// Whose message to `MIN_WIDE_TARGETS` receivers or more may go while none is
-/// in flight.
+/// in flight. Once it went, the place is nobody's until it is given again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum WidePlace {
     #[default]
     Anyone,
-    /// The connection whose message waited the longest.
+    /// The connection whose messages waited the longest.
     Only(ConnectionGeneration),
     /// Others go before the next one.
     Nobody,
@@ -78,6 +78,21 @@ impl Owner {
     #[must_use]
     pub fn wide_commands_full(&self) -> bool {
         self.wide_admissions + self.pubsub.retained.wide() >= MAX_WIDE_COMMANDS
+    }
+
+    /// How many messages to `MIN_WIDE_TARGETS` receivers or more have gone to
+    /// the store: when it has changed and none is in flight, one was answered.
+    #[must_use]
+    pub fn wide_commands(&self) -> u64 {
+        self.wide_commands
+    }
+
+    /// A message went to the store, `wide` when it has that many receivers.
+    pub(super) fn message_went(&mut self, wide: bool) {
+        if wide {
+            self.wide_commands += 1;
+            self.wide_place = WidePlace::Nobody;
+        }
     }
 
     /// Says whose turn it is for the next wide command. The caller keeps the

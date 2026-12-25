@@ -332,10 +332,12 @@ impl RetainedList {
     }
 
     /// `flight` was submitted, for the first time or again in its place.
-    pub(super) fn submitted(&mut self, flight: Box<RetainedFlight>) {
+    /// Whether its command is wide.
+    pub(super) fn submitted(&mut self, flight: Box<RetainedFlight>) -> bool {
         self.commands += 1;
         self.bytes += flight.bytes();
-        self.wide += is_wide(&flight.targets);
+        let wide = is_wide(&flight.targets);
+        self.wide += wide;
         for target in &flight.targets {
             *self.owed.get_or_insert_with(target.session, || 0) += 1;
         }
@@ -344,6 +346,7 @@ impl RetainedList {
             deadline: flight.in_flight.deadline,
             what: Mutation::Qos0(flight),
         });
+        wide == 1
     }
 
     /// A retained message on `topic` was admitted at QoS 1 or 2, or is a Will.

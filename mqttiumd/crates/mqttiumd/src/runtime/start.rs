@@ -2511,11 +2511,13 @@ fn serve_single_owner(
         }
         #[cfg(test)]
         census_pass(runtime.progress != pass_before);
-        // An expiry scan that can go on has no producer to announce it.
+        // An expiry scan that can go on has no producer to announce it, nor
+        // has the turn of a wide message.
         // A transport held for close credit is taken by the pass after the
         // one that returned the credit.
         leftover |= !accepts_drained
             || held.returned(runtime)
+            || runtime.wide_line_moves()
             || runtime.message_scan_left
             || runtime.session_scan_left
             || crate::net::inline_has_work();

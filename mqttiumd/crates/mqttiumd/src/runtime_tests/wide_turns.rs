@@ -25,10 +25,20 @@ struct World<'r, 'w> {
 }
 
 /// As many sessions as a wide command needs subscribe to `WIDE`, and leave.
-/// Then the store takes nothing more.
-fn with_receivers(test: impl FnOnce(World<'_, '_>)) {
-    let gate = Arc::new(TurnGate::default());
-    let writer = TestWriter::LogGated(Arc::clone(&gate));
+/// Then the store takes nothing more. The store in memory has no turns to
+/// take: `a_flow_of_wide_messages_holds_nobody_for_more_than_one`, on the
+/// executable, plays the three.
+fn with_receivers(test: impl Fn(World<'_, '_>)) {
+    let gated: [fn(Arc<TurnGate>) -> TestWriter; 2] =
+        [TestWriter::LogGated, TestWriter::DurableGated];
+    for (mode, writer) in ["log", "durable"].into_iter().zip(gated) {
+        eprintln!("{mode}");
+        let gate = Arc::new(TurnGate::default());
+        with_receivers_in(Arc::clone(&gate), writer(gate), &test);
+    }
+}
+
+fn with_receivers_in(gate: Arc<TurnGate>, writer: TestWriter, test: impl Fn(World<'_, '_>)) {
     let sessions = MIN_WIDE_TARGETS as u32 + 64;
     with_runtime_sessions(1 << 15, sessions, writer, Hooks::default(), |runtime, _| {
         for first in (0..MIN_WIDE_TARGETS).step_by(BATCH) {
@@ -286,6 +296,29 @@ fn a_new_wide_message_does_not_pass_a_connect_that_waits() {
     });
 }
 
+/// A small message waits in the line for room for its answer when a wide one
+/// is stored. The next wide one comes only then, and goes behind it.
+#[test]
+fn a_new_wide_message_does_not_pass_the_line() {
+    with_receivers(|mut world| {
+        let (publisher, _told) = world.client("publisher");
+        let (small, _small) = world.client("small");
+        world.gate.close();
+        world.publishes(publisher, WIDE, 1);
+        world.serve();
+        FORCE_REPLY_ROOM.with(|room| room.set(Some(0)));
+        world.publishes(small, FEW, 1);
+        world.turns_until("the first is stored", |world| world.stored == 1);
+        assert_eq!(world.runtime.deferred_inputs.len(), 1, "it still waits");
+        FORCE_REPLY_ROOM.with(|room| room.set(None));
+        world.publishes(publisher, WIDE, 2);
+        let before = world.stored_before(&[&|world| world.stored(small, 1), &|world| {
+            world.stored(publisher, 2)
+        }]);
+        assert_eq!(before, [1, 2]);
+    });
+}
+
 /// The first step of a CONNECT is the read of its client's Will, which the
 /// store may answer after the wide message in flight: it counts from then.
 #[test]
@@ -425,6 +458,58 @@ fn a_turn_that_takes_no_place_goes_on_to_the_next() {
         while !answers.contains(&0xb0) {
             answers.push(served_frame(world.runtime, &mut socket).0);
         }
+    });
+}
+
+/// Two clients change their subscriptions in turn: at each answer one waits
+/// and the other is with the store. A wide message whose turn has come is
+/// refused for that, and keeps its turn: it goes at the next answer. It holds
+/// nobody who could go: a message at QoS 0 names no route.
+#[test]
+fn a_wide_message_keeps_its_turn_while_the_subscriptions_change() {
+    with_receivers(|mut world| {
+        let (publisher, _told) = world.client("publisher");
+        let (small, _small) = world.client("small");
+        let (reader, mut read) = world.client("reader");
+        subscribe(world.runtime, reader, FEW, 1);
+        assert_eq!(served_frame(world.runtime, &mut read).0, 0x90);
+        let (first, second) = (world.client("changing-0"), world.client("changing-1"));
+        let (changing, mut told) = ([first.0, second.0], [first.1, second.1]);
+        for socket in &told {
+            let short = Some(Duration::from_millis(1));
+            socket.set_read_timeout(short).unwrap();
+        }
+        world.gate.close();
+        let change = |world: &mut World<'_, '_>, n: usize| {
+            let filter = b'0' + u8::try_from(n).unwrap();
+            subscribe(world.runtime, changing[n % 2], filter, 1);
+            world.serve();
+        };
+        change(&mut world, 0);
+        world.publishes(publisher, WIDE, 1);
+        change(&mut world, 1);
+        let mut answered = 0;
+        for _ in 0..100 {
+            publish(world.runtime, small, 0x30, FEW, b'a');
+            assert_eq!(payloads(world.runtime, &mut read, 1, false).len(), 1);
+            world.turn();
+            let before = answered;
+            for socket in &mut told {
+                while let Ok((kind, _)) = try_read_frame(socket) {
+                    assert_eq!(kind, 0x90, "SUBACK");
+                    answered += 1;
+                }
+            }
+            if world.runtime.owner.wide_commands_full() || answered == 8 {
+                break;
+            }
+            if answered != before {
+                change(&mut world, 1 + answered);
+            }
+        }
+        // One change was before it, and one passed it while it had no turn.
+        assert_eq!(answered, 2);
+        world.stored_before(&[&|world| world.stored(publisher, 1)]);
     });
 }
 

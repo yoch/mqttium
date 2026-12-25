@@ -738,7 +738,7 @@ with it, at sixteen connections.
 | Sessions (`global_max_clients`) | 128 | 4,096 by default |
 | Subscriptions (`mqttiumd_max_subscriptions`) | 128 | 20,480 by default |
 | Filters per core request | 8 | 8; a larger SUBSCRIBE is split |
-| Receivers of a publication (`mqttiumd_max_receivers`) | 16 | 4,096 by default |
+| Receivers of a publication (`mqttiumd_max_receivers`) | 16 | As many as sessions by default |
 | Packet read from the transport, bytes | 65,536 | 1,115,136 |
 | Maximum Packet Size announced, bytes | 32,776 | 1,048,584 |
 | ClientID (`mqttiumd_max_client_id_bytes`), bytes | 1,024 | 1,024 by default |
@@ -1107,6 +1107,22 @@ never for a session that opens or ends. A known mutation installs the new
 projection before SUBACK/UNSUBACK and subsequent admissions.
 UNSUBSCRIBE prevents new matching work while preserving obligations already
 admitted, including their original effective QoS.
+
+A message that the store keeps for more than 1,024 receivers is one long commit,
+and the store is given one such message at a time. The next ones wait, with the
+later packets of their own client, and hold nobody else. A client that connects,
+subscribes or publishes to fewer receivers waits for one of these commits at
+most, however many such messages come. Four waits may be longer:
+
+- A Will to more than 1,024 receivers is not counted among these messages: its
+  commit may come on top.
+- A SUBSCRIBE or an UNSUBSCRIBE of more than 8 filters is given to the store in
+  several requests, and each may wait for one of these commits.
+- A client that connects again while its former connection has such messages
+  waiting waits until they are stored.
+- In the mode `volatile` the broker does nothing else during such a commit. The
+  others then come first, for as long as it took at most: if what they sent
+  takes longer to serve, some of them wait for one more.
 
 ARC-025's non-retained initially QoS 0 path creates no publication Persist,
 durable receipt, claim or AwaitPuback state. Initial session and subscription

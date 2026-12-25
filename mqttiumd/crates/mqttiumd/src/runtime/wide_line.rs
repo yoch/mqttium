@@ -6,9 +6,20 @@
 //! neither the session commands nor the packets of other connections in the
 //! common line (`Runtime::deferred_inputs`). Once the one in flight is
 //! answered, the CONNECTs that waited then go first; then the packets of the
-//! connection that waited the longest go behind the common line. So the
+//! connection that waited the longest go behind the common line. One that has
+//! just come goes at once only when nobody waits, here or in that line. So the
 //! others wait for one such commit at most, however many of these messages
 //! come, and these for a number of CONNECTs known when the place is free.
+//!
+//! The store in memory commits on the thread of the core, which reads nothing
+//! meanwhile, and a pass reads a bounded part of what came. So after each of
+//! these messages the others have the core first: until a pass finds nothing to
+//! do for them, and for as long as that message held it at most.
+//!
+//! In that line one of them waits as any packet does for what holds every
+//! stored message (a subscription change or a session command with the store, no
+//! room for its answer). It keeps its turn then: were it lost, changes that come
+//! without a pause would send it aside again each time.
 //!
 //! Three waits are longer. A Will to that many receivers has a place of its
 //! own, so its commit may come on top. A SUBSCRIBE of many filters is given to
@@ -20,6 +31,7 @@ use super::{Input, Runtime, deferral_connection};
 use mqttiumd_contract::ids::ConnectionGeneration;
 use mqttiumd_core::owner::WidePlace;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct WideLine {
@@ -29,16 +41,22 @@ pub(super) struct WideLine {
     aside: VecDeque<(ConnectionGeneration, VecDeque<Input>)>,
     /// How many they are.
     packets: usize,
-    /// The connection whose packets came back to the common line last, until
-    /// one of them was tried: the place is kept for it.
+    /// The connection whose packets came back to the common line last: the
+    /// place is kept for it until one of them went or found no place.
     turn: Option<ConnectionGeneration>,
-    /// One was in flight at the last look (`Runtime::look_at_wide_line`).
-    in_flight: bool,
+    /// How many of these messages had gone (`Owner::wide_commands`) when the
+    /// CONNECTs that waited for the last one were counted.
+    counted: u64,
+    /// The others have the core since then: until when, if they keep it busy.
+    others_until: Option<Instant>,
+    /// The clock of the last pass that looked here, and what had been done
+    /// then (`Runtime::progress`).
+    looked: (Option<Instant>, u64),
     /// The CONNECTs that still go before the next of these messages.
     opens: usize,
-    /// The connection of the packet taken last from the common line, and whether
-    /// the place was free then.
-    taken: (Option<ConnectionGeneration>, bool),
+    /// The connection of the packet taken last from the common line, and how
+    /// many of these messages had gone then.
+    taken: (Option<ConnectionGeneration>, u64),
 }
 
 impl WideLine {
@@ -54,22 +72,9 @@ impl WideLine {
         self.aside.iter().flat_map(|(_, packets)| packets)
     }
 
-    /// Whether nothing waits, nor is in flight.
-    fn is_quiet(&self) -> bool {
-        self.packets == 0 && self.opens == 0 && self.turn.is_none() && !self.in_flight
-    }
-
     fn of(&mut self, connection: ConnectionGeneration) -> Option<&mut VecDeque<Input>> {
         let mut aside = self.aside.iter_mut();
         aside.find_map(|(one, packets)| (*one == connection).then_some(packets))
-    }
-
-    fn place(&self) -> WidePlace {
-        match self.turn {
-            Some(connection) => WidePlace::Only(connection),
-            None if self.is_quiet() => WidePlace::Anyone,
-            None => WidePlace::Nobody,
-        }
     }
 }
 
@@ -113,7 +118,7 @@ impl Runtime<'_> {
         } else if !packets.is_empty() {
             self.wide.aside.push_back((connection, packets));
         }
-        self.owner.set_wide_place(self.wide.place());
+        self.offer_wide_place(None);
     }
 
     /// Puts `input`, a packet that waits, behind those of its connection that
@@ -145,32 +150,56 @@ impl Runtime<'_> {
     /// way of the packets that wait aside: they may have waited for a wide
     /// command already.
     pub(super) fn line_packet_taken(&mut self, connection: Option<ConnectionGeneration>) {
-        self.wide.taken = (connection, !self.owner.wide_commands_full());
-        let of_others = |input: &Input| deferral_connection(input) != connection;
-        if self.wide.turn.is_none() && self.deferred_inputs.iter().any(of_others) {
-            self.owner.set_wide_place(WidePlace::Nobody);
-        }
+        self.wide.taken = (connection, self.owner.wide_commands());
+        self.offer_wide_place(connection);
     }
 
-    /// The packet taken was applied. If it is the wide command in flight now,
-    /// what its connection sent after it waits aside.
+    /// The packet taken was applied. If a wide command went with it, what its
+    /// connection sent after it waits aside.
     pub(super) fn line_packet_went(&mut self) {
-        let taken = self.wide.taken;
-        if let (Some(connection), true) = taken
-            && self.owner.wide_commands_full()
-        {
-            self.step_aside(connection, None);
+        let (connection, commands) = self.wide.taken;
+        if let Some(connection) = connection {
+            if self.owner.wide_commands() != commands {
+                self.step_aside(connection, None);
+            }
+            self.wide_turn_ends(connection);
+        } else {
+            self.offer_wide_place(None);
         }
-        self.line_packet_tried(taken.0);
     }
 
-    /// The place is offered to the others again: a packet of `connection` was
-    /// tried, whatever became of it, or its connection is gone.
-    pub(super) fn line_packet_tried(&mut self, connection: Option<ConnectionGeneration>) {
-        if self.wide.turn == connection {
-            self.wide.turn = None;
-        }
-        self.owner.set_wide_place(self.wide.place());
+    /// The place is not kept for `connection` any more: a packet of it went or
+    /// found no place, or the connection is gone.
+    pub(super) fn wide_turn_ends(&mut self, connection: ConnectionGeneration) {
+        self.wide.turn = self.wide.turn.filter(|turn| *turn != connection);
+        self.offer_wide_place(None);
+    }
+
+    /// Says to the owner whose message may go next: that of the connection
+    /// whose turn it is; without one, any if nobody waits. In the common line
+    /// the packets of `taken`, whose first one is about to be tried, do not
+    /// count.
+    pub(super) fn offer_wide_place(&mut self, taken: Option<ConnectionGeneration>) {
+        let waits = |input: &Input| taken.is_none() || deferral_connection(input) != taken;
+        let place = match self.wide.turn {
+            Some(connection) => WidePlace::Only(connection),
+            None if self.wide_line_is_quiet() && !self.deferred_inputs.iter().any(waits) => {
+                WidePlace::Anyone
+            }
+            None => WidePlace::Nobody,
+        };
+        self.owner.set_wide_place(place);
+    }
+
+    /// Whether nothing waits, nor is in flight, and what waited for the last one
+    /// has gone.
+    #[inline]
+    fn wide_line_is_quiet(&self) -> bool {
+        self.wide.packets == 0
+            && self.wide.opens == 0
+            && self.wide.turn.is_none()
+            && self.wide.others_until.is_none()
+            && self.wide.counted == self.owner.wide_commands()
     }
 
     /// `opens` CONNECTs go to the store.
@@ -182,25 +211,33 @@ impl Runtime<'_> {
         }
     }
 
-    /// Whose turn it is, looked at before the inputs of each round. The answer
-    /// to a wide command is applied in a round after the one that admitted it:
-    /// none passes unseen.
+    /// Whose turn it is, looked at once in each pass, before its first step: a
+    /// pass takes several, and asks the network once what came.
     #[inline]
     pub(super) fn look_at_wide_line(&mut self) {
-        if self.owner.wide_commands_full() || !self.wide.is_quiet() {
-            self.wide_line_turn();
+        if self.pass_now.is_some() && self.pass_now == self.wide.looked.0 {
+            return;
         }
+        let now = self.clock_now();
+        if !self.wide_line_is_quiet() {
+            self.wide_line_turn(now);
+        }
+        self.wide.looked = (Some(now), self.progress);
     }
 
     #[cold]
     #[inline(never)]
-    fn wide_line_turn(&mut self) {
+    fn wide_line_turn(&mut self, now: Instant) {
         if self.owner.wide_commands_full() {
-            self.wide.in_flight = true;
-        } else {
-            if std::mem::take(&mut self.wide.in_flight) {
-                self.wide.opens = self.lifecycle.opens_waiting() + self.will_connects.len();
-            }
+            // The next one waits for its answer.
+        } else if self.wide.counted != self.owner.wide_commands() {
+            let last = self.wide.looked.0;
+            let held = last.map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+            self.wide.others_until = Some(now + held);
+            self.wide.counted = self.owner.wide_commands();
+            self.wide.opens = self.lifecycle.opens_waiting() + self.will_connects.len();
+        } else if !self.the_others_go_on(now) {
+            self.wide.others_until = None;
             if self.wide.opens > 0 && !self.a_connect_can_go() {
                 self.wide.opens = 0;
             }
@@ -216,7 +253,32 @@ impl Runtime<'_> {
         }
         #[cfg(test)]
         self.check_wide_line();
-        self.owner.set_wide_place(self.wide.place());
+        self.offer_wide_place(None);
+    }
+
+    /// Whether the others still have the core: the last pass did something, or
+    /// the sockets have more.
+    fn the_others_go_on(&self, now: Instant) -> bool {
+        self.wide.others_until.is_some_and(|until| {
+            let busy = self.progress != self.wide.looked.1 || crate::net::inline_has_work();
+            busy && now < until
+        })
+    }
+
+    /// Whether the next pass has something to do here that nothing announces:
+    /// it follows at once.
+    #[inline]
+    pub(super) fn wide_line_moves(&self) -> bool {
+        !self.wide_line_is_quiet() && self.a_turn_comes()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn a_turn_comes(&self) -> bool {
+        !self.owner.wide_commands_full()
+            && (self.wide.others_until.is_some()
+                || self.wide.counted != self.owner.wide_commands()
+                || (self.wide.turn.is_none() && (self.wide.opens == 0 || !self.a_connect_can_go())))
     }
 
     /// Whether a CONNECT waits for its turn only, its first step, the read of

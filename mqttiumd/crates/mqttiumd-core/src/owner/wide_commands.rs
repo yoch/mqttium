@@ -272,6 +272,7 @@ fn a_message_to_1025_receivers_is_one_wide_command() {
 fn a_retained_qos0_message_is_wide_by_its_absent_receivers_only() {
     let mut owner = world(MIN_WIDE_TARGETS + 1);
     let first = |owner: &mut Owner, order| {
+        owner.set_wide_place(WidePlace::Anyone);
         let effects = applied(owner, publish(order, Qos::AtMostOnce, true, None));
         let (effect, command) = command(&effects);
         let (wide, publication) = match command.recipe.get().wide() {
@@ -407,7 +408,9 @@ fn the_second_wide_command_waits_for_the_answer() {
     waits(&mut owner, Qos::AtMostOnce, true);
     applied(&mut owner, reply(&first, false));
     assert!(!owner.wide_commands_full());
+    assert_eq!(owner.wide_commands(), 1);
 
+    owner.set_wide_place(WidePlace::Anyone);
     let second = applied(&mut owner, publish(2, Qos::AtMostOnce, true, None));
     waits(&mut owner, Qos::AtLeastOnce, false);
     waits(&mut owner, Qos::AtMostOnce, true);
@@ -422,7 +425,9 @@ fn the_second_wide_command_waits_for_the_answer() {
     };
     applied(&mut owner, answer);
     assert!(!owner.wide_commands_full());
+    assert_eq!(owner.wide_commands(), 2);
 
+    owner.set_wide_place(WidePlace::Anyone);
     applied(&mut owner, publish(3, Qos::ExactlyOnce, false, None));
     waits(&mut owner, Qos::AtMostOnce, true);
 }
@@ -443,8 +448,21 @@ fn a_wide_command_goes_in_its_turn() {
             assert_eq!(need.wake, WakeCondition::WidePlaceFree);
         }
     }
-    owner.set_wide_place(WidePlace::Only(ConnectionGeneration::new(CONN + 1)));
-    applied(&mut owner, publish(9, Qos::AtLeastOnce, false, None));
+    // Those that had the place used it: the next one waits until it is given
+    // again.
+    for (place, qos, retain) in [
+        (
+            WidePlace::Only(ConnectionGeneration::new(CONN + 1)),
+            Qos::AtLeastOnce,
+            false,
+        ),
+        (WidePlace::Anyone, Qos::AtMostOnce, true),
+    ] {
+        let mut owner = world(MIN_WIDE_TARGETS);
+        owner.set_wide_place(place);
+        applied(&mut owner, publish(9, qos, retain, None));
+        assert_eq!(owner.wide_place, WidePlace::Nobody);
+    }
 
     let mut owner = world(MIN_WIDE_TARGETS - 1);
     owner.set_wide_place(WidePlace::Nobody);
@@ -596,6 +614,7 @@ fn an_expired_wide_copy_is_released_once() {
         owner.set_queue_limit(4);
         let kept = applied(&mut owner, publish(1, Qos::AtLeastOnce, false, None));
         applied(&mut owner, reply(&kept, false));
+        owner.set_wide_place(WidePlace::Anyone);
         let mut input = publish(2, Qos::ExactlyOnce, false, None);
         if let Input::Packet {
             packet: InboundPacket::Publish { expiry, .. },

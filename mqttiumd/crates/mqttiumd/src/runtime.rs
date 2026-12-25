@@ -3322,7 +3322,7 @@ impl Runtime<'_> {
         if let Some(runnable) = self.pass_runnable(idle, accepts_drained) {
             return PassEnd::Again(runnable);
         }
-        if self.tell_if_room_waits() {
+        if self.wide_line_moves() || self.tell_if_room_waits() {
             return PassEnd::Again(Runnable::Progress);
         }
         self.settle_wait(now);
@@ -6032,6 +6032,7 @@ impl Runtime<'_> {
         self.note_deferred_push(&input);
         if let Some(input) = self.wait_aside(input) {
             self.deferred_inputs.push_back(input);
+            self.offer_wide_place(None);
         }
     }
 
@@ -6049,6 +6050,7 @@ impl Runtime<'_> {
         };
         let at = page + earlier;
         self.deferred_inputs.insert(at, input);
+        self.offer_wide_place(None);
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
@@ -6303,7 +6305,7 @@ impl Runtime<'_> {
             self.others_went = true;
         }
         if retried {
-            self.line_packet_tried(deferral_connection(&packet));
+            // The place stays kept for it if it was.
             #[cfg(test)]
             DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(refused.get() + 1));
             self.deferred_retries = 0;
@@ -6543,7 +6545,7 @@ impl Runtime<'_> {
                 self.inputs.push_front(release);
             }
         }
-        self.line_packet_tried(Some(generation));
+        self.wide_turn_ends(generation);
         let undisposed = self
             .inputs
             .all()
@@ -9438,7 +9440,6 @@ impl Runtime<'_> {
                 break;
             }
             self.writer_results()?;
-            self.look_at_wide_line();
             let extra = self.inputs.len()
                 + self.ack_inputs.len()
                 + self.control_inputs.len()
@@ -10644,7 +10645,7 @@ impl Runtime<'_> {
                 {
                     self.step_aside(key, Some(packet));
                     if from_retry {
-                        self.line_packet_tried(business);
+                        self.wide_turn_ends(key);
                     }
                 } else {
                     self.defer(packet, need, from_retry)

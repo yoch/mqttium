@@ -1609,6 +1609,9 @@ pub struct Owner {
     /// How many of them have too many targets for the listed kinds
     /// (`Self::wide_commands_full`).
     wide_admissions: usize,
+    /// How many wide commands of messages have gone to the store
+    /// (`Self::wide_commands`).
+    wide_commands: u64,
     /// Whose turn it is for the next of them.
     wide_place: WidePlace,
     /// The per-session bound on queued messages (`queue_bound.rs`).
@@ -1912,6 +1915,7 @@ impl Owner {
             last_finished_delivery: None,
             non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
             wide_admissions: 0,
+            wide_commands: 0,
             wide_place: WidePlace::Anyone,
             queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
             message_now: None,
@@ -6049,7 +6053,9 @@ impl Owner {
                     }
                     self.pubsub
                         .open_stored(publication, dirty_targets.iter().copied());
-                    self.wide_admissions += usize::from(dirty_targets.len() >= MIN_WIDE_TARGETS);
+                    let wide = dirty_targets.len() >= MIN_WIDE_TARGETS;
+                    self.wide_admissions += usize::from(wide);
+                    self.message_went(wide);
                     self.non_inline_targets_by_op
                         .insert(op, (publication, dirty_targets));
                 }

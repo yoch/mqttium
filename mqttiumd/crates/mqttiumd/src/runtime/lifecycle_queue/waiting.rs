@@ -291,13 +291,13 @@ impl LifecycleQueue {
             + self.planned.len()
     }
 
-    /// The CONNECTs that wait here, but those parked behind a session.
+    /// The CONNECTs that wait here, those parked behind a session included.
     pub(in crate::runtime) fn opens_waiting(&self) -> usize {
-        self.opens.len()
+        self.opens.len() + self.parked_count - self.parked_expiries
     }
 
-    /// Whether one of them waits for no earlier operation of its client that
-    /// waits too.
+    /// Whether one of them is not parked, and waits for no earlier operation of
+    /// its client that waits too.
     pub(in crate::runtime) fn an_open_can_go(&self) -> bool {
         let mut opens = self.opens.iter();
         opens.any(|(key, w)| !self.earlier_shares(*key, w))

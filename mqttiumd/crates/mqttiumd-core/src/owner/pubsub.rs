@@ -5850,7 +5850,8 @@ impl Owner {
                     .record_qos0_ingress(connection, flight.origin.ingress_order)?;
                 self.passes_older(input, Some(flight.place));
                 flight.loss_recorded |= self.apply_live(live)?;
-                self.pubsub.retained.submitted(flight);
+                let wide = self.pubsub.retained.submitted(flight);
+                self.message_went(wide);
             }
             Change::RetainedDone { finished, whole } => {
                 let committed = finished.facts.is_some();
@@ -5892,7 +5893,8 @@ impl Owner {
                     .filter(|target| stays.next_if_eq(&target.session).is_none())
                     .map(|target| (target.session, target.revision))
                     .collect();
-                self.pubsub.retained.submitted(flight);
+                let wide = self.pubsub.retained.submitted(flight);
+                self.message_went(wide);
                 self.stored_qos0_answered(gone.into_iter(), false);
             }
             Change::RetainedKept { token, deadline } => {
