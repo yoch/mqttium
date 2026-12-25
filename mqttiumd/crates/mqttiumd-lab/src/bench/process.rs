@@ -211,6 +211,7 @@ fn ack_reason(frame: OutboundFrame) -> Option<&'static str> {
                     "ImplementationSpecificError"
                 }
                 mqttiumd_contract::packet::PubackReason::NotAuthorized => "NotAuthorized",
+                mqttiumd_contract::packet::PubackReason::OverSizeLimit => "OverSizeLimit",
             });
         }
         OutboundFrame::Pubrec { reason, .. } | OutboundFrame::Pubcomp { reason, .. } => reason,
@@ -221,6 +222,7 @@ fn ack_reason(frame: OutboundFrame) -> Option<&'static str> {
         AckReason::QuotaExceeded => "QuotaExceeded",
         AckReason::ImplementationSpecificError => "ImplementationSpecificError",
         AckReason::NotAuthorized => "NotAuthorized",
+        AckReason::OverSizeLimit => "OverSizeLimit",
     })
 }
 

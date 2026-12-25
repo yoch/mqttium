@@ -215,6 +215,14 @@ was reached. By default the number is 57,344: raise
 `mqttiumd_max_retained_messages` for the topics, where it is set lower than its
 greatest value. `max_queued_messages` limits what waits for one client.
 
+A message whose payload is over `message_size_limit` is another case: it would
+be refused at every attempt. No receiver gets it and its client stays
+connected. MQTT 5 answers 0x97; MQTT 3.1.1 answers the plain acknowledgement,
+as for a message that the access rules refuse, since a client that is closed
+instead sends the message again each time it comes back. The journal has a
+`publish_refused` record for each one, with `cause`, `qos`, `payload_bytes` and
+`limit_bytes`.
+
 `mqttiumd_transit_messages_limit` is the limit of the messages in transit, in
 three equal parts: the messages at QoS 0 that wait for the turn of their
 client, those at QoS 1 and 2 loaded from the store to be sent, and the packets

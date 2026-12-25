@@ -2225,7 +2225,7 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
         let reason = match reason {
             AckReason::Success => 0,
             AckReason::PacketIdentifierNotFound => 0x92,
-            AckReason::QuotaExceeded => 0x97,
+            AckReason::QuotaExceeded | AckReason::OverSizeLimit => 0x97,
             AckReason::ImplementationSpecificError => 0x83,
             AckReason::NotAuthorized => 0x87,
         };
@@ -2390,7 +2390,7 @@ pub fn encode_frame_bytes(
         let reason = match reason {
             AckReason::Success => 0,
             AckReason::PacketIdentifierNotFound => 0x92,
-            AckReason::QuotaExceeded => 0x97,
+            AckReason::QuotaExceeded | AckReason::OverSizeLimit => 0x97,
             AckReason::ImplementationSpecificError => 0x83,
             AckReason::NotAuthorized => 0x87,
         };
@@ -2520,13 +2520,15 @@ pub fn encode_frame_bytes(
             0,
         ])),
         // MQTT 3.1.1 has no reason code: a PUBLISH refused for want of the
-        // write right is answered as a success and routed nowhere.
+        // write right or for its size, so at every attempt, is answered as a
+        // success and routed nowhere.
         OutboundFrame::Puback {
             packet_id,
             reason:
                 PubackReason::Success
                 | PubackReason::NoMatchingSubscribers
-                | PubackReason::NotAuthorized,
+                | PubackReason::NotAuthorized
+                | PubackReason::OverSizeLimit,
         } => {
             #[cfg(feature = "mutants")]
             let [high, low] =
@@ -2537,7 +2539,7 @@ pub fn encode_frame_bytes(
         }
         OutboundFrame::Pubrec {
             packet_id,
-            reason: AckReason::Success | AckReason::NotAuthorized,
+            reason: AckReason::Success | AckReason::NotAuthorized | AckReason::OverSizeLimit,
         } => {
             #[cfg(feature = "mutants")]
             if crate::mutant::active(crate::mutant::Mutant::LegacyPubrecAsPuback) {

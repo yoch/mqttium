@@ -271,6 +271,11 @@ pub enum AckReason {
     /// the exchange ends. MQTT 3.1.1 has no reason code: the PUBREC is the
     /// plain one and the publication is routed nowhere.
     NotAuthorized,
+    /// PUBREC refusing a payload over `message_size_limit` (0x97 in MQTT 5).
+    /// Unlike [`Self::QuotaExceeded`] it would be refused at every attempt:
+    /// MQTT 3.1.1 answers it as it does a refused right, since a client whose
+    /// connection is closed instead sends the message again at each return.
+    OverSizeLimit,
 }
 
 impl AckReason {
@@ -307,6 +312,9 @@ pub enum PubackReason {
     /// reason code 0x87): the publication is routed nowhere. MQTT 3.1.1 has
     /// no reason code: the PUBACK is the plain one.
     NotAuthorized,
+    /// The payload is over `message_size_limit`: 0x97 in MQTT 5, the plain
+    /// PUBACK in MQTT 3.1.1 (see [`AckReason::OverSizeLimit`]).
+    OverSizeLimit,
 }
 
 impl PubackReason {
@@ -336,7 +344,7 @@ impl PubackReason {
         match self {
             Self::Success => 0,
             Self::NoMatchingSubscribers => 0x10,
-            Self::QuotaExceeded => 0x97,
+            Self::QuotaExceeded | Self::OverSizeLimit => 0x97,
             Self::ImplementationSpecificError => 0x83,
             Self::NotAuthorized => 0x87,
         }

@@ -14073,6 +14073,27 @@ impl Runtime<'_> {
                         )
                         .map_err(event_failure)?;
                 }
+                if let InboundPacket::Publish { qos, payload, .. } = &packet
+                    && let Some(limit) = self.limits.settings.message_size_limit
+                    && payload.len() as u64 > u64::from(limit)
+                {
+                    // The owner refuses it for its size (`publish_refusal`).
+                    // A client of MQTT 3.1.1 is not told: the journal is.
+                    self.events
+                        .emit(
+                            "publish_refused",
+                            json!({
+                                "connection": generation.get().to_string(),
+                                "details": {
+                                    "cause": "message_size_limit",
+                                    "qos": qos.to_wire(),
+                                    "payload_bytes": payload.len().to_string(),
+                                    "limit_bytes": limit.to_string(),
+                                },
+                            }),
+                        )
+                        .map_err(event_failure)?;
+                }
                 if let InboundPacket::Publish {
                     packet_id: Some(id),
                     qos,
