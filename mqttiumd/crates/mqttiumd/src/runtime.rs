@@ -401,6 +401,9 @@ thread_local! {
     /// (`Runtime::defer` of a retried packet).
     pub(super) static DEFERRED_RETRIES_REFUSED: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+    /// The sessions of this thread's coordinator that had a work turn, in order.
+    pub(super) static WORK_TURNS: std::cell::RefCell<Vec<SessionId>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The step budget of this thread's last drain: as it started, and as
     /// it ended (`Runtime::drain_inputs`).
     pub(super) static DRAIN_BUDGET: std::cell::Cell<(usize, usize)> =
@@ -6093,6 +6096,8 @@ impl Runtime<'_> {
                 return self.inputs.pop_front();
             }
             self.queued_work_sessions.remove(&session);
+            #[cfg(test)]
+            WORK_TURNS.with(|turns| turns.borrow_mut().push(session));
         }
         self.inputs.pop_front()
     }
@@ -11802,7 +11807,12 @@ impl Runtime<'_> {
         }
     }
 
+    /// Without a connection a session has nothing to do in a turn. The step
+    /// that stores a message for it names it, if it has come back by then.
     fn queue_work_turn(&mut self, session: SessionId) {
+        if self.owner.connection_of(session).is_none() {
+            return;
+        }
         if self.ordinary_room() != 0 {
             if self.queued_work_sessions.insert(session) {
                 self.inputs.push_back(Input::WorkAvailable { session });

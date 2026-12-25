@@ -182,3 +182,50 @@ fn one_returned_slot_serves_two_sessions_one_report_made_ready() {
         assert_eq!(got, (Some(b'2'), Some(b'2')));
     });
 }
+
+/// A message stored for clients that are away gives none of them a turn, and
+/// each one gets it when it comes back. One that is connected has its turn.
+#[test]
+fn a_receiver_that_is_away_has_no_turn() {
+    with_runtime(128, |runtime, _| {
+        let names: [&[u8]; 4] = [b"away-1", b"away-2", b"away-3", b"away-4"];
+        let away = names.map(|name| {
+            let (generation, client) = one_slot_subscriber(runtime, name);
+            let session = runtime.peers[&generation].session.unwrap();
+            drop(client);
+            until(runtime, |r| r.owner.connection_of(session).is_none());
+            session
+        });
+        let (publisher, mut publishing) = connected(runtime, b"away-publisher");
+        // The sessions that a message gives a turn.
+        let turns_of = |runtime: &mut Runtime<'_>, publishing: &mut TcpStream, id: u8| {
+            WORK_TURNS.with(|turns| turns.borrow_mut().clear());
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b't', 0, id, 0, id])
+                .unwrap();
+            assert_eq!(served_frame(runtime, publishing).0, 0x40, "PUBACK");
+            until(runtime, |r| {
+                r.inputs.is_empty() && r.pending_work.is_empty() && r.inflight.is_empty()
+            });
+            WORK_TURNS.with(|turns| turns.borrow().clone())
+        };
+        let turns = turns_of(runtime, &mut publishing, 1);
+        assert!(!turns.iter().any(|one| away.contains(one)), "{turns:?}");
+        for name in names {
+            let (generation, mut client) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                receive_maximum: 1,
+                clean_start: false,
+                ..connect_packet(name)
+            };
+            runtime.connect(generation, connect).unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x20, "CONNACK");
+            assert_eq!(delivered(runtime, &mut client).0, 1);
+        }
+        let (generation, mut near) = one_slot_subscriber(runtime, b"near");
+        let session = runtime.peers[&generation].session.unwrap();
+        assert!(turns_of(runtime, &mut publishing, 2).contains(&session));
+        assert_eq!(delivered(runtime, &mut near).0, 2);
+    });
+}
