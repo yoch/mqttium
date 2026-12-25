@@ -914,3 +914,61 @@ fn the_copy_of_a_stored_message_gets_the_only_pubrec() {
         );
     }
 }
+
+/// A SUBSCRIBE waits for a slow store. The other client of the same shard is
+/// sent its messages meanwhile, and none is lost of those published for the one
+/// that waits, before its SUBSCRIBE or after it.
+#[test]
+fn a_suback_that_waits_costs_no_message_of_a_reader() {
+    let broker = Broker::start_with(&["--test-pause", PREPARED, "--delivery-shards", "1"]);
+    let mut waits = Client::connected(&broker, V311, b"slow-waits");
+    waits.subscribe(V311, b"slow/own", 0);
+    let mut beside = Client::connected(&broker, V311, b"slow-beside");
+    beside.subscribe(V311, b"slow/beside", 0);
+    let mut first = Client::connected(&broker, V311, b"slow-first");
+    let mut second = Client::connected(&broker, V311, b"slow-second");
+    let mut elsewhere = Client::connected(&broker, V311, b"slow-elsewhere");
+    first.send(&publish(V311, 1, b"slow/stored", 1, b"held"));
+    assert!(broker.held(PREPARED, 1).is_some(), "the store waits");
+
+    let live = |topic: &[u8], n: u8| {
+        let mut body = Vec::new();
+        bytes_field(topic, &mut body);
+        body.push(n);
+        packet(0x30, &body)
+    };
+    let own: Vec<_> = (0..40u8).map(|n| vec![n]).collect();
+    for n in 0..20 {
+        second.send(&live(b"slow/own", n));
+    }
+    let mut body = vec![0, 2];
+    for n in 0..9u8 {
+        body.extend_from_slice(&[0, 6, b's', b'l', b'o', b'w', b'/', b'0' + n, 0]);
+    }
+    waits.send(&packet(0x82, &body));
+    std::thread::sleep(Duration::from_millis(50));
+    for n in 20..40 {
+        second.send(&live(b"slow/own", n));
+    }
+    for n in 0..100 {
+        elsewhere.send(&live(b"slow/beside", n));
+        let read = legacy_publish_payload(&beside.read(Duration::from_secs(5)));
+        assert_eq!(read, Some((b"slow/beside".to_vec(), vec![n])));
+    }
+    broker.release(PREPARED);
+    let (mut acknowledged, mut read) = (false, Vec::new());
+    while !acknowledged || read.len() < own.len() {
+        match waits.read(Duration::from_secs(5)) {
+            Read1::Packet(0x90, _) => acknowledged = true,
+            other => {
+                let message = legacy_publish_payload(&other);
+                read.push(
+                    message
+                        .unwrap_or_else(|| panic!("{other:02x?} after {read:?}"))
+                        .1,
+                );
+            }
+        }
+    }
+    assert_eq!(read, own);
+}

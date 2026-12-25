@@ -922,10 +922,58 @@ fn a_request_with_the_identifier_of_an_open_exchange_is_served() {
     }
 }
 
+/// A client that reads loses no message of a subscription that it has while it
+/// subscribes to something else, whether that takes one request of the core or
+/// several. Nor does the other client of its shard.
+#[test]
+fn a_client_that_subscribes_loses_no_message_of_its_other_subscriptions() {
+    const TOGETHER: usize = 20;
+    let live = |n: usize| [&b"\0\x04live\0"[..], format!("{n:06}").as_bytes()].concat();
+    for shards in ["0", "1"] {
+        let broker = Broker::start_with(&["--delivery-shards", shards]);
+        let mut publisher = connected(&broker, V5, b"publisher", None);
+        let mut subscribes = connected(&broker, V5, b"subscribes", None);
+        let mut beside = connected(&broker, V5, b"beside", None);
+        for reader in [&mut subscribes, &mut beside] {
+            reader.send(&packet(0x82, &list_body(V5, 1, &[(b"live", Some(0))])));
+            assert_eq!(reader.read(), Read1::Packet(0x90, vec![0, 1, 0, 0]));
+        }
+        for turn in 0..100 {
+            let wanted = turn * TOGETHER..(turn + 1) * TOGETHER;
+            let topics: Vec<_> = (0..[1, 9][turn % 2])
+                .map(|i| format!("else/{turn}/{i}"))
+                .collect();
+            let filters: Vec<_> = topics.iter().map(|t| (t.as_bytes(), Some(0))).collect();
+            let sent: Vec<_> = wanted
+                .clone()
+                .flat_map(|n| packet(0x30, &live(n)))
+                .collect();
+            publisher.send(&sent);
+            subscribes.send(&packet(0x82, &list_body(V5, 2, &filters)));
+            let mut read = Vec::new();
+            for _ in 0..=TOGETHER {
+                match subscribes.read() {
+                    Read1::Packet(0x90, _) => {}
+                    Read1::Packet(0x30, body) => read.push(body),
+                    other => panic!(
+                        "{shards} shards, SUBSCRIBE {turn}: {other:02x?} after {} of {TOGETHER}",
+                        read.len()
+                    ),
+                }
+            }
+            assert_eq!(read, wanted.clone().map(live).collect::<Vec<_>>());
+            for n in wanted {
+                assert_eq!(beside.read(), Read1::Packet(0x30, live(n)));
+            }
+        }
+    }
+}
+
 /// A client reads the SUBACK of its SUBSCRIBE before the messages of its
 /// filters, those kept for it and those published meanwhile. MQTT lets a broker
 /// send them first (3.8.4): this one does not, however many the filters are and
-/// however many requests of the core they take.
+/// however many requests of the core they take. From the first message published
+/// meanwhile that it is sent, it has them all.
 #[test]
 fn the_suback_comes_before_the_messages_of_its_filters_however_many_they_are() {
     for shards in ["0", "1"] {
@@ -956,14 +1004,19 @@ fn the_suback_comes_before_the_messages_of_its_filters_however_many_they_are() {
                 matches!(&first, Read1::Packet(0x90, body) if body.len() == 3 + count),
                 "{shards} shards, {count} filters: {first:02x?}"
             );
-            let (mut kept, mut last) = (0, false);
-            while kept < 3 || !last {
+            let (mut kept, mut last) = (0, None);
+            while kept < 3 || last != Some(99) {
                 let Read1::Packet(first, body) = reader.read() else {
                     panic!("{shards} shards, {count} filters: closed after {kept} kept")
                 };
                 assert_eq!(first >> 4, 3, "{body:02x?}");
-                kept += usize::from(body.ends_with(b"kept"));
-                last |= body.starts_with(b"\0\x04live") && body.ends_with(&[99]);
+                if body.ends_with(b"kept") {
+                    kept += 1;
+                } else {
+                    let n = *body.last().expect("a number");
+                    assert_eq!(last.map_or(n, |before| before + 1), n, "{count} filters");
+                    last = Some(n);
+                }
             }
         }
     }
