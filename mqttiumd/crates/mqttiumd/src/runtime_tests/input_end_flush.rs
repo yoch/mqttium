@@ -859,7 +859,8 @@ fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
 
         // Stage CloseConnection(g0, CapacityExceeded) + CloseConnection(g1, ProtocolError).
         runtime.hold_effects = true;
-        runtime.packet(g0, 0x34, publish_body(9)).unwrap();
+        let one_more = crate::settings::DEFAULT_INFLIGHT + 1;
+        runtime.packet(g0, 0x34, publish_body(one_more)).unwrap();
         runtime.packet(g1, 0x32, publish_body(1)).unwrap();
         runtime.drain_inputs().unwrap();
         runtime.packet(g2, 0xc0, Vec::new()).unwrap(); // queued for nested inline dispatch

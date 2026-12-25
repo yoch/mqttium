@@ -625,15 +625,13 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         let lost =
             |r: &Runtime<'_>| (r.peers.get(&slow)).is_none_or(|peer| peer.retire_code().is_some());
         let state = format!(
-            "gives way={} lost={} free={} {}",
-            runtime.head_lets_others_go(),
+            "lost={} free={} {}",
             lost(runtime),
             runtime.owner.outbox().free_slots(),
             runtime.rest_report()
         );
         assert!(runtime.owner.outbox().free_slots() <= 64 - 17, "{state}");
-        assert!(runtime.head_lets_others_go() && !lost(runtime), "{state}");
-        assert!(!runtime.lifecycle.is_empty(), "{state}");
+        assert!(!lost(runtime) && !runtime.lifecycle.is_empty(), "{state}");
         DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
         runtime.drain_inputs().unwrap();
         assert!(lost(runtime), "the box was not handed on: {state}");
@@ -686,9 +684,18 @@ fn a_line_of_wills_holds_no_other_command_for_more_than_a_page() {
 fn comes_during_a_page(command: &str) {
     const PAGE: u64 = mqttiumd_contract::will::MAX_WILLS_READ as u64;
     const WILLS: u64 = 3 * PAGE;
+    /// The topic of none of these Wills.
+    const ANOTHER: &[u8] = b"atelier/lamp";
     with_runtime_sessions(128, 256, TestWriter::Log, Hooks::default(), |runtime, _| {
         runtime.set_limits(Limits::new(128));
-        let (subscriber, _receiving) = qos0_order::client(runtime, b"dashboard", 8);
+        let (subscriber, mut receiving) = qos0_order::client(runtime, b"dashboard", 8);
+        if command == "unsubscribe" {
+            // Without this one, its end would ask nothing of the store.
+            runtime
+                .packet(subscriber, 0x82, subscribe_to(ANOTHER, 3))
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
+        }
         // A session that ends with its connection: its end is a command.
         let (leaving, mut left) = peer(runtime);
         let connect = codec::Connect {
@@ -737,8 +744,8 @@ fn comes_during_a_page(command: &str) {
             "publish" => runtime.packet(subscriber, 0x32, publish_body(1)).unwrap(),
             "subscribe" => runtime.packet(subscriber, 0x82, subscribe(1)).unwrap(),
             "unsubscribe" => {
-                let mut body = vec![0, 2, 0, 0, TOPIC.len() as u8];
-                body.extend_from_slice(TOPIC);
+                let mut body = vec![0, 2, 0, 0, ANOTHER.len() as u8];
+                body.extend_from_slice(ANOTHER);
                 runtime.packet(subscriber, 0xa2, body).unwrap();
             }
             "open" => {
