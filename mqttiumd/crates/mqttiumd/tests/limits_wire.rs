@@ -2450,6 +2450,121 @@ fn every_subscriber_of_one_filter_gets_the_message() {
     }
 }
 
+/// A client publishes messages to 4,000 receivers without a pause, eight at a
+/// time or the next one at each answer. Clients that connect, more than one
+/// commit of the store takes, and others that publish to one receiver,
+/// subscribe or unsubscribe meanwhile, each without a pause too, wait for one of
+/// these messages at most. The test reads the answers of all on its own
+/// threads: it may see one more before the answer it waits for.
+#[test]
+fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
+    // The default limit of the clients leaves a place for the others.
+    const RECEIVERS: usize = 4_000;
+    const MESSAGES: usize = 24;
+    const ARRIVING: usize = 20;
+    /// The others end when the messages do, a failure included.
+    struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    for mode in ["durable", "log"] {
+        let start = Instant::now();
+        // Nobody reads the messages: the limit lets all of them wait.
+        let room = 4 * RECEIVERS * MESSAGES;
+        let lines = format!("mqttiumd_max_stored_messages {room}\n");
+        let broker = Broker::configured(&lines, &["--storage-mode", mode]);
+        matching_sessions(&broker, "flow", RECEIVERS - 1, "flow/#", "flow/+");
+        matching_sessions(&broker, "few", 1, "few/#", "few/+");
+        elapsed(start, "4,000 receivers");
+        for window in [8, 1] {
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let waits = std::sync::Mutex::new(Vec::new());
+            let without_pause = |what: &'static str, mut once: Box<dyn FnMut() + '_>| {
+                while !done.load(Ordering::Acquire) {
+                    let asked = Instant::now();
+                    once();
+                    let answered = Instant::now();
+                    waits.lock().unwrap().push((what, asked, answered));
+                }
+            };
+            let stored = std::thread::scope(|scope| {
+                let ends = Ends(&done);
+                let (without_pause, addr) = (&without_pause, broker.addr);
+                let (mut source, _) = Client::session(addr, "source", true, 0);
+                let (mut small, _) = Client::session(addr, "small", true, 0);
+                let (mut changing, _) = Client::session(addr, "changing", true, 0);
+                let message = |n: usize| {
+                    let id = u16::try_from(n + 1).unwrap();
+                    publish("flow/x", 1, false, id, None, b"to all")
+                };
+                for n in 0..window {
+                    source.send(&message(n));
+                }
+                scope.spawn(move || {
+                    without_pause(
+                        "a small message",
+                        Box::new(move || {
+                            assert_eq!(small.publish1("few/x", false, 1, None, b"to two"), 0);
+                        }),
+                    );
+                });
+                scope.spawn(move || {
+                    let mut subscribed = false;
+                    without_pause(
+                        "a change",
+                        Box::new(move || {
+                            if subscribed {
+                                changing.unsubscribe(1, &["changing/x"]);
+                            } else {
+                                changing.subscribe(1, &[("changing/x", 1)]);
+                            }
+                            subscribed = !subscribed;
+                        }),
+                    );
+                });
+                for index in 0..ARRIVING {
+                    scope.spawn(move || {
+                        without_pause(
+                            "a CONNECT",
+                            Box::new(move || {
+                                let name = format!("arriving-{index}");
+                                drop(Client::session(addr, &name, true, 0));
+                            }),
+                        );
+                    });
+                }
+                let stored: Vec<Instant> = (0..MESSAGES)
+                    .map(|n| {
+                        assert_eq!(accepted(ack_reason(&source.expect(0x40))), 0);
+                        let stored = Instant::now();
+                        if n + window < MESSAGES {
+                            source.send(&message(n + window));
+                        }
+                        stored
+                    })
+                    .collect();
+                drop(ends);
+                stored
+            });
+            elapsed(start, &format!("{mode}: a flow of {window}"));
+            let mut seen = std::collections::BTreeMap::new();
+            for (what, asked, answered) in waits.into_inner().unwrap() {
+                let during = |at: &&Instant| **at > asked && **at <= answered;
+                *seen
+                    .entry((what, stored.iter().filter(during).count()))
+                    .or_insert(0) += 1;
+            }
+            eprintln!("wide messages before an answer: {seen:?}");
+            assert!(
+                seen.keys().all(|&(_, wide)| wide <= 2),
+                "{mode}, {window} at a time: {seen:?}"
+            );
+        }
+    }
+}
+
 /// The broker is killed at several moments of a message to more receivers
 /// than an ordinary command names: after the restart each of them has it or
 /// none has, and each has it if the publisher was told.
