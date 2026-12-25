@@ -1343,7 +1343,10 @@ fn a_long_message_passes_among_short_ones_that_never_pause() {
     let mut broker = Broker::new(6 * TICK, clients);
     broker.run(1, |_| false);
     let held = broker.bench.count() + broker.bench.reserved();
-    assert!((LIMIT - MIB..LIMIT).contains(&held), "{held}");
+    // A quarter is kept for the connections that hold little; the rest is full
+    // when less than one of these messages is missing.
+    let full = LIMIT - LIMIT / 4;
+    assert!((full - message.length()..LIMIT).contains(&held), "{held}");
     broker.sends(38, Sent::Publish(MIB, 1));
     assert!(broker.run(10, |peers| peers[38].admitted == 1));
     broker.assert_within();
