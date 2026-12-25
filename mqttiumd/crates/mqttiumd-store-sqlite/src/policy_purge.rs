@@ -15,20 +15,20 @@ use mqttiumd_contract::session::MAX_SESSION_OWNER_BYTES;
 use mqttiumd_store_api::{POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, QueuedCount};
 
 /// The obligations of one page in key order after `after`, with what the
-/// policy question needs: the target's owner and ClientID, the topic, the
-/// payload length, and whether a claim holds the copy.
+/// policy question needs: the target's owner and ClientID, the topic, and
+/// whether a claim holds the copy. The payload is not looked up: SQLite reads
+/// whole payloads to find one, and the start visits every message.
 /// The first page, and a page after a cursor: two statements, as a plan
 /// fixed at its first compilation cannot seek a cursor that may be absent
 /// (an optional-cursor `OR` scans the prefix).
 macro_rules! page {
     ($where:literal, $limit:literal) => {
         concat!(
-            "SELECT o.publication,o.idx,o.target,s.id,s.owner,s.client_id,p.topic,y.length,\
+            "SELECT o.publication,o.idx,o.target,s.id,s.owner,s.client_id,p.topic,\
              c.publication IS NOT NULL,o.qos \
              FROM obligations o \
              LEFT JOIN sessions s ON s.id=o.target \
              LEFT JOIN publications p ON p.id=o.publication \
-             LEFT JOIN payloads y ON y.id=p.payload \
              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx ",
             $where,
             " ORDER BY o.publication,o.idx LIMIT ",
@@ -92,15 +92,14 @@ pub(super) fn purge(
             last = Some(delivery);
             let target =
                 SessionId::from_be_slice(reader::borrow_blob(row, 2, 8)?).map_err(|_| Corrupt)?;
-            // Every obligation names a live session, a publication and a
-            // payload: a missing one is corruption, never "nothing to purge".
+            // Every obligation names a live session and a publication: a
+            // missing one is corruption, never "nothing to purge".
             if matches!(row.get_ref(3)?, rusqlite::types::ValueRef::Null)
                 || matches!(row.get_ref(6)?, rusqlite::types::ValueRef::Null)
-                || matches!(row.get_ref(7)?, rusqlite::types::ValueRef::Null)
             {
                 return Err(Fault::Corrupt);
             }
-            if row.get::<_, bool>(8)? {
+            if row.get::<_, bool>(7)? {
                 // Claimed for sending: it finishes (the stated rule).
                 continue;
             }
@@ -113,12 +112,11 @@ pub(super) fn purge(
             if policy.can_read(owner.as_deref(), client, topic) {
                 continue;
             }
-            let payload_len = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
             ended.push(ExpiredDelivery {
                 delivery,
                 target,
-                payload_len,
-                qos: crate::codec::code_qos(row.get(9)?).map_err(|_| Corrupt)?,
+                payload_len: 0,
+                qos: crate::codec::code_qos(row.get(8)?).map_err(|_| Corrupt)?,
             });
         }
     }
@@ -139,8 +137,8 @@ pub(super) fn purge(
     };
     let mut removed =
         BoundedVec::with_capacity(ended.len()).map_err(|_| ReadError::AllocationFailed)?;
-    for item in ended {
-        end_obligation(
+    for mut item in ended {
+        item.payload_len = end_obligation(
             conn,
             meta,
             &item.delivery.publication.to_be_bytes(),

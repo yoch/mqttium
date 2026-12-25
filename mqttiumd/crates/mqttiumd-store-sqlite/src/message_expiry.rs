@@ -317,7 +317,9 @@ fn end_copies(
     if ended as u64 != visited.unclaimed {
         return Err(Fault::Corrupt);
     }
-    release_copies(conn, meta, &publication, visited.unclaimed).map_err(guard_failure)
+    release_copies(conn, meta, &publication, visited.unclaimed)
+        .map(drop)
+        .map_err(guard_failure)
 }
 
 /// The publications after an identity, and those from one. The empty blob is

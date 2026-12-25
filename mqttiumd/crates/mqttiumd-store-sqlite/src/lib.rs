@@ -1994,13 +1994,14 @@ fn stage_release(
     })
 }
 
-/// Ends one obligation and releases exactly what it held.
+/// Ends one obligation and releases exactly what it held: the length of its
+/// payload.
 fn end_obligation(
     conn: &Connection,
     meta: &mut Meta,
     publication: &[u8],
     index: i64,
-) -> Result<(), Abort<AdminRefused>> {
+) -> Result<u64, Abort<AdminRefused>> {
     end_obligation_inner(conn, meta, publication, index, false)
 }
 
@@ -2010,7 +2011,7 @@ fn end_obligation_inner(
     publication: &[u8],
     index: i64,
     outbound_removed: bool,
-) -> Result<(), Abort<AdminRefused>> {
+) -> Result<u64, Abort<AdminRefused>> {
     let removed = if outbound_removed {
         1
     } else {
@@ -2029,13 +2030,14 @@ fn end_obligation_inner(
     release_copies(conn, meta, publication, 1)
 }
 
-/// Releases what `copies` copies of a message held, whose rows have left.
+/// Releases what `copies` copies of a message held, whose rows have left: the
+/// length of its payload.
 fn release_copies(
     conn: &Connection,
     meta: &mut Meta,
     publication: &[u8],
     copies: u64,
-) -> Result<(), Abort<AdminRefused>> {
+) -> Result<u64, Abort<AdminRefused>> {
     let broken = Abort::Refused(AdminRefused::Inconsistent);
     let Some(held) = meta.released.find(conn, publication)? else {
         return Err(broken);
@@ -2048,7 +2050,7 @@ fn release_copies(
     if refs > 0 {
         meta.released.keep(conn, released::Held { refs, ..held })?;
         if !message.retain {
-            return Ok(());
+            return Ok(held.length);
         }
     } else {
         meta.released.forget(&held.payload);
@@ -2064,11 +2066,11 @@ fn release_copies(
             if deleted == 1 {
                 publication_left(meta, message.expiring, message.own_bytes)?;
             }
-            return Ok(());
+            return Ok(held.length);
         }
     }
     discard_completed_publication(conn, meta, publication)?;
-    Ok(())
+    Ok(held.length)
 }
 
 fn admin_refused<T>(refusal: AdminRefused) -> Result<T, Abort<AdminRefused>> {
@@ -5082,6 +5084,9 @@ mod counts_tests;
 
 #[cfg(test)]
 mod work_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod contents_tests;
 
 #[cfg(test)]
 mod retained_cache_tests;
