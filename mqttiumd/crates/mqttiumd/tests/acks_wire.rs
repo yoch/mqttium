@@ -850,6 +850,55 @@ fn a_pubrel_with_reason_0x92_ends_its_exchange_and_the_connection_stays() {
     assert_eq!(client.read(), Read1::Packet(0xd0, vec![]));
 }
 
+/// A SUBSCRIBE and an UNSUBSCRIBE that carry the identifier of a QoS 2
+/// exchange still open, as a device sends them that restarted and counts from
+/// 1 again: the rule on identifiers binds the client alone (MQTT-2.2.1-3,
+/// MQTT-2.3.1-2 in 3.1.1), and each packet has its own answer. The exchange
+/// goes on beside them: the same PUBLISH again is not delivered twice, and its
+/// PUBREL ends it.
+#[test]
+fn a_request_with_the_identifier_of_an_open_exchange_is_served() {
+    for level in [V5, V311] {
+        let broker = Broker::start();
+        let mut client = connected(&broker, level, b"restarted", None);
+        client.send(&packet(0x82, &list_body(level, 9, &[(b"q/2", Some(0))])));
+        assert_eq!(identifier(&client.read()), Some(9), "level {level}");
+        let mut publish = b"\0\x03q/2\0\x01".to_vec();
+        if level == V5 {
+            publish.push(0);
+        }
+        publish.extend_from_slice(b"once");
+        client.send(&packet(0x34, &publish));
+        let mut seen = [client.read(), client.read()];
+        seen.sort_by_key(|read| matches!(read, Read1::Packet(0x50, _)));
+        assert!(
+            matches!(&seen, [Read1::Packet(0x30, _), Read1::Packet(0x50, body)] if body == &[0, 1]),
+            "level {level}: {seen:02x?}"
+        );
+
+        client.send(&packet(0x82, &list_body(level, 1, &[(b"other", Some(0))])));
+        let suback = client.read();
+        assert!(
+            matches!(suback, Read1::Packet(0x90, _)) && identifier(&suback) == Some(1),
+            "level {level}: {suback:02x?}"
+        );
+        client.send(&packet(0xa2, &list_body(level, 1, &[(b"other", None)])));
+        let unsuback = client.read();
+        assert!(
+            matches!(unsuback, Read1::Packet(0xb0, _)) && identifier(&unsuback) == Some(1),
+            "level {level}: {unsuback:02x?}"
+        );
+
+        // DUP: the same message again.
+        client.send(&packet(0x3c, &publish));
+        assert_eq!(client.read(), Read1::Packet(0x50, vec![0, 1]));
+        client.send(&packet(0x62, &[0, 1]));
+        assert_eq!(client.read(), Read1::Packet(0x70, vec![0, 1]));
+        client.send(&packet(0xc0, &[]));
+        assert_eq!(client.read(), Read1::Packet(0xd0, vec![]));
+    }
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).
