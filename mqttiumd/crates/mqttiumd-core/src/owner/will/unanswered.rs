@@ -365,7 +365,7 @@ fn to_many(count: u64) -> Vec<WillIntent> {
     stored
 }
 
-const THEIR_TURN: WidePlace = WidePlace::Only(WideSource::Wills);
+const THEIR_TURN: WidePlace = WidePlace::Only(WideSender::Wills);
 
 /// The passes go on until a Will is sent, which is `sent`, and it is stored.
 fn stored_next(owner: &mut Owner, stored: &[WillIntent], sent: &WillIntent) {

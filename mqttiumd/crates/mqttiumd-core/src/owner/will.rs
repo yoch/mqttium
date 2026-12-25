@@ -15,7 +15,7 @@ pub(super) const PAGE_WORK: u64 = 256;
 /// The most Wills without a last answer at once. No Will is read beyond: one
 /// whose outcome is unknown keeps its place until its receipt is known.
 pub(super) const MAX_UNANSWERED: usize = 64;
-/// The most receivers of a Will that waits for no turn (`WideSource::Wills`).
+/// The most receivers of a Will that waits for no turn (`WideSender::Wills`).
 const MOST_WITHOUT_A_TURN: u32 = super::routing::DEFAULT_TARGETS as u32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -654,7 +654,7 @@ impl Owner {
         // The selection of one that waits for a turn stops at the first receiver
         // too many: it is made again at each pass until then.
         let max_targets = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
-        let most = if self.has_wide_place(WideSource::Wills) {
+        let most = if self.has_wide_place(WideSender::Wills) {
             max_targets
         } else {
             max_targets.min(MOST_WITHOUT_A_TURN)

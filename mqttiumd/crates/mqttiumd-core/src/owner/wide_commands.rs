@@ -432,8 +432,8 @@ fn a_wide_command_goes_in_its_turn() {
     let other = ConnectionGeneration::new(CONN + 2);
     for place in [
         WidePlace::Nobody,
-        WidePlace::Only(WideSource::Client(other)),
-        WidePlace::Only(WideSource::Wills),
+        WidePlace::Only(WideSender::Client(other)),
+        WidePlace::Only(WideSender::Wills),
     ] {
         owner.set_wide_place(place);
         for (qos, retain) in [(Qos::AtLeastOnce, false), (Qos::AtMostOnce, true)] {
@@ -448,7 +448,7 @@ fn a_wide_command_goes_in_its_turn() {
     // again.
     for (place, qos, retain) in [
         (
-            WidePlace::Only(WideSource::Client(ConnectionGeneration::new(CONN + 1))),
+            WidePlace::Only(WideSender::Client(ConnectionGeneration::new(CONN + 1))),
             Qos::AtLeastOnce,
             false,
         ),

@@ -60,11 +60,11 @@ pub(super) fn packed<'a>(
 /// (`Owner::set_wide_place`).
 const MAX_WIDE_COMMANDS: usize = 1;
 
-pub(super) const WILLS_TURN: WidePlace = WidePlace::Only(WideSource::Wills);
+pub(super) const WILLS_TURN: WidePlace = WidePlace::Only(WideSender::Wills);
 
 /// Who sends messages to `MIN_WIDE_TARGETS` receivers or more.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum WideSource {
+pub enum WideSender {
     Client(ConnectionGeneration),
     /// The Wills that are due, all together.
     Wills,
@@ -77,7 +77,7 @@ pub enum WidePlace {
     #[default]
     Anyone,
     /// The one that waited the longest.
-    Only(WideSource),
+    Only(WideSender),
     /// Others go before the next one.
     Nobody,
 }
@@ -116,11 +116,11 @@ impl Owner {
         self.wide_place = place;
     }
 
-    /// Whether a message of `source` to that many receivers may go now.
-    pub(super) fn has_wide_place(&self, source: WideSource) -> bool {
+    /// Whether a message of `sender` to that many receivers may go now.
+    pub(super) fn has_wide_place(&self, sender: WideSender) -> bool {
         let its_turn = match self.wide_place {
             WidePlace::Anyone => true,
-            WidePlace::Only(one) => one == source,
+            WidePlace::Only(one) => one == sender,
             WidePlace::Nobody => false,
         };
         its_turn && !self.wide_commands_full()
@@ -133,7 +133,7 @@ impl Owner {
         connection: ConnectionGeneration,
         count: usize,
     ) -> Result<(), Stop> {
-        if count < MIN_WIDE_TARGETS || self.has_wide_place(WideSource::Client(connection)) {
+        if count < MIN_WIDE_TARGETS || self.has_wide_place(WideSender::Client(connection)) {
             return Ok(());
         }
         Err(Stop::Need(CapacityNeed {
