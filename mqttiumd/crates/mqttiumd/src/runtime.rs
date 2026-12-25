@@ -16653,8 +16653,8 @@ fn nz(v: u32) -> NonZeroU32 {
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
 // check of every test build recomputes each decision with them, and the
-// exploration keeps the candidates it rejected; other builds use the
-// queue, the kept bits and the conditions only.
+// exploration keeps the first candidate, whose faults it must find; other
+// builds use the queue, the kept bits and the conditions only.
 #[allow(dead_code)]
 mod lifecycle_queue;
 mod peer_deadlines;

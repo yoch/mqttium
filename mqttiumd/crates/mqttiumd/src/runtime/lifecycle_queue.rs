@@ -1,15 +1,12 @@
 //! The choice of the lifecycle operations to admit, as pure functions of
 //! who waits and what is live, with the bits of history kept between
-//! cohorts (`Turn`). Three candidates, explored by `tests` with the same
+//! cohorts (`Turn`). Two candidates, explored by `tests` with the same
 //! oracle:
 //!
 //! - `select`: one operation at a time, the leading class refilling the
 //!   live set as it frees places (`Turn::admitted`). The exploration finds
 //!   that nothing ends a cohort while answers keep arriving: the other
 //!   class can wait for ever;
-//! - `select_corrected`: the same, a cohort draining once one of its
-//!   flights finished while the other class waits (`Turn::on_admit`,
-//!   `Turn::on_finish`);
 //! - `plan`: the cohort formed as a set at the empty boundary, nothing
 //!   joining it while the other class has an eligible operation waiting
 //!   (`Turn::on_first`, `Turn::on_unplanned_first`, `Turn::on_empty`).
@@ -120,8 +117,8 @@ pub(super) struct External {
     /// on an empty one is not cut for it: it waits for that set, whatever
     /// its size.
     pub(super) route_deferred: bool,
-    /// A deferred route packet can be retried now (read by the corrected
-    /// rules only: it goes before a new lifecycle operation).
+    /// The set-forming rules: a deferred route packet can be retried now.
+    /// It goes before an operation on an empty lifecycle.
     pub(super) route_retry_ready: bool,
     /// The persistence admits another command.
     pub(super) persist_room: bool,
@@ -174,9 +171,6 @@ pub(super) struct Turn {
     /// The background leads the live cohort (read only while the
     /// lifecycle is not empty).
     pub(super) cohort_bg: bool,
-    /// The corrected rules: a flight of the live cohort has finished, so
-    /// that the cohort drains while the other class waits.
-    pub(super) cohort_draining: bool,
 }
 
 impl Turn {
@@ -192,7 +186,6 @@ impl Turn {
             Self {
                 bg_next: !cohort_bg && background_waits,
                 cohort_bg,
-                cohort_draining: false,
             }
         } else {
             self
@@ -201,42 +194,6 @@ impl Turn {
             turn
         } else {
             turn.background_emptied()
-        }
-    }
-
-    /// The corrected rules: the bits after an operation of `class` joined
-    /// the live set, empty before when `was_empty`, through `select` when
-    /// `from_select` (otherwise a fenced end issued again).
-    #[must_use]
-    pub(super) fn on_admit(self, class: Class, was_empty: bool, from_select: bool) -> Self {
-        if !was_empty {
-            return self;
-        }
-        let bg = class == Class::Background;
-        Self {
-            cohort_bg: bg,
-            cohort_draining: !from_select && bg != self.bg_next,
-            ..self
-        }
-    }
-
-    /// The corrected rules: the bits after a flight left the live set
-    /// (answered, refused, fenced, or replaced by its follow-up),
-    /// `live_after` flights remaining, the background class waiting when
-    /// `background_waits`.
-    #[must_use]
-    pub(super) fn on_finish(self, live_after: usize, background_waits: bool) -> Self {
-        if live_after == 0 {
-            Self {
-                bg_next: !self.cohort_bg && background_waits,
-                cohort_draining: false,
-                ..self
-            }
-        } else {
-            Self {
-                cohort_draining: true,
-                ..self
-            }
         }
     }
 
@@ -421,125 +378,6 @@ fn choose<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
                     continue;
                 }
                 break;
-            }
-            return (Decision::Admit(class, op.key), None);
-        }
-    }
-    (Decision::Nothing, None)
-}
-
-/// The next lifecycle operation to admit under the corrected rules: a
-/// cohort drains once one of its flights finished while the other class
-/// has an eligible operation waiting; an end at full end places is passed
-/// for the opens behind it; eligibility looks at the earlier waiting
-/// operations of the same client and session; a deferred route packet
-/// ready to be retried goes before an idle lifecycle. `interactive` holds
-/// the opens and the closes in one ascending key order.
-pub(super) fn select_corrected<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
-    interactive: &[Entry<C, S, K>],
-    background: &[Entry<C, S, K>],
-    turn: Turn,
-    live: &Live<'_, C, S, K>,
-    ext: &External,
-    limits: Limits,
-) -> Decision {
-    choose_corrected(interactive, background, turn, live, ext, limits).0
-}
-
-impl<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy> Live<'_, C, S, K> {
-    /// Eligibility under the corrected rules: no live flight shares its
-    /// client or session, its session has no fenced end, no earlier
-    /// interactive operation shares its client or session and, for a
-    /// background operation, no interactive close of its session waits.
-    fn eligible_corrected(
-        &self,
-        op: &Entry<C, S, K>,
-        class: Class,
-        interactive: &[Entry<C, S, K>],
-    ) -> bool {
-        let shares = |e: &Entry<C, S, K>| {
-            e.client == op.client || (op.session.is_some() && e.session == op.session)
-        };
-        let live = self
-            .flights
-            .iter()
-            .any(|f| f.client == op.client || (op.session.is_some() && f.session == op.session));
-        let fenced = op.session.is_some() && self.fenced.contains(&op.session);
-        let earlier = match class {
-            Class::Interactive => interactive
-                .iter()
-                .take_while(|e| e.key < op.key)
-                .any(shares),
-            Class::Background => interactive
-                .iter()
-                .any(|e| !e.opens && op.session.is_some() && e.session == op.session),
-        };
-        !(live || fenced || earlier)
-    }
-}
-
-fn choose_corrected<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
-    interactive: &[Entry<C, S, K>],
-    background: &[Entry<C, S, K>],
-    turn: Turn,
-    live: &Live<'_, C, S, K>,
-    ext: &External,
-    limits: Limits,
-) -> (Decision, Option<(Class, u64)>) {
-    if interactive.is_empty() && background.is_empty() {
-        return (Decision::Nothing, None);
-    }
-    let empty = live.is_empty();
-    if !ext.persist_room || ext.control_receipts == 0 || live.fenced_full(limits) {
-        return (Decision::Hold, None);
-    }
-    if empty && ext.route_retry_ready {
-        return (Decision::Hold, None);
-    }
-    if !empty
-        && (ext.route_deferred
-            || live.flights.len() >= limits.places
-            || live.flights.iter().any(|f| f.exclusive))
-    {
-        return (Decision::Hold, None);
-    }
-    let class_of = |bg: bool| {
-        if bg {
-            (Class::Background, background)
-        } else {
-            (Class::Interactive, interactive)
-        }
-    };
-    if !empty && turn.cohort_draining {
-        let (other, ops) = class_of(!turn.cohort_bg);
-        if ops
-            .iter()
-            .any(|op| live.eligible_corrected(op, other, interactive))
-        {
-            return (Decision::Hold, None);
-        }
-    }
-    let bg_leads = if empty {
-        turn.bg_next && !background.is_empty()
-    } else {
-        turn.cohort_bg
-    };
-    let ends_full = live.non_opens() >= limits.places - limits.open_reserve;
-    for bg in [bg_leads, !bg_leads] {
-        let (class, ops) = class_of(bg);
-        if bg && ends_full {
-            continue;
-        }
-        for op in ops {
-            if (!bg && ends_full && !op.opens) || !live.eligible_corrected(op, class, interactive) {
-                continue;
-            }
-            if live.needs_empty(op, ext, limits) {
-                return if empty {
-                    (Decision::Admit(class, op.key), None)
-                } else {
-                    (Decision::Hold, Some((class, op.key)))
-                };
             }
             return (Decision::Admit(class, op.key), None);
         }
@@ -757,9 +595,6 @@ pub(super) enum Variant {
     /// The operation a hold is for is moved behind the others of its
     /// class.
     RotateRefused,
-    /// The corrected rules (`select_corrected`, `Turn::on_admit`,
-    /// `Turn::on_finish`).
-    Corrected,
     /// The set-forming rules (`plan`, `Turn::on_first`, `Turn::on_empty`).
     SetForming,
 }
@@ -783,22 +618,6 @@ pub(super) fn offer<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
     if variant == Variant::DebtClearedWithoutInteractive && interactive.is_empty() {
         turn.bg_next = false;
     }
-    if variant == Variant::Corrected {
-        let (decision, _) = choose_corrected(interactive, background, turn, live, ext, limits);
-        let turn = match decision {
-            Decision::Admit(class, _) => {
-                let left = background.len() - usize::from(class == Class::Background);
-                let turn = turn.on_admit(class, live.is_empty(), true);
-                if left > 0 {
-                    turn
-                } else {
-                    turn.background_emptied()
-                }
-            }
-            Decision::Hold | Decision::Nothing => turn,
-        };
-        return (decision, turn, None);
-    }
     let pass = variant == Variant::PassInteractiveEnds;
     let (decision, refused) = choose(interactive, background, turn, live, ext, limits, pass);
     if variant == Variant::FlipOnOffer {
@@ -807,7 +626,6 @@ pub(super) fn offer<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
             turn = Turn {
                 bg_next: !lead && !background.is_empty(),
                 cohort_bg: lead,
-                cohort_draining: false,
             };
         }
         return (decision, turn, None);
@@ -828,7 +646,7 @@ pub(super) fn offer<C: PartialEq, S: PartialEq + Copy, K: PartialEq + Copy>(
 }
 
 /// The kept bits after a flight left the live set, under `variant`: only
-/// the corrected rules keep anything for it.
+/// the set-forming rules keep anything for it.
 #[cfg(test)]
 pub(super) fn finished(
     variant: Variant,
@@ -837,24 +655,21 @@ pub(super) fn finished(
     background_waits: bool,
 ) -> Turn {
     match variant {
-        Variant::Corrected => turn.on_finish(live_after, background_waits),
         Variant::SetForming if live_after == 0 => turn.on_empty(background_waits),
         _ => turn,
     }
 }
 
-/// The kept bits after a fenced end of `class` joined the live set without
-/// `select`, under `variant`.
+/// The kept bits after a fenced end joined the live set without `select`,
+/// under `variant`.
 #[cfg(test)]
 pub(super) fn reissued(
     variant: Variant,
     turn: Turn,
-    class: Class,
     was_empty: bool,
     background_waits: bool,
 ) -> Turn {
     match variant {
-        Variant::Corrected => turn.on_admit(class, was_empty, false),
         Variant::SetForming if was_empty => turn.on_unplanned_first(background_waits),
         _ => turn,
     }
