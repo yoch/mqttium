@@ -530,7 +530,8 @@ fn a_read_without_room_stops_the_line_of_subscriptions_until_room_returns() {
 /// 64 effects holds 17 for a client that did not read, and whose transport has
 /// ended since. The next pass finds that out as the change that waits gives
 /// way: it hands the box on, to make room for the session end, and the close
-/// of the lost client takes the turn of the change.
+/// of the lost client takes the turn of the change. It is refused, as the first
+/// one has no answer yet, and it is not tried again for the same wake.
 #[test]
 fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
     let gate = Arc::new(TurnGate::default());
@@ -592,8 +593,15 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         assert_eq!(runtime.owner.outbox().free_slots(), 64 - 17, "{state}");
         assert!(runtime.head_lets_others_go() && !lost(runtime), "{state}");
         assert!(!runtime.lifecycle.is_empty(), "{state}");
+        DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
         runtime.drain_inputs().unwrap();
         assert!(lost(runtime), "the box was not handed on: {state}");
+        // The close used the first wake. A step of this pass granted another.
+        assert_eq!(
+            DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get),
+            2,
+            "the change that waits was tried twice for one wake"
+        );
         gate.free();
         assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
         assert_eq!(served_frame(runtime, &mut other_receiving).0, 0x90);

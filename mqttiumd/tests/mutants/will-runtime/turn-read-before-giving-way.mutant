@@ -1,6 +1,6 @@
 --- a/mqttiumd/crates/mqttiumd/src/runtime.rs
 +++ b/mqttiumd/crates/mqttiumd/src/runtime.rs
-@@ -6108,10 +6108,17 @@ impl Runtime<'_> {
+@@ -6108,10 +6108,13 @@ impl Runtime<'_> {
          // else and without moving the others, but for the lifecycle
          // operations that it lets go. That may hand the box on, which may
          // close a client and serve this line: the wake is read again.
@@ -12,10 +12,6 @@
          }
 -        if self.deferred_retries > 0 {
 +        if woken {
-+            assert!(
-+                !self.deferred_inputs.is_empty(),
-+                "no packet waits at the wake that was read"
-+            );
              if let Some(head) = self.deferred_inputs.front() {
                  self.others_went &= !Self::is_subscription_change(head);
                  *from_retry = true;
