@@ -508,12 +508,11 @@ fn each_oracle_catches_its_planted_defect_on_a_kept_seed() {
 /// an unread PUBACK, at K = 0 and K = 2: the old connection's PUBACK held
 /// in its input, the new connection's CONNECT taken, the delivery read
 /// again with DUP by the new connection; every oracle holds, and the kept
-/// text replays to itself. Seeds 960 and 430, the first that reach it in
-/// both modes since the replay's coordinator consumes a signal left on a
-/// runnable pass (75 and 158 before).
+/// text replays to itself. The seeds are the first that reach it in both
+/// modes (`search_takeover_over_an_unread_puback`).
 #[test]
 fn the_generator_reaches_a_takeover_over_an_unread_puback() {
-    for (k, seed) in [(0, 960), (2, 430)] {
+    for (k, seed) in [(0, 459), (2, 226)] {
         let spec = spec(Family::Takeover, k, true);
         let outcome = run_seed(spec, seed, Mutant::None);
         assert!(
