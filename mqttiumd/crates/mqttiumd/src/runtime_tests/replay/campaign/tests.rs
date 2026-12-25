@@ -332,19 +332,19 @@ fn takeover_over_an_unread_puback(executed: &str) -> bool {
             .any(|l| l.starts_with("read A2 ") && l.contains(" dup "))
 }
 
-/// Searches the takeover seeds for that schedule: the kept test needs one that
-/// has it both with the 20 ms tick and without it.
+/// Searches the takeover seeds for that schedule, and names each one as it is
+/// found: the kept test needs one that has it both with the 20 ms tick and
+/// without it.
 #[test]
 #[ignore = "a search for the seed the kept takeover test names"]
 fn search_takeover_over_an_unread_puback() {
-    for k in [0, 2] {
-        let found: Vec<u64> = (0..3000)
-            .filter(|seed| {
-                let outcome = run_seed(spec(Family::Takeover, k, true), *seed, Mutant::None);
-                takeover_over_an_unread_puback(&outcome.executed[0])
-            })
-            .collect();
-        eprintln!("k={k}: takeover over an unread PUBACK at seeds {found:?}");
+    for seed in 0..3000 {
+        for k in [0, 2] {
+            let outcome = run_seed(spec(Family::Takeover, k, true), seed, Mutant::None);
+            if takeover_over_an_unread_puback(&outcome.executed[0]) {
+                eprintln!("k={k}: takeover over an unread PUBACK at seed {seed}");
+            }
+        }
     }
 }
 
