@@ -82,9 +82,10 @@ fn outstanding_collection(runtime: &mut Runtime<'_>) -> usize {
     runtime.hold_receipts_collected = true;
     let (publisher, mut client) = connected(runtime, b"receipts-publisher");
     let mut id = 0u16;
+    let most = 2 * mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER;
     while runtime.held_results.is_empty() {
         id += 1;
-        assert!(id < 512, "no collection was asked for");
+        assert!(usize::from(id) < most, "no collection was asked for");
         let [high, low] = id.to_be_bytes();
         runtime
             .packet(publisher, 0x32, vec![0, 1, b'r', high, low, 0, b'v'])
