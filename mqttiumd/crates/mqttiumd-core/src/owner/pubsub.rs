@@ -6307,9 +6307,13 @@ impl Owner {
                         frontier.is_none() && next.is_none_or(|next| next.order_rev > up_to);
                 }
                 let owed_retained = page_session.is_some_and(|s| self.pubsub.retained.owes(s));
+                // Its own SUBSCRIBE may store copies for it. That of another
+                // client stores none, and nothing would read it again after.
+                let subscribing = self.pubsub.control.as_ref();
+                let subscribing = subscribing.map(|control| control.session);
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
-                    && self.pubsub.control.is_none()
+                    && subscribing.is_none_or(|s| Some(s) != page_session)
                     && !owed_retained;
                 let (page_items, left_out, frontier) = match input {
                     Input::WorkPage {

@@ -1909,6 +1909,29 @@ fn a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0() {
     }
 }
 
+/// A reader is up to date once its session is read to the end, also when another
+/// client subscribes meanwhile: its first message is in order.
+#[test]
+fn a_reader_is_up_to_date_while_another_client_subscribes() {
+    let mut flow = Flow::new();
+    flow.world.owner.enable_inline_claims();
+    asks_at(&mut flow, 11, Qos::AtLeastOnce, 0);
+    flow.commit();
+    asks_at(&mut flow, 12, Qos::AtLeastOnce, 0);
+    flow.read();
+    flow.commit();
+    flow.run();
+    assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"on"));
+    assert_eq!(claimed(flow.lane[0].1.recipe.get()).len(), 2);
+    assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"off"));
+    flow.run();
+    for to in [11, 12] {
+        let had = flow.frames.iter().filter(|frame| frame.0 == to);
+        let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
+        assert_eq!(had, [&b"on"[..], b"off"], "to {to}");
+    }
+}
+
 /// A copy claimed with the commit is the one that its session would read: it has
 /// the RETAIN bit that its subscription asks for and the lifetime of the message,
 /// and is not sent once that is over. The next message does not wait for it then.
