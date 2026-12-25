@@ -262,7 +262,7 @@ fn the_others_wait_for_one_wide_message() {
         assert_eq!(world.runtime.deferred_inputs.len(), 2, "they wait for it");
         let subscribed = |world: &World<'_, '_>| {
             !world.runtime.deferred_by_conn.contains_key(&reader)
-                && !world.runtime.owner.lifecycle_room().control_pending
+                && world.runtime.owner.changes_in_flight() == ChangesInFlight::None
         };
         let mut done: Vec<Done<'_>> = vec![
             Box::new(move |world: &World<'_, '_>| world.stored(small, 1)),
