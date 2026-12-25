@@ -165,6 +165,8 @@ pub(super) struct Connection {
     pub(super) attached: bool,
     /// Its client no longer reads (`Owner::connection_leaves`).
     pub(super) leaves: bool,
+    /// It is owed the SUBACK of several requests (`Owner::owe_suback`).
+    pub(super) suback_owed: bool,
 }
 
 /// See `Connection::unread`.
@@ -357,6 +359,17 @@ impl Connections {
     pub(super) fn leaves(&self, generation: ConnectionGeneration) -> bool {
         self.index_of(generation)
             .is_some_and(|index| self.rows.as_slice()[index].leaves)
+    }
+
+    pub(super) fn set_suback_owed(&mut self, generation: ConnectionGeneration, owed: bool) {
+        if let Some(index) = self.index_of(generation) {
+            self.rows.as_mut_slice()[index].suback_owed = owed;
+        }
+    }
+
+    pub(super) fn suback_owed(&self, generation: ConnectionGeneration) -> bool {
+        self.index_of(generation)
+            .is_some_and(|index| self.rows.as_slice()[index].suback_owed)
     }
 
     /// Nothing is to be read after the last page of `generation`.

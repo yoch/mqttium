@@ -322,6 +322,29 @@ fn unsuback_reason_codes_follow_the_order_of_the_filters() {
     );
 }
 
+/// The answer to an UNSUBSCRIBE says what the session had when it left, a
+/// SUBSCRIBE that is still in the store included.
+#[test]
+fn an_unsubscribe_sent_right_behind_its_subscribe_finds_the_filter() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"behind", None);
+    let away = |id| packet(0xa2, &list_body(V5, id, &[(b"o/5", None), (b"o/6", None)]));
+    client.send(
+        &[
+            packet(0x82, &list_body(V5, 1, &[(b"o/5", Some(1))])),
+            away(2),
+            away(3),
+        ]
+        .concat(),
+    );
+    assert_eq!(client.read(), Read1::Packet(0x90, vec![0, 1, 0, 1]));
+    assert_eq!(client.read(), Read1::Packet(0xb0, vec![0, 2, 0, 0, 0x11]));
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0xb0, vec![0, 3, 0, 0x11, 0x11])
+    );
+}
+
 /// Decodes an MQTT Variable Byte Integer (1..=4 bytes) from the start of
 /// `bytes`, returning `(value, bytes_consumed)`.
 fn read_varint(bytes: &[u8]) -> Option<(usize, usize)> {
@@ -848,6 +871,235 @@ fn a_pubrel_with_reason_0x92_ends_its_exchange_and_the_connection_stays() {
     assert_eq!(client.read(), Read1::Packet(0x70, vec![0, 7, 0x92]));
     client.send(&packet(0xc0, &[]));
     assert_eq!(client.read(), Read1::Packet(0xd0, vec![]));
+}
+
+/// A SUBSCRIBE and an UNSUBSCRIBE that carry the identifier of a QoS 2
+/// exchange still open, as a device sends them that restarted and counts from
+/// 1 again: the rule on identifiers binds the client alone (MQTT-2.2.1-3,
+/// MQTT-2.3.1-2 in 3.1.1), and each packet has its own answer. The exchange
+/// goes on beside them: the same PUBLISH again is not delivered twice, and its
+/// PUBREL ends it.
+#[test]
+fn a_request_with_the_identifier_of_an_open_exchange_is_served() {
+    for level in [V5, V311] {
+        let broker = Broker::start();
+        let mut client = connected(&broker, level, b"restarted", None);
+        client.send(&packet(0x82, &list_body(level, 9, &[(b"q/2", Some(0))])));
+        assert_eq!(identifier(&client.read()), Some(9), "level {level}");
+        let mut publish = b"\0\x03q/2\0\x01".to_vec();
+        if level == V5 {
+            publish.push(0);
+        }
+        publish.extend_from_slice(b"once");
+        client.send(&packet(0x34, &publish));
+        let mut seen = [client.read(), client.read()];
+        seen.sort_by_key(|read| matches!(read, Read1::Packet(0x50, _)));
+        assert!(
+            matches!(&seen, [Read1::Packet(0x30, _), Read1::Packet(0x50, body)] if body == &[0, 1]),
+            "level {level}: {seen:02x?}"
+        );
+
+        client.send(&packet(0x82, &list_body(level, 1, &[(b"other", Some(0))])));
+        let suback = client.read();
+        assert!(
+            matches!(suback, Read1::Packet(0x90, _)) && identifier(&suback) == Some(1),
+            "level {level}: {suback:02x?}"
+        );
+        client.send(&packet(0xa2, &list_body(level, 1, &[(b"other", None)])));
+        let unsuback = client.read();
+        assert!(
+            matches!(unsuback, Read1::Packet(0xb0, _)) && identifier(&unsuback) == Some(1),
+            "level {level}: {unsuback:02x?}"
+        );
+
+        // DUP: the same message again.
+        client.send(&packet(0x3c, &publish));
+        assert_eq!(client.read(), Read1::Packet(0x50, vec![0, 1]));
+        client.send(&packet(0x62, &[0, 1]));
+        assert_eq!(client.read(), Read1::Packet(0x70, vec![0, 1]));
+        client.send(&packet(0xc0, &[]));
+        assert_eq!(client.read(), Read1::Packet(0xd0, vec![]));
+    }
+}
+
+/// A client that reads loses no message of a subscription that it has while it
+/// subscribes to something else, whether that takes one request of the core or
+/// several. Nor does the other client of its shard.
+#[test]
+fn a_client_that_subscribes_loses_no_message_of_its_other_subscriptions() {
+    const TOGETHER: usize = 20;
+    let live = |n: usize| [&b"\0\x04live\0"[..], format!("{n:06}").as_bytes()].concat();
+    for shards in ["0", "1"] {
+        let broker = Broker::start_with(&["--delivery-shards", shards]);
+        let mut publisher = connected(&broker, V5, b"publisher", None);
+        let mut subscribes = connected(&broker, V5, b"subscribes", None);
+        let mut beside = connected(&broker, V5, b"beside", None);
+        for reader in [&mut subscribes, &mut beside] {
+            reader.send(&packet(0x82, &list_body(V5, 1, &[(b"live", Some(0))])));
+            assert_eq!(reader.read(), Read1::Packet(0x90, vec![0, 1, 0, 0]));
+        }
+        for turn in 0..100 {
+            let wanted = turn * TOGETHER..(turn + 1) * TOGETHER;
+            let topics: Vec<_> = (0..[1, 9][turn % 2])
+                .map(|i| format!("else/{turn}/{i}"))
+                .collect();
+            let filters: Vec<_> = topics.iter().map(|t| (t.as_bytes(), Some(0))).collect();
+            let sent: Vec<_> = wanted
+                .clone()
+                .flat_map(|n| packet(0x30, &live(n)))
+                .collect();
+            publisher.send(&sent);
+            subscribes.send(&packet(0x82, &list_body(V5, 2, &filters)));
+            let mut read = Vec::new();
+            for _ in 0..=TOGETHER {
+                match subscribes.read() {
+                    Read1::Packet(0x90, _) => {}
+                    Read1::Packet(0x30, body) => read.push(body),
+                    other => panic!(
+                        "{shards} shards, SUBSCRIBE {turn}: {other:02x?} after {} of {TOGETHER}",
+                        read.len()
+                    ),
+                }
+            }
+            assert_eq!(read, wanted.clone().map(live).collect::<Vec<_>>());
+            for n in wanted {
+                assert_eq!(beside.read(), Read1::Packet(0x30, live(n)));
+            }
+        }
+    }
+}
+
+/// A client reads the SUBACK of its SUBSCRIBE before the messages of its
+/// filters, those kept for it and those published meanwhile. MQTT lets a broker
+/// send them first (3.8.4): this one does not, however many the filters are and
+/// however many requests of the core they take. From the first message published
+/// meanwhile that it is sent, it has them all.
+#[test]
+fn the_suback_comes_before_the_messages_of_its_filters_however_many_they_are() {
+    for shards in ["0", "1"] {
+        let broker = Broker::start_with(&["--delivery-shards", shards]);
+        let mut publisher = connected(&broker, V5, b"publisher", None);
+        for qos in 1..3 {
+            let topic = [b"kept/", &[b'0' + qos][..]].concat();
+            publisher.send(&publish_v5(&topic, qos, true, qos.into(), b"kept"));
+            assert!(matches!(publisher.read(), Read1::Packet(0x40 | 0x50, _)));
+        }
+        publisher.send(&packet(0x31, b"\0\x06kept/0\0kept"));
+        for count in [8, 9, 80] {
+            let mut reader = connected(&broker, V5, format!("reader-{count}").as_bytes(), None);
+            let others: Vec<_> = (4..count).map(|i| format!("other/{i}")).collect();
+            let mut filters = vec![
+                (&b"kept/0"[..], Some(2)),
+                (b"kept/1", Some(2)),
+                (b"kept/2", Some(2)),
+                (b"live", Some(2)),
+            ];
+            filters.extend(others.iter().map(|other| (other.as_bytes(), Some(0))));
+            reader.send(&packet(0x82, &list_body(V5, 1, &filters)));
+            for n in 0..100 {
+                publisher.send(&packet(0x30, &[b"\0\x04live\0", &[n][..]].concat()));
+            }
+            let first = reader.read();
+            assert!(
+                matches!(&first, Read1::Packet(0x90, body) if body.len() == 3 + count),
+                "{shards} shards, {count} filters: {first:02x?}"
+            );
+            let (mut kept, mut last) = (0, None);
+            while kept < 3 || last != Some(99) {
+                let Read1::Packet(first, body) = reader.read() else {
+                    panic!("{shards} shards, {count} filters: closed after {kept} kept")
+                };
+                assert_eq!(first >> 4, 3, "{body:02x?}");
+                if body.ends_with(b"kept") {
+                    kept += 1;
+                } else {
+                    let n = *body.last().expect("a number");
+                    assert_eq!(last.map_or(n, |before| before + 1), n, "{count} filters");
+                    last = Some(n);
+                }
+            }
+        }
+    }
+}
+
+/// A client that subscribes to more goes on receiving what it had: the messages
+/// that wait for the SUBACK come after it, all of them and in their order.
+#[test]
+fn a_client_that_subscribes_to_more_loses_no_message() {
+    for shards in ["0", "1"] {
+        let broker = Broker::start_with(&["--delivery-shards", shards]);
+        let mut publisher = connected(&broker, V5, b"publisher", None);
+        let mut reader = connected(&broker, V5, b"reader", None);
+        reader.send(&packet(0x82, &list_body(V5, 1, &[(b"live", Some(0))])));
+        assert!(matches!(reader.read(), Read1::Packet(0x90, _)));
+        let others: Vec<_> = (0..200).map(|i| format!("other/{i}")).collect();
+        let filters: Vec<_> = (others.iter().map(|other| (other.as_bytes(), Some(0)))).collect();
+        let mut expected = 0u8;
+        for id in 2..5 {
+            reader.send(&packet(0x82, &list_body(V5, id, &filters)));
+            for _ in 0..60 {
+                publisher.send(&packet(0x30, &[b"\0\x04live\0", &[expected][..]].concat()));
+                expected += 1;
+            }
+        }
+        let mut next = 0;
+        while next < expected {
+            match reader.read() {
+                Read1::Packet(0x90, body) => assert_eq!(body.len(), 3 + 200),
+                Read1::Packet(0x30, body) => {
+                    assert_eq!(body.last(), Some(&next), "{shards} shards");
+                    next += 1;
+                }
+                other => panic!("{shards} shards, before {next}: {other:02x?}"),
+            }
+        }
+    }
+}
+
+/// The answer to forty filters is longer than a client takes that announces a
+/// Maximum Packet Size of 32. Its length is known at once: the connection is
+/// closed before the store keeps or forgets any of the filters.
+#[test]
+fn a_request_whose_answer_the_client_cannot_take_changes_nothing() {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, V5, b"publisher", None);
+    // Each return to the session: its state, and what a message on `first` meets.
+    let mut open = |present: u8| {
+        let mut client = Client::open(&broker);
+        // Clean Start off, a session that never expires, 32 bytes at most.
+        client.send(&packet(
+            0x10,
+            b"\0\x04MQTT\x05\0\0\x3c\x0a\x11\xff\xff\xff\xff\x27\0\0\0\x20\0\x06device",
+        ));
+        let accepted = client.read();
+        assert!(
+            matches!(&accepted, Read1::Packet(0x20, body) if body[..2] == [present, 0]),
+            "{accepted:02x?}"
+        );
+        client
+    };
+    let filters: Vec<_> = (0..40).map(|i| format!("many/{i:02}")).collect();
+    let list = |options: Option<u8>| {
+        let filters: Vec<_> = filters.iter().map(|f| (f.as_bytes(), options)).collect();
+        list_body(V5, 9, &filters)
+    };
+    let mut reaches = |reason: &[u8]| {
+        publisher.send(&publish_v5(b"many/00", 1, false, 5, b"x"));
+        let answer = publisher.read();
+        assert_eq!(answer, Read1::Packet(0x40, [&[0, 5], reason].concat()));
+    };
+
+    let mut client = open(0);
+    client.send(&packet(0x82, &list(Some(1))));
+    assert_eq!(client.read(), Read1::Closed);
+    reaches(&[0x10]);
+
+    let mut client = open(1);
+    client.send(&packet(0x82, &list_body(V5, 1, &[(b"many/00", Some(1))])));
+    assert_eq!(client.read(), Read1::Packet(0x90, vec![0, 1, 0, 1]));
+    client.send(&packet(0xa2, &list(None)));
+    assert_eq!(client.read(), Read1::Closed);
+    reaches(&[]);
 }
 
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)

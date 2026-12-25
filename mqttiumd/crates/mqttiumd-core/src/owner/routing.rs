@@ -292,6 +292,11 @@ impl RouteIndex {
         }
     }
 
+    /// The secret of the run (`OwnerConfig::filter_key`).
+    pub(super) const fn key(&self) -> FilterKey {
+        self.key
+    }
+
     pub(super) fn uncovered(&self) -> usize {
         self.uncovered
     }
@@ -1880,17 +1885,7 @@ mod tests {
                 filters: crate::contract::pubsub::FilterList::copy_from(&[bytes(b"a/+")]).unwrap(),
             },
         };
-        apply(&mut owner, remove);
-        let effects = answer_control(
-            &mut owner,
-            StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
-                session: SessionId::new(1),
-                route_revision: Revision::new(2),
-                replayed: 0,
-                replayed_qos0: 0,
-                cutoff_rev: None,
-            }),
-        );
+        let effects = apply(&mut owner, remove);
         assert!(
             matches!(effects.as_slice(),[(_,Effect::EmitFrame {frame:OutboundFrame::Unsuback {results,..},..})] if results.as_slice()==Some(&[0x11][..]))
         );
@@ -1915,7 +1910,7 @@ mod tests {
             &mut owner,
             StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
                 session: SessionId::new(1),
-                route_revision: Revision::new(3),
+                route_revision: Revision::new(2),
                 replayed: 0,
                 replayed_qos0: 0,
                 cutoff_rev: None,

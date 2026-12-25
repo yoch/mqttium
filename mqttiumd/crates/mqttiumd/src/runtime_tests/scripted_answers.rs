@@ -632,6 +632,105 @@ fn a_packet_identifier_is_free_again_after_a_late_answer() {
     });
 }
 
+/// A script: the first answer of a SUBSCRIBE or UNSUBSCRIBE is lost (the
+/// command commits), every other command executes.
+fn lose_first_answer_of_a_request() -> impl FnMut(&Recipe) -> ScriptedReply {
+    let mut lost = false;
+    move |recipe| {
+        let request = matches!(
+            recipe,
+            Recipe::ChangeSubscriptions(_)
+                | Recipe::UpdateSubscriptions(_)
+                | Recipe::ReplaySubscriptions(_)
+                | Recipe::TimedReplaySubscriptions(_)
+        );
+        if request && !lost {
+            lost = true;
+            ScriptedReply::LoseAnswer
+        } else {
+            ScriptedReply::Execute
+        }
+    }
+}
+
+/// A client that gives each of its packets the identifier 1 and does not
+/// wait for the answers, with a store that answers the first request late.
+/// What comes behind that request waits for it, whichever identifier it
+/// carries; then each packet has its own answer, once, in the order of the
+/// packets.
+#[test]
+fn packets_with_one_identifier_behind_a_slow_request_are_answered_in_turn() {
+    const FIRST: &[u8] = b"\0\x01\0\0\x01a\0";
+    const SECOND: &[u8] = b"\0\x01\0\0\x01b\0";
+    const AWAY: &[u8] = b"\0\x01\0\0\x01a";
+    let message = publication(codec::Version::V5, 1, b'm');
+    let cases: [(u8, &[u8], u8); 4] = [
+        (0x82, SECOND, 0x90),
+        (0xa2, AWAY, 0xb0),
+        (0x32, &message, 0x40),
+        (0x34, &message, 0x50),
+    ];
+    for (first, body, answer) in cases {
+        with_world(Config::default(), |world| {
+            let client = world.open(b"one", codec::Version::V5, 64);
+            world.script(lose_first_answer_of_a_request());
+            world.packet(client, 0x82, FIRST);
+            world.packet(client, first, body);
+            world.pass().unwrap();
+            assert!(answers(world, client).is_empty(), "{first:02x}");
+            world.fire_deadlines();
+            for _ in 0..8 {
+                world.pass().unwrap();
+                world.report(client, 8);
+            }
+            assert_eq!(
+                answers(world, client),
+                [(0x90, 1), (answer, 1)],
+                "{first:02x}"
+            );
+        });
+    }
+}
+
+/// The exchange at QoS 2 of identifier 1 is open when a SUBSCRIBE of that
+/// identifier waits for a slow store: the PUBREL behind it ends the exchange,
+/// and both have their own answer, once.
+#[test]
+fn a_pubrel_behind_a_slow_request_of_its_identifier_ends_its_exchange() {
+    with_world(Config::default(), |world| {
+        let v5 = codec::Version::V5;
+        let client = world.open(b"one", v5, 64);
+        world.packet(client, 0x34, &publication(v5, 1, b'm'));
+        for _ in 0..4 {
+            world.pass().unwrap();
+            world.report(client, 8);
+        }
+        world.script(lose_first_answer_of_a_request());
+        world.packet(client, 0x82, b"\0\x01\0\0\x01a\0");
+        world.packet(client, 0x62, &[0, 1]);
+        world.pass().unwrap();
+        world.fire_deadlines();
+        for _ in 0..8 {
+            world.pass().unwrap();
+            world.report(client, 8);
+        }
+        let mut seen = answers(world, client);
+        assert_eq!(seen.remove(0), (0x50, 1));
+        seen.sort_unstable();
+        assert_eq!(seen, [(0x70, 1), (0x90, 1)]);
+    });
+}
+
+/// The kind and the identifier of each answer on the wire of `client` after
+/// its CONNACK, in order.
+fn answers(world: &World<'_>, client: ConnectionGeneration) -> Vec<(u8, u16)> {
+    let written = &world.wires[&client].written;
+    let answered = written.iter().filter(|b| b[0] & 0xf0 != 0x20);
+    answered
+        .map(|b| (b[0], u16::from_be_bytes([b[2], b[3]])))
+        .collect()
+}
+
 // ---------------------------------------------------------------------
 // Capacity: a full box, then one place released.
 

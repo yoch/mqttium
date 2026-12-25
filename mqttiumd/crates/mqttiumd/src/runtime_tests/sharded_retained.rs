@@ -120,6 +120,61 @@ fn a_shard_frame_does_not_overtake_the_suback_of_its_connection() {
     );
 }
 
+/// A SUBACK finds no room in a full output, for one request of the core and for
+/// several. The room that comes back is for it, before the live messages that
+/// its filters may bring; and those go on once it has left.
+#[test]
+fn a_suback_that_found_no_room_goes_first_and_the_live_messages_go_on() {
+    for filters in [1, 9] {
+        with_runtime_layout(
+            128,
+            TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
+            Hooks::default(),
+            |runtime, _| {
+                let (reader, mut client) = connected(runtime, b"room-reader");
+                let (source, _publisher) = connected(runtime, b"room-source");
+                runtime.peers[&reader].io.hold_output(true);
+                for _ in 0..net::OUTPUT_SLOTS {
+                    runtime.packet(reader, 0xc0, Vec::new()).unwrap();
+                    runtime.drain_inputs().unwrap();
+                }
+                let mut body = vec![0, 1, 0];
+                for i in 0..filters {
+                    body.extend_from_slice(&[0, 1, b't' - i, 0]);
+                }
+                runtime.packet(reader, 0x82, body).unwrap();
+                until(runtime, |r| r.peers[&reader].io.suback_refused());
+                let handle = runtime.peers[&reader].io.outgoing_handle();
+                let live = || {
+                    let sent = handle.try_send_live(net::Write {
+                        expiry: None,
+                        correlation: None,
+                        bytes: net::FrameBytes::from(vec![0x30, 5, 0, 1, b't', 0, b'v']),
+                        payload: None,
+                        report: net::WriteReport::None,
+                        live: None,
+                    });
+                    sent.is_ok()
+                };
+                runtime.peers[&reader].io.hold_output(false);
+                for _ in 0..net::OUTPUT_SLOTS {
+                    assert_eq!(read_frame(&mut client).0, 0xd0);
+                }
+                assert!(
+                    !live(),
+                    "{filters} filters: a live message before the SUBACK"
+                );
+                assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+                assert!(live(), "{filters} filters");
+                assert_eq!(served_frame(runtime, &mut client).0, 0x30);
+                let sent = vec![0, 1, b't', 0, b'w'];
+                runtime.packet(source, 0x30, sent.clone()).unwrap();
+                assert_eq!(served_frame(runtime, &mut client), (0x30, sent));
+            },
+        );
+    }
+}
+
 #[test]
 fn sharded_retained_qos0_waits_for_its_subscriber_and_stays_with_its_generation() {
     with_runtime_layout(

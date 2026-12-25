@@ -549,6 +549,7 @@ impl Owner {
             leased: false,
             attached: true,
             leaves: false,
+            suback_owed: false,
         };
         if let Some(cidx) = self.pubsub.connection(connection) {
             self.pubsub.connections.replace(cidx, settings)?;

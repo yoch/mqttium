@@ -5343,14 +5343,20 @@ impl EffectSink for ShardSink<'_> {
                                 Ok(taken) => taken,
                                 Err(_) => unreachable!("matched Effect::EmitQos0"),
                             };
-                            match sess.outgoing.try_send_outgoing(Write {
+                            let write = Write {
                                 expiry: write_expiry,
                                 correlation: Some((id, connection)),
                                 bytes: encoded.header,
                                 payload,
                                 report: WriteReport::Complete,
                                 live: None,
-                            }) {
+                            };
+                            let sent = if cause == DeliveryCause::RetainedReplay {
+                                sess.outgoing.try_send_outgoing(write)
+                            } else {
+                                sess.outgoing.try_send_live(write)
+                            };
+                            match sent {
                                 Ok(()) => Ok((sess.last_frame.follow(id), live)),
                                 Err(TrySendError::Full(frame))
                                     if cause == DeliveryCause::RetainedReplay =>

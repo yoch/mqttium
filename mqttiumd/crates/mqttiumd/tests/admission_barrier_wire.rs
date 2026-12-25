@@ -550,7 +550,15 @@ impl ComesBack {
     /// its session on another connection. That connection is answered first,
     /// then the message is stored and `reader` has it. `back` has read its
     /// CONNACK only.
-    fn before_its_copy((level, shards): (u8, &str), qos: u8) -> Self {
+    fn before_its_copy(run: (u8, &str), qos: u8) -> Self {
+        let mut comes = Self::while_its_message_is_stored(run, qos);
+        comes.stored();
+        comes
+    }
+
+    /// The same, before the message is stored: its admission is the next one
+    /// to let through (`stored`).
+    fn while_its_message_is_stored((level, shards): (u8, &str), qos: u8) -> Self {
         // Messages that keep the store busy: a session comes back between two
         // of them, before the message of the publisher that waits behind.
         const AHEAD: u16 = 4;
@@ -595,16 +603,22 @@ impl ComesBack {
             Some(true),
             "conformance-guard: resumed-before-the-message-is-stored"
         );
-        comes.admits();
-        assert_eq!(
-            comes.read(1),
-            [b"first"],
-            "conformance-guard: message-stored"
-        );
         comes
     }
 
+    /// The first message of the publisher is stored, and `reader` has it.
+    #[track_caller]
+    fn stored(&mut self) {
+        self.admits();
+        assert_eq!(
+            self.read(1),
+            [b"first"],
+            "conformance-guard: message-stored"
+        );
+    }
+
     /// Lets the next admission through, once it is held.
+    #[track_caller]
     fn admits(&mut self) {
         self.admitted += 1;
         assert!(
@@ -616,6 +630,7 @@ impl ComesBack {
     }
 
     /// The next `count` payloads of `reader`.
+    #[track_caller]
     fn read(&mut self, count: usize) -> Vec<Vec<u8>> {
         (0..count)
             .map(|_| match self.reader.read(Duration::from_secs(5)) {
@@ -630,6 +645,7 @@ impl ComesBack {
     }
 
     /// What `reader` still has, up to a last message of another client.
+    #[track_caller]
     fn rest(mut self) -> Vec<Vec<u8>> {
         self.other
             .send(&publish(self.level, 1, b"back/t", 9, b"last"));
@@ -734,6 +750,144 @@ fn a_message_sent_after_a_copy_is_not_taken_for_it() {
     }
 }
 
+/// A client that lost its state while its message was being stored counts its
+/// identifiers from the start again. Its next message has the identifier of the
+/// first, and is stored and acknowledged for itself, whatever the QoS of both.
+/// DUP makes no difference: it is set too when the next message was lost with a
+/// connection before the broker had it.
+#[test]
+fn a_message_under_the_identifier_of_one_being_stored_is_stored_too() {
+    for run in [RETURNS[0], RETURNS[2]] {
+        let level = run.0;
+        for (first, second, dup) in [(1, 1, true), (1, 2, false), (2, 1, false), (2, 2, true)] {
+            let case = format!("level {level}, QoS {first} then {second}, DUP {dup}");
+            let mut comes = ComesBack::while_its_message_is_stored(run, first);
+            let mut next = publish(level, second, b"back/t", 7, b"second");
+            if dup {
+                next = copy_of(next);
+            }
+            comes.back.send(&next);
+            assert_eq!(comes.back.until_pong(), [], "{case}: nothing is stored yet");
+            comes.admits();
+            assert!(
+                comes.broker.held(PREPARED, comes.admitted + 1).is_some(),
+                "{case}: the second message goes to the store"
+            );
+            assert_eq!(
+                comes.back.until_pong(),
+                [],
+                "{case}: no answer of the first"
+            );
+            comes.admits();
+            let answer = comes.back.read(Duration::from_secs(5));
+            let wanted = if second == 1 { 0x40 } else { 0x50 };
+            assert!(accepting(&answer, wanted), "{case}: {answer:02x?}");
+            // The reader has the first one now only: the store, which its
+            // delivery needs too, was held at the second.
+            assert_eq!(
+                comes.read(2),
+                [b"first".to_vec(), b"second".to_vec()],
+                "{case}: both, in their order"
+            );
+            assert_eq!(comes.rest(), Vec::<Vec<u8>>::new(), "{case}: once each");
+        }
+    }
+}
+
+/// The same once the first message is stored at QoS 2 and waits for a PUBREL
+/// that its client has forgotten. The first message stays delivered, once.
+#[test]
+fn a_message_under_the_identifier_of_one_that_waits_for_its_pubrel_is_stored_too() {
+    for run in [RETURNS[0], RETURNS[2]] {
+        let level = run.0;
+        for (second, dup) in [(1, false), (2, false), (2, true)] {
+            let case = format!("level {level}, QoS 2 then {second}, DUP {dup}");
+            let mut comes = ComesBack::before_its_copy(run, 2);
+            let mut next = publish(level, second, b"back/t", 7, b"second");
+            if dup {
+                next = copy_of(next);
+            }
+            comes.back.send(&next);
+            assert!(
+                comes.broker.held(PREPARED, comes.admitted + 1).is_some(),
+                "{case}: the second message goes to the store"
+            );
+            assert_eq!(
+                comes.back.until_pong(),
+                [],
+                "{case}: no answer of the first"
+            );
+            comes.admits();
+            let answer = comes.back.read(Duration::from_secs(5));
+            let wanted = if second == 1 { 0x40 } else { 0x50 };
+            assert!(accepting(&answer, wanted), "{case}: {answer:02x?}");
+            if second == 2 {
+                comes.back.send(&packet(0x62, &7u16.to_be_bytes()));
+                let ended = comes.back.read(Duration::from_secs(5));
+                assert!(accepting(&ended, 0x70), "{case}: {ended:02x?}");
+            }
+            assert_eq!(comes.rest(), [b"second".to_vec()], "{case}: once each");
+        }
+    }
+}
+
+/// The first message stays owed to a reader that is away when the second takes
+/// its identifier: the reader has each once.
+#[test]
+fn a_message_whose_identifier_was_taken_is_still_owed_to_its_reader() {
+    for run in [RETURNS[0], RETURNS[2]] {
+        let level = run.0;
+        let broker = Broker::start_with(&["--delivery-shards", run.1]);
+        let session = |client_id: &[u8]| {
+            let mut client = Client::resuming(&broker, level, client_id);
+            assert!(client.resumed(Duration::from_secs(5)).is_some());
+            client
+        };
+        session(b"away").subscribe(level, b"back/t", 1);
+        for payload in [&b"first"[..], b"second"] {
+            // Its PUBREL never comes: the client starts again.
+            let mut publisher = session(b"back");
+            publisher.send(&publish(level, 2, b"back/t", 7, payload));
+            let answer = publisher.read(Duration::from_secs(5));
+            assert!(accepting(&answer, 0x50), "level {level}: {answer:02x?}");
+        }
+        let mut reader = session(b"away");
+        let mut read = Vec::new();
+        for _ in 0..2 {
+            let Read1::Packet(_, body) = reader.read(Duration::from_secs(5)) else {
+                break;
+            };
+            // `back/t`, the identifier, then no property.
+            read.push(body[2 + 6 + 2 + usize::from(level == V5)..].to_vec());
+        }
+        assert_eq!(read, [&b"first"[..], b"second"], "level {level}");
+        assert_eq!(reader.until_pong(), [], "level {level}: once each");
+    }
+}
+
+/// The same bytes again at QoS 2 are a copy, with DUP or without it, as some
+/// clients send them: one PUBREC, and the message is delivered once.
+#[test]
+fn the_same_content_again_at_qos_2_is_a_copy_whatever_dup_says() {
+    for run in [RETURNS[0], RETURNS[2]] {
+        let level = run.0;
+        for dup in [false, true] {
+            let mut comes = ComesBack::before_its_copy(run, 2);
+            let mut again = publish(level, 2, b"back/t", 7, b"first");
+            if dup {
+                again = copy_of(again);
+            }
+            comes.back.send(&again);
+            let answers = comes.back.until_pong();
+            assert!(
+                answers.len() == 1 && accepting(&answers[0], 0x50),
+                "level {level}, DUP {dup}: {answers:02x?}"
+            );
+            assert_eq!(comes.rest(), [] as [Vec<u8>; 0], "level {level}, DUP {dup}");
+        }
+    }
+}
+
 /// The same for the PUBREC of a message at QoS 2: the copy gets the only one,
 /// and a new message with the identifier has its own exchange.
 #[test]
@@ -770,4 +924,62 @@ fn the_copy_of_a_stored_message_gets_the_only_pubrec() {
             "level {level}: each message once"
         );
     }
+}
+
+/// A SUBSCRIBE waits for a slow store. The other client of the same shard is
+/// sent its messages meanwhile, and none is lost of those published for the one
+/// that waits, before its SUBSCRIBE or after it.
+#[test]
+fn a_suback_that_waits_costs_no_message_of_a_reader() {
+    let broker = Broker::start_with(&["--test-pause", PREPARED, "--delivery-shards", "1"]);
+    let mut waits = Client::connected(&broker, V311, b"slow-waits");
+    waits.subscribe(V311, b"slow/own", 0);
+    let mut beside = Client::connected(&broker, V311, b"slow-beside");
+    beside.subscribe(V311, b"slow/beside", 0);
+    let mut first = Client::connected(&broker, V311, b"slow-first");
+    let mut second = Client::connected(&broker, V311, b"slow-second");
+    let mut elsewhere = Client::connected(&broker, V311, b"slow-elsewhere");
+    first.send(&publish(V311, 1, b"slow/stored", 1, b"held"));
+    assert!(broker.held(PREPARED, 1).is_some(), "the store waits");
+
+    let live = |topic: &[u8], n: u8| {
+        let mut body = Vec::new();
+        bytes_field(topic, &mut body);
+        body.push(n);
+        packet(0x30, &body)
+    };
+    let own: Vec<_> = (0..40u8).map(|n| vec![n]).collect();
+    for n in 0..20 {
+        second.send(&live(b"slow/own", n));
+    }
+    let mut body = vec![0, 2];
+    for n in 0..9u8 {
+        body.extend_from_slice(&[0, 6, b's', b'l', b'o', b'w', b'/', b'0' + n, 0]);
+    }
+    waits.send(&packet(0x82, &body));
+    std::thread::sleep(Duration::from_millis(50));
+    for n in 20..40 {
+        second.send(&live(b"slow/own", n));
+    }
+    for n in 0..100 {
+        elsewhere.send(&live(b"slow/beside", n));
+        let read = legacy_publish_payload(&beside.read(Duration::from_secs(5)));
+        assert_eq!(read, Some((b"slow/beside".to_vec(), vec![n])));
+    }
+    broker.release(PREPARED);
+    let (mut acknowledged, mut read) = (false, Vec::new());
+    while !acknowledged || read.len() < own.len() {
+        match waits.read(Duration::from_secs(5)) {
+            Read1::Packet(0x90, _) => acknowledged = true,
+            other => {
+                let message = legacy_publish_payload(&other);
+                read.push(
+                    message
+                        .unwrap_or_else(|| panic!("{other:02x?} after {read:?}"))
+                        .1,
+                );
+            }
+        }
+    }
+    assert_eq!(read, own);
 }

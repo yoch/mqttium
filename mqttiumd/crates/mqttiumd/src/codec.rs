@@ -187,6 +187,20 @@ impl FilterRequests {
         self.at == body.len()
     }
 
+    /// The bytes of its acknowledgement (`encode_filter_ack`), known before the
+    /// first request is served: they depend on the number of filters alone.
+    #[must_use]
+    pub fn answer_len(&self) -> usize {
+        let codes = match self.version {
+            Version::V5 => 1 + self.filters,
+            Version::V311 if self.unsubscribe => 0,
+            Version::V311 => self.filters,
+        };
+        let remaining = 2 + codes;
+        let more = [128, 16_384, 2_097_152].iter().filter(|&&n| remaining >= n);
+        2 + more.count() + remaining
+    }
+
     /// The next unit request, of `MAX_FILTERS` filters at most, none after
     /// the last. The codes of the filters before it that the core is not given
     /// go to `codes`: those of the request before are there already.
@@ -3418,6 +3432,40 @@ mod tests {
         );
         assert!(super::decode(0x38, b"\0\x01t\0p", BOUNDS).is_err());
     }
+    /// The length of the one acknowledgement is known before the first request:
+    /// on both sides of each length of its header.
+    #[test]
+    fn the_length_of_the_acknowledgement_follows_from_the_number_of_filters() {
+        for version in [Version::V5, Version::V311] {
+            for unsubscribe in [false, true] {
+                for filters in [9, 124, 125, 126, 16_380, 16_381, 16_382] {
+                    let mut body = vec![0, 1];
+                    if version == Version::V5 {
+                        body.push(0);
+                    }
+                    for _ in 0..filters {
+                        body.extend_from_slice(&[0, 1, b'a']);
+                        if !unsubscribe {
+                            body.push(0);
+                        }
+                    }
+                    let Ok(Packet::Requests(requests)) =
+                        super::subscribe(version, &body, unsubscribe, BOUNDS)
+                    else {
+                        panic!("{filters} filters are several requests")
+                    };
+                    let answer = super::encode_filter_ack(
+                        version,
+                        requests.packet_id,
+                        unsubscribe,
+                        &vec![0; filters],
+                    );
+                    assert_eq!(requests.answer_len(), answer.unwrap().len(), "{filters}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds() {
         use mqttiumd_contract::{ids::OutboundPacketId, pubsub::FilterResults};

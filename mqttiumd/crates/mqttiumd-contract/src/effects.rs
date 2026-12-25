@@ -375,6 +375,14 @@ pub enum Input {
         ingress_order: u64,
         packet: InboundPacket,
     },
+    /// A new message waits on `connection` for the end of the exchange that
+    /// holds its Packet Identifier: its client left that exchange on an earlier
+    /// connection, and has forgotten it. The owner releases the exchange, and
+    /// answers nobody.
+    ReplaceExchange {
+        connection: ConnectionGeneration,
+        packet_id: InboundPacketId,
+    },
     /// A PUBACK whose association was frozen by the adapter before entering
     /// its input queue. `None` is a completed observation without a target,
     /// never a request to look up the current occupant later. Product TCP

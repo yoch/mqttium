@@ -757,6 +757,7 @@ default, or with more than 200 `/`, is refused for itself (0x97, 0x80 in MQTT
 for every client, where 0x8F would say that this client may not use the filter.
 An UNSUBSCRIBE takes a filter of any length, which may be stored since a larger
 setting; one with more than 200 `/` holds no subscription (0x11 in MQTT 5). A
+filter that the client is not subscribed to is answered without the store. A
 topic name has the same two bounds: a PUBLISH past one closes the connection
 (0x90), and a CONNECT whose Will is past one is refused (0x90, return code 3 in
 MQTT 3.1.1).
@@ -1328,10 +1329,24 @@ its resolution
 
 After PUBACK is sent another PUBLISH with the same identifier is a new
 occurrence, even with DUP or equal bytes (MQTT-4.3.2-5). Lost PUBACK/restart can
-therefore create another admission. Before knowledge of admission, internal
-replay keeps its operation identity. Retained ACK effects freeze ingress order;
-old receipts cannot finish a new occurrence or release its credit. Completion
-also checks QoS/packet kind: PUBACK for 1, PUBCOMP or negative PUBREC for 2.
+therefore create another admission.
+
+A client that comes back may have lost its state, and count its identifiers from
+1 again. So a PUBLISH that has, on another connection, the identifier of an
+exchange still open is a copy of its message in one case only: both are at QoS 2,
+and the content is the same, or the broker has forgotten it by restarting. The
+content is the topic, the payload, RETAIN and the properties without the expiry;
+DUP is not looked at. Any other is a new message. If the open exchange is at
+QoS 1, the new message is stored beside it, and only the new one is
+acknowledged. If it is at QoS 2, the new message waits until that exchange has
+ended, as with a PUBREL. Whoever was owed the first message still receives it. A
+client that comes back while its QoS 1 messages are being stored, and sends them
+again, therefore has them stored twice.
+
+Before knowledge of admission, internal replay keeps its operation identity.
+Retained ACK effects freeze ingress order; old receipts cannot finish a new
+occurrence or release its credit. Completion also checks QoS/packet kind: PUBACK
+for 1, PUBCOMP or negative PUBREC for 2.
 
 Receive Maximum uses actual bounded terminal-ACK wire progress rather than
 waiting for ordinary Written callbacks. Connection/effect/occurrence/QoS guards

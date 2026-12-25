@@ -1197,6 +1197,20 @@ fn broker_own_close(code: &str) -> bool {
     matches!(code, "outgoing_packet_limit" | "outgoing_encode_failed")
 }
 
+/// `Owner::owe_suback`, told to the shard that keeps the lane of `session` too,
+/// before any message that the core takes after it.
+fn owe_suback(
+    owner: &mut Owner,
+    shards: Option<&mut crate::delivery_shard::ShardPool>,
+    session: SessionId,
+    owed: bool,
+) {
+    owner.owe_suback(session, owed);
+    if let Some(shards) = shards {
+        shards.hold_qos0(session, false, owner.stored_qos0_open(session));
+    }
+}
+
 /// What the journal says of a SUBSCRIBE with a filter that its client may not
 /// use, once for each.
 fn subscribe_denied(generation: ConnectionGeneration) -> serde_json::Value {
@@ -6312,9 +6326,6 @@ impl Runtime<'_> {
         ) else {
             return self.close(generation, "failure_without_wire_ack");
         };
-        if bytes.len() > p.max_packet as usize {
-            return self.close(generation, "outgoing_packet_limit");
-        }
         #[cfg(feature = "mutants")]
         let bytes = crate::mutant::assembled_suback(version, unsubscribe, bytes);
         let write = net::Write {
@@ -6335,11 +6346,11 @@ impl Runtime<'_> {
             cold.requests = None;
             p.gc_cold();
             self.progress = self.progress.wrapping_add(1);
-            if let Some(session) = notify_session
-                && self.shards.is_some()
-                && self.pending_suback_notify.remove(&session)
-            {
-                self.notify_work(session)?;
+            if let Some(session) = notify_session {
+                owe_suback(&mut self.owner, self.shards.as_mut(), session, false);
+                if !shards_active || self.pending_suback_notify.remove(&session) {
+                    self.notify_work(session)?;
+                }
             }
         }
         Ok(())
@@ -10170,6 +10181,12 @@ impl Runtime<'_> {
                 facts.unbounded_work = true;
                 facts.may_change_timers = has_timers;
             }
+            // As a PUBREL (`classify_input`).
+            Input::ReplaceExchange { .. } => {
+                facts.fast_batch_step = true;
+                facts.may_change_timers = has_timers;
+                facts.stepped_release = true;
+            }
             Input::ConnectionSettings { connection, .. } => {
                 facts.settings = Some(*connection);
                 facts.may_change_timers = has_timers;
@@ -10770,6 +10787,14 @@ impl Runtime<'_> {
                     self.peer_deadlines
                         .arm(key, peer, self.started, self.progress_at);
                     self.pending_peers.insert(key);
+                }
+                // An exchange that its client has forgotten has the identifier
+                // of the packet: no PUBREL ends it. It ends at the next step,
+                // and the packet waits for that like for any other.
+                if need.resource == Resource::ExchangeSlots
+                    && let Some(end) = self.owner.replaced_by(&packet)
+                {
+                    self.inputs.push_front(end);
                 }
                 if need.wake == WakeCondition::WidePlaceFree
                     && let Some(key) = business
@@ -14098,13 +14123,25 @@ impl Runtime<'_> {
                 if !p.connected {
                     return self.close(generation, "packet_before_connack");
                 }
-                if shards_active && !requests.unsubscribe {
-                    p.io.owe_suback();
+                // Known before the first of its requests, which the store keeps.
+                if requests.answer_len() > p.max_packet as usize {
+                    return self.close(generation, "outgoing_packet_limit");
                 }
-                let cold = p.cold_mut();
-                if cold.requests.is_some() {
+                if p.cold
+                    .as_deref()
+                    .is_some_and(|cold| cold.requests.is_some())
+                {
                     return Err(Failure::plain("requests_overlap"));
                 }
+                if !requests.unsubscribe {
+                    if shards_active {
+                        p.io.owe_suback();
+                    }
+                    if let Some(session) = p.session {
+                        owe_suback(&mut self.owner, self.shards.as_mut(), session, true);
+                    }
+                }
+                let cold = p.cold_mut();
                 cold.requests = Some(Requests {
                     left: requests,
                     body,

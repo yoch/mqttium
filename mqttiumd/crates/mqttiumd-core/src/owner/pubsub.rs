@@ -338,7 +338,8 @@ pub(super) struct Qos0Hold {
     /// The reads of this connection have passed the bound.
     passed: bool,
     /// A command submitted before the session came back, or a retained replay
-    /// under way, may still store one for it (`Owner::stored_qos0_open`).
+    /// under way, may still store one for it, or it is owed a SUBACK
+    /// (`Owner::stored_qos0_open`).
     awaits: bool,
 }
 
@@ -1388,13 +1389,21 @@ impl State {
         self.deliveries.active(generation)
     }
 
+    /// Whether one more message at QoS 1 or 2 may be sent to `connection`: its
+    /// Receive Maximum is not reached, and no SUBACK goes before it.
+    fn takes_message(&self, connection: &Connection) -> bool {
+        !connection.suback_owed
+            && self.active(connection.generation) < usize::from(connection.receive_maximum)
+    }
+
     /// Whether one more QoS 0 delivery of `session` may be consumed for
     /// `generation` (record 0063). None once its client no longer reads: the
-    /// next connection gets them.
+    /// next connection gets them. None before a SUBACK that it is owed.
     fn qos0_consume_room(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         self.deliveries
             .qos0_consumed_below(session, generation, QOS0_CONSUMED_WINDOW)
             && !self.connections.leaves(generation)
+            && !self.connections.suback_owed(generation)
     }
 
     fn next_send(
@@ -1651,7 +1660,7 @@ impl Owner {
             return None;
         }
         let settings = self.pubsub.connections.as_slice()[index];
-        let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
+        let room = self.pubsub.takes_message(&settings);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
         if let Some(sd) = sd
             && !sd.all.is_empty()
@@ -1758,7 +1767,7 @@ impl Owner {
     /// `hold_qos0`, on the owner that keeps the lane of `session`; `awaits`
     /// is `stored_qos0_open`.
     pub fn raise_qos0_hold(&mut self, session: SessionId, stored: bool, awaits: bool) {
-        if stored {
+        if stored || awaits {
             self.pubsub.qos0_holds.entry(session).or_default();
         }
         if let Some(hold) = self.pubsub.qos0_holds.get_mut(&session) {
@@ -1799,14 +1808,32 @@ impl Owner {
         self.pubsub.volatile.hold(generation);
     }
 
+    /// A SUBSCRIBE of `session` is served as several requests, and its SUBACK is
+    /// `owed`, then sent, after the last of them. Until then its connection is
+    /// sent no message, stored or not: with one request a client reads the SUBACK
+    /// before the messages of its filters, and it does with several. With
+    /// delivery shards the connection itself holds those that are stored, and the
+    /// shard is told of `stored_qos0_open` for the others.
+    pub fn owe_suback(&mut self, session: SessionId, owed: bool) {
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.set_suback_owed(generation, owed);
+            if !self.delegated_deliveries {
+                self.raise_qos0_hold(session, false, self.stored_qos0_open(session));
+            }
+        }
+    }
+
     /// Whether a command without its last answer, fenced or not, or a retained
-    /// replay under way, may store a message to be sent at QoS 0 for `session`.
+    /// replay under way, may store a message to be sent at QoS 0 for `session`, or
+    /// a SUBACK goes before it.
     #[must_use]
     pub fn stored_qos0_open(&self, session: SessionId) -> bool {
         self.pubsub.stored_qos0.contains_key(&session)
             || self.pubsub.retained.owes(session)
             || self.will_qos0_open(session)
             || self.replaying(session)
+            || (self.connection_of(session))
+                .is_some_and(|generation| self.pubsub.connections.suback_owed(generation))
     }
 
     /// Whether nothing keeps the lane of `session` closed any more. That of a
@@ -2738,7 +2765,7 @@ impl Owner {
         }
         let generation = self.connection_of(connection.session)?;
         let settings = self.pubsub.connections.as_slice()[self.pubsub.connection(generation)?];
-        let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
+        let room = self.pubsub.takes_message(&settings);
         self.pubsub
             .next_send(connection.session, generation, self.message_now, room)
             .filter(|(_, d)| {
@@ -3025,6 +3052,7 @@ impl Owner {
             leased: false,
             attached: !self.delegated_deliveries,
             leaves: false,
+            suback_owed: false,
         };
         if let Some(index) = index {
             let current = self.pubsub.connections.as_slice()[index];
@@ -3036,29 +3064,6 @@ impl Owner {
             value = current;
         }
         Ok(changed(Change::Settings { index, value }))
-    }
-
-    /// The subscription change in flight that came on this connection.
-    fn change_of(&self, session: SessionId, connection: ConnectionGeneration) -> Option<&Control> {
-        (self.pubsub.changes.of(session)).filter(|c| c.connection.generation == connection)
-    }
-
-    pub(super) fn control_collision(
-        &self,
-        session: SessionId,
-        connection: ConnectionGeneration,
-        packet: &InboundPacket,
-    ) -> bool {
-        let (InboundPacket::Publish {
-            packet_id: Some(id),
-            ..
-        }
-        | InboundPacket::Pubrel { packet_id: id }) = packet
-        else {
-            return false;
-        };
-        self.change_of(session, connection)
-            .is_some_and(|control| control.packet_id == *id)
     }
 
     /// Correlates an ACK to the current occurrence eligible on this exact
@@ -3393,27 +3398,9 @@ impl Owner {
             InboundPacket::Unsubscribe { packet_id, .. } => (*packet_id, false),
             _ => return Err(IMPOSSIBLE),
         };
-        if self.slot_of(session.id, packet_id).is_some() {
-            return Self::plan_close(
-                connection,
-                Some(session_index),
-                CloseReason::ProtocolError,
-                draft,
-            );
-        }
-        if self
-            .change_of(session.id, connection)
-            .is_some_and(|control| control.packet_id == packet_id)
-        {
-            return Self::plan_close(
-                connection,
-                Some(session_index),
-                CloseReason::ProtocolError,
-                draft,
-            );
-        }
-        // One change of a session at a time. This one waits for its own, or for
-        // a place: that closes no group.
+        // An exchange or another request may carry the same identifier: each has
+        // its own answer. One change of a session at a time: this one waits for
+        // its own, or for a place, and that closes no group.
         if self.pubsub.changes.of(session.id).is_some() || !self.pubsub.changes.open() {
             return Err(blocked());
         }
@@ -3597,7 +3584,8 @@ impl Owner {
                         .as_slice()
                         .iter()
                         .any(|c| c.topic == *topic && c.granted.is_none());
-                    let present = !removed_before
+                    let present = allowed
+                        && !removed_before
                         && self.route_by_key.contains_key(&(session, topic.clone()));
                     codes[len] = if !allowed {
                         0x8f
@@ -3607,7 +3595,9 @@ impl Owner {
                         0x11
                     };
                     len += 1;
-                    if allowed {
+                    // Nothing to remove, nothing for the store: no change of
+                    // this session is under way (`plan_pubsub_packet`).
+                    if present {
                         changes
                             .try_push(GrantedSubscriptionChange {
                                 topic: topic.clone(),
@@ -3779,7 +3769,7 @@ impl Owner {
             return Ok(super::Change::Nothing);
         }
         let settings = self.pubsub.connections.as_slice()[connection];
-        let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
+        let room = self.pubsub.takes_message(&settings);
         let loading = self.read_held(session, generation);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
         if let Some(sd) = self.pubsub.deliveries.session(session)
@@ -4259,9 +4249,7 @@ impl Owner {
                 report: false,
             }));
         }
-        if delivery.window != Some(generation)
-            && self.pubsub.active(generation) >= usize::from(settings.receive_maximum)
-        {
+        if delivery.window != Some(generation) && !self.pubsub.takes_message(&settings) {
             return Ok(Emission::Held);
         }
         let held = self.pubsub.deliveries.session(delivery.target);
@@ -5788,10 +5776,10 @@ impl Owner {
     /// Whether a message claimed for `session` now has its place in the window of
     /// `generation` at once: there is one, and no earlier message waits for it.
     fn takes_window(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
-        let room = self.pubsub.connection(generation).is_some_and(|i| {
-            let settings = self.pubsub.connections.as_slice()[i];
-            self.pubsub.active(generation) < usize::from(settings.receive_maximum)
-        });
+        let room = self
+            .pubsub
+            .connection(generation)
+            .is_some_and(|i| (self.pubsub).takes_message(&self.pubsub.connections.as_slice()[i]));
         let waits = |sd: &deliveries::SessionDeliveries| {
             sd.waiting_candidates(generation).iter().any(|index| {
                 let earlier = self.pubsub.deliveries.row(index);

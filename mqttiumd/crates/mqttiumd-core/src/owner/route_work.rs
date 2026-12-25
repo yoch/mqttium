@@ -415,8 +415,11 @@ fn the_route_index_is_the_one_its_table_makes() {
                 unsubscribe(&filters, *order)
             };
             request(&mut owner, *id, *order, packet);
-            revision += 1;
-            commit(&mut owner, revision);
+            // An UNSUBSCRIBE from nothing changes nothing.
+            if !owner.pubsub.changes.is_empty() {
+                revision += 1;
+                commit(&mut owner, revision);
+            }
         }
         let routes = owner.routes.as_slice();
         let mut made = owner.route_index.empty();

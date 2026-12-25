@@ -18,6 +18,7 @@ use crate::contract::pubsub::LiveOrigin;
 use crate::contract::step::PlanStamp;
 
 mod retained_order;
+mod reused_identifier;
 pub(super) mod wire;
 
 /// A refused plan, with the work its planning spent.
@@ -2132,21 +2133,15 @@ fn a_pubrec_goes_only_to_the_connection_of_its_publish() {
     let _ = world.submit(on(11, publish(7)));
 }
 
-/// The copy of a PUBLISH that finds its command under way joins it, and takes
-/// the answer to its own connection.
+/// The copy of a PUBLISH at QoS 2 that finds its command under way joins it, and
+/// takes the answer to its own connection.
 #[test]
 fn the_copy_of_a_publish_takes_the_answer_with_it() {
-    for (qos, answer) in [
-        (Qos::AtLeastOnce, "EmitPuback"),
-        (Qos::ExactlyOnce, "EmitPubrec"),
-    ] {
-        let mut world = World::connected();
-        let first = world.submit(ordered(CONN, 7, qos, 1));
-        world.sent(connect(11, b"p1-producer"));
-        assert!(world.sent(ordered(11, 7, qos, 1)).is_empty(), "{qos:?}");
-        world.applied(committed(&first));
-        assert_eq!(frames(&mut world), [(answer, 11)], "{qos:?}");
-    }
+    let mut world = World::admission_pending();
+    world.sent(connect(11, b"p1-producer"));
+    assert!(world.sent(on(11, publish(7))).is_empty());
+    world.applied(committed(&world.flights[0].clone()));
+    assert_eq!(frames(&mut world), [("EmitPubrec", 11)]);
 }
 
 /// An exchange with the PUBREL of its client, received on `connection`, in each
@@ -2475,41 +2470,6 @@ fn qos1_takeover_releases_old_ack_but_not_a_new_generation_occurrence() {
     absorbed(&mut world, written(&old_ack));
     assert_eq!(world.in_flight(7).operation, second.operation);
     assert_eq!(used(&world), (14, 1));
-}
-
-#[test]
-fn qos1_pending_admission_follows_a_replayed_publish_on_the_new_generation() {
-    let mut world = World::connected();
-    let first = world.submit(qos1_publish(7, 1, false));
-    assert_eq!(
-        world.sent(connect(11, b"p1-producer")),
-        ["CloseConnection", "EmitConnack"]
-    );
-    assert!(
-        world
-            .sent(publish_with(11, 7, Qos::AtLeastOnce, b"same"))
-            .is_empty()
-    );
-    assert_eq!(world.in_flight(7).operation, first.operation);
-    world.applied(committed(&first));
-    let ack = world.drain().remove(0);
-    assert_eq!(
-        ack.1,
-        Effect::EmitFrame {
-            connection: ConnectionKey {
-                session: SessionId::new(PRODUCER),
-                generation: ConnectionGeneration::new(11)
-            },
-            frame: OutboundFrame::Puback {
-                packet_id: packet_id(7),
-                reason: PubackReason::Success
-            },
-            publish_order: Some(0),
-            pubrel: None,
-        }
-    );
-    world.applied(written(&ack));
-    assert_eq!(used(&world), (0, 0));
 }
 
 #[test]
@@ -8255,6 +8215,63 @@ fn product_pubsub_filter_replacement_and_removal_preserve_preexisting_work() {
     );
 }
 
+/// An UNSUBSCRIBE from filters that the session does not have is answered at
+/// once and costs no command. While a SUBSCRIBE of the same client is under way
+/// it waits: the session has the filter afterwards. Of several filters, the
+/// store is given those that the session has.
+#[test]
+fn an_unsubscribe_from_nothing_is_answered_without_the_store() {
+    let unsuback = |effects: &[(EffectId, Effect)]| match effects {
+        [
+            (
+                _,
+                Effect::EmitFrame {
+                    frame: OutboundFrame::Unsuback { results, .. },
+                    ..
+                },
+            ),
+        ] => results.as_slice().map(<[u8]>::to_vec),
+        _ => panic!("one UNSUBACK: {:?}", kinds(effects)),
+    };
+    let mut world = product_world();
+    world.applied(product_settings(CONN, 1));
+    world.drain();
+    let operations = world.owner.counters.operation;
+    world.applied(unsubscribe(CONN, 9, b"fresh"));
+    assert_eq!(unsuback(&world.drain()), Some(vec![0x11]));
+    assert_eq!(world.owner.counters.operation, operations, "no command");
+
+    let arrives = pubsub_flight(&mut world, subscribe(CONN, 9, b"fresh"));
+    let both = || {
+        let mut both = unsubscribe(CONN, 10, b"fresh");
+        if let Input::Packet {
+            packet: InboundPacket::Unsubscribe { filters, .. },
+            ..
+        } = &mut both
+        {
+            let named = [bytes(b"fresh"), bytes(b"other"), bytes(b"fresh")];
+            *filters = crate::contract::pubsub::FilterList::copy_from(&named).unwrap();
+        }
+        both
+    };
+    let outcome = world.step(both());
+    assert!(
+        matches!(&outcome, StepOutcome::NeedCapacity { input, need, .. }
+            if *input == both() && need.wake == WakeCondition::ResultDelivered),
+        "{outcome:?}"
+    );
+    assert_eq!(world.sent(committed(&arrives)), ["EmitSuback"]);
+    world.applied(both());
+    let effects = world.drain();
+    let removal = flight_of(&effects);
+    let Effect::Persist { command } = &effects[0].1 else {
+        panic!("command")
+    };
+    assert!(matches!(command.recipe.get(), Recipe::UpdateSubscriptions(c) if c.changes.len() == 1));
+    world.applied(committed(&removal));
+    assert_eq!(unsuback(&world.drain()), Some(vec![0, 0x11, 0x11]));
+}
+
 #[test]
 fn product_pubsub_subscription_capacity_refusal_is_atomic_and_has_negative_suback() {
     let mut world = World::connected();
@@ -8269,27 +8286,6 @@ fn product_pubsub_subscription_capacity_refusal_is_atomic_and_has_negative_subac
     );
     assert_eq!(world.owner.routes.as_slice(), routes);
     assert_eq!(world.owner.route_revision, revision);
-}
-
-#[test]
-fn product_pubsub_same_emitter_control_identifiers_cannot_collide_with_publish() {
-    let mut world = product_world();
-    world.applied(product_settings(CONN, 1));
-    world.applied(publish(9));
-    world.drain();
-    assert_eq!(
-        world.sent(subscribe(CONN, 9, b"fresh")),
-        ["CloseConnection"]
-    );
-    let mut world = product_world();
-    world.applied(product_settings(CONN, 1));
-    let control = pubsub_flight(&mut world, subscribe(CONN, 9, b"fresh"));
-    assert_eq!(world.sent(publish(9)), ["CloseConnection"]);
-    world.applied(committed(&control));
-    assert!(
-        world.drain().is_empty(),
-        "closed control occurrence cannot emit a late acknowledgment"
-    );
 }
 
 #[test]
@@ -8365,8 +8361,10 @@ fn product_pubsub_late_claim_result_does_not_overtake_earlier_replay_after_takeo
     );
 }
 
+/// The same SUBSCRIBE or UNSUBSCRIBE again, under the same identifier, waits
+/// for the first. Each has its own answer.
 #[test]
-fn product_pubsub_identical_pending_control_packet_still_reuses_a_live_identifier() {
+fn a_request_sent_again_while_it_is_pending_is_answered_for_itself() {
     for subscribing in [true, false] {
         let request = || {
             if subscribing {
@@ -8375,41 +8373,35 @@ fn product_pubsub_identical_pending_control_packet_still_reuses_a_live_identifie
                 unsubscribe(CONN, 9, b"fresh")
             }
         };
+        let answer = if subscribing {
+            "EmitSuback"
+        } else {
+            "EmitUnsuback"
+        };
         let mut world = product_world();
         world.applied(product_settings(CONN, 1));
-        let original = pubsub_flight(&mut world, request());
-        assert_eq!(
-            world.sent(request()),
-            ["CloseConnection"],
-            "identical MQTT control bytes do not permit reusing an active sender identifier"
-        );
-        assert_eq!(
-            world
-                .owner
-                .pubsub
-                .changes
-                .iter()
-                .next()
-                .unwrap()
-                .in_flight
-                .operation,
-            original.operation,
-            "transport refusal preserves the uncertain original durable command"
-        );
-        world.applied(committed(&original));
+        if !subscribing {
+            let arrives = pubsub_flight(&mut world, subscribe(CONN, 8, b"fresh"));
+            assert_eq!(world.sent(committed(&arrives)), ["EmitSuback"]);
+        }
+        let first = pubsub_flight(&mut world, request());
+        let outcome = world.step(request());
         assert!(
-            world.drain().is_empty(),
-            "late terminal result cannot acknowledge the closed generation"
+            matches!(&outcome, StepOutcome::NeedCapacity { input, need, .. }
+                if *input == request() && need.wake == WakeCondition::ResultDelivered),
+            "{outcome:?}"
         );
+        assert_eq!(world.sent(committed(&first)), [answer]);
+        if subscribing {
+            let second = pubsub_flight(&mut world, request());
+            assert_eq!(world.sent(committed(&second)), [answer]);
+        } else {
+            assert_eq!(world.sent(request()), [answer], "nothing is left to remove");
+        }
         assert_eq!(
-            world
-                .owner
-                .routes
-                .as_slice()
-                .iter()
+            (world.owner.routes.as_slice().iter())
                 .any(|r| r.topic == bytes(b"fresh") && r.target == SessionId::new(PRODUCER)),
-            subscribing,
-            "original committed projection remains authoritative"
+            subscribing
         );
     }
 }
