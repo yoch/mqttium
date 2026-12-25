@@ -15,8 +15,7 @@
     "mqttiumd/crates/mqttiumd/src/runtime_tests/will_unknown_outcome.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/wills_of_one_topic.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/will_claims.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_claims.rs"
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/will_claims.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -413,8 +412,8 @@
       "invariant": "OwnWillFirstAtQos1",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_claims.rs",
-          "test": "a_client_that_comes_back_speaks_behind_its_will_at_qos1"
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/will_claims.rs",
+          "test": "the_copy_of_a_will_leaves_with_its_answer"
         }
       ]
     },

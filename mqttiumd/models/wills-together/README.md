@@ -216,7 +216,7 @@ The last column names the tests, and the mutant that each catches.
 | Model action | Rule | In the code | Replay |
 | - | - | - | - |
 | `ReadGoes` | 5 | the owner asks for the next page of the Wills that are due | `the_next_page_waits_for_the_first_answers_only`, `the_others_go_beside_a_will_of_unknown_outcome` (`mut-unknown-holds-all`) |
-| `PlanWill` | 1, 3, 4 | `Owner::plan_will_page`: the next Will of the page is admitted, passed over, put off, or ends the page | `a_will_whose_row_is_still_there_has_one_command` (`mut-takes-a-row-again`); `a_client_that_comes_back_speaks_behind_its_will_at_qos1` (`mut-reads-them-all`) |
+| `PlanWill` | 1, 3, 4 | `Owner::plan_will_page`: the next Will of the page is admitted, passed over, put off, or ends the page | `a_will_whose_row_is_still_there_has_one_command` (`mut-takes-a-row-again`); `the_copy_of_a_will_leaves_with_its_answer` (`mut-reads-them-all`) |
 | `TakeReply` | 2, 4, 8 | `Owner::plan_will_result`, `Owner::apply_will` | `a_will_that_is_not_stored_is_given_once` (`mut-gives-before-the-answer`); `a_will_that_is_not_stored_gives_its_identifiers_back` (`mut-refused-keeps-its-claim`); `a_will_of_unknown_outcome_is_not_lost` (`mut-forgets-the-unknown`); `a_message_kept_since_before_a_retained_will_does_not_come_back_over_it` (`mut-old-message-comes-back`); `everyone_ends_on_the_second_will_when_the_answer_to_the_first_is_lost` (`mut-will-passes-will`) |
 | `Receipts` | 4 | the receipt of a command of unknown outcome is asked for after a delay, or the store fences it | `a_will_of_unknown_outcome_is_not_lost` |
 | `Again` | 3 | a retained message that was fenced is issued again | the tests of `MRetainedOrder` |
