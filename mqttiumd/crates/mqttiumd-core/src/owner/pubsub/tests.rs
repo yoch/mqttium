@@ -43,7 +43,7 @@ impl super::VolatileQueue {
     ) -> (alloc::vec::Vec<super::LaneMarks>, alloc::vec::Vec<Volatile>) {
         let marks = self.sent.iter().map(|(generation, sent)| {
             let lane = self.lanes.get(generation);
-            let asked = lane.is_some_and(|lane| lane.asked);
+            let asked = lane.is_some_and(|lane| lane.asked.is_some());
             (*generation, sent.given, sent.gone, asked)
         });
         let marks = marks.collect();

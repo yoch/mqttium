@@ -117,6 +117,13 @@ impl Outputs {
         }
     }
 
+    /// The lane served next asks its output for the point that it waits for.
+    fn asks(&mut self) {
+        let (client, _) = self.queue.front_ready().unwrap();
+        let point = self.queue.awaits(client, 1 << 24).unwrap_or_default();
+        self.queue.ask(point).unwrap();
+    }
+
     /// The frame `n` has left. Its lane learns it if it is `told`.
     fn leaves(&mut self, n: usize, told: bool) {
         let (connection, frame) = self.frames.remove(n);
@@ -184,8 +191,8 @@ impl Outputs {
             assert!(!lane.ready || !lane.parked.is_empty());
             // What waits is looked at, or waits for something. A lane with
             // nothing does too, or may have more in flight than a client at rest.
-            assert!(lane.ready || lane.asked || lane.held || lane.grown > 0);
-            assert!(lane.parked.is_empty() || lane.ready || lane.asked || lane.held);
+            assert!(lane.ready || lane.asked.is_some() || lane.held || lane.grown > 0);
+            assert!(lane.parked.is_empty() || lane.ready || lane.asked.is_some() || lane.held);
         }
     }
 }
@@ -244,7 +251,7 @@ fn the_queue_counts_what_its_records_hold() {
                 assert_eq!(lost > 0, enough);
                 assert_eq!(queue.parked_len + lost, waiting);
             }
-            8 if queue.front_ready().is_some() => queue.ask().unwrap(),
+            8 if queue.front_ready().is_some() => queue.asks(),
             _ => continue,
         }
         seen[what] += 1;
@@ -308,7 +315,7 @@ fn a_closed_lane_with_nothing_left_begins_again() {
     wait(&mut queue, 2);
     queue.park_front_pending().unwrap();
     assert!(!takes(&queue));
-    queue.ask().unwrap();
+    queue.asks();
     queue.leaves(0, true);
     queue.serve(true);
     assert!(queue.lanes.get(&client).unwrap().grown > QOS0_BYTES);
@@ -339,7 +346,7 @@ fn a_client_that_loses_all_that_waited_begins_again() {
             queue.park_front_pending().unwrap();
         }
     }
-    queue.ask().unwrap();
+    queue.asks();
     queue.leaves(0, true);
     queue.serve(true);
     assert!(queue.lanes.get(&client).unwrap().grown > QOS0_BYTES);
@@ -365,7 +372,7 @@ fn the_output_of_a_connection_that_ended_is_asked_nothing() {
             queue.park_front_pending().unwrap();
         }
     }
-    queue.ask().unwrap();
+    queue.asks();
     queue.leaves(0, true);
     queue.serve(true);
     assert!(queue.rests_at(client, None, None).is_some());
@@ -488,6 +495,47 @@ fn a_few_long_messages_wake_the_core_when_half_have_left() {
     assert!(reached(&queue));
 }
 
+/// A lane waits until half of a large window has left, and the memory of the
+/// others grows. When it is pressed, the first place of its smaller window is
+/// farther: it does not ask for that one, for its output may have reached the
+/// first already, and nobody would say so.
+#[test]
+fn a_lane_that_is_pressed_never_waits_for_a_farther_point() {
+    const LIMIT: u64 = 1 << 24;
+    let client = ConnectionGeneration::new(1);
+    let mut queue = Outputs::new(2 * QOS0_PARKED);
+    let waits = |queue: &mut Outputs, order, bytes| {
+        queue.comes(message(order, 0, bytes), [1]);
+        queue.park_front_pending().unwrap();
+    };
+    // It took all that it was given while it waited: it is given more.
+    queue.comes(message(1, 0, 300 << 10), [1]);
+    queue.give();
+    waits(&mut queue, 2, 300 << 10);
+    queue.asks();
+    queue.leaves(0, true);
+    queue.serve(true);
+    waits(&mut queue, 3, 300 << 10);
+    assert!(queue.awaits(client, LIMIT).is_none(), "two of them at once");
+    queue.serve(true);
+    waits(&mut queue, 4, 1);
+    let half = queue.awaits(client, LIMIT).expect("a full window");
+    queue.asks();
+    for order in 5..QOS0_PRESSED as u64 + 2 {
+        waits(&mut queue, order, 1);
+        assert!(queue.presses(client, LIMIT).is_none(), "not pressed yet");
+    }
+    waits(&mut queue, QOS0_PRESSED as u64 + 2, 1);
+    let nearer = queue.presses(client, LIMIT).expect("a nearer point");
+    assert!(half.reaches(nearer) && nearer != half);
+    // No memory is free any more.
+    let limit = queue.taken_bytes();
+    let farther = queue.sent.get(&client).unwrap().first_place(QOS0_BYTES);
+    assert!(!half.reaches(farther), "the case of this test");
+    assert_eq!(queue.presses(client, limit), None);
+    queue.check();
+}
+
 /// A message that its output refused is not being written, and the point that
 /// the lane waited for may be beyond the last one: it asks again.
 #[test]
@@ -504,7 +552,7 @@ fn a_lane_asks_again_once_its_output_refused_a_message() {
         }
     }
     let first = queue.awaits(client, LIMIT).unwrap();
-    queue.ask().unwrap();
+    queue.asks();
     assert!(queue.front_ready().is_none());
     let (_, share) = queue.frames.pop().unwrap();
     let bytes = share.carried();
@@ -516,7 +564,7 @@ fn a_lane_asks_again_once_its_output_refused_a_message() {
     assert!(queue.front_ready().is_some(), "it is looked at again");
     let point = queue.awaits(client, LIMIT).unwrap();
     assert!(first.reaches(point));
-    queue.ask().unwrap();
+    queue.asks();
     queue.leaves(0, true);
     queue.check();
     assert!(queue.awaits(client, LIMIT).is_none());

@@ -271,8 +271,8 @@ struct Lane {
     waiting: u64,
     /// Whether the lane is in `VolatileQueue::ready`.
     ready: bool,
-    /// Whether it has asked for its output, and has no answer yet.
-    asked: bool,
+    /// The point that it has asked its output for, until the answer comes.
+    asked: Option<OutputMark>,
     /// Whether it is closed: nothing leaves it (`Qos0Hold`).
     held: bool,
 }
@@ -587,7 +587,7 @@ impl VolatileQueue {
     /// Whether a delivery that comes to wait at `generation` is looked at there:
     /// the lane waits for nothing yet.
     fn looks(&self, generation: ConnectionGeneration) -> bool {
-        (self.lanes.get(&generation)).is_none_or(|lane| !lane.held && !lane.asked)
+        (self.lanes.get(&generation)).is_none_or(|lane| !lane.held && lane.asked.is_none())
     }
 
     fn front_pending(&self) -> Option<&Volatile> {
@@ -635,11 +635,14 @@ impl VolatileQueue {
     }
 
     /// The nearer point that the lane of `generation` waits for with one more
-    /// delivery, if that makes `QOS0_PRESSED`.
+    /// delivery, if that makes `QOS0_PRESSED`. Its window may be smaller than
+    /// when it asked, and the new point farther in messages or in bytes: it
+    /// keeps the first one then, which its output may have reached already.
     fn presses(&self, generation: ConnectionGeneration, limit: u64) -> Option<OutputMark> {
         let (lane, sent) = (self.lanes.get(&generation)?, self.sent.get(&generation)?);
-        (lane.asked && lane.parked.len() + 1 == QOS0_PRESSED)
-            .then(|| sent.first_place(self.window(lane, limit)))
+        let asked = (lane.asked).filter(|_| lane.parked.len() + 1 == QOS0_PRESSED)?;
+        let point = sent.first_place(self.window(lane, limit));
+        asked.reaches(point).then_some(point)
     }
 
     /// What the lane of `generation` asks of its output once it has nothing that
@@ -689,7 +692,7 @@ impl VolatileQueue {
         let Some(lane) = self.lanes.get_mut(&generation) else {
             return;
         };
-        if lane.asked || lane.held || lane.ready {
+        if lane.asked.is_some() || lane.held || lane.ready {
             return;
         }
         if !lane.parked.is_empty() {
@@ -713,17 +716,17 @@ impl VolatileQueue {
     fn end(&mut self, generation: ConnectionGeneration) {
         self.sent.remove(&generation);
         if let Some(lane) = self.lanes.get_mut(&generation) {
-            (lane.held, lane.asked, lane.grown) = (false, false, 0);
+            (lane.held, lane.asked, lane.grown) = (false, None, 0);
         }
         self.settle(generation);
     }
 
-    /// The lane served next has asked for its output (`awaits`).
-    fn ask(&mut self) -> Result<(), CoreFault> {
+    /// The lane served next has asked its output for `point` (`awaits`).
+    fn ask(&mut self, point: OutputMark) -> Result<(), CoreFault> {
         let generation = self.ready.pop_front().ok_or(CoreFault::StalePlan)?;
         let lane = self.lanes.get_mut(&generation);
         let lane = lane.ok_or(CoreFault::StalePlan)?;
-        (lane.ready, lane.asked) = (false, true);
+        (lane.ready, lane.asked) = (false, Some(point));
         Ok(())
     }
 
@@ -738,7 +741,7 @@ impl VolatileQueue {
         sent.gone = gone;
         let all = gone == sent.given;
         if let Some(lane) = self.lanes.get_mut(&generation) {
-            let waited = core::mem::take(&mut lane.asked) && waited;
+            let waited = lane.asked.take().is_some() && waited;
             // It took all. Its limit held it back if it was given as much:
             // short messages are held back by their number.
             let limit = lane.grown.max(QOS0_BYTES);
@@ -758,7 +761,7 @@ impl VolatileQueue {
             sent.given = sent.given.minus(1, bytes);
         }
         if let Some(lane) = self.lanes.get_mut(&generation) {
-            lane.asked = false;
+            lane.asked = None;
             lane.shrinks();
         }
         self.settle(generation);
@@ -1017,10 +1020,12 @@ pub(super) enum Change {
         continuation: Option<ContinuationId>,
     },
     /// The oldest pending delivery waits for the window of `generation`. If as
-    /// many as may wait there do, `full`, the oldest of them is lost.
+    /// many as may wait there do, `full`, the oldest of them is lost. `nearer`:
+    /// the point that the lane waits for from now on (`presses`).
     Qos0Park {
         generation: ConnectionGeneration,
         full: bool,
+        nearer: Option<OutputMark>,
         continuation: Option<ContinuationId>,
     },
     /// The first of the losses is told.
@@ -1033,8 +1038,9 @@ pub(super) enum Change {
         sent: bool,
         continuation: Option<ContinuationId>,
     },
-    /// Its oldest waiting delivery waits for its output.
+    /// Its oldest waiting delivery waits until its output is at `point`.
     Qos0Await {
+        point: OutputMark,
         continuation: Option<ContinuationId>,
     },
     /// The output of `connection` has got to `gone` (`Input::OutputGone`).
@@ -2604,7 +2610,10 @@ impl Owner {
             if let Some(point) = asks {
                 let connection = v.connection.ok_or(IMPOSSIBLE)?;
                 draft.emit(|| Effect::AwaitOutput { connection, point })?;
-                return Ok(changed(Change::Qos0Await { continuation: next }));
+                return Ok(changed(Change::Qos0Await {
+                    point,
+                    continuation: next,
+                }));
             }
             match reason {
                 Some(reason) => {
@@ -2662,7 +2671,8 @@ impl Owner {
         // order. Past what a connection may keep waiting, the oldest is
         // dropped: the client gets the last values.
         if !leaves {
-            if let Some(point) = volatile.presses(generation, self.pubsub.outgoing_limit) {
+            let nearer = volatile.presses(generation, self.pubsub.outgoing_limit);
+            if let Some(point) = nearer {
                 let connection = v.connection.ok_or(IMPOSSIBLE)?;
                 draft.emit(|| Effect::AwaitOutput { connection, point })?;
             }
@@ -2681,6 +2691,7 @@ impl Owner {
             return Ok(changed(Change::Qos0Park {
                 generation,
                 full,
+                nearer,
                 continuation: next,
             }));
         }
@@ -6052,8 +6063,12 @@ impl Owner {
             Change::Qos0Park {
                 generation,
                 full,
+                nearer,
                 continuation,
             } => {
+                if nearer.is_some() {
+                    self.pubsub.volatile.lane(generation)?.asked = nearer;
+                }
                 if full {
                     self.pubsub.volatile.drop_oldest(generation)?;
                 }
@@ -6068,8 +6083,11 @@ impl Owner {
                 self.pubsub.volatile.serve_ready(sent)?;
                 self.pubsub.continuation = continuation;
             }
-            Change::Qos0Await { continuation } => {
-                self.pubsub.volatile.ask()?;
+            Change::Qos0Await {
+                point,
+                continuation,
+            } => {
+                self.pubsub.volatile.ask(point)?;
                 self.pubsub.continuation = continuation;
             }
             Change::OutputGone {
