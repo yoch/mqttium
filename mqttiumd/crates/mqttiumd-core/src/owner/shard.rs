@@ -25,6 +25,7 @@ use crate::contract::ids::{
     ConnectionGeneration, ConnectionKey, DeliveryId, OperationId, OutboundPacketId, Revision,
     SessionId,
 };
+use crate::contract::message_expiry::MessageExpiry;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
@@ -113,6 +114,8 @@ pub struct DelegatedClaim {
     pub target: SessionId,
     pub target_revision: Revision,
     pub qos: Qos,
+    /// The RETAIN bit of its frame.
+    pub retain: bool,
     pub claim_operation: OperationId,
     pub packet_id: OutboundPacketId,
     pub generation: ConnectionGeneration,
@@ -125,6 +128,7 @@ pub struct DelegatedInlineBatch {
     pub operation: OperationId,
     pub topic: SharedBytes,
     pub payload: SharedBytes,
+    pub expiry: Option<MessageExpiry>,
     pub properties: Option<Arc<PublishProperties>>,
     pub claims: Vec<DelegatedClaim>,
 }
@@ -738,6 +742,7 @@ impl Owner {
         claim: &DelegatedClaim,
         topic: SharedBytes,
         payload: SharedBytes,
+        expiry: Option<MessageExpiry>,
         properties: Option<Arc<PublishProperties>>,
         sink: Option<&mut dyn EffectSink>,
     ) -> ShardStepOutcome {
@@ -821,6 +826,8 @@ impl Owner {
         delivery.phase = Phase::AwaitPuback;
         delivery.may_have_started = false;
         delivery.certain_never_started = true;
+        delivery.retain = claim.retain;
+        delivery.expiry = expiry.map(alloc::boxed::Box::new);
         if room {
             delivery.topic = Some(topic);
             delivery.payload = Some(payload);
@@ -1508,6 +1515,7 @@ mod tests {
                     claim,
                     batch.topic.clone(),
                     batch.payload.clone(),
+                    batch.expiry,
                     batch.properties.clone(),
                     Some(&mut sh_sink),
                 );
@@ -1786,6 +1794,7 @@ mod tests {
                 &batch.claims[0],
                 batch.topic.clone(),
                 batch.payload.clone(),
+                batch.expiry,
                 None,
                 Some(&mut s1_sink),
             ),
@@ -2035,6 +2044,7 @@ mod tests {
             target: SessionId::new(3),
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(
                 StoreIncarnation::new(1),
                 RunEpoch::new(2),
@@ -2050,6 +2060,7 @@ mod tests {
                 &big_claim,
                 bytes(b"t/a"),
                 bytes(b"payload-longer-than-10-bytes"),
+                None,
                 None,
                 Some(&mut big_sink),
             ),
@@ -2551,6 +2562,7 @@ mod tests {
             target,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(
                 StoreIncarnation::new(1),
                 RunEpoch::new(2),
@@ -2565,6 +2577,7 @@ mod tests {
                 &claim,
                 bytes(b"t/a"),
                 bytes(b"claimed"),
+                None,
                 None,
                 Some(&mut Taking(Vec::new())),
             ),

@@ -42,6 +42,7 @@ impl Sink<'_, '_> {
 fn recipe_touches_routes(recipe: &Recipe) -> bool {
     match recipe {
         Recipe::AnnotatedPublication(value) => recipe_touches_routes(value.inner.as_ref()),
+        Recipe::WithClaims(value) => recipe_touches_routes(value.inner.as_ref()),
         Recipe::AdmitPublication(_)
         | Recipe::ClaimedPublication(_)
         | Recipe::MultiClaimedPublication(_)

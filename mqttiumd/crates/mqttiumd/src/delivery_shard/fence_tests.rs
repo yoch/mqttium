@@ -184,6 +184,7 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
         target: session,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
         packet_id: pi,
         generation,
@@ -193,6 +194,7 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
         claim,
         topic: bytes(b"t"),
         payload: bytes(b"p"),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();
@@ -382,11 +384,9 @@ fn what_waits_in_a_shard_leaves_in_the_order_it_came() {
             Limits::BOUNDED,
         );
         std::fs::remove_file(&events).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let socket = net::spawn(listener.accept().unwrap().0).unwrap();
         let session = SessionId::new(1);
-        let generation = ConnectionGeneration::new(10);
+        let (mut client, socket) = connected(&worker, session);
+        let generation = ConnectionGeneration::new(11);
         let connection = ConnectionKey {
             session,
             generation,
@@ -440,6 +440,7 @@ fn what_waits_in_a_shard_leaves_in_the_order_it_came() {
         let one = |payload| CoordToShard::InlineCommitted {
             topic: bytes(b"t"),
             payload: bytes(payload),
+            expiry: None,
             properties: None,
             claims: vec![DelegatedClaim {
                 delivery: DeliveryId {
@@ -454,6 +455,7 @@ fn what_waits_in_a_shard_leaves_in_the_order_it_came() {
                 target: session,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
+                retain: false,
                 claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
                 packet_id: OutboundPacketId::new(1).unwrap(),
                 generation,
@@ -606,12 +608,14 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
             target: session,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
             packet_id: pi,
             generation,
         },
         topic: bytes(b"t"),
         payload: bytes(b"p"),
+        expiry: None,
         properties: None,
     }));
 
@@ -769,6 +773,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
         .send(CoordToShard::InlineCommitted {
             topic: bytes(b"t"),
             payload: bytes(b"c"),
+            expiry: None,
             properties: None,
             claims: vec![DelegatedClaim {
                 delivery: DeliveryId {
@@ -783,6 +788,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
                 target: session,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
+                retain: false,
                 claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(4)),
                 packet_id: reserved,
                 generation: claim_generation,
@@ -908,6 +914,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
         .send(CoordToShard::InlineCommitted {
             topic: bytes(b"t"),
             payload: bytes(b"c"),
+            expiry: None,
             properties: None,
             claims: vec![DelegatedClaim {
                 delivery: DeliveryId {
@@ -922,6 +929,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
                 target: session,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
+                retain: false,
                 claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(4)),
                 packet_id: reserved,
                 generation: claim_generation,
@@ -1334,6 +1342,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
         .send(CoordToShard::InlineCommitted {
             topic: bytes(b"t"),
             payload: bytes(b"p"),
+            expiry: None,
             properties: None,
             claims: vec![DelegatedClaim {
                 delivery: DeliveryId {
@@ -1348,6 +1357,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
                 target: session,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
+                retain: false,
                 claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
                 packet_id: OutboundPacketId::new(1).unwrap(),
                 generation,
@@ -1436,6 +1446,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
         target: session,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(seq)),
         packet_id: OutboundPacketId::new(pi).unwrap(),
         generation,
@@ -1446,6 +1457,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
         claim: make_claim(1, 1),
         topic: bytes(b"t"),
         payload: bytes(b"a"),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();
@@ -1468,6 +1480,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
         claim: make_claim(2, 2),
         topic: bytes(b"t"),
         payload: bytes(b"b"),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();
@@ -1521,12 +1534,14 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
             target: session2,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(3)),
             packet_id: OutboundPacketId::new(1).unwrap(),
             generation: gen2,
         },
         topic: bytes(b"t"),
         payload: bytes(b"c"),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();
@@ -1625,12 +1640,14 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
             target: session,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
             packet_id: OutboundPacketId::new(1).unwrap(),
             generation,
         },
         topic: bytes(b"t"),
         payload: bytes(b"a"),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();
@@ -1679,12 +1696,14 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
             target: session2,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(2)),
             packet_id: OutboundPacketId::new(1).unwrap(),
             generation: gen2,
         },
         topic: bytes(b"topic"),
         payload: bytes(b"oversized-payload"),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();
@@ -2053,6 +2072,7 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
         target: session,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(seq)),
         packet_id: OutboundPacketId::new(pi).unwrap(),
         generation,
@@ -2074,6 +2094,7 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
         claim: claim(1, 1),
         topic: bytes(b"t"),
         payload: bytes(b"a"),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();
@@ -2244,12 +2265,14 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
             target: session,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(2)),
             packet_id: OutboundPacketId::new(1).unwrap(),
             generation,
         },
         topic: bytes(b"t"),
         payload: bytes(b"B"),
+        expiry: None,
         properties: None,
     }));
     assert!(socket.outgoing_handle().has_write_receipt_credit());
@@ -2599,6 +2622,7 @@ fn claimed(
             target: session,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(
                 incarnation,
                 epoch,
@@ -2610,6 +2634,7 @@ fn claimed(
         },
         topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
         payload: SharedBytes::copy_from(payload, 1024).unwrap(),
+        expiry: None,
         properties: None,
     }
 }
@@ -2791,6 +2816,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
         target: a,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
         packet_id: OutboundPacketId::new(1).unwrap(),
         generation: ConnectionGeneration::new(11),
@@ -2799,6 +2825,7 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
         claim,
         topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
         payload: SharedBytes::copy_from(b"aaaaaaaa", 1024).unwrap(),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();
@@ -2957,6 +2984,7 @@ fn a_retired_session_leaves_the_read_waiters() {
         target: a,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
         packet_id: OutboundPacketId::new(1).unwrap(),
         generation: ConnectionGeneration::new(11),
@@ -2965,6 +2993,7 @@ fn a_retired_session_leaves_the_read_waiters() {
         claim,
         topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
         payload: SharedBytes::copy_from(b"aaaaaaaa", 1024).unwrap(),
+        expiry: None,
         properties: None,
     }));
     worker.drain_waiting().unwrap();

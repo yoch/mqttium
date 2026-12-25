@@ -264,6 +264,8 @@ class Run:
                 inner = recipe
                 if isinstance(inner, recipes.AnnotatedPublication):
                     inner = inner.inner
+                if isinstance(inner, recipes.WithClaims):
+                    inner = inner.inner
                 if isinstance(inner, (recipes.RetainedPublication, recipes.ClaimedPublication)):
                     inner = inner.admission
                 if not isinstance(inner, (recipes.Admit, recipes.Release)):

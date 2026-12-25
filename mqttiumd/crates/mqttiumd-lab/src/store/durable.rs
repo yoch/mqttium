@@ -858,9 +858,10 @@ impl Staging for DurableState {
         } else {
             false
         };
-        // Nothing is kept either of a message there is no room for.
-        let expired = expired || admit.kept == Kept::Nothing;
         let (targets, inline_claims) = (admit.targets, admit.claims);
+        // Claimed copies are kept, for the owner that made the claims ends
+        // them. Nothing is kept either of a message there is no room for.
+        let expired = (expired && inline_claims.is_empty()) || admit.kept == Kept::Nothing;
         if targets.len() > self.limits.max_targets_per_admission
             || (admit.will_source.is_none() && admit.topic.len() > self.limits.max_topic_bytes)
             || admit.route_revision != self.route_revision
@@ -2406,15 +2407,17 @@ impl DurableStore for MemoryStore {
             | Recipe::RetainedPublication(_)
             | Recipe::RetainedQos0(_)
             | Recipe::WideAdmit(_)
-            | Recipe::WideRetainedQos0(_) => match admission(recipe) {
-                Some(admit) => staged.stage_publication(admit, command.payload.as_ref()),
-                None => Err(RejectReason::PreconditionFailed),
-            },
-            Recipe::WillPublication(value) => {
-                will_memory::publish(&mut staged, &value.into(), command.payload.as_ref())
-            }
-            Recipe::WideWill(value) => {
-                will_memory::publish(&mut staged, &value.into(), command.payload.as_ref())
+            | Recipe::WideRetainedQos0(_)
+            | Recipe::WillPublication(_)
+            | Recipe::WideWill(_)
+            | Recipe::WithClaims(_) => {
+                match (admission(recipe), will_memory::Message::of(recipe)) {
+                    (Some(admit), _) => staged.stage_publication(admit, command.payload.as_ref()),
+                    (None, Some(will)) => {
+                        will_memory::publish(&mut staged, &will, command.payload.as_ref())
+                    }
+                    (None, None) => Err(RejectReason::PreconditionFailed),
+                }
             }
             Recipe::ReplaySubscriptions(value) => {
                 let access = self.access.0.as_deref();

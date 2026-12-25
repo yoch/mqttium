@@ -250,14 +250,7 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
 /// operation and the session's inline claims, `[operation, identifier,
 /// delivery]` each; `None` if the recipe names no delivery to it.
 pub(crate) fn submitted(recipe: &Recipe, traced: u64) -> Option<serde_json::Value> {
-    let (admission, claimed): (_, Vec<_>) = match recipe {
-        Recipe::AdmitPublication(admission) => (admission, Vec::new()),
-        Recipe::ClaimedPublication(claimed) => (&claimed.admission, vec![claimed.claim]),
-        Recipe::MultiClaimedPublication(claimed) => {
-            (&claimed.admission, claimed.claims.as_slice().to_vec())
-        }
-        _ => return None,
-    };
+    let (admission, claimed) = (recipe.admission()?, recipe.claims());
     let targets = admission.targets.as_slice();
     if !targets.iter().any(|target| target.session.get() == traced) {
         return None;

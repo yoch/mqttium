@@ -79,6 +79,10 @@ pub(super) fn admission(recipe: &Recipe) -> Option<Admission<'_>> {
             properties: Some(&value.properties),
             ..admission(&value.inner)?
         },
+        Recipe::WithClaims(value) => Admission {
+            claims: value.claims.as_slice(),
+            ..admission(&value.inner)?
+        },
         Recipe::ExpiringPublication(value) => Admission {
             expiry: Some(value.expiry),
             ..match &value.admission {

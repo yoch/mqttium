@@ -1,0 +1,186 @@
+{
+  "module": "MStoredFirst.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The messages of one topic, for a reader whose subscription is granted QoS 1: what is published at QoS 1 or 2 comes from its session, and what is published at QoS 0 from memory. The commit of a stored message claims its copy, a message at QoS 0 waits for the commands before it, and what is ready goes first: the reader ends on the value of the store. Refusals, a lost answer, a full window, and a reader that the broker still reads for.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+    "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+    "mqttiumd/crates/mqttiumd/tests/qos0_order_wire.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MStoredFirst-repaired-one-client.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EachOnce",
+        "EndsOnTheStoredValue"
+      ],
+      "disabled_actions": {
+        "ReadRows": "tested in repaired-a-slow-reader"
+      }
+    },
+    {
+      "config": "MStoredFirst-repaired-two-clients.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EachOnce",
+        "EndsOnTheStoredValue"
+      ],
+      "disabled_actions": {
+        "ReadRows": "tested in repaired-a-slow-reader"
+      }
+    },
+    {
+      "config": "MStoredFirst-repaired-a-slow-reader.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "EachOnce",
+        "EndsOnTheStoredValue"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MStoredFirst-mut-a-command-is-not-claimed.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-mut-a-message-does-not-look-for-commands.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-mut-the-next-answer-comes-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_message_that_waits_leaves_between_two_answers_of_one_commit"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-mut-what-is-ready-comes-later.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-mut-a-list-for-each-way.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+          "test": "what_waits_in_a_shard_leaves_in_the_order_it_came"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-mut-a-copy-passes-the-lane.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+          "test": "what_waits_in_a_shard_leaves_in_the_order_it_came"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-known-limit-a-full-window.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "AlwaysInOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_message_at_qos0_passes_what_a_reader_at_qos1_cannot_get_yet"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-known-limit-a-reader-that-is-read-for.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "AlwaysInOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_message_at_qos0_passes_what_a_reader_at_qos1_cannot_get_yet"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-known-limit-a-lost-answer.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "AlwaysInOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_message_at_qos1_passes_a_will_that_waits"
+        }
+      ]
+    },
+    {
+      "config": "MStoredFirst-reach-a-copy-ready-before.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyIsReadyBeforeWitness"
+    },
+    {
+      "config": "MStoredFirst-reach-a-copy-waits-for-the-lane.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyWaitsForTheLaneWitness"
+    },
+    {
+      "config": "MStoredFirst-reach-a-message-between-two-answers.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoMessageBetweenTwoAnswersWitness"
+    }
+  ]
+}

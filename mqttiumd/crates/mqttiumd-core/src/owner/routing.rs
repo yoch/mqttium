@@ -786,7 +786,7 @@ impl Owner {
             let slot = &self.slots[index];
             matches!(
                 slot.state,
-                SlotState::AdmissionPending(_) | SlotState::AnswerHeld { .. }
+                SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
             ) && slot
                 .place_origin
                 .is_some_and(|(origin, earlier)| origin == generation && earlier < order)

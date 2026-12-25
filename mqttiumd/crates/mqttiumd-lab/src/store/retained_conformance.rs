@@ -1321,7 +1321,7 @@ mod tests {
 /// The temporal suite is shared verbatim by the deterministic and SQL writers.
 pub mod expiry {
     use super::*;
-    use mqttiumd_contract::command::{ClaimDelivery, FinishDelivery};
+    use mqttiumd_contract::command::{ClaimDelivery, FinishDelivery, InlineClaim, WithClaims};
     use mqttiumd_contract::ids::OutboundPacketId;
     use mqttiumd_contract::message_expiry::{
         ExpireDelivery, ExpiringAdmission, ExpiringPublication, MessageExpiry, MessageTime,
@@ -1406,6 +1406,25 @@ pub mod expiry {
         MessageExpiry {
             observed: at(0),
             interval: seconds,
+        }
+    }
+    /// `command`, an admission with RETAIN, that claims its first target under
+    /// `packet`.
+    pub(crate) fn claiming(command: Command, packet: u16) -> Command {
+        let mut canonical = Vec::new();
+        let recipe = command.recipe.get();
+        recipe.encode_canonical(&mut canonical).unwrap();
+        let claim = InlineClaim {
+            target_index: 0,
+            packet_id: OutboundPacketId::new(packet).unwrap(),
+        };
+        let recipe = Recipe::WithClaims(WithClaims {
+            inner: Box::new(Recipe::decode_canonical(&canonical, 16, 65535).unwrap()),
+            claims: BoundedVec::from_slice(&[claim], 1).unwrap(),
+        });
+        Command {
+            payload: command.payload,
+            ..frozen(recipe, None)
         }
     }
     pub(crate) fn claim<S: DurableStore>(
@@ -1579,6 +1598,74 @@ pub mod expiry {
         );
         assert_eq!(w.store.snapshot().unwrap().accounts.references.get(), 0);
         assert!(w.store.snapshot().unwrap().outbound.is_empty());
+    }
+
+    /// The commit of a retained message claims a copy, as the command after it
+    /// would. It keeps this copy even if the message has expired meanwhile: who
+    /// made the claim ends it.
+    pub fn a_retained_message_comes_with_its_claim<S: DurableStore>(
+        make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    ) {
+        for (expiry, now) in [(None, 0), (Some(lifetime(2)), 1), (Some(lifetime(2)), 3)] {
+            let mut w = World::with_limits(make, limits());
+            clock(&mut w.store, at(now));
+            let of = |w: &World<S>| {
+                let targets = [w.b, w.c];
+                let plain = admitted(w, 1, b"claimed", b"on", Qos::AtLeastOnce, &targets);
+                match expiry {
+                    Some(expiry) => expiring(plain, expiry),
+                    None => plain,
+                }
+            };
+            let delivery = DeliveryId {
+                publication: publication_id(w.epoch, 1),
+                index: 0,
+            };
+            let command = claiming(of(&w), 5);
+            commit(&mut w.store, &command);
+            let state = w.store.snapshot().unwrap();
+            let row = &state.outbound[&delivery];
+            assert_eq!(
+                (row.target, row.packet_id.get(), row.claim),
+                (w.b, 5, operation_id(w.epoch, 1))
+            );
+            assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+            if now < 2 {
+                let mut other = World::with_limits(make, limits());
+                clock(&mut other.store, at(now));
+                let command = of(&other);
+                commit(&mut other.store, &command);
+                let target = other.b;
+                let _ = claim(&mut other, 2, delivery, target, 5);
+                let after = other.store.snapshot().unwrap();
+                assert_eq!(state.obligations, after.obligations);
+                assert_eq!(state.publications, after.publications);
+                assert_eq!(state.retained, after.retained);
+                assert_eq!(state.payloads, after.payloads);
+            }
+            let Some(expiry) = expiry else {
+                continue;
+            };
+            let sweep = w.store.expire_messages(at(3), None, 4).unwrap();
+            assert_eq!((sweep.removed.len(), sweep.retained_removed), (1, 1));
+            let finish = FinishDelivery {
+                operation: operation_id(w.epoch, 2),
+                delivery,
+                target: w.b,
+                target_revision: Revision::new(1),
+                packet_id: OutboundPacketId::new(5).unwrap(),
+                claim: operation_id(w.epoch, 1),
+            };
+            let ends = Recipe::ExpireDelivery(ExpireDelivery {
+                finish,
+                expiry,
+                observed: at(3),
+            });
+            commit(&mut w.store, &frozen(ends, None));
+            let state = w.store.snapshot().unwrap();
+            assert_eq!(state.accounts.references.get(), 0);
+            assert!(state.publications.is_empty() && state.outbound.is_empty());
+        }
     }
 
     pub fn zero_replacement_at_capacity_and_qos2_continuation<S: DurableStore>(
@@ -2142,6 +2229,7 @@ pub mod expiry {
         frozen_observations_may_precede_latest_checkpoint(make);
         shared_refs_replay_and_source_end(make);
         claimed_copies_stay_and_end_by_their_exact_claim(make);
+        a_retained_message_comes_with_its_claim(make);
         zero_replacement_at_capacity_and_qos2_continuation(make);
         a_stop_counts_in_the_age_of_a_message(make);
         thirty_two_timed_replays_keep_original_ttl(make);

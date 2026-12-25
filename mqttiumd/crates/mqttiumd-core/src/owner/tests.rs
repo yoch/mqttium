@@ -623,40 +623,17 @@ impl World {
             Recipe::RetainedQos0(_) | Recipe::ReplaySubscriptions(_) | Recipe::ReplayPage(_) => {
                 panic!("retained command needs its own facts")
             }
-            Recipe::RetainedPublication(retained) => {
+            Recipe::AdmitPublication(_)
+            | Recipe::RetainedPublication(_)
+            | Recipe::ClaimedPublication(_)
+            | Recipe::MultiClaimedPublication(_)
+            | Recipe::WithClaims(_)
+            | Recipe::AnnotatedPublication(_) => {
                 assert!(command.payload.is_some());
-                CommitFacts::PublicationAdmitted {
-                    publication: retained.admission.publication,
-                    exchange: retained.admission.source.exchange,
-                }
-            }
-            Recipe::AnnotatedPublication(annotated) => {
-                assert!(command.payload.is_some());
-                let admit = annotated.inner.admission().expect("an admission");
+                let admit = command.recipe.get().admission().expect("an admission");
                 CommitFacts::PublicationAdmitted {
                     publication: admit.publication,
                     exchange: admit.source.exchange,
-                }
-            }
-            Recipe::AdmitPublication(admit) => {
-                assert!(command.payload.is_some());
-                CommitFacts::PublicationAdmitted {
-                    publication: admit.publication,
-                    exchange: admit.source.exchange,
-                }
-            }
-            Recipe::ClaimedPublication(claimed) => {
-                assert!(command.payload.is_some());
-                CommitFacts::PublicationAdmitted {
-                    publication: claimed.admission.publication,
-                    exchange: claimed.admission.source.exchange,
-                }
-            }
-            Recipe::MultiClaimedPublication(claimed) => {
-                assert!(command.payload.is_some());
-                CommitFacts::PublicationAdmitted {
-                    publication: claimed.admission.publication,
-                    exchange: claimed.admission.source.exchange,
                 }
             }
             Recipe::ReleaseInbound(release) => {
@@ -2156,6 +2133,7 @@ fn two_messages_given(world: &mut World) {
             target: session,
             target_revision: Revision::new(11),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(
                 StoreIncarnation::new(INCARNATION),
                 RunEpoch::new(EPOCH),
@@ -2167,7 +2145,8 @@ fn two_messages_given(world: &mut World) {
         };
         let payload = SharedBytes::copy_from(&vec![0; length], length).unwrap();
         let topic = bytes(b"p1/example");
-        let outcome = (world.owner).step_shard_inline_committed(&claim, topic, payload, None, None);
+        let outcome =
+            (world.owner).step_shard_inline_committed(&claim, topic, payload, None, None, None);
         assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
         for (_, effect) in world.drain() {
             let Effect::EmitPublish { report, .. } = effect else {

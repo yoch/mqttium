@@ -336,6 +336,7 @@ fn a_shard_stops_cleanly_with_a_committed_inline_claim_behind_need_capacity() {
             target: SessionId::new(9),
             target_revision: Revision::new(1),
             qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
             packet_id: mqttiumd_contract::ids::OutboundPacketId::new(1).unwrap(),
             generation: ConnectionGeneration::new(1),

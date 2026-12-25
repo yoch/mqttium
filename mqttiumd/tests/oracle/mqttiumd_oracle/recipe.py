@@ -36,6 +36,7 @@ WIDE_RETAINED_WILL_PUBLICATION = 22
 ANNOTATED_PUBLICATION = 23
 CLAIMED_PUBLICATION = 24
 MULTI_CLAIMED_PUBLICATION = 25
+WITH_CLAIMS = 30
 LEGACY_MAX_TARGETS = 16
 MAX_RETAINED_REPLAYS = 32_768
 MAX_RETAINED_TARGETS = 1_024
@@ -115,6 +116,21 @@ class ClaimedPublication:
     @property
     def operation(self) -> tuple:
         return self.admission.operation
+
+
+@dataclass(frozen=True)
+class WithClaims:
+    """A publication with RETAIN or an expiry, or that of a Will, and the
+    claims of its QoS 1/2 targets made in the same commit."""
+
+    inner: object
+    claims: tuple
+
+    kind = "WithClaims"
+
+    @property
+    def operation(self) -> tuple:
+        return self.inner.operation
 
 
 @dataclass(frozen=True)
@@ -320,7 +336,7 @@ class PublishProperties:
 
 @dataclass(frozen=True)
 class AnnotatedPublication:
-    inner: Admit | RetainedPublication | RetainedQos0 | ExpiringPublication
+    inner: Admit | RetainedPublication | RetainedQos0 | ExpiringPublication | WithClaims
     properties: PublishProperties
 
     kind = "AnnotatedPublication"
@@ -671,21 +687,19 @@ def _admission(reader: _Reader, target_limit: int | None) -> Admit:
     )
 
 
-def _checked_claims(admission: Admit, claims: tuple, kind: int) -> tuple:
-    """The claims of a claimed publication, as the contract accepts them:
-    no retained admission, existing QoS 1/2 targets, and for kind 25 two
-    claims or more, in ascending order of target, one for each session."""
-    if admission.retain:
-        raise RecipeError("inline claim on a retained admission")
-    if kind == MULTI_CLAIMED_PUBLICATION and not 2 <= len(claims) <= len(admission.targets):
+def _checked_claims(targets: tuple, claims: tuple, least: int = 1) -> tuple:
+    """The claims of a publication to ``targets``, as the contract accepts
+    them: ``least`` or more, of existing QoS 1/2 targets, in ascending order
+    of target, one for each session."""
+    if not least <= len(claims) <= max(len(targets), 1):
         raise RecipeError("invalid inline claim count")
     sessions = set()
     previous = -1
     for claim in claims:
-        if claim.target_index <= previous or claim.target_index >= len(admission.targets):
+        if claim.target_index <= previous or claim.target_index >= len(targets):
             raise RecipeError("invalid inline claim target")
         previous = claim.target_index
-        target = admission.targets[claim.target_index]
+        target = targets[claim.target_index]
         if target.effective_qos == 0 or claim.packet_id == 0 or target.session in sessions:
             raise RecipeError("invalid inline claim")
         sessions.add(target.session)
@@ -714,10 +728,33 @@ def decode(data: bytes, *, _target_limit: int | None = None):
                 WIDE_RETAINED_QOS0,
                 CLAIMED_PUBLICATION,
                 MULTI_CLAIMED_PUBLICATION,
+                WITH_CLAIMS,
             ),
             target_limit=MAX_RETAINED_TARGETS,
         )
+        if isinstance(inner, WithClaims) and isinstance(inner.inner, WillPublication):
+            raise RecipeError("a Will has no properties")
         recipe = AnnotatedPublication(inner, props)
+    elif kind == WITH_CLAIMS:
+        claims = tuple(InlineClaim(reader.number(2), reader.number(2)) for _ in range(reader.number(2)))
+        inner = _nested(
+            reader,
+            (
+                RETAINED_PUBLICATION,
+                WIDE_RETAINED_PUBLICATION,
+                EXPIRING_PUBLICATION,
+                WILL_PUBLICATION,
+                RETAINED_WILL_PUBLICATION,
+                WIDE_RETAINED_WILL_PUBLICATION,
+            ),
+            target_limit=MAX_RETAINED_TARGETS,
+        )
+        admission = inner.admission if isinstance(inner, ExpiringPublication) else inner
+        if isinstance(admission, RetainedPublication):
+            admission = admission.admission
+        if isinstance(admission, RetainedQos0):
+            raise RecipeError("inline claim on a QoS 0 admission")
+        recipe = WithClaims(inner, _checked_claims(admission.targets, claims))
     elif kind in (WILL_PUBLICATION, RETAINED_WILL_PUBLICATION, WIDE_RETAINED_WILL_PUBLICATION):
         wide = kind == WIDE_RETAINED_WILL_PUBLICATION
         operation, will, publication = reader.scoped(), reader.scoped(), reader.scoped()
@@ -828,7 +865,10 @@ def decode(data: bytes, *, _target_limit: int | None = None):
         admission = _admission(reader, _target_limit)
         count = 1 if kind == CLAIMED_PUBLICATION else reader.number(2)
         claims = tuple(InlineClaim(reader.number(2), reader.number(2)) for _ in range(count))
-        recipe = ClaimedPublication(admission, _checked_claims(admission, claims, kind))
+        if admission.retain:
+            raise RecipeError("inline claim on a retained admission")
+        least = 1 if kind == CLAIMED_PUBLICATION else 2
+        recipe = ClaimedPublication(admission, _checked_claims(admission.targets, claims, least))
     elif kind == RELEASE_INBOUND:
         recipe = Release(reader.scoped(), reader.number(8), reader.number(2), reader.number(8))
         if recipe.packet_id == 0:

@@ -385,6 +385,12 @@ def claimed_publication(claims, *, targets=((2, 1), (3, 1)), retain=0, kind=None
     return header(kind) + body + (pairs if kind == 24 else be(len(claims), 2) + pairs)
 
 
+def with_claims(inner, claims):
+    """``inner``, a publication with RETAIN or an expiry, and its claims."""
+    pairs = b"".join(be(index, 2) + be(packet_id, 2) for index, packet_id in claims)
+    return header(30) + be(len(claims), 2) + pairs + be(len(inner), 4) + inner
+
+
 class Recipes24And25(unittest.TestCase):
     """An admission that claims its QoS 1/2 targets in the same commit
     (``ClaimedPublication``, ``MultiClaimedPublication``): the hot path of
@@ -472,6 +478,29 @@ class Recipes24And25(unittest.TestCase):
             claimed_publication([(0, 5), (1, 6)], retain=1),
         ]
         for raw in invalid:
+            with self.subTest(raw=raw.hex()), self.assertRaises(recipe.RecipeError):
+                recipe.decode(raw)
+
+    def test_a_retained_or_expiring_admission_has_its_claims_beside_it(self):
+        retained = retained_admission()
+        expiring = header(13) + be(len(retained), 4) + retained + be(5) + be(9, 4)
+        for inner in (retained, expiring):
+            with self.subTest(inner=inner.hex()):
+                read = recipe.decode(with_claims(inner, [(0, 5)]))
+                self.assertEqual((read.kind, read.claims), ("WithClaims", (recipe.InlineClaim(0, 5),)))
+                self.assertEqual(read.inner, recipe.decode(inner))
+                self.assertEqual(read.operation, read.inner.operation)
+                wrapped = recipe.decode(annotated_publication(inner=with_claims(inner, [(0, 5)])))
+                self.assertEqual(wrapped.inner, read)
+        for raw in (
+            with_claims(retained, []),                               # no claim
+            with_claims(retained, [(0, 0)]),                         # Packet Identifier 0
+            with_claims(retained, [(0, 5), (0, 6)]),                 # the same target twice
+            with_claims(retained, [(9, 5)]),                         # no such target
+            with_claims(admission(qos=1, retain=0), [(0, 5)]),       # it has a form of its own
+            with_claims(qos0(), [(0, 5)]),                           # a QoS 0 admission
+            with_claims(retained, [(0, 5)]) + b"\x00",               # trailing bytes
+        ):
             with self.subTest(raw=raw.hex()), self.assertRaises(recipe.RecipeError):
                 recipe.decode(raw)
 

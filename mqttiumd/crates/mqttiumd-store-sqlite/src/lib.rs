@@ -83,7 +83,7 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 
-use mqttiumd_contract::admission::{Admission, Kept};
+use mqttiumd_contract::admission::{Admission, Kept, WillMessage};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -1619,9 +1619,10 @@ fn stage_publication(
     } else {
         false
     };
-    // Nothing is kept either of a message there is no room for.
-    let expired = expired || admit.kept == Kept::Nothing;
     let (targets, inline_claims) = (admit.targets, admit.claims);
+    // Claimed copies are kept, for the owner that made the claims ends
+    // them. Nothing is kept either of a message there is no room for.
+    let expired = (expired && inline_claims.is_empty()) || admit.kept == Kept::Nothing;
     if targets.len() > meta.limits.max_targets_per_admission
         || (admit.will_source.is_none() && admit.topic.len() > meta.limits.max_topic_bytes)
         || admit.route_revision != meta.route_revision
@@ -2395,8 +2396,11 @@ fn stage_command(
         | Recipe::RetainedPublication(_)
         | Recipe::RetainedQos0(_)
         | Recipe::WideAdmit(_)
-        | Recipe::WideRetainedQos0(_) => match Admission::of(recipe) {
-            Some(admit) => stage_publication(
+        | Recipe::WideRetainedQos0(_)
+        | Recipe::WillPublication(_)
+        | Recipe::WideWill(_)
+        | Recipe::WithClaims(_) => match (Admission::of(recipe), WillMessage::of(recipe)) {
+            (Some(admit), _) => stage_publication(
                 conn,
                 meta,
                 caches,
@@ -2405,26 +2409,17 @@ fn stage_command(
                 admit.keeping(kept),
                 payload,
             )?,
-            None => return refused(RejectReason::PreconditionFailed),
+            (None, Some(value)) => will::publish(
+                conn,
+                meta,
+                caches,
+                group_delta,
+                member_delta,
+                &value,
+                payload,
+            )?,
+            (None, None) => return refused(RejectReason::PreconditionFailed),
         },
-        Recipe::WillPublication(value) => will::publish(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            &value.into(),
-            payload,
-        )?,
-        Recipe::WideWill(value) => will::publish(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            &value.into(),
-            payload,
-        )?,
         Recipe::ReplaySubscriptions(value) => {
             replay::subscribe(conn, meta, caches, group_delta, value, None)?
         }

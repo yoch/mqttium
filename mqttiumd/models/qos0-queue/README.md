@@ -7,7 +7,8 @@ leave after it all the same, when both come from one client on one topic.
 `MQos0Queue` states the rule that keeps them in the order of reception, and
 `MQos0Room` that the room it takes comes back to those that wait for it.
 `MRetainedValue` adds the order of the retained messages of a topic, whoever
-published them.
+published them. `MStoredFirst` has the same order for a reader granted QoS 1,
+which gets from its session what is published at QoS 1 or 2.
 
 `qos0-hold` has the order of the messages *published* at QoS 0, and the lane
 that is closed while a stored row has to go first. That rule is taken from it
@@ -122,8 +123,9 @@ gets one part of the messages from its session and the other from memory:
   (`known-limit-a-session-passes-what-waits`). With no lost answer it does not
   happen, since what an answer lets leave goes before the next answer
   (`mut-an-answer-does-not-wait`);
-- memory does not wait for its session. The session holds `on` back while an
-  older message at QoS 1, not retained, has no answer, and a later `off` leaves
+- memory waits for what its session has ready (`MStoredFirst`), and not for what
+  it holds back. The session holds `on` back while an older message at QoS 1,
+  not retained, has no answer, and a later `off` leaves
   (`known-limit-a-session-that-still-waits`). It is the same for a client whose
   window is full.
 
@@ -152,13 +154,20 @@ waited for it (`reach-a-value-twice`). It ends on the stored value.
   connected meanwhile, and what is sent to it then is lost, as any message at
   QoS 0. So is a row whose removal the store was asked for before the mark, to
   send it: here that is one step.
-- A reader granted QoS 1 or 2. It gets the messages at these QoS from its
-  session, and only those at QoS 0 from the queue. That a message which an
-  answer lets leave goes out before the next answer is handled is tested, not
-  modelled (`a_message_that_waits_leaves_between_two_answers_of_one_commit`).
+- A reader granted QoS 1 or 2: `MStoredFirst` has it.
 - What `qos0-hold` proves of the lane and its reads: each is one step here.
 - The copies that a SUBSCRIBE brings can pass live messages that have not left:
   the known gap of `qos0-hold`. A message that waits in a queue has not left.
+
+Of `MStoredFirst`:
+
+- The connection of the reader that ends, or takes no more. A message at QoS 0
+  then waits in its lane or is lost, and a stored one may come before it: that
+  is as a full window.
+- A second issue of a retained message at QoS 0, which `MRetainedValue` has, and
+  a refusal for want of room (`MQos0Room`).
+- The bound on the copies that one step sends: here any number of them may wait
+  for a later step.
 
 Of `MRetainedValue`:
 
@@ -208,6 +217,22 @@ Of `MQos0Room`:
 | `AnswerIsApplied` | The coordinator applies the answer of the store (`Owner::queue_answered`): the lease returns its bytes (`Owner::return_payload`), and the queue counts them. | `a_committed_message_that_waits_counts_once` |
 | `LeaveQueue` | A message leaves its queue in a step of the continuation (`Owner::plan_queue_leave`), which gives room back (`Owner::queued_qos0_leaves`). | `a_message_refused_for_the_room_of_one_that_waits_goes_after_it` |
 | `Done` | Every message was sent. | none |
+
+Of `MStoredFirst`:
+
+| Model action | Code | Replay |
+| - | - | - |
+| `ReceiveCommand` | A PUBLISH at QoS 1 or 2 is given to the store (`Owner::plan_admission`), with a claim for each reader that can have one (`Owner::local_claims`, `Owner::delegated_claims`). | `a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0` |
+| `ReceiveLive` | A PUBLISH at QoS 0 leaves, or waits behind the commands of its client on its topic that have no answer (`Owner::commands_ahead`), or behind what the queues hold (`Owner::waits_in_queue`). | the same, and `a_reader_at_qos1_gets_the_messages_of_one_order_in_it` |
+| `Leave` | The first message that nothing holds back leaves its queue (`Owner::plan_queue_leave`). | the same |
+| `Commit` | The store takes the commands in the order of its ordinary lane. | the same |
+| `Answer` | The coordinator applies the answer: a claimed copy is ready, or its shard is told. What may leave its queue leaves first (`Owner::queued_qos0_ready`). | `a_message_that_waits_leaves_between_two_answers_of_one_commit` |
+| `Take` | The shard gives its core what it was told, in the order it came (`DeliveryShardWorker::drain_waiting`): a copy once the messages at QoS 0 before it have left. | `what_waits_in_a_shard_leaves_in_the_order_it_came` |
+| `ReadRows` | A page of the rows that no commit claimed (`Owner::plan_work`). | `a_message_at_qos0_passes_what_a_reader_at_qos1_cannot_get_yet` |
+| `SendCopy` | A stored message goes to its reader, in the step of its answer, in a turn of its session, or before a message at QoS 0 (`Owner::plan_ready_first`). | `a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0` |
+| `SendLive` | The first message of the lane is sent (`Owner::plan_qos0_continue`). | the same |
+| `Acknowledge` | The PUBACK of the reader. | none |
+| `Done` | Nothing is left to do. | none |
 
 Of `MRetainedValue`:
 
@@ -262,6 +287,26 @@ Of `MQos0Room`:
 | `repaired-liveness` | The same | `EveryMessageIsAccepted` holds |
 | `mut-leave-wakes-nobody` | A message that leaves its queue does not say that it gave room back | `EveryMessageIsAccepted` violated |
 | `reach-only-a-queue-can-help` | A message is refused, and no answer is to come | reached |
+
+Of `MStoredFirst`:
+
+| Configuration | Workload | Expected |
+| - | - | - |
+| `repaired-one-client` | Four messages of one client, commands refused, and an answer that comes late | every invariant and no deadlock |
+| `repaired-two-clients` | The same of two clients, with RETAIN | the same |
+| `repaired-a-slow-reader` | A window of one, and a broker that still reads for its reader | the same |
+| `mut-a-command-is-not-claimed` | The commit claims no copy, as it did for a message with RETAIN or an expiry | `InOrder` violated |
+| `mut-a-message-does-not-look-for-commands` | A message at QoS 0 waits only for what is in a queue, where a command that no reader gets at QoS 0 is not | `InOrder` violated |
+| `mut-the-next-answer-comes-first` | An answer is handled before the message that the one before it lets leave | `InOrder` violated |
+| `mut-what-is-ready-comes-later` | A message at QoS 0 does not look at what is ready | `InOrder` violated |
+| `mut-a-list-for-each-way` | A shard keeps what it was told in two lists | `InOrder` violated |
+| `mut-a-copy-passes-the-lane` | A shard sends a copy while a message at QoS 0 before it has not left | `InOrder` violated |
+| `known-limit-a-full-window` | A window of one | `AlwaysInOrder` violated |
+| `known-limit-a-reader-that-is-read-for` | The broker still reads for the reader | `AlwaysInOrder` violated |
+| `known-limit-a-lost-answer` | An answer that comes after a later one | `AlwaysInOrder` violated |
+| `reach-a-copy-ready-before` | A copy is ready when a message at QoS 0 is to leave | reached |
+| `reach-a-copy-waits-for-the-lane` | A copy waits for the lane in a shard | reached |
+| `reach-a-message-between-two-answers` | A message leaves between two answers | reached |
 
 Of `MRetainedValue`, three messages and one lost answer or failed commit, if
 nothing else is said:

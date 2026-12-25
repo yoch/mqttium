@@ -36,7 +36,7 @@ use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, EffectId, LogicalDuration,
     LogicalOwnerId, LogicalTime, OperationId, OutboundPacketId, Revision, SessionId,
 };
-use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageTime};
+use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
@@ -357,6 +357,7 @@ pub(crate) enum CoordToShard {
     InlineCommitted {
         topic: SharedBytes,
         payload: SharedBytes,
+        expiry: Option<MessageExpiry>,
         properties: Option<Arc<PublishProperties>>,
         claims: Vec<DelegatedClaim>,
     },
@@ -948,6 +949,7 @@ struct HeldClaim {
     claim: DelegatedClaim,
     topic: SharedBytes,
     payload: SharedBytes,
+    expiry: Option<MessageExpiry>,
     properties: Option<Arc<PublishProperties>>,
 }
 
@@ -1541,6 +1543,7 @@ impl ShardPool {
                         claim: *claim,
                         topic: batch.topic.clone(),
                         payload: batch.payload.clone(),
+                        expiry: batch.expiry,
                         properties: batch.properties.clone(),
                     },
                 );
@@ -1571,6 +1574,7 @@ impl ShardPool {
                 CoordToShard::InlineCommitted {
                     topic: held.topic,
                     payload: held.payload,
+                    expiry: held.expiry,
                     properties: held.properties,
                     claims: vec![held.claim],
                 },
@@ -1588,6 +1592,7 @@ impl ShardPool {
                     CoordToShard::InlineCommitted {
                         topic: batch.topic,
                         payload: batch.payload,
+                        expiry: batch.expiry,
                         properties: batch.properties,
                         claims: batch.claims,
                     },
@@ -1607,6 +1612,7 @@ impl ShardPool {
                     CoordToShard::InlineCommitted {
                         topic: batch.topic.clone(),
                         payload: batch.payload.clone(),
+                        expiry: batch.expiry,
                         properties: batch.properties.clone(),
                         claims,
                     },
@@ -2128,6 +2134,7 @@ struct PendingInlineItem {
     claim: DelegatedClaim,
     topic: SharedBytes,
     payload: SharedBytes,
+    expiry: Option<MessageExpiry>,
     properties: Option<Arc<PublishProperties>>,
 }
 
@@ -3575,6 +3582,7 @@ impl DeliveryShardWorker {
             CoordToShard::InlineCommitted {
                 topic,
                 payload,
+                expiry,
                 properties,
                 claims,
             } => {
@@ -3583,6 +3591,7 @@ impl DeliveryShardWorker {
                         claim,
                         topic: topic.clone(),
                         payload: payload.clone(),
+                        expiry,
                         properties: properties.clone(),
                     }));
                 }
@@ -3627,6 +3636,7 @@ impl DeliveryShardWorker {
                         claim,
                         topic: SharedBytes::copy_from(b"inline/parked", 64).unwrap(),
                         payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
+                        expiry: None,
                         properties: None,
                     }));
                 }
@@ -3817,6 +3827,7 @@ impl DeliveryShardWorker {
                 &item.claim,
                 item.topic.clone(),
                 item.payload.clone(),
+                item.expiry,
                 item.properties.clone(),
                 Some(&mut self.retained_output.sink(&mut sink)),
             )
@@ -3826,6 +3837,7 @@ impl DeliveryShardWorker {
             &item.claim,
             item.topic.clone(),
             item.payload.clone(),
+            item.expiry,
             item.properties.clone(),
             Some(&mut self.retained_output.sink(&mut sink)),
         );

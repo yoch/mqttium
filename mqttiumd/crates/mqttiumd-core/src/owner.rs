@@ -30,8 +30,9 @@ use crate::contract::capacity::{
     ReceiptSlots, References, Resource, WakeCondition, WorkUnits,
 };
 use crate::contract::command::{
-    AdmitPublication, ClaimedPublication, Command, Costs, DeliveryCause, FrozenRecipe, InlineClaim,
-    MultiClaimedPublication, PayloadRef, Recipe, RecipeError, ReleaseInbound, Source, Target,
+    AdmitPublication, AnnotatedPublication, ClaimedPublication, Command, Costs, DeliveryCause,
+    ExpiringAdmission, ExpiringPublication, FrozenRecipe, InlineClaim, MultiClaimedPublication,
+    PayloadRef, Recipe, RecipeError, ReleaseInbound, Source, Target, WithClaims,
 };
 use crate::contract::effects::{
     CloseReason, CreateRefused, DispatchReport, Effect, EffectReservation, EffectSink, FactRank,
@@ -52,6 +53,7 @@ use crate::contract::outcome::{
 use crate::contract::packet::{
     AckReason, InboundPacket, OutboundFrame, PubackReason, Qos, SharedBytes,
 };
+use crate::contract::retained::{RetainMask, RetainedPublication};
 use crate::contract::step::{CoreFault, Exhaustion, Progress, StepOutcome, TurnGrant};
 use crate::credits::{Credits, ReleaseOutcome};
 use crate::filter_hash::FilterKey;
@@ -829,7 +831,8 @@ impl Finished {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum SlotState {
-    AdmissionPending(InFlight),
+    /// With its topic: a message at QoS 0 waits for it (`Owner::commands_ahead`).
+    AdmissionPending(InFlight, SharedBytes),
     AwaitPubrel,
     /// The client sent its PUBREL: the broker owes the durable termination,
     /// which could not be submitted when the PUBREL was applied: no room for
@@ -966,7 +969,7 @@ impl Slot {
 
     fn in_flight(&self) -> Option<&InFlight> {
         match &self.state {
-            SlotState::AdmissionPending(in_flight) | SlotState::ReleasePending(in_flight) => {
+            SlotState::AdmissionPending(in_flight, _) | SlotState::ReleasePending(in_flight) => {
                 Some(in_flight)
             }
             SlotState::AwaitPubrel
@@ -1013,15 +1016,53 @@ struct InlineClaimPlan {
     target: SessionId,
     target_revision: Revision,
     qos: Qos,
+    /// The RETAIN bit of its copy.
+    retain: bool,
     packet_id: OutboundPacketId,
     generation: ConnectionGeneration,
 }
 
 impl InlineClaimPlan {
+    /// The claim of `packet_id` on `generation` for `selected`, the target
+    /// `target_index` of a publication with RETAIN set or not (`retain`).
+    fn new(
+        target_index: u16,
+        selected: &routing::Selected,
+        retain: bool,
+        (generation, packet_id): (ConnectionGeneration, OutboundPacketId),
+    ) -> Self {
+        Self {
+            target_index,
+            target: selected.session,
+            target_revision: selected.revision,
+            qos: selected.qos,
+            retain: retain && selected.rap,
+            packet_id,
+            generation,
+        }
+    }
+
     fn claim(&self) -> InlineClaim {
         InlineClaim {
             target_index: self.target_index,
             packet_id: self.packet_id,
+        }
+    }
+
+    /// Made with `publication`, that `operation` stores.
+    fn of(&self, publication: PublicationId, operation: OperationId) -> DelegatedClaim {
+        DelegatedClaim {
+            delivery: DeliveryId {
+                publication,
+                index: u32::from(self.target_index),
+            },
+            target: self.target,
+            target_revision: self.target_revision,
+            qos: self.qos,
+            retain: self.retain,
+            claim_operation: operation,
+            packet_id: self.packet_id,
+            generation: self.generation,
         }
     }
 }
@@ -2563,7 +2604,7 @@ impl Owner {
             SlotState::AckPending { effect, .. } => {
                 self.slot_by_effect.insert(*effect, index);
             }
-            SlotState::AdmissionPending(f) => {
+            SlotState::AdmissionPending(f, _) => {
                 let op = f.operation;
                 let dl = f.deadline();
                 self.slot_by_key.insert((session, packet_id), index);
@@ -2612,7 +2653,7 @@ impl Owner {
                 let effect = *effect;
                 self.slot_by_effect.remove(&effect);
             }
-            SlotState::AdmissionPending(f) => {
+            SlotState::AdmissionPending(f, _) => {
                 let op = f.operation;
                 let dl = f.deadline();
                 self.slot_by_key.remove(&(session, packet_id));
@@ -2702,7 +2743,7 @@ impl Owner {
     ) -> Option<(ExchangeId, ExchangePhase)> {
         let slot = self.slots.get(self.slot_of(session, packet_id)?)?;
         let phase = match slot.state {
-            SlotState::AdmissionPending(_) => ExchangePhase::AdmissionPending,
+            SlotState::AdmissionPending(..) => ExchangePhase::AdmissionPending,
             SlotState::AwaitPubrel => ExchangePhase::AwaitPubrel,
             SlotState::ReleaseRequested => ExchangePhase::ReleaseRequested,
             SlotState::ReleasePending(_) | SlotState::ReleaseRetry(_) => {
@@ -2729,7 +2770,7 @@ impl Owner {
     ) -> Option<RawExchange> {
         let slot = self.slots.get(self.slot_of(session, packet_id)?)?;
         let state = match &slot.state {
-            SlotState::AdmissionPending(in_flight) => RawExchangeState::AdmissionPending {
+            SlotState::AdmissionPending(in_flight, _) => RawExchangeState::AdmissionPending {
                 operation: in_flight.operation,
                 phase: in_flight.phase,
                 deadline: in_flight.deadline(),
@@ -3980,7 +4021,7 @@ impl Owner {
                     // serial it refreshes without a new receive slot, and
                     // keeps the place of its first reception on this
                     // connection: an answer it preceded still waits.
-                    SlotState::AdmissionPending(_) | SlotState::AnswerHeld { .. } => {
+                    SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. } => {
                         let place = held
                             .place_origin
                             .filter(|(origin, _)| *origin == connection)
@@ -4040,7 +4081,7 @@ impl Owner {
                 }
                 match held.state {
                     // No PUBREC of this exchange was ever made eligible.
-                    SlotState::AdmissionPending(_)
+                    SlotState::AdmissionPending(..)
                     | SlotState::AnswerHeld { resent: false, .. } => protocol_error(draft),
                     // The held frame repeats a PUBREC the client may hold:
                     // its PUBREL is served and the repetition never leaves.
@@ -4407,76 +4448,33 @@ impl Owner {
             },
             targets: list,
         };
-        let mut inline_claims = InlineClaimPlans::None;
-        let dirty_targets;
-        let recipe = if *retain || expiry.is_some() {
-            let retain_targets = if *retain {
-                let mut iter = selected.iter();
-                crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
-                    iter.next().is_some_and(|target| target.rap)
-                })
-                .map_err(|_| IMPOSSIBLE)?
+        let (inline_claims, dirty_targets) = if self.delegated_deliveries {
+            if targets > 0
+                && self.inline_claims_globally_allowed()
+                && let Some(oracle_ref) = oracle.as_deref_mut()
+            {
+                self.delegated_claims(&selected, *retain, length, oracle_ref)
             } else {
-                crate::contract::retained::RetainMask::EMPTY
-            };
-            let retained = crate::contract::retained::RetainedPublication {
-                admission,
-                retain_targets,
-            };
-            dirty_targets = Self::unclaimed_of(&selected);
-            if let Some(expiry) = expiry {
-                Recipe::ExpiringPublication(crate::contract::command::ExpiringPublication {
-                    admission: crate::contract::command::ExpiringAdmission::Qos12(retained),
-                    expiry: *expiry,
-                })
-            } else {
-                Recipe::RetainedPublication(retained)
+                (InlineClaimPlans::None, Self::unclaimed_of(&selected))
             }
         } else {
-            (inline_claims, dirty_targets) = if self.delegated_deliveries {
-                if targets > 0
-                    && self.inline_claims_globally_allowed()
-                    && let Some(oracle_ref) = oracle.as_deref_mut()
-                {
-                    self.delegated_claims(&selected, length, oracle_ref)
-                } else {
-                    (InlineClaimPlans::None, Self::unclaimed_of(&selected))
-                }
-            } else {
-                self.local_claims(
-                    &selected,
-                    pubsub::carried_bytes(topic, payload, properties.as_deref()),
-                )
-            };
-            match &inline_claims {
-                InlineClaimPlans::None => Recipe::AdmitPublication(admission),
-                InlineClaimPlans::One(only) => Recipe::ClaimedPublication(ClaimedPublication {
-                    admission,
-                    claim: only.claim(),
-                }),
-                InlineClaimPlans::Many(plans) => match Self::claims_of(plans) {
-                    Ok(claims) => Recipe::MultiClaimedPublication(MultiClaimedPublication {
-                        admission,
-                        claims,
-                    }),
-                    Err(stop) => {
-                        Self::roll_back_claims(oracle, &inline_claims);
-                        return Err(stop);
-                    }
-                },
-            }
-        };
-        let recipe = if let Some(props) = properties {
-            Recipe::AnnotatedPublication(crate::contract::command::AnnotatedPublication {
-                inner: alloc::boxed::Box::new(recipe),
-                properties: props.clone(),
-            })
-        } else {
-            recipe
+            let bytes = pubsub::carried_bytes(topic, payload, properties.as_deref());
+            self.local_claims(&selected, *retain, bytes)
         };
         // The command's payload is the PUBLISH's own, moved in once the step
         // is committed (`Owner::lend_admitted_payload`).
-        let in_flight = match self.plan_submission(operation, recipe, None, draft) {
+        let recipe = Self::admission_recipe(admission, &selected, *expiry, &inline_claims);
+        let submitted = recipe.and_then(|recipe| {
+            let recipe = match properties {
+                Some(props) => Recipe::AnnotatedPublication(AnnotatedPublication {
+                    inner: alloc::boxed::Box::new(recipe),
+                    properties: props.clone(),
+                }),
+                None => recipe,
+            };
+            self.plan_submission(operation, recipe, None, draft)
+        });
+        let in_flight = match submitted {
             Ok(in_flight) => in_flight,
             Err(stop) => {
                 Self::roll_back_claims(oracle, &inline_claims);
@@ -4521,6 +4519,59 @@ impl Owner {
         })
     }
 
+    /// The recipe of `admission`, whose targets are those `selected`, with the
+    /// claims its commit makes.
+    fn admission_recipe(
+        admission: AdmitPublication,
+        selected: &routing::Selection,
+        expiry: Option<MessageExpiry>,
+        claims: &InlineClaimPlans,
+    ) -> Result<Recipe, Stop> {
+        if !admission.retain && expiry.is_none() {
+            return Ok(match claims {
+                InlineClaimPlans::None => Recipe::AdmitPublication(admission),
+                InlineClaimPlans::One(only) => Recipe::ClaimedPublication(ClaimedPublication {
+                    admission,
+                    claim: only.claim(),
+                }),
+                InlineClaimPlans::Many(plans) => {
+                    Recipe::MultiClaimedPublication(MultiClaimedPublication {
+                        admission,
+                        claims: Self::claims_of(plans)?,
+                    })
+                }
+            });
+        }
+        let retain_targets = if admission.retain {
+            let mut iter = selected.iter();
+            RetainMask::from_predicate(selected.len(), |_| {
+                iter.next().is_some_and(|target| target.rap)
+            })
+            .map_err(|_| IMPOSSIBLE)?
+        } else {
+            RetainMask::EMPTY
+        };
+        let retained = RetainedPublication {
+            admission,
+            retain_targets,
+        };
+        let recipe = match expiry {
+            Some(expiry) => Recipe::ExpiringPublication(ExpiringPublication {
+                admission: ExpiringAdmission::Qos12(retained),
+                expiry,
+            }),
+            None => Recipe::RetainedPublication(retained),
+        };
+        Ok(if claims.is_empty() {
+            recipe
+        } else {
+            Recipe::WithClaims(WithClaims {
+                inner: alloc::boxed::Box::new(recipe),
+                claims: Self::claims_of(claims.as_slice())?,
+            })
+        })
+    }
+
     /// The inline claims the shards reserve for an admission: one for
     /// each QoS 1 or 2 target that may be claimed (`session_claimable`)
     /// and whose shard grants the reservation. The other targets are read
@@ -4528,6 +4579,7 @@ impl Owner {
     fn delegated_claims(
         &self,
         selected: &routing::Selection,
+        retain: bool,
         length: u64,
         oracle: &mut dyn InlineClaimOracle,
     ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
@@ -4537,17 +4589,9 @@ impl Owner {
             if target.qos != Qos::AtMostOnce
                 && self.session_claimable(target.session)
                 && let Ok(target_index) = u16::try_from(idx)
-                && let Some((target_gen, out_packet_id)) =
-                    oracle.try_reserve(target.session, target.qos, length)
+                && let Some(place) = oracle.try_reserve(target.session, target.qos, length)
             {
-                plans.push(InlineClaimPlan {
-                    target_index,
-                    target: target.session,
-                    target_revision: target.revision,
-                    qos: target.qos,
-                    packet_id: out_packet_id,
-                    generation: target_gen,
-                });
+                plans.push(InlineClaimPlan::new(target_index, target, retain, place));
             } else {
                 unclaimed.push(Unclaimed::from(target));
             }
@@ -4566,20 +4610,14 @@ impl Owner {
     fn local_claims(
         &self,
         selected: &routing::Selection,
+        retain: bool,
         bytes: u64,
     ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
         if selected.len() == 1
             && let Some(only) = selected.iter().next().copied()
-            && let Some((target_gen, out_packet_id)) = self.plan_inline_claim(only, bytes)
+            && let Some(place) = self.plan_inline_claim(only, bytes)
         {
-            let plan = InlineClaimPlan {
-                target_index: 0,
-                target: only.session,
-                target_revision: only.revision,
-                qos: only.qos,
-                packet_id: out_packet_id,
-                generation: target_gen,
-            };
+            let plan = InlineClaimPlan::new(0, &only, retain, place);
             return (InlineClaimPlans::One(plan), None);
         }
         if selected.len() <= 1 || !self.inline_claims_globally_allowed() {
@@ -4593,19 +4631,11 @@ impl Owner {
             if let Ok(target_index) = u16::try_from(idx)
                 && remaining_slots > 0
                 && self.pubsub.has_room(running_bytes, bytes)
-                && let Some((target_gen, out_packet_id)) =
-                    self.plan_inline_claim_target(*target, running_bytes, bytes)
+                && let Some(place) = self.plan_inline_claim_target(*target, running_bytes, bytes)
             {
                 remaining_slots -= 1;
                 running_bytes = running_bytes.saturating_add(bytes);
-                plans.push(InlineClaimPlan {
-                    target_index,
-                    target: target.session,
-                    target_revision: target.revision,
-                    qos: target.qos,
-                    packet_id: out_packet_id,
-                    generation: target_gen,
-                });
+                plans.push(InlineClaimPlan::new(target_index, target, retain, place));
             } else {
                 unclaimed.push(Unclaimed::from(target));
             }
@@ -4849,7 +4879,7 @@ impl Owner {
                 Some(seen) if seen.slot == index => seen.order,
                 _ if matches!(
                     slot.state,
-                    SlotState::AdmissionPending(_) | SlotState::AnswerHeld { .. }
+                    SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
                 ) =>
                 {
                     slot.place_origin
@@ -4866,7 +4896,7 @@ impl Owner {
     fn must_wait(&self, slot: &Slot) -> bool {
         let self_unanswered = matches!(
             slot.state,
-            SlotState::AdmissionPending(_) | SlotState::AnswerHeld { .. }
+            SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
         );
         if self.unanswered_slots <= usize::from(self_unanswered) {
             return false;
@@ -5127,7 +5157,7 @@ impl Owner {
             }
             StoreReply::Outcome(outcome) => *outcome,
         };
-        let admission = matches!(slot.state, SlotState::AdmissionPending(_));
+        let admission = matches!(slot.state, SlotState::AdmissionPending(..));
         let verdict = in_flight
             .phase
             .on(CommandEvent::StoreResult(OutcomeClass::of(&outcome)));
@@ -5959,17 +5989,19 @@ impl Owner {
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;
-                if let Some(Input::Packet {
+                let Some(Input::Packet {
                     packet: InboundPacket::Publish { topic, .. },
                     ..
                 }) = input
-                {
-                    // Committed, it ends the older ones of its topic.
-                    if retain {
-                        self.pubsub.retained.admitted_behind(&in_flight, topic);
-                    } else {
-                        self.pubsub.retained.awaits_later(session, topic, op);
-                    }
+                else {
+                    return Err(STALE);
+                };
+                let topic = topic.clone();
+                // Committed, it ends the older ones of its topic.
+                if retain {
+                    self.pubsub.retained.admitted_behind(&in_flight, &topic);
+                } else {
+                    self.pubsub.retained.awaits_later(session, &topic, op);
                 }
                 self.push_slot(|| Slot {
                     session,
@@ -5984,7 +6016,7 @@ impl Owner {
                     lease,
                     admission: None,
                     release_preparations: 0,
-                    state: SlotState::AdmissionPending(in_flight),
+                    state: SlotState::AdmissionPending(in_flight, topic),
                     retired: false,
                 })?;
                 if !inline_claims.is_empty() {
@@ -5993,6 +6025,7 @@ impl Owner {
                             InboundPacket::Publish {
                                 topic,
                                 payload,
+                                expiry,
                                 properties,
                                 ..
                             },
@@ -6002,36 +6035,13 @@ impl Owner {
                         return Err(STALE);
                     };
                     if self.delegated_deliveries {
-                        let mut claims = alloc::vec::Vec::new();
-                        let make_claim = |plan: InlineClaimPlan| DelegatedClaim {
-                            delivery: DeliveryId {
-                                publication,
-                                index: u32::from(plan.target_index),
-                            },
-                            target: plan.target,
-                            target_revision: plan.target_revision,
-                            qos: plan.qos,
-                            claim_operation: op,
-                            packet_id: plan.packet_id,
-                            generation: plan.generation,
-                        };
-                        match inline_claims {
-                            InlineClaimPlans::None => {}
-                            InlineClaimPlans::One(plan) => {
-                                *self
-                                    .delegated_inline_by_session
-                                    .get_or_insert_default(plan.target) += 1;
-                                claims.push(make_claim(plan));
-                            }
-                            InlineClaimPlans::Many(plans) => {
-                                claims.reserve(plans.len());
-                                for plan in plans {
-                                    *self
-                                        .delegated_inline_by_session
-                                        .get_or_insert_default(plan.target) += 1;
-                                    claims.push(make_claim(plan));
-                                }
-                            }
+                        let plans = inline_claims.as_slice();
+                        let mut claims = alloc::vec::Vec::with_capacity(plans.len());
+                        for plan in plans {
+                            *self
+                                .delegated_inline_by_session
+                                .get_or_insert_default(plan.target) += 1;
+                            claims.push(plan.of(publication, op));
                         }
                         self.delegated_inline_by_op.insert(
                             op,
@@ -6039,6 +6049,7 @@ impl Owner {
                                 operation: op,
                                 topic,
                                 payload,
+                                expiry,
                                 properties,
                                 claims,
                             },
@@ -6048,22 +6059,20 @@ impl Owner {
                             InlineClaimPlans::None => {}
                             InlineClaimPlans::One(plan) => {
                                 self.apply_inline_claim_insert(
-                                    op,
-                                    publication,
-                                    plan,
+                                    plan.of(publication, op),
                                     topic,
                                     payload,
+                                    expiry,
                                     properties,
                                 )?;
                             }
                             InlineClaimPlans::Many(plans) => {
                                 for plan in plans {
                                     self.apply_inline_claim_insert(
-                                        op,
-                                        publication,
-                                        plan,
+                                        plan.of(publication, op),
                                         topic.clone(),
                                         payload.clone(),
+                                        expiry,
                                         properties.clone(),
                                     )?;
                                 }
@@ -6097,7 +6106,7 @@ impl Owner {
             Change::Committed { slot, admission } => {
                 if !matches!(
                     self.slots.get(slot).map(|h| &h.state),
-                    Some(SlotState::AdmissionPending(_))
+                    Some(SlotState::AdmissionPending(..))
                 ) {
                     return Err(STALE);
                 }
@@ -6127,7 +6136,7 @@ impl Owner {
                 let Some(current) = self.slots.get(slot) else {
                     return Err(STALE);
                 };
-                if !matches!(current.state, SlotState::AdmissionPending(_))
+                if !matches!(current.state, SlotState::AdmissionPending(..))
                     || current.qos != Qos::AtLeastOnce
                 {
                     return Err(STALE);
@@ -6153,7 +6162,7 @@ impl Owner {
                 // A first answer is held with the result that produced it;
                 // a PUBREC sent again, for an exchange that awaits PUBREL.
                 let expected = match (resent, &current.state) {
-                    (false, SlotState::AdmissionPending(_)) => admission.is_some(),
+                    (false, SlotState::AdmissionPending(..)) => admission.is_some(),
                     (true, SlotState::AwaitPubrel) => admission.is_none(),
                     _ => false,
                 };
@@ -6203,14 +6212,14 @@ impl Owner {
             } => {
                 if !matches!(
                     self.slots.get(slot).map(|h| &h.state),
-                    Some(SlotState::AdmissionPending(_) | SlotState::ReleasePending(_))
+                    Some(SlotState::AdmissionPending(..) | SlotState::ReleasePending(_))
                 ) {
                     return Err(STALE);
                 }
                 self.unindex_slot_state(slot);
                 let held = &mut self.slots[slot];
-                let (SlotState::AdmissionPending(in_flight) | SlotState::ReleasePending(in_flight)) =
-                    &mut held.state
+                let (SlotState::AdmissionPending(in_flight, _)
+                | SlotState::ReleasePending(in_flight)) = &mut held.state
                 else {
                     return Err(STALE);
                 };

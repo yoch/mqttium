@@ -1,6 +1,6 @@
 //! Same bounded intent authority as SQLite; no source-session lifetime dependency.
 use super::*;
-use mqttiumd_contract::command::{Costs, PayloadRef, Target};
+use mqttiumd_contract::command::{Costs, InlineClaim, PayloadRef, Recipe, Target};
 use mqttiumd_contract::wide::WideWill;
 use mqttiumd_contract::will::{WillIntent, WillPublication, WillState};
 
@@ -206,6 +206,22 @@ pub(super) struct Message<'a> {
     payload: PayloadRef,
     costs: Costs,
     targets: Vec<(Target, bool)>,
+    claims: &'a [InlineClaim],
+}
+
+impl<'a> Message<'a> {
+    /// The Will that `recipe` publishes: None if it is not one's.
+    pub(super) fn of(recipe: &'a Recipe) -> Option<Self> {
+        Some(match recipe {
+            Recipe::WithClaims(value) => Self {
+                claims: value.claims.as_slice(),
+                ..Self::of(&value.inner)?
+            },
+            Recipe::WillPublication(value) => value.into(),
+            Recipe::WideWill(value) => value.into(),
+            _ => return None,
+        })
+    }
 }
 
 impl<'a> From<&'a WillPublication> for Message<'a> {
@@ -220,6 +236,7 @@ impl<'a> From<&'a WillPublication> for Message<'a> {
             payload: value.payload,
             costs: value.costs,
             targets: admission::listed(value.targets.as_slice(), value.live_retain.as_ref()),
+            claims: &[],
         }
     }
 }
@@ -236,6 +253,7 @@ impl<'a> From<&'a WideWill> for Message<'a> {
             payload: value.message.payload,
             costs: value.message.costs,
             targets: admission::packed(value.publication, &value.message.targets),
+            claims: &[],
         }
     }
 }
@@ -289,7 +307,7 @@ pub(super) fn publish(
             payload: value.payload,
             costs: value.costs,
             targets: value.targets.clone(),
-            claims: &[],
+            claims: value.claims,
             kept: Kept::Whole,
         },
         payload,

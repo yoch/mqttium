@@ -1100,6 +1100,12 @@ pub(super) enum Change {
         effect: EffectId,
         continuation: Option<ContinuationId>,
     },
+    /// A stored message, before the live one that is served next.
+    EmitFirst {
+        slot: usize,
+        sent: Sent,
+        continuation: ContinuationId,
+    },
     Qos0Drop {
         continuation: Option<ContinuationId>,
     },
@@ -1275,7 +1281,9 @@ pub(super) enum Change {
 impl State {
     /// The publication `publication`, a Will's included, is submitted: it
     /// stores a delivery without a claim for each of `targets`. Until
-    /// `close_stored`, no publication is claimed for them.
+    /// `close_stored`, no publication is claimed for them. Any other command
+    /// that stores a delivery for another session than its own would have to
+    /// count here too: a shared subscription that loses a member, for one.
     pub(super) fn open_stored(
         &mut self,
         publication: PublicationId,
@@ -1995,8 +2003,8 @@ impl Owner {
             packet_id: None,
             topic,
             payload,
-            expiry,
             properties,
+            ..
         } = packet
         else {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
@@ -2100,10 +2108,12 @@ impl Owner {
             expiry: *expiry,
             properties: properties.clone(),
         };
-        let client_id = &self.sessions.as_slice()[session].client_id;
+        let source = &self.sessions.as_slice()[session];
         let (count, targets) = (lanes.len(), lanes.into_iter());
-        if self.waits_in_queue(client_id, topic, true) {
-            self.plan_live_behind(client_id, message, targets, Some(operation), draft)
+        let ahead = self.commands_ahead(source.id, topic);
+        if !ahead.is_empty() || self.waits_in_queue(&source.client_id, topic, true) {
+            let as_stored = (ahead, Some(operation));
+            self.plan_live_behind(&source.client_id, message, targets, as_stored, draft)
         } else {
             self.plan_live(message, targets, count, draft)
         }
@@ -2427,7 +2437,8 @@ impl Owner {
             })?;
             return admit(None);
         }
-        let waits = self.waits_in_queue(&source.client_id, topic, false);
+        let ahead = self.commands_ahead(source.id, topic);
+        let waits = !ahead.is_empty() || self.waits_in_queue(&source.client_id, topic, false);
         if !waits
             && self.inline_claim_enabled
             && !self.delegated_deliveries
@@ -2453,7 +2464,9 @@ impl Owner {
                 session: target.session,
                 generation: target_gen,
             };
-            if self.qos0_fits(target_conn, topic, payload, *expiry, properties.as_deref()) {
+            if self.qos0_fits(target_conn, topic, payload, *expiry, properties.as_deref())
+                && self.ready_row(target_conn).is_none()
+            {
                 // The emission is written once the step is committed, with
                 // the PUBLISH's own bytes (`Owner::emit_lent_qos0`).
                 let effect = draft.reserve()?;
@@ -2497,7 +2510,7 @@ impl Owner {
             retain: false,
         });
         admit(if waits {
-            self.plan_live_behind(&source.client_id, message, targets, None, draft)?
+            self.plan_live_behind(&source.client_id, message, targets, (ahead, None), draft)?
         } else {
             self.plan_live(message, targets, selected.len(), draft)?
         })
@@ -2581,14 +2594,15 @@ impl Owner {
 
     /// `message` waits behind an earlier one on its topic, of `client_id` or
     /// retained as itself, for its receivers `targets`, if there are any. The
-    /// command `retained` stores its value.
+    /// commands `ahead` take their place before it, and `retained` stores its
+    /// value.
     #[cold]
     fn plan_live_behind(
         &self,
         client_id: &SharedBytes,
         message: LiveMessage,
         targets: impl Iterator<Item = super::DelegatedQos0Target>,
-        retained: Option<OperationId>,
+        (ahead, retained): (alloc::vec::Vec<OperationId>, Option<OperationId>),
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
         let targets: alloc::vec::Vec<_> = targets.collect();
@@ -2596,7 +2610,7 @@ impl Owner {
             return Ok(None);
         }
         let batch = super::DelegatedQos0Batch { message, targets };
-        let waits = self.plan_queue_wait(client_id, batch, retained, draft)?;
+        let waits = self.plan_queue_wait(client_id, batch, (ahead, retained), draft)?;
         Ok(Some(Live::Behind(alloc::boxed::Box::new(waits))))
     }
 
@@ -2661,6 +2675,9 @@ impl Owner {
             if !closed && lane.is_some_and(|lane| lane.window >= QOS0_WINDOW) {
                 return Err(IMPOSSIBLE);
             }
+            if let Some(change) = self.plan_ready_first(v, draft)? {
+                return Ok(changed(change));
+            }
             let reason = self.qos0_drop_reason(v, true)?;
             // It had room when it came among those to serve, and sends one
             // message even if others have taken that room since. So each of
@@ -2704,14 +2721,17 @@ impl Owner {
         let Some(v) = self.pubsub.volatile.front_pending() else {
             return self.plan_queue_leave(draft).map(changed);
         };
+        let leaves = v
+            .connection
+            .is_some_and(|key| volatile.open(key.generation, self.pubsub.outgoing_limit));
+        if leaves && let Some(change) = self.plan_ready_first(v, draft)? {
+            return Ok(changed(change));
+        }
         let next = if self.pubsub.volatile.has_more_pending() || self.qos0_queues.is_ready() {
             Some(self.qos0_continuation(draft)?)
         } else {
             None
         };
-        let leaves = v
-            .connection
-            .is_some_and(|key| volatile.open(key.generation, self.pubsub.outgoing_limit));
         if let Some(reason) = self.qos0_drop_reason(v, leaves)? {
             draft.emit(|| Effect::Qos0Dropped {
                 origin: v.message().origin,
@@ -2750,6 +2770,41 @@ impl Owner {
             effect,
             continuation: next,
         }))
+    }
+
+    /// The stored message that goes to the client of `v` before it: one that
+    /// memory has ready for it. A commit makes many copies ready, and its step
+    /// sends the first of them only: a message published after it, at QoS 0,
+    /// would pass the others.
+    fn plan_ready_first(&self, v: &Volatile, draft: &mut Draft) -> Result<Option<Change>, Stop> {
+        let Some((slot, d)) = v.connection.and_then(|to| self.ready_row(to)) else {
+            return Ok(None);
+        };
+        let Emission::Frame(sent) = self.plan_delivery_emit(d, true, draft)? else {
+            return Ok(None);
+        };
+        Ok(Some(Change::EmitFirst {
+            slot,
+            sent,
+            continuation: self.qos0_continuation(draft)?,
+        }))
+    }
+
+    /// The stored message to send next on `connection`, if nothing holds it.
+    fn ready_row(&self, connection: ConnectionKey) -> Option<(usize, &Delivery)> {
+        if self.pubsub.deliveries.is_empty() {
+            return None;
+        }
+        let generation = self.connection_of(connection.session)?;
+        let settings = self.pubsub.connections.as_slice()[self.pubsub.connection(generation)?];
+        let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
+        self.pubsub
+            .next_send(connection.session, generation, self.message_now, room)
+            .filter(|(_, d)| {
+                generation == connection.generation
+                    && matches!(d.phase, Phase::AwaitPuback)
+                    && d.ready_to_send(generation, room)
+            })
     }
 
     /// Why a volatile delivery cannot be sent now, if it cannot. Its receiver
@@ -5670,7 +5725,7 @@ impl Owner {
                         if !self.slot_by_op.get(op).is_some_and(|&slot_idx| {
                             matches!(
                                 &self.slots[slot_idx].state,
-                                SlotState::AdmissionPending(f) if f.phase == CommandPhase::Submitted
+                                SlotState::AdmissionPending(f, _) if f.phase == CommandPhase::Submitted
                             )
                         }) {
                             return None;
@@ -5692,7 +5747,7 @@ impl Owner {
                             if self.slot_by_op.get(op).is_some_and(|&slot_idx| {
                                 matches!(
                                     &self.slots[slot_idx].state,
-                                    SlotState::AdmissionPending(f) if f.phase == CommandPhase::Submitted
+                                    SlotState::AdmissionPending(f, _) if f.phase == CommandPhase::Submitted
                                 )
                             }) => {}
                         _ => return None,
@@ -5763,52 +5818,65 @@ impl Owner {
         }
     }
 
+    /// The stored message in `slot` is given to its connection.
+    fn apply_emit(&mut self, slot: usize, sent: Sent) -> Result<(), CoreFault> {
+        if self.pubsub.deliveries.get(slot).is_none() {
+            return Err(CoreFault::StalePlan);
+        }
+        self.pubsub.deliveries.mutate(slot, |d| {
+            if !d.awaits_pubcomp() {
+                d.window = Some(sent.connection.generation);
+            }
+            if d.frame.is_some() {
+                d.certain_never_started = false;
+            }
+            d.frame = Some((sent.effect, sent.connection));
+            d.may_have_started = true;
+            d.local_write_completed = false;
+        });
+        self.pubsub.deliveries.give(slot, sent);
+        Ok(())
+    }
+
     pub(super) fn apply_inline_claim_insert(
         &mut self,
-        operation: OperationId,
-        publication: PublicationId,
-        plan: super::InlineClaimPlan,
+        of: super::DelegatedClaim,
         topic: SharedBytes,
         payload: SharedBytes,
+        expiry: Option<MessageExpiry>,
         properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
     ) -> Result<(), CoreFault> {
         let claim = DeliveryClaim {
-            operation,
-            packet_id: plan.packet_id,
+            operation: of.claim_operation,
+            packet_id: of.packet_id,
             await_pubcomp: false,
         };
-        let delivery_id = DeliveryId {
-            publication,
-            index: u32::from(plan.target_index),
-        };
         let mut d = Delivery::metadata(
-            self.pubsub.deliveries.claim_place(plan.target, delivery_id),
-            plan.target,
-            plan.target_revision,
-            plan.qos,
+            self.pubsub.deliveries.claim_place(of.target, of.delivery),
+            of.target,
+            of.target_revision,
+            of.qos,
             Some(claim),
         );
-        let has_room = self.pubsub.connection(plan.generation).is_some_and(|i| {
+        let has_room = self.pubsub.connection(of.generation).is_some_and(|i| {
             let rm = usize::from(self.pubsub.connections.as_slice()[i].receive_maximum);
-            self.pubsub.active(plan.generation) < rm
+            self.pubsub.active(of.generation) < rm
         });
-        let has_unwindowed_unsent = self
-            .pubsub
-            .deliveries
-            .session(plan.target)
-            .is_some_and(|sd| {
-                sd.waiting_candidates(plan.generation).iter().any(|idx| {
-                    let existing = self.pubsub.deliveries.row(idx);
-                    existing.window != Some(plan.generation)
-                        && existing.waiting_to_send(plan.generation, self.message_now)
-                })
-            });
-        d.phase = Phase::InlineClaimPending(operation);
+        let has_unwindowed_unsent = self.pubsub.deliveries.session(of.target).is_some_and(|sd| {
+            sd.waiting_candidates(of.generation).iter().any(|idx| {
+                let existing = self.pubsub.deliveries.row(idx);
+                existing.window != Some(of.generation)
+                    && existing.waiting_to_send(of.generation, self.message_now)
+            })
+        });
+        d.phase = Phase::InlineClaimPending(of.claim_operation);
         if has_room && !has_unwindowed_unsent {
-            d.window = Some(plan.generation);
+            d.window = Some(of.generation);
         }
         d.may_have_started = false;
         d.certain_never_started = true;
+        d.retain = of.retain;
+        d.expiry = expiry.map(alloc::boxed::Box::new);
         d.topic = Some(topic);
         d.payload = Some(payload);
         d.properties = properties;
@@ -6383,22 +6451,14 @@ impl Owner {
                     None => self.operation_ended(slot),
                 }
             }
-            Change::Emit { slot, sent } => {
-                if self.pubsub.deliveries.get(slot).is_none() {
-                    return Err(stale);
-                }
-                self.pubsub.deliveries.mutate(slot, |d| {
-                    if !d.awaits_pubcomp() {
-                        d.window = Some(sent.connection.generation);
-                    }
-                    if d.frame.is_some() {
-                        d.certain_never_started = false;
-                    }
-                    d.frame = Some((sent.effect, sent.connection));
-                    d.may_have_started = true;
-                    d.local_write_completed = false;
-                });
-                self.pubsub.deliveries.give(slot, sent);
+            Change::Emit { slot, sent } => self.apply_emit(slot, sent)?,
+            Change::EmitFirst {
+                slot,
+                sent,
+                continuation,
+            } => {
+                self.apply_emit(slot, sent)?;
+                self.pubsub.continuation = Some(continuation);
             }
             Change::Finish { slot, in_flight } => {
                 if self.pubsub.deliveries.get(slot).is_none() {

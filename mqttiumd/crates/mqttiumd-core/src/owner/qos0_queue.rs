@@ -7,6 +7,20 @@
 //! there at QoS 0 waits behind it. A queue lasts as long as there is a message
 //! in it. Without one, a message at QoS 0 leaves at once.
 //!
+//! A message at QoS 1 or 2 that no receiver gets from here, and is not retained,
+//! has no place until a message at QoS 0 comes behind it: its receivers get it
+//! from their sessions, and before that one too (`models/qos0-queue`,
+//! `MStoredFirst`). This holds for a receiver that keeps up. A message at QoS 0
+//! may pass a stored one before it, or be passed by one after it, when:
+//! - the window of the receiver is full: the stored one waits for its
+//!   acknowledgements;
+//! - its connection takes no more: the one at QoS 0 waits in its lane, and does
+//!   not hold the stored ones;
+//! - its session is still read for, after a CONNECT or a SUBSCRIBE;
+//! - the store or the memory is near its limit: the command makes no claim, and
+//!   the stored one is read again. So is a Will at QoS 1 or 2, at any time;
+//! - an answer of the store is lost: the commands behind that one do not wait.
+//!
 //! What is published with RETAIN has an order for each topic as well, whoever
 //! publishes it: the receivers end on the value that the store holds. A retained
 //! message is open until its answer comes, and until its copies have left. They
@@ -173,6 +187,12 @@ impl Qos0Queues {
     fn holds(&self, client_id: &SharedBytes, topic: &SharedBytes, retain: bool) -> bool {
         retain && self.open.contains_key(topic)
             || self.queues.contains_key(&Source::new(client_id, topic))
+    }
+
+    /// Whether the command `operation` has its place, and no answer.
+    #[inline]
+    fn has(&self, operation: OperationId) -> bool {
+        self.submitted.contains_key(&operation)
     }
 
     /// Whether a message can leave.
@@ -442,6 +462,8 @@ impl Qos0Queues {
 #[derive(Debug)]
 pub(super) struct Behind {
     source: Source,
+    /// The commands before it that had no place.
+    ahead: Vec<OperationId>,
     entry: Entry,
     /// Tells what is lost for want of room.
     continuation: Option<ContinuationId>,
@@ -575,14 +597,37 @@ impl Owner {
         !self.qos0_queues.is_empty() && self.qos0_queues.holds(client_id, topic, retain)
     }
 
+    /// The commands of `session` on `topic` that have no answer and no place in
+    /// a queue, in the order of their reception.
+    #[inline]
+    pub(super) fn commands_ahead(
+        &self,
+        session: SessionId,
+        topic: &SharedBytes,
+    ) -> Vec<OperationId> {
+        let Some(slots) = self.slots_by_session.get(&session) else {
+            return Vec::new();
+        };
+        let mut ahead: Vec<_> = (slots.iter())
+            .filter_map(|index| match &self.slots[index].state {
+                SlotState::AdmissionPending(command, on) if on == topic => Some(command.operation),
+                _ => None,
+            })
+            .filter(|&operation| !self.qos0_queues.has(operation))
+            .collect();
+        ahead.sort_unstable();
+        ahead
+    }
+
     /// The message of `batch`, that `client_id` published at QoS 0, waits in its
-    /// queue. The command `retained` stores its value, if it is retained.
-    /// Without room for it, a continuation tells what is lost.
+    /// queue, behind the commands `ahead`. The command `retained` stores its
+    /// value, if it is retained. Without room for it, a continuation tells what
+    /// is lost.
     pub(super) fn plan_queue_wait(
         &self,
         client_id: &SharedBytes,
         batch: DelegatedQos0Batch,
-        retained: Option<OperationId>,
+        (ahead, retained): (Vec<OperationId>, Option<OperationId>),
         draft: &mut Draft,
     ) -> Result<Behind, Stop> {
         let source = Source::new(client_id, &batch.message.topic);
@@ -602,6 +647,7 @@ impl Owner {
         };
         Ok(Behind {
             source,
+            ahead,
             entry,
             continuation,
         })
@@ -613,12 +659,26 @@ impl Owner {
     pub(super) fn wait_behind(&mut self, waits: Behind) -> bool {
         let Behind {
             source,
+            ahead,
             entry,
             continuation,
         } = waits;
         let has_room = entry.bytes <= self.most_room();
         if has_room {
             self.make_queue_room(entry.bytes);
+            for operation in ahead {
+                let command = Entry {
+                    batch: DelegatedQos0Batch {
+                        message: entry.batch.message.clone(),
+                        targets: Vec::new(),
+                    },
+                    state: State::Submitted(operation),
+                    bytes: 0,
+                    retained: None,
+                    place: 0,
+                };
+                self.qos0_queues.enter(source.clone(), command);
+            }
             self.qos0_queues.enter(source, entry);
         } else {
             let receivers = pubsub::number(entry.batch.targets.len());

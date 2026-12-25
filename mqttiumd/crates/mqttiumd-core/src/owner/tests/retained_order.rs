@@ -6,7 +6,7 @@ use super::*;
 use crate::contract::command::{
     ClaimDelivery, ConsumeDelivery, DeliveryCause, UpdateSubscriptions,
 };
-use crate::contract::message_expiry::MessageTime;
+use crate::contract::message_expiry::{MessageExpiry, MessageTime, NANOS_PER_SECOND};
 use crate::contract::pubsub::{Qos0DropReason, WorkCursor, WorkItem};
 use crate::contract::replay_page::ReplayPage;
 use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
@@ -99,6 +99,8 @@ struct Flow {
     wills: Option<EffectId>,
     /// The connection that publishes.
     from: u64,
+    /// The lifetime of what is published.
+    expiry: Option<MessageExpiry>,
     order: u64,
     packets: u16,
 }
@@ -137,6 +139,7 @@ impl Flow {
             unwritten: Vec::new(),
             wills: None,
             from: CONN,
+            expiry: None,
             order: 0,
             packets: 0,
         }
@@ -346,6 +349,7 @@ impl Flow {
                     retain,
                     packet_id: id,
                     payload,
+                    expiry,
                     ..
                 },
             ..
@@ -353,6 +357,7 @@ impl Flow {
         else {
             unreachable!()
         };
+        *expiry = self.expiry;
         *at = qos;
         *retain = retained;
         *id = (qos != Qos::AtMostOnce).then(|| packet_id(self.packets));
@@ -437,7 +442,7 @@ impl Flow {
         let value = |payload: &Option<SharedBytes>| {
             payload.as_ref().expect("a payload").as_slice().to_vec()
         };
-        let (written, facts) = match command.recipe.get() {
+        let (written, facts) = match command.recipe.get().inner_publication() {
             Recipe::RetainedQos0(c) => (
                 Some((c.topic.as_slice().to_vec(), value(&command.payload))),
                 CommitFacts::RetainedQos0Stored {
@@ -836,13 +841,8 @@ impl Flow {
 
 /// The sessions that `recipe` gives its message without a reading.
 fn claimed(recipe: &Recipe) -> Vec<SessionId> {
-    let (admission, claims) = match recipe {
-        Recipe::ClaimedPublication(c) => (&c.admission, core::slice::from_ref(&c.claim)),
-        Recipe::MultiClaimedPublication(c) => (&c.admission, c.claims.as_slice()),
-        _ => return Vec::new(),
-    };
-    let targets = admission.targets.as_slice();
-    (claims.iter())
+    let targets = recipe.admission().map_or(&[][..], |c| c.targets.as_slice());
+    (recipe.claims().iter())
         .map(|claim| targets[usize::from(claim.target_index)].session)
         .collect()
 }
@@ -1865,26 +1865,156 @@ fn a_message_at_qos0_passes_those_at_qos1_that_wait() {
     assert_eq!(flow.value(), Some(&b"off"[..]));
 }
 
-/// A reader is up to date once its session is read to the end, also when another
-/// client subscribes meanwhile: its first message is in order.
+/// Without any fault, the readers at QoS 1 have a message at QoS 1, with RETAIN or
+/// not, before the one at QoS 0 that follows it, before its commit or after: also
+/// those that the step of the commit has no room to send it to. The one that
+/// follows is of the same client or, if it follows the commit or has RETAIN, of
+/// another. It is the same at QoS 2.
 #[test]
-fn a_reader_is_up_to_date_while_another_client_subscribes() {
-    let mut flow = Flow::new();
-    flow.world.owner.enable_inline_claims();
-    asks_at(&mut flow, 11, Qos::AtLeastOnce, 0);
-    flow.commit();
-    asks_at(&mut flow, 12, Qos::AtLeastOnce, 0);
-    flow.read();
-    flow.commit();
-    flow.run();
-    assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"on"));
-    assert_eq!(claimed(flow.lane[0].1.recipe.get()).len(), 2);
-    assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"off"));
-    flow.run();
-    for to in [11, 12] {
-        let had = flow.frames.iter().filter(|frame| frame.0 == to);
-        let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
-        assert_eq!(had, [&b"on"[..], b"off"], "to {to}");
+fn a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0() {
+    for case in 0..32 {
+        let [another, retained, after, one, twice] = [1, 2, 4, 8, 16].map(|bit| case & bit > 0);
+        let qos = [Qos::AtLeastOnce, Qos::ExactlyOnce][usize::from(twice)];
+        if another && !retained && !after {
+            continue;
+        }
+        let mut flow = Flow::new();
+        flow.world.owner.enable_inline_claims();
+        let readers: &[u64] = if one { &[12] } else { &[11, 12] };
+        for &reader in readers {
+            asks_at(&mut flow, reader, qos, 0);
+            flow.commit();
+        }
+        flow.run();
+        assert!(flow.send(qos, retained, ASKED, b"on"));
+        if after {
+            flow.commit();
+        }
+        if another {
+            flow.from = 11;
+        }
+        assert!(flow.send(Qos::AtMostOnce, retained, ASKED, b"off"));
+        flow.run();
+        for to in readers {
+            let had = flow.frames.iter().filter(|frame| frame.0 == *to);
+            let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
+            assert_eq!(
+                had,
+                [&b"on"[..], b"off"],
+                "to {to}, {qos:?}, another {another}, retained {retained}, after {after}"
+            );
+        }
+        let last = retained.then_some(&b"off"[..]);
+        assert_eq!(flow.stored.get(ASKED).map(Vec::as_slice), last);
+    }
+}
+
+/// A copy claimed with the commit is the one that its session would read: it has
+/// the RETAIN bit that its subscription asks for and the lifetime of the message,
+/// and is not sent once that is over. The next message does not wait for it then.
+#[test]
+fn a_copy_claimed_with_the_commit_has_its_retain_bit_and_its_lifetime() {
+    let at = |seconds| MessageTime {
+        logical: seconds * NANOS_PER_SECOND,
+    };
+    for over in [false, true] {
+        let mut flow = Flow::new();
+        flow.world.owner.enable_inline_claims();
+        flow.applied(Input::MessageClock { now: at(10) });
+        // Retain As Published.
+        for (reader, options) in [(11, 0), (12, 8)] {
+            asks_at(&mut flow, reader, Qos::AtLeastOnce, options);
+            flow.commit();
+        }
+        flow.run();
+        flow.expiry = Some(MessageExpiry {
+            observed: at(10),
+            interval: 2,
+        });
+        assert!(flow.publish(Qos::AtLeastOnce, ASKED, b"on"));
+        assert_eq!(claimed(flow.lane[0].1.recipe.get()).len(), 2);
+        let copies = flow.world.owner.pubsub.deliveries.iter();
+        let mut copies: Vec<_> = copies.map(|(_, d)| (d.retain, d.expiry())).collect();
+        copies.sort_unstable_by_key(|copy| copy.0);
+        assert_eq!(copies, [(false, flow.expiry), (true, flow.expiry)]);
+        flow.applied(Input::MessageClock {
+            now: at(if over { 12 } else { 11 }),
+        });
+        flow.commit();
+        flow.expiry = None;
+        assert!(flow.publish(Qos::AtMostOnce, ASKED, b"off"));
+        for (to, retain) in [(11, false), (12, true)] {
+            let had = flow.frames.iter().filter(|frame| frame.0 == to);
+            let had: Vec<_> = had.map(|(_, value, bit)| (&value[..], *bit)).collect();
+            let both = [(&b"on"[..], retain), (b"off", retain)];
+            assert_eq!(had, both[usize::from(over)..], "to {to}, over {over}");
+        }
+    }
+}
+
+/// Without any fault, the readers at QoS 1 get what one client publishes on a
+/// topic in its order, at QoS 0 and 1, and what two publish with RETAIN.
+#[test]
+fn a_reader_at_qos1_gets_the_messages_of_one_order_in_it() {
+    for seed in 1..=400u64 {
+        let mut random = Random(seed);
+        let retained = seed % 2 == 0;
+        let mut flow = Flow::new();
+        flow.world.owner.enable_inline_claims();
+        for reader in [11, 12] {
+            asks_at(&mut flow, reader, Qos::AtLeastOnce, 0);
+            flow.commit();
+        }
+        flow.run();
+        let mut sent = Vec::new();
+        // Two copies of each: the most deliveries there are.
+        for value in 1..=4u8 {
+            flow.from = [CONN, 11][random.below(1 + usize::from(retained))];
+            let qos = [Qos::AtMostOnce, Qos::AtLeastOnce][random.below(2)];
+            assert!(flow.send(qos, retained, ASKED, &[value]));
+            sent.push(vec![value]);
+            for _ in 0..random.below(3) {
+                if !flow.lane.is_empty() {
+                    flow.commit();
+                }
+            }
+        }
+        flow.run();
+        for to in [11, 12] {
+            let had = flow.frames.iter().filter(|frame| frame.0 == to);
+            let had: Vec<_> = had.map(|(_, value, _)| value.clone()).collect();
+            assert_eq!(had, sent, "seed {seed}, to {to}");
+        }
+    }
+}
+
+/// The known limits of that order. A reader at QoS 1 whose window is full, and one
+/// that the broker still reads for, have a message at QoS 0 before the one that
+/// they cannot get yet (`AlwaysInOrder`, in the model `MStoredFirst`).
+#[test]
+fn a_message_at_qos0_passes_what_a_reader_at_qos1_cannot_get_yet() {
+    for full in [true, false] {
+        let mut flow = Flow::new();
+        flow.world.owner.enable_inline_claims();
+        asks_at(&mut flow, 12, Qos::AtLeastOnce, 0);
+        flow.commit();
+        if full {
+            flow.run();
+            for _ in 0..8 {
+                assert!(flow.publish(Qos::AtLeastOnce, ASKED, b"before"));
+                flow.commit();
+            }
+            assert_eq!(flow.frames.len(), 8);
+            flow.frames.clear();
+        }
+        assert!(flow.publish(Qos::AtLeastOnce, ASKED, b"on"));
+        flow.commit();
+        assert!(flow.publish(Qos::AtMostOnce, ASKED, b"off"));
+        flow.run();
+        let had: Vec<_> = flow.frames.iter().map(|(_, value, _)| &value[..]).collect();
+        let expected: &[&[u8]] = if full { &[b"off"] } else { &[b"off", b"on"] };
+        assert_eq!(had, expected);
+        assert_eq!(flow.stored[ASKED], b"off");
     }
 }
 

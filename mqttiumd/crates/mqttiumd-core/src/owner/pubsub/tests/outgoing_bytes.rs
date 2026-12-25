@@ -752,11 +752,13 @@ fn given_payload(
         target: session,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: claimed(index).claim.unwrap().operation,
         packet_id: claimed(index).claim.unwrap().packet_id,
         generation: owner.connection_of(session).unwrap(),
     };
-    let outcome = owner.step_shard_inline_committed(&claim, bytes(b"topic"), payload, None, None);
+    let outcome =
+        owner.step_shard_inline_committed(&claim, bytes(b"topic"), payload, None, None, None);
     assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
     match drain(owner).pop() {
         Some((
@@ -1547,6 +1549,7 @@ fn a_claim_of_a_shard_does_not_wait_for_room() {
         target: OTHER,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(
             StoreIncarnation::new(1),
             RunEpoch::new(1),
@@ -1556,8 +1559,14 @@ fn a_claim_of_a_shard_does_not_wait_for_room() {
         packet_id: OutboundPacketId::new(1).unwrap(),
         generation: OTHER_CONNECTION,
     };
-    let outcome =
-        owner.step_shard_inline_committed(&claim, bytes(b"topic"), bytes(b"payload"), None, None);
+    let outcome = owner.step_shard_inline_committed(
+        &claim,
+        bytes(b"topic"),
+        bytes(b"payload"),
+        None,
+        None,
+        None,
+    );
     assert!(
         matches!(outcome, ShardStepOutcome::Applied { .. }),
         "the claims behind it would wait too: {outcome:?}"
@@ -1575,7 +1584,14 @@ fn a_claim_of_a_shard_does_not_wait_for_room() {
     ] {
         owner.pubsub.outgoing_limit = limit;
         owner.set_page_reads_wait(wait);
-        owner.step_shard_inline_committed(&claim, bytes(b"topic"), bytes(b"payload"), None, None);
+        owner.step_shard_inline_committed(
+            &claim,
+            bytes(b"topic"),
+            bytes(b"payload"),
+            None,
+            None,
+            None,
+        );
         let content = owner.pubsub.deliveries.row(row).payload.is_some();
         assert_eq!(content, brought, "{limit} {wait}");
         assert_eq!(owner.pubsub.loaded_bytes() > loaded, brought);
@@ -1618,12 +1634,13 @@ fn claim_arrives(owner: &mut Owner, item: &WorkItem) -> Vec<(EffectId, Effect)> 
         target: TARGET,
         target_revision: item.target_revision,
         qos: item.qos,
+        retain: false,
         claim_operation: claim.operation,
         packet_id: claim.packet_id,
         generation: CONNECTION,
     };
     let (topic, payload) = (item.topic.clone(), item.payload.clone());
-    let outcome = owner.step_shard_inline_committed(&claim, topic, payload, None, None);
+    let outcome = owner.step_shard_inline_committed(&claim, topic, payload, None, None, None);
     assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
     drain(owner)
 }

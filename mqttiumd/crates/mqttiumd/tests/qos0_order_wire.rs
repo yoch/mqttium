@@ -1,6 +1,6 @@
-//! The order in which a client that is granted QoS 0 gets what another one
-//! publishes on one topic, at QoS 0 and above, over loopback TCP against the
-//! real executable, with a minimal MQTT 3.1.1 client written here.
+//! The order in which a client gets what another one publishes on one topic, at
+//! QoS 0 and above, over loopback TCP against the real executable, with a
+//! minimal MQTT 3.1.1 client written here.
 #![cfg(target_os = "linux")]
 
 use socket2::{Domain, Socket, Type};
@@ -173,9 +173,26 @@ impl Client {
 
     /// A subscription of `topic`, granted QoS 0.
     fn subscribe(&mut self, topic: &str) {
-        let body = [b"\0\x01".to_vec(), text(topic), vec![0]].concat();
+        self.subscribe_at(topic, 0);
+    }
+
+    fn subscribe_at(&mut self, topic: &str, qos: u8) {
+        let body = [b"\0\x01".to_vec(), text(topic), vec![qos]].concat();
         self.write(&packet(0x82, &body));
-        self.expect(0x90, &[0, 1, 0]);
+        self.expect(0x90, &[0, 1, qos]);
+    }
+
+    /// The payload of the next message, acknowledged if it is at QoS 1.
+    fn take(&mut self) -> String {
+        let (first, body) = self.read();
+        let topic = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+        let payload = topic + usize::from(first & 0x06);
+        self.write(&match first & 0x0e {
+            0 => Vec::new(),
+            2 => packet(0x40, &body[topic..payload]),
+            _ => panic!("{first:#x}"),
+        });
+        String::from_utf8(body[payload..].to_vec()).unwrap()
     }
 
     /// The exchange of the message `id`, published at `qos`, ends.
@@ -222,6 +239,44 @@ fn a_message_at_qos0_comes_after_the_one_before_it() {
                 publisher.finish(qos, id);
                 let got = [reader.next(), reader.next()];
                 assert_eq!(got, [first, second], "{run:?}, QoS {qos}");
+            }
+        }
+    }
+}
+
+/// The same for readers at QoS 1, which have one of them from the store and the
+/// other from memory: each ends on the last one, with RETAIN or not. A device
+/// goes on, off, and on again.
+#[test]
+fn a_reader_at_qos1_ends_on_the_last_message() {
+    for run in RUNS {
+        let broker = Broker::start(run);
+        let mut readers: Vec<_> = (0..12)
+            .map(|index| Client::connect(&broker, &format!("reader{index}")))
+            .collect();
+        for reader in &mut readers {
+            reader.subscribe_at("t", 1);
+        }
+        // The broker has read what it stored for them before they came.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut publisher = Client::connect(&broker, "publisher");
+        for retain in [0, 1] {
+            for turn in 0..50 {
+                let (first, last) = (2 * turn + 1, 2 * turn + 2);
+                let sent = [(1, first, "on"), (0, 0, "off"), (1, last, "again")];
+                let mut burst = Vec::new();
+                for (qos, id, value) in sent {
+                    let mut one = publish(qos, id, "t", value);
+                    one[0] |= retain;
+                    burst.extend(one);
+                }
+                publisher.write(&burst);
+                publisher.finish(1, first);
+                publisher.finish(1, last);
+                for reader in &mut readers {
+                    let got = [reader.take(), reader.take(), reader.take()];
+                    assert_eq!(got, ["on", "off", "again"], "{run:?}, RETAIN {retain}");
+                }
             }
         }
     }

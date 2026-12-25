@@ -5,7 +5,7 @@ use crate::session_time::{
     BrokerClock, CivilClock, ClockStart, SessionClock, SystemClock, start_reading,
 };
 use mqttiumd_contract::capacity::ExchangeSlots;
-use mqttiumd_contract::command::{Recipe, StartupNonce};
+use mqttiumd_contract::command::{InlineClaim, Recipe, StartupNonce, Target};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::{
     ConnectionGeneration, EffectId, OperationId, PublicationId, Revision, SessionId,
@@ -829,7 +829,9 @@ impl CommandKind {
     #[must_use]
     pub fn of(recipe: &Recipe) -> Self {
         match recipe {
-            Recipe::AnnotatedPublication(value) => Self::of(value.inner.as_ref()),
+            Recipe::AnnotatedPublication(_) | Recipe::WithClaims(_) => {
+                Self::of(recipe.inner_publication())
+            }
             Recipe::WillPublication(_) | Recipe::WideWill(_) => Self::WillAdmission,
             Recipe::SessionLifecycle(change) => match change.action {
                 SessionAction::Open { .. }
@@ -3094,14 +3096,7 @@ impl DirectWriter {
             command.recipe.get(),
             Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
         ) || self.events.records("store_result");
-        let is_all_inline_claimed = match command.recipe.get().inner_publication() {
-            Recipe::ClaimedPublication(claimed) => claimed.admission.targets.len() <= 1,
-            Recipe::MultiClaimedPublication(claimed) => {
-                claimed.claims.len() == claimed.admission.targets.len()
-            }
-            _ => false,
-        };
-        let pushes_targets = !is_all_inline_claimed && has_targets(command.recipe.get());
+        let pushes_targets = has_targets(command.recipe.get());
         let recipe_for_post = if is_will || needs_result_record || pushes_targets {
             Some(command.recipe.clone())
         } else {
@@ -3643,58 +3638,40 @@ fn business_response(
     }
 }
 
-/// Whether [`push_targets_of`] can push a session for `recipe`: a delivery
-/// or inbound-exchange command names no target and needs no clone of its
-/// recipe after the store took it.
+/// The targets of a publication: none for another command.
+fn publication_targets(recipe: &Recipe) -> &[Target] {
+    match recipe.inner_publication() {
+        Recipe::WillPublication(a) => a.targets.as_slice(),
+        recipe => match (recipe.admission(), recipe.retained_qos0()) {
+            (Some(a), _) => a.targets.as_slice(),
+            (None, Some(a)) => a.targets.as_slice(),
+            (None, None) => &[],
+        },
+    }
+}
+
+/// Whether [`push_targets_of`] can push a session for `recipe`: one that names
+/// no target, or claims for all of them, needs no clone of its recipe after the
+/// store took it.
 fn has_targets(recipe: &Recipe) -> bool {
-    matches!(recipe, Recipe::WillPublication(_))
-        || recipe.admission().is_some()
-        || recipe.retained_qos0().is_some()
+    recipe.claims().len() < publication_targets(recipe).len()
         || recipe.replay_subscriptions().is_some()
 }
 
 /// The sessions a committed command may have given work to.
 #[inline]
 fn push_targets_of(recipe: &Recipe, out: &mut Vec<SessionId>) {
-    match recipe.inner_publication() {
-        Recipe::ClaimedPublication(claimed) => {
-            if claimed.admission.targets.len() <= 1 {
-                return;
-            }
-            let claimed_idx = usize::from(claimed.claim.target_index);
-            for (i, t) in claimed.admission.targets.as_slice().iter().enumerate() {
-                if i != claimed_idx {
-                    out.push(t.session);
-                }
-            }
-            return;
-        }
-        Recipe::MultiClaimedPublication(claimed) => {
-            let targets = claimed.admission.targets.as_slice();
-            let claims = claimed.claims.as_slice();
-            if claims.len() == targets.len() {
-                return;
-            }
-            let mut c = 0usize;
-            for (i, t) in targets.iter().enumerate() {
-                if c < claims.len() && usize::from(claims[c].target_index) == i {
-                    c += 1;
-                } else {
-                    out.push(t.session);
-                }
-            }
-            return;
-        }
-        _ => {}
-    }
-    if let Recipe::WillPublication(a) = recipe {
-        out.extend(a.targets.as_slice().iter().map(|t| t.session));
-    } else if let Some(a) = recipe.admission() {
-        out.extend(a.targets.as_slice().iter().map(|t| t.session));
-    } else if let Some(a) = recipe.retained_qos0() {
-        out.extend(a.targets.as_slice().iter().map(|t| t.session));
-    } else if let Some(a) = recipe.replay_subscriptions() {
+    if let Some(a) = recipe.replay_subscriptions() {
         out.push(a.update.session);
+        return;
+    }
+    // The claims are in the order of the targets.
+    let mut claims = recipe.claims().iter().peekable();
+    for (index, target) in publication_targets(recipe).iter().enumerate() {
+        let claimed = |claim: &&InlineClaim| usize::from(claim.target_index) == index;
+        if claims.next_if(claimed).is_none() {
+            out.push(target.session);
+        }
     }
 }
 
@@ -4185,6 +4162,7 @@ fn store_fault_label_plain(recipe: &Recipe) -> &'static str {
         Recipe::AdmitPublication(_) => "admission",
         Recipe::ClaimedPublication(_) | Recipe::MultiClaimedPublication(_) => "admission-claimed",
         Recipe::RetainedPublication(_) => "retained",
+        Recipe::WithClaims(_) => "with-claims",
         Recipe::RetainedQos0(_) => "retained0",
         Recipe::WillPublication(_) => "will",
         Recipe::SessionLifecycle(change) => match change.action {
@@ -5489,7 +5467,7 @@ fn replay_controls(
     hooks: &Hooks,
     events: &Events,
 ) -> Result<(), Failure> {
-    use mqttiumd_contract::command::{Command, FrozenRecipe};
+    use mqttiumd_contract::command::{Command, FrozenRecipe, LAST_KIND};
     use mqttiumd_contract::ids::{
         ExchangeGeneration, OperationSeq, PayloadId, PayloadSeq, PublicationId, PublicationSeq,
         RequestId, RequestSeq,
@@ -5515,9 +5493,14 @@ fn replay_controls(
             .get()
             .encode_canonical(&mut bytes)
             .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
-        let mut recipe = Recipe::decode_canonical(&bytes, MAX_RETAIN_MASK_TARGETS, MAX_TOPIC)
-            .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
-        let admission = match &mut recipe {
+        let mut recipe =
+            Recipe::decode_up_to(LAST_KIND, &bytes, MAX_RETAIN_MASK_TARGETS, MAX_TOPIC)
+                .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
+        let publication = match &mut recipe {
+            Recipe::WithClaims(value) => value.inner.as_mut(),
+            other => other,
+        };
+        let admission = match publication {
             Recipe::AdmitPublication(a) => a,
             Recipe::ClaimedPublication(a) => &mut a.admission,
             Recipe::MultiClaimedPublication(a) => &mut a.admission,
@@ -5561,9 +5544,13 @@ fn replay_controls(
             // Refresh the unrelated identity above both the compact guard and
             // every retained recipe, even when its business object was freed.
             for record in before.operations.values() {
-                let known =
-                    Recipe::decode_canonical(&record.recipe, MAX_RETAIN_MASK_TARGETS, MAX_TOPIC)
-                        .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
+                let known = Recipe::decode_up_to(
+                    LAST_KIND,
+                    &record.recipe,
+                    MAX_RETAIN_MASK_TARGETS,
+                    MAX_TOPIC,
+                )
+                .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
                 if mqttiumd_contract::receipts::ReceiptOrigin::of(known.operation()) != origin {
                     continue;
                 }
@@ -6128,7 +6115,7 @@ fn hold_ordinary(hooks: &Hooks) {
 }
 #[cfg(feature = "test-hooks")]
 fn recipe_identity_highwater(recipe: &Recipe) -> Result<(u64, u64), Failure> {
-    if let Recipe::WillPublication(value) = recipe {
+    if let Recipe::WillPublication(value) = recipe.inner_publication() {
         return Ok((
             value.publication.sequence().get(),
             value.payload.id.sequence().get(),

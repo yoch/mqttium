@@ -1162,10 +1162,13 @@ QoS 1 or 2, or are a Will, and that the store has not answered, and for those
 that wait themselves: as long as above. Its own command does not wait, nor does
 the PUBACK or the PUBREC of its publisher.
 
-A client that subscribes at QoS 1 or 2 can still get a message at QoS 0 before
-one published earlier at QoS 1 or 2, or after a later one, on the same topic too:
-when it has not acknowledged the messages it was sent, or when the store gave no
-answer. For a topic that holds a state, publish at one QoS.
+A client that subscribes at QoS 1 or 2 gets them in the same order while it keeps
+up: it has had the messages stored for it, it acknowledges those it is sent, and
+its connection takes them. One that is behind can get a message at QoS 0 before
+one published earlier at QoS 1 or 2, or after a later one, on the same topic too.
+So can any client when the store is near its limit or gave no answer, and when the
+earlier message is a Will at QoS 1 or 2. For a topic that holds a state, publish at
+one QoS.
 
 When the store holds QoS 0 messages for a session, published while it was absent
 or copied by its SUBSCRIBE, the live ones wait in the queue of its connection
@@ -1216,7 +1219,7 @@ retained value or read an older one after it:
   still wait to be sent to it, just after it came back for instance. It gets the
   stored value first, with RETAIN 1, then the messages that waited, in their
   order: it reads the newest value, older ones, and the newest again. It ends on
-  the stored value, unless its queue was full.
+  the stored value, unless a message for it was dropped for want of room.
 
 ## Durable obligations delivered at QoS 0
 
