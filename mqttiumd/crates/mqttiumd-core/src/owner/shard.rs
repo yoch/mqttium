@@ -3048,18 +3048,21 @@ mod tests {
             // The page of 9 and 10, then the end of message 1.
             run.does(true);
             run.does(true);
-            // The commit with the claim of 9 fails. That of 10, whose
-            // identifier is the one of message 1, succeeds.
+            // The commit with the claim of 9 fails, that of 10 succeeds.
             run.does(false);
             run.does(true);
-            let claims = (run.rows.iter()).map(|row| row.claim.map_or(0, |c| c.packet_id.get()));
-            assert_eq!(claims.collect::<Vec<_>>(), [2, 3, 4, 5, 6, 7, 8, 0, 1]);
-
-            // The broker starts again, and the client comes back.
-            let mut run = Shelf::starts(run.rows, sharded, 9);
+            // Message 11 comes: its identifier is the one of message 1.
+            run.stored(11);
             run.works();
             run.does_all();
-            let all: Vec<u8> = (2..=10).collect();
+            let claims = (run.rows.iter()).map(|row| row.claim.map_or(0, |c| c.packet_id.get()));
+            assert_eq!(claims.collect::<Vec<_>>(), [2, 3, 4, 5, 6, 7, 8, 0, 10, 1]);
+
+            // The broker starts again, and the client comes back.
+            let mut run = Shelf::starts(run.rows, sharded, 10);
+            run.works();
+            run.does_all();
+            let all: Vec<u8> = (2..=11).collect();
             assert_eq!(run.sent, all, "with shards: {sharded}");
         }
     }

@@ -1245,11 +1245,12 @@ fn sharded_sigkill_crash_and_cross_mode_recovery_log_and_durable() {
 /// the first eight leave. The client gets all of them, in their order.
 ///
 /// So stands a store that failed to commit the claim of the eighth and committed
-/// that of the last. Here the test moves one claim from the one to the other.
+/// that of the last. Here the test takes the claim of the last one away, if it
+/// had one, and gives it that of the eighth.
 #[test]
 fn a_start_gives_no_identifier_that_a_later_message_holds() {
     for shards in [0, 2] {
-        let broker = Broker::start("later-identifier", "log", shards);
+        let broker = Broker::start("later-identifier", "durable", shards);
         let address = broker.address;
         let mut subscriber = connect_v5_opts(address, "absent", true, 300, Some(10), None).0;
         subscribe_v5(&mut subscriber, 1, "later", 1);
@@ -1267,6 +1268,8 @@ fn a_start_gives_no_identifier_that_a_later_message_holds() {
         let directory = broker.kill_hard();
 
         let stored = rusqlite::Connection::open(directory.join("store.sqlite")).unwrap();
+        let last = "DELETE FROM outbound WHERE packet_id = 11";
+        stored.execute(last, []).unwrap();
         let moved = stored.execute(
             "UPDATE outbound SET (publication, idx) = (
                  SELECT publication, idx FROM obligations
@@ -1277,7 +1280,7 @@ fn a_start_gives_no_identifier_that_a_later_message_holds() {
         assert_eq!(moved.unwrap(), 1);
         stored.close().unwrap();
 
-        let broker = Broker::spawn_in(directory, "log", shards, true, false, 1);
+        let broker = Broker::spawn_in(directory, "durable", shards, true, false, 1);
         let (mut subscriber, present) =
             connect_v5_opts(broker.address, "absent", false, 300, None, None);
         assert!(present);
