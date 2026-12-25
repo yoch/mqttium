@@ -1004,8 +1004,10 @@ fn the_suback_comes_before_the_messages_of_its_filters_however_many_they_are() {
                 matches!(&first, Read1::Packet(0x90, body) if body.len() == 3 + count),
                 "{shards} shards, {count} filters: {first:02x?}"
             );
+            // All of the others may have come before the SUBSCRIBE was taken.
+            publisher.send(&packet(0x30, b"\0\x04live\0\x64"));
             let (mut kept, mut last) = (0, None);
-            while kept < 3 || last != Some(99) {
+            while kept < 3 || last != Some(100) {
                 let Read1::Packet(first, body) = reader.read() else {
                     panic!("{shards} shards, {count} filters: closed after {kept} kept")
                 };

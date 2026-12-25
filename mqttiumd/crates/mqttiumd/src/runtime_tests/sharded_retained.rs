@@ -120,6 +120,51 @@ fn a_shard_frame_does_not_overtake_the_suback_of_its_connection() {
     );
 }
 
+/// A SUBSCRIBE of nine filters is two requests of the core. A message for one of
+/// its filters comes after the answer of the first and before the second: the
+/// shard keeps it, and sends it after the SUBACK.
+#[test]
+fn a_live_message_between_two_requests_of_a_subscribe_waits_for_the_suback() {
+    with_runtime_layout(
+        128,
+        TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
+        Hooks::default(),
+        |runtime, _| {
+            let (reader, mut client) = connected(runtime, b"between-reader");
+            let (beside, mut witness) = connected(runtime, b"between-beside");
+            let (source, _publisher) = connected(runtime, b"between-source");
+            subscribe(runtime, beside, 1);
+            assert_eq!(served_frame(runtime, &mut witness).0, 0x90);
+            let mut body = vec![0, 1, 0];
+            for i in 0..9 {
+                body.extend_from_slice(&[0, 1, b't' - i, 0]);
+            }
+            runtime.packet(reader, 0x82, body).unwrap();
+            let between = |r: &Runtime<'_>| {
+                let cold = r.peers[&reader].cold.as_ref();
+                cold.and_then(|cold| cold.requests.as_ref())
+                    .is_some_and(|requests| !requests.awaiting && requests.codes.len() == 8)
+            };
+            until(runtime, between);
+            let live = [b'v', b'w'].map(|byte| (0x30, vec![0, 1, b't', 0, byte]));
+            for (first, body) in &live {
+                runtime.packet(source, *first, body.clone()).unwrap();
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+            }
+            // The shard has gone through both messages.
+            for sent in &live {
+                assert_eq!(&read_frame(&mut witness), sent);
+            }
+            assert!(between(runtime));
+            assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+            for sent in &live {
+                assert_eq!(&served_frame(runtime, &mut client), sent);
+            }
+        },
+    );
+}
+
 /// A SUBACK finds no room in a full output, for one request of the core and for
 /// several. The room that comes back is for it, before the live messages that
 /// its filters may bring; and those go on once it has left.
