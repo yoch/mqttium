@@ -6978,13 +6978,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
-        "note": "Re-read at the stated commit: the test is unchanged and the test file has a new helper, which it does not call; the planted defect follows the store it changes, and the empty value is still stored."
+        "note": "Re-read at the stated commit: the test and its helpers are unchanged. The planted defect follows the store, where a content has a number and a retained value is read with the length of that content: the three places it changes are the same, the check of a kept value now on one line. An empty retained message still gets a content, a publication and a retained row, and the reader of the store refuses none of them, so the row is found where the test asks for none."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
+        "by": "independent review, close of line C",
+        "at": "86e512c8e",
         "witness": "aa44fee0d3183e1045328d9f9e6270a2bf7d253b613ad1e5ecb9714a9fae1a33",
-        "mutant": "2b470c46d0d842193e938438b4af267204f968dee66d0afc8d00c1d83fe15b8d"
+        "mutant": "b39f99f39f028d56ecc8803271fbea39a1c94358b979070a2901f0a49dbb2016"
       },
       "excludes": "Excludes storing a zero-byte retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
@@ -7007,13 +7007,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS",
-        "note": "Re-read at the stated commit: the test is unchanged and the test file has a new helper, which it does not call; the planted defect follows the store it changes, and the empty value is still stored."
+        "note": "Re-read at the stated commit: the test and its helpers are unchanged. The planted defect follows the store, where a content has a number and a retained value is read with the length of that content: the three places it changes are the same, the check of a kept value now on one line. An empty retained message still gets a content, a publication and a retained row, and the reader of the store refuses none of them, so the row is found where the test asks for none."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
+        "by": "independent review, close of line C",
+        "at": "86e512c8e",
         "witness": "8b8523a14ea9aae2d91e971b2befe4ea6bf2412bd53b7cc418fd08072bedaa5f",
-        "mutant": "5c3667771b99889a2a6026b2143642d1c4a4986e96ded25fd9a3937cb26de965"
+        "mutant": "849134022cafe6520aa05376e078b7d1281a912d667bf05db07196689848f9d8"
       },
       "excludes": "Excludes storing a zero-byte MQTT 3.1.1 retained publication on either a fresh topic or a previously seeded topic, even if the broker suppresses its replay."
     },
