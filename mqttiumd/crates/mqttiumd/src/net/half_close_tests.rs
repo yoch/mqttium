@@ -101,6 +101,7 @@ fn disconnect(reason: u8, correlation: Option<(EffectId, ConnectionKey)>) -> Wri
         payload: None,
         expiry: None,
         report: WriteReport::Complete,
+        live: None,
     }
 }
 
@@ -287,6 +288,7 @@ fn a_shard_frame_queued_as_the_turn_meets_the_peers_end_is_completed_once() {
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         })
         .unwrap();
     release.send(()).unwrap();
@@ -373,6 +375,7 @@ fn a_transport_past_the_peers_end_rests_without_reading() {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         let mut frame = [0u8; 2];
@@ -527,6 +530,7 @@ fn the_watermark_covers_a_written_frame_that_asks_for_no_receipt() {
             payload: None,
             expiry: None,
             report: WriteReport::None,
+            live: None,
         })
         .unwrap();
     connection.core.activity.store(false, Ordering::SeqCst);

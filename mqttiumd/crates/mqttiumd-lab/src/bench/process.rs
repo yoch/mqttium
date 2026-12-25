@@ -644,6 +644,7 @@ impl<S: DurableStore> EffectSink for Sink<'_, S> {
             | Effect::LoadWills { .. }
             | Effect::EmitPublish { .. }
             | Effect::EmitQos0 { .. }
+            | Effect::AwaitOutput { .. }
             | Effect::Qos0Dropped { .. }
             | Effect::DeliveryDiscarded { .. }
             | Effect::SessionQueueDropped { .. }

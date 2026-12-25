@@ -9,10 +9,30 @@ use std::sync::Arc;
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::{ConnectionKey, DeliveryId, EffectId, OperationId, OutboundPacketId};
+use mqttiumd_contract::live::{LiveFrame, Qos0Frame};
 use mqttiumd_contract::message_expiry::MessageExpiry;
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
-use mqttiumd_contract::pubsub::Qos0Origin;
+
+/// What a frame takes of its emission, and gives back if it is refused.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Taken {
+    /// The payload segment, `None` for an empty payload (the encoder's
+    /// convention).
+    pub(crate) payload: Option<SharedBytes>,
+    /// The live message, with what it holds of the memory.
+    pub(crate) live: Option<LiveFrame>,
+}
+
+/// A refused frame gives back what it took.
+impl From<crate::net::Write> for Taken {
+    fn from(frame: crate::net::Write) -> Self {
+        Self {
+            payload: frame.payload,
+            live: frame.live,
+        }
+    }
+}
 
 /// An `EmitQos0` or `EmitPublish` whose payload is on its way to the wire.
 pub(crate) struct Lent {
@@ -22,11 +42,12 @@ pub(crate) struct Lent {
     empty: Option<SharedBytes>,
 }
 
-/// Every field of the emission but its payload.
+/// Every field of the emission that its frame does not take.
 enum Rest {
     Qos0 {
         connection: ConnectionKey,
-        origin: Qos0Origin,
+        /// None: it left with the frame.
+        stored: Option<Qos0Frame>,
         cause: DeliveryCause,
         retain: bool,
         expiry: Option<Box<MessageExpiry>>,
@@ -50,37 +71,40 @@ enum Rest {
 }
 
 impl Lent {
-    /// Takes the payload out of an emission: the frame's payload segment,
-    /// `None` for an empty payload (the encoder's convention). Any other
-    /// effect comes back unchanged.
+    /// Takes out of an emission what its frame takes. Any other effect comes
+    /// back unchanged.
     #[expect(
         clippy::result_large_err,
         reason = "an effect that is not an emission is handed back by value"
     )]
-    pub(crate) fn take(effect: OwnedEffect) -> Result<(Self, Option<SharedBytes>), OwnedEffect> {
+    pub(crate) fn take(effect: OwnedEffect) -> Result<(Self, Taken), OwnedEffect> {
         let (id, effect) = effect.into_parts();
-        let (rest, payload) = match effect {
+        let (rest, payload, live) = match effect {
             Effect::EmitQos0 {
                 connection,
-                origin,
+                frame,
                 cause,
                 retain,
                 expiry,
                 properties,
                 topic,
                 payload,
-            } => (
-                Rest::Qos0 {
+            } => {
+                let (stored, live) = match frame {
+                    Qos0Frame::Live(live) => (None, Some(live)),
+                    stored @ Qos0Frame::Stored { .. } => (Some(stored), None),
+                };
+                let rest = Rest::Qos0 {
                     connection,
-                    origin,
+                    stored,
                     cause,
                     retain,
                     expiry,
                     properties,
                     topic,
-                },
-                payload,
-            ),
+                };
+                (rest, payload, live)
+            }
             Effect::EmitPublish {
                 connection,
                 delivery,
@@ -111,33 +135,34 @@ impl Lent {
                     report,
                 },
                 payload,
+                None,
             ),
             other => return Err(OwnedEffect::new(id, other)),
         };
-        let (empty, segment) = if payload.is_empty() {
+        let (empty, payload) = if payload.is_empty() {
             (Some(payload), None)
         } else {
             (None, Some(payload))
         };
-        Ok((Self { id, rest, empty }, segment))
+        Ok((Self { id, rest, empty }, Taken { payload, live }))
     }
 
-    /// The effect as it was offered, given the payload segment of its
-    /// refused frame.
+    /// The effect as it was offered, given what its refused frame took.
     ///
     /// # Panics
     ///
-    /// When the frame lost a payload it was given: a refused frame comes
+    /// When the frame lost what it was given: a refused frame comes
     /// back as it was sent (only the planted faults of the transport's own
     /// tests rewrite a frame before it is refused).
-    pub(crate) fn restore(self, segment: Option<SharedBytes>) -> OwnedEffect {
-        let Some(payload) = self.empty.or(segment) else {
+    pub(crate) fn restore(self, taken: Taken) -> OwnedEffect {
+        let live = taken.live.map(Qos0Frame::Live);
+        let Some(payload) = self.empty.or(taken.payload) else {
             panic!("a refused frame comes back with its payload");
         };
         let effect = match self.rest {
             Rest::Qos0 {
                 connection,
-                origin,
+                stored,
                 cause,
                 retain,
                 expiry,
@@ -145,7 +170,10 @@ impl Lent {
                 topic,
             } => Effect::EmitQos0 {
                 connection,
-                origin,
+                frame: match stored.or(live) {
+                    Some(frame) => frame,
+                    None => panic!("a refused frame comes back with its message"),
+                },
                 cause,
                 retain,
                 expiry,
@@ -214,12 +242,13 @@ mod tests {
             id(7),
             Effect::EmitQos0 {
                 connection,
-                origin: Qos0Origin::Volatile {
+                frame: Qos0Frame::Live(LiveFrame::Whole {
                     publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                         source: connection,
                         ingress_order: 5,
                     },
-                },
+                    bytes: 500,
+                }),
                 cause: DeliveryCause::RetainedReplay,
                 retain: true,
                 expiry: None,
@@ -294,15 +323,14 @@ mod tests {
     fn a_refused_frame_gives_the_emission_back_as_it_was_offered() {
         for make in [qos0 as fn(&[u8]) -> OwnedEffect, publish] {
             for payload in [&b"payload"[..], &b""[..]] {
-                let Ok((lent, segment)) = Lent::take(make(payload)) else {
+                let Ok((lent, taken)) = Lent::take(make(payload)) else {
                     panic!("an emission");
                 };
-                assert_eq!(segment.is_some(), !payload.is_empty());
                 assert_eq!(
-                    segment.as_ref().map(SharedBytes::as_slice),
+                    taken.payload.as_ref().map(SharedBytes::as_slice),
                     (!payload.is_empty()).then_some(payload)
                 );
-                assert_eq!(lent.restore(segment), make(payload));
+                assert_eq!(lent.restore(taken), make(payload));
             }
         }
     }

@@ -19,8 +19,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use mqttiumd_contract::ids::{ConnectionGeneration, ConnectionKey, EffectId, LogicalOwnerId};
+use mqttiumd_contract::live::{LiveFrame, OutputMark};
 use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_contract::pubsub::LiveOrigin;
 
 use crate::codec::{self, ErrorKind};
 use crate::security::{Policy, Principal};
@@ -33,6 +35,11 @@ mod arrival;
 mod arriving;
 #[cfg(test)]
 mod half_close_tests;
+mod live;
+#[cfg(all(loom, test))]
+mod live_loom_tests;
+#[cfg(test)]
+mod live_tests;
 #[cfg(all(loom, test))]
 mod loom_tests;
 pub(crate) mod reactor;
@@ -452,6 +459,9 @@ impl std::ops::DerefMut for FrameBytes {
     }
 }
 
+pub use live::{FrameEnd, LiveEnd};
+pub(crate) use live::{Left, LiveTotals};
+
 /// Which completion signals the socket task emits after writing a frame.
 /// Failure receipts (`Written::Failed`) are always emitted on transport error.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -477,6 +487,90 @@ pub struct Write {
     pub payload: Option<SharedBytes>,
     pub expiry: Option<Box<WriteExpiry>>,
     pub report: WriteReport,
+    /// A live QoS 0 message. Nothing says that it has left but how far its
+    /// output has got, unless its `report` is asked for.
+    pub live: Option<LiveFrame>,
+}
+
+/// What is kept of a frame whose bytes are in a write: whom its end is told
+/// to, and how.
+#[derive(Debug)]
+pub(crate) struct Kept {
+    correlation: Option<(EffectId, ConnectionKey)>,
+    report: WriteReport,
+    bytes: usize,
+    live: Option<LiveFrame>,
+}
+
+impl From<Write> for Kept {
+    #[inline]
+    fn from(frame: Write) -> Self {
+        Self {
+            bytes: frame.total_len(),
+            correlation: frame.correlation,
+            report: frame.report,
+            live: frame.live,
+        }
+    }
+}
+
+impl Kept {
+    /// Every byte of the frame left.
+    #[inline]
+    fn written(self, reports: &mut Vec<Report>, left: &mut Left) {
+        let (correlation, bytes) = (self.correlation, self.bytes);
+        if let Some(live) = self.live {
+            let recorded = self.report != WriteReport::None;
+            let origin = live.origin();
+            left.ends(live, !recorded);
+            if recorded {
+                let end = FrameEnd::Written { bytes };
+                reports.extend(Written::live(correlation, origin, end).map(Report::Written));
+            }
+            return;
+        }
+        if self.report == WriteReport::CompleteAndWireProgress
+            && let Some((effect, connection)) = correlation
+        {
+            reports.push(Report::Progress(WireProgress { effect, connection }));
+        }
+        let written = Written::Complete { correlation, bytes };
+        match self.report {
+            WriteReport::None => {}
+            WriteReport::Room => reports.push(Report::Room(written)),
+            WriteReport::Complete | WriteReport::CompleteAndWireProgress => {
+                reports.push(Report::Written(written));
+            }
+        }
+    }
+
+    /// The message expired before the first byte of the frame left.
+    fn expired(self, left: &mut Left) -> Written {
+        self.lost(left, FrameEnd::Expired, |correlation| Written::NotStarted {
+            correlation,
+        })
+    }
+
+    /// The write of the frame failed, or never began.
+    fn failed(self, code: &'static str, left: &mut Left) -> Written {
+        self.lost(left, FrameEnd::Failed { code }, |correlation| {
+            Written::Failed { correlation, code }
+        })
+    }
+
+    fn lost(
+        self,
+        left: &mut Left,
+        end: FrameEnd,
+        other: impl FnOnce(Option<(EffectId, ConnectionKey)>) -> Written,
+    ) -> Written {
+        let live = self.live.and_then(|live| {
+            let origin = live.origin();
+            left.ends(live, false);
+            Written::live(self.correlation, origin, end)
+        });
+        live.unwrap_or_else(|| other(self.correlation))
+    }
 }
 
 impl Write {
@@ -528,6 +622,34 @@ pub enum Written {
         correlation: Option<(EffectId, ConnectionKey)>,
         code: &'static str,
     },
+    /// The end of a live message. Boxed: a loss is rare.
+    Live(Box<LiveEnd>),
+}
+
+impl Written {
+    fn live(
+        correlation: Option<(EffectId, ConnectionKey)>,
+        origin: LiveOrigin,
+        end: FrameEnd,
+    ) -> Option<Self> {
+        let (effect, connection) = correlation?;
+        Some(Self::Live(Box::new(LiveEnd {
+            effect,
+            connection,
+            origin,
+            end,
+        })))
+    }
+
+    #[inline]
+    pub(crate) fn correlation(&self) -> Option<(EffectId, ConnectionKey)> {
+        match self {
+            Self::NotStarted { correlation }
+            | Self::Complete { correlation, .. }
+            | Self::Failed { correlation, .. } => *correlation,
+            Self::Live(live) => Some((live.effect, live.connection)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -551,6 +673,8 @@ pub(crate) struct ReactorScratch {
     pub(crate) write_batch: Vec<Write>,
     pub(crate) coalesce_bytes: Vec<u8>,
     pub(crate) reports_batch: Vec<Report>,
+    /// What this turn has done of the live messages (`ConnCore::say_left`).
+    pub(crate) left: Left,
     /// The record a TLS transport sealed, before its first write: at most
     /// one record (`tls::Next::Sealed`).
     pub(crate) ciphertext: Vec<u8>,
@@ -564,6 +688,7 @@ impl ReactorScratch {
             write_batch: Vec::with_capacity(MAX_COALESCE_FRAMES),
             coalesce_bytes: Vec::with_capacity(COALESCE_BYTES),
             reports_batch: Vec::with_capacity(BURST),
+            left: Left::default(),
             ciphertext: Vec::new(),
         }
     }
@@ -600,12 +725,13 @@ fn frame_id(correlation: Option<(EffectId, ConnectionKey)>) -> String {
 /// `model-trace`: a receipt in a record, `[frame, kind]`.
 #[cfg(feature = "model-trace")]
 fn receipt_entry(written: &Written) -> serde_json::Value {
-    let (correlation, kind) = match written {
-        Written::NotStarted { correlation } => (*correlation, "NotStarted"),
-        Written::Complete { correlation, .. } => (*correlation, "Complete"),
-        Written::Failed { correlation, .. } => (*correlation, "Failed"),
+    let kind = match written {
+        Written::NotStarted { .. } => "NotStarted",
+        Written::Complete { .. } => "Complete",
+        Written::Failed { .. } => "Failed",
+        Written::Live(live) => live.end.name(),
     };
-    serde_json::json!([frame_id(correlation), kind])
+    serde_json::json!([frame_id(written.correlation()), kind])
 }
 
 /// `model-trace`: a receipt of `takeover`, `[frame, kind]` of a correlated
@@ -1210,6 +1336,7 @@ pub(super) struct ConnCore {
     published_seq: AtomicU64,
     /// The bytes of frames that the socket took. Written by the task only.
     sent: AtomicU64,
+    output: live::Output,
     /// The target of the core's closing flush (`arm_flush`), 0 for none:
     /// the watermark reaching it wakes the core.
     flush_target: AtomicU64,
@@ -1356,6 +1483,10 @@ pub(super) struct ConnCore {
     /// reached it, then waits for the release.
     #[cfg(test)]
     pub(super) finish_hold: Mutex<Option<FinishHold>>,
+    /// A hold of a transport that ended, once it has said what has left and
+    /// before its last reports.
+    #[cfg(test)]
+    pub(super) report_hold: Mutex<Option<FinishHold>>,
     /// A one-shot hold inside a socket read (`Ciphertext::read` / `read_some`):
     /// the reactor says it entered the read, then waits for the release.
     #[cfg(test)]
@@ -1910,6 +2041,7 @@ impl ConnCore {
             reading: crate::sync::AtomicBool::new(false),
             published_seq: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            output: live::Output::new(),
             flush_target: AtomicU64::new(0),
             arriving: limits.arriving.clone(),
             hurried: crate::sync::AtomicBool::new(false),
@@ -2014,6 +2146,8 @@ impl ConnCore {
             planted_finished_early: AtomicBool::new(false),
             #[cfg(test)]
             finish_hold: Mutex::new(None),
+            #[cfg(test)]
+            report_hold: Mutex::new(None),
             #[cfg(test)]
             read_hold: Mutex::new(None),
         })
@@ -3631,9 +3765,9 @@ impl ConnCore {
         &self,
         stalled: Option<Box<StalledState>>,
         code: &'static str,
-        active: impl IntoIterator<Item = Option<(EffectId, ConnectionKey)>>,
+        active: impl IntoIterator<Item = Kept>,
     ) {
-        self.finish_task_retired(stalled, Vec::new(), code, active);
+        self.finish_task_retired(stalled, Vec::new(), Left::default(), code, active);
     }
 
     /// `finish_task`, with the receipts `Task::finish` retired from a
@@ -3642,16 +3776,18 @@ impl ConnCore {
         &self,
         stalled: Option<Box<StalledState>>,
         retired: Vec<Report>,
+        mut left: Left,
         code: &'static str,
-        active: impl IntoIterator<Item = Option<(EffectId, ConnectionKey)>>,
+        active: impl IntoIterator<Item = Kept>,
     ) {
-        let queued: Vec<Option<(EffectId, ConnectionKey)>> = match self.outgoing.lock() {
+        let queued: Vec<Kept> = match self.outgoing.lock() {
             Ok(mut out) => {
                 out.accepting_frames = false;
-                let queued: Vec<_> = out.queue.drain(..).map(|f| f.correlation).collect();
+                let queued: Vec<_> = out.queue.drain(..).map(Kept::from).collect();
                 #[cfg(feature = "model-trace")]
                 self.trace("task", || {
-                    let frames: Vec<String> = queued.iter().map(|c| frame_id(*c)).collect();
+                    let ids = queued.iter().map(|kept| frame_id(kept.correlation));
+                    let frames: Vec<String> = ids.collect();
                     credit_record(
                         "Seal",
                         serde_json::json!({ "frames": frames, "accepting": out.accepting_frames }),
@@ -3660,7 +3796,7 @@ impl ConnCore {
                 });
                 #[cfg(feature = "model-trace")]
                 self.trace_family("takeover", self.role(), || {
-                    let frames = Self::takeover_frames(queued.iter().copied());
+                    let frames = Self::takeover_frames(queued.iter().map(|kept| kept.correlation));
                     let section = self.takeover_section('o', &mut out.sections);
                     credit_record(
                         "Seal",
@@ -3690,14 +3826,17 @@ impl ConnCore {
                 progress @ Report::Progress(_) => reports.push(progress),
             }
         }
-        for correlation in active.into_iter().chain(queued) {
-            if let Some(w) = Self::route_written(
-                route,
-                Written::Failed { correlation, code },
-                &mut shard_events,
-            ) {
+        for kept in active.into_iter().chain(queued) {
+            let failed = kept.failed(code, &mut left);
+            if let Some(w) = Self::route_written(route, failed, &mut shard_events) {
                 reports.push(Report::Written(w));
             }
+        }
+        self.say_left(&mut left);
+        #[cfg(test)]
+        if let Some((reached, held)) = self.report_hold.lock().unwrap().take() {
+            let _ = reached.send(());
+            let _ = held.recv();
         }
         if let Some(route) = route {
             // Every reservation belongs to a frame routed above; one left
@@ -3982,6 +4121,7 @@ pub(crate) struct ReadyQueue {
     /// Whether something waits for the room that written messages give back
     /// (`want_room`).
     wanted: crate::sync::AtomicBool,
+    pub(crate) live: live::LiveTotals,
     /// Tests: the publications that took `queue`'s lock.
     #[cfg(test)]
     publications: AtomicUsize,
@@ -3993,6 +4133,7 @@ impl ReadyQueue {
             has_pending: crate::sync::AtomicBool::new(false),
             queue: crate::sync::Mutex::new(Vec::new()),
             wanted: crate::sync::AtomicBool::new(true),
+            live: live::LiveTotals::new(),
             #[cfg(test)]
             publications: AtomicUsize::new(0),
         })
@@ -4258,9 +4399,28 @@ impl WirePause {
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::SyncSender<()>,
     ) {
+        Self::hold(&self.0.finish_hold)
+    }
+
+    /// The same of its last reports: it has said what has left.
+    pub fn hold_reports(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        Self::hold(&self.0.report_hold)
+    }
+
+    fn hold(
+        at: &Mutex<Option<FinishHold>>,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
         let (reached, at_hold) = std::sync::mpsc::sync_channel(1);
         let (release, held) = std::sync::mpsc::sync_channel(1);
-        *self.0.finish_hold.lock().unwrap() = Some((reached, held));
+        *at.lock().unwrap() = Some((reached, held));
         (at_hold, release)
     }
 
@@ -4838,6 +4998,25 @@ impl Connection {
         }
     }
 
+    /// `Effect::AwaitOutput`: the core waits for `point`. Returns how far the
+    /// output has got with the live messages if it is there already; else
+    /// `output_passed` says it, once.
+    pub(crate) fn await_output(&self, point: OutputMark) -> Option<OutputMark> {
+        self.core.output.ask(point)
+    }
+
+    /// How far the output has got, once it has reached the point that the core
+    /// waited for.
+    #[inline]
+    pub(crate) fn output_passed(&self) -> Option<OutputMark> {
+        self.core.output.passed()
+    }
+
+    /// How far the output has got with the live messages.
+    pub(crate) fn live_gone(&self) -> OutputMark {
+        self.core.output.gone()
+    }
+
     #[inline]
     pub fn has_pending_written(&self) -> bool {
         #[cfg(test)]
@@ -5317,12 +5496,7 @@ impl Connection {
 
 #[inline]
 fn written_effect(written: &Written) -> Option<EffectId> {
-    let corr = match written {
-        Written::NotStarted { correlation }
-        | Written::Complete { correlation, .. }
-        | Written::Failed { correlation, .. } => *correlation,
-    };
-    corr.map(|(effect, _)| effect)
+    written.correlation().map(|(effect, _)| effect)
 }
 
 impl Drop for Connection {
@@ -6285,14 +6459,12 @@ enum Attempt {
     Interrupted,
 }
 
-pub(crate) type CoalescedEntry = (Option<(EffectId, ConnectionKey)>, WriteReport, usize);
-
 /// A frame (or coalesced batch of non-expiring frames) taken from the output
 /// lane and the time of its write. Boxed on `Task` only when a socket write
 /// cannot complete in one non-blocking syscall or carries message expiry.
 struct Active {
     frame: Write,
-    batch: Vec<CoalescedEntry>,
+    batch: Vec<Kept>,
     offset: usize,
     /// When the peer last took a byte of it; its beginning, before the first.
     advanced: Instant,
@@ -6319,29 +6491,20 @@ impl Active {
     /// write whose every byte left: they were written, whatever happens to
     /// the rest (SO3). For a coalesced batch the frames left are the
     /// unwritten ones; a single frame is retired when its last byte left.
-    /// Returns whether a frame of the write is left unwritten.
-    fn retire_written(&mut self, reports: &mut Vec<Report>) -> bool {
-        if self.batch.is_empty() {
-            let total = self.frame.total_len();
-            if self.offset < total {
-                return true;
-            }
-            Task::push_completion(reports, self.frame.correlation, self.frame.report, total);
-            return false;
-        }
+    /// Returns the frames of the write that are left unwritten.
+    fn retire_written(self, reports: &mut Vec<Report>, left: &mut Left) -> Vec<Kept> {
+        let offset = self.offset;
+        let mut kept = self.into_kept();
         let mut end = 0usize;
-        let whole = self
-            .batch
-            .iter()
-            .take_while(|&&(_, _, bytes)| {
-                end += bytes;
-                end <= self.offset
-            })
-            .count();
-        for (correlation, report, bytes) in self.batch.drain(..whole) {
-            Task::push_completion(reports, correlation, report, bytes);
+        let whole = kept.iter().take_while(|kept| {
+            end += kept.bytes;
+            end <= offset
+        });
+        let whole = whole.count();
+        for kept in kept.drain(..whole) {
+            kept.written(reports, left);
         }
-        !self.batch.is_empty()
+        kept
     }
 
     /// `model-trace`: the frames of this write.
@@ -6350,15 +6513,16 @@ impl Active {
         if self.batch.is_empty() {
             vec![frame_id(self.frame.correlation)]
         } else {
-            self.batch.iter().map(|(c, _, _)| frame_id(*c)).collect()
+            let batch = self.batch.iter();
+            batch.map(|kept| frame_id(kept.correlation)).collect()
         }
     }
 
-    fn correlations(self) -> Vec<Option<(EffectId, ConnectionKey)>> {
+    fn into_kept(self) -> Vec<Kept> {
         if self.batch.is_empty() {
-            vec![self.frame.correlation]
+            vec![self.frame.into()]
         } else {
-            self.batch.into_iter().map(|(c, _, _)| c).collect()
+            self.batch
         }
     }
 }
@@ -6457,6 +6621,7 @@ fn write_attempts(
         payload: None,
         expiry: expiry.map(Box::new),
         report: WriteReport::CompleteAndWireProgress,
+        live: None,
     });
     let limit = |advanced: Instant| advanced + SHORT_WRITE_TIMEOUT;
     let result = loop {
@@ -6604,28 +6769,6 @@ impl Task {
         self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty())
     }
 
-    #[inline]
-    fn push_completion(
-        reports: &mut Vec<Report>,
-        correlation: Option<(EffectId, ConnectionKey)>,
-        report: WriteReport,
-        bytes: usize,
-    ) {
-        if report == WriteReport::CompleteAndWireProgress
-            && let Some((effect, connection)) = correlation
-        {
-            reports.push(Report::Progress(WireProgress { effect, connection }));
-        }
-        let written = Written::Complete { correlation, bytes };
-        match report {
-            WriteReport::None => {}
-            WriteReport::Room => reports.push(Report::Room(written)),
-            WriteReport::Complete | WriteReport::CompleteAndWireProgress => {
-                reports.push(Report::Written(written));
-            }
-        }
-    }
-
     fn output_turn(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
         let mut progressed = false;
         let mut written = 0usize;
@@ -6698,7 +6841,7 @@ impl Task {
                                 written += total;
                                 #[cfg(test)]
                                 if frame.correlation.is_some()
-                                    && frame.report != WriteReport::None
+                                    && (frame.report != WriteReport::None || frame.live.is_some())
                                     && self.held_by_test()
                                 {
                                     let mut act = Active::new(frame);
@@ -6714,12 +6857,8 @@ impl Task {
                                         serde_json::json!({ "frames": [frame_id(frame.correlation)] }),
                                     )
                                 });
-                                Self::push_completion(
-                                    &mut scratch.reports_batch,
-                                    frame.correlation,
-                                    frame.report,
-                                    total,
-                                );
+                                Kept::from(frame)
+                                    .written(&mut scratch.reports_batch, &mut scratch.left);
                                 if scratch.reports_batch.len() >= BURST {
                                     self.core.flush_reports(
                                         &mut scratch.reports_batch,
@@ -6774,16 +6913,14 @@ impl Task {
                     let total = scratch.coalesce_bytes.len();
                     let materialize =
                         |batch: &mut Vec<Write>, bytes: &[u8], offset: usize| -> Box<Active> {
-                            let entries: Vec<CoalescedEntry> = batch
-                                .drain(..)
-                                .map(|f| (f.correlation, f.report, f.total_len()))
-                                .collect();
+                            let entries: Vec<Kept> = batch.drain(..).map(Kept::from).collect();
                             let mut act = Active::new(Write {
                                 correlation: None,
                                 bytes: FrameBytes::from(bytes.to_vec()),
                                 payload: None,
                                 expiry: None,
                                 report: WriteReport::None,
+                                live: None,
                             });
                             act.batch = entries;
                             act.offset = offset;
@@ -6824,13 +6961,9 @@ impl Task {
                         Ok(count) if count == total => {
                             progressed = true;
                             written += total;
-                            for f in scratch.write_batch.drain(..) {
-                                Self::push_completion(
-                                    &mut scratch.reports_batch,
-                                    f.correlation,
-                                    f.report,
-                                    f.total_len(),
-                                );
+                            for frame in scratch.write_batch.drain(..) {
+                                Kept::from(frame)
+                                    .written(&mut scratch.reports_batch, &mut scratch.left);
                             }
                             if scratch.reports_batch.len() >= BURST {
                                 self.core
@@ -6894,6 +7027,7 @@ impl Task {
             }
             let active = self.active.as_mut().expect("frame taken above");
             if !active.written {
+                #[cfg(feature = "model-trace")]
                 let correlation = active.frame.correlation;
                 let sender = &self.core;
                 #[cfg(feature = "model-trace")]
@@ -6942,10 +7076,9 @@ impl Task {
                                 serde_json::json!({ "frames": [frame_id(correlation)] }),
                             )
                         });
-                        scratch
-                            .reports_batch
-                            .push(Report::Written(Written::NotStarted { correlation }));
-                        self.active = None;
+                        let active = self.active.take().expect("frame judged above");
+                        let expired = Kept::from(active.frame).expired(&mut scratch.left);
+                        scratch.reports_batch.push(Report::Written(expired));
                         progressed = true;
                         self.core
                             .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
@@ -6958,14 +7091,11 @@ impl Task {
             #[cfg(feature = "model-trace")]
             let frames = active.frames();
             if active.batch.is_empty() {
-                let (correlation, report, bytes) = (
-                    active.frame.correlation,
-                    active.frame.report,
-                    active.frame.total_len(),
-                );
-                if correlation.is_some() {
-                    #[cfg(test)]
-                    if report != WriteReport::None && self.held_by_test() {
+                #[cfg(test)]
+                if active.frame.correlation.is_some() {
+                    let told =
+                        active.frame.report != WriteReport::None || active.frame.live.is_some();
+                    if told && self.held_by_test() {
                         if !scratch.reports_batch.is_empty() {
                             self.core
                                 .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
@@ -6977,16 +7107,16 @@ impl Task {
                 self.core.trace("task", || {
                     credit_record("Complete", serde_json::json!({ "frames": frames }))
                 });
-                Self::push_completion(&mut scratch.reports_batch, correlation, report, bytes);
-                self.active = None;
+                let active = self.active.take().expect("frame written above");
+                Kept::from(active.frame).written(&mut scratch.reports_batch, &mut scratch.left);
             } else {
                 #[cfg(feature = "model-trace")]
                 self.core.trace("task", || {
                     credit_record("Complete", serde_json::json!({ "frames": frames }))
                 });
                 let completed = self.active.take().expect("active batch");
-                for (correlation, report, bytes) in completed.batch {
-                    Self::push_completion(&mut scratch.reports_batch, correlation, report, bytes);
+                for kept in completed.batch {
+                    kept.written(&mut scratch.reports_batch, &mut scratch.left);
                 }
             }
             progressed = true;
@@ -7195,7 +7325,9 @@ impl Driven for Task {
         let mut progress = self
             .core
             .flush_reports(&mut scratch.reports_batch, &mut self.stalled)?;
-        match self.output_turn(scratch) {
+        let turned = self.output_turn(scratch);
+        self.core.say_left(&mut scratch.left);
+        match turned {
             Ok(moved) => {
                 progress |= moved;
                 let in_progress = self
@@ -7262,10 +7394,10 @@ impl Driven for Task {
         // before the failures of the rest, each to its owner: those of a
         // batch the socket took in part, or a single frame whose last byte
         // left before the task ended.
-        let mut written = Vec::new();
+        let (mut written, mut left) = (Vec::new(), Left::default());
         let active = match task.active.take() {
-            Some(mut act) => {
-                let unwritten = act.retire_written(&mut written);
+            Some(act) => {
+                let unwritten = act.retire_written(&mut written, &mut left);
                 #[cfg(feature = "model-trace")]
                 retired.extend(written.iter().filter_map(|report| match report {
                     Report::Written(Written::Complete { correlation, .. })
@@ -7274,11 +7406,7 @@ impl Driven for Task {
                     }
                     _ => None,
                 }));
-                if unwritten {
-                    act.correlations()
-                } else {
-                    Vec::new()
-                }
+                unwritten
             }
             None => Vec::new(),
         };
@@ -7290,7 +7418,7 @@ impl Driven for Task {
             )
         });
         task.core
-            .finish_task_retired(task.stalled, written, code, active);
+            .finish_task_retired(task.stalled, written, left, code, active);
     }
 
     #[cfg(feature = "model-trace")]
@@ -7956,6 +8084,16 @@ mod tests {
         ));
     }
 
+    /// A frame of `bytes` whose end is reported.
+    fn kept(effect: EffectId, connection: ConnectionKey, bytes: usize) -> Kept {
+        Kept {
+            correlation: Some((effect, connection)),
+            report: WriteReport::Complete,
+            bytes,
+            live: None,
+        }
+    }
+
     #[test]
     fn shard_socket_close_reports_only_admitted_unfinished_writes_once() {
         let (connection, _peer) = pair();
@@ -7988,11 +8126,7 @@ mod tests {
         connection.core.finish_task(
             None,
             "eof",
-            [
-                Some((finished, key)),
-                Some((active, key)),
-                Some((refused, key)),
-            ],
+            [finished, active, refused].map(|id| kept(id, key, 4)),
         );
         let mut delivered = VecDeque::new();
         assert_eq!(
@@ -8023,6 +8157,7 @@ mod tests {
             correlation: Some((refused, key)),
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
             bytes: FrameBytes::from(vec![0xc0, 0]),
             payload: None,
         };
@@ -8072,6 +8207,7 @@ mod tests {
                     bytes: FrameBytes::from(bytes),
                     payload: None,
                     report: WriteReport::Complete,
+                    live: None,
                 })
                 .unwrap();
         }
@@ -8105,11 +8241,9 @@ mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::None,
+            live: None,
         });
-        active.batch = vec![
-            (Some((first, key)), WriteReport::Complete, 2),
-            (Some((second, key)), WriteReport::Complete, 2),
-        ];
+        active.batch = vec![kept(first, key, 2), kept(second, key, 2)];
         active.offset = 2;
         task.active = Some(Box::new(active));
         connection.core.stream.shutdown(Shutdown::Write).unwrap();
@@ -8159,6 +8293,7 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         connection
@@ -8168,6 +8303,7 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         // The task takes both for one write (`output_turn`, coalesced
@@ -8188,11 +8324,9 @@ mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::None,
+            live: None,
         });
-        active.batch = batch
-            .drain(..)
-            .map(|f| (f.correlation, f.report, f.total_len()))
-            .collect();
+        active.batch = batch.drain(..).map(Kept::from).collect();
         active.offset = 4;
         task.active = Some(Box::new(active));
         connection.core.stream.shutdown(Shutdown::Write).unwrap();
@@ -8249,6 +8383,7 @@ mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         }
     }
 
@@ -8474,6 +8609,7 @@ mod tests {
         connection
             .try_send_outgoing(Write {
                 report: WriteReport::CompleteAndWireProgress,
+                live: None,
                 ..pingresp(1)
             })
             .unwrap();
@@ -8521,6 +8657,7 @@ mod tests {
                 payload: None,
                 expiry: Some(Box::new(expiry)),
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
@@ -8835,6 +8972,7 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::CompleteAndWireProgress,
+                live: None,
             })
             .unwrap();
         let wait = Instant::now() + Duration::from_millis(600);
@@ -8854,6 +8992,7 @@ mod tests {
                 payload: None,
                 expiry: Some(Box::new(expiry)),
                 report: WriteReport::CompleteAndWireProgress,
+                live: None,
             })
             .unwrap();
         connection
@@ -8864,6 +9003,7 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::CompleteAndWireProgress,
+                live: None,
             })
             .unwrap();
         clock.set(reading(expiry.expiry.deadline()));
@@ -8952,6 +9092,7 @@ mod tests {
                 payload: None,
                 expiry: Some(Box::new(expiry)),
                 report: WriteReport::CompleteAndWireProgress,
+                live: None,
             })
             .unwrap();
         let receipt = connection.written.recv_timeout(Duration::from_secs(1));
@@ -8989,6 +9130,7 @@ mod tests {
             payload: payload.map(|bytes| SharedBytes::copy_from(bytes, bytes.len()).unwrap()),
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         };
         for shape in ["single", "vectored", "expiring", "coalesced"] {
             let (mut connection, _peer) = pair_with_clock(clock.clone());
@@ -9062,6 +9204,7 @@ mod tests {
                 payload: None,
                 expiry: Some(Box::new(expiry)),
                 report: WriteReport::CompleteAndWireProgress,
+                live: None,
             })
             .unwrap();
         let receipt = connection.written.recv_timeout(Duration::from_secs(1));
@@ -9119,6 +9262,7 @@ mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         };
         interrupted.interrupt_writes(usize::MAX);
         let started = Instant::now();
@@ -9177,6 +9321,7 @@ mod tests {
                 payload: None,
                 expiry: Some(Box::new(expiry)),
                 report: WriteReport::CompleteAndWireProgress,
+                live: None,
             })
             .unwrap();
         let mut actual = vec![0; expected.len()];
@@ -9223,6 +9368,7 @@ mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         };
         let publish = [0x30, 4, 0, 1, b't', 0];
         let disconnect = codec::disconnect_reason(0x8e);
@@ -9275,6 +9421,7 @@ mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         }
     }
 
@@ -9300,11 +9447,9 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::None,
+                live: None,
             });
-            active.batch = frames
-                .iter()
-                .map(|frame| (frame.correlation, frame.report, frame.total_len()))
-                .collect();
+            active.batch = frames.into_iter().map(Kept::from).collect();
             active
         };
         active.offset = offset;
@@ -10079,6 +10224,7 @@ mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         };
         let reported = |report: Written| {
             q1_frame(&report, &submitted)
@@ -10221,6 +10367,7 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         let mut answer = [0u8; 4];
@@ -10267,6 +10414,7 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         let result = connection
@@ -10307,6 +10455,7 @@ mod tests {
                     payload: None,
                     expiry: None,
                     report: WriteReport::Complete,
+                    live: None,
                 })
                 .unwrap();
         }
@@ -10859,6 +11008,7 @@ mod tests {
                     payload: None,
                     expiry: None,
                     report: WriteReport::Complete,
+                    live: None,
                 })
                 .unwrap();
         }
@@ -11340,6 +11490,7 @@ mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::None,
+            live: None,
         };
         for _ in 0..OUTPUT_SLOTS {
             shard.try_send_outgoing(frame()).unwrap();
@@ -11509,6 +11660,7 @@ mod tests {
                         payload: None,
                         expiry: None,
                         report: WriteReport::Complete,
+                        live: None,
                     })
                     .unwrap();
             }
@@ -13555,6 +13707,7 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             }
         }
 
@@ -13732,6 +13885,7 @@ mod tests {
                     Written::Complete { .. } => "Complete",
                     Written::Failed { .. } => "Failed",
                     Written::NotStarted { .. } => "NotStarted",
+                    Written::Live(live) => live.end.name(),
                 })
                 .collect()
         }
@@ -13802,6 +13956,7 @@ mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             }
         }
 

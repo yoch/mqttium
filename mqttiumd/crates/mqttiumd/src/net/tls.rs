@@ -46,7 +46,7 @@ pub(super) struct Machine {
     /// first attempt, before that.
     control_pending: Option<Instant>,
     /// Frame correlations taken from the lane that could not be sealed.
-    unsealed: Vec<Option<(EffectId, ConnectionKey)>>,
+    unsealed: Vec<Kept>,
     /// The frames taken from the output lane and the watermark published
     /// (`net::Watermark`).
     watermark: super::Watermark,
@@ -402,7 +402,7 @@ enum Flush {
 /// A frame, or a coalesced batch, whose records leave.
 struct Encoded {
     frame: Write,
-    batch: Vec<CoalescedEntry>,
+    batch: Vec<Kept>,
     /// The record in progress.
     ciphertext: Vec<u8>,
     /// What the socket has taken of it.
@@ -418,11 +418,11 @@ struct Encoded {
 }
 
 impl Encoded {
-    fn correlations(self) -> Vec<Option<(EffectId, ConnectionKey)>> {
+    fn into_kept(self) -> Vec<Kept> {
         if self.batch.is_empty() {
-            vec![self.frame.correlation]
+            vec![self.frame.into()]
         } else {
-            self.batch.into_iter().map(|(c, _, _)| c).collect()
+            self.batch
         }
     }
 
@@ -465,17 +465,14 @@ fn spill(scratch: &mut ReactorScratch, offset: usize, advanced: Instant) -> Box<
     let (frame, batch) = if scratch.write_batch.len() == 1 {
         (scratch.write_batch.pop().expect("len == 1"), Vec::new())
     } else {
-        let batch = scratch
-            .write_batch
-            .drain(..)
-            .map(|f| (f.correlation, f.report, f.total_len()))
-            .collect();
+        let batch = scratch.write_batch.drain(..).map(Kept::from).collect();
         let frame = Write {
             correlation: None,
             bytes: FrameBytes::empty(),
             payload: None,
             expiry: None,
             report: WriteReport::None,
+            live: None,
         };
         (frame, batch)
     };
@@ -1011,7 +1008,7 @@ impl Task {
             if let Err(code) = sealed {
                 self.machine
                     .unsealed
-                    .extend(scratch.write_batch.drain(..).map(|f| f.correlation));
+                    .extend(scratch.write_batch.drain(..).map(Kept::from));
                 return Err(code);
             }
             return Ok(Next::Sealed(time));
@@ -1022,8 +1019,13 @@ impl Task {
         let sealed = if frame.expiry.is_some() {
             0
         } else {
-            seal_next(&mut self.state, &frame, 0, &mut ciphertext)
-                .inspect_err(|_| self.machine.unsealed.push(frame.correlation))?
+            match seal_next(&mut self.state, &frame, 0, &mut ciphertext) {
+                Ok(sealed) => sealed,
+                Err(code) => {
+                    self.machine.unsealed.push(frame.into());
+                    return Err(code);
+                }
+            }
         };
         Ok(Next::Boxed(Box::new(Encoded {
             frame,
@@ -1049,13 +1051,8 @@ impl Task {
     ) -> Result<bool, &'static str> {
         let (count, progress) = match self.core.send_bytes(&scratch.ciphertext, &[]) {
             Ok(count) if count == scratch.ciphertext.len() => {
-                for f in scratch.write_batch.drain(..) {
-                    super::Task::push_completion(
-                        &mut scratch.reports_batch,
-                        f.correlation,
-                        f.report,
-                        f.total_len(),
-                    );
+                for frame in scratch.write_batch.drain(..) {
+                    Kept::from(frame).written(&mut scratch.reports_batch, &mut scratch.left);
                 }
                 return Ok(true);
             }
@@ -1116,15 +1113,9 @@ impl Task {
     /// first, and the record is sealed once the socket has taken a byte of
     /// it. Until then the lifetime is counted again at each attempt, and a
     /// frame that expires is dropped, nothing of it sealed.
-    fn begin(
-        &mut self,
-        encoded: &mut Encoded,
-        expiry: WriteExpiry,
-        reports: &mut Vec<Report>,
-    ) -> Result<Begun, &'static str> {
-        let correlation = encoded.frame.correlation;
+    fn begin(&mut self, encoded: &mut Encoded, expiry: WriteExpiry) -> Result<Begun, &'static str> {
         #[cfg(feature = "test-hooks")]
-        let fragment = correlation.is_some() && {
+        let fragment = encoded.frame.correlation.is_some() && {
             // A held barrier keeps this reactor thread: test builds only.
             if self.armed("hold-next-tls-frame") {
                 self.observe_boundary("tls.frame.sealed", &encoded.frame, 0)?;
@@ -1137,10 +1128,7 @@ impl Task {
         };
         match prepare_expiry(&mut encoded.frame.bytes, expiry, self.clock.as_ref()) {
             Ok(()) => {}
-            Err(WriteFailure::NotStarted) => {
-                reports.push(Report::Written(Written::NotStarted { correlation }));
-                return Ok(Begun::Expired);
-            }
+            Err(WriteFailure::NotStarted) => return Ok(Begun::Expired),
             Err(WriteFailure::Failed(code)) => return Err(code),
         }
         let header = record_header(&self.state, encoded.frame.total_len().min(RECORD_BODY))?;
@@ -1206,11 +1194,13 @@ impl Task {
             if encoded.sealed == 0
                 && let Some(expiry) = encoded.frame.expiry.as_deref().copied()
             {
-                match self.begin(encoded, expiry, &mut scratch.reports_batch)? {
+                match self.begin(encoded, expiry)? {
                     Begun::Sealed => begun = true,
                     Begun::Waits(again) => return Ok(again),
                     Begun::Expired => {
-                        *output = None;
+                        let encoded = output.take().expect("the frame begun");
+                        let expired = Kept::from(encoded.frame).expired(&mut scratch.left);
+                        scratch.reports_batch.push(Report::Written(expired));
                         return Ok(true);
                     }
                 }
@@ -1243,24 +1233,12 @@ impl Task {
             self.unfinished(encoded, true)?;
             return Ok(true);
         }
-        if encoded.batch.is_empty() {
-            super::Task::push_completion(
-                &mut scratch.reports_batch,
-                encoded.frame.correlation,
-                encoded.frame.report,
-                encoded.frame.total_len(),
-            );
-            *output = None;
-        } else {
-            let completed = output.take().expect("encoded batch");
-            for (correlation, report, bytes) in completed.batch {
-                super::Task::push_completion(
-                    &mut scratch.reports_batch,
-                    correlation,
-                    report,
-                    bytes,
-                );
-            }
+        let completed = output.take().expect("the frame written");
+        if completed.batch.is_empty() {
+            Kept::from(completed.frame).written(&mut scratch.reports_batch, &mut scratch.left);
+        }
+        for kept in completed.batch {
+            kept.written(&mut scratch.reports_batch, &mut scratch.left);
         }
         Ok(true)
     }
@@ -1481,6 +1459,7 @@ impl Task {
         {
             written = written.and(Err(code));
         }
+        self.core.say_left(&mut scratch.left);
         // A frame in progress stays visible to the terminal facts.
         self.machine.output = output;
         written?;
@@ -1627,7 +1606,7 @@ impl Driven for Task {
         let active = task
             .machine
             .output
-            .map(|e| e.correlations())
+            .map(|e| e.into_kept())
             .unwrap_or_default()
             .into_iter()
             .chain(task.machine.unsealed);
@@ -1838,6 +1817,7 @@ pub(super) mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         }
     }
 
@@ -1948,7 +1928,7 @@ pub(super) mod tests {
         total
     }
 
-    pub(in crate::net) fn within(what: &str, done: impl Fn() -> bool) {
+    pub(in crate::net) fn within(what: &str, mut done: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(5);
         while !done() {
             assert!(Instant::now() < end, "{what}");
@@ -2070,6 +2050,7 @@ pub(super) mod tests {
                 started: false,
             })),
             report: WriteReport::Complete,
+            live: None,
         }
     }
 
@@ -2110,6 +2091,52 @@ pub(super) mod tests {
             }))
             .unwrap();
         expired_alone(&connection, &mut client, filled);
+    }
+
+    /// The same frame as a live message, then one that leaves: each counts
+    /// once in the output, and only the lost one has a report.
+    #[test]
+    fn a_live_message_counts_in_the_output_whatever_its_end() {
+        use mqttiumd_contract::live::{OutputMark, RECEIVER_BYTES};
+        use mqttiumd_contract::pubsub::VolatilePublicationId;
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        let filled = fill(&connection);
+        let now = shared_clock().now().unwrap();
+        let (_, source) = correlation(1).unwrap();
+        let live = |mut frame: Write, bytes| {
+            frame.report = WriteReport::None;
+            frame.live = Some(LiveFrame::Whole {
+                publication: VolatilePublicationId {
+                    source,
+                    ingress_order: 7,
+                },
+                bytes: RECEIVER_BYTES + bytes,
+            });
+            frame
+        };
+        let expires = brief(MessageTime {
+            logical: now.logical - 960_000_000,
+        });
+        (connection.try_send_outgoing(live(expires, 8))).unwrap();
+        let mut lost = Vec::new();
+        within("the frame never expired", || {
+            connection.drain_written(&mut lost, 8);
+            !lost.is_empty()
+        });
+        client.sock.read_exact(&mut vec![0; filled]).unwrap();
+        (connection.try_send_outgoing(live(pingresp(), 2))).unwrap();
+        let mut next = [0; 2];
+        client.read_exact(&mut next).unwrap();
+        within("the second one is not counted", || {
+            connection.core.output.gone() == OutputMark::new(2, 8 + 2)
+        });
+        connection.drain_written(&mut lost, 8);
+        assert!(
+            matches!(lost.as_slice(), [Written::Live(end)] if end.end == FrameEnd::Expired),
+            "{lost:?}"
+        );
     }
 
     /// The same frame, whose first write a signal interrupts, the message
@@ -2199,6 +2226,7 @@ pub(super) mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         let mut pingresp = [0u8; 2];
@@ -2226,6 +2254,7 @@ pub(super) mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         client.read_exact(&mut pingresp).unwrap();
@@ -2259,6 +2288,7 @@ pub(super) mod tests {
                 payload: None,
                 expiry: None,
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         let (reason, took, timed) = ended(&pool, &connection, started, before);
@@ -3427,6 +3457,7 @@ pub(super) mod tests {
                 started: false,
             })),
             report: WriteReport::Complete,
+            live: None,
         }
     }
 
@@ -3445,6 +3476,7 @@ pub(super) mod tests {
                 Written::NotStarted { correlation } => {
                     format!("NotStarted {}", correlation.unwrap().0.sequence.get())
                 }
+                Written::Live(end) => unreachable!("no live message here: {end:?}"),
             })
             .collect()
     }
@@ -3652,6 +3684,7 @@ pub(super) mod tests {
             payload: Some(SharedBytes::copy_from(&body, payload).unwrap()),
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         };
         (frame, whole)
     }
@@ -3748,6 +3781,7 @@ pub(super) mod tests {
                         started: false,
                     })),
                     report: WriteReport::Complete,
+                    live: None,
                 })
                 .unwrap();
             connection.script_writes(&[
@@ -4194,6 +4228,7 @@ pub(super) mod tests {
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+            live: None,
         }
     }
 
@@ -4827,6 +4862,7 @@ pub(super) mod tests {
                     started: false,
                 })),
                 report: WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         within("set-up: the frame never reached its barrier", || {
