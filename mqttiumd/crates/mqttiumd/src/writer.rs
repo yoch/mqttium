@@ -734,6 +734,11 @@ const GROUP: usize = if QUEUE < mqttiumd_store_sqlite::MAX_GROUP {
     mqttiumd_store_sqlite::MAX_GROUP
 };
 
+/// The longest that the pages of stored messages take between two commits,
+/// beyond the first one, however long the last commit took: a slow one, with its
+/// checkpoint, does not make the next wait as long again.
+const PAGES_MOST: Duration = Duration::from_millis(15);
+
 /// The commands that one commit of this store takes at most.
 pub(crate) fn commit_group(mode: StorageMode) -> usize {
     match mode {
@@ -2030,7 +2035,8 @@ impl WriterStart {
             stop_result: Ok(()),
             state: BusinessState::default(),
             members: Vec::with_capacity(group),
-            deferred_reads: Vec::new(),
+            deferred_reads: VecDeque::new(),
+            pages_time: Duration::ZERO,
             rx_buf: VecDeque::new(),
             shard_rr: 0,
             cancel_announced: false,
@@ -2183,7 +2189,12 @@ pub(crate) struct WriterLoop {
     stop_result: Result<(), Failure>,
     state: BusinessState,
     members: Vec<Member>,
-    deferred_reads: Vec<(usize, EffectId, Effect)>,
+    /// The pages asked for and not read yet, in order. The core has one page
+    /// at most on its way for each session (`permits::Pool::Page`).
+    deferred_reads: VecDeque<(usize, EffectId, Effect)>,
+    /// How long the pages may take between two commits: as long as the last
+    /// commit, `PAGES_MOST` at most.
+    pages_time: Duration,
     rx_buf: VecDeque<Request>,
     shard_rr: usize,
     /// The coordinator was signalled for the cancel flag (`announce_cancel`).
@@ -2278,6 +2289,7 @@ impl WriterLoop {
             state,
             members,
             deferred_reads,
+            pages_time,
             rx_buf,
             shard_rr,
             ending,
@@ -2669,7 +2681,6 @@ impl WriterLoop {
             // run immediately after the group commit so they see all
             // newly committed rows without shattering the batch.
             members.clear();
-            deferred_reads.clear();
             type NonGroupItem = (usize, Result<(EffectId, Effect), Request>);
             let mut other: Option<NonGroupItem> = None;
             let mut coord_closed = false;
@@ -2682,7 +2693,7 @@ impl WriterLoop {
                         coord_closed = true;
                     }
                 }
-                while members.len() < group && deferred_reads.len() < group {
+                while members.len() < group && deferred_reads.len() < QUEUE {
                     let Some(request) = rx_buf.pop_front() else {
                         let (taken, disconnected) =
                             lanes[0].rx.drain_into_deque(rx_buf, group - members.len());
@@ -2703,10 +2714,8 @@ impl WriterLoop {
                                     command,
                                 });
                             }
-                            (effect, work @ Effect::LoadWork { .. })
-                                if group > 1 && !members.is_empty() =>
-                            {
-                                deferred_reads.push((0, effect, work));
+                            (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
+                                deferred_reads.push_back((0, effect, work));
                             }
                             (effect, work) => {
                                 other = Some((0, Ok((effect, work))));
@@ -2733,15 +2742,15 @@ impl WriterLoop {
                 let shard_budget = group.saturating_sub(coord_reserve);
                 let drain_shards = |lanes: &mut [OwnerLane],
                                     members: &mut Vec<Member>,
-                                    deferred_reads: &mut Vec<(usize, EffectId, Effect)>,
+                                    deferred_reads: &mut VecDeque<(usize, EffectId, Effect)>,
                                     other: &mut Option<NonGroupItem>,
                                     limit: usize,
                                     start: usize| {
-                    while members.len() < limit && deferred_reads.len() < group && other.is_none() {
+                    while members.len() < limit && deferred_reads.len() < QUEUE && other.is_none() {
                         let mut made_progress = false;
                         for step in 0..shard_count {
                             if members.len() >= limit
-                                || deferred_reads.len() >= group
+                                || deferred_reads.len() >= QUEUE
                                 || other.is_some()
                             {
                                 break;
@@ -2762,7 +2771,7 @@ impl WriterLoop {
                                             });
                                         }
                                         (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                            deferred_reads.push((idx, effect, work));
+                                            deferred_reads.push_back((idx, effect, work));
                                         }
                                         (effect, work) => {
                                             *other = Some((idx, Ok((effect, work))));
@@ -2796,7 +2805,7 @@ impl WriterLoop {
                 );
                 while lanes[0].pending.is_empty()
                     && members.len() < group
-                    && deferred_reads.len() < group
+                    && deferred_reads.len() < QUEUE
                     && other.is_none()
                 {
                     match lanes[0].rx.try_recv() {
@@ -2809,7 +2818,7 @@ impl WriterLoop {
                                 });
                             }
                             (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                deferred_reads.push((0, effect, work));
+                                deferred_reads.push_back((0, effect, work));
                             }
                             (effect, work) => {
                                 other = Some((0, Ok((effect, work))));
@@ -2855,7 +2864,12 @@ impl WriterLoop {
                 #[cfg(feature = "bench-stats")]
                 let (bench_len, bench_start, bench_wal_before) =
                     (members.len(), Instant::now(), store.log_wal_len());
+                let commit_start = Instant::now();
                 group_responses_into(store, members, events, cancel, lanes);
+                let took = commit_start.elapsed();
+                #[cfg(test)]
+                let took = COMMIT_TAKES.with(std::cell::Cell::get).unwrap_or(took);
+                *pages_time = took.min(PAGES_MOST);
                 #[cfg(feature = "bench-stats")]
                 bench_stats.record_group(
                     bench_len,
@@ -2866,9 +2880,18 @@ impl WriterLoop {
                 members.clear();
                 worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
             }
-            for (owner_idx, effect, work) in deferred_reads.drain(..) {
-                let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-                lanes[owner_idx].pending.push_back(resp);
+            // One page at least, then others for as long as the last commit
+            // took: the commands that came meanwhile wait no longer. A request
+            // that no group takes comes after the pages asked for before it.
+            if !deferred_reads.is_empty() {
+                let pages_start = Instant::now();
+                while let Some((owner_idx, effect, work)) = deferred_reads.pop_front() {
+                    let resp = effect_response(store, effect, work, events, hooks, cancel, state);
+                    lanes[owner_idx].pending.push_back(resp);
+                    if other.is_none() && pages_start.elapsed() >= *pages_time {
+                        break;
+                    }
+                }
             }
             match other {
                 Some((owner_idx, Err(Request::Stop))) => {
@@ -3841,6 +3864,10 @@ thread_local! {
     /// point before the group's store call, given the group's members.
     pub(crate) static BEFORE_GROUP_COMMIT: std::cell::RefCell<Option<GroupCommitSeam>> =
         const { std::cell::RefCell::new(None) };
+    /// How long a commit of the writer of its thread takes, for the pages that
+    /// follow it, instead of the time it took.
+    pub(crate) static COMMIT_TAKES: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
     /// A defect a test plants in the writer of its thread.
     pub(crate) static WRITER_MUTANT: std::cell::Cell<Option<WriterMutant>> =
         const { std::cell::Cell::new(None) };

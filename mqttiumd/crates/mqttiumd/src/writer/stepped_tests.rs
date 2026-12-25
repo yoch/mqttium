@@ -253,6 +253,39 @@ fn an_owner_that_drops_its_senders_signals_the_writer_which_exits() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The command of `owner` that opens a session of its own, its `seq`th effect.
+fn session_open(boot: &Boot, owner: u64, seq: u64) -> (OperationId, Request) {
+    let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
+    let owner_id = LogicalOwnerId::new(owner);
+    let operation = OperationId::new(incarnation, epoch, owner_id, OperationSeq::new(seq));
+    let client = format!("group-{owner}-{seq}");
+    let command = Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation,
+            action: SessionAction::OpenWillAt {
+                owner: None,
+                client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
+                expected: None,
+                clean_start: true,
+                expiry: SessionExpiry::OnDisconnect,
+                now: 0,
+                will: None,
+            },
+        }))
+        .unwrap(),
+        payload: None,
+    };
+    let request = Request::Effect(OwnedEffect::new(
+        EffectId {
+            epoch,
+            owner: owner_id,
+            sequence: EffectSeq::new(seq),
+        },
+        Effect::Persist { command },
+    ));
+    (operation, request)
+}
+
 /// Runs passes, consuming the signal of each wait as `Wake::wait` does,
 /// until one asks for a wait; returns it.
 fn until_wait(writer_loop: &mut WriterLoop) -> WriterTurn {
@@ -265,6 +298,74 @@ fn until_wait(writer_loop: &mut WriterLoop) -> WriterTurn {
             }
             WriterTurn::Exit(result) => panic!("the writer exited: {result:?}"),
         }
+    }
+}
+
+/// What the writer answered since the last look: `p` a page, `c` a command,
+/// `s` its stop.
+fn answers(writer: &Writer) -> String {
+    let answers = std::iter::from_fn(|| writer.receiver.try_recv().ok());
+    answers
+        .map(|answer| match answer {
+            Response::Work { .. } => 'p',
+            Response::Store { .. } => 'c',
+            Response::Stopped => 's',
+            _ => panic!("an answer that nothing asked for"),
+        })
+        .collect()
+}
+
+/// Many clients come back at once, each with a page of its messages to read. A
+/// command that comes after all these pages is in the next commit, and after
+/// that commit the pages take the time that it took, one page at least.
+#[test]
+fn a_command_waits_for_one_page_however_many_were_asked_for_before_it() {
+    const PAGES: u64 = 2 * GROUP as u64;
+    for shards in [0, 1] {
+        let dir = directory("pages");
+        let (writer, mut writer_loop, boot) = booted(&dir, shards);
+        COMMIT_TAKES.set(Some(Duration::ZERO));
+        let send = |request| assert!(writer.sender.try_send(request).is_ok());
+        let page = |seq| {
+            Request::Effect(OwnedEffect::new(
+                EffectId {
+                    epoch: boot.grant.epoch(),
+                    owner: LogicalOwnerId::new(0),
+                    sequence: EffectSeq::new(seq),
+                },
+                Effect::LoadWork {
+                    session: SessionId::new(1),
+                    after: None,
+                    limit: 8,
+                    bytes: 1024,
+                },
+            ))
+        };
+        (1_001..=1_000 + PAGES).for_each(|seq| send(page(seq)));
+        // A pass publishes what the one before it answered.
+        for seq in 1..=3 {
+            send(session_open(&boot, 0, seq).1);
+            assert!(matches!(writer_loop.turn(), WriterTurn::Again));
+        }
+        assert_eq!(answers(&writer), "cpcp", "{shards} shards");
+
+        // However slow a commit is, the pages after it do not take as long.
+        COMMIT_TAKES.set(Some(Duration::from_secs(3600)));
+        send(session_open(&boot, 0, 4).1);
+        assert!(matches!(writer_loop.turn(), WriterTurn::Again));
+        assert_eq!(writer_loop.pages_time, PAGES_MOST);
+
+        // What no group takes comes after every page asked for before it.
+        COMMIT_TAKES.set(Some(Duration::ZERO));
+        (2_001..=2_000 + PAGES).for_each(|seq| send(page(seq)));
+        send(session_open(&boot, 0, 5).1);
+        send(Request::Stop);
+        while !matches!(writer_loop.turn(), WriterTurn::Exit(Ok(()))) {}
+        let last = answers(&writer);
+        assert!(last.ends_with("ps"), "{last}");
+        assert_eq!(last.matches('p').count() as u64, 2 * PAGES - 2, "{last}");
+        COMMIT_TAKES.set(None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -689,37 +790,10 @@ impl GroupRun {
 
     /// Submits `count` session opens on `owner`'s request lane.
     fn submit(&mut self, owner: usize, count: usize) -> Vec<OperationId> {
-        let (incarnation, epoch) = (self.boot.grant.incarnation(), self.boot.grant.epoch());
         let mut operations = Vec::with_capacity(count);
         for _ in 0..count {
             let seq = self.submitted[owner].len() as u64 + 1;
-            let owner_id = LogicalOwnerId::new(owner as u64);
-            let operation = OperationId::new(incarnation, epoch, owner_id, OperationSeq::new(seq));
-            let client = format!("group-{owner}-{seq}");
-            let command = Command {
-                recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
-                    operation,
-                    action: SessionAction::OpenWillAt {
-                        owner: None,
-                        client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
-                        expected: None,
-                        clean_start: true,
-                        expiry: SessionExpiry::OnDisconnect,
-                        now: 0,
-                        will: None,
-                    },
-                }))
-                .unwrap(),
-                payload: None,
-            };
-            let request = Request::Effect(OwnedEffect::new(
-                EffectId {
-                    epoch,
-                    owner: owner_id,
-                    sequence: EffectSeq::new(seq),
-                },
-                Effect::Persist { command },
-            ));
+            let (operation, request) = session_open(&self.boot, owner as u64, seq);
             let sent = if owner == 0 {
                 self.writer.sender.try_send(request)
             } else {
