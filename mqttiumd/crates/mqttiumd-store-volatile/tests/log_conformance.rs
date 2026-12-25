@@ -309,6 +309,7 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let finish = Command {
         recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
@@ -324,6 +325,7 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let batch = [&a1, &a2, &a_dup, &a_bad, &claim, &finish];
 
@@ -763,6 +765,7 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
             }))
             .unwrap(),
             payload: base.payload,
+            digest: None,
         }
     };
 
@@ -783,6 +786,7 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
 
     let log_replies = log_world
@@ -841,6 +845,7 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let r_log = reopened.apply(&fin2);
     let r_sql = sql_world.store.apply(&fin2);
@@ -902,6 +907,7 @@ fn a_message_that_lost_its_content_is_replayed_beside_the_next() {
     .map(|recipe| Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: None,
+        digest: None,
     });
     let [claim, finish] = &ends;
     let first = log.admission(1, 7, b"first", &[target]);
@@ -1008,6 +1014,7 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
                 ))
                 .unwrap(),
                 payload: base.payload,
+                digest: None,
             }
         };
 
@@ -1044,6 +1051,7 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
 
     let log_replies = log_world
@@ -1101,6 +1109,7 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let fin_d = Command {
         recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
@@ -1116,6 +1125,7 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     for cmd in [&claim_c, &fin_d] {
         let r_log = reopened.apply(cmd);
@@ -2218,6 +2228,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
             }))
             .unwrap(),
             payload: None,
+            digest: None,
         };
         assert_eq!(log_world.store.apply(&open), sql_world.store.apply(&open));
     }
@@ -2258,6 +2269,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
         }))
         .unwrap(),
         payload: base.payload,
+        digest: None,
     };
     assert_eq!(log_world.store.apply(&multi), sql_world.store.apply(&multi));
 
@@ -2277,6 +2289,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     // Delivery Shard 2 (LogicalOwnerId(2)) finishes delivery index 1 (c, claimed by Owner 0 op 1)
     // and claims unclaimed delivery index 2 (d) under Owner 2 op 2.
@@ -2294,6 +2307,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let claim_d = Command {
         recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
@@ -2308,6 +2322,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     for cmd in [&fin_b, &fin_c, &claim_d] {
         let r_log = log_world.store.apply(cmd);

@@ -199,6 +199,7 @@ impl Fixture {
         Command {
             recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
             payload: Some(SharedBytes::copy_from(&payload, MAX_PAYLOAD).expect("fits")),
+            digest: None,
         }
     }
 
@@ -213,6 +214,7 @@ impl Fixture {
         Command {
             recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
             payload: None,
+            digest: None,
         }
     }
 

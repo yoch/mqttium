@@ -270,6 +270,7 @@ fn persist(recipe: Recipe, payload: Option<SharedBytes>) -> Request {
     let command = Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload,
+        digest: None,
     };
     Request::Effect(OwnedEffect::new(
         EffectId {
@@ -630,6 +631,7 @@ fn a_dirty_volatile_snapshot_is_taken_at_its_deadline_and_a_clean_store_sleeps()
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(
         writer
@@ -1292,6 +1294,7 @@ fn traced_open(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let effect = EffectId {
         epoch,
@@ -1578,6 +1581,7 @@ fn lifecycle(boot: &Boot, seq: u64, action: SessionAction) -> ControlRequest {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     ControlRequest::Lifecycle(
         OwnedEffect::new(
@@ -1717,6 +1721,7 @@ fn a_wide_will_waits_for_the_answers_before_it() {
         }))
         .unwrap(),
         payload: Some(one_byte()),
+        digest: None,
     };
     let will = ControlRequest::Lifecycle(
         OwnedEffect::new(

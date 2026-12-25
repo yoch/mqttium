@@ -2002,7 +2002,8 @@ impl VolatileStore {
             if self.inbound.contains_key(&slot) {
                 return Err(failed);
             }
-            Some((slot, exchange))
+            let digest = admit.digest_of(bytes.as_slice());
+            Some((slot, exchange, digest))
         } else {
             None
         };
@@ -2176,13 +2177,14 @@ impl VolatileStore {
             self.outbound_by_target_pi
                 .insert((target.session, claim.packet_id));
         }
-        if let Some((slot, exchange)) = inbound_slot {
+        if let Some((slot, exchange, digest)) = inbound_slot {
             self.inbound.insert(
                 slot,
                 InboundRecord {
                     exchange,
                     publication: admit.publication,
                     phase: InboundPhase::AwaitPubrel,
+                    digest,
                 },
             );
             *self.inbound_by_pub.get_or_insert_default(admit.publication) += 1;
@@ -2261,7 +2263,7 @@ impl VolatileStore {
         if let Ruling::Fenced = ruling {
             return self.apply_fenced(command.recipe.operation());
         }
-        self.apply_owned_inner(command.recipe.clone(), command.payload.clone(), ruling)
+        self.apply_owned_inner(command.clone(), ruling)
     }
 
     fn exec_route_updates(
@@ -3222,15 +3224,15 @@ impl VolatileStore {
     /// `DirectWriter` execution: moves `command.recipe` and `command.payload`
     /// straight into the store without cloning or dropping `Arc` refcounts.
     pub fn apply_owned(&mut self, command: Command) -> Applied {
-        self.apply_owned_inner(command.recipe, command.payload, Ruling::AsIs)
+        self.apply_owned_inner(command, Ruling::AsIs)
     }
 
-    fn apply_owned_inner(
-        &mut self,
-        frozen: FrozenRecipe,
-        mut payload: Option<SharedBytes>,
-        ruling: Ruling,
-    ) -> Applied {
+    fn apply_owned_inner(&mut self, command: Command, ruling: Ruling) -> Applied {
+        let Command {
+            recipe: frozen,
+            mut payload,
+            digest,
+        } = command;
         let settled = Applied::settled;
         let operation = frozen.operation();
         // Single-pass recognition without touching canonical bytes on the live path.
@@ -3323,7 +3325,9 @@ impl VolatileStore {
                 | Recipe::WillPublication(_)
                 | Recipe::WideWill(_)
                 | Recipe::WithClaims(_) => match (Admission::of(recipe), WillMessage::of(recipe)) {
-                    (Some(admit), _) => self.exec_publication(admit, &mut payload, None),
+                    (Some(admit), _) => {
+                        self.exec_publication(Admission { digest, ..admit }, &mut payload, None)
+                    }
                     (None, Some(will)) => self.exec_will_publish(&will, &mut payload),
                     (None, None) => Err(CommitErr::Refused(RejectReason::PreconditionFailed)),
                 },
@@ -3951,11 +3955,7 @@ impl DurableStore for VolatileStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
-        self.apply_owned_inner(
-            command.recipe.clone(),
-            command.payload.clone(),
-            Ruling::AsIs,
-        )
+        self.apply_owned_inner(command.clone(), Ruling::AsIs)
     }
 
     fn established(&self, operation: OperationId) -> Result<Option<StoreOutcome>, ReadError> {

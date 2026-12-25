@@ -277,6 +277,7 @@ fn frozen(recipe: Recipe) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: None,
+        digest: None,
     }
 }
 

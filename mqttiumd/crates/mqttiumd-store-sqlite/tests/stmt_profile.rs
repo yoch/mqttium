@@ -43,6 +43,7 @@ fn command(recipe: Recipe, payload: Option<SharedBytes>) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("valid recipe"),
         payload,
+        digest: None,
     }
 }
 

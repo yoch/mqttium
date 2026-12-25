@@ -650,6 +650,7 @@ pub fn recovered_fact(fact: &RecoveredFact) -> Value {
             packet_id,
             publication,
             phase,
+            digest: _,
         } => json!({
             "kind": "InboundExchange",
             "exchange": exchange_id(*exchange),

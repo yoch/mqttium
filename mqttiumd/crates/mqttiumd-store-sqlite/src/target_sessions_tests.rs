@@ -144,6 +144,7 @@ impl Bench {
         Command {
             recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
             payload: command.payload,
+            digest: None,
         }
     }
 

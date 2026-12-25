@@ -4402,12 +4402,21 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                     }
                     _ => return Err(OpenError::Corrupt),
                 };
-                replay_command(store, &Command { recipe, payload }, Framed::AsIs)?;
+                replay_command(
+                    store,
+                    &Command {
+                        recipe,
+                        payload,
+                        digest: None,
+                    },
+                    Framed::AsIs,
+                )?;
             }
             TAG_REPLAY_IN_PAGES => {
                 let cmd = Command {
                     recipe: take_recipe(&mut cur)?,
                     payload: None,
+                    digest: None,
                 };
                 replay_command(store, &cmd, Framed::InPages)?;
             }
@@ -4415,6 +4424,7 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                 let cmd = Command {
                     recipe: take_recipe(&mut cur)?,
                     payload: None,
+                    digest: None,
                 };
                 let count = cur.take_u32()? as usize;
                 if count > MAX_REPLAYS {
@@ -4867,6 +4877,7 @@ mod tests {
         Command {
             recipe: FrozenRecipe::freeze(recipe).unwrap(),
             payload: None,
+            digest: None,
         }
     }
 

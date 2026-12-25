@@ -357,6 +357,7 @@ mod tests {
             let command = Command {
                 recipe: FrozenRecipe::freeze(recipe).unwrap(),
                 payload: None,
+                digest: None,
             };
             let reply = self
                 .direct

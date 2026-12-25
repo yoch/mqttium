@@ -223,6 +223,7 @@ fn sessions_resumed(sessions: &[(u64, &[u8], crate::contract::session::SessionEx
                 PublicationSeq::new(*session),
             ),
             phase: InboundPhase::AwaitPubrel,
+            digest: crate::contract::message_digest::MessageDigest::from_be_bytes([0; 8]),
         });
     }
     let page = Input::Recovery {

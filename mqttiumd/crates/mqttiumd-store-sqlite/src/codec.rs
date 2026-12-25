@@ -8,6 +8,7 @@ use mqttiumd_contract::capacity::Resource;
 use mqttiumd_contract::command::{DeliveryCause, OpeningAttempt};
 use mqttiumd_contract::effects::InboundPhase;
 use mqttiumd_contract::ids::{ExchangeGeneration, ExchangeId, SessionId};
+use mqttiumd_contract::message_digest::MessageDigest;
 use mqttiumd_contract::outcome::RejectReason;
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_store_api::{ObligationPhase, SessionState};
@@ -46,6 +47,11 @@ pub fn blob_exchange(bytes: &[u8]) -> Result<ExchangeId, Corrupt> {
         session: SessionId::from_be_slice(&bytes[..8]).map_err(|_| Corrupt)?,
         generation: ExchangeGeneration::from_be_slice(&bytes[8..]).map_err(|_| Corrupt)?,
     })
+}
+
+pub fn blob_digest(bytes: &[u8]) -> Result<MessageDigest, Corrupt> {
+    let bytes = bytes.try_into().map_err(|_| Corrupt)?;
+    Ok(MessageDigest::from_be_bytes(bytes))
 }
 
 pub fn attempt_blob(attempt: OpeningAttempt) -> [u8; 24] {

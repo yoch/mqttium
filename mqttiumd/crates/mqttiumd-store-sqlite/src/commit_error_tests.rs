@@ -605,6 +605,7 @@ fn opening(
         }))
         .expect("a valid lifecycle recipe"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -783,6 +784,7 @@ fn expiring_retained(world: &World<SqliteStore>, sequence: u64, packet: u16) -> 
         }))
         .expect("well formed"),
         payload: plain.payload,
+        digest: None,
     }
 }
 

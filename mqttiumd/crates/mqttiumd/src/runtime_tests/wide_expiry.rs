@@ -73,6 +73,7 @@ fn admit(
     let command = Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: Some(payload),
+        digest: None,
     };
     let admitted = direct.apply_persist_inline(command, operation, &mut Vec::new());
     assert!(

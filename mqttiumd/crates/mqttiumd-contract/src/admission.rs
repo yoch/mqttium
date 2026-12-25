@@ -11,6 +11,7 @@ use crate::ids::{
     DeliveryId, ExchangeId, InboundPacketId, OperationId, PublicationId, RequestId, Revision,
     SessionId,
 };
+use crate::message_digest::MessageDigest;
 use crate::message_expiry::MessageExpiry;
 use crate::outcome::{CommitFacts, RejectReason};
 use crate::packet::{Qos, SharedBytes};
@@ -43,6 +44,8 @@ pub struct Admission<'a> {
     pub targets: Targets<'a>,
     pub claims: &'a [InlineClaim],
     pub kept: Kept,
+    /// `Command::digest`.
+    pub digest: Option<MessageDigest>,
 }
 
 /// The targets of an admission.
@@ -154,6 +157,15 @@ impl<'a> Admission<'a> {
         })
     }
 
+    /// What the message says, `payload` being its bytes.
+    #[must_use]
+    pub fn digest_of(&self, payload: &[u8]) -> MessageDigest {
+        self.digest.unwrap_or_else(|| {
+            let properties = self.properties.map(Arc::as_ref);
+            MessageDigest::new(self.topic.as_slice(), payload, self.retain, properties)
+        })
+    }
+
     /// The same message, of which `kept` is kept: no copy unless it is whole.
     pub fn keeping(self, kept: Kept) -> Self {
         if kept == Kept::Whole {
@@ -193,6 +205,7 @@ impl<'a> Admission<'a> {
             targets: Targets::Listed(value.targets.as_slice(), retained),
             claims: &[],
             kept: Kept::Whole,
+            digest: None,
         }
     }
 
@@ -217,6 +230,7 @@ impl<'a> Admission<'a> {
             targets: Targets::Listed(value.targets.as_slice(), Some(&value.retain_targets)),
             claims: &[],
             kept: Kept::Whole,
+            digest: None,
         }
     }
 
@@ -241,6 +255,7 @@ impl<'a> Admission<'a> {
             targets: Targets::Packed(&value.message.targets),
             claims: &[],
             kept: Kept::Whole,
+            digest: None,
         }
     }
 
@@ -265,6 +280,7 @@ impl<'a> Admission<'a> {
             targets: Targets::Packed(&value.message.targets),
             claims: &[],
             kept: Kept::Whole,
+            digest: None,
         }
     }
 }
@@ -371,6 +387,7 @@ impl<'a> WillMessage<'a> {
             targets,
             claims: self.claims,
             kept: Kept::Whole,
+            digest: None,
         })
     }
 }

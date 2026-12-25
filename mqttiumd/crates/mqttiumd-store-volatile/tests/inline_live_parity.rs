@@ -89,6 +89,7 @@ fn frozen(recipe: Recipe, payload: Option<SharedBytes>) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
         payload,
+        digest: None,
     }
 }
 
@@ -846,6 +847,7 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
         let changed_byte = Command {
             recipe: original.recipe.clone(),
             payload: Some(SharedBytes::copy_from(&bytes, 1024).unwrap()),
+            digest: None,
         };
         // Changed bytes are a mismatch while the payload is held; once the
         // PUBACK freed it no store can compare them and all three return the

@@ -76,6 +76,7 @@ fn recovery_reserves_unloaded_claim_and_failed_finish_cannot_free_its_pi() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let finish = |epoch, sequence, published_as, claim| Command {
         recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
@@ -88,6 +89,7 @@ fn recovery_reserves_unloaded_claim_and_failed_finish_cannot_free_its_pi() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let empty = ReceiptClosure::empty(ReceiptOrigin::of(operation_id(old_epoch, 1)));
     assert_eq!(

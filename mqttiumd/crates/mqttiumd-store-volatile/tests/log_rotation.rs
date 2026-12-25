@@ -2327,7 +2327,11 @@ struct Traffic {
 impl Traffic {
     fn commit(&mut self, recipe: Recipe, payload: Option<SharedBytes>) {
         let recipe = FrozenRecipe::freeze(recipe).expect("well formed");
-        let applied = self.world.store.apply(&Command { recipe, payload });
+        let applied = self.world.store.apply(&Command {
+            recipe,
+            payload,
+            digest: None,
+        });
         assert!(applied.committed_now(), "{applied:?}");
     }
 

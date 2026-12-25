@@ -158,6 +158,7 @@ fn session_cache_tracks_lifecycle_close_in_same_group_and_admin_delete() {
         }))
         .expect("valid"),
         payload: None,
+        digest: None,
     };
     world.route_revision = world.route_revision.checked_next().expect("next");
     let pub_to_closed = world.admission(3, 3, b"b", &[world.b]);
@@ -209,6 +210,7 @@ fn session_cache_tracks_lifecycle_close_in_same_group_and_admin_delete() {
         }))
         .expect("valid"),
         payload: None,
+        digest: None,
     };
     let c7 = world.admission(7, 7, b"e", &[]);
     let replies = world

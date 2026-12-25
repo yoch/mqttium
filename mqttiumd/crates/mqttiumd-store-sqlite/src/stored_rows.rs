@@ -28,7 +28,7 @@ use mqttiumd_store_api::{
 
 use crate::contents::Contents;
 use crate::{
-    Fault, Meta, OpenError, StateMeta, StateRows, Written, blob_exchange, blob_u64,
+    Fault, Meta, OpenError, StateMeta, StateRows, Written, blob_digest, blob_exchange, blob_u64,
     check_row_counts, code_cause, code_inbound_phase, code_obligation_phase, code_qos,
     code_session_state, decision_of, message_expiry, pubsub, read_meta, reader, receipts, retained,
     sessions, will,
@@ -381,7 +381,7 @@ impl StateRows for StoredRows<'_> {
         &self,
         mut write: impl FnMut(SessionId, InboundPacketId, &InboundRecord) -> Written,
     ) -> Written {
-        let sql = "SELECT session, packet_id, exchange, publication, phase FROM inbound \
+        let sql = "SELECT session, packet_id, exchange, publication, phase, digest FROM inbound \
                    ORDER BY session, packet_id";
         self.each(sql, |row| {
             let (session, packet, record) = inbound(row)?;
@@ -581,6 +581,7 @@ fn inbound(row: &Row<'_>) -> Result<(SessionId, InboundPacketId, InboundRecord),
         exchange: blob_exchange(reader::borrow_blob(row, 2, 16)?)?,
         publication: publication_id(row, 3)?,
         phase: code_inbound_phase(row.get(4)?)?,
+        digest: blob_digest(reader::borrow_blob(row, 5, 8)?)?,
     };
     Ok((session_id(row, 0)?, packet, record))
 }

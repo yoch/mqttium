@@ -108,6 +108,7 @@ fn update(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     }
 }
 #[test]

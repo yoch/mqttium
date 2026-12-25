@@ -1,5 +1,5 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 9cd03b278..2d98ceb28 100644
+index 3daff6191..04cab9491 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
 @@ -965,6 +965,8 @@ struct Slot {
@@ -11,7 +11,7 @@ index 9cd03b278..2d98ceb28 100644
  }
  
  impl Slot {
-@@ -5595,7 +5597,19 @@ impl Owner {
+@@ -5671,7 +5673,19 @@ impl Owner {
                          }
                      }
                  } else {
@@ -32,24 +32,23 @@ index 9cd03b278..2d98ceb28 100644
                      Change::End {
                          slot: index,
                          finished,
-@@ -6387,6 +6401,7 @@ impl Owner {
-                             topic,
-                             payload,
-                             properties,
-+                            expiry,
-                             ..
-                         },
+@@ -6471,13 +6485,13 @@ impl Owner {
+                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
+                 let op = in_flight.operation;
+                 let Some(Input::Packet {
+-                    packet: InboundPacket::Publish { topic, .. },
++                    packet: InboundPacket::Publish { topic, expiry, .. },
                      ..
-@@ -6396,7 +6411,7 @@ impl Owner {
+                 }) = input
+                 else {
+                     return Err(STALE);
                  };
-                 let digest = (qos == Qos::ExactlyOnce)
-                     .then(|| self.digest(topic, payload, retain, properties.as_deref()));
 -                let topic = topic.clone();
 +                let (topic, expiry) = (topic.clone(), *expiry);
                  // Committed, it ends the older ones of its topic.
                  if retain {
                      self.pubsub.retained.admitted_behind(&in_flight, &topic);
-@@ -6420,6 +6435,7 @@ impl Owner {
+@@ -6501,6 +6515,7 @@ impl Owner {
                      retired: false,
                      digest,
                      replaced: false,
@@ -57,9 +56,9 @@ index 9cd03b278..2d98ceb28 100644
                  })?;
                  let Unclaimed { read, kept } =
                      unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
-@@ -6951,6 +6967,7 @@ impl Owner {
+@@ -7036,6 +7051,7 @@ impl Owner {
                      retired: false,
-                     digest: None,
+                     digest: Some(*digest),
                      replaced: false,
 +                    expiry: None,
                  })?;

@@ -183,6 +183,7 @@ pub(super) fn recovered_with(slots: usize, recovered: u16) -> Owner {
             PublicationSeq::new(u64::from(raw)),
         ),
         phase: InboundPhase::AwaitPubrel,
+        digest: crate::contract::message_digest::MessageDigest::from_be_bytes([0; 8]),
     }));
     let page = Input::Recovery {
         facts: BoundedVec::from_slice(&facts, facts.len()).expect("fits"),

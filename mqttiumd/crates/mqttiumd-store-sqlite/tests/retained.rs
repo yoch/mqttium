@@ -148,6 +148,7 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
         }))
         .unwrap(),
         payload: old.payload,
+        digest: None,
     };
     assert!(w.store.apply(&command).committed_now());
     let sub = Command {
@@ -171,6 +172,7 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(w.store.apply(&sub).committed_now());
     (path, w.store, w.b)

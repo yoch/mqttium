@@ -338,6 +338,7 @@ fn command(recipe: Recipe) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
         payload: None,
+        digest: None,
     }
 }
 

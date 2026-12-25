@@ -89,6 +89,7 @@ fn command(recipe: Recipe) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -409,6 +410,7 @@ fn retained<S>(world: &World<S>, sequence: u64, payload: &[u8]) -> Command {
         }))
         .expect("well formed"),
         payload: plain.payload,
+        digest: None,
     }
 }
 
@@ -1607,6 +1609,7 @@ fn trigger_uniqueness_fault_stays_undecided_and_commits_once_removed() {
         }))
         .expect("valid"),
         payload: None,
+        digest: None,
     };
     on_file(
         &twin.sequential_path,

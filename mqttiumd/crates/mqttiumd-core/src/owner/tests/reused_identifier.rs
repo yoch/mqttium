@@ -139,13 +139,27 @@ fn the_end_of_the_first_exchange_at_qos_1_leaves_the_identifier_to_the_second() 
     assert!(world.owner.slots.is_empty());
 }
 
-/// At QoS 2 the content tells, whatever DUP says.
+/// At QoS 2 the content tells, whatever DUP says. How long the message is of use
+/// is no part of it: a client may send what is left of its interval.
 #[test]
 fn the_same_content_at_qos_2_is_a_copy_whatever_dup_says() {
-    for dup in [false, true] {
+    for (dup, interval) in [(false, None), (true, None), (true, Some(3))] {
         let mut world = World::await_pubrel();
         comes_back(&mut world);
-        world.applied(sends(Qos::ExactlyOnce, b"payload", dup));
+        let mut copy = sends(Qos::ExactlyOnce, b"payload", dup);
+        if let Input::Packet {
+            packet: InboundPacket::Publish { expiry, .. },
+            ..
+        } = &mut copy
+        {
+            *expiry = interval.map(|interval| MessageExpiry {
+                observed: MessageTime {
+                    logical: LogicalTime::new(1),
+                },
+                interval,
+            });
+        }
+        world.applied(copy);
         assert_eq!(frames(&mut world), [("EmitPubrec", BACK)], "DUP {dup}");
         assert_eq!(world.flights.len(), 1, "stored once");
     }
@@ -230,11 +244,10 @@ fn a_release_that_another_message_asked_for_goes_to_its_end() {
     }
 }
 
-/// Nobody remembers the content of an exchange read from the store: at QoS 2 any
-/// message is a copy, since a message must not be delivered twice. At QoS 1 it is
-/// another one.
+/// What the message of an exchange says comes back from the store: after a stop
+/// too, the same message at QoS 2 is a copy, and another one is stored.
 #[test]
-fn at_qos_2_any_message_is_a_copy_of_a_recovered_exchange() {
+fn a_message_under_the_identifier_of_a_recovered_exchange_is_stored_too() {
     let recovered = || {
         let mut facts = fixture(EPOCH);
         facts.push(exchange_fact(PRODUCER, 7, 1));
@@ -244,16 +257,21 @@ fn at_qos_2_any_message_is_a_copy_of_a_recovered_exchange() {
         world
     };
     let mut world = recovered();
-    world.applied(sends(Qos::ExactlyOnce, b"any", false));
+    world.applied(sends(Qos::ExactlyOnce, b"payload", false));
     assert_eq!(frames(&mut world), [("EmitPubrec", BACK)]);
     assert_eq!(world.phase(7), AWAIT);
 
-    let mut world = recovered();
-    let second = || sends(Qos::AtLeastOnce, b"any", true);
-    let end = waits(&mut world, &second).expect("an end to ask for");
-    let release = world.submit(end);
-    assert!(world.sent(committed(&release)).is_empty());
-    is_stored(&mut world, second());
+    for (qos, payload) in [
+        (Qos::ExactlyOnce, &b"other"[..]),
+        (Qos::AtLeastOnce, b"payload"),
+    ] {
+        let mut world = recovered();
+        let second = || sends(qos, payload, true);
+        let end = waits(&mut world, &second).expect("an end to ask for");
+        let release = world.submit(end);
+        assert!(world.sent(committed(&release)).is_empty());
+        is_stored(&mut world, second());
+    }
 }
 
 /// A message that its client may not send is refused at once, and the exchange

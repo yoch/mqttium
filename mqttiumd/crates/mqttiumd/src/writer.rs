@@ -5822,6 +5822,7 @@ fn replay_controls(
             recipe: FrozenRecipe::freeze(recipe)
                 .map_err(|_| Failure::plain("receipt_replay_recipe"))?,
             payload: captured.payload.clone(),
+            digest: None,
         };
         let applied = store.apply(&probe);
         let after = store
@@ -7314,6 +7315,7 @@ mod tests {
                 }))
                 .unwrap(),
                 payload: None,
+                digest: None,
             });
             assert!(opened.committed_now(), "{mode}");
             if let StoreBackend::Volatile { handle, .. } = &mut store {
@@ -7449,6 +7451,7 @@ mod tests {
                         }))
                         .unwrap(),
                         payload: None,
+                        digest: None,
                     },
                 },
             )
@@ -7719,6 +7722,7 @@ mod tests {
             ))
             .unwrap(),
             payload: Some(intent.spec.payload.clone()),
+            digest: None,
         };
         let admission = control_response(
             &mut store,
@@ -7842,6 +7846,7 @@ mod tests {
             }))
             .unwrap(),
             payload: None,
+            digest: None,
         };
         let medium = |store: &mut StoreBackend, durability| match store {
             StoreBackend::Durable(sqlite) => sqlite.set_durability(durability),
@@ -8027,6 +8032,7 @@ mod tests {
                 }))
                 .unwrap(),
                 payload: None,
+                digest: None,
             };
             self.request(n, Effect::Persist { command })
         }
@@ -8247,6 +8253,7 @@ mod tests {
                     }))
                     .unwrap(),
                     payload: None,
+                    digest: None,
                 })
                 .reply()
         };
@@ -8421,6 +8428,7 @@ mod tests {
             ))
             .unwrap(),
             payload: None,
+            digest: None,
         };
         writer
             .control_sender
@@ -8480,6 +8488,7 @@ mod tests {
                                 recipe: mqttiumd_contract::command::FrozenRecipe::freeze(recipe)
                                     .unwrap(),
                                 payload: None,
+                                digest: None,
                             },
                         },
                     ),
@@ -8961,6 +8970,7 @@ mod tests {
                         recipe: FrozenRecipe::freeze(Recipe::MultiClaimedPublication(admit))
                             .unwrap(),
                         payload: Some(SharedBytes::copy_from(b"hello", 64).unwrap()),
+                        digest: None,
                     },
                 },
             );
@@ -9004,6 +9014,7 @@ mod tests {
                         }))
                         .unwrap(),
                         payload: None,
+                        digest: None,
                     },
                 },
             );
@@ -9029,6 +9040,7 @@ mod tests {
                         }))
                         .unwrap(),
                         payload: None,
+                        digest: None,
                     },
                 },
             );

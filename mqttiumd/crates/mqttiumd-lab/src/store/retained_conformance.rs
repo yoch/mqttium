@@ -43,6 +43,7 @@ pub(super) fn frozen(recipe: Recipe, payload: Option<&[u8]>) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: payload.map(bytes),
+        digest: None,
     }
 }
 pub(super) fn admitted<S: DurableStore>(
@@ -620,6 +621,7 @@ fn with_ids(
     Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: command.payload.clone(),
+        digest: None,
     }
 }
 
@@ -1509,6 +1511,7 @@ pub mod expiry {
             }))
             .unwrap(),
             payload: command.payload,
+            digest: None,
         }
     }
     /// The admission of a retained value on `topic`, with no target, that

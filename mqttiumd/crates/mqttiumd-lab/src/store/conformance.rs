@@ -26,6 +26,7 @@ use mqttiumd_contract::ids::{
     LogicalOwnerId, OperationId, OperationSeq, PayloadId, PayloadSeq, PublicationId,
     PublicationSeq, RequestId, RequestSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
+use mqttiumd_contract::message_digest::MessageDigest;
 use mqttiumd_contract::message_expiry::MessageExpiry;
 use mqttiumd_contract::outcome::{
     CommitFacts, EpochOpened, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreReply,
@@ -276,6 +277,7 @@ impl<S> World<S> {
         Command {
             recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
             payload: None,
+            digest: None,
         }
     }
 }
@@ -351,6 +353,7 @@ pub fn admission_in(
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
         payload: Some(SharedBytes::copy_from(payload, payload.len()).expect("fits")),
+        digest: None,
     }
 }
 
@@ -370,6 +373,7 @@ pub fn altered(command: &Command, change: impl FnOnce(&mut AdmitPublication)) ->
     Command {
         recipe: FrozenRecipe::freeze(Recipe::AdmitPublication(admit)).expect("well formed"),
         payload: command.payload.clone(),
+        digest: None,
     }
 }
 
@@ -959,6 +963,7 @@ pub fn another_recipe_under_the_same_operation_is_a_violation<S: DurableStore>(
     let other_bytes = Command {
         recipe: command.recipe.clone(),
         payload: Some(SharedBytes::copy_from(b"PAYLOAD", 1024).expect("fits")),
+        digest: None,
     };
     assert_eq!(world.store.apply(&other_bytes).reply(), violation);
     assert_eq!(
@@ -1522,6 +1527,7 @@ pub fn recovery_reads_bounded_pages_of_durable_facts<S: DurableStore>(
         packet_id: InboundPacketId::new(7).expect("non-zero"),
         publication: publication_id(old_epoch, 1),
         phase: InboundPhase::AwaitPubrel,
+        digest: MessageDigest::new(TOPIC, b"payload", false, None),
     }));
     let operations: Vec<_> = facts
         .iter()
@@ -2546,6 +2552,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
     let freeze = |recipe| Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: None,
+        digest: None,
     };
     let update = |seq, revision, granted| {
         freeze(Recipe::UpdateSubscriptions(UpdateSubscriptions {
@@ -2781,6 +2788,7 @@ pub fn qos0_consumption_preserves_unknown_and_atomic_capacity<S: DurableStore>(
             }))
             .unwrap(),
             payload: None,
+            digest: None,
         };
         let before = world.store.snapshot().unwrap();
         if receipts == 1 {
@@ -2838,6 +2846,7 @@ pub fn replacing_and_removing_qos0_routes_preserves_older_work<S: DurableStore>(
     let freeze = |recipe| Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: None,
+        digest: None,
     };
     let update = |seq, revision, granted| {
         freeze(Recipe::UpdateSubscriptions(UpdateSubscriptions {
@@ -2984,6 +2993,7 @@ pub fn changes_of_two_sessions_may_name_one_number<S: DurableStore>(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let kept = |session, number| {
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
@@ -3045,6 +3055,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let reply = world.store.apply(&command);
     let expected =
@@ -3099,6 +3110,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(matches!(
         world.store.apply(&remove).reply(),
@@ -3146,6 +3158,7 @@ pub fn qos1_claim_and_finish_are_conditional_and_idempotent<S: DurableStore>(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let first = claim(2, world.b, 0);
     assert_eq!(
@@ -3185,6 +3198,7 @@ pub fn qos1_claim_and_finish_are_conditional_and_idempotent<S: DurableStore>(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert_eq!(
         world.store.apply(&finish(4, world.b, 0, 99)).reply(),
@@ -3273,6 +3287,7 @@ pub fn outgoing_work_is_bounded_and_independent_of_notifications<S: DurableStore
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&command).committed_now());
     let before = world.store.snapshot().unwrap();
@@ -3468,6 +3483,7 @@ pub fn a_session_is_served_in_the_order_of_the_commits<S: DurableStore>(
         let command = Command {
             recipe: FrozenRecipe::freeze(recipe).unwrap(),
             payload: None,
+            digest: None,
         };
         assert!(world.store.apply(&command).committed_now());
     }
@@ -3528,6 +3544,7 @@ pub fn outgoing_capacity_and_filter_guards_are_atomic<S: DurableStore>(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let before = world.store.snapshot().unwrap();
     assert_eq!(
@@ -3552,6 +3569,7 @@ pub fn outgoing_capacity_and_filter_guards_are_atomic<S: DurableStore>(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let before = world.store.snapshot().unwrap();
     assert_eq!(
@@ -3592,6 +3610,7 @@ pub fn deleting_a_claimed_target_releases_only_its_resources<S: DurableStore>(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&claim).committed_now());
     assert_eq!(
@@ -3648,6 +3667,7 @@ pub fn outgoing_packet_reuse_preserves_claim_identity<S: DurableStore>(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let finish = |seq, published_as, claimed_as| Command {
         recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
@@ -3663,6 +3683,7 @@ pub fn outgoing_packet_reuse_preserves_claim_identity<S: DurableStore>(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&claim(3, 1)).committed_now());
     let collision = claim(4, 2);
@@ -4025,6 +4046,7 @@ pub fn recovery_omits_logically_retired_receipts_but_preserves_live_claims<S: Du
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&claim).committed_now());
     let before = world.store.snapshot().unwrap();
@@ -4071,6 +4093,7 @@ pub fn recovery_omits_logically_retired_receipts_but_preserves_live_claims<S: Du
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(
         world.store.apply(&finish).committed_now(),
@@ -4192,6 +4215,7 @@ pub fn live_receipt_frontiers_validate_registration_and_bounds<S: DurableStore>(
         }))
         .expect("well formed"),
         payload: None,
+        digest: None,
     };
     let last = RECEIPT_WINDOW as u64;
     let taken = [publication(last - 1), open(last)];
@@ -4447,6 +4471,7 @@ pub fn a_maximum_product_subscription_prefix_fits_the_collection_budget<S: Durab
             }))
             .unwrap(),
             payload: None,
+            digest: None,
         };
         let mut canonical = Vec::new();
         command
@@ -4531,6 +4556,7 @@ pub fn recycled_packet_ids_preserve_occurrences_after_receipt_collection<S: Dura
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let finish = |sequence, published_as, claimed_as| Command {
         recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
@@ -4543,6 +4569,7 @@ pub fn recycled_packet_ids_preserve_occurrences_after_receipt_collection<S: Dura
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let (epoch, route_revision, producer, target) =
         (world.epoch, world.route_revision, world.producer, world.b);
@@ -4660,6 +4687,7 @@ pub fn lost_claim_results_preserve_packet_reservations_until_guarded_finish<S: D
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     for seq in 1..=2 {
         let admission = altered(&world.admission(seq, 1, b"pending", &[world.b]), |admit| {
@@ -4702,6 +4730,7 @@ pub fn lost_claim_results_preserve_packet_reservations_until_guarded_finish<S: D
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     // The store can establish durability, not whether an owner applied a reply.
     // The consumer holds its volatile reservation until this same-op lookup.
@@ -4818,6 +4847,7 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     });
     assert!(claimed.committed_now());
     let before = store.snapshot().unwrap();
@@ -4870,6 +4900,7 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let discard = finish(1);
     let applied = store.apply(&discard);
@@ -5027,6 +5058,7 @@ pub fn wide_from<S>(world: &World<S>, sequence: u64, first: SessionId) -> Vec<Co
     .map(|recipe| Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
         payload: command.payload.clone(),
+        digest: None,
     })
     .into()
 }
@@ -5080,5 +5112,6 @@ fn altered_into(command: &Command, wrap: impl FnOnce(AdmitPublication) -> Recipe
     Command {
         recipe: FrozenRecipe::freeze(wrap(admit)).expect("well formed"),
         payload: command.payload.clone(),
+        digest: None,
     }
 }

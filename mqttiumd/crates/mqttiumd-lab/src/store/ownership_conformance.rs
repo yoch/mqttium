@@ -60,6 +60,7 @@ pub(super) fn lifecycle(operation: OperationId, action: SessionAction) -> Comman
         }))
         .expect("well formed"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -651,6 +652,7 @@ pub fn claim_of(
         }))
         .expect("well formed"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -758,6 +760,7 @@ pub fn consumption(w: &World<impl DurableStore>, sequence: u64, of: u64) -> Comm
         }))
         .expect("well formed"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -903,6 +906,7 @@ pub fn reconcile_purge_skips_started_and_is_idempotent<S: DurableStore>(
         }))
         .expect("well formed"),
         payload: None,
+        digest: None,
     };
     assert!(w.store.apply(&claim).committed_now());
     let counts = w.store.queued_counts().expect("counts");
@@ -1032,6 +1036,7 @@ pub(super) fn will_message(
         ))
         .expect("well formed"),
         payload: Some(bytes(b"gone")),
+        digest: None,
     }
 }
 

@@ -145,6 +145,7 @@ fn late_open(grant: (StoreIncarnation, RunEpoch), shard: usize) -> (Request, Ope
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let request = Request::Effect(OwnedEffect::new(
         EffectId {

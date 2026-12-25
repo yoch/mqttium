@@ -406,6 +406,7 @@ fn fact(rank: FactRank, choice: &mut Choice) -> RecoveredFact {
                 packet_id: InboundPacketId::new(1 + choice.next(4) as u16).expect("non-zero"),
                 publication: publication(1 + choice.next(4)),
                 phase: InboundPhase::AwaitPubrel,
+                digest: crate::contract::message_digest::MessageDigest::from_be_bytes([0; 8]),
             }
         }
         FactRank::OutboundDelivery => {
@@ -632,6 +633,7 @@ fn a_refused_page_leaves_no_key_and_an_applied_one_is_met_by_the_next() {
         packet_id: InboundPacketId::new(1).expect("non-zero"),
         publication: publication(9),
         phase: InboundPhase::AwaitPubrel,
+        digest: crate::contract::message_digest::MessageDigest::from_be_bytes([0; 8]),
     };
     let delivery = |publication_seq: u64, index: u32, target: u64, claim: Option<(u64, u16)>| {
         RecoveredFact::OutboundDelivery {

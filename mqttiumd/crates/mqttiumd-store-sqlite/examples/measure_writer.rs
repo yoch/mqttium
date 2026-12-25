@@ -208,6 +208,7 @@ fn admission(
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
         payload: Some(SharedBytes::copy_from(payload, payload.len()).expect("fits")),
+        digest: None,
     }
 }
 
@@ -228,6 +229,7 @@ fn release(epoch: RunEpoch, producer: SessionId, n: u64) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("well formed"),
         payload: None,
+        digest: None,
     }
 }
 

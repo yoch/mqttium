@@ -24,6 +24,7 @@ use mqttiumd_contract::ids::{
     DeliveryId, ExchangeId, InboundPacketId, OperationId, OutboundPacketId, PayloadId,
     PublicationId, Revision, RunEpoch, SessionId,
 };
+use mqttiumd_contract::message_digest::MessageDigest;
 pub use mqttiumd_contract::message_expiry::ExpiredDelivery;
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{
@@ -1244,6 +1245,7 @@ pub struct InboundRecord {
     pub exchange: ExchangeId,
     pub publication: PublicationId,
     pub phase: InboundPhase,
+    pub digest: MessageDigest,
 }
 
 /// A durable outgoing intent. Its claim operation also guards slot reuse.

@@ -37,6 +37,7 @@ fn change(
     let command = Command {
         recipe: FrozenRecipe::freeze(update).unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&command).committed_now());
 }

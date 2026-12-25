@@ -37,6 +37,7 @@ fn command(recipe: Recipe) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: None,
+        digest: None,
     }
 }
 
@@ -708,6 +709,7 @@ fn qos1_admission(
     Command {
         recipe: FrozenRecipe::freeze(Recipe::AdmitPublication(admit)).unwrap(),
         payload: base.payload,
+        digest: None,
     }
 }
 

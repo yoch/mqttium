@@ -98,6 +98,7 @@ fn prepared_file() -> (
         }))
         .unwrap(),
         payload: old.payload,
+        digest: None,
     };
     assert!(w.store.apply(&c).committed_now());
     let claim = Command {
@@ -113,6 +114,7 @@ fn prepared_file() -> (
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(w.store.apply(&claim).committed_now());
     (path, w.store, w.b)
@@ -246,6 +248,7 @@ fn maintenance_does_not_read_past_its_publication_budget() {
             }))
             .unwrap(),
             payload: old.payload,
+            digest: None,
         };
         assert!(w.store.apply(&c).committed_now());
     }
@@ -375,6 +378,7 @@ fn expiring_admission_kept(
         }))
         .unwrap(),
         payload: plain.payload,
+        digest: None,
     }
 }
 
@@ -507,6 +511,7 @@ fn a_timed_replay_copies_the_expiry_into_the_summary() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(w.store.apply(&replay).committed_now());
     assert_eq!(w.store.snapshot().unwrap().obligations.len(), 1);

@@ -895,6 +895,7 @@ impl FactRef<'_> {
                     packet_id,
                     publication: marker.publication,
                     phase: marker.phase,
+                    digest: marker.digest,
                 }
             }
             Self::Operation(operation, record) => {

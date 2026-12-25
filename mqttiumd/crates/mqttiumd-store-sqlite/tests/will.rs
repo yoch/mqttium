@@ -61,6 +61,7 @@ fn command(operation: mqttiumd_contract::ids::OperationId, action: SessionAction
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     }
 }
 fn establish(
@@ -164,6 +165,7 @@ fn will_publication(
         }))
         .unwrap(),
         payload: Some(bytes(b"offline")),
+        digest: None,
     }
 }
 fn retained_will_owned_after_finish_and_receipt_retirement(mut world: World<impl DurableStore>) {
@@ -327,6 +329,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
     let operation_command = |recipe| Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(
         world
@@ -430,6 +433,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
             }))
             .unwrap(),
             payload: Some(bytes(b"offline")),
+            digest: None,
         }
     };
     assert!(

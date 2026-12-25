@@ -121,9 +121,9 @@ use mqttiumd_contract::receipts::{
 };
 
 use codec::{
-    Corrupt, attempt_blob, blob_attempt, blob_exchange, blob_u64, cause_code, code_cause,
-    code_inbound_phase, code_obligation_phase, code_qos, code_session_state, codes_reason,
-    exchange_blob, inbound_phase_code, obligation_phase_code, qos_code, reason_codes,
+    Corrupt, attempt_blob, blob_attempt, blob_digest, blob_exchange, blob_u64, cause_code,
+    code_cause, code_inbound_phase, code_obligation_phase, code_qos, code_session_state,
+    codes_reason, exchange_blob, inbound_phase_code, obligation_phase_code, qos_code, reason_codes,
     session_state_code, u64_blob, usize_blob,
 };
 
@@ -814,7 +814,7 @@ const INVENTORY: [Section; SECTIONS] = [
         key_count: 3,
     },
     Section {
-        columns: "packet_id, exchange, publication, phase",
+        columns: "packet_id, exchange, publication, phase, digest",
         from: "inbound WHERE ?1 = ?1 AND ?2 = ?2",
         keys: "session, packet_id",
         key_count: 2,
@@ -1887,8 +1887,8 @@ fn stage_publication(
         let packet = i64::from(packet_id.get());
         if conn
             .prepare_cached(
-                "INSERT INTO inbound (session, packet_id, exchange, publication, phase)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO inbound (session, packet_id, exchange, publication, phase, digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(session, packet_id) DO NOTHING",
             )?
             .execute(params![
@@ -1897,6 +1897,7 @@ fn stage_publication(
                 exchange_blob(exchange).as_slice(),
                 publication.as_slice(),
                 inbound_phase_code(InboundPhase::AwaitPubrel),
+                admit.digest_of(bytes.as_slice()).to_be_bytes().as_slice(),
             ])?
             == 0
         {
@@ -2421,7 +2422,10 @@ fn stage_command(
                 caches,
                 group_delta,
                 member_delta,
-                admit.keeping(kept),
+                Admission {
+                    digest: command.digest,
+                    ..admit.keeping(kept)
+                },
                 payload,
             )?,
             (None, Some(value)) => will::publish(
@@ -4168,6 +4172,7 @@ impl SqliteStore {
                 publication: PublicationId::from_be_slice(reader::borrow_blob(row, 2, 32)?)
                     .map_err(|_| Fault::Corrupt)?,
                 phase: code_inbound_phase(row.get(3)?)?,
+                digest: blob_digest(reader::borrow_blob(row, 4, 8)?)?,
             }))
         })?;
         section(4, scan, &mut out, &mut position, &mut |row| {
@@ -5180,6 +5185,7 @@ mod review_tests {
         let reusing = Command {
             recipe: FrozenRecipe::freeze(Recipe::AdmitPublication(admit)).expect("valid"),
             payload: base.payload.clone(),
+            digest: None,
         };
         drop(world);
 
@@ -5304,6 +5310,7 @@ mod review_tests {
             }))
             .expect("valid"),
             payload: None,
+            digest: None,
         };
 
         for owner in 1..=600u64 {
@@ -5443,6 +5450,7 @@ mod review_tests {
         Command {
             recipe: FrozenRecipe::freeze(Recipe::RetainedPublication(ret)).expect("valid"),
             payload: Some(SharedBytes::copy_from(payload, 1024).expect("fits")),
+            digest: None,
         }
     }
 
@@ -5480,6 +5488,7 @@ mod review_tests {
             }))
             .expect("valid"),
             payload: None,
+            digest: None,
         }
     }
 
@@ -5774,6 +5783,7 @@ mod review_tests {
             }))
             .expect("valid"),
             payload: None,
+            digest: None,
         };
         assert!(world.store.apply(&claim).committed_now());
         let finish = Command {
@@ -5787,6 +5797,7 @@ mod review_tests {
             }))
             .expect("valid"),
             payload: None,
+            digest: None,
         };
         assert!(world.store.apply(&finish).committed_now());
 
@@ -5850,6 +5861,7 @@ mod review_tests {
             ))
             .expect("valid"),
             payload: Some(SharedBytes::copy_from(b"expiring", 1024).expect("fits")),
+            digest: None,
         };
         assert!(world.store.apply(&exp_cmd).committed_now());
 
@@ -6568,10 +6580,11 @@ mod recovery_scan_tests {
               ON p.id = CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', n.i)) AS BLOB),
                  (SELECT 1 AS i UNION ALL SELECT 2) k;
-        INSERT INTO inbound(session,packet_id,exchange,publication,phase)
+        INSERT INTO inbound(session,packet_id,exchange,publication,phase,digest)
           SELECT unhex(printf('%016x', 1000 + i)), 1,
                  CAST(unhex(printf('%016x', 1000 + i)) || unhex(printf('%016x', i)) AS BLOB),
-                 (SELECT id FROM publications LIMIT 1), 1 FROM n WHERE i <= 500;
+                 (SELECT id FROM publications LIMIT 1), 1, unhex(printf('%016x', i))
+            FROM n WHERE i <= 500;
     ";
 
     type Paged = (Vec<RecoveredFact>, Vec<Option<RecoveryCursor>>);

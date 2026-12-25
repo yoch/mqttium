@@ -457,14 +457,63 @@ fn waiting(address: SocketAddr) -> Vec<String> {
         let (first, body) = read_frame(&mut away).unwrap();
         assert_eq!(first & 0xf0, 0x30, "a PUBLISH");
         let id = 2 + "kept".len();
-        // No property.
-        let message = String::from_utf8(body[id + 3..].to_vec()).unwrap();
+        let properties = usize::from(body[id + 2]);
+        let message = String::from_utf8(body[id + 3 + properties..].to_vec()).unwrap();
         if message == "last" {
             send(&mut away, 0x40, &body[id..id + 2]);
             leave(away, &[0xe0, 0]);
             return messages;
         }
         messages.push(message);
+    }
+}
+
+/// A message at QoS 2 under the identifier 7, retained and with a property,
+/// for the session of `client`: its PUBREC, on a connection of its own.
+fn exactly_once(address: SocketAddr, client: &str, dup: bool, message: &str) -> TcpStream {
+    let (mut stream, _) = connect(address, client, NEVER, false);
+    let mut body = Vec::new();
+    text("kept", &mut body);
+    // Content Type.
+    body.extend_from_slice(&[0, 7, 4, 3, 0, 1, b't']);
+    body.extend_from_slice(message.as_bytes());
+    send(&mut stream, if dup { 0x3d } else { 0x35 }, &body);
+    let answer = read_frame(&mut stream).unwrap();
+    assert_eq!(answer, (0x50, vec![0, 7]), "PUBREC of {message}");
+    stream
+}
+
+/// A client whose message waits for its PUBREL sends it again after a stop of the
+/// broker: it is a copy. Then the client loses its state, and counts its
+/// identifiers from the start again: its next message is stored for itself. The
+/// first one is read from the rows, from the log or from the image.
+#[test]
+fn a_message_under_the_identifier_of_one_before_the_stop_is_stored_too() {
+    for (name, mode, signal) in [
+        ("durable-kill", DURABLE, Signal::SIGKILL),
+        ("durable-stop", DURABLE, Signal::SIGTERM),
+        ("log-kill", LOG, Signal::SIGKILL),
+        ("log-stop", LOG, Signal::SIGTERM),
+        ("volatile-stop", SNAPSHOT_AT_STOP, Signal::SIGTERM),
+    ] {
+        let directory = Directory(
+            std::env::temp_dir().join(format!("mqttiumd-identifier-{name}-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&directory.0).unwrap();
+        let mut broker = Broker::start(&directory.0, "first", mode);
+        let (mut away, _) = connect(broker.address, "away", NEVER, false);
+        subscribe(&mut away, "kept");
+        leave(away, &[0xe0, 0]);
+        let open = exactly_once(broker.address, "sender", false, "first");
+        broker.end(signal);
+        drop(open);
+        let broker = Broker::start(&directory.0, "second", mode);
+        drop(exactly_once(broker.address, "sender", true, "first"));
+        let mut sender = exactly_once(broker.address, "sender", false, "second");
+        send(&mut sender, 0x62, &[0, 7]);
+        let answer = read_frame(&mut sender).unwrap();
+        assert_eq!(answer, (0x70, vec![0, 7]), "{name}: PUBCOMP");
+        assert_eq!(waiting(broker.address), ["first", "second"], "{name}");
     }
 }
 

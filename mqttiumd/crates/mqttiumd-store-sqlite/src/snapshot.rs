@@ -680,8 +680,8 @@ fn write_snapshot_file(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO inbound (session, packet_id, exchange, publication, phase)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO inbound (session, packet_id, exchange, publication, phase, digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         state.inbound(|session, packet_id, row| {
             stmt.execute(params![
@@ -690,6 +690,7 @@ fn write_snapshot_file(
                 exchange_blob(row.exchange).as_slice(),
                 row.publication.to_be_bytes().as_slice(),
                 inbound_phase_code(row.phase),
+                row.digest.to_be_bytes().as_slice(),
             ])?;
             Ok(())
         })?;

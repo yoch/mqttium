@@ -204,6 +204,7 @@ fn outgoing_claim_and_finish_snapshots_match_the_canonical_examples() {
         let command = Command {
             recipe: FrozenRecipe::freeze(recipe).unwrap(),
             payload: None,
+            digest: None,
         };
         assert!(world.store.apply(&command).committed_now());
         let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
@@ -245,6 +246,7 @@ fn subscription_commit_facts_preserve_session_and_route_revision() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&command).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
@@ -281,6 +283,7 @@ fn qos0_grant_snapshot_matches_the_new_canonical_kind_without_changing_old_work(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&command).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
@@ -362,6 +365,7 @@ fn qos0_consumption_snapshot_has_no_claim_and_matches_the_canonical_example() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&command).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
@@ -1197,6 +1201,7 @@ fn retained_snapshot_preserves_current_ownership_frozen_versions_and_wire_flags(
         }))
         .unwrap(),
         payload: legacy.payload,
+        digest: None,
     };
     assert!(world.store.apply(&retained).committed_now());
     let replay = Command {
@@ -1220,6 +1225,7 @@ fn retained_snapshot_preserves_current_ownership_frozen_versions_and_wire_flags(
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&replay).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);

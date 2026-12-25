@@ -183,6 +183,7 @@ CREATE TABLE inbound (
     exchange BLOB NOT NULL CHECK (length(exchange) = 16),
     publication BLOB NOT NULL CHECK (length(publication) = 32),
     phase INTEGER NOT NULL,
+    digest BLOB NOT NULL CHECK (length(digest) = 8),
     PRIMARY KEY (session, packet_id)
 ) STRICT, WITHOUT ROWID;
 

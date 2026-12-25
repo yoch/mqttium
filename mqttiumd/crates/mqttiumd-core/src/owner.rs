@@ -58,9 +58,10 @@ use crate::contract::retained::{RetainMask, RetainedPublication};
 use crate::contract::step::{CoreFault, Exhaustion, Progress, StepOutcome, TurnGrant};
 use crate::contract::wide::{MIN_WIDE_TARGETS, WideAdmit, WideMessage};
 use crate::credits::{Credits, ReleaseOutcome};
-use crate::filter_hash::{FilterKey, MessageDigest};
+use crate::filter_hash::FilterKey;
 use crate::leases::{LeaseRefused, LeaseTable};
 
+use crate::contract::message_digest::MessageDigest;
 use crate::contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 
@@ -960,8 +961,7 @@ struct Slot {
     /// Unknown command knowledge remains here until its receipt is consumed.
     retired: bool,
     /// What the message says, to tell a copy of it from another message under
-    /// the same Packet Identifier (`Owner::belongs_to`). At QoS 2 only, and
-    /// `None` for an exchange read from durable data, which has no content.
+    /// the same Packet Identifier (`Owner::belongs_to`). At QoS 2 only.
     digest: Option<MessageDigest>,
     /// Another message has taken the Packet Identifier, at QoS 1: the exchange
     /// is in `slot_by_key` no more, and only waits for the answer of the store,
@@ -1256,6 +1256,8 @@ enum Change {
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
         unclaimed: Option<alloc::boxed::Box<Unclaimed>>,
+        /// Of the slot and of the command, made once the step is committed.
+        digest: Option<MessageDigest>,
     },
     /// The admission of the exchange is known committed.
     Committed {
@@ -3520,13 +3522,14 @@ impl Owner {
         Ok(())
     }
 
-    /// Gives the admission's command the PUBLISH's payload, which
-    /// `plan_admission` left to the committed step: moved when `last`
-    /// (nothing reads the input after it), shared otherwise.
+    /// Gives the admission's command the `digest` of the PUBLISH and its
+    /// payload, which `plan_admission` left to the committed step: moved when
+    /// `last` (nothing reads the input after it), shared otherwise.
     fn lend_admitted_payload(
         draft: &mut Draft,
         persist: EffectId,
         input: &mut Option<Input>,
+        digest: Option<MessageDigest>,
         last: bool,
     ) -> Result<(), CoreFault> {
         let payload = if last {
@@ -3557,8 +3560,34 @@ impl Owner {
             return Err(CoreFault::StalePlan);
         };
         command.payload = Some(payload);
+        command.digest = digest;
         *place = Some(OwnedEffect::new(id, Effect::Persist { command }));
         Ok(())
+    }
+
+    /// What the PUBLISH of `input` says.
+    fn digest_of(input: &Option<Input>) -> Option<MessageDigest> {
+        let Some(Input::Packet {
+            packet:
+                InboundPacket::Publish {
+                    topic,
+                    payload,
+                    retain,
+                    properties,
+                    ..
+                },
+            ..
+        }) = input
+        else {
+            return None;
+        };
+        let (topic, payload) = (topic.as_slice(), payload.as_slice());
+        Some(MessageDigest::new(
+            topic,
+            payload,
+            *retain,
+            properties.as_deref(),
+        ))
     }
 
     /// `roll_back_claims`, for the claims of a planned `change` that is not
@@ -3867,16 +3896,11 @@ impl Owner {
     /// (MQTT 5.0, 3.3.1.1): taken for a copy, another message would be
     /// acknowledged and lost.
     ///
-    /// - At QoS 2 the same content is a copy, and so is a content that nobody
-    ///   remembers: a message must not be delivered twice. Once its exchange
-    ///   ends, there is no copy any more (MQTT-4.3.3-6).
+    /// - At QoS 2 the same content is a copy: a message must not be delivered
+    ///   twice. The store keeps what tells it, for the runs that follow. Once
+    ///   its exchange ends, there is no copy any more (MQTT-4.3.3-6).
     /// - At QoS 1 nothing is a copy: a message delivered twice is allowed.
-    fn belongs_to(
-        &self,
-        held: &Slot,
-        connection: ConnectionGeneration,
-        packet: &InboundPacket,
-    ) -> bool {
+    fn belongs_to(held: &Slot, connection: ConnectionGeneration, packet: &InboundPacket) -> bool {
         let InboundPacket::Publish {
             qos,
             topic,
@@ -3889,28 +3913,12 @@ impl Owner {
             return false;
         };
         held.carried_by(connection)
-            || (held.qos == Qos::ExactlyOnce
-                && *qos == Qos::ExactlyOnce
+            || (*qos == Qos::ExactlyOnce
                 && !held.ends()
-                && held.digest.is_none_or(|digest| {
-                    digest == self.digest(topic, payload, *retain, properties.as_deref())
+                && held.digest.is_some_and(|digest| {
+                    let (topic, payload) = (topic.as_slice(), payload.as_slice());
+                    digest == MessageDigest::new(topic, payload, *retain, properties.as_deref())
                 }))
-    }
-
-    fn digest(
-        &self,
-        topic: &SharedBytes,
-        payload: &SharedBytes,
-        retain: bool,
-        properties: Option<&crate::contract::properties::PublishProperties>,
-    ) -> MessageDigest {
-        MessageDigest::new(
-            self.route_index.key(),
-            topic.as_slice(),
-            payload.as_slice(),
-            retain,
-            properties,
-        )
     }
 
     /// What the adapter gives the owner before it tries again a packet that the
@@ -4192,7 +4200,7 @@ impl Owner {
                 // its exchange.
                 let found = packet_id.and_then(|id| self.slot_of(session.id, id));
                 let open =
-                    found.filter(|&slot| self.belongs_to(&self.slots[slot], connection, packet));
+                    found.filter(|&slot| Self::belongs_to(&self.slots[slot], connection, packet));
                 if open.is_none()
                     && let Some(reason) =
                         self.publish_refusal(session, topic.as_slice(), payload.len())
@@ -4446,7 +4454,11 @@ impl Owner {
         }
         let answered = self.persist_answered_on_accept && business;
         let persist = draft.emit(|| Effect::Persist {
-            command: Command { recipe, payload },
+            command: Command {
+                recipe,
+                payload,
+                digest: None,
+            },
         })?;
         let deadline = if answered {
             NO_DEADLINE
@@ -4783,6 +4795,7 @@ impl Owner {
             in_flight,
             inline_claims,
             unclaimed,
+            digest: None,
         })
     }
 
@@ -6186,20 +6199,26 @@ impl Owner {
         };
         // An inline claim takes the PUBLISH's bytes when it is applied, and so
         // does a message that memory keeps: the command then shares them.
-        let admitted = match &*change {
+        let admitted = match &mut *change {
             Change::Admit {
                 in_flight,
                 inline_claims,
                 unclaimed,
+                qos,
+                digest,
                 ..
             } => {
+                if *qos == Qos::ExactlyOnce {
+                    *digest = Self::digest_of(input);
+                }
                 let kept = unclaimed.as_ref().is_some_and(|u| !u.kept.is_empty());
-                Some((in_flight.answers.persist, inline_claims.is_empty() && !kept))
+                let last = inline_claims.is_empty() && !kept;
+                Some((in_flight.answers.persist, *digest, last))
             }
             _ => None,
         };
-        if let Some((persist, false)) = admitted {
-            Self::lend_admitted_payload(draft, persist, input, false)?;
+        if let Some((persist, digest, false)) = admitted {
+            Self::lend_admitted_payload(draft, persist, input, digest, false)?;
         }
         // That one knows its connection, on the usual path.
         let known = matches!(change, Change::Pubsub(pubsub::Change::Written { .. }));
@@ -6225,8 +6244,8 @@ impl Owner {
         if let Some((effect, connection, frame)) = lent {
             Self::emit_lent_qos0(draft, effect, connection, frame, input)?;
         }
-        if let Some((persist, true)) = admitted {
-            Self::lend_admitted_payload(draft, persist, input, true)?;
+        if let Some((persist, digest, true)) = admitted {
+            Self::lend_admitted_payload(draft, persist, input, digest, true)?;
         }
         // `Change::Nothing` absorbed the input only if the plan recorded
         // nothing else in the draft either: a close (a generation closed
@@ -6448,6 +6467,7 @@ impl Owner {
                 in_flight,
                 inline_claims,
                 unclaimed,
+                digest,
             } => {
                 // The one that its client has forgotten, at QoS 1
                 // (`belongs_to`). Its command goes on, for its receivers.
@@ -6459,20 +6479,12 @@ impl Owner {
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;
                 let Some(Input::Packet {
-                    packet:
-                        InboundPacket::Publish {
-                            topic,
-                            payload,
-                            properties,
-                            ..
-                        },
+                    packet: InboundPacket::Publish { topic, .. },
                     ..
                 }) = input
                 else {
                     return Err(STALE);
                 };
-                let digest = (qos == Qos::ExactlyOnce)
-                    .then(|| self.digest(topic, payload, retain, properties.as_deref()));
                 let topic = topic.clone();
                 // Committed, it ends the older ones of its topic.
                 if retain {
@@ -7004,6 +7016,7 @@ impl Owner {
                 publication,
                 // The one durable phase: the admission is committed.
                 phase: _,
+                digest,
             } => {
                 // One lease per durable row, in the slot of its rank. The
                 // payload of the exchange never entered this process.
@@ -7029,7 +7042,7 @@ impl Owner {
                     release_preparations: 0,
                     state: SlotState::AwaitPubrel,
                     retired: false,
-                    digest: None,
+                    digest: Some(*digest),
                     replaced: false,
                 })?;
             }

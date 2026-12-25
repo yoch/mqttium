@@ -242,7 +242,11 @@ pub fn world_with_a_wide_message_that_expires() -> World<MemoryStore> {
             if matches!(message.admission, ExpiringAdmission::WideQos12(_)))
     };
     let command = wide(&w, SEQUENCE).into_iter().find(is_wide);
-    let Command { recipe, payload } = command.expect("a wide message that expires");
+    let Command {
+        recipe,
+        payload,
+        digest: _,
+    } = command.expect("a wide message that expires");
     let bytes = recipe.to_canonical_bytes();
     let recipe = Recipe::decode_up_to(LAST_KIND, &bytes, MIN_WIDE_TARGETS, 256);
     let Ok(Recipe::ExpiringPublication(mut message)) = recipe else {

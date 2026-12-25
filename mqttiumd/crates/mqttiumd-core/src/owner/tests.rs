@@ -393,6 +393,11 @@ fn publish_with(connection: u64, raw: u16, qos: Qos, payload: &[u8]) -> Input {
     }
 }
 
+/// What tells the message of `publish_with` from another one.
+fn says(payload: &[u8]) -> MessageDigest {
+    MessageDigest::new(b"p1/example", payload, false, None)
+}
+
 fn publish(raw: u16) -> Input {
     publish_with(CONN, raw, Qos::ExactlyOnce, b"payload")
 }
@@ -1273,6 +1278,7 @@ fn exchange_fact(session: u64, raw: u16, generation: u64) -> RecoveredFact {
             PublicationSeq::new(u64::from(raw)),
         ),
         phase: InboundPhase::AwaitPubrel,
+        digest: says(b"payload"),
     }
 }
 
@@ -3407,6 +3413,7 @@ fn p1_02_an_admission_whose_result_was_lost_is_found_after_a_crash() {
         packet_id: packet_id(7),
         publication,
         phase: InboundPhase::AwaitPubrel,
+        digest: says(b"payload"),
     });
     facts.push(RecoveredFact::Operation {
         operation: admission.operation,
@@ -3494,6 +3501,7 @@ fn an_admission_freezes_a_recipe_from_the_recovered_routes_and_limits() {
     });
     assert_eq!(command.recipe.get(), &expected);
     assert_eq!(command.payload, Some(bytes(b"payload")));
+    assert_eq!(command.digest, Some(says(b"payload")));
 }
 
 /// A PUBLISH of the producer with its place in the order of its

@@ -335,6 +335,7 @@ fn volatile_apply_group_matches_sqlite_and_memory_differentially() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let finish = Command {
         recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
@@ -350,6 +351,7 @@ fn volatile_apply_group_matches_sqlite_and_memory_differentially() {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     let batch = [&a1, &a2, &a_dup, &a_bad, &claim, &finish];
 

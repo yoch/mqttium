@@ -23,6 +23,7 @@ use crate::ids::{
     OutboundPacketId, OutboxSerial, PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
 use crate::live::{OutputMark, Qos0Frame};
+use crate::message_digest::MessageDigest;
 use crate::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use crate::outcome::{EpochGrant, Knowledge, StoreReply};
 use crate::packet::{InboundPacket, OutboundFrame, Qos, Qos2Ack, SharedBytes};
@@ -110,6 +111,8 @@ pub enum RecoveredFact {
         packet_id: InboundPacketId,
         publication: PublicationId,
         phase: InboundPhase,
+        /// What its message says, to tell a copy of it from another message.
+        digest: MessageDigest,
     },
     /// What the store establishes about an operation of an older epoch.
     Operation {
@@ -3941,6 +3944,7 @@ mod recovery_order_tests {
                     PublicationSeq::new(9),
                 ),
                 phase: InboundPhase::AwaitPubrel,
+                digest: MessageDigest::from_be_bytes([9; 8]),
             },
             RecoveredFact::Operation {
                 operation: OperationId::new(

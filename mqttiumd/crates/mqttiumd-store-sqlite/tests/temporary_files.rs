@@ -79,6 +79,7 @@ fn the_pages_kept_for_a_group_stay_in_the_directory_of_its_store() {
         }))
         .expect("well formed"),
         payload: None,
+        digest: None,
     };
     let message = world.admission(1, 7, b"message", &[world.c]);
     let applied = world.store.apply_group(&[&message, &end]).expect("group");

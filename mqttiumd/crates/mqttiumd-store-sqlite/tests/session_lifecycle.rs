@@ -121,6 +121,7 @@ fn command(recipe: Recipe) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("valid lifecycle recipe"),
         payload: None,
+        digest: None,
     }
 }
 

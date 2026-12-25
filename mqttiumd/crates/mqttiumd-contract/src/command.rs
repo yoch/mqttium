@@ -61,6 +61,7 @@ use crate::ids::{
     DeliveryId, ExchangeGeneration, ExchangeId, InboundPacketId, OperationId, OutboundPacketId,
     PayloadId, PublicationId, RequestId, Revision, SessionId,
 };
+use crate::message_digest::MessageDigest;
 pub use crate::message_expiry::{
     ExpireDelivery, ExpiringAdmission, ExpiringPublication, TimedReplaySubscriptions,
 };
@@ -2011,6 +2012,10 @@ fn encode_checked_arc(recipe: &Recipe) -> Arc<[u8]> {
 pub struct Command {
     pub recipe: FrozenRecipe,
     pub payload: Option<SharedBytes>,
+    /// What the message says, for the exchange of an admission at QoS 2. The
+    /// core has made it, and the store keeps it as it is; `None` leaves it to
+    /// the store, which makes the same one from the recipe and the payload.
+    pub digest: Option<MessageDigest>,
 }
 
 pub use crate::opening::{

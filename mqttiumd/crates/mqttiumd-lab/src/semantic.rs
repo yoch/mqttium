@@ -13,6 +13,7 @@ use mqttiumd_contract::ids::{
     ExchangeGeneration, ExchangeId, InboundPacketId, LogicalOwnerId, OperationId, OperationSeq,
     PublicationId, PublicationSeq, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
+use mqttiumd_contract::message_digest::MessageDigest;
 use mqttiumd_contract::outcome::Knowledge;
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::receipts::{ReceiptClosure, ReceiptOrigin};
@@ -1695,6 +1696,7 @@ pub fn representative_fact(kind: &str, topic_hex: &str) -> Option<RecoveredFact>
             packet_id: InboundPacketId::new(1)?,
             publication,
             phase: InboundPhase::AwaitPubrel,
+            digest: MessageDigest::from_be_bytes([0; 8]),
         },
         "OutboundDelivery" => RecoveredFact::OutboundDelivery {
             delivery: mqttiumd_contract::ids::DeliveryId {

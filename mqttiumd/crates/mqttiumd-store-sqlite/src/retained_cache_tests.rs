@@ -161,6 +161,7 @@ pub(super) fn retained_admission(
     Command {
         recipe: FrozenRecipe::freeze(recipe).expect("valid"),
         payload: Some(SharedBytes::copy_from(payload, 4096).expect("fits")),
+        digest: None,
     }
 }
 
@@ -205,6 +206,7 @@ pub(super) fn subscribe(
         }))
         .expect("valid"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -415,6 +417,7 @@ fn stale_source_revision_is_rejected_despite_an_unreadable_client_id() {
         Command {
             recipe: FrozenRecipe::freeze(Recipe::RetainedPublication(ret)).expect("valid"),
             payload: Some(SharedBytes::copy_from(b"w", 16).expect("fits")),
+            digest: None,
         }
     };
     let reply = warm.apply(&stale_retained);
@@ -569,6 +572,7 @@ pub(super) fn release(ids: Ids, seq: u64, admitted_as: u64) -> Command {
         }))
         .expect("valid"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -592,6 +596,7 @@ pub(super) fn claim(
         }))
         .expect("valid"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -617,6 +622,7 @@ pub(super) fn finish(
         }))
         .expect("valid"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -799,6 +805,7 @@ fn lifecycle(ids: Ids, seq: u64, action: SessionAction) -> Command {
         }))
         .expect("valid"),
         payload: None,
+        digest: None,
     }
 }
 
@@ -837,6 +844,7 @@ fn will_publication(ids: Ids, route_revision: Revision, will: OperationId, seq: 
         }))
         .expect("valid"),
         payload: Some(SharedBytes::copy_from(b"offline", 64).expect("fits")),
+        digest: None,
     }
 }
 

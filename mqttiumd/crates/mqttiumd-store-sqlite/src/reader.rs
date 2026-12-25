@@ -342,8 +342,8 @@ pub(super) fn snapshot<P: super::ReadPayload>(
             &[(0, 32), (2, 8), (3, 8), (5, 32)],
         ),
         (
-            "SELECT session, packet_id, exchange, publication, phase FROM inbound",
-            &[(0, 8), (2, 16), (3, 32)],
+            "SELECT session, packet_id, exchange, publication, phase, digest FROM inbound",
+            &[(0, 8), (2, 16), (3, 32), (5, 8)],
         ),
         (
             "SELECT session, filter, cutoff_rev, after_topic FROM replay_streams",

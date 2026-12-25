@@ -2,6 +2,7 @@
 use super::*;
 use mqttiumd_contract::command::{Costs, DeliveryCause, PayloadRef, Target};
 use mqttiumd_contract::ids::{ExchangeId, InboundPacketId, RequestId};
+use mqttiumd_contract::message_digest::MessageDigest;
 use mqttiumd_contract::properties::PublishProperties;
 use mqttiumd_contract::retained::{RetainMask, RetainedQos0};
 use mqttiumd_contract::wide::{WideAdmit, WideRetainedQos0, WideTargets};
@@ -34,6 +35,12 @@ pub(super) struct Admission<'a> {
 }
 
 impl Admission<'_> {
+    /// What the message says, made from what the log reads back at a start.
+    pub fn digest(&self, payload: &[u8]) -> MessageDigest {
+        let properties = self.properties.map(AsRef::as_ref);
+        MessageDigest::new(self.topic.as_slice(), payload, self.retain, properties)
+    }
+
     /// The same message at QoS 0, of which `kept` is kept: no copy.
     pub fn keeping(self, kept: Kept) -> Self {
         let value = self.payload.length.get() > 0;

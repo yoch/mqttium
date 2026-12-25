@@ -90,6 +90,7 @@ impl DurableStore for TwoRecipes {
             let first = Command {
                 recipe: command.recipe.clone(),
                 payload: Some(SharedBytes::copy_from(&other, other.len()).unwrap()),
+                digest: None,
             };
             let applied = self.inner.apply(&first);
             assert!(

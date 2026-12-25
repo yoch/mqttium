@@ -548,6 +548,7 @@ fn recovery_pages_are_charged_the_reviewed_figures() {
                     PublicationSeq::new(u64::from(raw)),
                 ),
                 phase: crate::contract::effects::InboundPhase::AwaitPubrel,
+                digest: crate::contract::message_digest::MessageDigest::from_be_bytes([0; 8]),
             })
             .collect();
         Input::Recovery {

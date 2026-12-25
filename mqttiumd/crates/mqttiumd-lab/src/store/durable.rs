@@ -352,6 +352,7 @@ impl FactRef<'_> {
                     packet_id,
                     publication: marker.publication,
                     phase: marker.phase,
+                    digest: marker.digest,
                 }
             }
             Self::Operation(operation, record) => {
@@ -681,7 +682,7 @@ trait Staging {
     fn charge_after(&mut self, before: &Accounts, costs: Accounts) -> Guard<()>;
     fn stage_publication(
         &mut self,
-        admit: Admission<'_>,
+        mut admit: Admission<'_>,
         payload: Option<&SharedBytes>,
     ) -> Guard<CommitFacts>;
     fn stage_release(&mut self, release: &ReleaseInbound) -> Guard<CommitFacts>;
@@ -863,7 +864,8 @@ impl Staging for DurableState {
         } else {
             false
         };
-        let (targets, inline_claims) = (admit.targets, admit.claims);
+        let targets = std::mem::take(&mut admit.targets);
+        let inline_claims = admit.claims;
         // Claimed copies are kept, for the owner that made the claims ends
         // them. Nothing is kept either of a message there is no room for.
         let expired = (expired && inline_claims.is_empty()) || admit.kept == Kept::Nothing;
@@ -1053,6 +1055,7 @@ impl Staging for DurableState {
                 exchange,
                 publication: admit.publication,
                 phase: InboundPhase::AwaitPubrel,
+                digest: admit.digest(bytes.as_slice()),
             };
             // One admission per inbound exchange: an occupied slot is
             // never taken over, whatever generation the newcomer claims.
@@ -2417,7 +2420,13 @@ impl DurableStore for MemoryStore {
             | Recipe::WideWill(_)
             | Recipe::WithClaims(_) => {
                 match (admission(recipe), will_memory::Message::of(recipe)) {
-                    (Some(admit), _) => staged.stage_publication(admit, command.payload.as_ref()),
+                    (Some(admit), _) => {
+                        let payload = command.payload.as_ref();
+                        if let (Some(given), Some(bytes)) = (command.digest, payload) {
+                            assert_eq!(given, admit.digest(bytes.as_slice()), "another message's");
+                        }
+                        staged.stage_publication(admit, payload)
+                    }
                     (None, Some(will)) => {
                         will_memory::publish(&mut staged, &will, command.payload.as_ref())
                     }
