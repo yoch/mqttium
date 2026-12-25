@@ -308,15 +308,21 @@ fn the_read_of_a_will_waits_for_one_change_of_the_line() {
     }
 }
 
-/// The read of a Will stands behind a SUBSCRIBE that the broker refuses, and
-/// its client reads nothing more: no command goes to the store for it, and its
-/// answer is never written. The read goes after it at once, on a broker that
-/// has nothing else to do.
-#[test]
-fn the_read_of_a_will_goes_after_a_packet_that_needs_no_command() {
+/// A client whose SUBSCRIBE the broker refuses, and which reads nothing more: no
+/// command goes to the store for it, and its answer is never written. The Wills
+/// are held, as while the broker starts, and are still to be read.
+fn with_a_silent_client(
+    test: impl FnOnce(
+        &mut Runtime<'_>,
+        &TurnGate,
+        ConnectionGeneration,
+        &std::sync::mpsc::Receiver<net::Write>,
+    ),
+) {
     let gate = Arc::new(TurnGate::default());
     let writer = TestWriter::DurableGated(Arc::clone(&gate));
     with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
+        runtime.owner.set_will_gated(true);
         let (silent, mut client) = peer(runtime);
         let connect = codec::Connect {
             version: codec::Version::V311,
@@ -330,11 +336,27 @@ fn the_read_of_a_will_goes_after_a_packet_that_needs_no_command() {
             &mut runtime.peers.get_mut(&silent).unwrap().io.outgoing,
             lane.into(),
         );
+        test(runtime, &gate, silent, &answers);
+    });
+}
+
+/// Whether the broker has read the Wills that are owed, and none is with the
+/// store.
+fn wills_are_read(runtime: &Runtime<'_>) -> bool {
+    let status = runtime.owner.will_status();
+    !runtime.owner.will_discovery_owed() && !status.reading && !status.admission_pending
+}
+
+/// The read of a Will stands behind a SUBSCRIBE that the broker refuses, and
+/// its client reads nothing more. The read goes after it at once, on a broker
+/// that has nothing else to do.
+#[test]
+fn the_read_of_a_will_goes_after_a_packet_that_needs_no_command() {
+    with_a_silent_client(|runtime, gate, silent, answers| {
+        runtime.owner.set_will_gated(false);
         let (sensor, _lost) = with_a_will(runtime, b"sensor");
         // The read made at the start is answered.
-        until(runtime, |r| {
-            !r.owner.will_discovery_owed() && !r.owner.will_status().reading
-        });
+        until(runtime, |r| wills_are_read(r));
         gate.close();
         runtime.close(sensor, "test_close").unwrap();
         until(runtime, |r| !r.lifecycle_inflight.is_empty());
@@ -342,13 +364,88 @@ fn the_read_of_a_will_goes_after_a_packet_that_needs_no_command() {
         until(runtime, |r| r.deferred_inputs.len() == 1);
         gate.free();
         until(runtime, |r| {
-            let status = r.owner.will_status();
-            r.lifecycle_inflight.is_empty()
-                && !r.owner.will_discovery_owed()
-                && !status.reading
-                && !status.admission_pending
+            r.lifecycle_inflight.is_empty() && wills_are_read(r)
         });
         assert_eq!(answers.try_iter().count(), 1, "the answers of the client");
+    });
+}
+
+/// The read of the Wills that a broker makes as it starts finds none. It stands
+/// behind that same SUBSCRIBE, and the change of another client behind both. The
+/// change goes after the read, on a broker that has nothing else to do: neither
+/// the packet nor the read brings an answer that would have it tried again.
+#[test]
+fn a_change_goes_after_a_read_that_finds_no_will() {
+    with_a_silent_client(|runtime, gate, silent, _| {
+        let (other, mut receiving) = connected(runtime, b"other");
+        // The end of its connection starts the time of its session.
+        let (gone, mut leaving) = peer(runtime);
+        let connect = codec::Connect {
+            expiry: SessionExpiry::After(600),
+            ..connect_packet(b"gone")
+        };
+        runtime.connect(gone, connect).unwrap();
+        assert_eq!(served_frame(runtime, &mut leaving).0, 0x20);
+        assert!(runtime.owner.will_discovery_owed());
+        gate.close();
+        runtime.close(gone, "test_close").unwrap();
+        until(runtime, |r| !r.lifecycle_inflight.is_empty());
+        runtime.packet(silent, 0x82, refused_subscribe()).unwrap();
+        until(runtime, |r| r.deferred_inputs.len() == 1);
+        runtime.last_will_scan -= Duration::from_secs(1);
+        runtime.owner.set_will_gated(false);
+        until(runtime, |r| r.deferred_inputs.len() == 2);
+        assert!(matches!(
+            runtime.deferred_inputs.back(),
+            Some(Input::DiscoverWills)
+        ));
+        runtime.packet(other, 0x82, subscribe(1)).unwrap();
+        until(runtime, |r| r.deferred_inputs.len() == 3);
+        gate.free();
+        until(runtime, |r| {
+            r.lifecycle_inflight.is_empty() && wills_are_read(r) && r.inflight.is_empty()
+        });
+        assert_eq!(left(runtime), 0, "nothing tries the change again");
+        assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
+    });
+}
+
+/// The page of a Will waits for the change of a client, and the change of
+/// another one behind it. A reload begins: no Will goes until it ends, and the
+/// page brings no answer of the store. The change behind it does not wait.
+#[test]
+fn a_change_goes_after_a_page_whose_will_does_not() {
+    let gate = Arc::new(TurnGate::default());
+    let writer = TestWriter::DurableGated(Arc::clone(&gate));
+    with_runtime_sessions(128, 128, writer, Hooks::default(), |runtime, _| {
+        let (one, _receiving) = qos0_order::client(runtime, b"one", 8);
+        let (two, mut receiving) = qos0_order::client(runtime, b"two", 8);
+        lost_sensor(runtime);
+        runtime.hold_will_page = true;
+        until(runtime, |r| {
+            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty() && r.inflight.is_empty()
+        });
+        gate.close();
+        runtime.packet(one, 0x82, subscribe(1)).unwrap();
+        until(runtime, |r| !r.inflight.is_empty());
+        let page = runtime.held_results.pop().unwrap();
+        runtime.inputs.push_back(page);
+        until(runtime, |r| r.will_page_waits());
+        runtime.packet(two, 0x82, subscribe(1)).unwrap();
+        until(runtime, |r| r.inputs.is_empty());
+        assert_eq!(left(runtime), 1, "it joined the first");
+        runtime.owner.set_will_gated(true);
+        gate.free();
+        until(runtime, |r| {
+            !r.will_page_waits() && r.inputs.is_empty() && r.inflight.is_empty()
+        });
+        assert!(!runtime.owner.will_status().admission_pending);
+        assert_eq!(left(runtime), 0, "nothing tries the change again");
+        assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
+        // The reload ends: the Will goes.
+        runtime.owner.set_will_gated(false);
+        until(runtime, |r| wills_are_read(r));
+        assert!(runtime.owner.will_retry().is_none(), "the Will was put off");
     });
 }
 
