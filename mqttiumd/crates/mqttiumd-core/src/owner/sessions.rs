@@ -2362,6 +2362,7 @@ impl Owner {
                 self.remember_finished(done)?;
             }
         }
+        self.forget_empty_set(session);
         for (_, _, done) in self.pubsub.retire_session(session) {
             self.remember_finished(done)?;
         }

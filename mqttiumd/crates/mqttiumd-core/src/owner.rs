@@ -2467,13 +2467,7 @@ impl Owner {
             self.sessions.as_mut_slice().swap(index, last);
         }
         let removed = self.sessions.pop().ok_or(CoreFault::StalePlan)?;
-        if self
-            .slots_by_session
-            .get(&removed.id)
-            .is_some_and(UnorderedIndexSet::is_empty)
-        {
-            self.slots_by_session.remove(&removed.id);
-        }
+        self.forget_empty_set(removed.id);
         self.pubsub.drop_session_cache(removed.id);
         self.pubsub.discovery_owed.remove(&removed.id);
         self.replays.forget(removed.id);
@@ -2482,6 +2476,18 @@ impl Owner {
             self.moved_session(index);
         }
         Ok(removed)
+    }
+
+    /// `session` has ended, or ends: its set of exchanges goes with the last of
+    /// them.
+    fn forget_empty_set(&mut self, session: SessionId) {
+        if self
+            .slots_by_session
+            .get(&session)
+            .is_some_and(UnorderedIndexSet::is_empty)
+        {
+            self.slots_by_session.remove(&session);
+        }
     }
 
     /// The session now at `index` was moved there from another row of the
@@ -2773,6 +2779,7 @@ impl Owner {
         }
         if self.slots[index].retired {
             self.retired_slots.remove(&index);
+            self.forget_empty_set(session);
         }
         self.unindex_slot_state(index);
     }

@@ -469,3 +469,44 @@ fn an_unbind_merges_its_acknowledgements_with_those_listed_in_one_pass() {
         .collect();
     assert_eq!(merged, (0..3 * EACH).collect::<Vec<_>>(), "slot order");
 }
+
+/// A session ends with exchanges that wait for their PUBREL, and one whose
+/// release has no answer yet: with the last of them, nothing is left of the
+/// session.
+#[test]
+fn a_session_that_ends_with_open_exchanges_leaves_nothing() {
+    let mut owner = crowded();
+    let connection = ConnectionGeneration::new(CONN + 3);
+    let from_client = |ingress_order, packet| Input::Packet {
+        connection,
+        ingress_order,
+        packet,
+    };
+    let client_id = bytes(b"c");
+    let connect = from_client(0, InboundPacket::ConnectResume { client_id });
+    let _ = applied(&mut owner, connect);
+    let packet_id = InboundPacketId::new(1).expect("non-zero");
+    let effects = applied(
+        &mut owner,
+        from_client(1, InboundPacket::Pubrel { packet_id }),
+    );
+    let Some((effect, Effect::Persist { command })) = effects.first() else {
+        panic!("a command: {effects:?}")
+    };
+    let Recipe::ReleaseInbound(release) = command.recipe.get() else {
+        panic!("a release")
+    };
+    let session = SessionId::new(3);
+    owner.retire_session(session).expect("held");
+    assert_eq!(owner.slots.len(), 1, "the release has no answer");
+    let committed = Input::StoreResult {
+        effect: *effect,
+        operation: release.operation,
+        reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::InboundReleased {
+            exchange: release.exchange,
+        })),
+    };
+    let _ = applied(&mut owner, committed);
+    assert!(owner.slots.is_empty());
+    assert!(owner.slots_by_session.is_empty(), "its set stays for ever");
+}
