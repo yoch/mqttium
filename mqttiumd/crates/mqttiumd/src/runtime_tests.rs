@@ -405,7 +405,7 @@ fn with_runtime_at(
     let mut owner = Owner::new(
         OwnerConfig {
             max_sessions: nz(max_sessions),
-            max_routes: nz(128),
+            max_routes: nz(max_sessions.max(128)),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
@@ -430,10 +430,15 @@ fn with_runtime_at(
         owner.enable_inline_claims();
         owner.enable_delegated_deliveries();
     }
+    // A test that asks for more sessions than the others may have them connected.
+    let connections = if max_sessions > 128 { 128 } else { 16 };
     let mut runtime = Runtime {
         progress: 0,
         wake: writer.wake.clone(),
-        limits: Limits::BOUNDED,
+        limits: Limits {
+            connections,
+            ..Limits::BOUNDED
+        },
         listeners: crate::security::ListenerRuntime::single(None),
         security: None,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
@@ -486,13 +491,13 @@ fn with_runtime_at(
         epoch,
         writer: StoreHandle::Threaded(&mut writer),
         events,
-        peers: PeerTable::new(16),
+        peers: PeerTable::new(connections),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         room_wanted: true,
         arriving: Arc::new(net::Arriving::new(u64::MAX)),
         ready_raw: Vec::new(),
-        pending_peers: PendingPeers::new(16),
+        pending_peers: PendingPeers::new(connections),
         capacity_waiters: 0,
         retiring: Retiring::default(),
         newcomers: Vec::new(),
@@ -12686,6 +12691,8 @@ mod answers_ahead_of_older_ones;
 mod boot_timer_stop;
 #[path = "runtime_tests/business_room.rs"]
 mod business_room;
+#[path = "runtime_tests/changes_together.rs"]
+mod changes_together;
 #[path = "runtime_tests/check_deadline_busy.rs"]
 mod check_deadline_busy;
 #[path = "runtime_tests/check_pool_schedules.rs"]

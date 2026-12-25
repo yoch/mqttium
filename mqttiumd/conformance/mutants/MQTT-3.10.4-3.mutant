@@ -11,14 +11,14 @@ index 07edabac3..8e69d6cad 100644
 +    abandoned: BTreeSet<DeliveryId>,
      /// These publications (`open_stored`).
      pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
-     pub(super) control: Option<Control>,
+     /// The subscription changes that are with the store.
 @@ -1179,6 +1182,7 @@ impl State {
              discovery_owed: BTreeSet::new(),
              qos0_holds: BTreeMap::new(),
              qos0_holds_told: alloc::vec::Vec::new(),
 +            abandoned: BTreeSet::new(),
              pending_non_inline_pubs: BTreeSet::new(),
-             control: None,
+             changes: super::changes::Changes::new(),
              retained: RetainedList::new(max_sessions, config.payload_bytes.get()),
 @@ -2943,6 +2947,11 @@ impl Owner {
          }

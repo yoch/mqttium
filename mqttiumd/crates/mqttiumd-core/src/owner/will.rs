@@ -268,10 +268,10 @@ impl Owner {
     }
     /// Whether a read of the Will inventory is owed and the owner would
     /// start it now (`plan_will_discover`): no read and no admission of a
-    /// Will in flight, no subscription change pending, and no Will that
-    /// waits for a receipt. The session
-    /// lifecycle operations neither hold it nor wait for it. A request for
-    /// one meanwhile changes nothing.
+    /// Will in flight, and no Will that waits for a receipt. The session
+    /// lifecycle operations neither hold it nor wait for it, and the
+    /// subscription changes in flight hold the page that it brings. A request
+    /// for one meanwhile changes nothing.
     #[must_use]
     pub fn will_discovery_startable(&self) -> bool {
         !self.wills.gated
@@ -279,7 +279,6 @@ impl Owner {
             && !self.wills.waits
             && self.wills.read.is_none()
             && self.wills.flight.is_none()
-            && !self.pubsub.control_pending()
     }
     /// Whether nothing is gained by waiting before the read owed: a Will
     /// came due since the last pass over them began, or the pass under way
@@ -459,11 +458,11 @@ impl Owner {
             }));
         }
         // Its command names its receivers and the revision of the routes: it
-        // waits for the subscription change and the lifecycle operations in
+        // waits for the subscription changes and the lifecycle operations in
         // flight that may move them. The changes that follow wait for it
         // (`will_holds_changes`), and those operations go behind it on its
         // lane (`dispatch`).
-        if self.pubsub.control_pending() || self.lifecycle_mutates_routes() {
+        if self.lifecycle_mutates_routes() {
             return Err(super::pubsub::blocked());
         }
         if !self.receipts.will_available() {
@@ -472,6 +471,7 @@ impl Owner {
                 retry: self.retry_deadline(draft)?,
             }));
         }
+        self.no_change_in_flight(draft)?;
         // A deferred Will is read again at the retry deadline.
         let mut defer = |reason| -> Result<super::Change, Stop> {
             let retry = self.retry_deadline(draft)?;

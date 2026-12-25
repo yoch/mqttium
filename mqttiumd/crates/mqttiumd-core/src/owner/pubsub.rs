@@ -38,6 +38,11 @@ pub(super) struct Control {
     pub(super) packet: InboundPacket,
     pub(super) results: FilterResults,
     pub(super) changes: BoundedVec<GrantedSubscriptionChange>,
+    /// The filters that its session does not hold yet.
+    pub(super) adds: usize,
+    /// The number of all the subscriptions that it names: the one the owner
+    /// held when it sent it.
+    pub(super) sent: Revision,
     pub(super) in_flight: InFlight,
 }
 
@@ -1005,7 +1010,8 @@ pub(super) struct State {
     pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, bool, bool)>,
     /// These publications (`open_stored`).
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
-    pub(super) control: Option<Control>,
+    /// The subscription changes that are with the store.
+    pub(super) changes: super::changes::Changes,
     pub(super) retained: RetainedList,
     outgoing_limit: u64,
     pub(super) volatile: VolatileQueue,
@@ -1113,6 +1119,8 @@ pub(super) enum Change {
     },
     Control(alloc::boxed::Box<Control>),
     ControlEnd {
+        session: SessionId,
+        /// The number of all the subscriptions from then on.
         revision: Option<Revision>,
         /// Where its replays that come in pages start.
         cutoff: Option<Revision>,
@@ -1279,7 +1287,7 @@ impl State {
             qos0_holds: BTreeMap::new(),
             qos0_holds_told: alloc::vec::Vec::new(),
             pending_non_inline_pubs: BTreeSet::new(),
-            control: None,
+            changes: super::changes::Changes::new(),
             retained: RetainedList::new(max_sessions, config.payload_bytes.get()),
             outgoing_limit: config.outgoing_bytes,
             volatile: VolatileQueue::new(super::entries(config.max_exchanges), max_sessions),
@@ -1365,7 +1373,7 @@ impl State {
         );
         if !new
             && self.connections.is_empty()
-            && self.control.is_none()
+            && self.changes.is_empty()
             && self.volatile.is_empty()
             && self.deliveries.is_empty()
         {
@@ -1529,19 +1537,12 @@ impl State {
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
         self.retained.late_at(token).is_some()
             || self.retained.kept_until(token).is_some()
-            || self
-                .control
-                .as_ref()
-                .is_some_and(|c| c.in_flight.deadline() == Some(token))
+            || self.changes.by_deadline(token).is_some()
             || self.deliveries.deadline_is_live(token)
     }
 
     pub(super) fn known(&self, operation: OperationId) -> Option<Finished> {
         self.deliveries.known_claim_result(operation)
-    }
-
-    pub(super) fn control_pending(&self) -> bool {
-        self.control.is_some()
     }
 }
 
@@ -2208,7 +2209,7 @@ impl Owner {
             // session exists. A session keeps its revision until it ends,
             // and the route revision moves with a subscription change or
             // the end of a session. None is open when the command leaves
-            // (`routes_may_move`); a later change reaches the store behind
+            // (`routes_at_rest`); a later change reaches the store behind
             // it, and a later end waits for its answer.
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
@@ -2311,11 +2312,12 @@ impl Owner {
         // UNSUBSCRIBE stops new messages from the moment it is taken
         // (MQTT-3.10.4-2), and the copies that a SUBSCRIBE commits close the
         // lane before the next message (`hold_qos0`).
-        if let Some(change) = &self.pubsub.control
-            && (change.session == source.id
-                || selected.iter().any(|to| to.session == change.session))
+        let changes = &self.pubsub.changes;
+        if !changes.is_empty()
+            && (changes.of(source.id).is_some()
+                || selected.iter().any(|to| changes.of(to.session).is_some()))
         {
-            return Err(blocked());
+            return Err(Self::after_changes(draft));
         }
         if selected.len() == 0 {
             draft.emit(|| Effect::Qos0Dropped {
@@ -2911,25 +2913,27 @@ impl Owner {
         Ok(changed(Change::Settings { index, value }))
     }
 
+    /// The subscription change in flight that came on this connection.
+    fn change_of(&self, session: SessionId, connection: ConnectionGeneration) -> Option<&Control> {
+        (self.pubsub.changes.of(session)).filter(|c| c.connection.generation == connection)
+    }
+
     pub(super) fn control_collision(
         &self,
+        session: SessionId,
         connection: ConnectionGeneration,
         packet: &InboundPacket,
     ) -> bool {
-        let Some(control) = &self.pubsub.control else {
+        let (InboundPacket::Publish {
+            packet_id: Some(id),
+            ..
+        }
+        | InboundPacket::Pubrel { packet_id: id }) = packet
+        else {
             return false;
         };
-        if control.connection.generation != connection {
-            return false;
-        }
-        match packet {
-            InboundPacket::Publish {
-                packet_id: Some(id),
-                ..
-            }
-            | InboundPacket::Pubrel { packet_id: id } => *id == control.packet_id,
-            _ => false,
-        }
+        self.change_of(session, connection)
+            .is_some_and(|control| control.packet_id == *id)
     }
 
     /// Correlates an ACK to the current occurrence eligible on this exact
@@ -3272,15 +3276,20 @@ impl Owner {
                 draft,
             );
         }
-        if let Some(control) = &self.pubsub.control {
-            if control.connection == key && control.packet_id == packet_id {
-                return Self::plan_close(
-                    connection,
-                    Some(session_index),
-                    CloseReason::ProtocolError,
-                    draft,
-                );
-            }
+        if self
+            .change_of(session.id, connection)
+            .is_some_and(|control| control.packet_id == packet_id)
+        {
+            return Self::plan_close(
+                connection,
+                Some(session_index),
+                CloseReason::ProtocolError,
+                draft,
+            );
+        }
+        // One change of a session at a time. This one waits for its own, or for
+        // a place: that closes no group.
+        if self.pubsub.changes.of(session.id).is_some() || !self.pubsub.changes.open() {
             return Err(blocked());
         }
         if self.pubsub.connection(connection).is_none() {
@@ -3291,7 +3300,7 @@ impl Owner {
                 draft,
             );
         }
-        let (changes, results) = self.subscription_changes(session.id, packet)?;
+        let (changes, results, adds) = self.subscription_changes(session.id, packet, draft)?;
         if changes.is_empty() {
             draft.frame(
                 key,
@@ -3334,11 +3343,12 @@ impl Owner {
                 .map_err(|_| IMPOSSIBLE)?;
         }
         let operation = self.operation(draft)?;
+        let sent = self.route_revision.ok_or(IMPOSSIBLE)?;
         let update = UpdateSubscriptions {
             operation,
             session: session.id,
             session_revision: session.revision,
-            route_revision: self.route_revision.ok_or(IMPOSSIBLE)?,
+            route_revision: sent,
             changes,
         };
         let recipe = if (self.lifecycle_enabled || self.message_now.is_some()) && subscribing {
@@ -3366,6 +3376,8 @@ impl Owner {
             packet: packet.clone(),
             results,
             changes: control_changes,
+            adds,
+            sent,
             in_flight,
         }))))
     }
@@ -3389,19 +3401,25 @@ impl Owner {
         ))
     }
 
+    /// What `packet` changes, the answer to each filter, and how many filters
+    /// it adds to the session. A filter that finds no room waits for the end of
+    /// the changes in flight, which may leave some, and is refused without any.
     fn subscription_changes(
         &self,
         session: SessionId,
         packet: &InboundPacket,
-    ) -> Result<(BoundedVec<GrantedSubscriptionChange>, FilterResults), Stop> {
+        draft: &mut Draft,
+    ) -> Result<(BoundedVec<GrantedSubscriptionChange>, FilterResults, usize), Stop> {
         let mut changes = BoundedVec::with_capacity(MAX_FILTERS)?;
+        let mut adds = 0;
         let mut codes = [0u8; MAX_FILTERS];
         let mut len = 0usize;
         match packet {
             InboundPacket::Subscribe {
                 filters, denied, ..
             } => {
-                let mut remaining = self.routes.capacity() - self.routes.len();
+                let taken = self.routes.len() + self.pubsub.changes.added();
+                let room = self.routes.capacity().saturating_sub(taken);
                 for item in filters.as_slice() {
                     if denied & (1 << len) != 0 {
                         codes[len] = 0x87;
@@ -3425,12 +3443,15 @@ impl Owner {
                             .route_by_key
                             .contains_key(&(session, item.filter.clone()));
                     if !replacing {
-                        if remaining == 0 {
+                        if adds == room {
+                            if !self.pubsub.changes.is_empty() {
+                                return Err(Self::after_changes(draft));
+                            }
                             codes[len] = 0x97;
                             len += 1;
                             continue;
                         }
-                        remaining -= 1;
+                        adds += 1;
                     }
                     let granted = item.qos;
                     codes[len] = granted.to_wire();
@@ -3487,6 +3508,7 @@ impl Owner {
         Ok((
             changes,
             FilterResults::new(&codes[..len]).map_err(|_| IMPOSSIBLE)?,
+            adds,
         ))
     }
 
@@ -4206,11 +4228,7 @@ impl Owner {
         {
             return Ok(Some(change));
         }
-        let control = self
-            .pubsub
-            .control
-            .as_ref()
-            .filter(|c| c.in_flight.operation == operation);
+        let control = self.pubsub.changes.by_operation(operation);
         let delivery = self
             .pubsub
             .deliveries
@@ -4251,12 +4269,12 @@ impl Owner {
                 draft.receipt_consumed = Some(operation);
                 let done = finished(CommandPhase::Consumed, Some(facts));
                 if let Some(c) = control {
-                    let revision = self
-                        .route_revision
-                        .ok_or(IMPOSSIBLE)?
-                        .checked_next()
-                        .map_err(|_| Stop::Exhausted(Exhaustion::IdentityCounter))?;
-                    let (cutoff, copies) = match facts {
+                    // The answer to a command asked for again may come behind
+                    // those of later ones: it is compared with the number that
+                    // the change names, and the highest one is kept.
+                    let held = self.route_revision.ok_or(IMPOSSIBLE)?;
+                    let ahead = self.pubsub.changes.len() as u64;
+                    let (revision, cutoff, copies) = match facts {
                         CommitFacts::SubscriptionsChanged {
                             session,
                             route_revision,
@@ -4264,11 +4282,12 @@ impl Owner {
                             cutoff_rev,
                             ..
                         } if session == c.session
-                            && route_revision == revision
+                            && route_revision > c.sent
+                            && route_revision.get().saturating_sub(held.get()) <= ahead
                             && (cutoff_rev.is_none()
                                 || self.owes_replay(session, c.changes.as_slice())) =>
                         {
-                            (cutoff_rev, replayed_qos0 != 0)
+                            (held.max(route_revision), cutoff_rev, replayed_qos0 != 0)
                         }
                         _ => {
                             return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
@@ -4276,6 +4295,7 @@ impl Owner {
                     };
                     self.control_answer(c, c.results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
+                        session: c.session,
                         revision: Some(revision),
                         cutoff,
                         copies,
@@ -4473,6 +4493,7 @@ impl Owner {
                     }
                     self.control_answer(c, results, draft)?;
                     return Ok(Some(changed(Change::ControlEnd {
+                        session: c.session,
                         revision: None,
                         cutoff: None,
                         copies: false,
@@ -4632,11 +4653,8 @@ impl Owner {
             .late_at(token)
             .map(|flight| &flight.in_flight)
             .or_else(|| {
-                self.pubsub
-                    .control
-                    .as_ref()
+                (self.pubsub.changes.by_deadline(token))
                     .map(|c| &c.in_flight)
-                    .filter(|f| f.deadline() == Some(token))
                     .or_else(|| {
                         self.pubsub
                             .deliveries
@@ -4684,7 +4702,7 @@ impl Owner {
     /// overwrites no newer value.
     /// One is stored already, or its source's session gone, it is dropped.
     ///
-    /// It passes the gate of a PUBLISH (`routes_may_move`), and nothing it
+    /// It passes the gate of a PUBLISH (`routes_at_rest`), and nothing it
     /// waits for waits for it: a session command is held for the route
     /// commands with the writer (the sink's `inflight_route_ops`), and a
     /// fenced command is not one of them.
@@ -4703,9 +4721,7 @@ impl Owner {
             return Ok(changed(Change::RetainedDropped { token }));
         };
         // First: behind an older one that waits for the same, it goes next.
-        if self.routes_may_move() {
-            return Err(blocked());
-        }
+        self.routes_at_rest(draft)?;
         if !self.pubsub.retained.goes_next(kept) {
             let deadline = self.arm_deadline(draft)?;
             return Ok(changed(Change::RetainedKept { token, deadline }));
@@ -5368,15 +5384,13 @@ impl Owner {
         self.pubsub.volatile.holders()
     }
 
-    /// Whether `operation` is that of the SUBSCRIBE in flight: its commit
+    /// Whether `operation` is that of a SUBSCRIBE in flight: its commit
     /// is answered by a SUBACK, and its retained values follow it. An
     /// UNSUBSCRIBE's is not.
     #[must_use]
     pub fn subscribe_in_flight(&self, operation: OperationId) -> bool {
-        self.pubsub.control.as_ref().is_some_and(|control| {
-            control.in_flight.operation == operation
-                && matches!(control.packet, InboundPacket::Subscribe { .. })
-        })
+        (self.pubsub.changes.by_operation(operation))
+            .is_some_and(|control| matches!(control.packet, InboundPacket::Subscribe { .. }))
     }
 
     /// A message published at QoS 0 enters the lanes of its receivers. Those
@@ -5480,7 +5494,7 @@ impl Owner {
     }
 
     pub(super) fn inline_claims_globally_allowed(&self) -> bool {
-        self.inline_claim_enabled && !self.page_reads_wait && self.pubsub.control.is_none()
+        self.inline_claim_enabled && !self.page_reads_wait && self.pubsub.changes.is_empty()
     }
 
     /// Whether no other publication of `session` forbids to claim one with
@@ -6022,14 +6036,15 @@ impl Owner {
                     self.hand_discovery_owed(session);
                 }
             }
-            Change::Control(control) => self.pubsub.control = Some(*control),
+            Change::Control(control) => self.pubsub.changes.push(control)?,
             Change::ControlEnd {
+                session,
                 revision,
                 cutoff,
                 copies,
                 finished,
             } => {
-                let control = self.pubsub.control.take().ok_or(stale)?;
+                let control = self.pubsub.changes.take(session).ok_or(stale)?;
                 if let Some(revision) = revision {
                     if matches!(control.packet, InboundPacket::Subscribe { .. }) {
                         self.note_subscriber(&control);
@@ -6124,7 +6139,7 @@ impl Owner {
                 let owed_retained = page_session.is_some_and(|s| self.pubsub.retained.owes(s));
                 let no_pending_non_inline = page_session
                     .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
-                    && self.pubsub.control.is_none()
+                    && self.pubsub.changes.is_empty()
                     && !owed_retained;
                 let (page_items, left_out, frontier) = match input {
                     Input::WorkPage {
@@ -6196,7 +6211,7 @@ impl Owner {
                         && whole
                         && !known_only
                         && self.inline_claim_enabled
-                        && self.pubsub.control.is_none()
+                        && self.pubsub.changes.is_empty()
                         && !owed_retained
                         && let Some(high) = next.or(last)
                         && self
@@ -6394,9 +6409,8 @@ impl Owner {
                 resolution,
                 armed,
             } => {
-                let control = self.pubsub.control.as_mut().map(|c| &mut c.in_flight);
-                if let Some(in_flight) = control.filter(|f| f.operation == operation) {
-                    in_flight.still_unknown(phase, resolution, armed);
+                if let Some(control) = self.pubsub.changes.by_operation_mut(operation) {
+                    control.in_flight.still_unknown(phase, resolution, armed);
                 } else if self.pubsub.retained.wait_on(operation, |in_flight| {
                     in_flight.still_unknown(phase, resolution, armed);
                 }) {

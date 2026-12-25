@@ -1,7 +1,7 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3746,11 +3746,19 @@ impl Owner {
-         if self.control_collision(connection, packet) {
+@@ -3855,10 +3855,18 @@
+         if self.control_collision(session.id, connection, packet) {
              return protocol_error(draft);
          }
 +        // MUTANT pending-admission-repeat-ungated: a PUBLISH repeating an
@@ -15,8 +15,7 @@
          // for less (`plan_qos0_packet`).
          if let InboundPacket::Publish { qos, retain, .. } = packet
              && (*qos != Qos::AtMostOnce || *retain)
-             && self.routes_may_move()
 +            && !pending_repeat
          {
-             return Err(pubsub::blocked());
+             self.routes_at_rest(draft)?;
          }

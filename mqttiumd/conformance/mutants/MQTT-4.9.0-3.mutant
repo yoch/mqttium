@@ -1,9 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index ced239a..204cce6 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3746,6 +3746,20 @@ impl Owner {
-         if self.control_collision(connection, packet) {
+@@ -3862,6 +3862,20 @@
+         if self.control_collision(session.id, connection, packet) {
              return protocol_error(draft);
          }
 +        // MUTANT MQTT-4.9.0-3: an inbound QoS 1 or QoS 2 PUBLISH is not

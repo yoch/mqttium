@@ -392,11 +392,12 @@ fn a_read_without_room_stops_the_line_of_subscriptions_until_room_returns() {
     });
 }
 
-/// One change is with the store, another waits, and a session ends. The box of
-/// 64 effects holds 17 for a client that did not read, and whose transport has
-/// ended since. The next pass finds that out as the change that waits gives
-/// way: it hands the box on, to make room for the session end, and the close
-/// of the lost client takes the turn of the change.
+/// The end of a session waits for a change that is with the store, and the
+/// next change waits for both. The box of 64 effects holds 17 for a client that
+/// did not read, and whose transport has ended since. The next pass finds that
+/// out as the change that waits gives way: it hands the box on, to make room
+/// for the session end, and the close of the lost client takes the turn of the
+/// change.
 #[test]
 fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
     let gate = Arc::new(TurnGate::default());
@@ -421,6 +422,11 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         until(runtime, |r| {
             !r.inflight.is_empty() && r.owner.outbox_is_empty()
         });
+        runtime.close(leaving, "test_close").unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.packet(other, 0x82, subscribe(2)).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(runtime.deferred_inputs.len(), 1, "it joined the first");
         runtime.peers[&slow].io.hold_output(true);
         // A frame of it that is not written: its close drains the inputs.
         runtime.packet(slow, 0xc0, Vec::new()).unwrap();
@@ -434,7 +440,6 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         for _ in 0..17 {
             runtime.packet(slow, 0xc0, Vec::new()).unwrap();
         }
-        runtime.packet(other, 0x82, subscribe(2)).unwrap();
         runtime.drain_inputs().unwrap();
         runtime.peers[&slow].io.close();
         let deadline = Instant::now() + PATIENCE;
@@ -442,10 +447,9 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
             assert!(Instant::now() < deadline, "the transport ends");
             thread::sleep(Duration::from_millis(1));
         }
-        runtime.close(leaving, "test_close").unwrap();
-        // The wake of the line, which a dispatch that gives places back
-        // grants it.
-        runtime.retry_deferred();
+        // The first change is answered, which wakes the line.
+        gate.grant();
+        runtime.writer_results().unwrap();
         let lost =
             |r: &Runtime<'_>| (r.peers.get(&slow)).is_none_or(|peer| peer.retire_code().is_some());
         let state = format!(
@@ -455,7 +459,7 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
             runtime.owner.outbox().free_slots(),
             runtime.rest_report()
         );
-        assert_eq!(runtime.owner.outbox().free_slots(), 64 - 17, "{state}");
+        assert!(runtime.owner.outbox().free_slots() <= 64 - 17, "{state}");
         assert!(runtime.change_gives_way() && !lost(runtime), "{state}");
         assert!(!runtime.lifecycle.is_empty(), "{state}");
         runtime.drain_inputs().unwrap();

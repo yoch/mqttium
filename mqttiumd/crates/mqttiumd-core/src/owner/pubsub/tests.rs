@@ -2099,7 +2099,7 @@ fn replay_range_exhaustion_refuses_before_any_counter_projection_or_effect_mutat
         "replay_reservation_wrapped_or_submitted_a_partial_range"
     );
     assert_eq!(owner.counters, before);
-    assert!(owner.pubsub.control.is_none() && owner.routes.is_empty());
+    assert!(owner.pubsub.changes.is_empty() && owner.routes.is_empty());
     assert!(drain(&mut owner).is_empty());
 }
 #[test]
@@ -3479,8 +3479,9 @@ fn message_expiry_every_clocked_product_subscription_freezes_the_observation_and
     );
     let deadline = owner
         .pubsub
-        .control
-        .as_ref()
+        .changes
+        .iter()
+        .next()
         .unwrap()
         .in_flight
         .deadline()
@@ -4523,7 +4524,7 @@ fn message_expiry_clocked_subscription_reserves_all_replay_work_before_drawing_i
         "clocked_subscription_exceeded_work_grant"
     );
     assert_eq!(owner.counters, counters);
-    assert!(owner.pubsub.control.is_none());
+    assert!(owner.pubsub.changes.is_empty());
     assert!(drain(&mut owner).is_empty());
 }
 

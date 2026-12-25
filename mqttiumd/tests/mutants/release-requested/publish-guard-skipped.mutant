@@ -1,7 +1,7 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3746,11 +3746,13 @@ impl Owner {
-         if self.control_collision(connection, packet) {
+@@ -3855,12 +3855,15 @@
+         if self.control_collision(session.id, connection, packet) {
              return protocol_error(draft);
          }
 +        // MUTANT publish-guard-skipped: a PUBLISH for the store no longer
@@ -10,8 +10,10 @@
          // for less (`plan_qos0_packet`).
          if let InboundPacket::Publish { qos, retain, .. } = packet
              && (*qos != Qos::AtMostOnce || *retain)
--            && self.routes_may_move()
 +            && !self.lifecycle.is_empty()
          {
-             return Err(pubsub::blocked());
+-            self.routes_at_rest(draft)?;
++            return Err(pubsub::blocked());
          }
+         match packet {
+             InboundPacket::Subscribe { .. }
