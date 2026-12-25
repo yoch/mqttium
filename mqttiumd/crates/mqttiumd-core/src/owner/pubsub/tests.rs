@@ -963,6 +963,7 @@ fn flight(sequence: u64) -> InFlight {
             owner: LogicalOwnerId::new(4),
             sequence: EffectSeq::new(sequence),
         }),
+        store_answered: true,
     }
 }
 

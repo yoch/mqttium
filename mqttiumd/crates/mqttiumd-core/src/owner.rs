@@ -549,6 +549,10 @@ struct InFlight {
     /// Read through [`InFlight::deadline`].
     deadline: DeadlineToken,
     answers: Answers,
+    /// The store has said something of it, if only that it does not know. A
+    /// deadline that passes says nothing: the command may still be on its way
+    /// to the store. Not kept for a session command.
+    store_answered: bool,
 }
 
 /// The token of an operation for which no deadline is armed. Deadline
@@ -563,8 +567,10 @@ impl InFlight {
         (self.deadline != NO_DEADLINE).then_some(self.deadline)
     }
 
-    /// Its outcome is not known yet: `resolution`, or the deadline `armed`
-    /// alone, brings the next answer. The answers asked before still count.
+    /// Its outcome is not known yet. Its deadline has passed, and `resolution`
+    /// brings the next answer; or the store has answered that it does not know,
+    /// and the deadline that runs does, `armed` if there was none. The answers
+    /// asked before still count.
     fn still_unknown(
         &mut self,
         phase: CommandPhase,
@@ -572,6 +578,7 @@ impl InFlight {
         armed: Option<DeadlineToken>,
     ) {
         self.phase = phase;
+        self.store_answered |= resolution.is_none();
         if let Some((deadline, effect)) = resolution {
             self.deadline = deadline;
             let asked = core::mem::replace(&mut self.answers, Answers::new(effect));
@@ -4212,6 +4219,7 @@ impl Owner {
             phase,
             deadline,
             answers: Answers::new(persist),
+            store_answered: false,
         })
     }
 
@@ -4762,15 +4770,15 @@ impl Owner {
         }
     }
 
-    /// Whether the command `operation`, of a PUBLISH or of a Will, waits for its
-    /// first answer.
-    fn awaits_first_answer(&self, operation: OperationId) -> bool {
+    /// Whether the command `operation`, of a PUBLISH or of a Will, has no answer
+    /// and its deadline has not passed.
+    fn is_submitted(&self, operation: OperationId) -> bool {
         match self.slot_by_op.get(&operation) {
             Some(&slot) => matches!(
                 &self.slots[slot].state,
                 SlotState::AdmissionPending(f, _) if f.phase == CommandPhase::Submitted
             ),
-            None => self.wills.awaits_answer_of(operation),
+            None => self.wills.is_submitted(operation),
         }
     }
 
@@ -6336,15 +6344,7 @@ impl Owner {
                 let unknown_now = in_flight.phase == CommandPhase::Submitted
                     && phase == CommandPhase::Indeterminate;
                 let operation = in_flight.operation;
-                in_flight.phase = phase;
-                if let Some((deadline, effect)) = resolution {
-                    in_flight.deadline = deadline;
-                    let prev = core::mem::replace(&mut in_flight.answers, Answers::new(effect));
-                    in_flight.answers = prev.with(effect);
-                }
-                if let Some(deadline) = armed {
-                    in_flight.deadline = deadline;
-                }
+                in_flight.still_unknown(phase, resolution, armed);
                 self.index_slot_state(slot);
                 if unknown_now {
                     self.claims_unknown(operation);

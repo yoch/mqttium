@@ -5671,7 +5671,7 @@ impl Owner {
                 for idx in &sd.inline_pending {
                     let d = self.pubsub.deliveries.row(idx);
                     if let Phase::InlineClaimPending(op) = &d.phase {
-                        if !self.awaits_first_answer(*op) {
+                        if !self.is_submitted(*op) {
                             return None;
                         }
                     } else {
@@ -5687,7 +5687,7 @@ impl Owner {
                     match &d.phase {
                         Phase::AwaitPuback => {}
                         Phase::ClaimPending(f) if f.phase == CommandPhase::Submitted => {}
-                        Phase::InlineClaimPending(op) if self.awaits_first_answer(*op) => {}
+                        Phase::InlineClaimPending(op) if self.is_submitted(*op) => {}
                         _ => return None,
                     }
                 }
