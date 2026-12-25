@@ -919,6 +919,25 @@ fn once_free<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// A client that sends at once many more messages at QoS 1 than its Receive
+/// Maximum is not closed: each waits for a place, and is answered in order.
+#[test]
+fn messages_at_qos_1_past_the_receive_maximum_wait_for_a_place() {
+    small("max_inflight_messages 3\n", |broker| {
+        let mut client = Client::open(broker.addr, "sender");
+        client.send(&connect("sender", true, KEEP, None));
+        assert_eq!(client.expect(0x20)[1], 0);
+        let burst: Vec<u8> = (1..=300)
+            .flat_map(|id| publish("to/nobody", 1, false, id, None, b"burst"))
+            .collect();
+        client.send(&burst);
+        for id in 1..=300_u16 {
+            assert_eq!(client.expect(0x40)[..2], id.to_be_bytes());
+        }
+        client.disconnect();
+    });
+}
+
 /// `max_inflight_messages`, under and over its default: the CONNACK announces
 /// it, a client opens as many exchanges at QoS 2, and one more is refused; the
 /// session keeps those it opened, and ends them on its next connection.

@@ -1,7 +1,7 @@
 {
   "module": "MReadBehindEnd.tla",
   "status": "refinement",
-  "summary": "What may end an MQTT connection while a publication waits for a slot of the receive window (records 0060 and 0076 point 5 with its amendment): a DISCONNECT, packets that do not decode, a second CONNECT, a publication beyond what the window can become, the end of the peer's input and a failure of the transport after any prefix of the stream (Runtime::judge_prefix, Runtime::blocking_decision, Runtime::take_up_decoded_prefix, Peer::overtakes_deferred, Runtime::cold_peer_prelude, Runtime::retry_deferred_publish in runtime.rs). One plain connection of the default single-owner runtime. Runtime::close_decided reads the decoded prefix before a close the broker decides for its own reason (the lookahead bound, the wire progress deadline, the connection deadlines, a take-over); mut-held-unjudged, mut-deadline-unjudged and mut-own-unjudged keep the code before that repair.",
+  "summary": "What may end an MQTT connection while a publication waits for a slot of the receive window (records 0060 and 0076 point 5 with its amendment): a DISCONNECT, packets that do not decode, a second CONNECT, a publication beyond what the window can become, the end of the peer's input and a failure of the transport after any prefix of the stream (Runtime::judge_prefix, Runtime::blocking_decision, Runtime::take_up_decoded_prefix, Peer::overtakes_deferred, Runtime::cold_peer_prelude, Runtime::retry_deferred_publish in runtime.rs). One plain connection of the default single-owner runtime. Runtime::close_decided reads the decoded prefix before a close the broker decides for its own reason (the lookahead bound, the connection deadlines, a take-over); mut-held-unjudged and mut-own-unjudged keep the code before that repair.",
   "issues": [
     672
   ],
@@ -59,7 +59,7 @@
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
-      "test": "a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts"
+      "test": "publications_at_qos_1_past_the_window_leave_the_close_to_the_disconnect"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/disconnect_behind_deferred.rs",
@@ -132,7 +132,7 @@
       ]
     },
     {
-      "config": "MReadBehindEnd-code-deadline.cfg",
+      "config": "MReadBehindEnd-code-qos1.cfg",
       "expect": "pass",
       "invariants": [
         "CloseFactsFirst"
@@ -161,7 +161,7 @@
       "invariant": "CloseFactsFirst"
     },
     {
-      "config": "MReadBehindEnd-mut-deadline-unjudged.cfg",
+      "config": "MReadBehindEnd-mut-qos1.cfg",
       "expect": "violation",
       "invariant": "CloseFactsFirst"
     },

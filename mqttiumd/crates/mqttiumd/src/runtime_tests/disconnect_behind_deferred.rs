@@ -262,6 +262,9 @@ enum Setup {
     /// client has read before its transport published the progress: the burst's
     /// first packet, the QoS 1 publication `OVER`, waits for that progress.
     PendingTerminal,
+    /// `PendingTerminal`, `OVER` at QoS 2: once it has the place, every place
+    /// waits for a PUBREL.
+    PendingTerminalQos2,
     /// MQTT 5, the window full of QoS 2 exchanges whose PUBRECs are written:
     /// the burst's first packet, the QoS 1 publication `OVER`, exceeds the
     /// Receive Maximum.
@@ -367,7 +370,9 @@ fn burst_after_watching(
         assert_eq!(served_frame(runtime, &mut client), (0x90, vec![0, 1, 1]));
     }
     let qos2 = match setup {
-        Setup::PendingTerminal | Setup::PendingTerminalEnding => LAST - 1,
+        Setup::PendingTerminal | Setup::PendingTerminalQos2 | Setup::PendingTerminalEnding => {
+            LAST - 1
+        }
         _ => LAST,
     };
     for id in 1..=qos2 {
@@ -392,14 +397,18 @@ fn burst_after_watching(
         Setup::Legacy | Setup::LegacySubscribed | Setup::LegacyKeepAlive => {
             wire_publish(2, qos2 + 1, false)
         }
-        Setup::PendingTerminal | Setup::PendingTerminalEnding => {
+        Setup::PendingTerminal | Setup::PendingTerminalQos2 | Setup::PendingTerminalEnding => {
             runtime.peers[&source].io.pause_wire_progress(true);
             runtime.packet(source, 0x32, publish_body(LAST)).unwrap();
             until(runtime, |r| {
                 r.frames.values().any(|p| p.kind == FrameKind::Puback)
             });
             assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
-            wire_publish(1, OVER, true)
+            wire_publish(
+                1 + u8::from(matches!(setup, Setup::PendingTerminalQos2)),
+                OVER,
+                true,
+            )
         }
         Setup::Exceeding => wire_publish(1, OVER, true),
     };
@@ -656,6 +665,31 @@ fn a_publication_beyond_the_receive_maximum_decoded_before_a_reset_publishes_the
     );
 }
 
+/// Publications at QoS 1 past the Receive Maximum, decoded with the
+/// DISCONNECT behind them: each would have a place in its turn, so none of
+/// them ends the connection before the client does.
+#[test]
+fn publications_at_qos_1_past_the_window_leave_the_close_to_the_disconnect() {
+    let mut between = Vec::new();
+    for id in OVER + 1..OVER + 4 {
+        between.extend_from_slice(&wire_publish(1, id, true));
+    }
+    for end in [End::Fin, End::ResetUnread] {
+        with_runtime(128, |runtime, directory| {
+            let outcome = burst_after(
+                runtime,
+                directory,
+                Setup::PendingTerminal,
+                &between,
+                DISCONNECT_5,
+                end,
+            );
+            assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
+            assert!(outcome.will.is_none(), "the Will was published");
+        });
+    }
+}
+
 /// A DISCONNECT with Reason Code 0x04 (Disconnect with Will Message)
 /// decides the close with its facts: the Will is published.
 #[test]
@@ -845,7 +879,7 @@ fn a_pubrel_read_after_a_malformed_packet_by_a_waiting_connection_is_not_applied
 #[test]
 fn one_pending_release_excuses_one_publication_over_the_window() {
     will_published(
-        Setup::PendingTerminal,
+        Setup::PendingTerminalQos2,
         &wire_publish(1, OVER + 1, true),
         DISCONNECT_5,
         End::Fin,
@@ -1003,7 +1037,7 @@ fn a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum() {
         let outcome = burst_after(
             runtime,
             directory,
-            Setup::PendingTerminal,
+            Setup::PendingTerminalQos2,
             &wire_publish(1, OVER + 1, true),
             PUBREL_ONE,
             End::Fin,
@@ -1029,7 +1063,7 @@ fn both_readings(between: &[u8]) -> (Option<String>, Option<String>) {
             let outcome = burst_after(
                 runtime,
                 directory,
-                Setup::PendingTerminal,
+                Setup::PendingTerminalQos2,
                 between,
                 DISCONNECT_5,
                 end,
@@ -1056,7 +1090,7 @@ fn a_reused_identifier_after_the_release_it_left_agrees_in_both_readings() {
 /// scan agree.
 #[test]
 fn a_repeated_identifier_agrees_in_both_readings() {
-    let (ordinary, scan) = both_readings(&wire_publish(1, OVER, true));
+    let (ordinary, scan) = both_readings(&wire_publish(2, OVER, true));
     assert_eq!(scan, ordinary, "the closing scan departs from the window");
 }
 
@@ -1119,7 +1153,7 @@ fn refused_with(between: &[u8], code: &str, refusal: Vec<u8>) {
         let mut outcome = burst_after(
             runtime,
             directory,
-            Setup::PendingTerminal,
+            Setup::PendingTerminalQos2,
             between,
             PUBREL_ONE,
             End::OpenProgressAtClose,
@@ -1167,7 +1201,7 @@ fn a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet() {
         let mut outcome = burst_after_watching(
             runtime,
             directory,
-            Setup::PendingTerminal,
+            Setup::PendingTerminalQos2,
             &wire_publish(1, OVER + 1, true),
             PUBREL_ONE,
             End::OpenProgressAtClose,
@@ -1338,31 +1372,6 @@ fn a_full_lookahead_holding_a_malformed_packet_closes_on_its_refusal() {
     assert_eq!(code.as_deref(), Some("packet_refused"));
 }
 
-/// MQTT 5: a DISCONNECT kept behind a publication that waits for the
-/// progress of a written answer, the client keeping its connection open
-/// and reading nothing more: the publication's wire deadline fires before
-/// that progress arrives. The close is the client's DISCONNECT, its Will
-/// discarded.
-#[test]
-fn a_disconnect_behind_a_publication_past_its_wire_deadline_keeps_its_facts() {
-    with_runtime(128, |runtime, directory| {
-        let outcome = burst_after(
-            runtime,
-            directory,
-            Setup::PendingTerminal,
-            &[],
-            DISCONNECT_5,
-            End::Open,
-        );
-        assert_eq!(outcome.code.as_deref(), Some("client_disconnect"));
-        assert!(
-            outcome.will.is_none(),
-            "the Will was published: {:?}",
-            outcome.will
-        );
-    });
-}
-
 /// A close the broker decides for a reason of its own, with a decoded
 /// DISCONNECT kept behind the waiting publication: the close is the
 /// client's and its Will is discarded, never the reason's own code with
@@ -1482,7 +1491,7 @@ fn an_own_close_after_an_applied_pubrel_excuses_both_publications() {
         let outcome = burst_after(
             runtime,
             directory,
-            Setup::PendingTerminal,
+            Setup::PendingTerminalQos2,
             &between,
             DISCONNECT_5,
             End::OpenThen(Own::ShutdownAfterRelease),
@@ -1503,7 +1512,7 @@ fn an_own_close_before_the_pubrel_is_applied_refuses_the_second_publication() {
         let outcome = burst_after(
             runtime,
             directory,
-            Setup::PendingTerminal,
+            Setup::PendingTerminalQos2,
             &between,
             DISCONNECT_5,
             End::OpenThen(Own::ShutdownUnread),

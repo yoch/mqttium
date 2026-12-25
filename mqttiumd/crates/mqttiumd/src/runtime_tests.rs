@@ -12552,8 +12552,6 @@ fn only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication() {
         peer.cold_mut().deferred_publish = Some(DeferredPublish {
             packet: waiting,
             ingress_order: 9,
-            since: Instant::now(),
-            wire: false,
         });
         let raw = |first: u8, body: &[u8]| {
             (
@@ -12900,6 +12898,8 @@ mod output_end;
 mod page_admission;
 #[path = "runtime_tests/parked_heads.rs"]
 mod parked_heads;
+#[path = "runtime_tests/past_the_window.rs"]
+mod past_the_window;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
 #[path = "runtime_tests/per_pass.rs"]

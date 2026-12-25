@@ -822,9 +822,6 @@ struct PeerCold {
     /// the attempt since (a policy reload included): it is no longer one
     /// the broker can withdraw as if nothing had been done for it.
     takeover_begun: bool,
-    /// The ingress order of the waiting publication whose wire progress
-    /// deadline fired.
-    wire_fired: Option<u64>,
     /// The connection entered its TLS terminal grace, whatever the index
     /// did since (tests: the oracle's own observation of the grace).
     #[cfg(test)]
@@ -1157,9 +1154,10 @@ impl PrefixDecision {
 /// The receive window as reading a prefix would leave it
 /// (`Runtime::judge_prefix`). A publication over it takes the place of an
 /// occurrence whose terminal answer may be written
-/// (`Runtime::window_releases`), that occurrence leaving: what
-/// `Runtime::packet_at` does when it defers such a publication until that
-/// answer frees its slot, then admits it. With none left, it is a Receive
+/// (`Runtime::window_releases`), or that comes free without the client
+/// (`Window::frees_a_place`), that occurrence leaving: what
+/// `Runtime::packet_at` does when it defers such a publication until the
+/// place is free, then admits it. With none left, it is a Receive
 /// Maximum violation. Of MQTT 5 only: MQTT 3.1.1 announces no maximum, a burst
 /// beyond the window is pressure.
 struct ShadowWindow {
@@ -1178,7 +1176,7 @@ impl ShadowWindow {
                 return self.window.publish_qos(id, 0, qos).is_ok();
             }
         }
-        false
+        self.window.free_a_place() && self.window.publish_qos(id, 0, qos).is_ok()
     }
 }
 
@@ -1604,13 +1602,12 @@ impl Peer {
     /// The retained head cannot be examined again until a receive credit
     /// returns. An independent PUBREL can still pass a completely full prefix.
     fn lookahead_blocked(&self) -> bool {
-        self.version == Some(codec::Version::V311)
-            && self.cold.as_deref().is_some_and(|cold| {
-                cold.deferred_publish.is_some()
-                    && cold.held_packet.as_ref().is_some_and(|(first, body, _)| {
-                        !cold.behind.has_room(body.len()) && !self.overtakes_deferred(*first, body)
-                    })
-            })
+        self.cold.as_deref().is_some_and(|cold| {
+            cold.deferred_publish.is_some()
+                && cold.held_packet.as_ref().is_some_and(|(first, body, _)| {
+                    !cold.behind.has_room(body.len()) && !self.overtakes_deferred(*first, body)
+                })
+        })
     }
 
     /// Keeps a packet behind the waiting publication, or hands it back
@@ -1656,16 +1653,12 @@ struct Requests {
     /// The journal says that this client may not use one of the filters.
     denied: bool,
 }
+/// A publication that found no place in the window of its connection. It waits
+/// for the answers of the earlier ones as long as they take: the store ends
+/// them, and the time of a write bounds their way out.
 struct DeferredPublish {
     packet: InboundPacket,
     ingress_order: u64,
-    since: Instant,
-    /// MQTT 5: the client may publish past its window once it has an answer,
-    /// so that answer has left and only its report is missing: a short,
-    /// bounded wait. MQTT 3.1.1 announces no window: the publication waits
-    /// for the answers of the earlier ones as long as they take to leave,
-    /// which the time of a write bounds.
-    wire: bool,
 }
 struct PendingFrame {
     connection: ConnectionKey,
@@ -5143,10 +5136,8 @@ impl Runtime<'_> {
     /// is due (a genuinely idle broker does not wait zero; an entry that
     /// fell due after the pass is a lower bound the next pass meets). It
     /// holds no entry but those the connections have armed. The one-shot
-    /// kinds are observed apart from the flags the index keeps: the grace
-    /// from its entry (`PeerCold::grace_entered`), the wire progress from
-    /// the publication's window (past its deadline, a publication the
-    /// window would take waits for room, not for the index).
+    /// kind is observed apart from the flag the index keeps: the grace from
+    /// its entry (`PeerCold::grace_entered`).
     #[cfg(test)]
     pub(super) fn check_peer_deadlines(&self, now: Instant) {
         self.peer_deadlines.check_held(&self.peers);
@@ -5159,7 +5150,7 @@ impl Runtime<'_> {
         let mut owed = Vec::new();
         for (&generation, peer) in self.peers.iter() {
             owed.clear();
-            self.scan_peer_deadlines(peer, now, &mut owed);
+            self.scan_peer_deadlines(peer, &mut owed);
             for &(kind, at) in &owed {
                 let entry = indexed.get(&(generation, kind)).copied();
                 assert!(
@@ -5202,7 +5193,7 @@ impl Runtime<'_> {
             && let Some(peer) = self.peers.get(&generation)
         {
             owed.clear();
-            self.scan_peer_deadlines(peer, now, &mut owed);
+            self.scan_peer_deadlines(peer, &mut owed);
             let due = owed
                 .iter()
                 .find(|(kind, _)| *kind == PeerDeadline::IdleShrink)
@@ -5220,12 +5211,7 @@ impl Runtime<'_> {
     /// Each deadline `peer` owes, by kind, past ones included, by the
     /// checks that act on it (tests).
     #[cfg(test)]
-    fn scan_peer_deadlines(
-        &self,
-        peer: &Peer,
-        now: Instant,
-        owed: &mut Vec<(PeerDeadline, Instant)>,
-    ) {
+    fn scan_peer_deadlines(&self, peer: &Peer, owed: &mut Vec<(PeerDeadline, Instant)>) {
         use peer_deadlines::fire_instant;
         let cold = peer.cold.as_deref();
         let mut owe = |kind, at: Option<Instant>| {
@@ -5244,30 +5230,6 @@ impl Runtime<'_> {
         }
         if cold.is_some_and(|c| c.retire_code.is_some()) {
             return;
-        }
-        // Past its deadline, a waiting publication whose window still
-        // refuses it closes its connection, unless its close is decided; one
-        // the window would take waits for room.
-        if let Some(deferred) = peer.deferred_publish()
-            && deferred.wire
-            && peer.closing().is_none()
-        {
-            let at = fire_instant(deferred.since, peer_deadlines::WIRE_PROGRESS, true);
-            let parked_for_room = at.is_some_and(|at| at <= now)
-                && match &deferred.packet {
-                    InboundPacket::Publish {
-                        packet_id: Some(id),
-                        qos,
-                        ..
-                    } => peer
-                        .receiving
-                        .as_ref()
-                        .is_none_or(|window| window.can_publish_qos(id.get(), *qos)),
-                    _ => true,
-                };
-            if !parked_for_room {
-                owe(PeerDeadline::DeferredWire, at);
-            }
         }
         if let Some((_, since)) = peer.closing() {
             owe(
@@ -14088,27 +14050,29 @@ impl Runtime<'_> {
                             });
                         }
                     }
-                    let pending_terminal = self.window_releases(generation).next().is_some();
+                    let answer_leaves = self.window_releases(generation).next().is_some();
                     let Some(p) = self.peers.get_mut(&generation) else {
                         return Ok(());
                     };
-                    // MQTT 3.1.1 has no Receive Maximum to announce: a burst
-                    // beyond the window is pressure, never a violation.
-                    let unannounced = p.version == Some(codec::Version::V311);
-                    if pending_terminal || unannounced {
+                    // The publication waits while a place comes free without
+                    // the client, so the broker never has more of them than
+                    // the Receive Maximum. Once every place waits for a
+                    // PUBREL, one more is a violation of MQTT 5. MQTT 3.1.1
+                    // announces no maximum: there it is pressure, and the
+                    // PUBREL is looked for behind it (record 0060).
+                    if answer_leaves
+                        || p.version == Some(codec::Version::V311)
+                        || p.receiving
+                            .as_ref()
+                            .is_some_and(|window| window.frees_a_place())
+                    {
                         let cold = p.cold_mut();
                         if cold.deferred_publish.is_some() {
                             return Err(Failure::plain("deferred_publish_overlap"));
                         }
-                        // A successful write can become visible to the client
-                        // just before the network thread publishes its progress.
-                        // Keep this one bounded input instead of declaring a
-                        // Receive Maximum violation from a stale window.
                         cold.deferred_publish = Some(DeferredPublish {
                             packet,
                             ingress_order,
-                            since: crate::mono::now(),
-                            wire: pending_terminal && !unannounced,
                         });
                         self.pending_peers.insert(generation);
                         self.events
@@ -14124,8 +14088,7 @@ impl Runtime<'_> {
                     }
                     return self.refuse_receive_maximum(generation);
                 }
-                if p.version == Some(codec::Version::V311)
-                    && let InboundPacket::Pubrel { packet_id } = &packet
+                if let InboundPacket::Pubrel { packet_id } = &packet
                     && let Some(window) = p.receiving.as_mut()
                 {
                     window.pubrel_observed(packet_id.get());
@@ -14361,12 +14324,6 @@ impl Runtime<'_> {
                     } else {
                         false
                     };
-                    // The wire progress deadline of a waiting publication
-                    // holds whether or not the retry above ran: neither
-                    // a full lane nor output backpressure postpones it.
-                    if deadline_due && has_cold {
-                        self.close_overdue_wire(generation, now)?;
-                    }
                     drained_incoming = false;
                     if !backpressured
                         && self.ordinary_room() >= 2
@@ -15145,26 +15102,6 @@ impl Runtime<'_> {
         Ok(Some(backpressured || blocked_prefix || answer_held))
     }
 
-    /// Closes `generation` when its waiting publication is past its wire
-    /// progress deadline and its window still refuses it (cold). A close
-    /// that is decided goes on: its flush has its own limit.
-    #[cold]
-    #[inline(never)]
-    fn close_overdue_wire(
-        &mut self,
-        generation: ConnectionGeneration,
-        now: Instant,
-    ) -> Result<(), Failure> {
-        if self
-            .peers
-            .get(&generation)
-            .is_some_and(|peer| peer_deadlines::wire_progress_overdue(peer, now))
-        {
-            self.close_decided(generation, "wire_progress_deadline")?;
-        }
-        Ok(())
-    }
-
     /// The deadlines of a connection: its close timeout, the CONNECT
     /// deadline, a capacity wait and keep alive, then idle shrinking on a
     /// sweep (cold: a sweep every 100 ms, or a connection not yet plain).
@@ -15576,13 +15513,7 @@ impl Runtime<'_> {
         else {
             return Err(Failure::plain("deferred_publish_kind"));
         };
-        let (id_raw, qos_val, ingress_order, wire, since) = (
-            id.get(),
-            *qos,
-            deferred.ingress_order,
-            deferred.wire,
-            deferred.since,
-        );
+        let (id_raw, qos_val, ingress_order) = (id.get(), *qos, deferred.ingress_order);
         if peer
             .receiving_mut()
             .publish_qos(id_raw, ingress_order, qos_val)
@@ -15600,8 +15531,6 @@ impl Runtime<'_> {
                 ingress_order: deferred.ingress_order,
                 packet: deferred.packet,
             })?;
-        } else if wire && crate::mono::since(since) > Duration::from_millis(500) {
-            self.close_decided(generation, "wire_progress_deadline")?;
         }
         Ok(())
     }
@@ -15668,7 +15597,6 @@ impl Runtime<'_> {
             && pending.terminal.is_none()
             && let Some(id) = id
             && let Some(peer) = self.peers.get_mut(&generation)
-            && peer.version == Some(codec::Version::V311)
             && let Some(window) = peer.receiving.as_mut()
         {
             window.pubrec_written(id, pending.receive_serial);

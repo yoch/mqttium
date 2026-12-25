@@ -93,13 +93,6 @@ impl Window {
         }
     }
 
-    /// Whether `publish_qos` would take this publication now, without
-    /// taking it.
-    #[inline]
-    pub fn can_publish_qos(&self, id: u16, qos: Qos) -> bool {
-        qos != Qos::AtMostOnce && (self.find(id).is_some() || !self.is_full())
-    }
-
     /// Refreshing a reusable identifier does not consume another receive
     /// slot. Older accepted frames retain their own frozen occurrence serial.
     #[inline]
@@ -142,6 +135,31 @@ impl Window {
         {
             exchange.step = ReceiveStep::ReleaseObserved;
         }
+    }
+
+    /// Whether a place comes free without the client: that of a publication at
+    /// QoS 1, or at QoS 2 once its PUBREL is received. The others wait for a
+    /// PUBREL, whether or not their PUBREC has left.
+    pub fn frees_a_place(&self) -> bool {
+        self.freed_by_the_broker().is_some()
+    }
+
+    /// Frees such a place, as the answer that ends its exchange will.
+    pub fn free_a_place(&mut self) -> bool {
+        let Some(at) = self.freed_by_the_broker() else {
+            return false;
+        };
+        self.open.swap_remove(at);
+        true
+    }
+
+    fn freed_by_the_broker(&self) -> Option<usize> {
+        self.open.iter().position(|exchange| {
+            matches!(
+                exchange.step,
+                ReceiveStep::Puback | ReceiveStep::ReleaseObserved
+            )
+        })
     }
 
     pub fn all_wait_for_remote_pubrel(&self) -> bool {
@@ -231,6 +249,21 @@ mod tests {
             !window.all_wait_for_remote_pubrel(),
             "PUBACK can free the QoS 1 slot locally"
         );
+    }
+
+    #[test]
+    fn a_place_comes_free_without_the_client_at_qos_1_and_after_its_pubrel() {
+        let mut window = Window::new(2);
+        window.publish_qos(1, 1, Qos::ExactlyOnce).unwrap();
+        assert!(!window.frees_a_place(), "its PUBREL is missing");
+        window.pubrec_written(1, Some(1));
+        assert!(!window.frees_a_place(), "its PUBREL is still missing");
+        window.publish_qos(2, 2, Qos::AtLeastOnce).unwrap();
+        assert!(window.free_a_place());
+        assert!(window.contains(1) && !window.contains(2));
+        window.pubrel_observed(1);
+        assert!(window.free_a_place());
+        assert!(!window.free_a_place(), "the window is empty");
     }
 
     #[test]

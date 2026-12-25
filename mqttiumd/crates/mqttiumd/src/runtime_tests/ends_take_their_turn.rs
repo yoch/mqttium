@@ -949,7 +949,7 @@ fn a_message_sent_once_an_unread_packet_was_refused_is_kept() {
             let mut next = None;
             match way {
                 "shard" => runtime.shard_close(generation, "outgoing_packet_limit", None, false),
-                "deadline" => runtime.close_decided(generation, "wire_progress_deadline"),
+                "deadline" => runtime.close_decided(generation, "keep_alive"),
                 _ => {
                     let (after, socket) = peer(runtime);
                     next = Some((after, socket));

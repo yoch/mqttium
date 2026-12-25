@@ -124,6 +124,20 @@ scenario(
 )
 
 scenario(
+    "publish/pipelined-qos1-v5",
+    doc="""A MQTT 5 client writes sixty QoS 1 PUBLISH packets at once, three times the
+    Receive Maximum of both brokers, before reading any PUBACK, as a library does that
+    never reads the Receive Maximum: all sixty are acknowledged, in the order of the
+    PUBLISH packets.""",
+    steps=[
+        connect("pub", "p-pipe5-pub", level=5),
+        send("pub", b"".join(wire.publish("pipe/t", f"m{index}", qos=1, packet_id=index, level=5) for index in range(1, 61)),
+             note="sixty QoS 1 PUBLISH on pipe/t, Packet Identifiers 1 to 60, in one write"),
+        tally("pub", 60, kind="PUBACK", sequence=range(1, 61)),
+    ],
+)
+
+scenario(
     "publish/burst-qos0-v4",
     doc="""A publisher writes 100 QoS 0 PUBLISH packets with payloads m0 through m99 in one
     write to exercise per-connection pacing (record 0063). The tally compares the subscriber's

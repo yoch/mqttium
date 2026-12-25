@@ -1278,9 +1278,10 @@ also checks QoS/packet kind: PUBACK for 1, PUBCOMP or negative PUBREC for 2.
 
 Receive Maximum uses actual bounded terminal-ACK wire progress rather than
 waiting for ordinary Written callbacks. Connection/effect/occurrence/QoS guards
-remain. The write-to-progress publication gap can retain one decoded PUBLISH
-for at most 500 ms while a matching accepted terminal ACK is pending. Submission
-alone returns no credit. One more unfinished exchange than the window remains refused.
+remain. Submission alone returns no credit. A PUBLISH that finds none waits, as
+long as it takes, while one comes back without the client: the credit of a
+publication at QoS 1, or at QoS 2 once its PUBREL is received. When every credit
+waits for a PUBREL, an MQTT 5 client is refused with DISCONNECT 0x93.
 
 ### The window of a client
 
@@ -1288,11 +1289,22 @@ The window has twenty places, as many as the messages that libmosquitto and
 Paho for Python have under way by default. `max_inflight_messages`, 20 by
 default, gives another number, 256 at most (0 is as many); it is also the
 window of what an MQTT 3.1.1 client is sent, as in Mosquitto. Each place more
-takes memory only for a client that uses it. MQTT 3.1.1 announces no window: one
-more exchange is pressure, and its PUBLISH waits for a slot, as long as the answers before it take to leave. The broker goes on reading behind it
+takes memory only for a client that uses it.
+
+One PUBLISH more waits for a place, whatever the version of MQTT, as long as the
+answers before it take to leave: a client that sends at QoS 1 more messages at
+once than the window has places is slowed, never closed for it. The broker goes
+on reading behind the PUBLISH that waits
 ([ADR 0060](decisions/0060-reading-behind-a-waiting-publication.md)): the
-PUBREL of another exchange goes ahead and frees a slot, every other packet
-waits behind in order, up to 1,024 packets and the bytes of one largest packet.
+PUBREL of another exchange goes ahead and frees a place, every other packet
+waits behind in order, up to 1,024 packets and the bytes of one largest packet;
+then the reading stops.
+
+At QoS 2 a place comes free once the client has sent its PUBREL. When all of them
+wait for one, the two versions differ. MQTT 5 announces the window, as the
+Receive Maximum: one PUBLISH more is a violation, and the client is closed with
+DISCONNECT 0x93. MQTT 3.1.1 announces none: the PUBLISH waits, and the PUBREL is
+looked for behind it.
 With twenty places, a 3.1.1 client can have 1,045 QoS 2 exchanges in flight, as long as the messages
 that wait have no more than 1,115,136 bytes together. Beyond that, once only its
 own PUBRELs could free a place, its connection is closed
@@ -1305,6 +1317,27 @@ them is closed so, and the first messages come again while the rest is late, or
 never arrives with a clean session: write `max_inflight_messages 100` for
 rumqttc, and give the others a limit of their own, or let the application wait
 for the end of its first messages.
+
+Paho for Python keeps to its twenty while it is connected, but not at a new
+connection: it sends at once all the messages at QoS 1 and 2 that it holds, those
+published while it was offline included, whatever the Receive Maximum. In MQTT
+3.1.1, and at QoS 1 in MQTT 5, they wait as above. In MQTT 5, more than twenty at
+QoS 2 are a violation: the client is closed with 0x93, and again at each new
+connection. Let the application publish once it is connected.
+
+A client of MQTT 3.1.1 that sends at QoS 2 more than the numbers above before it
+reads can turn in a circle: it is closed, comes back, sends the same messages
+again and is closed again. The journal then has the same client at each
+reconnection, twice a second with Paho, with the code
+`receive_lookahead_capacity`. Two settings help, either of them:
+
+- on the broker, `max_inflight_messages 256`: 256 messages of any size, or 1,281
+  small ones, then pass at once. A session can hold thirteen times the memory for
+  its open exchanges;
+- in the client, a bound on the messages that it keeps:
+  `max_queued_messages_set(1000)` in Paho for Python.
+
+At QoS 1 no number of messages closes the connection.
 
 The window is also the bound of a session
 ([ADR 0061](decisions/0061-session-exchange-bound.md)): a session holds at
