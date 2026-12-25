@@ -550,7 +550,15 @@ impl ComesBack {
     /// its session on another connection. That connection is answered first,
     /// then the message is stored and `reader` has it. `back` has read its
     /// CONNACK only.
-    fn before_its_copy((level, shards): (u8, &str), qos: u8) -> Self {
+    fn before_its_copy(run: (u8, &str), qos: u8) -> Self {
+        let mut comes = Self::while_its_message_is_stored(run, qos);
+        comes.stored();
+        comes
+    }
+
+    /// The same, before the message is stored: its admission is the next one
+    /// to let through (`stored`).
+    fn while_its_message_is_stored((level, shards): (u8, &str), qos: u8) -> Self {
         // Messages that keep the store busy: a session comes back between two
         // of them, before the message of the publisher that waits behind.
         const AHEAD: u16 = 4;
@@ -595,13 +603,17 @@ impl ComesBack {
             Some(true),
             "conformance-guard: resumed-before-the-message-is-stored"
         );
-        comes.admits();
+        comes
+    }
+
+    /// The first message of the publisher is stored, and `reader` has it.
+    fn stored(&mut self) {
+        self.admits();
         assert_eq!(
-            comes.read(1),
+            self.read(1),
             [b"first"],
             "conformance-guard: message-stored"
         );
-        comes
     }
 
     /// Lets the next admission through, once it is held.
@@ -731,6 +743,103 @@ fn a_message_sent_after_a_copy_is_not_taken_for_it() {
             [b"first".to_vec(), b"second".to_vec()],
             "level {level}: what is acknowledged is delivered ({early:02x?} before the copy was stored)"
         );
+    }
+}
+
+/// A client that lost its state while its message was being stored counts its
+/// identifiers from the start again. Its next message has the identifier of the
+/// first, and is stored and acknowledged for itself, whatever the QoS of both.
+/// DUP makes no difference: it is set too when the next message was lost with a
+/// connection before the broker had it.
+#[test]
+fn a_message_under_the_identifier_of_one_being_stored_is_stored_too() {
+    for run in [RETURNS[0], RETURNS[2]] {
+        let level = run.0;
+        for (first, second, dup) in [(1, 1, true), (1, 2, false), (2, 1, false), (2, 2, true)] {
+            let case = format!("level {level}, QoS {first} then {second}, DUP {dup}");
+            let mut comes = ComesBack::while_its_message_is_stored(run, first);
+            let mut next = publish(level, second, b"back/t", 7, b"second");
+            if dup {
+                next = copy_of(next);
+            }
+            comes.back.send(&next);
+            assert_eq!(comes.back.until_pong(), [], "{case}: nothing is stored yet");
+            comes.stored();
+            assert!(
+                comes.broker.held(PREPARED, comes.admitted + 1).is_some(),
+                "{case}: the second message goes to the store"
+            );
+            assert_eq!(
+                comes.back.until_pong(),
+                [],
+                "{case}: no answer of the first"
+            );
+            comes.admits();
+            let answer = comes.back.read(Duration::from_secs(5));
+            let wanted = if second == 1 { 0x40 } else { 0x50 };
+            assert!(accepting(&answer, wanted), "{case}: {answer:02x?}");
+            assert_eq!(comes.rest(), [b"second".to_vec()], "{case}: once each");
+        }
+    }
+}
+
+/// The same once the first message is stored at QoS 2 and waits for a PUBREL
+/// that its client has forgotten. The first message stays delivered, once.
+#[test]
+fn a_message_under_the_identifier_of_one_that_waits_for_its_pubrel_is_stored_too() {
+    for run in [RETURNS[0], RETURNS[2]] {
+        let level = run.0;
+        for (second, dup) in [(1, false), (2, false), (2, true)] {
+            let case = format!("level {level}, QoS 2 then {second}, DUP {dup}");
+            let mut comes = ComesBack::before_its_copy(run, 2);
+            let mut next = publish(level, second, b"back/t", 7, b"second");
+            if dup {
+                next = copy_of(next);
+            }
+            comes.back.send(&next);
+            assert!(
+                comes.broker.held(PREPARED, comes.admitted + 1).is_some(),
+                "{case}: the second message goes to the store"
+            );
+            assert_eq!(
+                comes.back.until_pong(),
+                [],
+                "{case}: no answer of the first"
+            );
+            comes.admits();
+            let answer = comes.back.read(Duration::from_secs(5));
+            let wanted = if second == 1 { 0x40 } else { 0x50 };
+            assert!(accepting(&answer, wanted), "{case}: {answer:02x?}");
+            if second == 2 {
+                comes.back.send(&packet(0x62, &7u16.to_be_bytes()));
+                let ended = comes.back.read(Duration::from_secs(5));
+                assert!(accepting(&ended, 0x70), "{case}: {ended:02x?}");
+            }
+            assert_eq!(comes.rest(), [b"second".to_vec()], "{case}: once each");
+        }
+    }
+}
+
+/// The same bytes again at QoS 2 are a copy, with DUP or without it, as some
+/// clients send them: one PUBREC, and the message is delivered once.
+#[test]
+fn the_same_content_again_at_qos_2_is_a_copy_whatever_dup_says() {
+    for run in [RETURNS[0], RETURNS[2]] {
+        let level = run.0;
+        for dup in [false, true] {
+            let mut comes = ComesBack::before_its_copy(run, 2);
+            let mut again = publish(level, 2, b"back/t", 7, b"first");
+            if dup {
+                again = copy_of(again);
+            }
+            comes.back.send(&again);
+            let answers = comes.back.until_pong();
+            assert!(
+                answers.len() == 1 && accepting(&answers[0], 0x50),
+                "level {level}, DUP {dup}: {answers:02x?}"
+            );
+            assert_eq!(comes.rest(), [] as [Vec<u8>; 0], "level {level}, DUP {dup}");
+        }
     }
 }
 
