@@ -607,6 +607,7 @@ impl ComesBack {
     }
 
     /// The first message of the publisher is stored, and `reader` has it.
+    #[track_caller]
     fn stored(&mut self) {
         self.admits();
         assert_eq!(
@@ -617,6 +618,7 @@ impl ComesBack {
     }
 
     /// Lets the next admission through, once it is held.
+    #[track_caller]
     fn admits(&mut self) {
         self.admitted += 1;
         assert!(
@@ -628,6 +630,7 @@ impl ComesBack {
     }
 
     /// The next `count` payloads of `reader`.
+    #[track_caller]
     fn read(&mut self, count: usize) -> Vec<Vec<u8>> {
         (0..count)
             .map(|_| match self.reader.read(Duration::from_secs(5)) {
@@ -642,6 +645,7 @@ impl ComesBack {
     }
 
     /// What `reader` still has, up to a last message of another client.
+    #[track_caller]
     fn rest(mut self) -> Vec<Vec<u8>> {
         self.other
             .send(&publish(self.level, 1, b"back/t", 9, b"last"));

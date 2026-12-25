@@ -8233,23 +8233,26 @@ fn an_unsubscribe_from_nothing_is_answered_without_the_store() {
     assert_eq!(world.owner.counters.operation, operations, "no command");
 
     let arrives = pubsub_flight(&mut world, subscribe(CONN, 9, b"fresh"));
-    let mut both = unsubscribe(CONN, 10, b"fresh");
-    if let Input::Packet {
-        packet: InboundPacket::Unsubscribe { filters, .. },
-        ..
-    } = &mut both
-    {
-        let named = [bytes(b"fresh"), bytes(b"other"), bytes(b"fresh")];
-        *filters = crate::contract::pubsub::FilterList::copy_from(&named).unwrap();
-    }
-    let outcome = world.step(both.clone());
+    let both = || {
+        let mut both = unsubscribe(CONN, 10, b"fresh");
+        if let Input::Packet {
+            packet: InboundPacket::Unsubscribe { filters, .. },
+            ..
+        } = &mut both
+        {
+            let named = [bytes(b"fresh"), bytes(b"other"), bytes(b"fresh")];
+            *filters = crate::contract::pubsub::FilterList::copy_from(&named).unwrap();
+        }
+        both
+    };
+    let outcome = world.step(both());
     assert!(
         matches!(&outcome, StepOutcome::NeedCapacity { input, need, .. }
-            if *input == both && need.wake == WakeCondition::ResultDelivered),
+            if *input == both() && need.wake == WakeCondition::ResultDelivered),
         "{outcome:?}"
     );
     assert_eq!(world.sent(committed(&arrives)), ["EmitSuback"]);
-    world.applied(both);
+    world.applied(both());
     let effects = world.drain();
     let removal = flight_of(&effects);
     let Effect::Persist { command } = &effects[0].1 else {

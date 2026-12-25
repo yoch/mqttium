@@ -30,13 +30,13 @@ fn comes_back(world: &mut World) {
 
 /// `input` waits for an exchange, and nothing changes. Returns what ends the
 /// exchange that it waits for, if that is not asked for yet.
-fn waits(world: &mut World, input: Input) -> Option<Input> {
+fn waits(world: &mut World, input: &impl Fn() -> Input) -> Option<Input> {
     let before = world.snapshot();
-    let end = world.owner.replaced_by(&input);
+    let end = world.owner.replaced_by(&input());
     assert_eq!(
-        world.step(input.clone()),
+        world.step(input()),
         StepOutcome::NeedCapacity {
-            input,
+            input: input(),
             need: CapacityNeed {
                 resource: Resource::ExchangeSlots,
                 amount: 1,
@@ -163,10 +163,10 @@ fn another_message_ends_an_exchange_at_qos_2_and_is_stored_after_it() {
         let mut world = World::await_pubrel();
         comes_back(&mut world);
         let second = || sends(qos, payload, dup);
-        let end = waits(&mut world, second()).expect("an end to ask for");
+        let end = waits(&mut world, &second).expect("an end to ask for");
         let release = world.submit(end);
         assert!(matches!(release.facts, CommitFacts::InboundReleased { .. }));
-        assert_eq!(waits(&mut world, second()), None, "asked for once");
+        assert_eq!(waits(&mut world, &second), None, "asked for once");
         assert!(world.sent(committed(&release)).is_empty());
         is_stored(&mut world, second());
     }
@@ -179,10 +179,10 @@ fn another_message_waits_for_the_first_at_qos_2_to_be_stored() {
     let mut world = World::admission_pending();
     comes_back(&mut world);
     let second = || sends(Qos::ExactlyOnce, b"other", false);
-    assert_eq!(waits(&mut world, second()), None);
+    assert_eq!(waits(&mut world, &second), None);
     let first = world.flights[0];
     assert!(world.sent(committed(&first)).is_empty());
-    let end = waits(&mut world, second()).expect("an end to ask for");
+    let end = waits(&mut world, &second).expect("an end to ask for");
     let release = world.submit(end);
     assert!(world.sent(committed(&release)).is_empty());
     is_stored(&mut world, second());
@@ -196,7 +196,7 @@ fn the_same_content_after_the_pubrel_is_another_message() {
     for (state, mut world) in releases(CONN) {
         comes_back(&mut world);
         let second = || sends(Qos::ExactlyOnce, b"payload", false);
-        assert_eq!(waits(&mut world, second()), None, "{state}");
+        assert_eq!(waits(&mut world, &second), None, "{state}");
         released(&mut world, state);
         assert_eq!(frames(&mut world), [], "{state}");
         is_stored(&mut world, second());
@@ -211,7 +211,7 @@ fn a_release_that_another_message_asked_for_goes_to_its_end() {
     for state in ["requested", "fenced"] {
         let mut world = World::await_pubrel();
         comes_back(&mut world);
-        let end = waits(&mut world, second()).expect("an end to ask for");
+        let end = waits(&mut world, &second).expect("an end to ask for");
         if state == "requested" {
             let hold = nonzero(world.outbox().free_slots() - 1);
             let held = world.outbox().reserve(hold).expect("free");
@@ -223,7 +223,7 @@ fn a_release_that_another_message_asked_for_goes_to_its_end() {
             world.applied(fenced(&release));
             world.drain();
         }
-        assert_eq!(waits(&mut world, second()), None, "{state}");
+        assert_eq!(waits(&mut world, &second), None, "{state}");
         released(&mut world, state);
         assert_eq!(frames(&mut world), [], "{state}");
         is_stored(&mut world, second());
@@ -250,7 +250,7 @@ fn at_qos_2_any_message_is_a_copy_of_a_recovered_exchange() {
 
     let mut world = recovered();
     let second = || sends(Qos::AtLeastOnce, b"any", true);
-    let end = waits(&mut world, second()).expect("an end to ask for");
+    let end = waits(&mut world, &second).expect("an end to ask for");
     let release = world.submit(end);
     assert!(world.sent(committed(&release)).is_empty());
     is_stored(&mut world, second());
@@ -295,15 +295,15 @@ fn a_message_that_waits_is_sent_again_on_a_third_connection() {
     for asked in [false, true] {
         let mut world = World::await_pubrel();
         comes_back(&mut world);
-        let end = waits(&mut world, second()).expect("an end to ask for");
+        let end = waits(&mut world, &second).expect("an end to ask for");
         if asked {
             let _ = world.submit(end);
             world.sent(connect(THIRD, b"p1-producer"));
-            assert_eq!(waits(&mut world, third()), None);
+            assert_eq!(waits(&mut world, &third), None);
         } else {
             world.sent(connect(THIRD, b"p1-producer"));
             absorbed(&mut world, end);
-            let end = waits(&mut world, third()).expect("an end to ask for");
+            let end = waits(&mut world, &third).expect("an end to ask for");
             let _ = world.submit(end);
         }
         let release = world.flights[1];
@@ -327,7 +327,7 @@ fn the_first_packet_after_a_takeover_meets_no_held_answer() {
         comes_back(&mut world);
         let second = || sends(qos, b"other", false);
         if qos == Qos::ExactlyOnce {
-            let end = waits(&mut world, second()).expect("an end to ask for");
+            let end = waits(&mut world, &second).expect("an end to ask for");
             let release = world.submit(end);
             assert!(world.sent(committed(&release)).is_empty());
         }

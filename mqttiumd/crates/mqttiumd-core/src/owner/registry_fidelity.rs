@@ -37,14 +37,15 @@ fn subscribed() -> Owner {
 /// or not changes nothing to it: nothing is drawn or emitted.
 #[test]
 fn every_publish_and_request_waits_behind_a_pending_subscribe() {
-    for behind in [publish(41, 2), publish(40, 2), subscribe(40, 2)] {
+    let behind: [fn() -> Input; 3] = [|| publish(41, 2), || publish(40, 2), || subscribe(40, 2)];
+    for behind in behind {
         let mut owner = subscribed();
         let counters = owner.counters;
-        let outcome = owner.step_checked(behind.clone(), WHOLE);
+        let outcome = owner.step_checked(behind(), WHOLE);
         let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
             panic!("held back: {outcome:?}");
         };
-        assert_eq!(input, behind, "handed back intact");
+        assert_eq!(input, behind(), "handed back intact");
         assert_eq!(need.resource, Resource::ResultSlots);
         assert_eq!(need.wake, WakeCondition::ResultDelivered);
         assert_eq!(owner.counters, counters, "nothing drawn");
