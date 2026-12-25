@@ -3654,9 +3654,9 @@ impl Runtime<'_> {
     /// Whether a deferred packet may wait for the session lifecycle to
     /// empty: a PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or the page of a Will
     /// (ADR 0069, the drain barrier). One deferred for another reason
-    /// raises the barrier too: the lifecycle then forms its groups one
-    /// operation at a time. Read from the count kept where packets are
-    /// deferred and taken back.
+    /// raises the barrier too: with the store full, one always waits, for a
+    /// place, and it waits for the lifecycle as soon as it has one. Read
+    /// from the count kept where packets are deferred and taken back.
     fn route_admission_deferred(&self) -> bool {
         #[cfg(test)]
         assert_eq!(
@@ -9891,8 +9891,11 @@ impl Runtime<'_> {
             let closed = matches!(&*input, Input::Deadline { .. })
                 && !self.lifecycle.is_empty()
                 && self.lifecycle.cohort_closed(&self.owner);
-            self.owner
-                .set_lifecycle_barrier(self.route_packet_holds_lifecycle() || closed);
+            // The members of a planned set go in together: the choice was
+            // made with the barrier, before the first of them.
+            self.owner.set_lifecycle_barrier(
+                !Self::lifecycle_input(input) && (self.route_packet_holds_lifecycle() || closed),
+            );
         }
         // Any of these steps may emit a business `Persist`, a resolution
         // or a Will read. The answer this step disposes of is out of its

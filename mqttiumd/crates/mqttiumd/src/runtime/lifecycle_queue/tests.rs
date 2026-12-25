@@ -961,7 +961,10 @@ fn settle(mut st: St, cfg: &Cfg) -> Result<St, Violation> {
                         .iter()
                         .filter(|&&(c, r)| c == class && r < orig)
                         .count();
-                checked(&st, Decision::Admit(class, idx as u64), cfg)?;
+                // Behind the first of a set the barrier no longer counts.
+                let mut seen = st;
+                seen.route &= removed.is_empty();
+                checked(&seen, Decision::Admit(class, idx as u64), cfg)?;
                 let was_empty = st.nl == 0;
                 admit_one(&mut st, class, idx, cfg)?;
                 if was_empty {

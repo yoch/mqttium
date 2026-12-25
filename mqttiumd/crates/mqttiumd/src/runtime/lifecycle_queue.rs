@@ -115,8 +115,10 @@ pub(super) struct Live<'a, C, S, K> {
 /// The conditions outside the two classes and the live set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct External {
-    /// A deferred PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or a Will, waits for
-    /// the lifecycle to empty.
+    /// A deferred PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or a Will, may wait
+    /// for the lifecycle to empty: nothing joins a live one. A set formed
+    /// on an empty one is not cut for it: it waits for that set, whatever
+    /// its size.
     pub(super) route_deferred: bool,
     /// A deferred route packet can be retried now (read by the corrected
     /// rules only: it goes before a new lifecycle operation).
@@ -577,9 +579,8 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
     if empty && ext.route_retry_ready {
         return Planned::Hold;
     }
-    let barrier = ext.route_deferred;
     if !empty
-        && (barrier
+        && (ext.route_deferred
             || live.flights.len() >= limits.places
             || live.flights.iter().any(|f| f.exclusive))
     {
@@ -632,7 +633,7 @@ pub(super) fn plan<C: PartialEq + Copy, S: PartialEq + Copy, K: PartialEq + Copy
                     .expect("picked from its class");
                 sim.push(op.flight());
                 out.push((class, key));
-                if op.exclusive || barrier {
+                if op.exclusive {
                     break;
                 }
             }

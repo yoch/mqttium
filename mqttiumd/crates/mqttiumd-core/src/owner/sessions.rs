@@ -632,9 +632,10 @@ impl Owner {
     /// Raises or lowers the drain barrier of the lifecycle, before a step
     /// (ADR 0069): the adapter raises it while a PUBLISH, SUBSCRIBE or
     /// UNSUBSCRIBE, or the page of a Will, it deferred may wait for the
-    /// lifecycle to empty. Raised, nothing joins a live lifecycle: it
-    /// drains, and what waits is admitted before a new operation, as with
-    /// one operation at a time.
+    /// lifecycle to empty, unless the step is a member of a group it chose
+    /// with that in mind, on an empty lifecycle. Raised, nothing joins a
+    /// live lifecycle: it drains, and what waits is admitted before a new
+    /// group.
     pub fn set_lifecycle_barrier(&mut self, raised: bool) {
         self.lifecycle_barrier = raised;
     }

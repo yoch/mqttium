@@ -608,7 +608,8 @@ fn lifecycle_batch_leaves_places_to_opens() {
 
 /// `progress-batched-reserve-without-barrier`: with the drain barrier
 /// raised nothing joins a live lifecycle; an idle lifecycle still admits
-/// one operation, as with one operation at a time.
+/// one operation. The runtime lowers it for the others of a set that it
+/// chose on an idle lifecycle.
 #[test]
 fn lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle() {
     let mut owner = world(8);

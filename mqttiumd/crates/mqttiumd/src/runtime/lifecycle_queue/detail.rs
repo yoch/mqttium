@@ -327,8 +327,8 @@ fn lacks_receipt(d: &D, op: &Op) -> bool {
 }
 
 /// `Owner::lifecycle_admits` (no fenced end in this model) with the
-/// persistence room, `taken` operations already stepped in this set, and
-/// the receipts.
+/// persistence room, `taken` operations already stepped in this set (the
+/// barrier is for the first only), and the receipts.
 fn owner_admits(d: &D, op: &Op, taken: usize) -> bool {
     if usize::from(d.room) <= taken || lacks_receipt(d, op) {
         return false;
@@ -344,7 +344,7 @@ fn owner_admits(d: &D, op: &Op, taken: usize) -> bool {
     if e.exclusive
         || flights.len() >= LIMITS.places
         || flights.iter().any(|f| f.exclusive)
-        || d.route
+        || (d.route && taken == 0)
     {
         return false;
     }

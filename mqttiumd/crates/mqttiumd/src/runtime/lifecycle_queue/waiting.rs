@@ -1079,7 +1079,7 @@ impl LifecycleQueue {
                         may_fence: needs.may_fence,
                     });
                     out.push(place);
-                    if needs.exclusive || ext.route_deferred {
+                    if needs.exclusive {
                         break 'set;
                     }
                     continue 'set;
