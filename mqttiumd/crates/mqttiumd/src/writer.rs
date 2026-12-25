@@ -23,10 +23,10 @@ use mqttiumd_contract::session::{SessionAction, SessionDetachment, SessionExpiry
 use mqttiumd_contract::will::WillIntent;
 use mqttiumd_store_api::progress::Progress;
 use mqttiumd_store_api::{
-    AdminCommand, AdminDone, Budget, DurableStore, ExpiryCursor, Limits, OpenReceipts, OverLimit,
-    POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError, ReadPhase,
-    ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits, SessionClockAnchor,
-    SessionClockReading, SessionState, Shares, WillPage, WorkPage,
+    Accounts, AdminCommand, AdminDone, Budget, DurableStore, ExpiryCursor, Limits, OpenReceipts,
+    OverLimit, POLICY_PURGE_PAGE_ROWS, PolicyPurgePage, PurgeScope, ReadBudget, ReadError,
+    ReadPhase, ReceiptLimit, RecoveryCursor, RecoveryPage, RecoveryRefused, RunLimits,
+    SessionClockAnchor, SessionClockReading, SessionState, Shares, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StateRows};
 use serde_json::json;
@@ -41,8 +41,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub(crate) mod permits;
+mod refusals;
 pub use permits::ReplyPermit;
 use permits::Stage;
+use refusals::{Adds, Refusals};
 
 /// Storage durability profile chosen explicitly by the operator (ADR 0052,
 /// ARC-020, DUR-001, DUR-002). Defaults to `Durable`; never degrades silently.
@@ -131,6 +133,15 @@ impl StoreBackend {
             Self::Durable(s) => s.has_expiring_publications(),
             Self::Log(s) => s.store().has_expiring_publications(),
             Self::Volatile { handle, .. } => handle.has_expiring_publications(),
+        }
+    }
+
+    /// What the store holds of what its limits bound, and these limits.
+    fn usage(&self) -> Result<(Accounts, Limits), ReadError> {
+        match self {
+            Self::Durable(s) => s.usage(),
+            Self::Log(s) => Ok(s.store().usage()),
+            Self::Volatile { handle, .. } => Ok(handle.usage()),
         }
     }
 
@@ -2495,6 +2506,7 @@ impl WriterLoop {
                         if cfg!(not(test)) || !lc_batch.is_empty() {
                             lifecycle_group_responses_into(
                                 store,
+                                &mut state.refusals,
                                 &lc_batch,
                                 events,
                                 cancel,
@@ -2854,7 +2866,7 @@ impl WriterLoop {
                 #[cfg(feature = "bench-stats")]
                 let (bench_len, bench_start, bench_wal_before) =
                     (members.len(), Instant::now(), store.log_wal_len());
-                group_responses_into(store, members, events, cancel, lanes);
+                group_responses_into(store, &mut state.refusals, members, events, cancel, lanes);
                 #[cfg(feature = "bench-stats")]
                 bench_stats.record_group(
                     bench_len,
@@ -2904,8 +2916,13 @@ impl WriterLoop {
         // were served: a parked answer does not postpone it.
         if !*stopping {
             // Owed later, if at all: this pass took what was due.
+            let now = crate::mono::now();
+            state.refusals.look(store, events, cancel, now);
             let owed = store
-                .periodic_image(events, cancel, crate::mono::now())
+                .periodic_image(events, cancel, now)
+                .into_iter()
+                .chain(state.refusals.due())
+                .min()
                 .map(|due| due.saturating_duration_since(crate::mono::now()));
             bound = match (bound, owed) {
                 (Some(bound), Some(owed)) => Some(bound.min(owed)),
@@ -3087,6 +3104,7 @@ impl DirectWriter {
             }
         };
         let command_kind = CommandKind::of(command.recipe.get());
+        let adds = Adds::of(command.recipe.get());
         let is_will = matches!(
             command.recipe.get().inner_publication(),
             Recipe::WillPublication(_)
@@ -3104,6 +3122,9 @@ impl DirectWriter {
         self.hooks
             .before_volatile_apply(&command, &self.events, &self.cancel);
         let applied = self.store.apply_owned(command);
+        self.state
+            .refusals
+            .count(|| adds, &applied, &self.store, &self.events, &self.cancel);
         if let Some(cause) = applied.unknown_cause() {
             record_undecided(
                 &self.events,
@@ -3193,6 +3214,35 @@ impl DirectWriter {
     /// for which the coordinator's wait ends.
     pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
         self.store.periodic_image(&self.events, &self.cancel, now);
+    }
+
+    /// What the store owes at `now` without a command: the periodic snapshot,
+    /// and the look at the limits that refuse messages.
+    pub(crate) fn on_timer(&mut self, now: Instant) {
+        self.maybe_periodic_snapshot(now);
+        self.state
+            .refusals
+            .look(&self.store, &self.events, &self.cancel, now);
+    }
+
+    /// The first instant at which `on_timer` has something to do.
+    pub(crate) fn timer_due(&self) -> Option<Instant> {
+        let looks = self.state.refusals.due();
+        self.store.snapshot_due().into_iter().chain(looks).min()
+    }
+
+    /// As if the store had refused a message now (tests).
+    #[cfg(test)]
+    pub(crate) fn refuse_a_message(&mut self) {
+        let adds = Adds::Message { retained: false };
+        self.state.refusals.refused(
+            adds,
+            None,
+            &self.store,
+            &self.events,
+            &self.cancel,
+            crate::mono::now(),
+        );
     }
 
     /// An administration command given to the store outside of the runtime.
@@ -3443,18 +3493,28 @@ impl StoreHandle<'_> {
     }
 
     #[inline]
-    pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
+    pub(crate) fn on_timer(&mut self, now: Instant) {
         if let Self::Direct(direct) = self {
-            direct.maybe_periodic_snapshot(now);
+            direct.on_timer(now);
         }
     }
 
-    /// When the coordinator owes the periodic snapshot of a direct store:
-    /// a threaded writer owns its own (`StoreBackend::snapshot_due`).
+    /// When the coordinator owes a direct store its snapshot or its look at
+    /// the limits that refuse (`DirectWriter::timer_due`): a threaded writer
+    /// owns its own.
     #[inline]
-    pub(crate) fn next_snapshot_due(&self) -> Option<Instant> {
+    pub(crate) fn timer_due(&self) -> Option<Instant> {
         match self {
-            Self::Direct(direct) => direct.store.snapshot_due(),
+            Self::Direct(direct) => direct.timer_due(),
+            Self::Threaded(_) => None,
+        }
+    }
+
+    /// When a direct store looks at the limits that refuse (tests).
+    #[cfg(test)]
+    pub(crate) fn refusals_due(&self) -> Option<Instant> {
+        match self {
+            Self::Direct(direct) => direct.state.refusals.due(),
             Self::Threaded(_) => None,
         }
     }
@@ -3527,6 +3587,7 @@ impl StoreHandle<'_> {
 }
 #[derive(Default)]
 struct BusinessState {
+    refusals: Refusals,
     #[cfg(feature = "test-hooks")]
     held_will_admission: Option<OperationId>,
     #[cfg(feature = "test-hooks")]
@@ -4442,6 +4503,7 @@ impl Member {
 /// exists before the commit returned.
 fn group_responses_into(
     store: &mut StoreBackend,
+    refusals: &mut Refusals,
     members: &[Member],
     events: &Events,
     cancel: &AtomicBool,
@@ -4525,6 +4587,7 @@ fn group_responses_into(
         };
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
+        refusals.count(|| Adds::of(recipe), &applied, store, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
             let (id, code) = (recipe.operation(), UndecidedCause::Store(cause));
             record_undecided(
@@ -4547,6 +4610,7 @@ fn group_responses_into(
 
 fn lifecycle_group_responses_into(
     store: &mut StoreBackend,
+    refusals: &mut Refusals,
     batch: &[(EffectId, mqttiumd_contract::command::Command)],
     events: &Events,
     cancel: &AtomicBool,
@@ -4580,6 +4644,7 @@ fn lifecycle_group_responses_into(
         let recipe = command.recipe.get();
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
+        refusals.count(|| Adds::of(recipe), &applied, store, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
             let (id, code) = (recipe.operation(), UndecidedCause::Store(cause));
             record_undecided(
@@ -5150,6 +5215,8 @@ fn effect_response(
                 }
             }
             record_result(recipe, &applied, events, cancel);
+            let adds = || Adds::of(recipe);
+            state.refusals.count(adds, &applied, store, events, cancel);
             if let Some(cause) = applied.unknown_cause() {
                 record_undecided(
                     events,
@@ -7656,7 +7723,14 @@ mod tests {
             (effect(3), open(3, b"second")),
         ];
         let mut out = VecDeque::new();
-        lifecycle_group_responses_into(&mut store, &batch, &events, &cancel, &mut out);
+        lifecycle_group_responses_into(
+            &mut store,
+            &mut Refusals::default(),
+            &batch,
+            &events,
+            &cancel,
+            &mut out,
+        );
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|reply| matches!(
             reply,

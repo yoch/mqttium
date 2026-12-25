@@ -2428,7 +2428,8 @@ fn a_will_with_the_session_store_full() {
 /// the only way to make some: it is let in within the CONNECT deadline and
 /// receives its messages; the Will then reaches the watcher, once, and
 /// publications are accepted again. `noticed`: the broker saw the cut before
-/// the client came back, or takes the old connection over.
+/// the client came back, or takes the old connection over. The journal says
+/// that the store refuses messages.
 fn a_cut_client_empties_the_store_it_fills(mode: &str) {
     let broker = Broker::start(&["--storage-mode", mode, "--stored-messages-limit", "1M"]);
     let addr = broker.addr;
@@ -2453,6 +2454,12 @@ fn a_cut_client_empties_the_store_it_fills(mode: &str) {
             held += 1;
         }
         assert!(held > 8, "{mode}: refused after {held} messages");
+        for _ in 0..5 {
+            assert_ne!(
+                producer.publish1("work/item", false, 1, None, &[b'm'; 16_384]),
+                0
+            );
+        }
         let mark = broker.mark();
         if noticed {
             drop_transport(reader);
@@ -2478,6 +2485,14 @@ fn a_cut_client_empties_the_store_it_fills(mode: &str) {
         reader = back;
     }
     assert_eq!(producer.publish1("work/item", false, 1, None, b"m"), 0);
+    // The journal says that the store refuses, not each refusal.
+    let said: Vec<_> = broker
+        .events()
+        .into_iter()
+        .filter(|e| kind(e) == "stored_messages_refused" && detail(e, "state") == "refusing")
+        .collect();
+    assert!(matches!(said.len(), 1 | 2), "{mode}: {said:?}");
+    assert_eq!(detail(&said[0], "limit"), "message_bytes", "{mode}");
 }
 
 #[test]

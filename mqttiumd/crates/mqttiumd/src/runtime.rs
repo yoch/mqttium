@@ -3039,7 +3039,7 @@ impl Runtime<'_> {
             self.drain_pending_work();
             self.dispatch()?;
         }
-        self.writer.maybe_periodic_snapshot(now);
+        self.writer.on_timer(now);
         self.settle_peer_deadlines(now);
         #[cfg(test)]
         self.assert_closing_abandoned();

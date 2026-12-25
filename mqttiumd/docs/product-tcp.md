@@ -204,15 +204,15 @@ is free, or taken by the store already), `limit_bytes`, the whole,
 A message at QoS 1 or 2 is refused when it has no room: in the number of the
 stored messages, in their bytes or, for a retained one, in the number of the
 topics. No receiver gets it. An MQTT 5 client reads 0x97 in the PUBACK or the
-PUBREC and stays connected; no record of the journal names that refusal. MQTT
+PUBREC and stays connected; the journal has no record for each of them. MQTT
 3.1.1 has no code for it, and its PUBACK would say that the message is accepted:
 the connection is closed without a packet, and the journal has a
 `connection_closed` record with `capacity_exceeded`. The session is kept as at
 any other end. A client that sends the message again when it comes back is
-closed again, as long as there is no room. The record does not say which limit
-was reached. By default the number is 57,344: raise
-`mqttiumd_max_stored_messages` if so many messages wait for absent clients,
-`mqttiumd_stored_messages_limit` if they are large, or
+closed again, as long as there is no room. That record does not say which limit
+was reached: `stored_messages_refused` does (below). By default the number is
+57,344: raise `mqttiumd_max_stored_messages` if so many messages wait for absent
+clients, `mqttiumd_stored_messages_limit` if they are large, or
 `mqttiumd_max_retained_messages` for the topics, where it is set lower than its
 greatest value. `max_queued_messages` limits what waits for one client.
 
@@ -224,6 +224,18 @@ instead sends the message again each time it comes back. The journal counts
 them as `publish_refused` in its `counters` record; with `--event-level audit`
 each one has its own record, with the connection, `cause`, `qos`,
 `payload_bytes` and `limit_bytes`.
+
+The journal says when the store begins to refuse messages for want of room, and
+when it has room again, not each refusal. The first message or Will that a limit
+refuses writes `stored_messages_refused` with `state: refusing`. Once the store
+holds nine tenths of that limit or less, and the limit has refused nothing for
+30 seconds, the same record comes with `state: resumed`; the store is looked at
+every 30 seconds until then. Both name the `limit`: a share above
+(`message_bytes`, `retained_bytes`, `will_bytes`) or a number (`references`,
+that of the stored messages, `max_retained_topics`, `max_wills`). They give the
+`setting` to raise, what the store holds of it (`held`) and what is `allowed`.
+The second also tells how many were `refused`, a Will that is tried again
+counting each time, and the milliseconds since the first (`since_ms`).
 
 `mqttiumd_transit_messages_limit` is the limit of the messages in transit, in
 three equal parts: the messages at QoS 0 that wait for the turn of their

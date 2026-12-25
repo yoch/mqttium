@@ -451,6 +451,10 @@ impl Runtime<'_> {
         if let Some((last, interval, true)) = self.writer.snapshot_state() {
             owed.push((DeadlineSource::DirectSnapshot, last + interval));
         }
+        // Its look at the limits that refuse: `DirectWriter::on_timer`.
+        if let Some(due) = self.writer.refusals_due() {
+            owed.push((DeadlineSource::DirectSnapshot, due));
+        }
         // The message-expiry sweep: `expire_messages_at`.
         if !self.message_expiry_blocked {
             match (

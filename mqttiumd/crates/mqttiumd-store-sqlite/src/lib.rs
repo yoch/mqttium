@@ -3480,6 +3480,12 @@ impl SqliteStore {
         self.snapshot()
     }
 
+    /// What the store holds of what its limits bound, and these limits.
+    pub fn usage(&self) -> Result<(Accounts, Limits), ReadError> {
+        let meta = read_meta(&self.conn).map_err(|fault| fault.read_error())?;
+        Ok((meta.accounts, meta.limits))
+    }
+
     /// Gives the rows of the durable state to `read`.
     pub fn read_rows<T>(
         &self,

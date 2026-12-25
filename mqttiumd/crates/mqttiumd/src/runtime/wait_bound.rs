@@ -113,7 +113,8 @@ deadline_sources! {
     WillDiscovery => "will-discovery",
     /// The Will barriers (`Runtime::will_barrier_due`).
     WillBarrier => "will-barrier",
-    /// A direct store's snapshot (`DirectWriter::next_snapshot_due`).
+    /// A direct store's snapshot, and its look at the limits that refuse
+    /// (`DirectWriter::timer_due`).
     DirectSnapshot => "direct-snapshot",
     /// The message-expiry sweep (`Runtime::message_expiry_parts`).
     MessageExpiry => "message-expiry",
@@ -463,7 +464,7 @@ impl Runtime<'_> {
             DeadlineSource::Maintenance => self.maintenance_due(now),
             DeadlineSource::WillDiscovery => self.will_discovery_due(),
             DeadlineSource::WillBarrier => self.will_barrier_due(now),
-            DeadlineSource::DirectSnapshot => self.writer.next_snapshot_due(),
+            DeadlineSource::DirectSnapshot => self.writer.timer_due(),
             DeadlineSource::MessageExpiry => self.message_expiry_due(now),
             // `reload_progress`, which sends the deferred page again.
             DeadlineSource::PolicyReload => self.reload_due(),
@@ -651,7 +652,7 @@ impl Runtime<'_> {
             will_discovery: read_source(DeadlineSource::WillDiscovery, self.will_discovery_due()),
             direct_snapshot: read_source(
                 DeadlineSource::DirectSnapshot,
-                self.writer.next_snapshot_due(),
+                self.writer.timer_due(),
             ),
             policy_reload: read_source(DeadlineSource::PolicyReload, self.reload_due()),
         }
