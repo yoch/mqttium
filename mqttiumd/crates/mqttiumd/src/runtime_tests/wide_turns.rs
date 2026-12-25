@@ -128,6 +128,14 @@ impl World<'_, '_> {
         (generation, socket)
     }
 
+    /// The packets in the common line. The read of the Wills has a place there
+    /// too, whenever it is owed.
+    fn in_line(&self) -> usize {
+        (self.runtime.deferred_inputs.iter())
+            .filter(|input| deferral_connection(input).is_some())
+            .count()
+    }
+
     fn publishes(&mut self, from: ConnectionGeneration, topic: u8, id: u8) {
         publish(self.runtime, from, AT_LEAST_ONCE, topic, id);
     }
@@ -243,7 +251,7 @@ fn the_others_wait_for_one_wide_message() {
         world.serve();
         assert!(world.runtime.owner.wide_commands_full());
         assert_eq!(world.runtime.wide.len(), 7, "aside");
-        assert!(world.runtime.deferred_inputs.is_empty(), "in the line");
+        assert_eq!(world.in_line(), 0);
         // They come while the store commits the first one.
         world.gate.grant_turn();
         let arrived: Vec<_> = (0..ARRIVING)
@@ -259,7 +267,7 @@ fn the_others_wait_for_one_wide_message() {
         world.publishes(small, FEW, 1);
         subscribe(world.runtime, reader, FEW, 1);
         world.serve();
-        assert_eq!(world.runtime.deferred_inputs.len(), 2, "they wait for it");
+        assert_eq!(world.in_line(), 2, "they wait for it");
         let subscribed = |world: &World<'_, '_>| {
             !world.runtime.deferred_by_conn.contains_key(&reader)
                 && world.runtime.owner.changes_in_flight() == ChangesInFlight::None
@@ -316,7 +324,7 @@ fn a_wide_message_goes_behind_what_waits_in_the_line() {
             world.publishes(small, FEW, id);
             world.serve();
             assert_eq!(world.runtime.wide.len(), usize::from(aside));
-            assert_eq!(world.runtime.deferred_inputs.len(), 2 - usize::from(aside));
+            assert_eq!(world.in_line(), 2 - usize::from(aside));
             let before = world.stored_before(&[
                 &|world| world.stored(small, id),
                 &|world| connected(world, arriving),
@@ -367,7 +375,8 @@ fn a_new_wide_message_does_not_pass_the_line() {
         FORCE_REPLY_ROOM.with(|room| room.set(Some(0)));
         world.publishes(small, FEW, 1);
         world.turns_until("the first is stored", |world| world.stored == 1);
-        assert_eq!(world.runtime.deferred_inputs.len(), 1, "it still waits");
+        let state = world.runtime.rest_report();
+        assert_eq!(world.in_line(), 1, "it still waits: {state}");
         FORCE_REPLY_ROOM.with(|room| room.set(None));
         world.publishes(publisher, WIDE, 2);
         let before = world.stored_before(&[&|world| world.stored(small, 1), &|world| {
