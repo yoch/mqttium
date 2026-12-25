@@ -207,6 +207,40 @@ fn a_message_at_qos0_waits_for_the_one_at_qos1_before_it() {
     assert_eq!(both(&next), each(&[b"d"]));
 }
 
+/// A reader at QoS 1 gets the message at QoS 1 from its session: that one has no
+/// place here, until one at QoS 0 comes behind it. This one gives way to the next,
+/// before the answer: nothing of it stays in memory, where nobody counts it.
+#[test]
+fn a_message_that_gives_way_leaves_nothing_behind_its_command() {
+    let mut config = config();
+    config.max_routes = bound(4);
+    config.payload_bytes = PayloadBytes::new(held(TOPIC, 1) + weight(64));
+    let mut world = World::with(config, EPOCH, CAPACITY);
+    world.applied(page(&fixture(EPOCH), true));
+    for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {
+        begin(&mut world, connection, client);
+    }
+    let first = given(&mut world, 1, b"a");
+    let old = bytes(&[b'o'; 64]);
+    let mut packet = qos0_packet(CONN, 1, TOPIC);
+    if let Input::Packet {
+        packet: InboundPacket::Publish { payload, .. },
+        ..
+    } = &mut packet
+    {
+        *payload = old.clone();
+    }
+    world.applied(packet);
+    assert_eq!(both(&run_volatile(&mut world)), nothing());
+    assert!(old.holders() > 1, "it waits");
+    let new = [b'n'; 64];
+    assert_eq!(both(&live(&mut world, CONN, 2, TOPIC, &new)), nothing());
+    assert_eq!(old.holders(), 1, "it gave way");
+    let sent = answered(&mut world, committed(&first));
+    assert_eq!(both(&sent), each(&[&new]));
+    assert!(world.owner.qos0_queues.is_settled());
+}
+
 /// The answer to the second message comes first: it waits for the first.
 #[test]
 fn a_message_known_early_waits_for_the_one_before_it() {

@@ -666,10 +666,17 @@ impl Owner {
         let has_room = entry.bytes <= self.most_room();
         if has_room {
             self.make_queue_room(entry.bytes);
+            // Nobody gets anything from their places. These hold nothing of the
+            // message, which may give way before the answers come.
+            let place = LiveMessage {
+                payload: source.topic.clone(),
+                properties: None,
+                ..entry.batch.message.clone()
+            };
             for operation in ahead {
                 let command = Entry {
                     batch: DelegatedQos0Batch {
-                        message: entry.batch.message.clone(),
+                        message: place.clone(),
                         targets: Vec::new(),
                     },
                     state: State::Submitted(operation),
