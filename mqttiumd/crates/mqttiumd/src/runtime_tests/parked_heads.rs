@@ -851,46 +851,25 @@ fn a_control_input_refused_while_its_collection_is_outstanding_lets_the_coordina
 fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let _uncapped = super::peer_deadlines::Uncapped::on();
-        let (subscriber, mut client) = connected(runtime, b"due-subscriber", SessionExpiry::Never);
         let (publisher, mut publishing) =
             connected(runtime, b"due-publisher", SessionExpiry::Never);
-        runtime
-            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 2])
-            .unwrap();
-        assert_eq!(served_frame(runtime, &mut client).0, 0x90);
-        let (other, mut other_client) = connected(runtime, b"due-other", SessionExpiry::Never);
-        runtime
-            .packet(other, 0x82, vec![0, 1, 0, 0, 1, b'u', 2])
-            .unwrap();
-        assert_eq!(served_frame(runtime, &mut other_client).0, 0x90);
         // Two real results of the store, each held back as it is read: the
-        // claim of a delivery that expires, a command of its own.
+        // claim of a delivery, a command of its own, for one client each.
         // The first will wait parked for an exchange slot; the second's
         // command stays in flight, and its deadline is the fifth token.
-        runtime.hold_delivery_claimed = true;
-        publish_qos2(
-            runtime,
-            publisher,
-            &mut publishing,
-            1,
-            &[5, 0x02, 0, 0, 0, 60],
-        );
-        until(runtime, |r| !r.held_results.is_empty());
-        quiesce(runtime);
+        let [mut client, mut other] = [&b"due-subscriber"[..], b"due-other"].map(|name| {
+            super::page_admission::subscriber(runtime, name, 1, SessionExpiry::Never, name[4])
+        });
+        let mut hold = |runtime: &mut Runtime<'_>, (reader, socket): &mut (_, TcpStream), topic| {
+            let clients = [socket, &mut publishing];
+            super::release_path::hold_the_answer_of_a_claim(
+                runtime, *reader, publisher, clients, topic,
+            );
+            quiesce(runtime);
+        };
+        hold(runtime, &mut client, b's');
         let armed: Vec<DeadlineToken> = runtime.timers.keys().collect();
-        runtime.hold_delivery_claimed = true;
-        runtime
-            .packet(
-                publisher,
-                0x34,
-                vec![0, 1, b'u', 0, 2, 5, 0x02, 0, 0, 0, 60, 2],
-            )
-            .unwrap();
-        assert_eq!(served_frame(runtime, &mut publishing), (0x50, vec![0, 2]));
-        runtime.packet(publisher, 0x62, vec![0, 2]).unwrap();
-        assert_eq!(served_frame(runtime, &mut publishing).0, 0x70);
-        until(runtime, |r| r.held_results.len() == 2);
-        quiesce(runtime);
+        hold(runtime, &mut other, b'o');
         let in_flight = runtime.held_results.pop().expect("held above");
         let result = runtime.held_results.pop().expect("held above");
         let fifth = runtime

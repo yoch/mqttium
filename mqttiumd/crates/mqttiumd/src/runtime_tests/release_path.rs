@@ -57,41 +57,56 @@ pub(super) fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u8) -> bool {
 /// capacity wait (`CAPACITY_WAIT`) that would close the waiting publisher.
 /// Brings the reply room of business answers to one place and has
 /// the answer of a delivery's claim, held back by the test, take it: a subscriber
-/// of `r` and a publisher, whose expiring publication is acknowledged.
+/// of `r` and a publisher, whose publications are acknowledged.
 pub(super) fn hold_the_last_reply_place(
     runtime: &mut Runtime<'_>,
     mode: Mode,
 ) -> (TcpStream, TcpStream) {
-    let (_, subscriber) = super::page_admission::subscriber(
+    let (reader, mut subscriber) = super::page_admission::subscriber(
         runtime,
         b"room-subscriber",
-        8,
+        1,
         SessionExpiry::Never,
         b'r',
     );
     let (publisher, mut publisher_client) = connected(runtime, b"room-publisher");
-    // A publication that expires: its delivery is claimed by a command of its
-    // own, and the answer of that command is held back.
+    let clients = [&mut subscriber, &mut publisher_client];
+    hold_the_answer_of_a_claim(runtime, reader, publisher, clients, b'r');
+    assert_eq!(runtime.held_results.len(), 1, "{mode:?}");
+    (subscriber, publisher_client)
+}
+
+/// Has one more answer of a delivery's claim held back. The claim must be apart
+/// from its publication, whose PUBACK must leave: so a first message fills the
+/// window of `reader`, which is of one, and the second expires. That one is
+/// claimed once it has its place, by a command of its own. Both have the topic
+/// `topic`; `clients` are the sockets of the reader and of `publisher`.
+pub(super) fn hold_the_answer_of_a_claim(
+    runtime: &mut Runtime<'_>,
+    reader: ConnectionGeneration,
+    publisher: ConnectionGeneration,
+    mut clients: [&mut TcpStream; 2],
+    topic: u8,
+) {
+    let fills = vec![0, 1, topic, 0, 1, 0, b'v'];
+    let expires = vec![0, 1, topic, 0, 2, 5, 0x02, 0, 0, 0, 60, b'v'];
+    runtime.packet(publisher, 0x32, fills).unwrap();
+    runtime.packet(publisher, 0x32, expires).unwrap();
+    let frames = serve_frames(runtime, &mut clients, PATIENCE, |frames| {
+        !frames[0].is_empty() && has(&frames[1], 0x40, 2)
+    });
+    assert!(has(&frames[1], 0x40, 2), "no PUBACK");
+    let held = runtime.held_results.len();
     runtime.hold_delivery_claimed = true;
-    runtime
-        .packet(
-            publisher,
-            0x32,
-            vec![0, 1, b'r', 0, 1, 5, 0x02, 0, 0, 0, 60, b'v'],
-        )
-        .unwrap();
+    let received = frames[0][0].1[3..5].to_vec();
+    runtime.packet(reader, 0x40, received).unwrap();
     // Set-up waits, for durable commits: the harness's patience.
     let deadline = Instant::now() + PATIENCE;
-    let mut frames = Vec::new();
-    while !(has(&frames, 0x40, 1) && !runtime.held_results.is_empty()) && Instant::now() < deadline
-    {
+    while runtime.held_results.len() == held && Instant::now() < deadline {
         round(runtime, Instant::now());
-        frames.extend(super::page_admission::received(&mut publisher_client));
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(has(&frames, 0x40, 1), "{mode:?}: no PUBACK");
-    assert_eq!(runtime.held_results.len(), 1, "{mode:?}: no answer held");
-    (subscriber, publisher_client)
+    assert_eq!(runtime.held_results.len(), held + 1, "no answer held");
 }
 
 /// A client whose session expires as `expiry` says, and whose QoS 2

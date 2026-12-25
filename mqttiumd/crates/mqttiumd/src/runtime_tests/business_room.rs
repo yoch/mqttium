@@ -916,36 +916,17 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
         runtime.set_in_flight_limit(WRITER_INPUTS - ROOM);
-        let (_, mut subscriber) = super::page_admission::subscriber(
+        let (reader, mut subscriber) = super::page_admission::subscriber(
             runtime,
             b"held-subscriber",
-            8,
+            1,
             SessionExpiry::Never,
             b'r',
         );
         let (publisher, mut publisher_client) = connected(runtime, b"held-publisher");
-        // A publication that expires: its delivery is claimed by a command
-        // of its own, and the answer of that command is held back.
-        runtime.hold_delivery_claimed = true;
-        runtime
-            .packet(
-                publisher,
-                0x32,
-                vec![0, 1, b'r', 0, 1, 5, 0x02, 0, 0, 0, 60, b'v'],
-            )
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while runtime.held_results.is_empty() && Instant::now() < deadline {
-            round(runtime, Instant::now());
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(
-            runtime.held_results.len(),
-            1,
-            "{mode:?}: no answer of a claim held"
-        );
-        let first = frames_of(runtime, &mut publisher_client, 0x40, 1);
-        for id in 2..=ROOM as u8 + 1 {
+        let clients = [&mut subscriber, &mut publisher_client];
+        super::release_path::hold_the_answer_of_a_claim(runtime, reader, publisher, clients, b'r');
+        for id in 1..=ROOM as u8 {
             runtime
                 .packet(publisher, 0x32, vec![0, 1, b'x', 0, id, 0, b'v'])
                 .unwrap();
@@ -957,8 +938,8 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
         let after = frames_of(runtime, &mut publisher_client, 0x40, ROOM - before);
         let delivered = frames_of(runtime, &mut subscriber, 0x32, 1);
         assert_eq!(
-            (first, before + after, delivered),
-            (1, ROOM, 1),
+            (before + after, delivered),
+            (ROOM, 1),
             "{mode:?}: {}",
             runtime.rest_report()
         );
