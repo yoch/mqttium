@@ -929,6 +929,10 @@ fn lifecycle_retired_claim_finish_and_consume_results_close_receipt_holes_withou
             "retired_delivery_result_reemitted phase={phase}"
         );
         assert_eq!(owner.session_status().retired_flights, 0);
+        assert!(
+            owner.pubsub.deliveries.session(TARGET).is_none(),
+            "ended_session_kept_among_deliveries phase={phase}"
+        );
         assert_eq!(
             owner.pubsub.deliveries.to_vec().as_slice(),
             &[other],

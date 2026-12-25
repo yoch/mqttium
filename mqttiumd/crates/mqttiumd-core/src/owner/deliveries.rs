@@ -420,6 +420,8 @@ pub(super) struct SessionDeliveries {
     /// follows some without a report of their own.
     asked: u64,
     covers: u64,
+    /// The session has ended: this goes with the last of its rows.
+    ended: bool,
 }
 
 impl Default for SessionDeliveries {
@@ -441,6 +443,7 @@ impl Default for SessionDeliveries {
             untold: 0,
             asked: 0,
             covers: 0,
+            ended: false,
         }
     }
 }
@@ -1232,9 +1235,13 @@ impl Deliveries {
 
     pub(super) fn remove(&mut self, index: usize) {
         self.released += 1;
-        let (target, behind) = (self.rows[index].target, self.rows[index].is_behind());
+        let row = &self.rows[index];
+        let (target, behind, retired) = (row.target, row.is_behind(), row.retired);
         self.unindex(index);
         self.rows.discard(index);
+        if retired {
+            self.forget_ended(target);
+        }
         if behind
             && let Some(sd) = self.by_session.get_mut(&target)
             && sd
@@ -1711,11 +1718,19 @@ impl Deliveries {
         }
     }
 
+    /// `session` has ended. Some of its rows may be left.
     pub(super) fn drop_session_cache(&mut self, session: SessionId) {
+        if let Some(sd) = self.by_session.get_mut(&session) {
+            sd.ended = true;
+        }
+        self.forget_ended(session);
+    }
+
+    fn forget_ended(&mut self, session: SessionId) {
         if self
             .by_session
             .get(&session)
-            .is_some_and(|sd| sd.all.is_empty())
+            .is_some_and(|sd| sd.ended && sd.all.is_empty())
         {
             self.by_session.remove(&session);
         }
@@ -1885,6 +1900,7 @@ impl Deliveries {
                 self.remove(index);
             }
         }
+        self.forget_ended(session);
         drained.sort_by_key(|(id, _, _)| *id);
         drained
     }
@@ -2595,6 +2611,34 @@ mod tests {
         assert_eq!(looked_at(&deliveries), 2);
         deliveries.mutate(slots[2], |row| row.frame = sent_on(5, 4));
         assert_eq!(looked_at(&deliveries), 1);
+    }
+
+    /// A session ends with a message in memory, and one whose claim has no
+    /// answer yet: with the last of them, nothing is left of the session. Its
+    /// rows leave before the table knows that it has ended, or after.
+    #[test]
+    fn a_session_that_ends_with_messages_in_memory_leaves_nothing() {
+        for rows_first in [false, true] {
+            let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap(), 8).unwrap();
+            let mut under_way = claimed(1, 2);
+            let operation = under_way.claim.expect("claimed").operation;
+            under_way.phase = Phase::InlineClaimPending(operation);
+            let id = under_way.id;
+            for row in [claimed(0, 1), under_way] {
+                deliveries.push(row).unwrap();
+            }
+            if rows_first {
+                let _ = deliveries.retire_session(TARGET);
+                deliveries.drop_session_cache(TARGET);
+            } else {
+                deliveries.drop_session_cache(TARGET);
+                let _ = deliveries.retire_session(TARGET);
+            }
+            assert_eq!(deliveries.retired_flights(), 1);
+            let left = deliveries.slot_of(id).expect("without an answer");
+            deliveries.remove(left);
+            assert!(deliveries.by_session.is_empty(), "its entry stays for ever");
+        }
     }
 
     /// An inline claim that has its place in the window is one row, not two:
