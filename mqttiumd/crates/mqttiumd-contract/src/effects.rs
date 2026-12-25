@@ -1124,6 +1124,10 @@ pub struct Outbox {
     records: BoundedVec<ReservationRecord>,
     reserved: usize,
     controls: ControlCounts,
+    /// How many of the first effects are known to wait for the store
+    /// ([`Effect::passes_the_store`]). Once it takes no more, a scan goes past
+    /// them together.
+    waiting: usize,
 }
 
 impl Outbox {
@@ -1153,6 +1157,7 @@ impl Outbox {
             records,
             reserved: 0,
             controls: ControlCounts::default(),
+            waiting: 0,
         })
     }
 
@@ -1548,6 +1553,7 @@ impl Outbox {
                 debug_assert!(restored.is_ok(), "the scanned slot was taken");
             }
         }
+        self.waiting = self.waiting.saturating_sub(accepted);
         DispatchReport { accepted, blocked }
     }
 
@@ -1637,6 +1643,7 @@ impl Outbox {
                 debug_assert!(restored.is_ok(), "the scanned slot was taken");
             }
         }
+        self.waiting = self.waiting.saturating_sub(accepted);
         DispatchReport { accepted, blocked }
     }
 
@@ -1665,10 +1672,27 @@ impl Outbox {
         // until the scan ends, and the writes among them.
         let mut held = 0;
         let mut held_writes = 0;
-        for unvisited in (0..self.queue.len()).rev() {
-            if store_waits && self.controls.passing as usize == held_writes {
-                break;
+        // How many of the first unvisited ones wait for the store, and of the
+        // first that stay.
+        let mut known = self.waiting;
+        let mut waiting = 0;
+        let mut unvisited = self.queue.len();
+        while unvisited != 0 {
+            if store_waits {
+                if self.controls.passing as usize == held_writes {
+                    break;
+                }
+                if known != 0 {
+                    self.queue.rotate_left(known);
+                    unvisited -= known;
+                    held += known;
+                    waiting += known;
+                    known = 0;
+                    continue;
+                }
             }
+            unvisited -= 1;
+            known = known.saturating_sub(1);
             let effect = self.pop_front_tracked().expect("unvisited effect");
             let wire = effect.effect().wire_generation();
             let passes = effect.effect().passes_the_store();
@@ -1699,6 +1723,7 @@ impl Outbox {
                     }
                 }
             };
+            waiting += usize::from(!passes && waiting == held);
             held += 1;
             held_writes += usize::from(wire.is_some());
             let restored = self.push_back_tracked(effect);
@@ -1708,6 +1733,11 @@ impl Outbox {
             }
         }
         self.queue.rotate_right(held);
+        self.waiting = if self.controls.passing == 0 {
+            self.queue.len()
+        } else {
+            waiting
+        };
         DispatchReport { accepted, blocked }
     }
 }
@@ -2894,15 +2924,24 @@ mod tests {
                 for commands in 0..=1 {
                     for wire_full in [0, 1, kinds.len()] {
                         for shared in 0..=kinds.len() {
-                            one_scan(
-                                &kinds,
-                                Mixed {
+                            for again in 0..=1 {
+                                let sink = |commands, wire_full, shared| Mixed {
                                     commands,
                                     wire_full,
                                     shared,
                                     offers: Vec::new(),
-                                },
-                            );
+                                };
+                                // Two more come, then the box is scanned again.
+                                let mut kinds = kinds.clone();
+                                let mut outbox = outbox_of(0, kinds.len() as u64 + 2);
+                                publish(&mut outbox, &kinds, 0);
+                                one_scan(&mut outbox, &kinds, sink(commands, wire_full, shared));
+                                let first = kinds.len();
+                                kinds.extend([Kind::Command, Kind::Frame(1)]);
+                                publish(&mut outbox, &kinds, first);
+                                let room = kinds.len();
+                                one_scan(&mut outbox, &kinds, sink(again, 0, room));
+                            }
                         }
                     }
                 }
@@ -2910,26 +2949,68 @@ mod tests {
         }
     }
 
-    fn one_scan(kinds: &[Kind], mut sink: Mixed) {
-        let mut outbox = outbox_of(0, kinds.len() as u64);
-        let key = outbox.reserve(slots(kinds.len())).expect("room");
-        for (sequence, kind) in kinds.iter().enumerate() {
+    /// An effect that waits for the store leaves by itself between two scans.
+    /// The next scan no longer counts it, and offers what was behind it.
+    #[test]
+    fn an_effect_that_leaves_by_itself_hides_nothing_from_the_next_scan() {
+        let sink = |commands, shared| Mixed {
+            commands,
+            wire_full: 0,
+            shared,
+            offers: Vec::new(),
+        };
+        for first in [Kind::Command, Kind::Deadline] {
+            let kinds = [first, Kind::Close];
+            let mut outbox = outbox_of(0, 2);
+            publish(&mut outbox, &kinds, 0);
+            one_scan(&mut outbox, &kinds, sink(0, 0));
+            let (mut store, token) = (sink(1, 1), DeadlineToken::new(1));
+            let report = match first.effect() {
+                Effect::ResolveAndFence { operation } => {
+                    outbox.dispatch_session_controls(&mut store, Some((operation, token)))
+                }
+                _ => outbox.dispatch_receipt_controls(&mut store, effect(9).id(), token),
+            };
+            assert_eq!((report.accepted, sequences(&outbox)), (1, vec![1]));
+            let report = outbox.dispatch_past_the_store(&mut sink(0, 1));
+            assert_eq!(report.accepted, 1, "{first:?}: the close is not offered");
+        }
+    }
+
+    /// Puts the effects of `kinds` in the box, from the place `first`.
+    fn publish(outbox: &mut Outbox, kinds: &[Kind], first: usize) {
+        let key = outbox.reserve(slots(kinds.len() - first)).expect("room");
+        for (sequence, kind) in kinds.iter().enumerate().skip(first) {
             let id = effect(sequence as u64).id();
             let effect = OwnedEffect::new(id, kind.effect());
             outbox.publish(key, effect).expect("reserved");
         }
+    }
+
+    /// One scan of a box whose effects are named by their place in `kinds`.
+    fn one_scan(outbox: &mut Outbox, kinds: &[Kind], mut sink: Mixed) {
+        let in_the_box = |outbox: &Outbox| -> Vec<usize> {
+            sequences(outbox).iter().map(|id| *id as usize).collect()
+        };
+        let before = in_the_box(outbox);
         let report = outbox.dispatch(&mut sink);
-        let case = format!("{kinds:?}, offers {:?}", sink.offers);
+        let case = format!("{before:?} of {kinds:?}, offers {:?}", sink.offers);
 
         let left = |at: usize| sink.offers.contains(&(at as u64, Ok(())));
-        let stay: Vec<usize> = (0..kinds.len()).filter(|at| !left(*at)).collect();
-        let in_the_box: Vec<usize> = sequences(&outbox).iter().map(|id| *id as usize).collect();
-        assert_eq!(in_the_box, stay, "{case}");
-        assert_eq!(report.accepted, kinds.len() - stay.len(), "{case}");
+        let stay: Vec<usize> = before.iter().copied().filter(|at| !left(*at)).collect();
+        assert_eq!(in_the_box(outbox), stay, "{case}");
+        assert_eq!(report.accepted, before.len() - stay.len(), "{case}");
         assert_eq!(report.blocked.is_some(), !stay.is_empty(), "{case}");
         assert!(
             sink.offers.is_sorted_by(|one, next| one.0 < next.0),
             "offered twice, or out of order: {case}"
+        );
+        // What the next scan goes past at once.
+        let waits = |at: &&usize| kinds[**at].waits_for_the_store();
+        assert_eq!(
+            outbox.waiting,
+            stay.iter().take_while(waits).count(),
+            "{case}"
         );
 
         let refusal = |at: usize| {
@@ -2938,19 +3019,20 @@ mod tests {
         };
         // The queue that refused an effect that passes the store has no room
         // for another; the one that refused a command is not theirs.
-        let ended = (0..kinds.len()).find(|&at| {
+        let ended = before.iter().copied().find(|&at| {
             refusal(at) == Some(SubmitBlock::QueueFull) && !kinds[at].waits_for_the_store()
         });
         if let Some(end) = ended {
             let last = sink.offers.last().expect("an offer").0;
             assert_eq!(last, end as u64, "offered to a queue that is full: {case}");
         }
-        for (at, kind) in kinds.iter().enumerate() {
+        for &at in &before {
+            let kind = kinds[at];
             let behind = stay.iter().take_while(|older| **older < at).any(|older| {
                 if kind.waits_for_the_store() {
                     kinds[*older].waits_for_the_store()
                 } else {
-                    matches!(kind, Kind::Frame(_)) && kinds[*older] == *kind
+                    matches!(kind, Kind::Frame(_)) && kinds[*older] == kind
                 }
             });
             if left(at) {

@@ -254,6 +254,12 @@ impl<T> BoundedQueue<T> {
         self.items.pop_front()
     }
 
+    /// Puts the `count` oldest items behind the others, each part in its
+    /// order.
+    pub fn rotate_left(&mut self, count: usize) {
+        self.items.rotate_left(count);
+    }
+
     /// Puts the `count` newest items in front of the others, each part in its
     /// order.
     pub fn rotate_right(&mut self, count: usize) {
