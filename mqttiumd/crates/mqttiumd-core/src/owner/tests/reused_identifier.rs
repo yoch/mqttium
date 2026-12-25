@@ -356,8 +356,9 @@ fn nothing_else_ends_for_another_message() {
     );
     comes_back(&mut world);
     absorbed(&mut world, end(CONN));
-    // Its copy came on this one.
+    // Its copy came on this one, and what the one before had asked for comes late.
     world.sent(sends(Qos::ExactlyOnce, b"payload", true));
     absorbed(&mut world, end(BACK));
+    absorbed(&mut world, end(CONN));
     assert_eq!(world.phase(7), AWAIT);
 }
