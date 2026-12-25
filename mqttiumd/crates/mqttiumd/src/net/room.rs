@@ -521,6 +521,19 @@ impl<H: Holder> Room<H> {
         has_room
     }
 
+    /// The input of `connection` has ended while a packet of it waited for room:
+    /// it needs none any more. `change` states what its transport still holds.
+    pub(crate) fn wait_no_more(&self, connection: &Arc<H>, now: Instant, change: impl FnOnce(&H)) {
+        tell(self.under_lock(now, |state, _| {
+            change(connection);
+            state.leave_lines(key(connection));
+            state.change(connection, now, |entry| {
+                (entry.asks, entry.in_short_line) = (None, false);
+            });
+            state.refresh(connection, now);
+        }));
+    }
+
     /// `connection` ends: `change` states what its transport still holds,
     /// which is nothing. It leaves the line at once, and its turn once the
     /// core has nothing of it either.

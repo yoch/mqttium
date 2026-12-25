@@ -1676,6 +1676,89 @@ fn clients_that_read_no_long_answer_leave_the_room_to_the_others() {
     assert!(took <= 12, "{took} MiB");
 }
 
+/// Holds the part of the packets that arrive, 4 MiB here, while `check` runs: six
+/// clients send messages of 1 MiB, each fast enough to keep its room, for twelve
+/// seconds at most. A client whose message waits, for ten seconds or more, shows
+/// that it is full.
+fn while_the_room_is_full(broker: &Broker, check: impl FnOnce()) {
+    const HOLD: u64 = 6;
+    let (begun, checked) = (AtomicU64::new(0), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        let _checked = Passed(&checked);
+        for n in 0..HOLD {
+            let (begun, checked) = (&begun, &checked);
+            scope.spawn(move || {
+                let (mut holds, _) = Client::session(broker.addr, &format!("holds{n}"), true, 0);
+                let long = publish("held", 0, false, 0, None, &vec![b'h'; (1 << 20) - 16]);
+                for part in long.chunks(8 << 10) {
+                    holds.send(part);
+                    begun.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(100));
+                    if checked.load(Ordering::Relaxed) != 0 {
+                        return;
+                    }
+                }
+            });
+        }
+        reaches(&begun, HOLD);
+        let message = publish("waits", 1, false, 1, None, &[b'w'; 100 << 10]);
+        let _waits = (0..20)
+            .find_map(|n| {
+                let (mut client, _) = Client::session(broker.addr, &format!("waits{n}"), true, 0);
+                client.send(&message);
+                let answer = client.read_within(Duration::from_millis(300));
+                (answer == Read1::Silent).then_some(client)
+            })
+            .expect("the room is not full");
+        check();
+    });
+}
+
+/// A client that ends its connection in the middle of a message that waits for
+/// room, or whose system resets it, has its Will published though the room is
+/// still full. One that ends behind a whole message and a DISCONNECT has its
+/// message delivered once there is room, and no Will.
+#[test]
+fn a_client_that_ends_while_it_waits_for_room_is_known_at_once() {
+    let broker = Broker::configured(
+        "mqttiumd_transit_messages_limit 12M\n",
+        &["--storage-mode", "volatile"],
+    );
+    let (mut watches, _) = Client::session(broker.addr, "watches", true, 0);
+    watches.subscribe(1, &[("ended/#", 0)]);
+    while_the_room_is_full(&broker, || {
+        let begins = |name: &str, sent: &[u8]| {
+            let will = Will {
+                topic: format!("ended/will/{name}"),
+                payload: Vec::new(),
+                retain: false,
+            };
+            let mut client = Client::open(broker.addr, name);
+            assert_eq!(client.connect(&connect(name, true, 0, Some(&will))).1, 0);
+            client.send(sent);
+            client
+        };
+        let long = publish("ended/message", 0, false, 0, None, &[b'm'; 100 << 10]);
+        drop(begins("whole", &[&long[..], &DISCONNECT].concat()));
+        drop(begins("closes", &long[..10 << 10]));
+        let resets = begins("resets", &long[..10 << 10]);
+        let now = Some(Duration::ZERO);
+        socket2::SockRef::from(&resets.writer)
+            .set_linger(now)
+            .unwrap();
+        drop(resets);
+        // The first of the line would have a turn after five seconds.
+        let mut wills = [(); 2].map(|()| match watches.read_within(Duration::from_secs(3)) {
+            Read1::Packet(first, body) => message(first, &body).topic,
+            other => panic!("{other:?}"),
+        });
+        wills.sort();
+        assert_eq!(wills, ["ended/will/closes", "ended/will/resets"]);
+    });
+    assert_eq!(watches.next_message().topic, "ended/message");
+    watches.silent_for(Duration::from_millis(300));
+}
+
 /// Six clients send a SUBSCRIBE of 1 MiB each, which is more than the part of
 /// the packets that arrive, 4 MiB here, and whose filters the core takes for
 /// seconds. The messages of 16 KiB of another client do not wait for them.

@@ -7309,6 +7309,21 @@ impl Task {
             }
         }
         if reads == Reads::Not {
+            if self.core.input_closed.load(Ordering::Relaxed) {
+                let held = self.leftover.as_deref().map_or(0, Leftover::len);
+                let ended = self.core.end_input_cut_short(
+                    &mut self.parser,
+                    &mut scratch.incoming_batch,
+                    &mut self.stalled,
+                    (held, 0),
+                    "read_io",
+                )?;
+                if ended {
+                    self.leftover = None;
+                    self.read_owed = false;
+                }
+                progressed |= ended;
+            }
             return Ok(progressed);
         }
         scratch.incoming_batch.clear();
