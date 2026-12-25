@@ -5712,14 +5712,13 @@
       },
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5",
-        "note": "With the 60 s budget a final quota probe delayed past 3 s can read 0x97 where the default budget could answer busy or close; no timing claim is made."
+        "source": "audit:L15-DRIFT5"
       },
       "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "e9f1a7398ead4c8ac2b3bd99afa5d0d8a644b8bae29a8d5bf5cc042409465ef3",
+        "by": "independent review, several Wills at once",
+        "at": "84346335d",
+        "witness": "9c54722798a2c88ef02ee32eec4037ff25e4716ddf7cb4ec367bf5b5a0fa314d",
         "mutant": "e37b4cce10510bc5a1b2325d70be9efdc0b516877cbf8d261f374e4a317a0505"
       }
     },
@@ -5741,14 +5740,15 @@
       "mutant_does": "A session-open refusal CONNACK of Reason Code 0x97 has Session Present 1",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-DRIFT5"
+        "source": "audit:L15-DRIFT5",
+        "note": "With the 60 s budget a final quota probe delayed past 3 s can read 0x97 where the default budget could answer busy or close; no timing claim is made."
       },
       "excludes": "Excludes setting Session Present on the CONNACK 0x97 of a session that cannot be opened for the quota of sessions.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "61cde9b1be8757cf8bdd10ec6a35bf63026e3ee6a8dc7eeb827d49af46ec4cca",
-        "mutant": "cdfaf7e30d94fb0cebcdda4b44dbf5c05c48053199e182844c56517b88693d85"
+        "by": "independent review, several Wills at once",
+        "at": "84346335d",
+        "witness": "b661dc2047201a9a6656a0298f327627c28859d136e065ad1b017fd88a7dd6a5",
+        "mutant": "06c3cdb4a49b5f7584b1fac59ec5ef5e6aaa224298468b6f4c7febee5e3bbea0"
       }
     },
     {
@@ -7668,9 +7668,9 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK 0x83 refusing a Will Delay Interval, written or suppressed by Maximum Packet Size 4.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "458ea28805b5ddc589fc03fce5704b109031a1e3698af3fe4ca206800e38ceba",
+        "by": "independent review, several Wills at once",
+        "at": "84346335d",
+        "witness": "7dbc3fac9acd18a409e6720be36715be643772feec1d889492e2e7cb3d1f83fb",
         "mutant": "23e47ff3cfe16c00cc5089cfc98a13c5c67b0a0d4d98d8976080270171461a04"
       }
     },
@@ -7696,10 +7696,10 @@
       },
       "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x97 is sent or when Maximum Packet Size 4 suppresses it.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "bfd5956f731a27022114580397cbfbbc03f996b8ebdb4d16cec2ce968cd6853a",
-        "mutant": "fc95302e7db015c1aea635504f165ddf6888c1fdd33089757ab55bb28752397e"
+        "by": "independent review, several Wills at once",
+        "at": "84346335d",
+        "witness": "dd533a2dbb9818c9142f0e2a0715ae950897731761819ed445647452b57d21ce",
+        "mutant": "70941352dc617fcf0ce689e587f18d352cb74d4376947a030acf0085498280ac"
       }
     },
     {
@@ -8777,9 +8777,9 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83 (a User Name outside the profile, or a Will Delay Interval), 0x85 or 0x8C.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "0d0734fb079f4b574d226a6ffca2470d582b47cc7d5df0740fb27198e37c8a81",
+        "by": "independent review, several Wills at once",
+        "at": "84346335d",
+        "witness": "0cf123e359b4a42a56684c8561025e5c077937447a0967fb019a7097fb387aa4",
         "mutant": "9d4607e8a4c6d46727fc7a67bb4ef422a7e9467093c03acb78ae4ece226603f6"
       }
     },
@@ -8805,10 +8805,10 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK of a session that cannot be opened with the Will table full (0x97).",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
-        "witness": "b859d704e37409d0c835abcddb04c00197e57c4b7217c53365fde152961aa417",
-        "mutant": "dd1181bdcd710d61901c5b0aae7af33d0dc1b2acb8c1def47b3cb3005130a807"
+        "by": "independent review, several Wills at once",
+        "at": "84346335d",
+        "witness": "bf649575238a17bde8c9f0cf48922068051310c2fbf7220cab3186507e676bbd",
+        "mutant": "f7217bdd673eb932d15bdcf362f70cef8d4b1a6fc6b5b779fe6dc663e402605a"
       }
     },
     {
