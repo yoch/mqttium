@@ -343,9 +343,10 @@ impl Results {
 /// The connection whose frame `input` gives the result of.
 fn result_of(input: &Input) -> Option<ConnectionGeneration> {
     match input {
-        Input::FrameResult { connection, .. } | Input::Qos0EmitRefused { connection, .. } => {
-            Some(connection.generation)
-        }
+        Input::FrameResult { connection, .. }
+        | Input::Qos0EmitRefused { connection, .. }
+        | Input::LiveRefused { connection, .. }
+        | Input::OutputGone { connection, .. } => Some(connection.generation),
         _ => None,
     }
 }

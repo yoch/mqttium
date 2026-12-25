@@ -29,20 +29,22 @@ use mqttiumd_contract::access::SharedAccess;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes, WorkUnits};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::{
-    CloseReason, Effect, EffectSink, FrameProgress, Input, Outbox, SubmitBlock, SubmitResult,
+    CloseReason, Effect, EffectSink, FrameProgress, Input, Outbox, OwnedEffect, SubmitBlock,
+    SubmitResult,
 };
 use mqttiumd_contract::flat_map::{ScopedFlatMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, EffectId, LogicalDuration,
     LogicalOwnerId, LogicalTime, OperationId, OutboundPacketId, Revision, SessionId,
 };
+use mqttiumd_contract::live::{Freed, LiveFrame, OutputMark, Qos0Frame};
 use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
 #[cfg(test)]
-use mqttiumd_contract::pubsub::Qos0Origin;
-use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason};
+use mqttiumd_contract::pubsub::LiveOrigin;
+use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason, Qos0Origin};
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
@@ -53,7 +55,7 @@ use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
 
 use crate::codec::{self, Bounds, Packet, Version};
-use crate::emission::Lent;
+use crate::emission::{Lent, Taken};
 use crate::events::Events;
 use crate::net::{
     self, OutgoingHandle, ShardInbox, ShardIoEvent, ShardIoRoute, Write, WriteExpiry, WriteReport,
@@ -395,7 +397,7 @@ pub(crate) enum ShardTest {
     /// Park one volatile QoS 0 message before the core with `NeedCapacity`
     /// held active so shutdown must decide its outcome cleanly.
     ParkQos0BehindNeedCapacity {
-        origin: Qos0Origin,
+        origin: LiveOrigin,
         target: SessionId,
     },
     /// Park one committed inline claim before the core with
@@ -2088,6 +2090,11 @@ impl Outputs for SegmentedMap<SessionId, ShardSession> {
         (session.generation == connection.generation).then(|| session.outgoing.output_progress())
     }
 
+    fn live_gone(&self, connection: ConnectionKey) -> Option<OutputMark> {
+        let session = self.get(&connection.session)?;
+        (session.generation == connection.generation).then_some(session.output.gone)
+    }
+
     fn try_again(&self, connection: ConnectionKey) {
         if let Some(session) = self.get(&connection.session)
             && session.generation == connection.generation
@@ -2121,6 +2128,33 @@ struct ShardSession {
     /// The last frame recorded for the connection in
     /// `DeliveryShardWorker::frames`.
     last_frame: FrameLink,
+    output: ShardOutput,
+}
+
+/// How far the output of a connection has got with its live messages, by the
+/// reports of their frames, and the point that its lane waits for
+/// (`net::live`, on one thread).
+#[derive(Clone, Copy, Default)]
+struct ShardOutput {
+    gone: OutputMark,
+    point: Option<OutputMark>,
+}
+
+impl ShardOutput {
+    /// `Effect::AwaitOutput`. Returns how far it has got if it is there.
+    fn ask(&mut self, point: OutputMark) -> Option<OutputMark> {
+        self.point = (!self.gone.reaches(point)).then_some(point);
+        self.point.is_none().then_some(self.gone)
+    }
+
+    /// A message of `bytes` has ended. Returns how far that takes it, if it is
+    /// to the point that the lane waits for.
+    fn left(&mut self, bytes: u64) -> Option<OutputMark> {
+        self.gone = self.gone.plus(1, bytes);
+        let gone = self.gone;
+        self.point.take_if(|point| gone.reaches(*point))?;
+        Some(gone)
+    }
 }
 
 struct ShardPendingFrame {
@@ -2134,6 +2168,8 @@ struct ShardPendingFrame {
     /// The frame recorded before it on its connection
     /// (`ShardSession::last_frame`).
     before: FrameLink,
+    /// A live message: the owner is told only how far the output has got.
+    live: Option<LiveFrame>,
 }
 
 struct PendingInlineItem {
@@ -2270,6 +2306,9 @@ struct DeliveryShardWorker {
     /// theirs waits for the core (`fence_after_message`).
     inline_fenced: SegmentedSet<SessionId>,
     waiting: WaitingLine,
+    /// What the frames of the live messages have given back
+    /// (`Owner::live_freed`).
+    live_freed: Freed,
     io_scratch: VecDeque<ShardIoEvent>,
     /// The owner's completions of a pass, moved to the sessions' leases.
     completions: Vec<(SessionId, u32)>,
@@ -2352,6 +2391,7 @@ impl DeliveryShardWorker {
             queued_work_sessions: SegmentedSet::with_limit(sessions),
             inline_fenced: SegmentedSet::with_limit(sessions),
             waiting: WaitingLine::default(),
+            live_freed: Freed::default(),
             io_scratch: VecDeque::new(),
             completions: Vec::new(),
             message_last_time: None,
@@ -3030,16 +3070,8 @@ impl DeliveryShardWorker {
                     ..
                 } => {
                     #[cfg(feature = "model-trace")]
-                    let traced = match &written {
-                        Written::NotStarted { correlation }
-                        | Written::Complete { correlation, .. }
-                        | Written::Failed { correlation, .. } => *correlation,
-                    };
-                    let reported = match &written {
-                        Written::NotStarted { correlation }
-                        | Written::Complete { correlation, .. }
-                        | Written::Failed { correlation, .. } => *correlation,
-                    };
+                    let traced = written.correlation();
+                    let reported = written.correlation();
                     self.note_detach_of(reported.map(|(_, key)| key.session));
                     self.handle_written(generation, written)?;
                     #[cfg(feature = "model-trace")]
@@ -3064,6 +3096,39 @@ impl DeliveryShardWorker {
             Some(session) => self.detach_looks.sessions.push(session),
             None => self.detach_looks.every = true,
         }
+    }
+
+    /// The frame of a live message to `connection` has ended: written, or lost
+    /// for `reason`.
+    fn live_ended(
+        &mut self,
+        connection: ConnectionKey,
+        live: LiveFrame,
+        reason: Option<Qos0DropReason>,
+    ) -> Result<(), Failure> {
+        let (origin, bytes) = (live.origin(), live.carried());
+        self.live_freed += live.end();
+        self.owner.live_freed(self.live_freed);
+        if let Some(reason) = reason {
+            self.events
+                .qos0_dropped(
+                    Qos0Origin::Live(origin),
+                    Some(connection.session),
+                    1,
+                    reason,
+                )
+                .map_err(|_| Failure::plain("events_unavailable"))?;
+        }
+        let session = (self.sessions.get_mut(&connection.session))
+            .filter(|session| session.generation == connection.generation);
+        if let Some(gone) = session.and_then(|session| session.output.left(bytes)) {
+            self.push_terminal_back(Input::OutputGone {
+                connection,
+                gone,
+                waited: true,
+            });
+        }
+        Ok(())
     }
 
     fn push_terminal_back(&mut self, input: Input) {
@@ -3102,7 +3167,9 @@ impl DeliveryShardWorker {
                 if self.written_frame_is_pending(route, effect, connection)?
                     && let Some(frame) = self.frames.remove(&effect)
                 {
-                    if frame.kind == FrameKind::Publish0 {
+                    if let Some(live) = frame.live {
+                        self.live_ended(connection, live, Some(Qos0DropReason::MessageExpired))?;
+                    } else if frame.kind == FrameKind::Publish0 {
                         self.push_terminal_back(Input::Qos0EmitRefused {
                             effect,
                             connection,
@@ -3154,6 +3221,9 @@ impl DeliveryShardWorker {
                             })
                             .map_err(|_| Failure::plain("events_unavailable"))?;
                     }
+                    if let Some(live) = frame.live {
+                        return self.live_ended(connection, live, None);
+                    }
                     self.push_terminal_back(Input::FrameResult {
                         effect,
                         connection,
@@ -3187,11 +3257,13 @@ impl DeliveryShardWorker {
                             })
                             .map_err(|_| Failure::plain("events_unavailable"))?;
                     }
-                    if frame.kind == FrameKind::Publish0 {
+                    if let Some(live) = frame.live {
+                        self.live_ended(connection, live, Some(Qos0DropReason::WriteFailed))?;
+                    } else if frame.kind == FrameKind::Publish0 {
                         self.push_terminal_back(Input::Qos0EmitRefused {
                             effect,
                             connection,
-                            reason: Qos0DropReason::ConnectionClosed,
+                            reason: Qos0DropReason::WriteFailed,
                         });
                     } else {
                         self.push_terminal_back(Input::FrameResult {
@@ -3295,7 +3367,7 @@ impl DeliveryShardWorker {
                 .filter(|session| session.generation == key.generation)
                 .map(|session| session.last_frame)
             {
-                self.cleanup_generation_state(key, last);
+                self.cleanup_generation_state(key, last)?;
             }
             self.owner
                 .shard_detach_session(key.session, key.generation)
@@ -3437,8 +3509,12 @@ impl DeliveryShardWorker {
                     .get(&session)
                     .map(|held| (held.generation, held.last_frame));
                 let mut last_frame = FrameLink::NONE;
+                let mut output = ShardOutput::default();
                 match old {
-                    Some((attached, last)) if attached == generation => last_frame = last,
+                    Some((attached, last)) if attached == generation => {
+                        last_frame = last;
+                        output = self.sessions[&session].output;
+                    }
                     // A resumed connection cannot open until the old
                     // generation's detach receipt releases the peer.
                     Some((generation, last)) => {
@@ -3448,7 +3524,7 @@ impl DeliveryShardWorker {
                                 generation,
                             },
                             last,
-                        );
+                        )?;
                     }
                     None => {}
                 }
@@ -3479,6 +3555,7 @@ impl DeliveryShardWorker {
                         in_flight_load: None,
                         blocked_output: None,
                         last_frame,
+                        output,
                     },
                 );
                 self.fence_after_message(session, dirty_seq);
@@ -3524,7 +3601,7 @@ impl DeliveryShardWorker {
                         session,
                         generation: held.generation,
                     };
-                    self.cleanup_generation_state(connection, held.last_frame);
+                    self.cleanup_generation_state(connection, held.last_frame)?;
                 }
                 // A retired session no longer waits to read.
                 self.read_line.leave(session);
@@ -3696,7 +3773,11 @@ impl DeliveryShardWorker {
     /// last recorded is `last`, fail. Both are found from the connection:
     /// the bindings are those of the deliveries its session holds, read
     /// before the owner lets them go.
-    fn cleanup_generation_state(&mut self, connection: ConnectionKey, last: FrameLink) {
+    fn cleanup_generation_state(
+        &mut self,
+        connection: ConnectionKey,
+        last: FrameLink,
+    ) -> Result<(), Failure> {
         if !self.outgoing_bindings.is_empty() {
             for packet_id in self.owner.outgoing_packet_ids(connection.session) {
                 crate::runtime::note_end_visited(1);
@@ -3726,7 +3807,10 @@ impl DeliveryShardWorker {
         }
         for id in waiting {
             if let Some(frame) = self.frames.remove(&id) {
-                if frame.kind == FrameKind::Publish0 {
+                if let Some(live) = frame.live {
+                    let reason = Qos0DropReason::ConnectionClosed;
+                    self.live_ended(frame.connection, live, Some(reason))?;
+                } else if frame.kind == FrameKind::Publish0 {
                     self.push_terminal_back(Input::Qos0EmitRefused {
                         effect: id,
                         connection: frame.connection,
@@ -3741,6 +3825,7 @@ impl DeliveryShardWorker {
                 }
             }
         }
+        Ok(())
     }
 
     /// Gives the core what waits for it, in the order it came. A claim that it
@@ -3807,6 +3892,7 @@ impl DeliveryShardWorker {
             sessions: &mut self.sessions,
             outgoing_bindings: &mut self.outgoing_bindings,
             frames: &mut self.frames,
+            live_freed: &mut self.live_freed,
             inflight: &mut self.inflight,
             work_reads: &mut self.work_reads,
             planned_reads: &mut self.planned_reads,
@@ -3899,7 +3985,7 @@ impl DeliveryShardWorker {
             _ => None,
         };
         let receivers = u32::try_from(batch.targets.len()).unwrap_or(u32::MAX);
-        let origin = batch.message.origin;
+        let origin = Qos0Origin::Live(batch.message.origin);
         self.events
             .qos0_dropped(origin, target, receivers, Qos0DropReason::CapacityExceeded)
             .map_err(|_| Failure::plain("events_unavailable"))
@@ -3933,6 +4019,7 @@ impl DeliveryShardWorker {
             sessions: &mut self.sessions,
             outgoing_bindings: &mut self.outgoing_bindings,
             frames: &mut self.frames,
+            live_freed: &mut self.live_freed,
             inflight: &mut self.inflight,
             work_reads: &mut self.work_reads,
             planned_reads: &mut self.planned_reads,
@@ -4020,6 +4107,7 @@ impl DeliveryShardWorker {
     }
 
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        self.owner.live_freed(self.live_freed);
         self.offer_first_reader();
         if !(self.inputs.is_empty()
             && self.store_inputs.is_empty()
@@ -4145,7 +4233,9 @@ impl DeliveryShardWorker {
                 Input::ObservedPuback { connection, .. }
                 | Input::ObservedQos2Ack { connection, .. }
                 | Input::FrameResult { connection, .. }
-                | Input::Qos0EmitRefused { connection, .. } => Some(connection.session),
+                | Input::Qos0EmitRefused { connection, .. }
+                | Input::LiveRefused { connection, .. }
+                | Input::OutputGone { connection, .. } => Some(connection.session),
                 Input::WorkAvailable { session } | Input::WorkPage { session, .. } => {
                     Some(*session)
                 }
@@ -4233,6 +4323,7 @@ impl DeliveryShardWorker {
                 sessions: &mut self.sessions,
                 outgoing_bindings: &mut self.outgoing_bindings,
                 frames: &mut self.frames,
+                live_freed: &mut self.live_freed,
                 inflight: &mut self.inflight,
                 work_reads: &mut self.work_reads,
                 planned_reads: &mut self.planned_reads,
@@ -4396,7 +4487,10 @@ impl DeliveryShardWorker {
                             self.control_inputs.push_front(input);
                             control_blocked = true;
                         }
-                        Input::FrameResult { .. } | Input::Qos0EmitRefused { .. } => {
+                        Input::FrameResult { .. }
+                        | Input::Qos0EmitRefused { .. }
+                        | Input::LiveRefused { .. }
+                        | Input::OutputGone { .. } => {
                             push_terminal_front(
                                 &mut self.terminal_inputs,
                                 &mut self.terminal_by_conn,
@@ -4458,6 +4552,7 @@ impl DeliveryShardWorker {
             sessions: &mut self.sessions,
             outgoing_bindings: &mut self.outgoing_bindings,
             frames: &mut self.frames,
+            live_freed: &mut self.live_freed,
             inflight: &mut self.inflight,
             work_reads: &mut self.work_reads,
             planned_reads: &mut self.planned_reads,
@@ -4517,9 +4612,10 @@ impl DeliveryShardWorker {
 #[inline]
 fn terminal_conn(input: &Input) -> Option<ConnectionKey> {
     match input {
-        Input::FrameResult { connection, .. } | Input::Qos0EmitRefused { connection, .. } => {
-            Some(*connection)
-        }
+        Input::FrameResult { connection, .. }
+        | Input::Qos0EmitRefused { connection, .. }
+        | Input::LiveRefused { connection, .. }
+        | Input::OutputGone { connection, .. } => Some(*connection),
         _ => None,
     }
 }
@@ -4604,11 +4700,23 @@ fn shard_frame_info(frame: OutboundFrame) -> (&'static str, u16) {
     }
 }
 
+/// The live message of an emission that is not made.
+fn live_frame(effect: OwnedEffect) -> Option<LiveFrame> {
+    match effect.into_parts().1 {
+        Effect::EmitQos0 {
+            frame: Qos0Frame::Live(live),
+            ..
+        } => Some(live),
+        _ => None,
+    }
+}
+
 struct ShardSink<'a> {
     store: &'a mut ShardStoreHandle,
     sessions: &'a mut SegmentedMap<SessionId, ShardSession>,
     outgoing_bindings: &'a mut SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     frames: &'a mut ScopedFlatMap<EffectId, ShardPendingFrame>,
+    live_freed: &'a mut Freed,
     inflight: &'a mut ScopedFlatMap<EffectId, OperationId>,
     work_reads: &'a mut ScopedFlatMap<EffectId, SessionId>,
     planned_reads: &'a mut usize,
@@ -4690,7 +4798,10 @@ impl EffectSink for ShardSink<'_> {
         }
         if matches!(
             effect.effect(),
-            Effect::EmitPublish { .. } | Effect::EmitFrame { .. } | Effect::EmitQos0 { .. }
+            Effect::EmitPublish { .. }
+                | Effect::EmitFrame { .. }
+                | Effect::EmitQos0 { .. }
+                | Effect::AwaitOutput { .. }
         ) && (self.frames.len() >= self.limits.frames
             || self
                 .terminal_inputs
@@ -4902,7 +5013,7 @@ impl EffectSink for ShardSink<'_> {
                     || write_expiry.is_some()
                     || sess.blocked_output == Some(id)
                     || self.events.records("frame_written");
-                let (lent, payload) = match Lent::take(effect) {
+                let (lent, Taken { payload, .. }) = match Lent::take(effect) {
                     Ok(taken) => taken,
                     Err(_) => unreachable!("matched Effect::EmitPublish"),
                 };
@@ -4916,6 +5027,7 @@ impl EffectSink for ShardSink<'_> {
                     } else {
                         WriteReport::None
                     },
+                    live: None,
                 }) {
                     Ok(()) => {
                         #[cfg(feature = "model-trace")]
@@ -4939,6 +5051,7 @@ impl EffectSink for ShardSink<'_> {
                                     packet_id: packet_id.get(),
                                     was_retained,
                                     before: sess.last_frame.follow(id),
+                                    live: None,
                                 },
                             );
                         }
@@ -4977,7 +5090,7 @@ impl EffectSink for ShardSink<'_> {
                         if sess.blocked_output.replace(id) != Some(id) {
                             self.emit_effect_retained(connection.generation, id, "PUBLISH");
                         }
-                        refused(lent.restore(frame.payload), SubmitBlock::TransportBackpressure)
+                        refused(lent.restore(frame.into()), SubmitBlock::TransportBackpressure)
                     }
                     Err(TrySendError::Disconnected(frame)) => {
                         self.outgoing_bindings.remove(&binding_key);
@@ -4988,7 +5101,7 @@ impl EffectSink for ShardSink<'_> {
                             disconnect_reason: None,
                             transport_ended: true,
                         });
-                        refused(lent.restore(frame.payload), SubmitBlock::Closed)
+                        refused(lent.restore(frame.into()), SubmitBlock::Closed)
                     }
                 }
             }
@@ -5076,6 +5189,7 @@ impl EffectSink for ShardSink<'_> {
                     bytes,
                     payload: None,
                     report: WriteReport::Complete,
+                    live: None,
                 }) {
                     Ok(()) => {
                         let was_retained = sess.blocked_output == Some(id);
@@ -5095,6 +5209,7 @@ impl EffectSink for ShardSink<'_> {
                                 packet_id: packet_id_val,
                                 was_retained,
                                 before: sess.last_frame.follow(id),
+                                live: None,
                             },
                         );
                         let _ = effect.into_parts();
@@ -5145,13 +5260,15 @@ impl EffectSink for ShardSink<'_> {
                 expiry,
                 properties,
                 connection,
-                origin,
+                frame,
                 cause,
                 retain,
                 topic,
                 payload,
             } => {
-                let (connection, origin) = (*connection, *origin);
+                let (connection, origin) = (*connection, frame.origin());
+                // What a live message that is not written held.
+                let mut lost = None;
                 let result = if let Some(sess) =
                     self.sessions.get_mut(&connection.session).filter(|s| {
                         s.generation == connection.generation
@@ -5186,7 +5303,7 @@ impl EffectSink for ShardSink<'_> {
                                     started: false,
                                 })
                             });
-                            let (lent, payload) = match Lent::take(effect) {
+                            let (lent, Taken { payload, live }) = match Lent::take(effect) {
                                 Ok(taken) => taken,
                                 Err(_) => unreachable!("matched Effect::EmitQos0"),
                             };
@@ -5196,29 +5313,40 @@ impl EffectSink for ShardSink<'_> {
                                 bytes: encoded.header,
                                 payload,
                                 report: WriteReport::Complete,
+                                live: None,
                             }) {
-                                Ok(()) => Ok(sess.last_frame.follow(id)),
+                                Ok(()) => Ok((sess.last_frame.follow(id), live)),
                                 Err(TrySendError::Full(frame))
                                     if cause == DeliveryCause::RetainedReplay =>
                                 {
+                                    let payload = frame.payload;
                                     return refused(
-                                        lent.restore(frame.payload),
+                                        lent.restore(Taken { payload, live }),
                                         SubmitBlock::TransportBackpressure,
                                     );
                                 }
-                                Err(TrySendError::Full(_)) => Err(Qos0DropReason::OutputSaturated),
-                                Err(TrySendError::Disconnected(_)) => {
-                                    Err(Qos0DropReason::ConnectionClosed)
+                                Err(refused) => {
+                                    lost = live;
+                                    Err(match refused {
+                                        TrySendError::Full(_) => Qos0DropReason::OutputSaturated,
+                                        TrySendError::Disconnected(_) => {
+                                            Qos0DropReason::ConnectionClosed
+                                        }
+                                    })
                                 }
                             }
                         }
-                        _ => Err(Qos0DropReason::PacketTooLarge),
+                        _ => {
+                            lost = live_frame(effect);
+                            Err(Qos0DropReason::PacketTooLarge)
+                        }
                     }
                 } else {
+                    lost = live_frame(effect);
                     Err(Qos0DropReason::ConnectionClosed)
                 };
                 match result {
-                    Ok(before) => {
+                    Ok((before, live)) => {
                         self.frames.insert(
                             id,
                             ShardPendingFrame {
@@ -5228,6 +5356,7 @@ impl EffectSink for ShardSink<'_> {
                                 packet_id: 0,
                                 was_retained: false,
                                 before,
+                                live,
                             },
                         );
                         if self
@@ -5249,13 +5378,40 @@ impl EffectSink for ShardSink<'_> {
                         }
                     }
                     Err(reason) => {
-                        self.push_terminal(Input::Qos0EmitRefused {
-                            effect: id,
-                            connection,
-                            reason,
-                        });
+                        let refused = match lost {
+                            Some(live) => {
+                                let (origin, bytes) = (live.origin(), live.carried());
+                                *self.live_freed += live.end();
+                                Input::LiveRefused {
+                                    connection,
+                                    origin,
+                                    bytes,
+                                    reason,
+                                }
+                            }
+                            None => Input::Qos0EmitRefused {
+                                effect: id,
+                                connection,
+                                reason,
+                            },
+                        };
+                        self.push_terminal(refused);
                     }
                 }
+                SubmitResult::Accepted
+            }
+            Effect::AwaitOutput { connection, point } => {
+                let (connection, point) = (*connection, *point);
+                let session = (self.sessions.get_mut(&connection.session))
+                    .filter(|session| session.generation == connection.generation);
+                if let Some(gone) = session.and_then(|session| session.output.ask(point)) {
+                    self.push_terminal(Input::OutputGone {
+                        connection,
+                        gone,
+                        waited: false,
+                    });
+                }
+                let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
             Effect::CloseConnection { connection, reason } => {

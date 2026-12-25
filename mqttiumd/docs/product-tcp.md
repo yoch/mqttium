@@ -1083,7 +1083,8 @@ paces QoS 0 per connection
 frames, or fewer if they reach the limit in bytes of the client (above, with
 `mqttiumd_transit_messages_limit`), are in the output queue of a
 connection, which has 256 places, and the
-next ones leave as writes complete. Up to 1,024 deliveries wait for a connection,
+next ones leave once half of these have been written, or as soon as one has when 912 deliveries or more
+wait. Up to 1,024 deliveries wait for a connection,
 in order; past that the oldest is dropped with `output_saturated`. For a required retained replay at QoS 0, a full queue
 leaves the send pending on its original connection. Each generation holds
 up to 16 consumed deliveries. They preserve order while other subscribers

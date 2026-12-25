@@ -223,7 +223,7 @@ fn a_shard_drains_a_message_enqueued_between_empty_and_stop() {
 #[test]
 fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
     sharded(|runtime, directory| {
-        let origin = mqttiumd_contract::pubsub::Qos0Origin::Volatile {
+        let origin = mqttiumd_contract::pubsub::LiveOrigin::Volatile {
             publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                 source: ConnectionKey {
                     session: SessionId::new(1),
@@ -274,7 +274,7 @@ fn a_cancelled_shard_sheds_every_parked_qos0_beyond_one_drain_budget() {
     sharded(|runtime, directory| {
         let shards = runtime.shards.as_mut().unwrap();
         for ingress_order in 0..PARKED {
-            let origin = mqttiumd_contract::pubsub::Qos0Origin::Volatile {
+            let origin = mqttiumd_contract::pubsub::LiveOrigin::Volatile {
                 publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                     source: ConnectionKey {
                         session: SessionId::new(1),

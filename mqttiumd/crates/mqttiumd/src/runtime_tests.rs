@@ -868,6 +868,7 @@ fn peer_with_budget(
             created_ns,
             connect_taken_ns: u64::MAX,
             last_packet_ns: now_ns,
+            live_given: false,
             ingress: 0,
             opened_by_seq: 0,
             session: None,
@@ -1074,9 +1075,32 @@ fn publish_body(packet_id: u16) -> Vec<u8> {
     let [high, low] = packet_id.to_be_bytes();
     vec![0, 1, b't', high, low, 0, b'v']
 }
+/// Runs the core until it has given a live message to `generation`.
+#[track_caller]
+fn given_live(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
+    for _ in 0..8 {
+        runtime.drain_inputs().unwrap();
+        if runtime.peers[&generation].live_given {
+            return;
+        }
+    }
+    panic!("the message was not given to its connection");
+}
+
+/// Visits the connections until `generation`, which is closed, is gone.
+#[track_caller]
+fn gone(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.peers.contains_key(&generation) {
+        assert!(Instant::now() < deadline, "the close never ended");
+        runtime.connections().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
-    with_runtime(128, |runtime, _| {
+    with_runtime(128, |runtime, directory| {
         let (generation, mut client) = peer(runtime);
         runtime
             .connect(generation, connect_packet(b"qos0-close"))
@@ -1088,48 +1112,130 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
             .unwrap();
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x90);
-        // The test holds the output: the frame is never written, so the
-        // close has no completion to report and refuses it.
-        let (lane, _held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
-        let _original = std::mem::replace(
-            &mut runtime.peers.get_mut(&generation).unwrap().io.outgoing,
-            lane.into(),
-        );
+        // The transport keeps the frame: it never writes it.
+        runtime.peers[&generation].io.hold_output(true);
         runtime
             .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
             .unwrap();
-        for _ in 0..8 {
-            runtime.drain_inputs().unwrap();
-            if runtime
-                .frames
-                .values()
-                .any(|f| f.kind == FrameKind::Publish0)
-            {
-                break;
-            }
-        }
-        let effect = runtime
-            .frames
-            .iter()
-            .find(|(_, f)| f.kind == FrameKind::Publish0)
-            .expect("actual adapter accepted QoS0 attempt")
-            .0;
+        given_live(runtime, generation);
         runtime
             .close(generation, "test_close_before_written")
             .unwrap();
-        // The close waits for the transport to finish: its last receipts
-        // come first, then the close fails what none of them answered.
-        let deadline = Instant::now() + PATIENCE;
-        while runtime.frames.contains_key(&effect) {
-            assert!(
-                Instant::now() < deadline,
-                "closed transport must not retain a write receipt forever"
-            );
+        gone(runtime, generation);
+        assert_eq!(qos0_drops(directory), 1, "the loss has its record");
+        let freed = runtime.ready_peers.live.freed();
+        assert!(freed.memory > 0 && freed.memory == freed.writing);
+    });
+}
+
+/// The transport of a connection ends while the core closes it: a frame that it
+/// kept is over, and its report is not there yet. The core waits for it, so the
+/// loss has its record.
+#[test]
+fn a_close_waits_for_the_report_of_a_live_message_that_its_transport_lost() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = connected(runtime, b"lost-at-the-close");
+        runtime
+            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x90);
+        let output = runtime.peers[&generation].io.wire_pause();
+        output.hold_output(true);
+        runtime
+            .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
+            .unwrap();
+        given_live(runtime, generation);
+        // The transport ends the frame and says so, then stops before its report.
+        let (at_hold, release) = output.hold_reports();
+        output.close();
+        at_hold.recv_timeout(PATIENCE).unwrap();
+        runtime.close(generation, "test_close").unwrap();
+        for _ in 0..20 {
             runtime.connections().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(runtime.terminal_inputs.iter().any(|i|matches!(i,Input::Qos0EmitRefused{effect:e,connection,reason:Qos0DropReason::ConnectionClosed} if *e==effect && connection.generation==generation)),"the owner must receive exact terminal loss, not lose an accepted effect silently");
-        runtime.drain_inputs().unwrap();
+        release.send(()).unwrap();
+        gone(runtime, generation);
+        assert_eq!(qos0_drops(directory), 1, "the loss has its record");
+        let journal = journal_file_text(directory.join("events.jsonl"));
+        let mut losses = (journal.lines()).filter(|line| line.contains("\"qos0_dropped\""));
+        assert!(losses.all(|line| line.contains("\"write_failed\"")));
+    });
+}
+
+/// With delivery shards such a loss has the same reason: the write failed. The
+/// end of the connection is not what lost it.
+#[test]
+fn a_live_message_that_a_shard_loses_in_its_output_has_the_same_reason() {
+    let shards = TestWriter::Sharded(NonZeroUsize::new(2).unwrap());
+    with_runtime_layout(128, shards, Hooks::default(), |runtime, directory| {
+        let (generation, mut client) = connected(runtime, b"lost-in-a-shard");
+        runtime
+            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x90);
+        let has = |kind: &str, detail: &str| {
+            journal_file_text(directory.join("events.jsonl"))
+                .lines()
+                .any(|line| line.contains(kind) && line.contains(detail))
+        };
+        let output = runtime.peers[&generation].io.wire_pause();
+        output.hold_output(true);
+        runtime
+            .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
+            .unwrap();
+        until(runtime, |_| has("\"frame_queued\"", "\"PUBLISH\""));
+        output.close();
+        until(runtime, |r| {
+            !r.peers.contains_key(&generation) && qos0_drops(directory) == 1
+        });
+        assert!(has("\"qos0_dropped\"", "\"write_failed\""));
+    });
+}
+
+/// A message that expired in the output of its client has the two records of
+/// such a loss: its frame did not begin, and the message was dropped.
+#[test]
+fn a_qos0_message_that_expired_in_an_output_has_its_record() {
+    use mqttiumd_contract::ids::{EffectSeq, RunEpoch};
+    use mqttiumd_contract::pubsub::{LiveOrigin, VolatilePublicationId};
+    with_runtime(128, |runtime, directory| {
+        let (generation, _client) = connected(runtime, b"expired");
+        let connection = ConnectionKey {
+            session: runtime.peers[&generation].session.expect("its session"),
+            generation,
+        };
+        let publication = VolatilePublicationId {
+            source: connection,
+            ingress_order: 1,
+        };
+        runtime
+            .live_ended(net::LiveEnd {
+                effect: EffectId {
+                    epoch: RunEpoch::new(1),
+                    owner: LogicalOwnerId::new(1),
+                    sequence: EffectSeq::new(1),
+                },
+                connection,
+                origin: LiveOrigin::Volatile { publication },
+                end: net::FrameEnd::Expired,
+            })
+            .unwrap();
+        let journal = journal_file_text(directory.join("events.jsonl"));
+        let of = |kind: &str| {
+            (journal.lines())
+                .filter(|line| line.contains(kind))
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let not_started = of("\"message_transmission_not_started\"");
+        assert_eq!(not_started.len(), 1);
+        assert_eq!(not_started[0]["details"]["reason"], "Expired");
+        let dropped = of("\"qos0_dropped\"");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["details"]["reason"], "message_expired");
     });
 }
 
@@ -1140,7 +1246,7 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
 /// shutdown, a takeover) reports the frame written, never refused.
 #[test]
 fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused() {
-    with_runtime(128, |runtime, _| {
+    with_runtime(128, |runtime, directory| {
         let (generation, mut client) = peer(runtime);
         runtime
             .connect(generation, connect_packet(b"qos0-written-close"))
@@ -1156,40 +1262,19 @@ fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused()
         runtime
             .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
             .unwrap();
-        for _ in 0..8 {
-            runtime.drain_inputs().unwrap();
-            if runtime
-                .frames
-                .values()
-                .any(|f| f.kind == FrameKind::Publish0)
-            {
-                break;
-            }
-        }
-        let effect = runtime
-            .frames
-            .iter()
-            .find(|(_, f)| f.kind == FrameKind::Publish0)
-            .expect("actual adapter accepted QoS0 attempt")
-            .0;
+        given_live(runtime, generation);
         assert_eq!(read_frame(&mut client).0, 0x30, "the frame was written");
         let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.has_pending_written() {
             assert!(Instant::now() < deadline, "no completion was published");
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(runtime.frames.contains_key(&effect), "not collected yet");
         runtime.close(generation, "shutdown").unwrap();
-        let refused = |lane: &VecDeque<Input>| {
-            lane.iter()
-                .any(|i| matches!(i, Input::Qos0EmitRefused { effect: e, .. } if *e == effect))
-        };
-        assert!(
-            !refused(&runtime.terminal_inputs) && !refused(&runtime.inputs),
-            "a QoS 0 frame the transport wrote was reported refused"
-        );
-        assert!(!runtime.frames.contains_key(&effect));
-        runtime.drain_inputs().unwrap();
+        gone(runtime, generation);
+        assert_eq!(qos0_drops(directory), 0, "it was written");
+        assert!(input_end_flush::frame_written(
+            directory, generation, "PUBLISH"
+        ));
     });
 }
 
@@ -1284,7 +1369,6 @@ fn burst_reaches_a_subscriber_whose_output_is_held(
                 frames.len()
             );
             for frame in frames {
-                let (effect, connection) = frame.correlation.expect("a correlated PUBLISH");
                 // The payload is the rank of the message, on two bytes.
                 let mut bytes = frame.bytes.as_slice().to_vec();
                 if let Some(payload) = &frame.payload {
@@ -1292,9 +1376,17 @@ fn burst_reaches_a_subscriber_whose_output_is_held(
                 }
                 let rank = &bytes[bytes.len() - 2..];
                 delivered.push(u16::from_be_bytes([rank[0], rank[1]]));
-                runtime
-                    .written_complete(effect, connection, frame.total_len())
-                    .unwrap();
+                if frame.live.is_some() {
+                    let written = runtime.peers[&subscriber].io.live_is_written(frame);
+                    runtime
+                        .live_ended(written.expect("its record is asked for"))
+                        .unwrap();
+                } else {
+                    let (effect, connection) = frame.correlation.expect("a correlated PUBLISH");
+                    runtime
+                        .written_complete(effect, connection, frame.total_len())
+                        .unwrap();
+                }
             }
             settle(runtime);
         }
@@ -1506,6 +1598,7 @@ fn check_retained_qos0_replay(version: codec::Version) {
                     bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                     payload: None,
                     report: net::WriteReport::None,
+                    live: None,
                 })
                 .unwrap();
         }
@@ -4367,6 +4460,7 @@ fn full_output() -> (
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: net::WriteReport::Complete,
+                live: None,
             })
             .unwrap();
     }
@@ -4596,6 +4690,7 @@ fn a_slow_transport_holds_its_acks_while_an_independent_exchange_progresses() {
                         bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .unwrap();
             }
@@ -5017,6 +5112,7 @@ fn a_saturated_four_slot_output_retains_the_committed_puback_until_terminal_fail
                     bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                     payload: None,
                     report: net::WriteReport::Complete,
+                    live: None,
                 })
                 .unwrap();
         }
@@ -6110,7 +6206,7 @@ fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() 
         });
         super::start::BEFORE_SHARD_STOP.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(|pool: &mut crate::delivery_shard::ShardPool| {
-                let origin = mqttiumd_contract::pubsub::Qos0Origin::Volatile {
+                let origin = mqttiumd_contract::pubsub::LiveOrigin::Volatile {
                     publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                         source: ConnectionKey {
                             session: SessionId::new(1),
@@ -10675,6 +10771,7 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: net::WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         let deadline = Instant::now() + PATIENCE;
@@ -11901,6 +11998,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                         bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .unwrap();
             }
@@ -12679,6 +12777,7 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
                     bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                     payload: None,
                     report: net::WriteReport::Complete,
+                    live: None,
                 })
                 .unwrap();
             }

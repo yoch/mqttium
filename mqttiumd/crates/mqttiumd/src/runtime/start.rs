@@ -3307,6 +3307,8 @@ pub(super) fn runtime_on_boot<'a>(
                 })
         })
         .collect();
+    let ready_peers = net::ReadyQueue::new();
+    ready_peers.live.count_in(events.frames_written());
     Ok(Runtime {
         progress: 0,
         wake,
@@ -3367,7 +3369,7 @@ pub(super) fn runtime_on_boot<'a>(
         events: events.clone(),
         peers: PeerTable::new(sessions),
         topic_cache: codec::TopicCache::new(),
-        ready_peers: net::ReadyQueue::new(),
+        ready_peers,
         room_wanted: true,
         arriving: Arc::new(net::Arriving::new(limits.settings.arriving_bytes)),
         ready_raw: Vec::new(),

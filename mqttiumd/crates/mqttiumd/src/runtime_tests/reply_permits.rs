@@ -370,6 +370,7 @@ pub(super) fn unreported() -> net::Write {
         bytes: net::FrameBytes::from(vec![0xd0, 0]),
         payload: None,
         report: net::WriteReport::None,
+        live: None,
     }
 }
 

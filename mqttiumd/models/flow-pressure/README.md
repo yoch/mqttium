@@ -345,14 +345,15 @@ Abstracted away: the limit in bytes, which moves. It is `QOS0_BYTES` =
 256 KiB, twice as many each time the client was given as much as its limit and
 has taken it all while others waited, as far as half of the queue goes for all
 the connections, and 256 KiB again once nothing is left for the client. The
-properties below hold whatever it is,
-because a lane with nothing in flight always has room, one that is among those
-to serve sends a message even if its limit fell since, and the plan and the
-application of the end of a frame ask the same function
-(`Lane::wakes_without`). Also the pending queue shared by all connections
-(`Arrive` is the continuation taking its oldest delivery), the round-robin among ready
-lanes (weak fairness of `Serve` on both lanes stands for it), expiry, a
-packet too large, the end of a connection. Deliveries consumed from the
+properties below hold whatever it is, because a lane with nothing in flight
+always has room, and one that is served and finds no room asks its output to say
+when half of what it was given has left (`VolatileQueue::awaits`). So the owner
+learns of several messages at once, and not at the write of each: `ApplyWritten`
+is one of them. That the question always has its answer is for `MOutputGone`
+(`../output-gone`). Also the pending queue shared by all connections (`Arrive` is
+the continuation taking its oldest delivery), the round-robin among ready lanes
+(weak fairness of `Serve` on both lanes stands for it), expiry, a packet too
+large, the end of a connection. Deliveries consumed from the
 store, retained replay and transport failure have other state. Only the
 fast socket and its receipts must progress; the slow one may stall for
 ever.
@@ -448,9 +449,9 @@ the order received.
 | `Publish` | `MSessionQuota` | `Owner::plan_admission`: the QoS 2 slots of `slots_by_session`, `OwnerConfig::session_qos2_exchanges`, `CloseReason::CapacityExceeded` or a `NeedCapacity` | `a_session_holds_a_bounded_number_of_exchanges_across_its_connections`, `stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication` |
 | `CommitAdmission`, `CommitRelease` | `MSessionQuota` | The result of the store applied to the slot: `SlotState::AwaitPubrel` (or a held answer); the slot removed at the end of a release | `a_session_holds_a_bounded_number_of_exchanges_across_its_connections` |
 | `Rel`, `Reconnect` | `MSessionQuota` | A PUBREL of the current connection for an exchange of an earlier one; a CONNECT that resumes the session | `a_session_holds_a_bounded_number_of_exchanges_across_its_connections`, `stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication` |
-| `Arrive` | `MQos0Window` | `Owner::plan_qos0_continue` on the oldest pending delivery: `VolatileQueue::promote_front_to_inflight`, `VolatileQueue::park_front_pending`, with `VolatileQueue::drop_oldest` past the budget, or `VolatileQueue::drop_front_pending` | `product_qos0_burst_is_paced_by_the_window_and_resumes_in_order`, `product_qos0_past_what_a_connection_keeps_waiting_the_oldest_is_dropped` |
+| `Arrive` | `MQos0Window` | `Owner::plan_qos0_continue` on the oldest pending delivery: `VolatileQueue::give_front_pending`, `VolatileQueue::park_front_pending`, with `VolatileQueue::drop_oldest` past the budget, or `VolatileQueue::drop_front_pending` | `product_qos0_burst_is_paced_by_the_window_and_resumes_in_order`, `product_qos0_past_what_a_connection_keeps_waiting_the_oldest_is_dropped` |
 | `Serve` | `MQos0Window` | `Owner::plan_qos0_continue` on `VolatileQueue::front_ready`, applied by `VolatileQueue::serve_ready` | `product_qos0_burst_is_paced_by_the_window_and_resumes_in_order` |
 | `Control` | `MQos0Window` | `ConnCore::try_send_outgoing` for a frame that is not a volatile QoS 0 publication; the room is `QOS0_OUTPUT_RESERVE` | No deterministic replay: no test fills the window and then sends a control frame; the room is a compile-time assertion |
 | `Write` | `MQos0Window` | The socket task takes the queue in order (`ConnCore::pop_outgoing_batch`) | `a_qos0_burst_waits_for_the_output_of_its_subscriber_and_keeps_its_order` |
-| `ApplyWritten` | `MQos0Window` | The receipt of the write applied by the owner: `VolatileQueue::remove_inflight` | `product_qos0_burst_is_paced_by_the_window_and_resumes_in_order` |
+| `ApplyWritten` | `MQos0Window` | What the output says of the messages that have left, applied by the owner: `VolatileQueue::output_gone` | `product_qos0_burst_is_paced_by_the_window_and_resumes_in_order` |
 | `Idle` | `MSessionQuota`, `MQos0Window` | Stuttering: a client that sends nothing, a socket that stalls | Not an action of the code |

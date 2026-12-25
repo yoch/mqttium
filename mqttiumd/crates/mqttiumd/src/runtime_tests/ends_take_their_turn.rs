@@ -736,6 +736,7 @@ fn blocks_output(
             bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
             payload: None,
             report: net::WriteReport::Complete,
+            live: None,
         })
         .unwrap();
     }
@@ -1076,6 +1077,7 @@ fn a_transport_that_fails_while_the_end_waits_does_not_change_the_reason() {
                     bytes: net::FrameBytes::from(vec![0x30; 1 << 20]),
                     payload: None,
                     report: net::WriteReport::None,
+                    live: None,
                 })
                 .unwrap();
             }

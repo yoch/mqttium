@@ -1152,6 +1152,7 @@ fn results_waiting_for_effect_places_keep_their_place_and_run_once() {
                     bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                     payload: None,
                     report: net::WriteReport::None,
+                    live: None,
                 })
                 .unwrap();
                 let old = std::mem::replace(

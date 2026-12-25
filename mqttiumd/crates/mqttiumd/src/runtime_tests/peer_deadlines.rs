@@ -269,6 +269,7 @@ fn a_blocked_connack_keeps_the_connect_deadline() {
                 bytes: net::FrameBytes::from(vec![0xd0, 0]),
                 payload: None,
                 report: net::WriteReport::None,
+                live: None,
             })
             .is_ok()
         {
@@ -423,6 +424,7 @@ fn retained_output_does_not_postpone_the_wire_deadline() {
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: net::WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         }

@@ -2903,6 +2903,7 @@ fn a_retained_success_keeps_its_assigned_client_id_on_both_sides_of_the_budget()
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: net::WriteReport::None,
+                live: None,
             })
             .unwrap();
             let _original = std::mem::replace(

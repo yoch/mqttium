@@ -319,7 +319,7 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
             .send(CoordToShard::Qos0Deliver(DelegatedQos0Batch {
                 message: mqttiumd_core::owner::LiveMessage {
                     access_revision: 0,
-                    origin: Qos0Origin::Volatile {
+                    origin: LiveOrigin::Volatile {
                         publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                             source,
                             ingress_order,
@@ -359,7 +359,7 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
         Waits::Claim(_) => panic!("a claim"),
     });
     assert!(
-        matches!(newest, Some(Qos0Origin::Volatile { publication }) if publication.ingress_order == SENT),
+        matches!(newest, Some(LiveOrigin::Volatile { publication }) if publication.ingress_order == SENT),
         "{newest:?}"
     );
     std::fs::remove_file(&events).unwrap();
@@ -417,7 +417,7 @@ fn what_waits_in_a_shard_leaves_in_the_order_it_came() {
             CoordToShard::Qos0Deliver(DelegatedQos0Batch {
                 message: mqttiumd_core::owner::LiveMessage {
                     access_revision: 0,
-                    origin: Qos0Origin::Volatile {
+                    origin: LiveOrigin::Volatile {
                         publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                             source,
                             ingress_order,
@@ -1157,6 +1157,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
             sessions: &mut worker.sessions,
             outgoing_bindings: &mut worker.outgoing_bindings,
             frames: &mut worker.frames,
+            live_freed: &mut worker.live_freed,
             inflight: &mut worker.inflight,
             work_reads: &mut worker.work_reads,
             planned_reads: &mut worker.planned_reads,
@@ -1284,6 +1285,7 @@ fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
         sessions: &mut worker.sessions,
         outgoing_bindings: &mut worker.outgoing_bindings,
         frames: &mut worker.frames,
+        live_freed: &mut worker.live_freed,
         inflight: &mut worker.inflight,
         work_reads: &mut worker.work_reads,
         planned_reads: &mut worker.planned_reads,
@@ -1494,6 +1496,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: WriteReport::None,
+                live: None,
             })
             .unwrap();
     }
@@ -1544,6 +1547,7 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
             bytes: net::FrameBytes::from_slice(&[0xe0, 0]),
             payload: None,
             report: WriteReport::None,
+            live: None,
         })
         .unwrap();
     worker.waiting.push(Waits::Claim(PendingInlineItem {
@@ -1901,6 +1905,7 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
                 packet_id: 3,
                 was_retained: false,
                 before: FrameLink::NONE,
+                live: None,
             },
         );
         let written = if complete {
@@ -2017,6 +2022,7 @@ fn shard_write_report_is_checked_before_it_changes_anything() {
                 packet_id: 3,
                 was_retained: true,
                 before: FrameLink::NONE,
+                live: None,
             },
         );
         let before = std::fs::read_to_string(&events).unwrap();
@@ -2108,6 +2114,7 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: WriteReport::None,
+                live: None,
             })
             .unwrap();
     }
@@ -2248,7 +2255,7 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
         },
         Effect::EmitQos0 {
             connection,
-            origin: Qos0Origin::Consumed {
+            frame: Qos0Frame::Stored {
                 delivery: DeliveryId {
                     publication: PublicationId::new(
                         incarnation,

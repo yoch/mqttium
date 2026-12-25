@@ -31,7 +31,7 @@ use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, Qos, SharedBytes};
 #[cfg(feature = "test-hooks")]
 use mqttiumd_contract::pubsub::WorkItem;
-use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason, Qos0Origin};
+use mqttiumd_contract::pubsub::{LiveOrigin, PubackTarget, Qos0DropReason, Qos0Origin};
 use mqttiumd_contract::receipts::{
     ClosedReceiptCollection, ClosedReceiptReply, ReceiptClosure, ReceiptCollection,
     ReceiptCollectionReply,
@@ -484,7 +484,7 @@ pub struct Limits {
     pub(crate) frames: usize,
     /// A close can retire every accepted frame while an outbox-sized set of
     /// synchronously refused volatile effects also awaits its exact owner
-    /// fact.
+    /// fact, and each connection says how far its output has got.
     pub(crate) terminal_inputs: usize,
     /// Packets and facts waiting for the core, the writer's and the
     /// deadlines' reserved shares excluded.
@@ -608,7 +608,7 @@ impl Limits {
             connections_bound: "written",
             closing_inputs: 2 * connections,
             frames,
-            terminal_inputs: frames + effect_box,
+            terminal_inputs: frames + effect_box + connections,
             // Every connection may have its announced window of
             // publications waiting for a credit at once; the lane holds
             // them all beside its ordinary share, so its control reserve
@@ -1059,6 +1059,9 @@ struct Peer {
     held: [u64; PeerDeadline::ALL.len()],
     /// The last frame recorded for the connection in `Runtime::frames`.
     last_frame: FrameLink,
+    /// Whether its output was ever given a live QoS 0 message, which none of
+    /// these records (`Runtime::frames_of`).
+    live_given: bool,
     /// The listener that accepted the connection.
     listener: ListenerId,
     /// The address the connection came from (the per-source bound of
@@ -1826,6 +1829,10 @@ impl Outputs for PeerTable {
     fn progress(&self, connection: ConnectionKey) -> Option<net::OutputProgress> {
         let peer = self.get(&connection.generation)?;
         Some(peer.io.output_progress())
+    }
+
+    fn live_gone(&self, connection: ConnectionKey) -> Option<mqttiumd_contract::live::OutputMark> {
+        Some(self.get(&connection.generation)?.io.live_gone())
     }
 
     fn try_again(&self, connection: ConnectionKey) {
@@ -3131,6 +3138,7 @@ impl Runtime<'_> {
                         bytes: net::FrameBytes::from(bytes),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .is_ok()
             {
@@ -5710,6 +5718,7 @@ impl Runtime<'_> {
                 active_ns: now_ns,
                 held: [0; PeerDeadline::ALL.len()],
                 last_frame: FrameLink::NONE,
+                live_given: false,
                 listener,
                 source,
                 auth: security::PeerAuth::Anonymous,
@@ -6250,6 +6259,7 @@ impl Runtime<'_> {
             bytes: net::FrameBytes::from(bytes),
             payload: None,
             report: net::WriteReport::None,
+            live: None,
         };
         let sent = if shards_active && !unsubscribe {
             p.io.try_send_suback(write)
@@ -6715,7 +6725,10 @@ impl Runtime<'_> {
     fn terminal_input(input: &Input) -> bool {
         matches!(
             input,
-            Input::FrameResult { .. } | Input::Qos0EmitRefused { .. }
+            Input::FrameResult { .. }
+                | Input::Qos0EmitRefused { .. }
+                | Input::LiveRefused { .. }
+                | Input::OutputGone { .. }
         )
     }
     #[inline]
@@ -7234,6 +7247,7 @@ impl Runtime<'_> {
                     bytes,
                     payload: None,
                     report: net::WriteReport::Complete,
+                    live: None,
                 })
                 .is_ok()
         {
@@ -7618,9 +7632,10 @@ impl Runtime<'_> {
     /// Begins the retirement of a connection under the facts of the first
     /// decision to close it (`code` when there was none). Every receipt its
     /// transport published is read first, to the lane's end. While a
-    /// tracked frame of the connection remains, of any kind, or for TLS,
-    /// the transport must finish before the close: its last receipts then
-    /// follow, and the close fails only what none of them answered.
+    /// tracked frame of the connection remains, of any kind, for TLS, and
+    /// for a connection that was given a live message, the transport must
+    /// finish before the close: its last receipts then follow, and the
+    /// close fails only what none of them answered.
     fn close(
         &mut self,
         generation: ConnectionGeneration,
@@ -7727,10 +7742,15 @@ impl Runtime<'_> {
     /// transport's hands when the close begins (written, not yet
     /// published): the close waits for the transport to finish rather than
     /// fail a frame the peer may have received.
+    ///
+    /// Nobody here knows which live messages are still in the output. Their
+    /// transport says which were lost, and how far it has got does not tell
+    /// that it has: it publishes the reports after. So a connection that was
+    /// ever given one waits for the end of its transport.
     fn frames_of(&self, generation: ConnectionGeneration) -> bool {
-        self.peers
-            .get(&generation)
-            .is_some_and(|peer| !self.waiting_frames(generation, peer.last_frame).is_empty())
+        self.peers.get(&generation).is_some_and(|peer| {
+            peer.live_given || !self.waiting_frames(generation, peer.last_frame).is_empty()
+        })
     }
 
     /// The frames of `generation`, whose last recorded is `last`, that wait
@@ -8665,6 +8685,7 @@ impl Runtime<'_> {
         Ok(())
     }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        self.owner.live_freed(self.ready_peers.live.freed());
         // Without a queue bound nothing is skipped, so nothing is
         // journalled (the bound is set once, at start).
         if self.owner.queue_bounded() || !self.queue_dropped.pending.is_empty() {
@@ -9061,6 +9082,7 @@ impl Runtime<'_> {
                                 + self.will_connects.len()
                                 + self.ack_inputs.len(),
                             frames: &mut self.frames,
+                            live: &self.ready_peers.live,
                             shards_active,
                             shard_attach_ready: &mut self.sink_attach_ready,
                             shard_suback_ready: &mut self.sink_suback_ready,
@@ -10004,6 +10026,7 @@ impl Runtime<'_> {
             Input::Qos0EmitRefused { connection, .. } => {
                 facts.ready_work = Some((connection.session, false));
             }
+            Input::LiveRefused { .. } | Input::OutputGone { .. } => {}
             Input::WillPage { next, .. } => {
                 facts.will_progress = next.is_some();
             }
@@ -10932,6 +10955,7 @@ impl Runtime<'_> {
                 + self.will_connects.len()
                 + self.ack_inputs.len(),
             frames: &mut self.frames,
+            live: &self.ready_peers.live,
             shards_active,
             shard_attach_ready: &mut self.sink_attach_ready,
             shard_suback_ready: &mut self.sink_suback_ready,
@@ -12276,6 +12300,7 @@ impl Runtime<'_> {
                         bytes: net::FrameBytes::from(bytes),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .is_ok()
             {
@@ -13173,6 +13198,7 @@ impl Runtime<'_> {
                     bytes: net::FrameBytes::from(bytes),
                     payload: None,
                     report: net::WriteReport::Complete,
+                    live: None,
                 })
                 .is_ok()
             {
@@ -13495,6 +13521,7 @@ impl Runtime<'_> {
                         payload: None,
                         expiry: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .is_ok()
             {
@@ -13569,6 +13596,7 @@ impl Runtime<'_> {
                         payload: None,
                         expiry: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .is_ok()
             {
@@ -13623,6 +13651,7 @@ impl Runtime<'_> {
                         bytes: net::FrameBytes::from(bytes),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .is_ok()
             {
@@ -13721,6 +13750,7 @@ impl Runtime<'_> {
                         bytes: net::FrameBytes::from(vec![0x20, 3, 0, 0, 0]),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .is_ok()
             {
@@ -13804,6 +13834,7 @@ impl Runtime<'_> {
                                 bytes: net::FrameBytes::from(bytes),
                                 payload: None,
                                 report: net::WriteReport::Complete,
+                                live: None,
                             })
                             .is_ok()
                     {
@@ -13991,6 +14022,7 @@ impl Runtime<'_> {
                                 bytes: net::FrameBytes::from(bytes),
                                 payload: None,
                                 report: net::WriteReport::Complete,
+                                live: None,
                             })
                             .is_ok()
                     {
@@ -14369,6 +14401,7 @@ impl Runtime<'_> {
                     if has_wire_progress {
                         self.wire_progress(generation)?;
                     }
+                    self.output_passed(generation)?;
                     if has_written && let Some(code) = self.collect_written(generation)? {
                         write_close = Some(code);
                     }
@@ -14777,6 +14810,7 @@ impl Runtime<'_> {
                                             bytes: net::FrameBytes::from(vec![0xd0, 0]),
                                             payload: None,
                                             report: net::WriteReport::None,
+                                            live: None,
                                         });
                                         continue;
                                     }
@@ -14796,6 +14830,7 @@ impl Runtime<'_> {
                                             bytes: net::FrameBytes::from(vec![0xe0, 2, 0x81, 0]),
                                             payload: None,
                                             report: net::WriteReport::None,
+                                            live: None,
                                         });
                                         continue;
                                     }
@@ -15389,19 +15424,7 @@ impl Runtime<'_> {
                             if pending.connection != connection {
                                 return Err(Failure::plain("frame_connection_mismatch"));
                             }
-                            self.events
-                                .emit(
-                                    "message_transmission_not_started",
-                                    json!({
-                                        "connection": connection.generation.get().to_string(),
-                                        "details": {
-                                            "effect": effect_text(effect),
-                                            "reason": "Expired",
-                                            "authority": "zero_socket_bytes",
-                                        },
-                                    }),
-                                )
-                                .map_err(event_failure)?;
+                            self.not_started(effect, connection.generation)?;
                             if pending.kind == FrameKind::Publish0 {
                                 self.queue(Input::Qos0EmitRefused {
                                     effect,
@@ -15499,6 +15522,12 @@ impl Runtime<'_> {
                         self.no_longer_reads(generation);
                         tls_close.get_or_insert(code);
                     }
+                    net::Written::Live(live) => {
+                        if let net::FrameEnd::Failed { code } = live.end {
+                            tls_close.get_or_insert(code);
+                        }
+                        self.live_ended(*live)?;
+                    }
                 }
             }
             if status == net::DrainStatus::Disconnected {
@@ -15519,6 +15548,96 @@ impl Runtime<'_> {
         self.scratch_written = batch;
         res?;
         Ok((tls_close, status))
+    }
+
+    /// The core waited for the output of the connection to get so far.
+    #[inline]
+    fn output_passed(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
+        let Some(peer) = self.peers.get(&generation) else {
+            return Ok(());
+        };
+        let Some((gone, session)) = peer.io.output_passed().zip(peer.session) else {
+            return Ok(());
+        };
+        let connection = ConnectionKey {
+            session,
+            generation,
+        };
+        self.queue(Input::OutputGone {
+            connection,
+            gone,
+            waited: true,
+        })
+    }
+
+    /// The record of the end of a live message.
+    fn live_ended(&mut self, live: net::LiveEnd) -> Result<(), Failure> {
+        let (effect, connection) = (live.effect, live.connection);
+        let generation = connection.generation;
+        #[cfg(feature = "model-trace")]
+        self.trace_collect(effect, connection, live.end.name());
+        let reason = match live.end {
+            net::FrameEnd::Written { bytes } => {
+                return self.publish0_written(effect, generation, bytes);
+            }
+            net::FrameEnd::Expired => {
+                self.not_started(effect, generation)?;
+                Qos0DropReason::MessageExpired
+            }
+            net::FrameEnd::Failed { .. } => Qos0DropReason::WriteFailed,
+        };
+        self.events
+            .qos0_dropped(
+                Qos0Origin::Live(live.origin),
+                Some(connection.session),
+                1,
+                reason,
+            )
+            .map_err(event_failure)
+    }
+
+    /// The record of a message that expired before the first byte of its frame
+    /// left.
+    fn not_started(
+        &self,
+        effect: EffectId,
+        generation: ConnectionGeneration,
+    ) -> Result<(), Failure> {
+        self.events
+            .emit(
+                "message_transmission_not_started",
+                json!({
+                    "connection": generation.get().to_string(),
+                    "details": {
+                        "effect": effect_text(effect),
+                        "reason": "Expired",
+                        "authority": "zero_socket_bytes",
+                    },
+                }),
+            )
+            .map_err(event_failure)
+    }
+
+    /// The record of a QoS 0 PUBLISH written.
+    fn publish0_written(
+        &self,
+        effect: EffectId,
+        generation: ConnectionGeneration,
+        bytes: usize,
+    ) -> Result<(), Failure> {
+        self.counted()
+            .emit_with("frame_written", || {
+                json!({
+                    "connection": generation.get().to_string(),
+                    "details": {
+                        "packet_kind": "PUBLISH",
+                        "qos": 0,
+                        "effect": effect_text(effect),
+                        "bytes": bytes,
+                    },
+                })
+            })
+            .map_err(event_failure)
     }
 
     /// Network completion and core receipt consumption have separate lanes.
@@ -15656,19 +15775,7 @@ impl Runtime<'_> {
         let generation = connection.generation;
         let (kind, id) = (pending.kind, pending.packet_id);
         if kind == FrameKind::Publish0 {
-            self.counted()
-                .emit_with("frame_written", || {
-                    json!({
-                        "connection": generation.get().to_string(),
-                        "details": {
-                            "packet_kind": "PUBLISH",
-                            "qos": 0,
-                            "effect": effect_text(effect),
-                            "bytes": bytes,
-                        },
-                    })
-                })
-                .map_err(event_failure)?;
+            self.publish0_written(effect, generation, bytes)?;
         } else if kind != FrameKind::Pingresp || pending.was_retained {
             let serial = pending.receive_serial;
             self.counted()
@@ -16163,6 +16270,8 @@ struct Sink<'a, 'b> {
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
+    /// What the live messages give back.
+    live: &'a net::LiveTotals,
     shards_active: bool,
     shard_attach_ready: &'a mut Vec<ConnectionKey>,
     shard_suback_ready: &'a mut Vec<SessionId>,
@@ -16503,13 +16612,13 @@ fn recipe_details(recipe: &Recipe) -> serde_json::Value {
 /// The origin of a QoS 0 delivery as the journal names it.
 pub(crate) fn qos0_origin(origin: Qos0Origin) -> String {
     match origin {
-        Qos0Origin::Volatile { publication } => format!(
+        Qos0Origin::Live(LiveOrigin::Volatile { publication }) => format!(
             "volatile/{}/{}/{}",
             publication.source.session.get(),
             publication.source.generation.get(),
             publication.ingress_order
         ),
-        Qos0Origin::Will { will } => format!("will/{}", operation_text(will)),
+        Qos0Origin::Live(LiveOrigin::Will { will }) => format!("will/{}", operation_text(will)),
         Qos0Origin::Consumed {
             delivery,
             operation: id,

@@ -10,6 +10,7 @@
 use super::turns::ReadLine;
 use crate::net::OutputProgress;
 use mqttiumd_contract::ids::{ConnectionGeneration, ConnectionKey};
+use mqttiumd_contract::live::OutputMark;
 use mqttiumd_core::owner::{Holder, Owner, Room};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -38,6 +39,8 @@ const SILENT_BYTES: u64 = 1024;
 pub(crate) trait Outputs {
     /// How far `connection` has got. None if it is gone.
     fn progress(&self, connection: ConnectionKey) -> Option<OutputProgress>;
+    /// How far it has got with the live messages. None if it is gone.
+    fn live_gone(&self, connection: ConnectionKey) -> Option<OutputMark>;
     /// `connection` tries its write again. The system says that a socket takes
     /// bytes again only once a third of its buffer has left: a client that
     /// reads can be seen for seconds without one taken.
@@ -81,7 +84,7 @@ impl RoomWatch {
     #[inline]
     pub(crate) fn look(&mut self, owner: &mut Owner, line: &ReadLine, outputs: &impl Outputs) {
         if let Some(missing) = owner.take_qos0_lack() {
-            let holders = || owner.qos0_holders();
+            let holders = || owner.qos0_holders(|connection| outputs.live_gone(connection));
             (self.qos0).look(crate::mono::now(), missing, false, holders, outputs);
         }
         if let Some(bytes) = line.lacks_room() {
@@ -403,6 +406,11 @@ mod tests {
             let client = connection.session.get();
             let here = !self.lost.borrow().contains(&client);
             here.then(|| self.held.borrow()[&client].1)
+        }
+
+        /// `Clients::holders` counts what is left.
+        fn live_gone(&self, _: ConnectionKey) -> Option<OutputMark> {
+            None
         }
 
         fn try_again(&self, connection: ConnectionKey) {

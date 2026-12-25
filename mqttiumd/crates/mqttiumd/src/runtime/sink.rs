@@ -3,9 +3,16 @@
 //! or refuses it with the reason the owner reads.
 
 use super::*;
-use crate::emission::Lent;
+use crate::emission::{Lent, Taken};
+use mqttiumd_contract::live::Qos0Frame;
 
 impl Sink<'_, '_> {
+    /// Whether the lane of the frames' ends has room for one more.
+    fn terminal_room(&self) -> bool {
+        let used = self.terminal_inputs.len().checked_add(self.frames.len());
+        used.is_some_and(|used| used < self.limits.terminal_inputs)
+    }
+
     fn push_terminal(&mut self, input: Input) {
         if let Some(id) = Runtime::terminal_effect(&input) {
             *self.terminal_effects.get_or_insert_default(id) += 1;
@@ -286,20 +293,16 @@ impl EffectSink for Sink<'_, '_> {
                 expiry,
                 properties,
                 connection,
-                origin,
+                frame,
                 cause,
                 retain,
                 topic,
                 payload,
             } => {
-                let (connection, origin) = (*connection, *origin);
-                if self
-                    .terminal_inputs
-                    .len()
-                    .checked_add(self.frames.len())
-                    .is_none_or(|used| used >= self.limits.terminal_inputs)
-                    || self.frames.len() >= self.limits.frames
-                {
+                let (connection, origin, live) = (*connection, frame.origin(), frame.is_live());
+                // A live message has no place among `frames`: only its loss
+                // is reported, and by itself (`net::LiveEnd`).
+                if !self.terminal_room() || !live && self.frames.len() >= self.limits.frames {
                     return offer.refuse(SubmitBlock::QueueFull);
                 }
                 #[cfg(feature = "test-hooks")]
@@ -338,6 +341,15 @@ impl EffectSink for Sink<'_, '_> {
                 }
                 let generation = connection.generation;
                 let mut before = FrameLink::NONE;
+                // What a live message that no frame carries held.
+                let mut lost = None;
+                let lose = |effect: OwnedEffect| match effect.into_parts().1 {
+                    Effect::EmitQos0 {
+                        frame: Qos0Frame::Live(live),
+                        ..
+                    } => Some(live),
+                    _ => None,
+                };
                 let (result, decision) = if let Some(peer) =
                     self.peers.get_mut(&generation).filter(|p| {
                         p.closing().is_none()
@@ -366,10 +378,22 @@ impl EffectSink for Sink<'_, '_> {
                             });
                             let replay = *cause == DeliveryCause::RetainedReplay;
                             let mut result = Ok(());
+                            let report = if live && !self.events.records("frame_written") {
+                                net::WriteReport::None
+                            } else {
+                                net::WriteReport::Complete
+                            };
                             // The payload moves from the emission into its
                             // frame; a refused frame gives it back (`Lent`).
                             let decision = offer.submit_with(|effect| {
-                                let Ok((lent, payload)) = Lent::take(effect) else {
+                                let Ok((
+                                    lent,
+                                    Taken {
+                                        payload,
+                                        live: frame,
+                                    },
+                                )) = Lent::take(effect)
+                                else {
                                     unreachable!("matched Effect::EmitQos0");
                                 };
                                 #[cfg(feature = "test-hooks")]
@@ -385,7 +409,8 @@ impl EffectSink for Sink<'_, '_> {
                                     correlation: Some((id, connection)),
                                     bytes: encoded.header,
                                     payload,
-                                    report: net::WriteReport::Complete,
+                                    report,
+                                    live: frame,
                                 });
                                 #[cfg(feature = "test-hooks")]
                                 if sent.is_ok()
@@ -397,23 +422,34 @@ impl EffectSink for Sink<'_, '_> {
                                         bytes,
                                         payload,
                                         report: net::WriteReport::None,
+                                        live: None,
                                     });
                                 }
-                                match sent {
-                                    Ok(()) => before = peer.last_frame.follow(id),
-                                    Err(TrySendError::Full(frame)) if replay => {
-                                        return SubmitResult::NotSubmitted {
-                                            effect: lent.restore(frame.payload),
-                                            reason: SubmitBlock::TransportBackpressure,
-                                        };
+                                let (frame, reason) = match sent {
+                                    Ok(()) => {
+                                        if live {
+                                            peer.live_given = true;
+                                        } else {
+                                            before = peer.last_frame.follow(id);
+                                        }
+                                        return SubmitResult::Accepted;
                                     }
-                                    Err(TrySendError::Full(_)) => {
-                                        result = Err(Qos0DropReason::OutputSaturated);
+                                    Err(TrySendError::Full(frame)) => {
+                                        (frame, Qos0DropReason::OutputSaturated)
                                     }
-                                    Err(TrySendError::Disconnected(_)) => {
-                                        result = Err(Qos0DropReason::ConnectionClosed);
+                                    Err(TrySendError::Disconnected(frame)) => {
+                                        (frame, Qos0DropReason::ConnectionClosed)
                                     }
+                                };
+                                let taken = Taken::from(frame);
+                                if replay && reason == Qos0DropReason::OutputSaturated {
+                                    return SubmitResult::NotSubmitted {
+                                        effect: lent.restore(taken),
+                                        reason: SubmitBlock::TransportBackpressure,
+                                    };
                                 }
+                                lost = taken.live;
+                                result = Err(reason);
                                 SubmitResult::Accepted
                             });
                             if matches!(
@@ -426,30 +462,38 @@ impl EffectSink for Sink<'_, '_> {
                         }
                         _ => (
                             Err(Qos0DropReason::PacketTooLarge),
-                            offer.accept_mut(|_| {}),
+                            offer.submit_with(|effect| {
+                                lost = lose(effect);
+                                SubmitResult::Accepted
+                            }),
                         ),
                     }
                 } else {
                     (
                         Err(Qos0DropReason::ConnectionClosed),
-                        offer.accept_mut(|_| {}),
+                        offer.submit_with(|effect| {
+                            lost = lose(effect);
+                            SubmitResult::Accepted
+                        }),
                     )
                 };
                 match result {
                     Ok(()) => {
-                        self.frames.insert(
-                            id,
-                            PendingFrame {
-                                connection,
-                                kind: FrameKind::Publish0,
-                                packet_id: None,
-                                receive_serial: None,
-                                terminal: None,
-                                wire_released: false,
-                                was_retained: false,
-                                before,
-                            },
-                        );
+                        if !live {
+                            self.frames.insert(
+                                id,
+                                PendingFrame {
+                                    connection,
+                                    kind: FrameKind::Publish0,
+                                    packet_id: None,
+                                    receive_serial: None,
+                                    terminal: None,
+                                    wire_released: false,
+                                    was_retained: false,
+                                    before,
+                                },
+                            );
+                        }
                         if self
                             .events
                             .emit_with("frame_queued", || {
@@ -468,10 +512,22 @@ impl EffectSink for Sink<'_, '_> {
                             self.error = Some(Failure::plain("events_unavailable"));
                         }
                     }
-                    Err(reason) => self.push_terminal(Input::Qos0EmitRefused {
-                        effect: id,
-                        connection,
-                        reason,
+                    Err(reason) => self.push_terminal(match lost {
+                        Some(live) => {
+                            let (origin, bytes) = (live.origin(), live.carried());
+                            self.live.add(live.end());
+                            Input::LiveRefused {
+                                connection,
+                                origin,
+                                bytes,
+                                reason,
+                            }
+                        }
+                        None => Input::Qos0EmitRefused {
+                            effect: id,
+                            connection,
+                            reason,
+                        },
                     }),
                 }
                 decision
@@ -507,6 +563,7 @@ impl EffectSink for Sink<'_, '_> {
                         bytes: net::FrameBytes::from(bytes),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     });
                 }
                 #[cfg(feature = "test-hooks")]
@@ -543,6 +600,7 @@ impl EffectSink for Sink<'_, '_> {
                         bytes: net::FrameBytes::from(bytes),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     });
                 }
                 #[cfg(feature = "test-hooks")]
@@ -567,6 +625,7 @@ impl EffectSink for Sink<'_, '_> {
                         ),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     });
                 }
                 #[cfg(feature = "test-hooks")]
@@ -591,6 +650,7 @@ impl EffectSink for Sink<'_, '_> {
                         ),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     });
                 }
                 if self.writer.is_direct() {
@@ -877,6 +937,7 @@ impl EffectSink for Sink<'_, '_> {
                     bytes,
                     payload: None,
                     report,
+                    live: None,
                 };
                 let sent = if self.shards_active && kind == FrameKind::Suback {
                     peer.io.try_send_suback(write)
@@ -1132,7 +1193,7 @@ impl EffectSink for Sink<'_, '_> {
                 // The payload moves from the emission into its frame; a
                 // refused frame gives it back (`Lent`).
                 let decision = offer.submit_with(|effect| {
-                    let Ok((lent, payload)) = Lent::take(effect) else {
+                    let Ok((lent, Taken { payload, .. })) = Lent::take(effect) else {
                         unreachable!("matched Effect::EmitPublish");
                     };
                     let (frame, reason) = match peer.io.try_send_outgoing(net::Write {
@@ -1141,6 +1202,7 @@ impl EffectSink for Sink<'_, '_> {
                         bytes: encoded.header,
                         payload,
                         report: written,
+                        live: None,
                     }) {
                         Ok(()) => return SubmitResult::Accepted,
                         Err(TrySendError::Full(frame)) => {
@@ -1150,7 +1212,7 @@ impl EffectSink for Sink<'_, '_> {
                     };
                     sent = Err(reason);
                     SubmitResult::NotSubmitted {
-                        effect: lent.restore(frame.payload),
+                        effect: lent.restore(frame.into()),
                         reason,
                     }
                 });
@@ -1311,6 +1373,7 @@ impl Sink<'_, '_> {
                                 bytes: net::FrameBytes::from(bytes),
                                 payload: None,
                                 report: net::WriteReport::Complete,
+                                live: None,
                             })
                             .is_ok()
                     {
@@ -1332,6 +1395,26 @@ impl Sink<'_, '_> {
             }
             // The per-session queue bound records it once that bound exists.
             Effect::SessionQueueDropped { .. } => {
+                let _ = effect.into_parts();
+                SubmitResult::Accepted
+            }
+            Effect::AwaitOutput { connection, point } => {
+                let connection = *connection;
+                if !self.terminal_room() {
+                    return SubmitResult::NotSubmitted {
+                        effect,
+                        reason: SubmitBlock::QueueFull,
+                    };
+                }
+                // One that has closed says nothing more.
+                let peer = self.peers.get(&connection.generation);
+                if let Some(gone) = peer.and_then(|peer| peer.io.await_output(*point)) {
+                    self.push_terminal(Input::OutputGone {
+                        connection,
+                        gone,
+                        waited: false,
+                    });
+                }
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
@@ -1521,6 +1604,7 @@ impl Sink<'_, '_> {
                                     bytes: net::FrameBytes::from(bytes),
                                     payload: None,
                                     report: net::WriteReport::Complete,
+                                    live: None,
                                 })
                                 .is_ok()
                         {
