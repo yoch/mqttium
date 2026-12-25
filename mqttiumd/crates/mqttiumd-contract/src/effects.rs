@@ -22,12 +22,13 @@ use crate::ids::{
     ExchangeId, InboundPacketId, LogicalDuration, LogicalOwnerId, LogicalTime, OperationId,
     OutboundPacketId, OutboxSerial, PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
+use crate::live::{OutputMark, Qos0Frame};
 use crate::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use crate::outcome::{EpochGrant, Knowledge, StoreReply};
 use crate::packet::{InboundPacket, OutboundFrame, Qos, Qos2Ack, SharedBytes};
 use crate::pubsub::{
-    DeliveryClaim, DeliveryDiscardReason, PubackTarget, Qos0DropReason, Qos0Origin, WorkCursor,
-    WorkItem,
+    DeliveryClaim, DeliveryDiscardReason, LiveOrigin, PubackTarget, Qos0DropReason, Qos0Origin,
+    WorkCursor, WorkItem,
 };
 
 /// Durable phase of an inbound QoS 2 exchange.
@@ -316,11 +317,28 @@ pub enum Input {
         collection: crate::receipts::ReceiptCollection,
         reply: crate::receipts::ReceiptCollectionReply,
     },
-    /// Adapter refused or failed this exact volatile attempt. The owner decides its loss.
+    /// The adapter refused or failed this frame of a stored message at QoS 0.
+    /// The owner decides its loss.
     Qos0EmitRefused {
         effect: EffectId,
         connection: ConnectionKey,
         reason: Qos0DropReason,
+    },
+    /// The output of `connection` did not take a live message, which carries
+    /// `bytes` (`LiveFrame::carried`). The owner decides its loss.
+    LiveRefused {
+        connection: ConnectionKey,
+        origin: LiveOrigin,
+        bytes: u64,
+        reason: Qos0DropReason,
+    },
+    /// The live messages of `connection` have got as far as `gone`, the point
+    /// that the owner asked for or further (`Effect::AwaitOutput`). `waited`:
+    /// it was not there yet when the owner asked.
+    OutputGone {
+        connection: ConnectionKey,
+        gone: OutputMark,
+        waited: bool,
     },
     ConnectionSettings {
         connection: ConnectionGeneration,
@@ -450,13 +468,20 @@ pub enum Effect {
     /// One volatile attempt. No Packet Identifier, durable claim, or retry permission.
     EmitQos0 {
         connection: ConnectionKey,
-        origin: Qos0Origin,
+        frame: Qos0Frame,
         cause: crate::command::DeliveryCause,
         retain: bool,
         expiry: Option<alloc::boxed::Box<MessageExpiry>>,
         properties: Option<alloc::sync::Arc<crate::properties::PublishProperties>>,
         topic: SharedBytes,
         payload: SharedBytes,
+    },
+    /// A live message waits for the output of `connection`: `OutputGone` once
+    /// the messages that it was given have got to `point`, at once if they have
+    /// already. A newer point takes the place of the one before.
+    AwaitOutput {
+        connection: ConnectionKey,
+        point: OutputMark,
     },
     /// An explicit bounded owner decision, including drops before any adapter transfer.
     Qos0Dropped {
@@ -568,6 +593,7 @@ impl Effect {
             Self::SessionRefused { .. }
             | Self::SessionChanged { .. }
             | Self::EmitQos0 { .. }
+            | Self::AwaitOutput { .. }
             | Self::Qos0Dropped { .. }
             | Self::DeliveryDiscarded { .. }
             | Self::EmitPublish { .. }
