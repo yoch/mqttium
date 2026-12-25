@@ -5978,6 +5978,10 @@ impl Owner {
     }
 
     /// Memory keeps the message of `publication`, which `operation` stores.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of the message are given one by one, as to a claim"
+    )]
     pub(super) fn apply_keep(
         &mut self,
         operation: OperationId,

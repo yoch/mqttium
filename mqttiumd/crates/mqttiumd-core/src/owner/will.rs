@@ -264,6 +264,10 @@ impl State {
     }
 }
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a step makes one of them at most, in a box (`super::Change::Will`)"
+)]
 pub(super) enum Change {
     Scan(Read),
     Page {
