@@ -759,7 +759,7 @@ pub(super) fn work(
     const SQL_FIRST: &str = "SELECT \
                              o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev,p.qos,p.retain,p.retained_version \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
-                             LEFT JOIN payloads y ON y.id=p.payload \
+                             LEFT JOIN payloads y ON y.number=p.content AND y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                              LEFT JOIN sessions s ON s.id=o.target \
                              WHERE o.target=?1 ORDER BY o.order_rev,o.publication,o.idx \
@@ -767,7 +767,7 @@ pub(super) fn work(
     const SQL_AFTER: &str = "SELECT \
                              o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev,p.qos,p.retain,p.retained_version \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
-                             LEFT JOIN payloads y ON y.id=p.payload \
+                             LEFT JOIN payloads y ON y.number=p.content AND y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
                              LEFT JOIN sessions s ON s.id=o.target \
                              WHERE o.target=?1 AND (o.order_rev,o.publication,o.idx)>(?2,?3,?4) \

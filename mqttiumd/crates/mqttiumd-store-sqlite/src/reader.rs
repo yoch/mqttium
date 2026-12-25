@@ -187,7 +187,14 @@ impl Meter {
     }
 
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), ReadError> {
-        self.rows = self.rows.checked_add(1).ok_or(ReadError::LimitExceeded)?;
+        self.charge_rows(1, bytes)
+    }
+
+    fn charge_rows(&mut self, rows: usize, bytes: usize) -> Result<(), ReadError> {
+        self.rows = self
+            .rows
+            .checked_add(rows)
+            .ok_or(ReadError::LimitExceeded)?;
         self.bytes = self
             .bytes
             .checked_add(bytes)
@@ -228,6 +235,7 @@ impl Meter {
 pub(super) fn snapshot<P: super::ReadPayload>(
     conn: &Connection,
     meta: &Meta,
+    contents: &super::contents::Contents,
     budget: ReadBudget,
 ) -> Result<(), Fault> {
     super::will::check_open_receipts(conn)?;
@@ -237,7 +245,16 @@ pub(super) fn snapshot<P: super::ReadPayload>(
         budget.check_field(24)?;
     }
     meter.charge(256)?;
-    let tables: [(&str, &[(usize, usize)]); 14] = [
+    // As `Meter::row` counts them, the identity and the references first.
+    if contents.count() > 0 {
+        let (bytes, longest) = P::given(contents);
+        let size = |bytes| usize::try_from(bytes).map_err(|_| ReadError::LimitExceeded);
+        budget.check_field(size(longest.max(32))?)?;
+        let rows = contents.count().checked_mul(128 + 32 + 8);
+        let all = rows.and_then(|rows| rows.checked_add(size(bytes).ok()?));
+        meter.charge_rows(contents.count(), all.ok_or(ReadError::LimitExceeded)?)?;
+    }
+    let tables: [(&str, &[(usize, usize)]); 13] = [
         (
             "SELECT id, client_id, revision, state, expiry, opened_by, detached_by, deadline, \
              owner FROM sessions",
@@ -315,7 +332,6 @@ pub(super) fn snapshot<P: super::ReadPayload>(
                 (4, 8),
             ],
         ),
-        (P::SELECT, P::BLOBS),
         (
             "SELECT publication, idx, target, target_revision, qos, cause, phase, retain, \
              order_rev FROM obligations",

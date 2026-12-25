@@ -112,9 +112,9 @@ impl Queue {
         let payload = entry.payload.to_be_bytes();
         conn.prepare_cached(
             "INSERT INTO \
-             publications(id,operation,source,qos,retain,payload,retained_version,expiry_from,expiry_interval,topic,properties) \
+             publications(id,operation,source,qos,retain,payload,content,retained_version,expiry_from,expiry_interval,topic,properties) \
              SELECT \
-             ?1,?2,?3,?4,1,?5,?6,expiry_from,expiry_interval,?7,properties \
+             ?1,?2,?3,?4,1,?5,?8,?6,expiry_from,expiry_interval,?7,properties \
              FROM publications WHERE id=?6",
         )?
         .execute(params![
@@ -125,6 +125,7 @@ impl Queue {
             payload.as_slice(),
             entry.publication.to_be_bytes().as_slice(),
             topic,
+            entry.content,
         ])?;
         if entry.expiry.is_some() {
             meta.expiring_staged += 1;
@@ -142,12 +143,9 @@ impl Queue {
             self.order_rev.to_be_bytes().as_slice(),
         ])?;
         meta.released.settle(conn)?;
-        let refs: Vec<u8> = conn
-            .prepare_cached("SELECT refs FROM payloads WHERE id=?1")?
-            .query_row([payload.as_slice()], |row| reader::copy_blob(row, 0, 8))?;
-        let refs = blob_u64(&refs)?.checked_add(1).ok_or(Abort::Fault)?;
-        conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
-            .execute(params![payload.as_slice(), u64_blob(refs).as_slice()])?;
+        let held = contents::held(conn, Some(entry.content), &payload)?;
+        let refs = held.and_then(|(refs, _)| refs.checked_add(1));
+        contents::count(conn, entry.content, refs.ok_or(Abort::Fault)?)?;
         Ok(())
     }
 }
@@ -182,16 +180,7 @@ pub(super) fn subscribe(
     let first = command.first_publication;
     let identity = identities(first, MAX_REPLAYS as u64).ok_or(Abort::Fault)?;
     let last = identity(MAX_REPLAYS as u64 - 1);
-    if retained::identity_was_used(
-        conn,
-        meta,
-        caches,
-        delta,
-        update.operation,
-        first,
-        last,
-        None,
-    )? {
+    if retained::identity_was_used(conn, meta, caches, delta, update.operation, first, last)? {
         return refused(RejectReason::PreconditionFailed);
     }
     retained::ensure_loaded(conn, caches)?;
@@ -299,16 +288,7 @@ pub(super) fn page(
     let first = command.first_publication;
     let identity = identities(first, count).ok_or(Abort::Fault)?;
     let last = identity(count - 1);
-    if retained::identity_was_used(
-        conn,
-        meta,
-        caches,
-        delta,
-        command.operation,
-        first,
-        last,
-        None,
-    )? {
+    if retained::identity_was_used(conn, meta, caches, delta, command.operation, first, last)? {
         return refused(failed);
     }
     let cutoff = command.expected_cutoff_rev;

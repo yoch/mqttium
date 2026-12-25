@@ -734,6 +734,11 @@ const GROUP: usize = if QUEUE < mqttiumd_store_sqlite::MAX_GROUP {
     mqttiumd_store_sqlite::MAX_GROUP
 };
 
+/// The longest that the pages of stored messages take between two commits,
+/// beyond the first one, however long the last commit took: a slow one, with its
+/// checkpoint, does not make the next wait as long again.
+const PAGES_MOST: Duration = Duration::from_millis(15);
+
 /// The commands that one commit of this store takes at most.
 pub(crate) fn commit_group(mode: StorageMode) -> usize {
     match mode {
@@ -971,6 +976,49 @@ impl Failure {
             ..Self::plain("durable_read")
         }
     }
+    /// For a store of `mode` at `db` that is damaged, or whose disk returned an
+    /// error, what the operator needs beside the refusal: the file, what was
+    /// found, what to do and what it costs.
+    #[must_use]
+    pub fn what_to_do(&self, db: &Path, mode: StorageMode) -> Option<String> {
+        let (cause, phase) = self.read.filter(|_| self.code == "durable_read")?;
+        let db = db.display();
+        if cause == ReadError::Io {
+            return Some(format!(
+                "mqttiumd: the disk returned an error while the broker read or wrote the store \
+                 {db}. The file may be whole: do not replace it before you have looked at the \
+                 disk (free space, cable, system log)."
+            ));
+        }
+        // What the other modes save comes from their memory: refused, it says
+        // nothing of the file.
+        let from_memory = phase == ReadPhase::Snapshot && mode != StorageMode::Durable;
+        if cause != ReadError::InvalidData || from_memory {
+            return None;
+        }
+        let found = (self.names.iter())
+            .find(|(name, _)| *name == "found")
+            .map_or(String::new(), |(_, found)| format!(": {found}"));
+        let last_checkpoint = if mode == StorageMode::Log {
+            format!(
+                "put {db} back without {db}.mlog and {db}.mlog.next. If it is whole, the broker \
+                 starts from its last checkpoint: what was acknowledged since is lost. If not, "
+            )
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "mqttiumd: the store {db} is damaged{found}\n\
+             1. Stop the service, so that it is not started again and again.\n\
+             2. Move {db} and every file whose name begins with it to another place, and keep \
+             them: messages may be nowhere else.\n\
+             3. Put a backup in their place. What was stored since is lost, and what was \
+             delivered since may be delivered again.\n\
+             4. Without a backup, {last_checkpoint}start with an empty store. The retained \
+             messages, the messages not yet delivered and the sessions are lost: the clients \
+             must subscribe again."
+        ))
+    }
     pub fn fields(&self) -> serde_json::Value {
         let mut details = json!({ "code": self.code });
         for (name, value) in &self.names {
@@ -1004,8 +1052,9 @@ pub struct Boot {
     pub civil: CivilClock,
     pub(crate) system_clock: bool,
     pub clock_anchor: SessionClockAnchor,
-    /// The shares of its budget the store is over: the budget of this run is
-    /// calculated from the machine, and lower than before.
+    /// The shares of its budget the store is over: that of this run is
+    /// calculated from the machine, and lower than before, or this version
+    /// counts more for each message.
     pub over_budget: Vec<OverLimit>,
 }
 pub enum Request {
@@ -2029,7 +2078,8 @@ impl WriterStart {
             stop_result: Ok(()),
             state: BusinessState::default(),
             members: Vec::with_capacity(group),
-            deferred_reads: Vec::new(),
+            deferred_reads: VecDeque::new(),
+            pages_time: Duration::ZERO,
             rx_buf: VecDeque::new(),
             shard_rr: 0,
             cancel_announced: false,
@@ -2182,7 +2232,12 @@ pub(crate) struct WriterLoop {
     stop_result: Result<(), Failure>,
     state: BusinessState,
     members: Vec<Member>,
-    deferred_reads: Vec<(usize, EffectId, Effect)>,
+    /// The pages asked for and not read yet, in order. The core has one page
+    /// at most on its way for each session (`permits::Pool::Page`).
+    deferred_reads: VecDeque<(usize, EffectId, Effect)>,
+    /// How long the pages may take between two commits: as long as the last
+    /// commit, `PAGES_MOST` at most.
+    pages_time: Duration,
     rx_buf: VecDeque<Request>,
     shard_rr: usize,
     /// The coordinator was signalled for the cancel flag (`announce_cancel`).
@@ -2277,6 +2332,7 @@ impl WriterLoop {
             state,
             members,
             deferred_reads,
+            pages_time,
             rx_buf,
             shard_rr,
             ending,
@@ -2666,9 +2722,9 @@ impl WriterLoop {
             // run immediately after the group commit so they see all
             // newly committed rows without shattering the batch.
             members.clear();
-            deferred_reads.clear();
             type NonGroupItem = (usize, Result<(EffectId, Effect), Request>);
             let mut other: Option<NonGroupItem> = None;
+            let mut wide = None;
             let mut coord_closed = false;
             let lane_count = lanes.len();
             if lanes[0].pending.is_empty()
@@ -2676,8 +2732,9 @@ impl WriterLoop {
                     rx_buf.pop_front_if(|request| is_wide_request(request))
             {
                 // Found behind others in the last pass, whose answers have
-                // left since.
-                other = Some((0, Ok(effect.into_parts())));
+                // left since. It is the commit of this pass, as a group is of
+                // another: the pages not read yet come after it.
+                wide = Some(effect.into_parts());
             } else if lane_count == 1 {
                 if rx_buf.len() < group {
                     let want = group - rx_buf.len();
@@ -2686,7 +2743,7 @@ impl WriterLoop {
                         coord_closed = true;
                     }
                 }
-                while members.len() < group && deferred_reads.len() < group {
+                while members.len() < group && deferred_reads.len() < QUEUE {
                     let Some(request) = rx_buf.pop_front() else {
                         let (taken, disconnected) =
                             lanes[0].rx.drain_into_deque(rx_buf, group - members.len());
@@ -2715,10 +2772,8 @@ impl WriterLoop {
                                     command,
                                 });
                             }
-                            (effect, work @ Effect::LoadWork { .. })
-                                if group > 1 && !members.is_empty() =>
-                            {
-                                deferred_reads.push((0, effect, work));
+                            (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
+                                deferred_reads.push_back((0, effect, work));
                             }
                             (effect, work) => {
                                 other = Some((0, Ok((effect, work))));
@@ -2745,15 +2800,15 @@ impl WriterLoop {
                 let shard_budget = group.saturating_sub(coord_reserve);
                 let drain_shards = |lanes: &mut [OwnerLane],
                                     members: &mut Vec<Member>,
-                                    deferred_reads: &mut Vec<(usize, EffectId, Effect)>,
+                                    deferred_reads: &mut VecDeque<(usize, EffectId, Effect)>,
                                     other: &mut Option<NonGroupItem>,
                                     limit: usize,
                                     start: usize| {
-                    while members.len() < limit && deferred_reads.len() < group && other.is_none() {
+                    while members.len() < limit && deferred_reads.len() < QUEUE && other.is_none() {
                         let mut made_progress = false;
                         for step in 0..shard_count {
                             if members.len() >= limit
-                                || deferred_reads.len() >= group
+                                || deferred_reads.len() >= QUEUE
                                 || other.is_some()
                             {
                                 break;
@@ -2774,7 +2829,7 @@ impl WriterLoop {
                                             });
                                         }
                                         (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                            deferred_reads.push((idx, effect, work));
+                                            deferred_reads.push_back((idx, effect, work));
                                         }
                                         (effect, work) => {
                                             *other = Some((idx, Ok((effect, work))));
@@ -2808,7 +2863,7 @@ impl WriterLoop {
                 );
                 while lanes[0].pending.is_empty()
                     && members.len() < group
-                    && deferred_reads.len() < group
+                    && deferred_reads.len() < QUEUE
                     && other.is_none()
                 {
                     match lanes[0].rx.try_recv() {
@@ -2830,7 +2885,7 @@ impl WriterLoop {
                                 });
                             }
                             (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                deferred_reads.push((0, effect, work));
+                                deferred_reads.push_back((0, effect, work));
                             }
                             (effect, work) => {
                                 other = Some((0, Ok((effect, work))));
@@ -2854,10 +2909,17 @@ impl WriterLoop {
                 *shard_rr = (*shard_rr + 1) % shard_count;
             }
             #[cfg(feature = "test-hooks")]
-            if !members.is_empty() || !deferred_reads.is_empty() || other.is_some() {
+            if !members.is_empty()
+                || !deferred_reads.is_empty()
+                || wide.is_some()
+                || other.is_some()
+            {
                 hold_ordinary(hooks);
             }
-            idle_turn = members.is_empty() && deferred_reads.is_empty() && other.is_none();
+            idle_turn = members.is_empty()
+                && deferred_reads.is_empty()
+                && wide.is_none()
+                && other.is_none();
             #[cfg(test)]
             if STOP_BEFORE_COMMIT.with(std::cell::Cell::get)
                 && !members.is_empty()
@@ -2872,24 +2934,42 @@ impl WriterLoop {
                 crate::model_trace::emit(|| Some(trace_stop_taken()));
                 writer_step(WriterStep::StopTaken);
             }
-            if !members.is_empty() {
-                #[cfg(feature = "bench-stats")]
-                let (bench_len, bench_start, bench_wal_before) =
-                    (members.len(), Instant::now(), store.log_wal_len());
-                group_responses_into(store, members, events, cancel, lanes);
-                #[cfg(feature = "bench-stats")]
-                bench_stats.record_group(
-                    bench_len,
-                    bench_start.elapsed(),
-                    bench_wal_before,
-                    store.log_wal_len(),
-                );
-                members.clear();
+            if !members.is_empty() || wide.is_some() {
+                let commit_start = Instant::now();
+                if let Some((effect, work)) = wide {
+                    let resp = effect_response(store, effect, work, events, hooks, cancel, state);
+                    lanes[0].pending.push_back(resp);
+                } else {
+                    #[cfg(feature = "bench-stats")]
+                    let (bench_len, bench_wal_before) = (members.len(), store.log_wal_len());
+                    group_responses_into(store, members, events, cancel, lanes);
+                    #[cfg(feature = "bench-stats")]
+                    bench_stats.record_group(
+                        bench_len,
+                        commit_start.elapsed(),
+                        bench_wal_before,
+                        store.log_wal_len(),
+                    );
+                    members.clear();
+                }
+                let took = commit_start.elapsed();
+                #[cfg(test)]
+                let took = COMMIT_TAKES.with(std::cell::Cell::get).unwrap_or(took);
+                *pages_time = took.min(PAGES_MOST);
                 worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
             }
-            for (owner_idx, effect, work) in deferred_reads.drain(..) {
-                let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-                lanes[owner_idx].pending.push_back(resp);
+            // One page at least, then others for as long as the last commit
+            // took: the commands that came meanwhile wait no longer. A request
+            // that no group takes comes after the pages asked for before it.
+            if !deferred_reads.is_empty() {
+                let pages_start = Instant::now();
+                while let Some((owner_idx, effect, work)) = deferred_reads.pop_front() {
+                    let resp = effect_response(store, effect, work, events, hooks, cancel, state);
+                    lanes[owner_idx].pending.push_back(resp);
+                    if other.is_none() && pages_start.elapsed() >= *pages_time {
+                        break;
+                    }
+                }
             }
             match other {
                 Some((owner_idx, Err(Request::Stop))) => {
@@ -3889,6 +3969,10 @@ thread_local! {
     /// point before the group's store call, given the group's members.
     pub(crate) static BEFORE_GROUP_COMMIT: std::cell::RefCell<Option<GroupCommitSeam>> =
         const { std::cell::RefCell::new(None) };
+    /// How long a commit of the writer of its thread takes, for the pages that
+    /// follow it, instead of the time it took.
+    pub(crate) static COMMIT_TAKES: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
     /// A defect a test plants in the writer of its thread.
     pub(crate) static WRITER_MUTANT: std::cell::Cell<Option<WriterMutant>> =
         const { std::cell::Cell::new(None) };
@@ -6266,6 +6350,10 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
             format!("log {version}"),
             format!("log {}", mqttiumd_store_volatile::log::WAL_VERSION),
         ),
+        OpenError::Integrity(found) => Failure {
+            names: vec![("found", found)],
+            ..Failure::read(ReadError::InvalidData, ReadPhase::Open)
+        },
         error => Failure::read(error.read_error(), ReadPhase::Open),
     }
 }
@@ -7083,7 +7171,7 @@ mod tests {
 
     /// A store that holds more than the budget calculated for this run starts,
     /// and its boot names each share it is over; the same budget written as an
-    /// amount refuses it.
+    /// amount refuses it, unless it was the last one too.
     #[test]
     fn a_store_over_a_calculated_budget_starts_and_says_so() {
         use mqttiumd_contract::command::{Command, FrozenRecipe};
@@ -7157,15 +7245,15 @@ mod tests {
 
             let refused = open(2_000, false).err().expect("it holds more");
             assert_eq!(refused.code, "store_over_limit", "{mode}");
-            // 1,024, the topic, the payload and the ClientID.
+            // 1,280, the topic, the payload and the ClientID.
             let expected = [OverLimit {
                 limit: "will_bytes",
-                held: 1_024 + 6 + 4 + 6,
+                held: 1_280 + 6 + 4 + 6,
                 allowed: 250,
             }];
-            // The second start finds the limits of the first in the store.
-            for _ in 0..2 {
-                let (mut store, boot) = open(2_000, true).unwrap();
+            // The next starts find the limits of the first in the store.
+            for calculated in [true, true, false] {
+                let (mut store, boot) = open(2_000, calculated).unwrap();
                 assert_eq!(boot.over_budget, expected, "{mode}");
                 if let StoreBackend::Volatile { handle, .. } = &mut store {
                     handle.save_snapshot().unwrap();
@@ -7231,7 +7319,7 @@ mod tests {
             assert_eq!(refused.code, "store_format_unsupported");
             let names = [
                 ("format", format!("schema {version}")),
-                ("reads", "schema 20 or 21".to_owned()),
+                ("reads", "schema 22 or 23".to_owned()),
             ];
             assert_eq!(refused.names, names);
             assert_eq!(std::fs::read(&path).unwrap(), file, "schema {version}");

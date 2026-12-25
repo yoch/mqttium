@@ -34,12 +34,12 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::will::{WillPublication, WillSpec, WillState};
 
-/// Room for some forty small messages, and as many recipients: every history
+/// Room for some twenty small messages, and as many recipients: every history
 /// fills both.
 #[must_use]
 pub fn limits() -> Limits {
     let mut limits = fixture_limits();
-    limits.budget = Budget::of(20 * 1024);
+    limits.budget = Budget::of(26 * MESSAGE_BYTES);
     limits.references = Shares::of(RECIPIENTS);
     limits.exchange_slots = ExchangeSlots::new(4_096);
     limits.receipt_slots = ReceiptLimit::of(65_536);
@@ -92,7 +92,8 @@ pub fn taken(state: &DurableState, gone: &dyn Fn(Holder<'_>) -> bool) -> Taken {
             *holders.entry(payload).or_default() += 1;
             publications.insert(record.publication);
             let producer = named(&record.producer_client_id, record.producer_owner.as_deref());
-            retained += length(&payload) + described(&record.publication) + producer + 1_024;
+            retained +=
+                length(&payload) + described(&record.publication) + producer + MESSAGE_BYTES;
             producers += producer;
         }
     }
@@ -104,11 +105,11 @@ pub fn taken(state: &DurableState, gone: &dyn Fn(Holder<'_>) -> bool) -> Taken {
             let owner = will.owner.as_ref().map(SharedBytes::as_slice);
             (will.spec.payload.len() + will.spec.topic.len()) as u64
                 + named(will.client_id.as_slice(), owner)
-                + 1_024
+                + MESSAGE_BYTES
         });
     let messages: u64 = holders
         .iter()
-        .map(|(id, count)| length(id) + 1_024 + 256 * (count - 1))
+        .map(|(id, count)| length(id) + MESSAGE_BYTES + RECIPIENT_BYTES * (count - 1))
         .sum();
     let described: u64 = publications.iter().map(described).sum();
     Taken {
@@ -218,7 +219,7 @@ fn message(length: usize, described: u64, holders: u64, exchange: bool) -> u64 {
     match holders {
         0 if exchange => described,
         0 => 0,
-        _ => length as u64 + described + 1_024 + 256 * (holders - 1),
+        _ => length as u64 + described + MESSAGE_BYTES + RECIPIENT_BYTES * (holders - 1),
     }
 }
 
@@ -665,7 +666,9 @@ impl<S: DurableStore> Run<'_, S> {
                     .is_none_or(|expiry| expiry.deadline() > now.logical)
             })
             .map(|publication| {
-                256 + publication.topic.len() as u64 + encoded(publication.properties.as_deref())
+                RECIPIENT_BYTES
+                    + publication.topic.len() as u64
+                    + encoded(publication.properties.as_deref())
             });
         let adds = Taken {
             messages: served.clone().sum(),
@@ -989,7 +992,7 @@ impl<S: DurableStore> Run<'_, S> {
         }
         // Retained values until they have their half, and one is refused.
         let retained = taken(&self.state(), NOBODY).retained;
-        self.make_room(share / 2 + 2_048 - retained, 6);
+        self.make_room(share / 2 + 2 * MESSAGE_BYTES - retained, 8);
         for number in 0.. {
             let before = self.next();
             let topic = format!("r/half/{number}");
@@ -997,35 +1000,36 @@ impl<S: DurableStore> Run<'_, S> {
                 break;
             }
         }
-        // Then all but a quarter go, and the value of the last time.
+        // Messages to every session take all the recipients, with bytes left:
+        // the value of the last time goes, and as many of the others as it
+        // takes.
+        let sessions = active(&self.state());
+        let all = sessions.len() as u64;
+        let bytes = (RECIPIENTS * 7 / 8 / all + 1) * message(0, 1, all, false);
         let before = self.next();
         self.value(&before, KEPT, 0, Qos::AtMostOnce, &[]);
         loop {
             let before = self.next();
-            if taken(&before, NOBODY).retained <= share / 4 {
+            if taken(&before, NOBODY).retained + bytes <= share - share / 8 {
                 break;
             }
             let topic = before.retained.keys().next().expect("some are retained");
             self.value(&before, topic, 0, Qos::AtMostOnce, &[]);
         }
-        // Messages to every session take all the recipients, with bytes left.
-        let sessions = active(&self.state());
-        let all = sessions.len() as u64;
-        let turns = RECIPIENTS * 7 / 8 / all + 1;
-        self.make_room(turns * message(0, 1, all, false), 1);
+        self.make_room(bytes, 1);
         loop {
             let before = self.next();
             if !self.publish_empty(&before, &sessions) {
                 break;
             }
         }
-        // Room for a value, and not for its two copies, of 256 bytes each.
+        // Room for a value, and not for its two copies.
         self.make_room(value(1), 1);
         let targets = [self.w.b, self.w.c];
         loop {
             let before = self.next();
             let (messages, recipients) = self.room(&before);
-            if messages < value(LONGEST) + 512 || recipients < 3 {
+            if messages < value(LONGEST) + 2 * RECIPIENT_BYTES || recipients < 3 {
                 let length = LONGEST.min((messages - value(1)) as usize + 1);
                 self.value(&before, KEPT, length, Qos::AtMostOnce, &targets);
                 break;
@@ -1630,7 +1634,7 @@ pub fn the_client_of_a_will_and_of_a_retained_message_counts<S: DurableStore>(
     // One that a receiver still waits for keeps its topic, not its client.
     let b = w.b;
     assert!(retain(&mut w, 14, by, &topic(3), &PAYLOAD, &[b]).committed_now());
-    assert_eq!(held(&w).message_share(&budget), 4 * each + 256);
+    assert_eq!(held(&w).message_share(&budget), 4 * each + RECIPIENT_BYTES);
     assert!(retain(&mut w, 15, by, &topic(3), b"", &[]).committed_now());
     assert_eq!(held(&w).retained_share(&budget), 3 * each);
     let left = 3 * each + message_bytes(1, described);

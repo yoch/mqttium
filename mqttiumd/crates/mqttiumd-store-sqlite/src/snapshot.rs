@@ -30,9 +30,9 @@ use mqttiumd_store_api::{
 };
 
 use crate::{
-    Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code, count_steps,
-    create_meta, exchange_blob, inbound_phase_code, insert_operation, obligation_phase_code,
-    qos_code, schema, security, session_state_code, sessions, u64_blob,
+    Fault, Meta, OpenError, STATEMENT_STEPS, StoragePolicy, WriterLease, cause_code, contents,
+    count_steps, create_meta, exchange_blob, inbound_phase_code, insert_operation,
+    obligation_phase_code, qos_code, schema, security, session_state_code, sessions, u64_blob,
 };
 
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -51,9 +51,10 @@ pub struct StateMeta {
 }
 
 /// A state as the image writer reads it: each table in the order of its key,
-/// a row at a time. The writer borrows a record during its call, so that a
-/// source that keeps its rows in another form may build each in the same
-/// place. A table ends at the first error of the writer.
+/// but the payloads, which come in any order, a row at a time. The writer
+/// borrows a record during its call, so that a source that keeps its rows in
+/// another form may build each in the same place. A table ends at the first
+/// error of the writer.
 pub trait StateRows {
     fn meta(&self) -> StateMeta;
     fn sessions(&self, write: impl FnMut(SessionId, &SessionRecord) -> Written) -> Written;
@@ -549,12 +550,24 @@ fn write_snapshot_file(
         })?;
     }
 
+    // The contents first: the row of a publication names its own. Their numbers
+    // are found by their identities, in memory for as long as the publications
+    // are written.
+    let contents = usize::try_from(values.accounts.payloads).unwrap_or(0);
+    let mut numbers = Vec::with_capacity(contents);
+    state.payloads(|id, payload| {
+        let (refs, bytes) = (payload.references, payload.bytes.as_slice());
+        numbers.push((id, contents::add(&tx, &id.to_be_bytes(), refs, bytes)?));
+        parts.written(&tx, bytes.len())
+    })?;
+    numbers.sort_unstable();
+
     {
         let mut stmt = tx.prepare(
             "INSERT INTO publications
                  (id, operation, source, qos, retain, payload, retained_version,
-                  expiry_from, expiry_interval, topic, properties)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                  expiry_from, expiry_interval, topic, properties, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         state.publications(|id, pub_row| {
             let rv = pub_row.retained_version.map(|v| v.to_be_bytes());
@@ -572,6 +585,7 @@ fn write_snapshot_file(
             } else {
                 None
             };
+            let content = numbers.binary_search_by_key(&pub_row.payload, |(id, _)| *id);
             stmt.execute(params![
                 id.to_be_bytes().as_slice(),
                 pub_row.operation.to_be_bytes().as_slice(),
@@ -584,6 +598,7 @@ fn write_snapshot_file(
                 exp_interval,
                 pub_row.topic.as_slice(),
                 props_blob.as_deref(),
+                content.ok().map(|at| numbers[at].1),
             ])?;
             let properties = props_blob.as_ref().map_or(0, Vec::len);
             parts.written(&tx, pub_row.topic.len() + properties)
@@ -604,22 +619,6 @@ fn write_snapshot_file(
                 row.producer_owner.as_deref(),
             ])?;
             Ok(())
-        })?;
-    }
-
-    {
-        let mut stmt = tx.prepare(
-            "INSERT INTO payloads (id, refs, length, bytes)
-             VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        state.payloads(|id, payload| {
-            stmt.execute(params![
-                id.to_be_bytes().as_slice(),
-                u64_blob(payload.references).as_slice(),
-                u64_blob(payload.bytes.len() as u64).as_slice(),
-                payload.bytes.as_slice(),
-            ])?;
-            parts.written(&tx, payload.bytes.len())
         })?;
     }
 

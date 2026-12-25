@@ -757,7 +757,7 @@ fn publish_v5(topic: &[u8], qos: u8, retain: bool, packet_id: u16, payload: &[u8
 fn puback_and_pubrec_stay_within_the_maximum_packet_size() {
     guard_varint_diagnostics();
     // The retained messages may take 2 MiB, four ninths of the limit: two of
-    // 1_030_000 bytes, counted 1_031_024 each, leave no room for one of
+    // 1_030_000 bytes, counted 1_031_280 each, leave no room for one of
     // 40_000, which is refused 0x97 (Quota exceeded).
     let broker = Broker::start_with(&["--stored-messages-limit", "4608K"]);
     let mut filler = connected(&broker, V5, b"puback-filler", None);

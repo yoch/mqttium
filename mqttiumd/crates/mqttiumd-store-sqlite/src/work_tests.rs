@@ -63,10 +63,10 @@ impl Queue {
             "BEGIN; CREATE TEMP TABLE n(i INTEGER PRIMARY KEY, id BLOB); \
              WITH RECURSIVE c(i) AS (SELECT {first} UNION ALL SELECT i+1 FROM c WHERE i<{last}) \
              INSERT INTO n SELECT i, unhex(printf('%064x',i)) FROM c; \
-             INSERT INTO payloads(id,refs,length,bytes) \
-             SELECT id, unhex('0000000000000001'), unhex('0000000000000001'), x'61' FROM n; \
-             INSERT INTO publications(id,operation,source,qos,retain,payload,topic) \
-             SELECT id, id, zeroblob(8), 1, 0, id, x'61' FROM n; \
+             INSERT INTO payloads(number,id,refs,bytes) \
+             SELECT i, id, unhex('0000000000000001'), x'61' FROM n; \
+             INSERT INTO publications(id,operation,source,qos,retain,payload,topic,content) \
+             SELECT id, id, zeroblob(8), 1, 0, id, x'61', i FROM n; \
              INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase,order_rev) \
              SELECT id, 0, unhex(printf('%016x',{session})), \
              (SELECT revision FROM sessions WHERE id=unhex(printf('%016x',{session}))), 1, 1, 1, \

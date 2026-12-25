@@ -682,11 +682,15 @@ fn main() {
         mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
         config.settings.startup_warnings.0.push(warning);
     }
+    let (db, mode) = (config.db.clone(), config.storage_mode);
     // `run` writes `pid_file` after the privilege drop, as the user the
     // broker runs as, and removes it when it returns.
     let result = run(config);
     if let Err(failure) = result {
         mqttiumd::console::err(format_args!("mqttiumd refused: {}", failure.fields()));
+        if let Some(what_to_do) = failure.what_to_do(&db, mode) {
+            mqttiumd::console::err(format_args!("{what_to_do}"));
+        }
         std::process::exit(2);
     }
 }

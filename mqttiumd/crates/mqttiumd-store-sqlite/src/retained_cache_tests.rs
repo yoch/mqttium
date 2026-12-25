@@ -55,7 +55,7 @@ pub(super) struct Ids {
     pub(super) c: SessionId,
 }
 
-fn roomy() -> Limits {
+pub(super) fn roomy() -> Limits {
     Limits {
         budget: Budget::of(1 << 20),
         references: Shares::of(1024),
@@ -441,7 +441,7 @@ fn stale_source_revision_is_rejected_despite_an_unreadable_client_id() {
 
 // --- A statement that touched no row ------------------------------------
 
-fn on_file(path: &Path, sql: &str) {
+pub(super) fn on_file(path: &Path, sql: &str) {
     Connection::open(path)
         .expect("raw connection")
         .execute_batch(sql)
@@ -556,7 +556,7 @@ use mqttiumd_contract::ids::OutboundPacketId;
 use mqttiumd_contract::session::{SessionAction, SessionChange, SessionExpiry, SessionLifecycle};
 use mqttiumd_contract::will::{WillPublication, WillSpec};
 
-fn release(ids: Ids, seq: u64, admitted_as: u64) -> Command {
+pub(super) fn release(ids: Ids, seq: u64, admitted_as: u64) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(Recipe::ReleaseInbound(ReleaseInbound {
             operation: operation_id(ids.epoch, seq),
@@ -572,7 +572,13 @@ fn release(ids: Ids, seq: u64, admitted_as: u64) -> Command {
     }
 }
 
-fn claim(ids: Ids, seq: u64, publication: u64, target: SessionId, packet: u16) -> Command {
+pub(super) fn claim(
+    ids: Ids,
+    seq: u64,
+    publication: u64,
+    target: SessionId,
+    packet: u16,
+) -> Command {
     Command {
         recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
             operation: operation_id(ids.epoch, seq),
@@ -589,7 +595,7 @@ fn claim(ids: Ids, seq: u64, publication: u64, target: SessionId, packet: u16) -
     }
 }
 
-fn finish(
+pub(super) fn finish(
     ids: Ids,
     seq: u64,
     publication: u64,

@@ -52,6 +52,7 @@
 mod codec;
 #[cfg(all(test, feature = "kill-points"))]
 mod commit_error_tests;
+mod contents;
 mod counts;
 mod group;
 mod message_expiry;
@@ -495,7 +496,7 @@ pub enum OpenError {
     LogHoldsMore,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
-    /// `PRAGMA quick_check` found the file damaged; its first lines.
+    /// `PRAGMA quick_check` found the file damaged: the first thing it names.
     Integrity(String),
     /// A setting read back is not the one that was set.
     Setting {
@@ -688,7 +689,7 @@ struct Meta {
     sessions_staged: i64,
     routes_staged: i64,
     /// The references released, whose counts are not written yet. Not a
-    /// column: `write_meta` writes them in the rows of their payloads.
+    /// column: `write_meta` writes them beside their payloads.
     released: released::Released,
 }
 
@@ -867,6 +868,12 @@ struct ScanToken {
     changes: u64,
 }
 
+/// SQLite's count of the commits that other connections made in the file of
+/// `conn`. It has a meaning for `conn` only.
+fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+}
+
 impl ScanToken {
     /// Read inside the read transaction of a page, once its first read
     /// fixed the snapshot: SQLite's count of the commits of other
@@ -877,7 +884,7 @@ impl ScanToken {
     fn read(conn: &Connection) -> Result<Self, Fault> {
         Ok(Self {
             revision: 0,
-            data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+            data_version: data_version(conn)?,
             schema_version: conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?,
             changes: conn.total_changes(),
         })
@@ -1684,7 +1691,6 @@ fn stage_publication(
         return refused(failed);
     }
     let check_pub_pk = !kept || (admit.retained && !retained_warm);
-    let check_payload_pk = reference_count == 0 || (admit.retained && !retained_warm);
     if retained::single_identity_was_used(
         conn,
         meta,
@@ -1694,7 +1700,6 @@ fn stage_publication(
         admit.publication,
         admit.payload.id,
         check_pub_pk,
-        check_payload_pk,
     )? {
         return refused(failed);
     }
@@ -1746,10 +1751,18 @@ fn stage_publication(
     } else {
         None
     };
+    // Its bytes are kept, and charged, while an obligation or a retained
+    // value refers to them.
+    let content = if reference_count > 0 {
+        let bytes = bytes.as_slice();
+        Some(contents::add(conn, &payload_id, reference_count, bytes)?)
+    } else {
+        None
+    };
     if kept {
         conn.prepare_cached(
-            "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_from, expiry_interval, properties)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_from, expiry_interval, properties, content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             publication.as_slice(),
@@ -1762,30 +1775,13 @@ fn stage_publication(
             admit.expiry.map(|e| u64_blob(e.observed.logical)),
             admit.expiry.map(|e| i64::from(e.interval)),
             props_blob.as_deref(),
+            content,
         ])
         .map(|_| ())
         .or_else(|e| map_publication_pk_conflict(conn, &publication, e, failed))?;
         if admit.expiry.is_some() {
             meta.expiring_staged += 1;
         }
-    }
-    // Its bytes are kept, and charged, while an obligation or a retained
-    // value refers to them.
-    if reference_count > 0
-        && conn
-            .prepare_cached(
-                "INSERT INTO payloads (id, refs, length, bytes) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(id) DO NOTHING",
-            )?
-            .execute(params![
-                payload_id.as_slice(),
-                u64_blob(reference_count).as_slice(),
-                u64_blob(length).as_slice(),
-                bytes.as_slice(),
-            ])?
-            == 0
-    {
-        return refused(failed);
     }
     let mut sessions = target_sessions::TargetSessions::new();
     for index in 0..targets.len() {
@@ -1934,6 +1930,7 @@ fn stage_publication(
             admit.source_session,
             admit.qos,
             admit.payload.id,
+            content.ok_or(Abort::Fault)?,
             length,
             own_bytes,
             admit.expiry,
@@ -2053,9 +2050,8 @@ fn release_copies(
             return Ok(held.length);
         }
     } else {
-        meta.released.forget(&held.payload);
-        conn.prepare_cached("DELETE FROM payloads WHERE id = ?1")?
-            .execute([held.payload.as_slice()])?;
+        meta.released.forget(held.content);
+        contents::remove(conn, held.content)?;
         if !message.exactly_once && !message.retain {
             let deleted = conn
                 .prepare_cached(
@@ -2325,16 +2321,25 @@ fn recognise_with_meta(
                         .flatten()
                         .is_some_and(|b| b.payload.is_some()) =>
                 {
-                    let payload_id = retained::bounds(recipe)
+                    let publication = retained::bounds(recipe)
                         .ok()
                         .flatten()
-                        .and_then(|b| b.payload)
+                        .map(|b| b.first)
                         .expect("guarded publication payload");
+                    // Other bytes are seen while its own publication has its
+                    // content. Once that has ended they are not, even if a
+                    // replay still holds the content under another name: the
+                    // core sends an operation again as it was, and no key
+                    // leads from a payload to the publications that share it.
                     let stored: Result<Option<Vec<u8>>, _> = conn
-                        .prepare_cached("SELECT bytes FROM payloads WHERE id = ?1")
+                        .prepare_cached(
+                            "SELECT y.bytes FROM publications p \
+                             JOIN payloads y ON y.number=p.content AND y.id=p.payload \
+                             WHERE p.id = ?1",
+                        )
                         .and_then(|mut statement| {
                             statement
-                                .query_row([payload_id.to_be_bytes().as_slice()], |row| row.get(0))
+                                .query_row([publication.to_be_bytes().as_slice()], |row| row.get(0))
                                 .optional()
                         });
                     match stored {
@@ -2780,7 +2785,7 @@ fn connect(path: &Path) -> Result<Connection, OpenError> {
 }
 
 /// The pages of a tree `quick_check` reads between two steps. One of
-/// `payloads` leads to some six payloads, read whole: 24 MiB at most.
+/// `payloads` leads to eight payloads at most, read whole: 32 MiB.
 const CHECKED_PAGES: std::ffi::c_int = 4;
 
 /// The instructions of SQLite a statement runs between two steps. A row takes
@@ -2859,41 +2864,42 @@ fn settle(conn: &Connection) -> Result<Settings, OpenError> {
     })
 }
 
-/// `PRAGMA quick_check`: its first lines, `["ok"]` for a sound file. A
-/// damage the check itself trips over is a report too, not an SQL error.
-fn quick_check(conn: &Connection) -> Result<Vec<String>, OpenError> {
-    let run = || -> rusqlite::Result<Vec<String>> {
-        let mut report = Vec::new();
-        let mut statement = conn.prepare("PRAGMA quick_check")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            if report.len() < 8 {
-                let value = row.get_ref(0)?;
-                let ok = matches!(value, rusqlite::types::ValueRef::Text(bytes) if bytes == b"ok");
-                report.push(
-                    if ok {
-                        "ok"
-                    } else {
-                        "SQLite integrity check rejected the image"
-                    }
-                    .to_owned(),
-                );
-            }
-        }
-        Ok(report)
-    };
-    match run() {
-        Ok(report) => Ok(report),
+/// `PRAGMA quick_check`: the first thing it finds wrong, none in a sound file.
+/// A damage the check itself trips over is a finding too, not an SQL error.
+fn quick_check(conn: &Connection) -> Result<Option<String>, OpenError> {
+    let first = conn.query_row("PRAGMA quick_check", [], |row| {
+        let line = row.get_ref(0)?.as_str()?;
+        Ok((line != "ok").then(|| finding(line)))
+    });
+    match first {
         Err(rusqlite::Error::SqliteFailure(failure, _))
             if matches!(
                 failure.code,
                 rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
             ) =>
         {
-            Ok(vec!["SQLite integrity check rejected the image".to_owned()])
+            let code = failure.extended_code;
+            Ok(Some(format!("the check ends with the code {code}")))
         }
-        Err(error) => Err(OpenError::Sql(error)),
+        first => Ok(first?),
     }
+}
+
+/// The first line of a report of SQLite that says where the damage is, for an
+/// operator. It names a page, a table or an index, never a value. A damaged
+/// schema may hold anything: what is printed is bounded, and in plain letters.
+fn finding(report: &str) -> String {
+    const MOST: usize = 160;
+    let line = report.lines().find(|line| !line.starts_with("***"));
+    (line.unwrap_or_default().chars().take(MOST))
+        .map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// Aggregated per-SQL statement profile counters (`stmt-trace` feature only).
@@ -2923,6 +2929,9 @@ pub struct SqliteStore {
     /// What the last page of a recovery established of the state it read
     /// (`RecoveryScan`).
     recovery_scan: RefCell<Option<RecoveryScan>>,
+    /// SQLite's count of the commits of other connections when the opening had
+    /// read every row of the file.
+    opened_at: Option<i64>,
     settings: Settings,
     durability: Durability,
     /// Whether the last `transact` stopped on what can pass by itself: a
@@ -3021,9 +3030,8 @@ impl StoredState {
             policy.verify(&conn)?;
         }
         count_steps(&mut conn, CHECKED_PAGES)?;
-        let report = quick_check(&conn)?;
-        if report != ["ok"] {
-            return Err(OpenError::Integrity(report.join("\n")));
+        if let Some(found) = quick_check(&conn)? {
+            return Err(OpenError::Integrity(found));
         }
         let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
         let stored = Self {
@@ -3324,6 +3332,7 @@ impl SqliteStore {
             .map_err(OpenError::OverLimit)?;
         let mut store = stored.open()?;
         store.next_limits = (meta.limits != run.limits).then_some(run.limits);
+        store.opened_at = Some(data_version(&store.conn)?);
         Ok((store, meta.session_clock))
     }
 
@@ -3453,6 +3462,7 @@ impl SqliteStore {
             conn,
             caches: RefCell::new(StoreCaches::default()),
             recovery_scan: RefCell::new(None),
+            opened_at: None,
             settings,
             durability: Durability::Available,
             passes: false,
@@ -4252,8 +4262,13 @@ impl SqliteStore {
 
     /// The bounds of an inventory, and the soundness of the claims and of
     /// the expiries of the stored state: checked before any of its pages.
+    /// The opening under the limits of a run has read every row by the same rules:
+    /// only a commit of another program since then asks for more.
     fn check_inventory_bounds(&self, conn: &Connection, meta: &Meta) -> Result<(), Fault> {
-        check_row_counts(conn, meta)?;
+        if self.opened_at == Some(data_version(conn)?) {
+            return Ok(());
+        }
+        drop(check_row_counts(conn, meta)?);
         let orphan: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM outbound c \
              LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
@@ -4367,7 +4382,7 @@ impl SqliteStore {
 /// holds more rows than the format allows is refused. The messages, the
 /// retained ones and the Wills are weighed too, by the lengths their rows give:
 /// a file that counted others is damaged.
-fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<contents::Contents, Fault> {
     let bounds = InventoryRows::FORMAT;
     count_within(conn, "routes", bounds.routes)?;
     count_within(conn, "sessions", bounds.sessions)?;
@@ -4384,23 +4399,10 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     if publications > bounds.publications() {
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
-    let (payloads, bytes): (i64, i64) = conn
-        .prepare_cached(
-            "SELECT count(*), coalesce(sum(held), 0) \
-             FROM (SELECT length(bytes) AS held FROM payloads LIMIT ?1)",
-        )?
-        .query_row([past(bounds.obligations)], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-    let payloads = u64::try_from(payloads).map_err(|_| Fault::Corrupt)?;
-    if payloads > bounds.obligations as u64 {
-        return Err(Fault::Read(ReadError::LimitExceeded));
-    }
+    let contents = contents::Contents::read(conn, &meta.accounts)?;
     let (wills, will_bytes) = counts::wills(conn)?;
-    let (retained, retained_bytes) = counts::retained(conn)?;
+    let (retained, retained_bytes) = counts::retained(conn, &contents)?;
     let counted = Accounts {
-        payloads,
-        payload_bytes: PayloadBytes::new(u64::try_from(bytes).map_err(|_| Fault::Corrupt)?),
         publication_bytes: publication_bytes + counts::replay_places(conn)?,
         wills,
         will_bytes,
@@ -4408,11 +4410,11 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
         retained_bytes,
         ..meta.accounts
     };
-    if counted == meta.accounts {
-        Ok(())
-    } else {
-        Err(Fault::Corrupt)
+    if counted != meta.accounts {
+        return Err(Fault::Corrupt);
     }
+    contents.check_names(conn)?;
+    Ok(contents)
 }
 
 /// Every table of the file, decoded, as one `DurableState`. The caller
@@ -5096,6 +5098,9 @@ mod target_sessions_tests;
 
 #[cfg(test)]
 mod references_tests;
+
+#[cfg(test)]
+mod contents_tests;
 
 #[cfg(test)]
 mod review_tests {
@@ -6539,13 +6544,15 @@ mod recovery_scan_tests {
         INSERT INTO replay_streams(session,filter,cutoff_rev)
           SELECT unhex(printf('%016x', 1000 + i)), CAST('bulk/' || (i % 50) AS BLOB),
                  (SELECT revision FROM meta) FROM n;
-        INSERT INTO publications(id,operation,source,qos,retain,payload,topic)
+        INSERT INTO payloads VALUES (1, zeroblob(32), unhex(printf('%016x', 3000)), x'');
+        INSERT INTO publications(id,operation,source,qos,retain,payload,topic,content)
           SELECT CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
                  CAST((SELECT incarnation FROM meta) || (SELECT last_opened FROM meta)
                  || unhex('0000000000000004') || unhex(printf('%016x', i)) AS BLOB),
-                 zeroblob(8), 1, 0, zeroblob(32), x'61' FROM n WHERE i <= 1500;
-        UPDATE meta SET used_publication_bytes = unhex(printf('%016x', 1500));
+                 zeroblob(8), 1, 0, zeroblob(32), x'61', 1 FROM n WHERE i <= 1500;
+        UPDATE meta SET used_publication_bytes = unhex(printf('%016x', 1500)),
+                        used_payloads = unhex(printf('%016x', 1));
         INSERT INTO obligations(publication,idx,target,target_revision,qos,cause,phase,order_rev)
           SELECT p.id, k.i - 1, unhex(printf('%016x', 1000 + ((2 * n.i + k.i) % 3000) + 1)),
                  (SELECT revision FROM sessions WHERE client_id = CAST('p1-b' AS BLOB)), 1, 1, 1,

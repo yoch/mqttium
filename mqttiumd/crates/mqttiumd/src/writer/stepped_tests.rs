@@ -253,6 +253,86 @@ fn an_owner_that_drops_its_senders_signals_the_writer_which_exits() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The `seq`th operation of `owner`.
+fn operation(boot: &Boot, owner: usize, seq: u64) -> OperationId {
+    OperationId::new(
+        boot.grant.incarnation(),
+        boot.grant.epoch(),
+        LogicalOwnerId::new(owner as u64),
+        OperationSeq::new(seq),
+    )
+}
+
+/// The request of the command `recipe`, the effect with the number of its
+/// operation.
+fn persist(recipe: Recipe, payload: Option<SharedBytes>) -> Request {
+    let operation = recipe.operation();
+    let command = Command {
+        recipe: FrozenRecipe::freeze(recipe).unwrap(),
+        payload,
+    };
+    Request::Effect(OwnedEffect::new(
+        EffectId {
+            epoch: operation.epoch(),
+            owner: operation.owner(),
+            sequence: EffectSeq::new(operation.sequence().get()),
+        },
+        Effect::Persist { command },
+    ))
+}
+
+/// Opens a session of its own.
+fn session_open(operation: OperationId) -> Recipe {
+    let client = format!(
+        "group-{}-{}",
+        operation.owner().get(),
+        operation.sequence().get()
+    );
+    Recipe::SessionLifecycle(SessionLifecycle {
+        operation,
+        action: SessionAction::OpenWillAt {
+            owner: None,
+            client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
+            expected: None,
+            clean_start: true,
+            expiry: SessionExpiry::OnDisconnect,
+            now: 0,
+            will: None,
+        },
+    })
+}
+
+/// A publication to more receivers than the listed kinds hold. A new store has
+/// none of its sessions and refuses it.
+fn wide_admit(operation: OperationId) -> Request {
+    let (publication, message) = wide_message(operation);
+    let (incarnation, epoch, owner) = (
+        operation.incarnation(),
+        operation.epoch(),
+        operation.owner(),
+    );
+    let session = SessionId::new(1);
+    let wide = WideAdmit {
+        operation,
+        request: RequestId::new(incarnation, epoch, owner, RequestSeq::new(1)),
+        publication,
+        source: Source {
+            session,
+            session_revision: Revision::new(1),
+            packet_id: InboundPacketId::new(1).unwrap(),
+            exchange: ExchangeId {
+                session,
+                generation: ExchangeGeneration::new(1),
+            },
+        },
+        route_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        retain: false,
+        message,
+    };
+    persist(Recipe::WideAdmit(wide), Some(one_byte()))
+}
+
 /// Runs passes, consuming the signal of each wait as `Wake::wait` does,
 /// until one asks for a wait; returns it.
 fn until_wait(writer_loop: &mut WriterLoop) -> WriterTurn {
@@ -265,6 +345,98 @@ fn until_wait(writer_loop: &mut WriterLoop) -> WriterTurn {
             }
             WriterTurn::Exit(result) => panic!("the writer exited: {result:?}"),
         }
+    }
+}
+
+/// What the writer answered since the last look: `p` a page, `c` a command,
+/// `s` its stop.
+fn answers(writer: &Writer) -> String {
+    let answers = std::iter::from_fn(|| writer.receiver.try_recv().ok());
+    answers
+        .map(|answer| match answer {
+            Response::Work { .. } => 'p',
+            Response::Store { .. } => 'c',
+            Response::Stopped => 's',
+            _ => panic!("an answer that nothing asked for"),
+        })
+        .collect()
+}
+
+/// The request of a page of a session, the `seq`th effect of the coordinator.
+fn page(boot: &Boot, seq: u64) -> Request {
+    Request::Effect(OwnedEffect::new(
+        EffectId {
+            epoch: boot.grant.epoch(),
+            owner: LogicalOwnerId::new(0),
+            sequence: EffectSeq::new(seq),
+        },
+        Effect::LoadWork {
+            session: SessionId::new(1),
+            after: None,
+            limit: 8,
+            bytes: 1024,
+        },
+    ))
+}
+
+/// Many clients come back at once, each with a page of its messages to read. A
+/// command that comes after all these pages is in the next commit, and after
+/// that commit the pages take the time that it took, one page at least.
+#[test]
+fn a_command_waits_for_one_page_however_many_were_asked_for_before_it() {
+    const PAGES: u64 = 2 * GROUP as u64;
+    for shards in [0, 1] {
+        let dir = directory("pages");
+        let (writer, mut writer_loop, boot) = booted(&dir, shards);
+        COMMIT_TAKES.set(Some(Duration::ZERO));
+        let send = |request| assert!(writer.sender.try_send(request).is_ok());
+        (1_001..=1_000 + PAGES).for_each(|seq| send(page(&boot, seq)));
+        // A pass publishes what the one before it answered.
+        for seq in 1..=3 {
+            send(persist(session_open(operation(&boot, 0, seq)), None));
+            assert!(matches!(writer_loop.turn(), WriterTurn::Again));
+        }
+        assert_eq!(answers(&writer), "cpcp", "{shards} shards");
+
+        // However slow a commit is, the pages after it do not take as long.
+        COMMIT_TAKES.set(Some(Duration::from_secs(3600)));
+        send(persist(session_open(operation(&boot, 0, 4)), None));
+        assert!(matches!(writer_loop.turn(), WriterTurn::Again));
+        assert_eq!(writer_loop.pages_time, PAGES_MOST);
+
+        // What no group takes comes after every page asked for before it.
+        COMMIT_TAKES.set(Some(Duration::ZERO));
+        (2_001..=2_000 + PAGES).for_each(|seq| send(page(&boot, seq)));
+        send(persist(session_open(operation(&boot, 0, 5)), None));
+        send(Request::Stop);
+        while !matches!(writer_loop.turn(), WriterTurn::Exit(Ok(()))) {}
+        let last = answers(&writer);
+        assert!(last.ends_with("ps"), "{last}");
+        assert_eq!(last.matches('p').count() as u64, 2 * PAGES - 2, "{last}");
+        COMMIT_TAKES.set(None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A message to many receivers has a commit of its own. It waits for one page,
+/// as the others do, and so does what comes behind it.
+#[test]
+fn a_command_to_many_receivers_waits_for_one_page_too() {
+    for shards in [0, 1] {
+        let dir = directory("pages-wide");
+        let (writer, mut writer_loop, boot) = booted(&dir, shards);
+        COMMIT_TAKES.set(Some(Duration::ZERO));
+        let send = |request| assert!(writer.sender.try_send(request).is_ok());
+        (1_001..=1_008).for_each(|seq| send(page(&boot, seq)));
+        send(wide_admit(operation(&boot, 0, 1)));
+        send(persist(session_open(operation(&boot, 0, 2)), None));
+        // A pass publishes what the one before it answered.
+        for _ in 1..=4 {
+            assert!(matches!(writer_loop.turn(), WriterTurn::Again));
+        }
+        assert_eq!(answers(&writer), "pcpcp", "{shards} shards");
+        COMMIT_TAKES.set(None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -737,30 +909,12 @@ impl GroupRun {
 
     /// The next operation of `owner`.
     fn operation(&self, owner: usize) -> OperationId {
-        OperationId::new(
-            self.boot.grant.incarnation(),
-            self.boot.grant.epoch(),
-            LogicalOwnerId::new(owner as u64),
-            OperationSeq::new(self.submitted[owner].len() as u64 + 1),
-        )
+        operation(&self.boot, owner, self.submitted[owner].len() as u64 + 1)
     }
 
-    /// Submits the command `recipe`, of the operation `Self::operation`, on
-    /// `owner`'s request lane.
-    fn send(&mut self, owner: usize, recipe: Recipe, payload: Option<SharedBytes>) -> OperationId {
-        let operation = recipe.operation();
-        let command = Command {
-            recipe: FrozenRecipe::freeze(recipe).unwrap(),
-            payload,
-        };
-        let request = Request::Effect(OwnedEffect::new(
-            EffectId {
-                epoch: operation.epoch(),
-                owner: operation.owner(),
-                sequence: EffectSeq::new(operation.sequence().get()),
-            },
-            Effect::Persist { command },
-        ));
+    /// Submits `request`, the command of `operation`, on `owner`'s request
+    /// lane.
+    fn send(&mut self, owner: usize, operation: OperationId, request: Request) -> OperationId {
         let sent = if owner == 0 {
             self.writer.sender.try_send(request)
         } else {
@@ -779,54 +933,16 @@ impl GroupRun {
         let mut operations = Vec::with_capacity(count);
         for _ in 0..count {
             let operation = self.operation(owner);
-            let client = format!("group-{owner}-{}", operation.sequence().get());
-            let open = Recipe::SessionLifecycle(SessionLifecycle {
-                operation,
-                action: SessionAction::OpenWillAt {
-                    owner: None,
-                    client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
-                    expected: None,
-                    clean_start: true,
-                    expiry: SessionExpiry::OnDisconnect,
-                    now: 0,
-                    will: None,
-                },
-            });
-            operations.push(self.send(owner, open, None));
+            let open = persist(session_open(operation), None);
+            operations.push(self.send(owner, operation, open));
         }
         operations
     }
 
-    /// Submits a publication to more receivers than the listed kinds hold,
-    /// from the coordinator. The store has none of its sessions and refuses it.
+    /// Submits `wide_admit` from the coordinator.
     fn submit_wide(&mut self) -> OperationId {
         let operation = self.operation(0);
-        let (publication, message) = wide_message(operation);
-        let (incarnation, epoch, owner) = (
-            operation.incarnation(),
-            operation.epoch(),
-            operation.owner(),
-        );
-        let session = SessionId::new(1);
-        let wide = WideAdmit {
-            operation,
-            request: RequestId::new(incarnation, epoch, owner, RequestSeq::new(1)),
-            publication,
-            source: Source {
-                session,
-                session_revision: Revision::new(1),
-                packet_id: InboundPacketId::new(1).unwrap(),
-                exchange: ExchangeId {
-                    session,
-                    generation: ExchangeGeneration::new(1),
-                },
-            },
-            route_revision: Revision::new(1),
-            qos: Qos::AtLeastOnce,
-            retain: false,
-            message,
-        };
-        self.send(0, Recipe::WideAdmit(wide), Some(one_byte()))
+        self.send(0, operation, wide_admit(operation))
     }
 
     /// One writer pass, then the answers the owners can see after it. A

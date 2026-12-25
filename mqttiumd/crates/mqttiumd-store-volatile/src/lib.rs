@@ -13,6 +13,8 @@
 mod filter_text;
 mod image;
 pub mod log;
+mod message;
+mod obligations;
 mod order;
 mod policy_purge;
 mod read;
@@ -42,7 +44,7 @@ use mqttiumd_contract::ids::{
     PayloadId, PayloadSeq, PublicationId, PublicationSeq, Revision, RunEpoch, SessionId,
     StoreIncarnation,
 };
-use mqttiumd_contract::message_expiry::{ExpireDelivery, ExpiryState, MessageExpiry, MessageTime};
+use mqttiumd_contract::message_expiry::{ExpireDelivery, ExpiryState, MessageTime};
 use mqttiumd_contract::ordered_map::OrderedMap;
 use mqttiumd_contract::outcome::{
     CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
@@ -67,10 +69,9 @@ use mqttiumd_store_api::{
     DurableStore, ExpiredDelivery, ExpiryCursor, Held, InboundRecord, InventoryRows, Limits,
     MAX_CLIENT_ID_BYTES, MESSAGE_EXPIRY_SWEEP_DELIVERIES, MESSAGE_EXPIRY_SWEEP_PUBLICATIONS,
     MessageExpirySweep, ObligationPhase, ObligationRecord, OpenReceipts, OutboundRecord,
-    PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, RetainedRecord, RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading,
-    SessionState, Settled, UnknownCause, WillPage, WorkPage, client_bytes, exceeds,
-    publication_bytes, will_content,
+    ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved, RetainedRecord,
+    RouteTarget, RunLimits, SessionClockAnchor, SessionClockReading, SessionState, Settled,
+    UnknownCause, WillPage, WorkPage, client_bytes, exceeds, publication_bytes, will_content,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -78,57 +79,13 @@ use mqttiumd_store_sqlite::StateRows;
 pub use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, OpenError, StoragePolicy};
 pub use snapshot::VolatileHandle;
 
-use order::{NumberSet, PublicationOrder};
+use message::{Names, VPayload, VPublication};
+use obligations::Obligations;
+use order::{Deliveries, PublicationOrder};
 use replay::{Page, Replay, Streams};
 use tables::{OriginOpTable, RouteTargets, SessionObligations, SessionTable, VRecipe, VSession};
 use wills::Wills;
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
-
-#[derive(Clone, Debug)]
-pub(crate) struct VPublication {
-    pub expiry: Option<Box<MessageExpiry>>,
-    pub properties: Option<std::sync::Arc<mqttiumd_contract::properties::PublishProperties>>,
-    pub retained_version: Option<PublicationId>,
-    pub operation: OperationId,
-    pub source: SessionId,
-    pub topic: SharedBytes,
-    pub qos: Qos,
-    pub retain: bool,
-    pub payload: PayloadId,
-}
-
-impl VPublication {
-    #[inline]
-    pub(crate) fn expiry(&self) -> Option<MessageExpiry> {
-        self.expiry.as_deref().copied()
-    }
-
-    pub(crate) fn record(&self) -> PublicationRecord {
-        PublicationRecord {
-            expiry: self.expiry(),
-            properties: self.properties.clone(),
-            retained_version: self.retained_version,
-            operation: self.operation,
-            source: self.source,
-            topic: self.topic.as_slice().to_vec(),
-            qos: self.qos,
-            retain: self.retain,
-            payload: self.payload,
-        }
-    }
-
-    /// What it holds beside its payload (`publication_bytes`).
-    #[inline]
-    pub(crate) fn own_bytes(&self) -> u64 {
-        publication_bytes(self.topic.as_slice(), self.properties.as_deref())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct VPayload {
-    pub bytes: SharedBytes,
-    pub references: u64,
-}
 
 /// Zero-copy receipt stored in `VolatileStore::operations` with compact
 /// precomputed `CachedBounds` so `collect_receipts` skips canonical decoding
@@ -147,10 +104,9 @@ pub(crate) struct VOperation {
 ///
 /// A strictly fresh QoS 1 admission (no inbound exchange, no retain, no
 /// expiry, no properties, no Will) with exactly one exact live target that
-/// it claims inline is stored here instead of in `publications`,
-/// `publications_by_payload`, `payloads`, `obligations`, `obligations_by_pub`
-/// and `outbound`; `obligations_by_target` and `outbound_by_target_pi` still
-/// index it. The row stands for exactly the general rows of `publication`,
+/// it claims inline is stored here instead of in `publications`, `payloads`
+/// and `obligations`; `obligations_by_target` and `outbound_by_target_pi`
+/// still index it. The row stands for exactly the general rows of `publication`,
 /// `payload_row`, `obligation` and `outbound` (delivery index 0, one payload
 /// reference): every reader merges it, and every command other than the
 /// admission and its finish first moves it to the general tables
@@ -170,45 +126,25 @@ pub(crate) struct InlineLive {
 }
 
 impl InlineLive {
-    pub(crate) fn publication(&self) -> VPublication {
+    /// The row of its publication, which is `id`.
+    pub(crate) fn publication(&self, id: PublicationId) -> VPublication {
         VPublication {
             expiry: None,
             properties: None,
-            retained_version: None,
-            operation: self.operation,
             source: self.source,
             topic: self.topic.clone(),
             qos: Qos::AtLeastOnce,
             retain: false,
-            payload: self.payload_id,
+            names: Names::of(id, self.operation, self.payload_id, None),
+            deliveries: std::iter::once(0).collect(),
         }
-    }
-
-    /// Its publication and payload rows, by value: what
-    /// `VolatileStore::materialize_inline` writes once the row is gone.
-    fn into_rows(self) -> (VPublication, VPayload) {
-        let payload = VPayload {
-            bytes: self.payload,
-            references: 1,
-        };
-        let publication = VPublication {
-            expiry: None,
-            properties: None,
-            retained_version: None,
-            operation: self.operation,
-            source: self.source,
-            topic: self.topic,
-            qos: Qos::AtLeastOnce,
-            retain: false,
-            payload: self.payload_id,
-        };
-        (publication, payload)
     }
 
     pub(crate) fn payload_row(&self) -> VPayload {
         VPayload {
             bytes: self.payload.clone(),
             references: 1,
+            publications: 1,
         }
     }
 
@@ -352,9 +288,8 @@ pub struct VolatileStore {
     pub(crate) wills: Wills,
     pub(crate) publications: ScopedSharedMap<PublicationId, VPublication>,
     pub(crate) payloads: ScopedSharedMap<PayloadId, VPayload>,
-    pub(crate) obligations: ScopedSharedMap<DeliveryId, ObligationRecord>,
+    pub(crate) obligations: Obligations,
     pub(crate) inbound: OrderedMap<(SessionId, InboundPacketId), InboundRecord>,
-    pub(crate) outbound: ScopedSharedMap<DeliveryId, OutboundRecord>,
     /// Live one-to-one QoS 1 inline claims, by publication (`InlineLive`).
     pub(crate) inline_live: ScopedSharedMap<PublicationId, InlineLive>,
     // Maintained secondary indices for O(1)/O(log N) operations:
@@ -364,13 +299,16 @@ pub struct VolatileStore {
     /// Each filter has the text of its row in `routes`.
     pub(crate) routes_by_session: BTreeMap<SessionId, BTreeSet<SharedBytes>>,
     pub(crate) obligations_by_target: SegmentedMap<SessionId, SessionObligations>,
-    /// The indexes of the live deliveries of each publication.
-    pub(crate) obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet>,
+    /// The live deliveries of publications that have no row. A state whose
+    /// rows agree has none.
+    pub(crate) deliveries_of_none: BTreeMap<PublicationId, Deliveries>,
     /// The publications of `publications`, and any other a delivery names.
     pub(crate) publication_order: PublicationOrder,
     pub(crate) inbound_by_pub: ScopedSeqMap<PublicationId, u32>,
     pub(crate) outbound_by_target_pi: SegmentedSet<(SessionId, OutboundPacketId)>,
-    pub(crate) publications_by_payload: ScopedSeqMap<PayloadId, u32>,
+    /// The number of the publications that name a payload which has no row:
+    /// an exchange may keep one longer than its deliveries.
+    pub(crate) names_of_none: ScopedSeqMap<PayloadId, u32>,
     pub(crate) hot_witness: Option<(ReceiptOrigin, OriginWitness)>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, OriginWitness>,
     pub(crate) open_receipts: OpenReceipts,
@@ -530,7 +468,7 @@ impl VolatileStore {
 
     #[inline]
     fn insert_publication(&mut self, id: PublicationId, publication: VPublication) {
-        self.note_identities(id, publication.payload);
+        self.note_identities(id, publication.payload(id));
         if publication.expiry.is_some() {
             self.expiring_publications += 1;
         }
@@ -578,24 +516,17 @@ impl VolatileStore {
     /// Writes the general rows an inline row stands for; the indexes it
     /// shares with them (`obligations_by_target`, `outbound_by_target_pi`)
     /// and the accounts already hold it.
-    fn materialize_inline(&mut self, publication: PublicationId, row: InlineLive) {
+    fn materialize_inline(&mut self, publication: PublicationId, row: &InlineLive) {
         let delivery = DeliveryId {
             publication,
             index: 0,
         };
-        let (obligation, outbound, payload_id) = (row.obligation(), row.outbound(), row.payload_id);
-        let (record, payload) = row.into_rows();
         self.publication_order.insert(publication);
-        self.publications.insert(publication, record);
-        *self
-            .publications_by_payload
-            .get_or_insert_default(payload_id) += 1;
-        self.obligations.insert(delivery, obligation);
-        self.obligations_by_pub
-            .get_or_insert_default(publication)
-            .insert(u64::from(delivery.index));
-        self.outbound.insert(delivery, outbound);
-        self.payloads.insert(payload_id, payload);
+        self.publications
+            .insert(publication, row.publication(publication));
+        self.obligations.insert(delivery, row.obligation());
+        self.obligations.set_claim(delivery, row.outbound());
+        self.payloads.insert(row.payload_id, row.payload_row());
     }
 
     /// Moves every inline row to the general tables. Representation only:
@@ -607,7 +538,7 @@ impl VolatileStore {
         let rows = core::mem::take(&mut self.inline_live);
         for (publication, row) in rows.into_entries() {
             self.paths.spilled += 1;
-            self.materialize_inline(publication, row);
+            self.materialize_inline(publication, &row);
         }
     }
 
@@ -659,7 +590,7 @@ impl VolatileStore {
     fn spill_inline_one(&mut self, publication: &PublicationId) {
         if let Some(row) = self.inline_live.remove(publication) {
             self.paths.spilled += 1;
-            self.materialize_inline(*publication, row);
+            self.materialize_inline(*publication, &row);
         }
     }
 
@@ -717,20 +648,19 @@ impl VolatileStore {
             wills: Wills::default(),
             publications: ScopedSharedMap::new(),
             payloads: ScopedSharedMap::new(),
-            obligations: ScopedSharedMap::new(),
+            obligations: Obligations::default(),
             inbound: OrderedMap::default(),
-            outbound: ScopedSharedMap::new(),
             inline_live: ScopedSharedMap::new(),
             active_sessions: 0,
             active_by_client: BTreeMap::new(),
             total_routes: 0,
             routes_by_session: BTreeMap::new(),
             obligations_by_target: SegmentedMap::with_limit(limits.max_sessions),
-            obligations_by_pub: ScopedSeqMap::with_limit(rows),
+            deliveries_of_none: BTreeMap::new(),
             publication_order: PublicationOrder::default(),
             inbound_by_pub: ScopedSeqMap::with_limit(rows),
             outbound_by_target_pi: SegmentedSet::with_limit(rows),
-            publications_by_payload: ScopedSeqMap::with_limit(rows),
+            names_of_none: ScopedSeqMap::with_limit(rows),
             hot_witness: None,
             witnesses: BTreeMap::new(),
             open_receipts: OpenReceipts::default(),
@@ -932,15 +862,14 @@ impl VolatileStore {
             fences.insert(id, ());
             Ok(())
         })?;
-        let mut publications = ScopedSharedMap::new();
+        let mut publications: ScopedSharedMap<PublicationId, VPublication> = ScopedSharedMap::new();
         let mut publication_order = PublicationOrder::default();
-        let mut publications_by_payload: ScopedSeqMap<PayloadId, u32> =
-            ScopedSeqMap::with_limit(rows);
+        let mut names_of_none: ScopedSeqMap<PayloadId, u32> = ScopedSeqMap::with_limit(rows);
         let mut expiring_publications = 0usize;
         state.publications(|id, row| {
             let topic = SharedBytes::copy_from(&row.topic, row.topic.len())
                 .expect("in-memory topic fits its own length");
-            *publications_by_payload.get_or_insert_default(row.payload) += 1;
+            *names_of_none.get_or_insert_default(row.payload) += 1;
             if row.expiry.is_some() {
                 expiring_publications += 1;
             }
@@ -950,13 +879,12 @@ impl VolatileStore {
                 VPublication {
                     expiry: row.expiry.map(Box::new),
                     properties: row.properties.clone(),
-                    retained_version: row.retained_version,
-                    operation: row.operation,
                     source: row.source,
                     topic,
                     qos: row.qos,
                     retain: row.retain,
-                    payload: row.payload,
+                    names: Names::of(id, row.operation, row.payload, row.retained_version),
+                    deliveries: Deliveries::default(),
                 },
             );
             Ok(())
@@ -968,31 +896,32 @@ impl VolatileStore {
                 VPayload {
                     bytes: row.bytes.clone(),
                     references: row.references,
+                    publications: names_of_none.remove(&id).unwrap_or(0),
                 },
             );
             Ok(())
         })?;
-        let mut obligations = ScopedSharedMap::new();
+        let mut obligations = Obligations::default();
         let mut obligations_by_target: SegmentedMap<SessionId, SessionObligations> =
             SegmentedMap::with_limit(meta.limits.max_sessions);
-        let mut obligations_by_pub: ScopedSeqMap<PublicationId, NumberSet> =
-            ScopedSeqMap::with_limit(rows);
+        let mut deliveries_of_none: BTreeMap<PublicationId, Deliveries> = BTreeMap::new();
         state.obligations(|delivery, row| {
             obligations_by_target
                 .get_or_insert_default(row.target)
                 .insert(row.place(delivery));
             publication_order.insert(delivery.publication);
-            obligations_by_pub
-                .get_or_insert_default(delivery.publication)
-                .insert(u64::from(delivery.index));
+            let deliveries = match publications.get_mut(&delivery.publication) {
+                Some(row) => &mut row.deliveries,
+                None => deliveries_of_none.entry(delivery.publication).or_default(),
+            };
+            deliveries.insert(delivery.index);
             obligations.insert(delivery, *row);
             Ok(())
         })?;
         let mut outbound_by_target_pi = SegmentedSet::with_limit(rows);
-        let mut outbound = ScopedSharedMap::new();
         state.outbound(|delivery, row| {
             outbound_by_target_pi.insert((row.target, row.packet_id));
-            outbound.insert(delivery, *row);
+            obligations.set_claim(delivery, *row);
             Ok(())
         })?;
         let mut inbound = OrderedMap::default();
@@ -1015,7 +944,7 @@ impl VolatileStore {
         let mut retained = RetainedTrie::default();
         state.retained(|topic, row| {
             let of = publications.get(&row.publication);
-            match of.map(|of: &VPublication| &of.topic) {
+            match of.map(|of| &of.topic) {
                 Some(shared) if shared.as_slice() == topic => {
                     retained.insert_shared(shared.clone(), row.clone());
                 }
@@ -1053,18 +982,17 @@ impl VolatileStore {
             payloads,
             obligations,
             inbound,
-            outbound,
             inline_live: ScopedSharedMap::new(),
             active_sessions,
             active_by_client,
             total_routes,
             routes_by_session,
             obligations_by_target,
-            obligations_by_pub,
+            deliveries_of_none,
             publication_order,
             inbound_by_pub,
             outbound_by_target_pi,
-            publications_by_payload,
+            names_of_none,
             hot_witness: None,
             witnesses,
             open_receipts,
@@ -1349,7 +1277,7 @@ impl VolatileStore {
         };
         if pub_used
             || incoming.payload.is_some_and(|p| {
-                self.payloads.contains_key(&p) || self.publications_by_payload.contains_key(&p)
+                self.payloads.contains_key(&p) || self.names_of_none.contains_key(&p)
             })
         {
             return Ok(true);
@@ -1470,21 +1398,14 @@ impl VolatileStore {
     ) {
         let has_inbound =
             !self.inbound_by_pub.is_empty() && self.inbound_by_pub.contains_key(&publication);
-        let has_obligation = !no_more_obligations
-            && !self.obligations_by_pub.is_empty()
-            && self.obligations_by_pub.contains_key(&publication);
+        let has_obligation = !no_more_obligations && self.has_deliveries(&publication);
         let has_retained = !self.retained.is_empty() && self.is_retained(publication);
         if !has_inbound
             && !has_obligation
             && !has_retained
             && let Some(removed) = self.remove_publication(&publication)
-            && let Some(count) = self.publications_by_payload.get_mut(&removed.payload)
         {
-            if *count <= 1 {
-                self.publications_by_payload.remove(&removed.payload);
-            } else {
-                *count -= 1;
-            }
+            self.unname_payload(removed.payload(publication));
         }
     }
 
@@ -1504,14 +1425,33 @@ impl VolatileStore {
     /// returning `true` when none remains.
     #[inline]
     fn end_delivery_of_pub(&mut self, delivery: DeliveryId) -> bool {
-        if let Some(indexes) = self.obligations_by_pub.get_mut(&delivery.publication) {
-            indexes.remove(u64::from(delivery.index));
-            if !indexes.is_empty() {
-                return false;
-            }
-            self.obligations_by_pub.remove(&delivery.publication);
+        let id = delivery.publication;
+        if let Some(row) = self.publications.get_mut(&id) {
+            row.deliveries.remove(delivery.index);
+            return row.deliveries.is_empty();
         }
-        true
+        let Some(deliveries) = self.deliveries_of_none.get_mut(&id) else {
+            return true;
+        };
+        deliveries.remove(delivery.index);
+        let none = deliveries.is_empty();
+        if none {
+            self.deliveries_of_none.remove(&id);
+        }
+        none
+    }
+
+    /// The live deliveries of `publication`, whether it has a row or not.
+    pub(crate) fn live_deliveries(&self, publication: &PublicationId) -> Option<&Deliveries> {
+        match self.publications.get(publication) {
+            Some(row) => Some(&row.deliveries),
+            None => self.deliveries_of_none.get(publication),
+        }
+    }
+
+    fn has_deliveries(&self, publication: &PublicationId) -> bool {
+        let live = self.live_deliveries(publication);
+        live.is_some_and(|deliveries| !deliveries.is_empty())
     }
 
     fn dec_inbound_pub(&mut self, publication: PublicationId) {
@@ -1529,7 +1469,8 @@ impl VolatileStore {
                 .publications
                 .get(&old.publication)
                 .expect("validated retained publication");
-            let (payload_id, own_bytes) = (publication.payload, publication.own_bytes());
+            let payload_id = publication.payload(old.publication);
+            let own_bytes = publication.own_bytes();
             let (payload_len, free_payload) = {
                 let payload = self
                     .payloads
@@ -1542,10 +1483,10 @@ impl VolatileStore {
                 .released(old.accounts(payload_len + own_bytes))
                 .expect("counted retained message");
             self.release_reference(payload_len, free_payload);
-            if free_payload {
-                self.payloads.remove(&payload_id);
-            }
             self.discard_completed_publication(old.publication);
+            if free_payload {
+                self.remove_payload(payload_id);
+            }
         }
     }
 
@@ -1562,7 +1503,7 @@ impl VolatileStore {
     }
 
     fn end_obligation_in_place(&mut self, delivery: DeliveryId) {
-        let record = self
+        let (record, claim) = self
             .obligations
             .remove(&delivery)
             .expect("preflighted obligation");
@@ -1570,7 +1511,7 @@ impl VolatileStore {
             set.remove(&record.place(delivery));
         }
         let no_more_obligations = self.end_delivery_of_pub(delivery);
-        if let Some(claim) = self.outbound.remove(&delivery) {
+        if let Some(claim) = claim {
             self.outbound_by_target_pi
                 .remove(&(claim.target, claim.packet_id));
             self.accounts.exchange_slots =
@@ -1580,7 +1521,7 @@ impl VolatileStore {
             .publications
             .get(&delivery.publication)
             .expect("preflighted publication")
-            .payload;
+            .payload(delivery.publication);
         let (length, free_payload) = {
             let payload = self
                 .payloads
@@ -1590,29 +1531,27 @@ impl VolatileStore {
             (payload.bytes.len() as u64, payload.references == 0)
         };
         self.release_reference(length, free_payload);
-        if free_payload {
-            self.payloads.remove(&payload_id);
-        }
         if no_more_obligations {
             self.discard_completed_publication_known(delivery.publication, true);
+        }
+        if free_payload {
+            self.remove_payload(payload_id);
         }
     }
 
     fn preflight_end_obligation(&self, delivery: DeliveryId) -> Result<(), AdminRefused> {
         let broken = AdminRefused::Inconsistent;
-        if !self.obligations.contains_key(&delivery) {
-            return Err(broken);
-        }
+        let (_, claim) = self.obligations.with_claim(&delivery).ok_or(broken)?;
         let payload_id = self
             .publications
             .get(&delivery.publication)
             .ok_or(broken)?
-            .payload;
+            .payload(delivery.publication);
         let payload = self.payloads.get(&payload_id).ok_or(broken)?;
         let next_refs = payload.references.checked_sub(1).ok_or(broken)?;
         let length = u64::try_from(payload.bytes.len()).map_err(|_| broken)?;
         let holds = Accounts {
-            exchange_slots: ExchangeSlots::new(u64::from(self.outbound.contains_key(&delivery))),
+            exchange_slots: ExchangeSlots::new(u64::from(claim.is_some())),
             ..delivery_holds(length, next_refs == 0)
         };
         self.accounts.released(holds).map(drop).ok_or(broken)
@@ -1672,10 +1611,8 @@ impl VolatileStore {
             left.entry(marker.publication).or_default().0 += 1;
         }
         for delivery in &delivery_keys {
-            if !self.obligations.contains_key(delivery) {
-                return Err(broken);
-            }
-            if self.outbound.contains_key(delivery) {
+            let (_, claim) = self.obligations.with_claim(delivery).ok_or(broken)?;
+            if claim.is_some() {
                 ex_sub = ex_sub.checked_add(1).ok_or(broken)?;
             }
             ref_sub = ref_sub.checked_add(1).ok_or(broken)?;
@@ -1684,7 +1621,7 @@ impl VolatileStore {
                 .publications
                 .get(&delivery.publication)
                 .ok_or(broken)?
-                .payload;
+                .payload(delivery.publication);
             *payload_drops.entry(pid).or_insert(0) += 1;
         }
         let (mut payloads_sub, mut bytes_sub) = (0u64, 0u64);
@@ -1704,7 +1641,7 @@ impl VolatileStore {
         let mut own_sub = self.streams.own_bytes(session);
         for (id, (markers, deliveries)) in left {
             let exchanges = self.inbound_by_pub.get(&id).copied().unwrap_or(0);
-            let obligations = self.obligations_by_pub.get(&id).map_or(0, NumberSet::len);
+            let obligations = self.live_deliveries(&id).map_or(0, Deliveries::len);
             if markers == exchanges && deliveries == obligations && !self.is_retained(id) {
                 own_sub += self.publications.get(&id).ok_or(broken)?.own_bytes();
             }
@@ -1896,7 +1833,7 @@ impl VolatileStore {
         // The guards below read the general tables for identities that are
         // not strictly fresh or deliveries of another publication: this
         // admission's publication and payload, and each target's delivery
-        // (obligations, outbound). Only the inline rows holding one of those
+        // and its claim (obligations). Only the inline rows holding one of those
         // move to the general tables; another owner's admission or a
         // non-fresh retry leaves the other rows inline.
         if !self.inline_live.is_empty()
@@ -1917,7 +1854,7 @@ impl VolatileStore {
         if !strictly_fresh
             && (self.publications.contains_key(&admit.publication)
                 || self.payloads.contains_key(&admit.payload.id)
-                || self.publications_by_payload.contains_key(&admit.payload.id))
+                || self.names_of_none.contains_key(&admit.payload.id))
         {
             return Err(failed);
         }
@@ -1957,14 +1894,15 @@ impl VolatileStore {
             let existing = self.retained.get(admit.topic.as_slice());
             if let Some(old) = existing {
                 let old_pub = self.publications.get(&old.publication).ok_or(failed)?;
-                let old_payload = self.payloads.get(&old_pub.payload).ok_or(failed)?;
+                let old_payload = old_pub.payload(old.publication);
+                let old_payload = self.payloads.get(&old_payload).ok_or(failed)?;
                 if old_payload.references == 0 {
                     return Err(failed);
                 }
                 let (length, own_bytes) = (old_payload.bytes.len() as u64, old_pub.own_bytes());
                 let mut old_message = delivery_holds(length, old_payload.references == 1);
                 // Its deliveries, or its exchange, may keep the publication.
-                if !self.obligations_by_pub.contains_key(&old.publication)
+                if old_pub.deliveries.is_empty()
                     && !self.inbound_by_pub.contains_key(&old.publication)
                 {
                     old_message.publication_bytes = own_bytes;
@@ -2028,7 +1966,7 @@ impl VolatileStore {
                 let target = listed.get(usize::from(claim.target_index)).ok_or(failed)?;
                 if target.effective_qos == Qos::AtMostOnce
                     || (!(strictly_fresh && target.delivery.publication == admit.publication)
-                        && self.outbound.contains_key(&target.delivery))
+                        && self.obligations.is_claimed(&target.delivery))
                     || self
                         .outbound_by_target_pi
                         .contains(&(target.session, claim.packet_id))
@@ -2171,18 +2109,19 @@ impl VolatileStore {
                 VPublication {
                     expiry: admit.expiry.map(Box::new),
                     properties: admit.properties.cloned(),
-                    retained_version: None,
-                    operation,
                     source: admit.source_session,
                     topic: admit.topic.clone(),
                     qos: admit.qos,
                     retain: admit.retain,
-                    payload: admit.payload.id,
+                    names: Names::of(admit.publication, operation, admit.payload.id, None),
+                    deliveries: if expired {
+                        Deliveries::default()
+                    } else {
+                        let live = targets.iter(admit.publication);
+                        live.map(|(target, _)| target.delivery.index).collect()
+                    },
                 },
             );
-            *self
-                .publications_by_payload
-                .get_or_insert_default(admit.payload.id) += 1;
         } else {
             self.note_identities(admit.publication, admit.payload.id);
         }
@@ -2193,8 +2132,11 @@ impl VolatileStore {
                 VPayload {
                     bytes: owned_bytes,
                     references: reference_count,
+                    publications: 1,
                 },
             );
+        } else if kept {
+            self.name_payload(admit.payload.id);
         }
         if !expired {
             let order_rev = self.commit_revision();
@@ -2212,17 +2154,11 @@ impl VolatileStore {
                 self.obligations_by_target
                     .get_or_insert_default(target.session)
                     .insert(obligation.place(target.delivery));
-                if target.delivery.publication != admit.publication {
-                    self.publication_order.insert(target.delivery.publication);
-                }
-                self.obligations_by_pub
-                    .get_or_insert_default(target.delivery.publication)
-                    .insert(u64::from(target.delivery.index));
             }
         }
         for claim in inline_claims {
             let target = &listed[usize::from(claim.target_index)];
-            self.outbound.insert(
+            self.obligations.set_claim(
                 target.delivery,
                 OutboundRecord {
                     target: target.session,
@@ -2522,12 +2458,13 @@ impl VolatileStore {
     fn check_claim(&self, command: &ClaimDelivery) -> Result<(), RejectReason> {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(command.target, command.target_revision)?;
-        let record = self.obligations.get(&command.delivery).ok_or(failed)?;
+        let held = self.obligations.with_claim(&command.delivery);
+        let (record, claim) = held.ok_or(failed)?;
         if record.target != command.target
             || record.target_revision != command.target_revision
             || record.qos == Qos::AtMostOnce
             || record.phase != ObligationPhase::Pending
-            || self.outbound.contains_key(&command.delivery)
+            || claim.is_some()
             || self
                 .outbound_by_target_pi
                 .contains(&(command.target, command.packet_id))
@@ -2541,11 +2478,12 @@ impl VolatileStore {
     fn check_consume(&self, command: &ConsumeDelivery) -> Result<(), RejectReason> {
         let failed = RejectReason::PreconditionFailed;
         self.active_session(command.target, command.target_revision)?;
-        let record = self.obligations.get(&command.delivery).ok_or(failed)?;
+        let held = self.obligations.with_claim(&command.delivery);
+        let (record, claim) = held.ok_or(failed)?;
         if record.target != command.target
             || record.target_revision != command.target_revision
             || record.qos != Qos::AtMostOnce
-            || self.outbound.contains_key(&command.delivery)
+            || claim.is_some()
         {
             return Err(failed);
         }
@@ -2567,7 +2505,7 @@ impl VolatileStore {
         let _next_rev = self.next_revision()?;
 
         self.accounts = next_accounts;
-        self.outbound.insert(
+        self.obligations.set_claim(
             command.delivery,
             OutboundRecord {
                 target: command.target,
@@ -2634,6 +2572,18 @@ impl VolatileStore {
         })
     }
 
+    /// The delivery of `command`, if the claim that sent it is the one named.
+    fn claimed_by(&self, command: &FinishDelivery) -> Option<&ObligationRecord> {
+        let (record, claim) = self.obligations.with_claim(&command.delivery)?;
+        let named = OutboundRecord {
+            target: command.target,
+            target_revision: command.target_revision,
+            packet_id: command.packet_id,
+            claim: command.claim,
+        };
+        (claim == Some(named)).then_some(record)
+    }
+
     fn exec_finish(&mut self, command: &FinishDelivery) -> Step<CommitFacts> {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         self.active_session(command.target, command.target_revision)
@@ -2644,20 +2594,12 @@ impl VolatileStore {
         {
             return Ok(facts);
         }
-        let slot = self.outbound.get(&command.delivery).ok_or(failed)?;
-        if slot.target != command.target
-            || slot.target_revision != command.target_revision
-            || slot.packet_id != command.packet_id
-            || slot.claim != command.claim
-        {
-            return Err(failed);
-        }
-        let obligation = *self.obligations.get(&command.delivery).ok_or(failed)?;
+        let obligation = *self.claimed_by(command).ok_or(failed)?;
         let payload_id = self
             .publications
             .get(&command.delivery.publication)
             .ok_or(failed)?
-            .payload;
+            .payload(command.delivery.publication);
         let payload = self.payloads.get(&payload_id).ok_or(failed)?;
         let next_payload_refs = payload.references.checked_sub(1).ok_or(failed)?;
         let free_payload = next_payload_refs == 0;
@@ -2680,12 +2622,9 @@ impl VolatileStore {
             set.remove(&obligation.place(command.delivery));
         }
         let no_more_obligations = self.end_delivery_of_pub(command.delivery);
-        self.outbound.remove(&command.delivery);
         self.outbound_by_target_pi
             .remove(&(command.target, command.packet_id));
-        if free_payload {
-            self.payloads.remove(&payload_id);
-        } else {
+        if !free_payload {
             self.payloads
                 .get_mut(&payload_id)
                 .expect("preflighted payload")
@@ -2694,6 +2633,9 @@ impl VolatileStore {
         self.accounts = next_accounts;
         if no_more_obligations {
             self.discard_completed_publication_known(command.delivery.publication, true);
+        }
+        if free_payload {
+            self.remove_payload(payload_id);
         }
         Ok(CommitFacts::DeliveryFinished {
             delivery: command.delivery,
@@ -2707,15 +2649,7 @@ impl VolatileStore {
         let failed = CommitErr::Refused(RejectReason::PreconditionFailed);
         self.active_session(command.target, command.target_revision)
             .map_err(CommitErr::Refused)?;
-        let slot = self.outbound.get(&command.delivery).ok_or(failed)?;
-        if slot.target != command.target
-            || slot.target_revision != command.target_revision
-            || slot.packet_id != command.packet_id
-            || slot.claim != command.claim
-        {
-            return Err(failed);
-        }
-        let record = self.obligations.get(&command.delivery).ok_or(failed)?;
+        let record = self.claimed_by(command).ok_or(failed)?;
         if record.qos != Qos::ExactlyOnce || record.phase != ObligationPhase::Pending {
             return Err(failed);
         }

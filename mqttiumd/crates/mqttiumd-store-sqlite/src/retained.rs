@@ -330,7 +330,8 @@ pub(super) fn receipt_bounds(
     Ok(Some(bounds))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Whether an operation of the same origin had one of the publications `first` to
+/// `last`, which a replay reserves.
 pub(super) fn identity_was_used(
     conn: &Connection,
     meta: &Meta,
@@ -339,14 +340,11 @@ pub(super) fn identity_was_used(
     operation: OperationId,
     first: PublicationId,
     last: PublicationId,
-    payload: Option<PayloadId>,
 ) -> Result<bool, Fault> {
     let origin = ReceiptOrigin::of(operation);
     if let Some(closure) = receipts::frontier_cached(conn, meta, caches, origin)?
-        && ((!receipts::MUTANT_ALLOW_OLD_PUBLICATION
-            && first.sequence() <= closure.publication_through)
-            || (!receipts::MUTANT_ALLOW_OLD_PAYLOAD
-                && payload.is_some_and(|p| p.sequence() <= closure.payload_through)))
+        && !receipts::MUTANT_ALLOW_OLD_PUBLICATION
+        && first.sequence() <= closure.publication_through
     {
         return Ok(true);
     }
@@ -364,41 +362,29 @@ pub(super) fn identity_was_used(
     if live {
         return Ok(true);
     }
-    if let Some(payload) = payload
-        && (exists(
-            conn,
-            "SELECT 1 FROM payloads WHERE id=?1",
-            &payload.to_be_bytes(),
-        )? || exists(
-            conn,
-            "SELECT 1 FROM publications WHERE payload=?1",
-            &payload.to_be_bytes(),
-        )?)
-    {
-        return Ok(true);
-    }
     let witness_hit = if let Some(existing) = caches.witnesses.get(&origin) {
-        existing.matches(origin, first, last, payload)
+        existing.matches(origin, first, last, None)
     } else {
         let loaded = OriginWitness::load(conn, origin)?;
         caches
             .insert_witness(origin, loaded)
-            .matches(origin, first, last, payload)
+            .matches(origin, first, last, None)
     };
     if witness_hit {
         return Ok(true);
     }
     for &(staged_origin, stored) in &delta.witnesses {
-        if staged_origin == origin
-            && (first <= stored.last && stored.first <= last
-                || payload.is_some() && payload == stored.payload)
-        {
+        if staged_origin == origin && first <= stored.last && stored.first <= last {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// Whether an operation of the same origin had this publication or this payload,
+/// which have the origin of `operation`. No key is the identity of a payload: a
+/// receipt says that it was used, and the frontier of its origin says so once the
+/// receipt is collected.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn single_identity_was_used(
     conn: &Connection,
@@ -409,7 +395,6 @@ pub(super) fn single_identity_was_used(
     publication: PublicationId,
     payload: PayloadId,
     check_live_publication_pk: bool,
-    check_live_payload_pk: bool,
 ) -> Result<bool, Fault> {
     let origin = ReceiptOrigin::of(operation);
     if let Some(closure) = receipts::frontier_cached(conn, meta, caches, origin)?
@@ -428,24 +413,6 @@ pub(super) fn single_identity_was_used(
             &publication.to_be_bytes(),
         )?
     {
-        return Ok(true);
-    }
-    if (check_live_payload_pk || cold_witness)
-        && exists(
-            conn,
-            "SELECT 1 FROM payloads WHERE id = ?1",
-            &payload.to_be_bytes(),
-        )?
-    {
-        return Ok(true);
-    }
-    // `publications_by_payload` is non-unique and a zero-ref publication
-    // has no `payloads` row; this read enforces payload identity.
-    if exists(
-        conn,
-        "SELECT 1 FROM publications WHERE payload = ?1",
-        &payload.to_be_bytes(),
-    )? {
         return Ok(true);
     }
     let witness_hit = if let Some(existing) = caches.witnesses.get(&origin) {
@@ -486,6 +453,8 @@ pub(crate) struct RetainedEntry {
     pub(crate) source: SessionId,
     pub(crate) qos: Qos,
     pub(crate) payload: PayloadId,
+    /// The number of its content (`contents`).
+    pub(crate) content: i64,
     pub(crate) length: u64,
     /// What the publication holds beside its payload (`publication_bytes`).
     pub(crate) own_bytes: u64,
@@ -583,11 +552,12 @@ pub(super) fn each<E: From<Fault>>(
         .prepare_cached(
             "SELECT \
              r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
-             y.length,y.refs,length(y.bytes),p.expiry_from,p.expiry_interval,\
+             y.number,y.refs,length(y.bytes),p.expiry_from,p.expiry_interval,\
              p.source,p.payload,r.producer_owner,coalesce(length(p.properties),0),r.stored_rev \
              FROM retained r LEFT JOIN publications p \
              ON p.id=r.publication \
-             LEFT JOIN payloads y ON y.id=p.payload ORDER BY r.topic",
+             LEFT JOIN payloads y ON y.number=p.content AND y.id=p.payload \
+             ORDER BY r.topic",
         )
         .map_err(Fault::from)?;
     let mut rows = statement.query([]).map_err(Fault::from)?;
@@ -605,11 +575,12 @@ pub(super) fn each<E: From<Fault>>(
             }
             let qos = code_qos(row.get(4)?)?;
             let expiry = message_expiry::decode(row, 10)?;
-            let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
+            let content: Option<i64> = row.get(7)?;
+            let content = content.ok_or(Fault::Corrupt)?;
+            let length = u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)?;
             if length == 0
                 || length > STORED_PAYLOAD_BYTES as u64
                 || blob_u64(reader::borrow_blob(row, 8, 8)?)? == 0
-                || u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)? != length
             {
                 return Err(Fault::Corrupt);
             }
@@ -633,6 +604,7 @@ pub(super) fn each<E: From<Fault>>(
                     source,
                     qos,
                     payload,
+                    content,
                     length,
                     own_bytes,
                     expiry,
@@ -694,61 +666,49 @@ pub(super) fn release(
     meta.released.settle(conn)?;
     let row = conn
         .prepare_cached(
-            "SELECT p.payload,y.refs,y.length,length(p.topic)+coalesce(length(p.properties),0) \
-             FROM publications p JOIN payloads y ON y.id=p.payload \
+            "SELECT y.number,y.refs,length(y.bytes),length(p.topic)+coalesce(length(p.properties),0) \
+             FROM publications p JOIN payloads y ON y.number=p.content AND y.id=p.payload \
              WHERE p.id=?1",
         )?
         .query_row([publication.to_be_bytes().as_slice()], |row| {
             Ok((
-                reader::copy_blob(row, 0, 32)?,
+                row.get::<_, i64>(0)?,
                 reader::copy_blob(row, 1, 8)?,
-                reader::copy_blob(row, 2, 8)?,
+                row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
             ))
         })?;
     let refs = blob_u64(&row.1)?.checked_sub(1).ok_or(Abort::Fault)?;
-    let length = blob_u64(&row.2)?;
+    let length = u64::try_from(row.2).map_err(|_| Abort::Fault)?;
     let own_bytes = u64::try_from(row.3).map_err(|_| Abort::Fault)?;
     release_retained(meta, Accounts::retained(length + own_bytes, client))?;
     release_references(meta, length, References::new(1), refs == 0).ok_or(Abort::Fault)?;
     if refs == 0 {
-        conn.prepare_cached("DELETE FROM payloads WHERE id=?1")?
-            .execute([row.0.as_slice()])?;
+        contents::remove(conn, row.0)?;
     } else {
-        conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
-            .execute(params![row.0, u64_blob(refs).as_slice()])?;
+        contents::count(conn, row.0, refs)?;
     }
     discard_completed_publication(conn, meta, &publication.to_be_bytes())?;
     Ok(())
 }
 
-fn release_cached(
-    conn: &Connection,
-    meta: &mut Meta,
-    publication: PublicationId,
-    payload: PayloadId,
-    length: u64,
-) -> Guard<()> {
+fn release_cached(conn: &Connection, meta: &mut Meta, old: &RetainedEntry) -> Guard<()> {
     meta.released.settle(conn)?;
-    let payload_bytes = payload.to_be_bytes();
+    let (payload, length) = (old.payload.to_be_bytes(), old.length);
     let deleted = conn
-        .prepare_cached("DELETE FROM payloads WHERE id=?1 AND refs=?2")?
-        .execute(params![payload_bytes.as_slice(), u64_blob(1).as_slice()])?;
+        .prepare_cached("DELETE FROM payloads WHERE number=?1 AND id=?2 AND refs=?3")?
+        .execute(params![old.content, payload, u64_blob(1)])?;
     release_references(meta, length, References::new(1), deleted == 1).ok_or(Abort::Fault)?;
     if deleted != 1 {
-        let (refs_blob, len_blob) = conn
-            .prepare_cached("SELECT refs, length FROM payloads WHERE id=?1")?
-            .query_row([payload_bytes.as_slice()], |row| {
-                Ok((reader::copy_blob(row, 0, 8)?, reader::copy_blob(row, 1, 8)?))
-            })?;
-        let refs = blob_u64(&refs_blob)?.checked_sub(1).ok_or(Abort::Fault)?;
-        if blob_u64(&len_blob)? != length || refs == 0 {
+        let held = contents::held(conn, Some(old.content), &payload)?;
+        let (refs, stored) = held.ok_or(Abort::Fault)?;
+        let refs = refs.checked_sub(1).ok_or(Abort::Fault)?;
+        if stored != length || refs == 0 {
             return Err(Abort::Fault);
         }
-        conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
-            .execute(params![payload_bytes.as_slice(), u64_blob(refs).as_slice()])?;
+        contents::count(conn, old.content, refs)?;
     }
-    discard_completed_publication(conn, meta, &publication.to_be_bytes())?;
+    discard_completed_publication(conn, meta, &old.publication.to_be_bytes())?;
     Ok(())
 }
 
@@ -779,7 +739,7 @@ pub(super) fn prepare_mutation(
         member_delta
             .retained_changes
             .insert(topic.to_vec(), RetainedDelta::Remove);
-        release_cached(conn, meta, old.publication, old.payload, old.length)?;
+        release_cached(conn, meta, &old)?;
     }
     // What it replaces has left.
     new.map_or(Ok(()), |new| charge(meta, new))
@@ -795,6 +755,7 @@ pub(super) fn install(
     source: SessionId,
     qos: Qos,
     payload: PayloadId,
+    content: i64,
     length: u64,
     own_bytes: u64,
     expiry: Option<MessageExpiry>,
@@ -839,6 +800,7 @@ pub(super) fn install(
             source,
             qos,
             payload,
+            content,
             length,
             own_bytes,
             expiry,

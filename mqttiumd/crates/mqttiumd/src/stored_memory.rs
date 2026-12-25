@@ -665,13 +665,13 @@ mod tests {
             wills: 100_000,
             ..Capacities::DEFAULT
         };
-        // 875,000 messages and 125,000 Wills of 1,024 bytes, and a ninth.
-        assert_eq!(of(1_152_000_000).short_of(&many), None);
-        assert!(of(1_151_000_000).short_of(&many).is_some());
+        // 875,000 messages and 125,000 Wills of 1,280 bytes, and a ninth.
+        assert_eq!(of(1_440_000_000).short_of(&many), None);
+        assert!(of(1_439_000_000).short_of(&many).is_some());
         assert_eq!(
             of(256 << 20).short_of(&many).as_deref(),
             Some(
-                "the 268435456 bytes of mqttiumd_stored_messages_limit 268435456 hold at most 203889 messages of one receiver and 29127 Wills"
+                "the 268435456 bytes of mqttiumd_stored_messages_limit 268435456 hold at most 163111 messages of one receiver and 23301 Wills"
             )
         );
         assert_eq!(of(256 << 20).short_of(&Capacities::DEFAULT), None);

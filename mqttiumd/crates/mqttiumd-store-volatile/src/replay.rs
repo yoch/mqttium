@@ -21,8 +21,9 @@ use mqttiumd_store_api::{
     RetainedRecord,
 };
 
+use crate::message::{Names, VPublication};
 use crate::tables::VSession;
-use crate::{CommitErr, Ruling, Step, VPublication, VolatileStore, read, text_of};
+use crate::{CommitErr, Ruling, Step, VolatileStore, read, text_of};
 
 const FAILED: CommitErr = CommitErr::Refused(RejectReason::PreconditionFailed);
 
@@ -438,16 +439,21 @@ impl VolatileStore {
                 return Err(FAILED);
             }
             let source = self.publications.get(version).ok_or(FAILED)?;
-            if !self.payloads.contains_key(&source.payload) {
+            let payload = source.payload(*version);
+            if !self.payloads.contains_key(&payload) {
                 return Err(FAILED);
             }
             copies.costs.publication_bytes += source.own_bytes();
             copies.above_qos0 += u32::from(*qos != Qos::AtMostOnce);
             let copy = VPublication {
-                operation,
-                retained_version: Some(*version),
+                expiry: source.expiry.clone(),
+                properties: source.properties.clone(),
+                source: source.source,
+                topic: source.topic.clone(),
+                qos: source.qos,
                 retain: true,
-                ..source.clone()
+                names: Names::of(id, operation, payload, Some(*version)),
+                deliveries: std::iter::once(delivery.index).collect(),
             };
             copies.rows.push((id, copy, *qos));
         }
@@ -464,11 +470,10 @@ impl VolatileStore {
         order_rev: Revision,
     ) {
         for (id, copy, qos) in copies.rows {
-            let payload = self.payloads.get_mut(&copy.payload);
-            payload.expect("preflighted payload").references += 1;
-            *self
-                .publications_by_payload
-                .get_or_insert_default(copy.payload) += 1;
+            let payload = self.payloads.get_mut(&copy.payload(id));
+            let payload = payload.expect("preflighted payload");
+            payload.references += 1;
+            payload.publications += 1;
             self.insert_publication(id, copy);
             let delivery = DeliveryId {
                 publication: id,
@@ -487,9 +492,6 @@ impl VolatileStore {
             self.obligations_by_target
                 .get_or_insert_default(session)
                 .insert(obligation.place(delivery));
-            self.obligations_by_pub
-                .get_or_insert_default(id)
-                .insert(u64::from(delivery.index));
         }
     }
 

@@ -153,6 +153,11 @@ fn a_file_over_a_calculated_budget_opens() {
 }
 
 #[test]
+fn a_file_that_counted_less_opens_under_the_same_limit() {
+    under_other_limits(limits_conformance::the_same_budget_counted_otherwise_refuses_no_start);
+}
+
+#[test]
 fn a_file_whose_budget_was_counted_otherwise_opens_when_it_fits() {
     under_other_limits(limits_conformance::a_budget_counted_otherwise_is_read);
 }

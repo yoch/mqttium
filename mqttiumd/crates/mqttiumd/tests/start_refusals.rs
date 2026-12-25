@@ -232,8 +232,8 @@ impl Drop for Broker {
 /// limit that has room for it.
 #[test]
 fn a_store_over_the_limit_of_the_run_is_refused_and_opens_again() {
-    // Each has its payload, its topic, the ClientID of its publisher and 1,024.
-    const HELD: usize = 2 * (900_000 + 1 + 1 + 1_024);
+    // Each has its payload, its topic, the ClientID of its publisher and 1,280.
+    const HELD: usize = 2 * (900_000 + 1 + 1 + 1_280);
     for mode in ["durable", "log", "volatile"] {
         let dir = temp_dir(&format!("limit-{mode}"));
         let db = dir.join("store.sqlite");
@@ -439,7 +439,7 @@ fn a_store_of_another_format_is_refused_by_its_name() {
             serde_json::json!({
                 "code": "store_format_unsupported",
                 "format": "schema 18",
-                "reads": "schema 20 or 21",
+                "reads": "schema 22 or 23",
             }),
             "{mode}"
         );
@@ -561,4 +561,137 @@ fn a_session_with_two_deliveries_under_one_identifier_refuses_the_start() {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+}
+
+/// The broker finds a damaged page when it starts, or while it serves. What it
+/// prints is all that its operator has: the file, what was found, what to do
+/// and what it costs. Nothing of a message nor of a client is in it.
+#[test]
+fn a_damaged_store_says_which_file_and_what_to_do() {
+    for (serving, damaged) in [(false, "sessions"), (true, "payloads")] {
+        let dir = temp_dir(damaged);
+        let db = dir.join("store.sqlite");
+        let args = limited(&db, "durable", "16M");
+        let mut broker = Broker::start(&args);
+        // A session that is away, and messages kept for it: more than SQLite
+        // keeps in memory (2 MB), so its first one is read from the file.
+        let address = broker.client.peer_addr().unwrap();
+        let connect = b"\x10\x14\0\x04MQTT\x04\0\0\0\0\x08kitchen1";
+        let mut away = TcpStream::connect(address).unwrap();
+        (away.set_read_timeout(Some(Duration::from_secs(20)))).unwrap();
+        away.write_all(connect).unwrap();
+        away.read_exact(&mut [0; 4]).unwrap();
+        away.write_all(&[0x82, 6, 0, 1, 0, 1, b't', 1]).unwrap();
+        away.read_exact(&mut [0; 5]).unwrap();
+        away.write_all(&[0xe0, 0]).unwrap();
+        assert_eq!(away.read(&mut [0; 1]).unwrap(), 0);
+        // 64,005 bytes follow the length.
+        let mut publish = b"\x32\x85\xf4\x03\0\x01t\0\x01".to_vec();
+        publish.extend(b"doorbell".repeat(8_000));
+        for _ in 0..60 {
+            broker.client.write_all(&publish).unwrap();
+            broker.client.read_exact(&mut [0; 4]).unwrap();
+        }
+        broker.stop();
+
+        let pages: Vec<(u64, u64)> = {
+            let stored = rusqlite::Connection::open(&db).unwrap();
+            let places = "SELECT pgoffset, pageno FROM dbstat WHERE name = ?1";
+            let mut places = stored.prepare(places).unwrap();
+            let places = places.query_map([damaged], |row| {
+                Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64))
+            });
+            places.unwrap().map(Result::unwrap).collect()
+        };
+        let damage = || {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::OpenOptions::new().write(true).open(&db).unwrap();
+            for (place, _) in &pages {
+                // No page of a tree has this type.
+                file.write_all_at(&[0xff], *place).unwrap();
+            }
+        };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args(&args).stderr(Stdio::piped());
+        let said = if serving {
+            let mut broker = Broker::run(&mut command);
+            damage();
+            let mut back = TcpStream::connect(broker.client.peer_addr().unwrap()).unwrap();
+            back.write_all(connect).unwrap();
+            let late = std::time::Instant::now() + Duration::from_secs(20);
+            let ended = loop {
+                if let Some(ended) = broker.child.try_wait().unwrap() {
+                    break ended;
+                }
+                assert!(std::time::Instant::now() < late, "it still serves");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let mut said = String::new();
+            let mut stderr = broker.child.stderr.take().unwrap();
+            stderr.read_to_string(&mut said).unwrap();
+            assert_eq!(ended.code(), Some(2), "{said}");
+            said
+        } else {
+            damage();
+            let Output { status, stderr, .. } = command.output().unwrap();
+            assert_eq!(status.code(), Some(2));
+            String::from_utf8(stderr).unwrap()
+        };
+        let what_to_do = &said[said.find("is damaged").unwrap_or_else(|| panic!("{said}"))..];
+        for word in [
+            "Stop",
+            "Move",
+            "keep",
+            "backup",
+            "empty",
+            "lost",
+            "subscribe",
+        ] {
+            assert!(what_to_do.contains(word), "{word}: {said}");
+        }
+        assert!(said.contains(db.to_str().unwrap()), "{said}");
+        let refused = details(&db, "startup_or_runtime_refused");
+        assert_eq!(refused["code"], "durable_read", "{refused}");
+        if !serving {
+            let page = format!("page {}", pages[0].1);
+            assert!(refused["found"].as_str().unwrap().contains(&page), "{said}");
+            assert!(what_to_do.contains(&page), "{said}");
+        }
+        for word in ["kitchen", "doorbell"] {
+            assert!(!said.contains(word), "{word}: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The system refuses a write of the store, as a full or a failing disk does:
+/// the file may be whole, and the steps for a damaged one would lose it.
+#[test]
+fn a_disk_that_returns_an_error_is_not_a_damaged_store() {
+    let dir = temp_dir("disk");
+    let db = dir.join("store.sqlite");
+    Broker::start(&limited(&db, "durable", "4M")).stop();
+    // No file of the broker grows past 16 KiB, and SQLite needs one of 32 beside
+    // the store. The signal of such a refusal is ignored: a disk sends none.
+    let limit = "trap '' XFSZ; exec prlimit --fsize=16384 \"$0\" \"$@\"";
+    let Output { status, stderr, .. } = Command::new("sh")
+        .args(["-c", limit, env!("CARGO_BIN_EXE_mqttiumd")])
+        .args(limited(&db, "durable", "4M"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8(stderr).unwrap();
+    assert_eq!(status.code(), Some(2), "{said}");
+    assert!(said.contains("\"cause\":\"Io\""), "{said}");
+    let store = db.to_str().unwrap();
+    for word in [
+        "disk returned an error",
+        "may be whole",
+        "do not replace",
+        "free space",
+        store,
+    ] {
+        assert!(said.contains(word), "{word}: {said}");
+    }
+    assert!(!said.contains("is damaged"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
