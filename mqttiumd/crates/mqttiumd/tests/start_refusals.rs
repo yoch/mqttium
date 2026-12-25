@@ -568,12 +568,13 @@ fn a_session_with_two_deliveries_under_one_identifier_refuses_the_start() {
 /// and what it costs. Nothing of a message nor of a client is in it.
 #[test]
 fn a_damaged_store_says_which_file_and_what_to_do() {
-    for (serving, damaged) in [(false, "sessions"), (true, "obligations_by_target_order")] {
+    for (serving, damaged) in [(false, "sessions"), (true, "payloads")] {
         let dir = temp_dir(damaged);
         let db = dir.join("store.sqlite");
-        let args = limited(&db, "durable", "4M");
+        let args = limited(&db, "durable", "16M");
         let mut broker = Broker::start(&args);
-        // A session that is away, and a message kept for it.
+        // A session that is away, and messages kept for it: more than SQLite
+        // keeps in memory (2 MB), so its first one is read from the file.
         let address = broker.client.peer_addr().unwrap();
         let connect = b"\x10\x14\0\x04MQTT\x04\0\0\0\0\x08kitchen1";
         let mut away = TcpStream::connect(address).unwrap();
@@ -584,9 +585,13 @@ fn a_damaged_store_says_which_file_and_what_to_do() {
         away.read_exact(&mut [0; 5]).unwrap();
         away.write_all(&[0xe0, 0]).unwrap();
         assert_eq!(away.read(&mut [0; 1]).unwrap(), 0);
-        let publish = b"\x32\x0d\0\x01t\0\x01doorbell";
-        broker.client.write_all(publish).unwrap();
-        broker.client.read_exact(&mut [0; 4]).unwrap();
+        // 64,005 bytes follow the length.
+        let mut publish = b"\x32\x85\xf4\x03\0\x01t\0\x01".to_vec();
+        publish.extend(b"doorbell".repeat(8_000));
+        for _ in 0..60 {
+            broker.client.write_all(&publish).unwrap();
+            broker.client.read_exact(&mut [0; 4]).unwrap();
+        }
         broker.stop();
 
         let pages: Vec<(u64, u64)> = {
