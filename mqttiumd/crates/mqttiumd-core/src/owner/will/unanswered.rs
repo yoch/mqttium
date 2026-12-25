@@ -478,42 +478,52 @@ fn a_turn_leaves_the_pass_where_it_is() {
     }
 }
 
-/// The store has no room for the first Will to many receivers. The second has
-/// the next turn, and those to few receivers behind them all go. Refused too, it
-/// brings no turn before the delay, and they take their turns again after it.
+/// The store has no room for the first Will to many receivers. The retained ones
+/// to few receivers behind it all go, and each may return what the first one
+/// waits for: it is read again, and goes behind the second one.
 #[test]
 fn a_refused_will_goes_behind_those_that_wait() {
-    for both in [false, true] {
-        let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
-        let mut stored = to_many(2);
-        for n in 0..40 {
-            stored.push(of(101 + n, alloc::format!("few-{n}").as_bytes(), b"b"));
-        }
-        let again = delay(&refused_next(&mut owner, &stored, &stored[0]));
-        while stored.len() > 2 {
-            stored_next(&mut owner, &stored, &stored[2]);
-            stored.remove(2);
-        }
+    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+    let mut stored = to_many(2);
+    for n in 0..40 {
+        stored.push(of(101 + n, alloc::format!("few-{n}").as_bytes(), b"b"));
+    }
+    refused_next(&mut owner, &stored, &stored[0]);
+    while stored.len() > 2 {
+        stored_next(&mut owner, &stored, &stored[2]);
+        stored.remove(2);
+    }
+    for next in [1, 0] {
         assert!(passes(&mut owner, &stored).is_none());
         assert!(owner.wide_will_waits());
         owner.set_wide_place(THEIR_TURN);
-        if both {
-            let effects = refused_next(&mut owner, &stored, &stored[1]);
-            assert!(effects.is_empty(), "one delay for both: {effects:?}");
-        } else {
-            stored_next(&mut owner, &stored, &stored[1]);
-            stored.pop();
-        }
-        assert!(passes(&mut owner, &stored).is_none());
-        assert!(!owner.wide_will_waits(), "before the delay");
-        ends(&mut owner, again);
-        assert!(passes(&mut owner, &stored).is_none());
-        for next in &stored {
-            owner.set_wide_place(THEIR_TURN);
-            stored_next(&mut owner, &stored, next);
-        }
-        assert!(!owner.wide_will_waits());
+        stored_next(&mut owner, &stored, &stored[next]);
+        stored.remove(next);
     }
+    assert!(!owner.wide_will_waits());
+}
+
+/// The store has room for neither of two, and nothing is returned: they bring
+/// no turn before the delay, and take their turns again after it.
+#[test]
+fn refused_wills_wait_for_the_delay() {
+    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+    let stored = &to_many(2)[..2];
+    let again = delay(&refused_next(&mut owner, stored, &stored[0]));
+    assert!(passes(&mut owner, stored).is_none());
+    owner.set_wide_place(THEIR_TURN);
+    let effects = refused_next(&mut owner, stored, &stored[1]);
+    assert!(effects.is_empty(), "one delay for both: {effects:?}");
+    assert!(!owner.will_discovery_owed(), "read before the delay");
+    assert!(!owner.wide_will_waits(), "a turn before the delay");
+    ends(&mut owner, again);
+    assert!(passes(&mut owner, stored).is_none());
+    for next in stored {
+        assert!(owner.wide_will_waits());
+        owner.set_wide_place(THEIR_TURN);
+        stored_next(&mut owner, stored, next);
+    }
+    assert!(!owner.wide_will_waits());
 }
 
 /// Clients die without a pause, so passes follow each other, and the store
