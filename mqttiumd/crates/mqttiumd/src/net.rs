@@ -817,6 +817,9 @@ struct OutgoingState {
     /// owner emits after that commit follow its SUBACK. The input lane of a
     /// connection bounds it far below its saturation.
     subacks_owed: u16,
+    /// The coordinator found no room for a SUBACK. Until it is queued, no live
+    /// message takes the room that comes back.
+    suback_refused: bool,
     /// `model-trace`: the holdings of this lock its recorded holders
     /// counted (a section `ol:<n>` of a record).
     #[cfg(feature = "model-trace")]
@@ -839,6 +842,15 @@ enum Producer {
     CoordinatorSuback,
     /// A delivery shard, which waits for every SUBACK owed.
     Shard,
+    /// A delivery shard, for a message that no SUBACK goes before
+    /// (`OutgoingHandle::try_send_live`).
+    ShardLive,
+}
+
+impl Producer {
+    fn of_shard(self) -> bool {
+        matches!(self, Self::Shard | Self::ShardLive)
+    }
 }
 
 impl OutgoingState {
@@ -1252,6 +1264,21 @@ impl OutgoingHandle {
     #[inline]
     pub fn try_send_outgoing(&self, frame: Write) -> Result<(), TrySendError<Write>> {
         self.core.try_send(frame, Producer::Shard)
+    }
+
+    /// Queues a live message at QoS 0, whatever SUBACK is owed: it would be lost
+    /// otherwise, though the client reads. It comes from a subscription that the
+    /// client had before. While a SUBSCRIBE is with the store the core takes no
+    /// message for its session, and the next one comes after the SUBACK. If the
+    /// SUBSCRIBE takes several requests, the lane of the session is closed until
+    /// the SUBACK (`Owner::owe_suback`). A SUBACK that found no room goes first.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
+    #[inline]
+    pub fn try_send_live(&self, frame: Write) -> Result<(), TrySendError<Write>> {
+        self.core.try_send(frame, Producer::ShardLive)
     }
 
     /// `Connection::output_progress`.
@@ -2089,6 +2116,7 @@ impl ConnCore {
                 accepting_frames: true,
                 sent_seen: 0,
                 subacks_owed: 0,
+                suback_refused: false,
                 #[cfg(feature = "model-trace")]
                 sections: 0,
             }),
@@ -2454,8 +2482,7 @@ impl ConnCore {
         };
         #[cfg(feature = "model-trace")]
         let traced = trace_queue_frame(producer, &frame.bytes);
-        if !state.accepting_frames
-            || (producer == Producer::Shard && self.closing.load(Ordering::Acquire))
+        if !state.accepting_frames || (producer.of_shard() && self.closing.load(Ordering::Acquire))
         {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| {
@@ -2470,12 +2497,14 @@ impl ConnCore {
         }
         if state.queue.len() >= OUTPUT_SLOTS
             || (producer == Producer::Shard && state.subacks_owed != 0)
+            || (producer == Producer::ShardLive && state.suback_refused)
         {
+            state.suback_refused |= producer == Producer::CoordinatorSuback;
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| {
                 trace_queue_record(traced, "RefusedFull", state.queue.len())
             });
-            if producer == Producer::Shard {
+            if producer.of_shard() {
                 self.outgoing_waiter.store(true, Ordering::Release);
             } else {
                 self.coordinator_waiter.store(true, Ordering::Release);
@@ -2496,7 +2525,7 @@ impl ConnCore {
             && effect.owner == route.owner_id
             && !route.reserve_write(effect)
         {
-            if producer == Producer::Shard {
+            if producer.of_shard() {
                 self.outgoing_waiter.store(true, Ordering::Release);
             }
             #[cfg(feature = "model-trace")]
@@ -2524,7 +2553,7 @@ impl ConnCore {
         #[cfg(feature = "model-trace")]
         crate::model_trace::emit(|| trace_queue_record(traced, "Admit", state.queue.len()));
         #[cfg(feature = "model-trace")]
-        if producer != Producer::Shard
+        if !producer.of_shard()
             && let Some(frame) = credit_frame_some(&credit_frame)
         {
             self.trace_core(|| {
@@ -2538,7 +2567,7 @@ impl ConnCore {
             });
         }
         #[cfg(feature = "model-trace")]
-        if producer == Producer::Shard {
+        if producer.of_shard() {
             self.trace_family("detach", "shard1", || {
                 let frame = family_frame.unwrap_or_else(|| "none".to_owned());
                 credit_record(
@@ -2566,6 +2595,7 @@ impl ConnCore {
         if producer == Producer::CoordinatorSuback {
             // Queued under the lock a shard takes before it reads the
             // count: a frame of the shard that sees it paid follows it.
+            state.suback_refused = false;
             state.subacks_owed = state.subacks_owed.saturating_sub(1);
             if state.subacks_owed == 0
                 && state.queue.len() < OUTPUT_SLOTS
@@ -5272,6 +5302,12 @@ impl Connection {
         self.core.outgoing.lock().unwrap().held.as_ref()?.refused
     }
 
+    /// Whether a SUBACK waits for room in the output queue.
+    #[cfg(test)]
+    pub fn suback_refused(&self) -> bool {
+        self.core.outgoing.lock().unwrap().suback_refused
+    }
+
     /// The first byte of each frame waiting in the output queue, in order.
     #[cfg(test)]
     pub fn queued_first_bytes(&self) -> Vec<u8> {
@@ -7598,7 +7634,7 @@ fn trace_queue_frame(producer: Producer, bytes: &[u8]) -> Option<(bool, String)>
         }
         first => format!("0x{:02x}", first.copied().unwrap_or(0)),
     };
-    Some((producer == Producer::Shard, name))
+    Some((producer.of_shard(), name))
 }
 
 /// The record of a submission's admission or refusal, with the queue's

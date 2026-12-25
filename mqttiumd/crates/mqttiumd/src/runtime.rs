@@ -1192,6 +1192,20 @@ fn broker_own_close(code: &str) -> bool {
     matches!(code, "outgoing_packet_limit" | "outgoing_encode_failed")
 }
 
+/// `Owner::owe_suback`, told to the shard that keeps the lane of `session` too,
+/// before any message that the core takes after it.
+fn owe_suback(
+    owner: &mut Owner,
+    shards: Option<&mut crate::delivery_shard::ShardPool>,
+    session: SessionId,
+    owed: bool,
+) {
+    owner.owe_suback(session, owed);
+    if let Some(shards) = shards {
+        shards.hold_qos0(session, false, owner.stored_qos0_open(session));
+    }
+}
+
 /// What the journal says of a SUBSCRIBE with a filter that its client may not
 /// use, once for each.
 fn subscribe_denied(generation: ConnectionGeneration) -> serde_json::Value {
@@ -6264,10 +6278,8 @@ impl Runtime<'_> {
             p.gc_cold();
             self.progress = self.progress.wrapping_add(1);
             if let Some(session) = notify_session {
-                if !shards_active {
-                    self.owner.suback_sent(session);
-                    self.notify_work(session)?;
-                } else if self.pending_suback_notify.remove(&session) {
+                owe_suback(&mut self.owner, self.shards.as_mut(), session, false);
+                if !shards_active || self.pending_suback_notify.remove(&session) {
                     self.notify_work(session)?;
                 }
             }
@@ -13996,14 +14008,18 @@ impl Runtime<'_> {
                 if requests.answer_len() > p.max_packet as usize {
                     return self.close(generation, "outgoing_packet_limit");
                 }
-                if p.cold.as_deref().is_some_and(|cold| cold.requests.is_some()) {
+                if p.cold
+                    .as_deref()
+                    .is_some_and(|cold| cold.requests.is_some())
+                {
                     return Err(Failure::plain("requests_overlap"));
                 }
                 if !requests.unsubscribe {
                     if shards_active {
                         p.io.owe_suback();
-                    } else if let Some(session) = p.session {
-                        self.owner.owe_suback(session);
+                    }
+                    if let Some(session) = p.session {
+                        owe_suback(&mut self.owner, self.shards.as_mut(), session, true);
                     }
                 }
                 let cold = p.cold_mut();

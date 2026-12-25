@@ -1765,7 +1765,7 @@ impl Owner {
     /// `hold_qos0`, on the owner that keeps the lane of `session`; `awaits`
     /// is `stored_qos0_open`.
     pub fn raise_qos0_hold(&mut self, session: SessionId, stored: bool, awaits: bool) {
-        if stored {
+        if stored || awaits {
             self.pubsub.qos0_holds.entry(session).or_default();
         }
         if let Some(hold) = self.pubsub.qos0_holds.get_mut(&session) {
@@ -1806,30 +1806,18 @@ impl Owner {
         self.pubsub.volatile.hold(generation);
     }
 
-    /// A SUBSCRIBE of `session` is served as several requests, and its SUBACK
-    /// is sent after the last of them (`suback_sent`). Until then its connection
-    /// is sent no message, stored or not: with one request a client reads the
-    /// SUBACK before the messages of its filters, and it does with several. With
-    /// delivery shards the connection itself holds the messages.
-    pub fn owe_suback(&mut self, session: SessionId) {
-        if self.delegated_deliveries {
-            return;
-        }
+    /// A SUBSCRIBE of `session` is served as several requests, and its SUBACK is
+    /// `owed`, then sent, after the last of them. Until then its connection is
+    /// sent no message, stored or not: with one request a client reads the SUBACK
+    /// before the messages of its filters, and it does with several. With
+    /// delivery shards the connection itself holds those that are stored, and the
+    /// shard is told of `stored_qos0_open` for the others.
+    pub fn owe_suback(&mut self, session: SessionId, owed: bool) {
         if let Some(generation) = self.connection_of(session) {
-            self.pubsub.connections.set_suback_owed(generation, true);
-            self.pubsub.qos0_holds.entry(session).or_default().awaits = true;
-            self.pubsub.volatile.hold(generation);
-        }
-    }
-
-    /// The SUBACK that `session` was owed is sent: what it held is work again.
-    pub fn suback_sent(&mut self, session: SessionId) {
-        if self.delegated_deliveries {
-            return;
-        }
-        if let Some(generation) = self.connection_of(session) {
-            self.pubsub.connections.set_suback_owed(generation, false);
-            self.hold_qos0(session, false);
+            self.pubsub.connections.set_suback_owed(generation, owed);
+            if !self.delegated_deliveries {
+                self.raise_qos0_hold(session, false, self.stored_qos0_open(session));
+            }
         }
     }
 
