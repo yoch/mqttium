@@ -899,6 +899,133 @@ fn a_request_with_the_identifier_of_an_open_exchange_is_served() {
     }
 }
 
+/// A client reads the SUBACK of its SUBSCRIBE before the messages of its
+/// filters, those kept for it and those published meanwhile. MQTT lets a broker
+/// send them first (3.8.4): this one does not, however many the filters are and
+/// however many requests of the core they take.
+#[test]
+fn the_suback_comes_before_the_messages_of_its_filters_however_many_they_are() {
+    for shards in ["0", "1"] {
+        let broker = Broker::start_with(&["--delivery-shards", shards]);
+        let mut publisher = connected(&broker, V5, b"publisher", None);
+        for qos in 1..3 {
+            let topic = [b"kept/", &[b'0' + qos][..]].concat();
+            publisher.send(&publish_v5(&topic, qos, true, qos.into(), b"kept"));
+            assert!(matches!(publisher.read(), Read1::Packet(0x40 | 0x50, _)));
+        }
+        publisher.send(&packet(0x31, b"\0\x06kept/0\0kept"));
+        for count in [8, 9, 80] {
+            let mut reader = connected(&broker, V5, format!("reader-{count}").as_bytes(), None);
+            let others: Vec<_> = (4..count).map(|i| format!("other/{i}")).collect();
+            let mut filters = vec![
+                (&b"kept/0"[..], Some(2)),
+                (b"kept/1", Some(2)),
+                (b"kept/2", Some(2)),
+                (b"live", Some(2)),
+            ];
+            filters.extend(others.iter().map(|other| (other.as_bytes(), Some(0))));
+            reader.send(&packet(0x82, &list_body(V5, 1, &filters)));
+            for n in 0..100 {
+                publisher.send(&packet(0x30, &[b"\0\x04live\0", &[n][..]].concat()));
+            }
+            let first = reader.read();
+            assert!(
+                matches!(&first, Read1::Packet(0x90, body) if body.len() == 3 + count),
+                "{shards} shards, {count} filters: {first:02x?}"
+            );
+            let (mut kept, mut last) = (0, false);
+            while kept < 3 || !last {
+                let Read1::Packet(first, body) = reader.read() else {
+                    panic!("{shards} shards, {count} filters: closed after {kept} kept")
+                };
+                assert_eq!(first >> 4, 3, "{body:02x?}");
+                kept += usize::from(body.ends_with(b"kept"));
+                last |= body.starts_with(b"\0\x04live") && body.ends_with(&[99]);
+            }
+        }
+    }
+}
+
+/// A client that subscribes to more goes on receiving what it had: the messages
+/// that wait for the SUBACK come after it, all of them and in their order.
+#[test]
+fn a_client_that_subscribes_to_more_loses_no_message() {
+    for shards in ["0", "1"] {
+        let broker = Broker::start_with(&["--delivery-shards", shards]);
+        let mut publisher = connected(&broker, V5, b"publisher", None);
+        let mut reader = connected(&broker, V5, b"reader", None);
+        reader.send(&packet(0x82, &list_body(V5, 1, &[(b"live", Some(0))])));
+        assert!(matches!(reader.read(), Read1::Packet(0x90, _)));
+        let others: Vec<_> = (0..200).map(|i| format!("other/{i}")).collect();
+        let filters: Vec<_> = (others.iter().map(|other| (other.as_bytes(), Some(0)))).collect();
+        let mut expected = 0u8;
+        for id in 2..5 {
+            reader.send(&packet(0x82, &list_body(V5, id, &filters)));
+            for _ in 0..60 {
+                publisher.send(&packet(0x30, &[b"\0\x04live\0", &[expected][..]].concat()));
+                expected += 1;
+            }
+        }
+        let mut next = 0;
+        while next < expected {
+            match reader.read() {
+                Read1::Packet(0x90, body) => assert_eq!(body.len(), 3 + 200),
+                Read1::Packet(0x30, body) => {
+                    assert_eq!(body.last(), Some(&next), "{shards} shards");
+                    next += 1;
+                }
+                other => panic!("{shards} shards, before {next}: {other:02x?}"),
+            }
+        }
+    }
+}
+
+/// The answer to forty filters is longer than a client takes that announces a
+/// Maximum Packet Size of 32. Its length is known at once: the connection is
+/// closed before the store keeps or forgets any of the filters.
+#[test]
+fn a_request_whose_answer_the_client_cannot_take_changes_nothing() {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, V5, b"publisher", None);
+    // Each return to the session: its state, and what a message on `first` meets.
+    let mut open = |present: u8| {
+        let mut client = Client::open(&broker);
+        // Clean Start off, a session that never expires, 32 bytes at most.
+        client.send(&packet(
+            0x10,
+            b"\0\x04MQTT\x05\0\0\x3c\x0a\x11\xff\xff\xff\xff\x27\0\0\0\x20\0\x06device",
+        ));
+        let accepted = client.read();
+        assert!(
+            matches!(&accepted, Read1::Packet(0x20, body) if body[..2] == [present, 0]),
+            "{accepted:02x?}"
+        );
+        client
+    };
+    let filters: Vec<_> = (0..40).map(|i| format!("many/{i:02}")).collect();
+    let list = |options: Option<u8>| {
+        let filters: Vec<_> = filters.iter().map(|f| (f.as_bytes(), options)).collect();
+        list_body(V5, 9, &filters)
+    };
+    let mut reaches = |reason: &[u8]| {
+        publisher.send(&publish_v5(b"many/00", 1, false, 5, b"x"));
+        let answer = publisher.read();
+        assert_eq!(answer, Read1::Packet(0x40, [&[0, 5], reason].concat()));
+    };
+
+    let mut client = open(0);
+    client.send(&packet(0x82, &list(Some(1))));
+    assert_eq!(client.read(), Read1::Closed);
+    reaches(&[0x10]);
+
+    let mut client = open(1);
+    client.send(&packet(0x82, &list_body(V5, 1, &[(b"many/00", Some(1))])));
+    assert_eq!(client.read(), Read1::Packet(0x90, vec![0, 1, 0, 1]));
+    client.send(&packet(0xa2, &list(None)));
+    assert_eq!(client.read(), Read1::Closed);
+    reaches(&[]);
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).
