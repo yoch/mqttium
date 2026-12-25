@@ -399,7 +399,7 @@ fn the_second_wide_command_waits_for_the_answer() {
             panic!("{outcome:?}")
         };
         assert_eq!(need.resource, Resource::References);
-        assert_eq!(need.wake, WakeCondition::ResourceReleased);
+        assert_eq!(need.wake, WakeCondition::WidePlaceFree);
     };
     let first = applied(&mut owner, publish(1, Qos::AtLeastOnce, false, None));
     waits(&mut owner, Qos::AtLeastOnce, false);
@@ -425,6 +425,30 @@ fn the_second_wide_command_waits_for_the_answer() {
 
     applied(&mut owner, publish(3, Qos::ExactlyOnce, false, None));
     waits(&mut owner, Qos::AtMostOnce, true);
+}
+
+/// With none in flight, a wide command still waits for its turn; an ordinary
+/// one never does.
+#[test]
+fn a_wide_command_goes_in_its_turn() {
+    let mut owner = world(MIN_WIDE_TARGETS);
+    let other = ConnectionGeneration::new(CONN + 2);
+    for place in [WidePlace::Nobody, WidePlace::Only(other)] {
+        owner.set_wide_place(place);
+        for (qos, retain) in [(Qos::AtLeastOnce, false), (Qos::AtMostOnce, true)] {
+            let outcome = owner.step_checked(publish(9, qos, retain, None), UNBOUNDED);
+            let StepOutcome::NeedCapacity { need, .. } = outcome else {
+                panic!("{outcome:?}")
+            };
+            assert_eq!(need.wake, WakeCondition::WidePlaceFree);
+        }
+    }
+    owner.set_wide_place(WidePlace::Only(ConnectionGeneration::new(CONN + 1)));
+    applied(&mut owner, publish(9, Qos::AtLeastOnce, false, None));
+
+    let mut owner = world(MIN_WIDE_TARGETS - 1);
+    owner.set_wide_place(WidePlace::Nobody);
+    applied(&mut owner, publish(9, Qos::AtLeastOnce, false, None));
 }
 
 /// While the outcome of a wide command is not known, it may be stored: its

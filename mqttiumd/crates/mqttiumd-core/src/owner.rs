@@ -78,6 +78,7 @@ pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidat
 pub use pubsub::{
     LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
 };
+pub use receivers::WidePlace;
 pub use sessions::{
     LIFECYCLE_OPEN_RESERVE, LifecycleProfile, LifecycleRoom, MAX_CONCURRENT_SESSION_OPENS,
     PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom, SessionStatus,
@@ -1608,6 +1609,8 @@ pub struct Owner {
     /// How many of them have too many targets for the listed kinds
     /// (`Self::wide_commands_full`).
     wide_admissions: usize,
+    /// Whose turn it is for the next of them.
+    wide_place: WidePlace,
     /// The per-session bound on queued messages (`queue_bound.rs`).
     queue: queue_bound::QueueBound,
     message_now: Option<MessageTime>,
@@ -1909,6 +1912,7 @@ impl Owner {
             last_finished_delivery: None,
             non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
             wide_admissions: 0,
+            wide_place: WidePlace::Anyone,
             queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
             message_now: None,
             release_continuation: None,
@@ -4314,7 +4318,7 @@ impl Owner {
             .unwrap_or(u64::MAX)
             .checked_add(u64::from(*retain && !payload.is_empty()))
             .ok_or(IMPOSSIBLE)?;
-        self.room_for_receivers(targets)?;
+        self.room_for_receivers(publish_origin.0, targets)?;
 
         let generation = draw(&mut draft.counters.generation, next_generation)?;
         let exchange = ExchangeId {

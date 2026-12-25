@@ -1990,7 +1990,7 @@ impl Owner {
                 None => absent.push(*target),
             }
         }
-        self.room_for_receivers(absent.len())?;
+        self.room_for_receivers(generation, absent.len())?;
         let mut flight =
             self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
         let message = LiveMessage {

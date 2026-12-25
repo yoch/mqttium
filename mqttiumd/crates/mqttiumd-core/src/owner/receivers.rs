@@ -3,7 +3,7 @@ use super::routing::Selected;
 use super::{IMPOSSIBLE, Owner, Stop};
 use crate::contract::capacity::{AllocationFailed, CapacityNeed, Resource, WakeCondition};
 use crate::contract::command::{DeliveryCause, RecipeError, Target};
-use crate::contract::ids::{DeliveryId, PublicationId};
+use crate::contract::ids::{ConnectionGeneration, DeliveryId, PublicationId};
 use crate::contract::retained::RetainMask;
 use crate::contract::wide::{MIN_WIDE_TARGETS, WideTarget, WideTargets};
 
@@ -56,8 +56,21 @@ pub(super) fn packed<'a>(
 }
 
 /// Wide commands of messages in flight at most. Each is a long commit of its
-/// own: behind one, what the others have sent meanwhile goes before the next.
+/// own: behind one, what the others have sent meanwhile goes before the next
+/// (`Owner::set_wide_place`).
 const MAX_WIDE_COMMANDS: usize = 1;
+
+/// Whose message to `MIN_WIDE_TARGETS` receivers or more may go while none is
+/// in flight.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WidePlace {
+    #[default]
+    Anyone,
+    /// The connection whose message waited the longest.
+    Only(ConnectionGeneration),
+    /// Others go before the next one.
+    Nobody,
+}
 
 impl Owner {
     /// Whether a message to `MIN_WIDE_TARGETS` receivers or more waits for the
@@ -67,16 +80,31 @@ impl Owner {
         self.wide_admissions + self.pubsub.retained.wide() >= MAX_WIDE_COMMANDS
     }
 
-    /// Refuses a message to `count` receivers that has to wait for the wide
-    /// command in flight.
-    pub(super) fn room_for_receivers(&self, count: usize) -> Result<(), Stop> {
-        if count < MIN_WIDE_TARGETS || !self.wide_commands_full() {
+    /// Says whose turn it is for the next wide command. The caller keeps the
+    /// messages that wait for it: it alone knows what waits besides.
+    pub fn set_wide_place(&mut self, place: WidePlace) {
+        self.wide_place = place;
+    }
+
+    /// Refuses a message of `connection` to `count` receivers that has to wait
+    /// for the wide command in flight, or for its turn.
+    pub(super) fn room_for_receivers(
+        &self,
+        connection: ConnectionGeneration,
+        count: usize,
+    ) -> Result<(), Stop> {
+        let its_turn = match self.wide_place {
+            WidePlace::Anyone => true,
+            WidePlace::Only(one) => one == connection,
+            WidePlace::Nobody => false,
+        };
+        if count < MIN_WIDE_TARGETS || (its_turn && !self.wide_commands_full()) {
             return Ok(());
         }
         Err(Stop::Need(CapacityNeed {
             resource: Resource::References,
             amount: count as u64,
-            wake: WakeCondition::ResourceReleased,
+            wake: WakeCondition::WidePlaceFree,
         }))
     }
 }

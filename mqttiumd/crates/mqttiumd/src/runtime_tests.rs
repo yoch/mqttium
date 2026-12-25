@@ -113,6 +113,8 @@ enum TestWriter {
 struct TurnGate {
     gated: AtomicBool,
     open: AtomicBool,
+    /// It is open for one turn (`grant_turn`).
+    once: AtomicBool,
     parks: AtomicU64,
     /// The size of each group the writer committed with a consume.
     consume_groups: std::sync::Mutex<Vec<usize>>,
@@ -146,6 +148,13 @@ impl TurnGate {
         if !self.gated.load(Ordering::Acquire) || self.open.load(Ordering::Acquire) {
             return;
         }
+        self.wait_open();
+        if self.once.swap(false, Ordering::AcqRel) {
+            self.open.store(false, Ordering::Release);
+        }
+    }
+
+    fn wait_open(&self) {
         self.parks.fetch_add(1, Ordering::AcqRel);
         let deadline = Instant::now() + PATIENCE;
         while self.gated.load(Ordering::Acquire)
@@ -171,6 +180,12 @@ impl TurnGate {
         self.open.store(false, Ordering::Release);
         self.gated.store(true, Ordering::Release);
         self.wait_parked(parks);
+    }
+
+    /// Lets the writer take one turn, and waits until it is parked again.
+    fn grant_turn(&self) {
+        self.once.store(true, Ordering::Release);
+        self.grant();
     }
 
     /// Lets the writer take turns until it finds nothing to do, and waits
@@ -405,7 +420,7 @@ fn with_runtime_at(
     let mut owner = Owner::new(
         OwnerConfig {
             max_sessions: nz(max_sessions),
-            max_routes: nz(128),
+            max_routes: nz(max_sessions.max(128)),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
@@ -430,10 +445,15 @@ fn with_runtime_at(
         owner.enable_inline_claims();
         owner.enable_delegated_deliveries();
     }
+    // A test that asks for more sessions than the others may have them connected.
+    let connections = if max_sessions > 128 { 128 } else { 16 };
     let mut runtime = Runtime {
         progress: 0,
         wake: writer.wake.clone(),
-        limits: Limits::BOUNDED,
+        limits: Limits {
+            connections,
+            ..Limits::BOUNDED
+        },
         listeners: crate::security::ListenerRuntime::single(None),
         security: None,
         access: std::sync::Arc::new(mqttiumd_contract::access::AllowAll),
@@ -486,13 +506,13 @@ fn with_runtime_at(
         epoch,
         writer: StoreHandle::Threaded(&mut writer),
         events,
-        peers: PeerTable::new(16),
+        peers: PeerTable::new(connections),
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         room_wanted: true,
         arriving: Arc::new(net::Arriving::new(u64::MAX)),
         ready_raw: Vec::new(),
-        pending_peers: PendingPeers::new(16),
+        pending_peers: PendingPeers::new(connections),
         capacity_waiters: 0,
         retiring: Retiring::default(),
         newcomers: Vec::new(),
@@ -537,7 +557,8 @@ fn with_runtime_at(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_wait: None,
+        deferred_receipt: None,
+        wide: Default::default(),
         others_went: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
@@ -12251,7 +12272,8 @@ fn direct_runtime<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_wait: None,
+        deferred_receipt: None,
+        wide: Default::default(),
         others_went: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
@@ -12902,6 +12924,8 @@ mod wait_bound_oracle;
 mod wait_bound_registry;
 #[path = "runtime_tests/wide_expiry.rs"]
 mod wide_expiry;
+#[path = "runtime_tests/wide_turns.rs"]
+mod wide_turns;
 #[path = "runtime_tests/will_barrier_once.rs"]
 mod will_barrier_once;
 #[path = "runtime_tests/will_barrier_quiet.rs"]

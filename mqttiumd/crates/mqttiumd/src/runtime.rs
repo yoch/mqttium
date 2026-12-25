@@ -237,7 +237,9 @@ fn park_released(releases: &Releases, free: usize, park: &Park) -> bool {
         WakeCondition::ResourceReleased if park.need.resource == Resource::Reservations => {
             releases.resources > seen.resources || releases.effects > seen.effects
         }
-        WakeCondition::ResourceReleased => releases.resources > seen.resources,
+        WakeCondition::ResourceReleased | WakeCondition::WidePlaceFree => {
+            releases.resources > seen.resources
+        }
         WakeCondition::TurnGranted => false,
     }
 }
@@ -2088,16 +2090,6 @@ enum Room {
     None,
 }
 
-/// What a packet put aside waits for, when only one thing can bring it.
-enum DeferredWait {
-    /// A receipt: a collection does.
-    Receipt(Park),
-    /// The answer to the wide command in flight
-    /// (`Owner::wide_commands_full`): each try selects its receivers again, and
-    /// they are many.
-    WideCommand,
-}
-
 struct Runtime<'a> {
     /// Counts what a pass achieved: a value taken from a lane, an applied
     /// transition, an effect accepted by an adapter. A pass that leaves it
@@ -2290,6 +2282,7 @@ struct Runtime<'a> {
     terminal_inputs: Results,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
+    /// How many packets each connection has there and in `wide`.
     deferred_by_conn: SegmentedMap<ConnectionGeneration, usize>,
     /// The places of the ordinary lane a business packet leaves free
     /// (`business_waits`): the profile's control reserve, or every place
@@ -2311,9 +2304,12 @@ struct Runtime<'a> {
     /// stop, so a wake costs one failed attempt whatever the number of
     /// packets that wait, and nothing behind the head overtakes it.
     deferred_retries: usize,
-    /// What the head of `deferred_inputs` waits for, when another wake would
-    /// have it tried again in vain.
-    deferred_wait: Option<DeferredWait>,
+    /// The refusal of the head of `deferred_inputs` for want of a receipt:
+    /// only a collection brings one back, so no other wake grants a retry.
+    deferred_receipt: Option<Park>,
+    /// The messages that wait for the wide command in flight, and the later
+    /// packets of their connections.
+    wide: wide_line::WideLine,
     /// What waits for the subscription changes went before the one at the
     /// head of `deferred_inputs`: that one goes next (`change_gives_way`).
     others_went: bool,
@@ -3285,7 +3281,7 @@ impl Runtime<'_> {
             && self.message_expiry_input.is_none()
             && !self.reload_immediate_work()
             && self.deferred_retries == 0
-            && self.deferred_inputs.is_empty()
+            && self.deferred_packets() == 0
             && self.pending_work.is_empty()
             && self.will_connects.is_empty()
             && self.owner.outbox_is_empty()
@@ -4506,13 +4502,16 @@ impl Runtime<'_> {
             // budget too, which grows by them: the inputs already counted
             // keep their places (`drain_inputs`).
             self.lifecycle_extra_steps = admitted.saturating_sub(1);
+            let mut opens = 0;
             for input in self.lifecycle.planned_inputs_mut() {
                 if let Input::OpenSessionWillAt { now: at, .. }
                 | Input::OpenSessionAt { now: at, .. } = input
                 {
                     *at = now;
+                    opens += 1;
                 }
             }
+            self.opens_went(opens);
             return Ok(true);
         }
         Ok(false)
@@ -4786,7 +4785,7 @@ impl Runtime<'_> {
     #[cfg(test)]
     fn remainder(&self) -> Option<Blocked> {
         let queued = self.queued_inputs();
-        let deferred = self.deferred_inputs.len();
+        let deferred = self.deferred_packets();
         if let Some(resource) = self.last_refusal
             && queued + deferred != 0
         {
@@ -5353,7 +5352,7 @@ impl Runtime<'_> {
             })
             .collect();
         format!(
-            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} lifecycle={:?} message_expiry={:?} deferred={:?} retries={} requested_releases={} pending_work={:?} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
+            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} lifecycle={:?} message_expiry={:?} deferred={:?} aside={:?} retries={} requested_releases={} pending_work={:?} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
             self.inputs,
             self.ack_inputs,
             self.control_inputs,
@@ -5362,6 +5361,7 @@ impl Runtime<'_> {
             self.lifecycle.all().map(|w| &w.input).collect::<Vec<_>>(),
             self.message_expiry_input,
             self.deferred_inputs,
+            self.wide.iter().collect::<Vec<_>>(),
             self.deferred_retries,
             self.owner.releases_requested(),
             self.pending_work,
@@ -5920,6 +5920,7 @@ impl Runtime<'_> {
             return self.inputs.all().any(of)
                 || self.ack_inputs.iter().any(of)
                 || self.deferred_inputs.iter().any(of)
+                || self.wide.iter().any(of)
                 || self.owner.outbox().pending().any(|pending| {
                     matches!(
                         pending.effect(),
@@ -6016,7 +6017,8 @@ impl Runtime<'_> {
         else {
             return true;
         };
-        self.deferred_inputs.iter().any(|deferred| {
+        let mut waiting = self.deferred_inputs.iter().chain(self.wide.iter());
+        waiting.any(|deferred| {
             matches!(deferred, Input::Packet {
                 connection: waiting,
                 packet: InboundPacket::Publish { packet_id: Some(id), .. },
@@ -6025,9 +6027,12 @@ impl Runtime<'_> {
         })
     }
 
+    /// Behind those of its connection, in the line or aside.
     fn push_deferred_back(&mut self, input: Input) {
         self.note_deferred_push(&input);
-        self.deferred_inputs.push_back(input);
+        if let Some(input) = self.wait_aside(input) {
+            self.deferred_inputs.push_back(input);
+        }
     }
 
     /// Back to the head, behind the page of a Will that waits there. The
@@ -6047,7 +6052,7 @@ impl Runtime<'_> {
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
-        self.deferred_wait = None;
+        self.deferred_receipt = None;
         let front = self.deferred_inputs.front()?;
         if Self::is_route_packet(front) {
             self.deferred_route_packets -= 1;
@@ -6125,7 +6130,9 @@ impl Runtime<'_> {
             if let Some(head) = self.deferred_inputs.front() {
                 self.others_went &= !Self::is_subscription_change(head);
                 *from_retry = true;
-                return Ok(self.pop_deferred_front());
+                let head = self.pop_deferred_front();
+                self.line_packet_taken(head.as_ref().and_then(deferral_connection));
+                return Ok(head);
             }
         }
         if *control_budget > 0 && !self.control_inputs.is_empty() {
@@ -6284,11 +6291,8 @@ impl Runtime<'_> {
         retried: bool,
     ) {
         if retried || self.deferred_inputs.is_empty() {
-            self.deferred_wait = match need.resource {
-                Resource::ReceiptSlots => Some(DeferredWait::Receipt(self.park(need))),
-                Resource::References => Some(DeferredWait::WideCommand),
-                _ => None,
-            };
+            self.deferred_receipt =
+                (need.resource == Resource::ReceiptSlots).then(|| self.park(need));
         }
         // A change that waits for the others, not for another change, has
         // let them go before it.
@@ -6299,6 +6303,7 @@ impl Runtime<'_> {
             self.others_went = true;
         }
         if retried {
+            self.line_packet_tried(deferral_connection(&packet));
             #[cfg(test)]
             DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(refused.get() + 1));
             self.deferred_retries = 0;
@@ -6313,7 +6318,7 @@ impl Runtime<'_> {
     /// one passes each packet.
     fn defer_will_page(&mut self, page: Input) {
         self.deferred_retries = 0;
-        self.deferred_wait = None;
+        self.deferred_receipt = None;
         self.push_deferred_front(page);
     }
     /// Whether a test keeps every effect in the box (`hold_effects`).
@@ -6482,6 +6487,7 @@ impl Runtime<'_> {
         closing: &mut ClosingGeneration,
         not_taken: &mut [u32; 3],
     ) {
+        self.back_to_line(generation);
         if !self.deferred_inputs.is_empty() {
             let mut releases = Vec::new();
             let mut index = 0;
@@ -6537,6 +6543,7 @@ impl Runtime<'_> {
                 self.inputs.push_front(release);
             }
         }
+        self.line_packet_tried(Some(generation));
         let undisposed = self
             .inputs
             .all()
@@ -6632,10 +6639,9 @@ impl Runtime<'_> {
                 .deferred_inputs
                 .front()
                 .is_some_and(Self::is_route_packet))
-            && self.deferred_wait.as_ref().is_none_or(|wait| match wait {
-                DeferredWait::Receipt(park) => self.released(park),
-                DeferredWait::WideCommand => !self.owner.wide_commands_full(),
-            })
+            && self
+                .deferred_receipt
+                .is_none_or(|park| self.released(&park))
         {
             self.deferred_retries = self.deferred_inputs.len();
         }
@@ -6682,7 +6688,7 @@ impl Runtime<'_> {
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
-            self.deferred_inputs.len() + self.will_connects.len() + self.ack_inputs.len(),
+            self.deferred_packets() + self.will_connects.len() + self.ack_inputs.len(),
             self.limits.ordinary_inputs,
         )
     }
@@ -8014,7 +8020,7 @@ impl Runtime<'_> {
                 && self.sessions.all_settled()
                 && self.inputs.total() == 0
                 && self.ack_inputs.is_empty()
-                && self.deferred_inputs.is_empty()
+                && self.deferred_packets() == 0
                 && self.owner.releases_requested() == 0
                 && self.control_inputs.is_empty()
                 && self.clock_checkpoint.is_none()
@@ -8162,7 +8168,7 @@ impl Runtime<'_> {
         let work = self.sessions.unsettled()
             + self.inputs.total()
             + self.ack_inputs.len()
-            + self.deferred_inputs.len()
+            + self.deferred_packets()
             + self.closing_inputs.len()
             + self.terminal_inputs.len()
             + self.control_inputs.len()
@@ -8647,6 +8653,7 @@ impl Runtime<'_> {
         // A permit free while a session waits for one (returned outside a
         // disposition, or a limit raised): the session is offered its work.
         self.offer_first_reader();
+        self.look_at_wide_line();
         // An input released from aside is taken back by the first round:
         // work of this drain like the queued ones.
         if !(self.inputs.is_empty()
@@ -9029,6 +9036,7 @@ impl Runtime<'_> {
                             terminal_inputs: &mut self.terminal_inputs,
                             terminal_effects: &mut self.terminal_effects,
                             ordinary_reserved: self.deferred_inputs.len()
+                                + self.wide.len()
                                 + self.will_connects.len()
                                 + self.ack_inputs.len(),
                             frames: &mut self.frames,
@@ -9144,6 +9152,7 @@ impl Runtime<'_> {
                         applied = true;
                         if from_retry {
                             self.progress_at.line = crate::mono::now();
+                            self.line_packet_went();
                         }
                         if facts.other {
                             self.applied_other_first(&facts)?;
@@ -9429,6 +9438,7 @@ impl Runtime<'_> {
                 break;
             }
             self.writer_results()?;
+            self.look_at_wide_line();
             let extra = self.inputs.len()
                 + self.ack_inputs.len()
                 + self.control_inputs.len()
@@ -10612,7 +10622,10 @@ impl Runtime<'_> {
             // packet waits: nothing of its connection passes
             // it, so no order changes.
             packet @ Input::Packet { .. }
-                if need.wake == WakeCondition::ResourceReleased && business.is_some() =>
+                if matches!(
+                    need.wake,
+                    WakeCondition::ResourceReleased | WakeCondition::WidePlaceFree
+                ) && business.is_some() =>
             {
                 if let Some(key) = business
                     && let Some(peer) = self.peers.get_mut(&key)
@@ -10626,7 +10639,16 @@ impl Runtime<'_> {
                         .arm(key, peer, self.started, self.progress_at);
                     self.pending_peers.insert(key);
                 }
-                self.defer(packet, need, from_retry)
+                if need.wake == WakeCondition::WidePlaceFree
+                    && let Some(key) = business
+                {
+                    self.step_aside(key, Some(packet));
+                    if from_retry {
+                        self.line_packet_tried(business);
+                    }
+                } else {
+                    self.defer(packet, need, from_retry)
+                }
             }
             Input::Packet { connection, .. } => {
                 // No transition applied and no effect was submitted for this packet.
@@ -10898,6 +10920,7 @@ impl Runtime<'_> {
             terminal_inputs: &mut self.terminal_inputs,
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
+                + self.wide.len()
                 + self.will_connects.len()
                 + self.ack_inputs.len(),
             frames: &mut self.frames,
@@ -16523,6 +16546,7 @@ pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 pub(crate) mod waiting_frames;
+mod wide_line;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;
