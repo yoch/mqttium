@@ -624,13 +624,19 @@ fn until_seen(runtime: &mut Runtime<'_>, command: &str, condition: impl Fn(&Runt
     }
 }
 
-/// Wills go one after the other, all due at once, to nobody. A message, a
-/// subscription, its end, a session opening and a session end come in the
-/// middle: each is the next command but one after the Will then in flight, at
-/// the latest.
+/// Wills go page after page, all due at once, to nobody. A message, a
+/// subscription, its end, a session opening or a session end comes in the
+/// middle: it goes behind the page then in flight, and one more at the latest.
 #[test]
-fn a_line_of_wills_holds_no_other_command_for_more_than_one() {
-    const WILLS: usize = 40;
+fn a_line_of_wills_holds_no_other_command_for_more_than_a_page() {
+    for command in ["publish", "subscribe", "unsubscribe", "open", "end"] {
+        comes_during_a_page(command);
+    }
+}
+
+fn comes_during_a_page(command: &str) {
+    const PAGE: u64 = mqttiumd_contract::will::MAX_WILLS_READ as u64;
+    const WILLS: u64 = 3 * PAGE;
     with_runtime_sessions(128, 256, TestWriter::Log, Hooks::default(), |runtime, _| {
         runtime.set_limits(Limits::new(128));
         let (subscriber, _receiving) = qos0_order::client(runtime, b"dashboard", 8);
@@ -676,52 +682,43 @@ fn a_line_of_wills_holds_no_other_command_for_more_than_one() {
                 .filter(|id| r.owner.lifecycle_operation_is_live(*id))
                 .find(|id| drawn_before(*id) > drawn_before(will))
         };
-        for command in ["publish", "subscribe", "unsubscribe", "open", "end"] {
-            // One Will more than the last command waited for.
-            let past = std::cell::Cell::new(None);
-            until_seen(runtime, "a Will", |r| {
-                let now = will_in_flight(r);
-                let first = past.get().or(now);
-                past.set(first);
-                now.is_some() && now != first
-            });
-            let before = will_in_flight(runtime).expect("a Will in flight");
-            match command {
-                "publish" => runtime.packet(subscriber, 0x32, publish_body(1)).unwrap(),
-                "subscribe" => runtime.packet(subscriber, 0x82, subscribe(1)).unwrap(),
-                "unsubscribe" => {
-                    let mut body = vec![0, 2, 0, 0, TOPIC.len() as u8];
-                    body.extend_from_slice(TOPIC);
-                    runtime.packet(subscriber, 0xa2, body).unwrap();
-                }
-                "open" => {
-                    let (generation, client) = peer(runtime);
-                    runtime
-                        .connect(generation, connect_packet(b"newcomer"))
-                        .unwrap();
-                    opening = Some(client);
-                }
-                _ => runtime.close(leaving, "test_close").unwrap(),
+        until_seen(runtime, "a Will", |r| will_in_flight(r).is_some());
+        let before = will_in_flight(runtime).expect("a Will in flight");
+        match command {
+            "publish" => runtime.packet(subscriber, 0x32, publish_body(1)).unwrap(),
+            "subscribe" => runtime.packet(subscriber, 0x82, subscribe(1)).unwrap(),
+            "unsubscribe" => {
+                let mut body = vec![0, 2, 0, 0, TOPIC.len() as u8];
+                body.extend_from_slice(TOPIC);
+                runtime.packet(subscriber, 0xa2, body).unwrap();
             }
-            let sent = std::cell::Cell::new(None);
-            until_seen(runtime, command, |r| {
-                sent.set(match command {
-                    "open" | "end" => lifecycle(r, before),
-                    _ => ordinary(r, before),
-                });
-                sent.get().is_some()
-            });
-            let after = drawn_before(sent.get().unwrap()) - drawn_before(before);
-            assert!(
-                after <= 2,
-                "{} Wills went before the {command} that came during one",
-                after - 1
-            );
-            assert!(
-                runtime.owner.will_discovery_owed(),
-                "the Wills were over: the {command} waited for none"
-            );
+            "open" => {
+                let (generation, client) = peer(runtime);
+                runtime
+                    .connect(generation, connect_packet(b"newcomer"))
+                    .unwrap();
+                opening = Some(client);
+            }
+            _ => runtime.close(leaving, "test_close").unwrap(),
         }
+        let sent = std::cell::Cell::new(None);
+        until_seen(runtime, command, |r| {
+            sent.set(match command {
+                "open" | "end" => lifecycle(r, before),
+                _ => ordinary(r, before),
+            });
+            sent.get().is_some()
+        });
+        let after = drawn_before(sent.get().unwrap()) - drawn_before(before);
+        assert!(
+            after <= 2 * PAGE,
+            "{} Wills went before the {command} that came during one",
+            after - 1
+        );
+        assert!(
+            runtime.owner.will_discovery_owed(),
+            "the Wills were over: the {command} waited for none"
+        );
         until(runtime, |r| !r.owner.will_discovery_owed());
         drop(opening);
     });

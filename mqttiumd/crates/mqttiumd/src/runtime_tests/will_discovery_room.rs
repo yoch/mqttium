@@ -61,8 +61,8 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
         subscribe.push(1);
         runtime.packet(watcher, 0x82, subscribe).unwrap();
         assert_eq!(served_frame(runtime, &mut received).0, 0x90);
-        // Two connections with a Will are lost together: both Wills are in
-        // the inventory when the first is read.
+        // Two clients with a Will. The second is lost once the Will of the
+        // first is read, and waits for the next read.
         let lost = [b"first", b"other"].map(|name| {
             let (generation, client) = opened(runtime, will_connect(name, SessionExpiry::Never));
             let will = runtime.sessions[name.as_slice()].opened_by.unwrap();
@@ -77,11 +77,9 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
                 && !r.owner.will_status().reading
         });
         gate.close();
-        for (generation, ..) in &lost {
-            runtime.close(*generation, "test_close").unwrap();
-        }
-        until(runtime, |r| r.lifecycle_inflight.len() == 2);
-        // The ends, the read of the inventory, then the first Will.
+        runtime.close(lost[0].0, "test_close").unwrap();
+        until(runtime, |r| r.lifecycle_inflight.len() == 1);
+        // The end, the read of the inventory, then the first Will.
         gate.grant();
         until(runtime, |r| r.will_reads.is_some());
         gate.grant();
@@ -93,6 +91,10 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
         let (effect, operation, _) = withheld_will_answer(runtime, |_| true);
         assert_eq!(operation, first);
         runtime.owner.set_will_gated(true);
+        runtime.close(lost[1].0, "test_close").unwrap();
+        until(runtime, |r| {
+            r.owner.will_discovery_owed() && r.lifecycle_inflight.is_empty()
+        });
         runtime
             .queue(Input::StoreResult {
                 effect,
