@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; its set-up now answers a publication with properties and compares the queue of the messages at QoS 0, and this test has neither. It calls nothing in the two files of tests beside it that changed."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. The store of the tests now answers every form of publication in one branch, with the same publication and the same exchange as before. The test checks by itself that the second command is a plain or claimed admission with another operation, so another form would fail it. It has no delivery at QoS 0 and calls nothing in the file of tests beside it that changed. In the owner, a publication under way now keeps its topic too, which nothing here reads."
       },
       "reviewed": {
         "by": "independent review, line A",
-        "at": "56a30c1f8",
-        "witness": "1f6a39d72370320e23f5ac6adf0ad0aa3b9fd9fc3d5c87a7d832c61d06ad30d4",
+        "at": "3899cff6f",
+        "witness": "18ae0c4c582c8394e98677c1d2e4a1d89a25c64dfd7b39db43baff4a726b2154",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
