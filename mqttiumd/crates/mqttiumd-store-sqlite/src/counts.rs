@@ -66,16 +66,25 @@ pub(super) fn wills(conn: &Connection) -> Result<(u64, u64), Fault> {
 }
 
 /// The retained messages and the bytes of their contents
-/// (`Accounts::retained`).
-pub(super) fn retained(conn: &Connection) -> Result<(u64, u64), Fault> {
-    whole(
-        conn,
-        "SELECT count(*), \
-         coalesce(sum(length(y.bytes)+length(p.topic)+coalesce(length(p.properties),0)\
-         +length(r.producer_client_id)+coalesce(length(r.producer_owner),0)), 0) \
-         FROM retained r LEFT JOIN publications p ON p.id=r.publication \
-         LEFT JOIN payloads y ON y.number=p.content AND y.id=p.payload",
-    )
+/// (`Accounts::retained`). Each names its content.
+pub(super) fn retained(
+    conn: &Connection,
+    contents: &contents::Contents,
+) -> Result<(u64, u64), Fault> {
+    let mut statement = conn.prepare(
+        "SELECT p.content,p.payload,length(p.topic)+coalesce(length(p.properties),0)\
+         +length(r.producer_client_id)+coalesce(length(r.producer_owner),0) \
+         FROM retained r JOIN publications p ON p.id=r.publication AND p.topic=r.topic",
+    )?;
+    let (mut retained, mut bytes) = (0, 0u64);
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let content = contents.named(row, 0)?.ok_or(Fault::Corrupt)?;
+        let beside = u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)?;
+        bytes = bytes.checked_add(content + beside).ok_or(Fault::Corrupt)?;
+        retained += 1;
+    }
+    Ok((retained, bytes))
 }
 
 /// The rows of a whole table and what they hold, by the statement `counts`.

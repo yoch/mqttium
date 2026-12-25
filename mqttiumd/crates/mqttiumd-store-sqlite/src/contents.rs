@@ -86,17 +86,85 @@ pub(crate) fn remove(conn: &Connection, number: i64) -> Result<(), Fault> {
     }
 }
 
-/// Whether each publication that a copy or a retained value holds names its
-/// content. The number of the contents is held against the accounts
-/// ([`check_row_counts`]).
-pub(crate) fn check_names(conn: &Connection) -> Result<(), Fault> {
-    let lost: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM publications p \
-         WHERE NOT EXISTS(SELECT 1 FROM payloads y WHERE y.number=p.content AND y.id=p.payload) \
-         AND (EXISTS(SELECT 1 FROM obligations WHERE publication=p.id) \
-         OR EXISTS(SELECT 1 FROM retained WHERE topic=p.topic AND publication=p.id)))",
-        [],
-        |row| row.get(0),
-    )?;
-    if lost { Err(Fault::Corrupt) } else { Ok(()) }
+/// The contents of a file, from the one pass that a start makes over them. The
+/// page of a row holds a content of up to 4 KB whole: when the file is longer than
+/// the memory, each pass more is all of it read from the disk again.
+pub(crate) struct Contents {
+    /// The number, the identity and the length of each, by number: 48 bytes a
+    /// content, for the time of the check.
+    rows: Vec<(i64, PayloadId, u32)>,
+    pub(crate) bytes: u64,
+    pub(crate) longest: u64,
+}
+
+impl Contents {
+    /// Every row, decoded without its bytes. `accounts` says how many there are,
+    /// and how long together: another file is refused.
+    pub(crate) fn read(conn: &Connection, accounts: &Accounts) -> Result<Self, Fault> {
+        let most = InventoryRows::FORMAT.obligations;
+        let counted = usize::try_from(accounts.payloads)
+            .ok()
+            .filter(|counted| *counted <= most)
+            .ok_or(Fault::Read(ReadError::LimitExceeded))?;
+        let (mut contents, mut bytes, mut longest) = (Vec::new(), 0u64, 0);
+        contents
+            .try_reserve_exact(counted)
+            .map_err(|_| Fault::Read(ReadError::AllocationFailed))?;
+        let mut statement = conn.prepare(PayloadSize::SELECT)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if contents.len() == counted {
+                return Err(Fault::Corrupt);
+            }
+            let (id, size) = stored_rows::payload::<PayloadSize>(row, ReadBudget::complete())?;
+            let length = u32::try_from(size.length).map_err(|_| Corrupt)?;
+            contents.push((row.get("number")?, id, length));
+            longest = longest.max(size.length);
+            bytes = bytes.checked_add(size.length).ok_or(Corrupt)?;
+        }
+        if contents.len() != counted || bytes != accounts.payload_bytes.get() {
+            return Err(Fault::Corrupt);
+        }
+        Ok(Self {
+            rows: contents,
+            bytes,
+            longest,
+        })
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The length of the content that `row` names, by its number in the column
+    /// `at` and its identity in the next.
+    pub(crate) fn named(&self, row: &rusqlite::Row<'_>, at: usize) -> Result<Option<u64>, Fault> {
+        let payload = PayloadId::from_be_slice(reader::borrow_blob(row, at + 1, 32)?)
+            .map_err(|_| Fault::Corrupt)?;
+        let Some(number) = row.get::<_, Option<i64>>(at)? else {
+            return Ok(None);
+        };
+        let found = self.rows.binary_search_by_key(&number, |row| row.0).ok();
+        Ok(found
+            .map(|at| self.rows[at])
+            .filter(|(_, id, _)| *id == payload)
+            .map(|(_, _, length)| u64::from(length)))
+    }
+
+    /// Whether each publication that a copy holds names its content. That of a
+    /// retained value is looked at as these are counted (`counts::retained`).
+    pub(crate) fn check_names(&self, conn: &Connection) -> Result<(), Fault> {
+        let mut statement = conn.prepare("SELECT content,payload,id FROM publications")?;
+        let mut held =
+            conn.prepare("SELECT EXISTS(SELECT 1 FROM obligations WHERE publication=?1)")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if self.named(row, 0)?.is_none()
+                && held.query_row([reader::borrow_blob(row, 2, 32)?], |row| row.get(0))?
+            {
+                return Err(Fault::Corrupt);
+            }
+        }
+        Ok(())
+    }
 }

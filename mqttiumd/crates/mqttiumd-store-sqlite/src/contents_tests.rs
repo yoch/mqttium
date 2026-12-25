@@ -207,6 +207,30 @@ fn a_start_refuses_a_content_that_is_not_the_one_it_names() {
     }
 }
 
+/// The opening has read the whole file, and the recovery trusts it. After a
+/// commit of another program, it looks for itself.
+#[test]
+fn a_recovery_looks_again_at_a_file_that_another_program_changed() {
+    for (damage, sound) in [
+        ("UPDATE payloads SET refs = refs", true),
+        ("DELETE FROM payloads", false),
+    ] {
+        let dir = Dir::new("changed");
+        let path = dir.db("store");
+        let (mut store, ids) = create(&path, roomy());
+        let rev = route(&store);
+        assert!(store.apply(&message(ids, rev, 1, b"copy")).committed_now());
+        drop(store);
+        let (store, _) = SqliteStore::open_under(&path, roomy(), None).expect("as it was written");
+        on_file(&path, damage);
+        match store.recover(None, 64) {
+            Ok(_) => assert!(sound, "{damage}"),
+            Err(RecoveryRefused::Read(ReadError::InvalidData)) => assert!(!sound, "{damage}"),
+            Err(refused) => panic!("{damage}: {refused:?}"),
+        }
+    }
+}
+
 /// No key refuses two contents of one identity: the reading of a state does,
 /// where the second would hide the first.
 #[test]

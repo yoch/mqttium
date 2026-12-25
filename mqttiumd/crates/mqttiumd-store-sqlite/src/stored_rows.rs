@@ -26,6 +26,7 @@ use mqttiumd_store_api::{
     STORED_TOPIC_BYTES, SessionClockAnchor, SessionRecord,
 };
 
+use crate::contents::Contents;
 use crate::{
     Fault, Meta, OpenError, StateMeta, StateRows, Written, blob_exchange, blob_u64,
     check_row_counts, code_cause, code_inbound_phase, code_obligation_phase, code_qos,
@@ -37,15 +38,18 @@ use crate::{
 pub(crate) trait ReadPayload: Clone {
     /// The rows, the identity and the references first.
     const SELECT: &'static str;
-    /// The blobs of a row that a read checks, and the longest each may be.
-    const BLOBS: &'static [(usize, usize)];
+    /// The bytes of `contents` that the rows give, and the most of one row.
+    fn given(contents: &Contents) -> (u64, u64);
 
     fn read(row: &Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault>;
 }
 
 impl ReadPayload for PayloadRecord {
     const SELECT: &'static str = "SELECT id, refs, bytes FROM payloads ORDER BY number";
-    const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8), (2, STORED_PAYLOAD_BYTES)];
+
+    fn given(contents: &Contents) -> (u64, u64) {
+        (contents.bytes, contents.longest)
+    }
 
     fn read(row: &Row<'_>, references: u64, budget: ReadBudget) -> Result<Self, Fault> {
         let most = budget.max_field_bytes;
@@ -57,8 +61,12 @@ impl ReadPayload for PayloadRecord {
 
 /// SQLite finds the length of a value without its pages.
 impl ReadPayload for PayloadSize {
-    const SELECT: &'static str = "SELECT id, refs, length(bytes) FROM payloads ORDER BY number";
-    const BLOBS: &'static [(usize, usize)] = &[(0, 32), (1, 8)];
+    const SELECT: &'static str =
+        "SELECT id, refs, length(bytes), number FROM payloads ORDER BY number";
+
+    fn given(contents: &Contents) -> (u64, u64) {
+        (8 * contents.count() as u64, 8)
+    }
 
     fn read(row: &Row<'_>, references: u64, _: ReadBudget) -> Result<Self, Fault> {
         let length = u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)?;
@@ -92,8 +100,9 @@ impl<'c> StoredRows<'c> {
         budget: ReadBudget,
     ) -> Result<Self, Fault> {
         let meta = read_meta(conn)?;
-        check_row_counts(conn, &meta)?;
-        reader::snapshot::<P>(conn, &meta, budget)?;
+        let contents = check_row_counts(conn, &meta)?;
+        reader::snapshot::<P>(conn, &meta, &contents, budget)?;
+        drop(contents);
         message_expiry::validate(conn, InventoryRows::FORMAT.publications())?;
         Ok(Self {
             conn,
@@ -123,8 +132,8 @@ impl<'c> StoredRows<'c> {
         })
     }
 
-    /// Reads every row, without the bytes of the payloads, and keeps what the
-    /// limits of a run are compared with.
+    /// Reads every row, and keeps what the limits of a run are compared with.
+    /// Those of the payloads were decoded to be measured, and hold no such thing.
     pub(crate) fn held(&self) -> Result<Held, OpenError> {
         let mut subscriptions = BTreeMap::<SessionId, u64>::new();
         let (mut sessions, mut route_targets) = (0, 0);
@@ -140,7 +149,6 @@ impl<'c> StoredRows<'c> {
         self.operations(|_, _| Ok(()))?;
         self.fences(|_| Ok(()))?;
         self.publications(|_, _| Ok(()))?;
-        self.payloads_as(|_, _: &PayloadSize| Ok(()))?;
         self.obligations(|_, _| Ok(()))?;
         self.outbound(|_, _| Ok(()))?;
         self.inbound(|_, _, _| Ok(()))?;
@@ -492,7 +500,10 @@ fn publication(
     Ok((publication_id(row, 0)?, record))
 }
 
-fn payload<P: ReadPayload>(row: &Row<'_>, budget: ReadBudget) -> Result<(PayloadId, P), Fault> {
+pub(crate) fn payload<P: ReadPayload>(
+    row: &Row<'_>,
+    budget: ReadBudget,
+) -> Result<(PayloadId, P), Fault> {
     let id = payload_id(row, 0)?;
     let references = number(row, 1)?;
     Ok((id, P::read(row, references, budget)?))

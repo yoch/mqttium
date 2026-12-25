@@ -868,6 +868,12 @@ struct ScanToken {
     changes: u64,
 }
 
+/// SQLite's count of the commits that other connections made in the file of
+/// `conn`. It has a meaning for `conn` only.
+fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+}
+
 impl ScanToken {
     /// Read inside the read transaction of a page, once its first read
     /// fixed the snapshot: SQLite's count of the commits of other
@@ -878,7 +884,7 @@ impl ScanToken {
     fn read(conn: &Connection) -> Result<Self, Fault> {
         Ok(Self {
             revision: 0,
-            data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+            data_version: data_version(conn)?,
             schema_version: conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?,
             changes: conn.total_changes(),
         })
@@ -2917,6 +2923,9 @@ pub struct SqliteStore {
     /// What the last page of a recovery established of the state it read
     /// (`RecoveryScan`).
     recovery_scan: RefCell<Option<RecoveryScan>>,
+    /// SQLite's count of the commits of other connections when the opening had
+    /// read every row of the file.
+    opened_at: Option<i64>,
     settings: Settings,
     durability: Durability,
     /// Whether the last `transact` stopped on what can pass by itself: a
@@ -3318,6 +3327,7 @@ impl SqliteStore {
             .map_err(OpenError::OverLimit)?;
         let mut store = stored.open()?;
         store.next_limits = (meta.limits != run.limits).then_some(run.limits);
+        store.opened_at = Some(data_version(&store.conn)?);
         Ok((store, meta.session_clock))
     }
 
@@ -3447,6 +3457,7 @@ impl SqliteStore {
             conn,
             caches: RefCell::new(StoreCaches::default()),
             recovery_scan: RefCell::new(None),
+            opened_at: None,
             settings,
             durability: Durability::Available,
             passes: false,
@@ -4246,8 +4257,13 @@ impl SqliteStore {
 
     /// The bounds of an inventory, and the soundness of the claims and of
     /// the expiries of the stored state: checked before any of its pages.
+    /// The opening under the limits of a run has read every row by the same rules:
+    /// only a commit of another program since then asks for more.
     fn check_inventory_bounds(&self, conn: &Connection, meta: &Meta) -> Result<(), Fault> {
-        check_row_counts(conn, meta)?;
+        if self.opened_at == Some(data_version(conn)?) {
+            return Ok(());
+        }
+        drop(check_row_counts(conn, meta)?);
         let orphan: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM outbound c \
              LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
@@ -4361,7 +4377,7 @@ impl SqliteStore {
 /// holds more rows than the format allows is refused. The messages, the
 /// retained ones and the Wills are weighed too, by the lengths their rows give:
 /// a file that counted others is damaged.
-fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
+fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<contents::Contents, Fault> {
     let bounds = InventoryRows::FORMAT;
     count_within(conn, "routes", bounds.routes)?;
     count_within(conn, "sessions", bounds.sessions)?;
@@ -4378,23 +4394,10 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
     if publications > bounds.publications() {
         return Err(Fault::Read(ReadError::LimitExceeded));
     }
-    let (payloads, bytes): (i64, i64) = conn
-        .prepare_cached(
-            "SELECT count(*), coalesce(sum(held), 0) \
-             FROM (SELECT length(bytes) AS held FROM payloads LIMIT ?1)",
-        )?
-        .query_row([past(bounds.obligations)], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
-    let payloads = u64::try_from(payloads).map_err(|_| Fault::Corrupt)?;
-    if payloads > bounds.obligations as u64 {
-        return Err(Fault::Read(ReadError::LimitExceeded));
-    }
+    let contents = contents::Contents::read(conn, &meta.accounts)?;
     let (wills, will_bytes) = counts::wills(conn)?;
-    let (retained, retained_bytes) = counts::retained(conn)?;
+    let (retained, retained_bytes) = counts::retained(conn, &contents)?;
     let counted = Accounts {
-        payloads,
-        payload_bytes: PayloadBytes::new(u64::try_from(bytes).map_err(|_| Fault::Corrupt)?),
         publication_bytes: publication_bytes + counts::replay_places(conn)?,
         wills,
         will_bytes,
@@ -4402,11 +4405,11 @@ fn check_row_counts(conn: &Connection, meta: &Meta) -> Result<(), Fault> {
         retained_bytes,
         ..meta.accounts
     };
-    if counted == meta.accounts {
-        contents::check_names(conn)
-    } else {
-        Err(Fault::Corrupt)
+    if counted != meta.accounts {
+        return Err(Fault::Corrupt);
     }
+    contents.check_names(conn)?;
+    Ok(contents)
 }
 
 /// Every table of the file, decoded, as one `DurableState`. The caller
