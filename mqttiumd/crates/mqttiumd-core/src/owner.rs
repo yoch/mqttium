@@ -3458,22 +3458,20 @@ impl Owner {
         Ok(())
     }
 
+    /// `roll_back_claims`, for the claims of a planned `change` that is not
+    /// applied.
     fn rollback_delegated_change<'o>(
         change: &Change,
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) {
-        if let Some(oracle) = oracle.as_deref_mut()
-            && let Change::Admit { inline_claims, .. } = change
-        {
-            match inline_claims {
-                InlineClaimPlans::None => {}
-                InlineClaimPlans::One(plan) => oracle.rollback(plan.target, plan.packet_id),
-                InlineClaimPlans::Many(plans) => {
-                    for plan in plans {
-                        oracle.rollback(plan.target, plan.packet_id);
-                    }
+        match change {
+            Change::Admit { inline_claims, .. } => Self::roll_back_claims(oracle, inline_claims),
+            Change::Will(change) => {
+                if let will::Change::Submit { claims, .. } = &**change {
+                    Self::roll_back_claims(oracle, claims);
                 }
             }
+            _ => {}
         }
     }
 
