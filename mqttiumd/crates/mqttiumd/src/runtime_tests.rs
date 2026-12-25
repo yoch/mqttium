@@ -116,6 +116,10 @@ struct TurnGate {
     /// It is open for one turn (`grant_turn`).
     once: AtomicBool,
     parks: AtomicU64,
+    /// How often the gate was closed, and the last closing that the writer,
+    /// parked, has seen.
+    closings: AtomicU64,
+    seen: AtomicU64,
     /// The size of each group the writer committed with a consume.
     consume_groups: std::sync::Mutex<Vec<usize>>,
     /// The medium takes no write (a durable store), once the run was told
@@ -161,6 +165,8 @@ impl TurnGate {
             && !self.open.load(Ordering::Acquire)
             && Instant::now() < deadline
         {
+            let closings = self.closings.load(Ordering::Acquire);
+            self.seen.store(closings, Ordering::Release);
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -174,12 +180,14 @@ impl TurnGate {
         }
     }
 
-    /// Closes the gate and waits until the writer is parked at it.
+    /// Closes the gate and waits until the writer is parked at it. It may be
+    /// so already: a gate that was free for less than a millisecond did not let
+    /// it go.
     fn close(&self) {
-        let parks = self.parks.load(Ordering::Acquire);
         self.open.store(false, Ordering::Release);
         self.gated.store(true, Ordering::Release);
-        self.wait_parked(parks);
+        let closing = self.closings.fetch_add(1, Ordering::AcqRel) + 1;
+        Self::wait_writer(|| self.seen.load(Ordering::Acquire) == closing);
     }
 
     /// Lets the writer take one turn, and waits until it is parked again.
@@ -193,12 +201,12 @@ impl TurnGate {
     fn grant(&self) {
         let parks = self.parks.load(Ordering::Acquire);
         self.open.store(true, Ordering::Release);
-        self.wait_parked(parks);
+        Self::wait_writer(|| self.parks.load(Ordering::Acquire) != parks);
     }
 
-    fn wait_parked(&self, parks: u64) {
+    fn wait_writer(parked: impl Fn() -> bool) {
         let deadline = Instant::now() + PATIENCE;
-        while self.parks.load(Ordering::Acquire) == parks {
+        while !parked() {
             assert!(Instant::now() < deadline, "the writer parks at its gate");
             thread::sleep(Duration::from_millis(1));
         }
@@ -208,6 +216,38 @@ impl TurnGate {
     fn free(&self) {
         self.gated.store(false, Ordering::Release);
     }
+}
+
+/// A gate freed and closed again before its writer looked holds the writer all
+/// the same, and `close` returns as soon as the writer has seen it.
+#[test]
+fn a_gate_closed_right_after_it_was_free_is_seen() {
+    let gate = Arc::new(TurnGate::default());
+    let turns = Arc::new(AtomicU64::new(0));
+    let (of_writer, counted) = (Arc::clone(&gate), Arc::clone(&turns));
+    // It ends with the test, which holds the gate until then.
+    let writer = thread::spawn(move || {
+        while Arc::strong_count(&of_writer) > 1 {
+            of_writer.before_turn();
+            counted.fetch_add(1, Ordering::AcqRel);
+            of_writer.idle();
+        }
+    });
+    gate.close();
+    for _ in 0..100 {
+        let began = Instant::now();
+        gate.free();
+        gate.close();
+        assert!(began.elapsed() < PATIENCE / 2, "it waits for its patience");
+        let held = turns.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(3));
+        assert_eq!(turns.load(Ordering::Acquire), held, "a turn, closed");
+        gate.grant();
+        assert_eq!(turns.load(Ordering::Acquire), held + 1, "one turn");
+    }
+    gate.free();
+    drop(gate);
+    writer.join().unwrap();
 }
 
 /// A writer of `mode` whose loop runs on a thread of the test, through `gate`.
