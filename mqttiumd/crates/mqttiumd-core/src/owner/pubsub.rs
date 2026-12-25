@@ -2060,23 +2060,7 @@ impl Owner {
         }
         let mut flight =
             self.retained_qos0_flight(session, origin, packet, absent.into(), draft)?;
-        let message = LiveMessage {
-            access_revision: self.access_revision(),
-            origin: live,
-            topic: topic.clone(),
-            payload: payload.clone(),
-            expiry: *expiry,
-            properties: properties.clone(),
-        };
-        let count = lanes.len();
-        let waits = self.waits_in_queue(&source.client_id, topic, true);
-        let targets = lanes.into_iter();
-        let live = if waits {
-            let retained = Some(flight.place);
-            self.plan_live_behind(&source.client_id, message, targets, retained, draft)?
-        } else {
-            self.plan_live(message, targets, count, draft)?
-        };
+        let live = self.plan_retained_live(session, packet, live, flight.place, lanes, draft)?;
         flight.loss_recorded = selected.is_none();
         Ok(changed(Change::RetainedSubmit {
             connection,
@@ -2084,6 +2068,47 @@ impl Owner {
             live,
         }))
     }
+
+    /// The message of `packet`, whose value the retained command `operation` of
+    /// the session at `session` stores, for the clients of `lanes`. It waits in
+    /// the queues if an older one is there, of its client or retained on its
+    /// topic: a second issue as the first.
+    fn plan_retained_live(
+        &self,
+        session: usize,
+        packet: &InboundPacket,
+        origin: Qos0Origin,
+        operation: OperationId,
+        lanes: alloc::vec::Vec<super::DelegatedQos0Target>,
+        draft: &mut Draft,
+    ) -> Result<Option<Live>, Stop> {
+        let InboundPacket::Publish {
+            topic,
+            payload,
+            expiry,
+            properties,
+            ..
+        } = packet
+        else {
+            return Err(IMPOSSIBLE);
+        };
+        let message = LiveMessage {
+            access_revision: self.access_revision(),
+            origin,
+            topic: topic.clone(),
+            payload: payload.clone(),
+            expiry: *expiry,
+            properties: properties.clone(),
+        };
+        let client_id = &self.sessions.as_slice()[session].client_id;
+        let (count, targets) = (lanes.len(), lanes.into_iter());
+        if self.waits_in_queue(client_id, topic, true) {
+            self.plan_live_behind(client_id, message, targets, Some(operation), draft)
+        } else {
+            self.plan_live(message, targets, count, draft)
+        }
+    }
+
     /// Submits the retained QoS 0 command of `packet` from the session at
     /// `session`, with a copy for each of `targets`, at the current route
     /// revision: the first time, and again under a fresh operation after a
@@ -4821,7 +4846,7 @@ impl Owner {
         }
         let mut stored = self.reissue_targets(kept);
         let mut recorded = kept.loss_recorded;
-        let live = self.plan_noted_subscribers(kept, &mut stored, &mut recorded, draft)?;
+        let lanes = self.noted_subscribers(kept, &mut stored, &mut recorded, draft)?;
         let mut flight = self.retained_qos0_flight(
             session,
             (source.generation, kept.origin.ingress_order),
@@ -4829,6 +4854,12 @@ impl Owner {
             stored.into(),
             draft,
         )?;
+        let origin = Qos0Origin::Volatile {
+            publication: kept.origin,
+        };
+        // Behind what came since, which the queues keep by the operation.
+        let live =
+            self.plan_retained_live(session, &kept.packet, origin, flight.place, lanes, draft)?;
         flight.place = kept.place;
         flight.loss_recorded = recorded;
         Ok(changed(Change::RetainedReissued {
@@ -4860,30 +4891,23 @@ impl Owner {
             .collect()
     }
 
-    /// The second issue of `kept` for the clients that asked for its value
-    /// meanwhile, if they still subscribe to its topic and may read it: by the
-    /// lane of those that are connected, or a copy in `stored` for one that is
+    /// The clients that get the second issue of `kept` because they asked for its
+    /// value meanwhile, if they still subscribe to its topic and may read it: by
+    /// the lane of those that are connected, or a copy in `stored` for one that is
     /// away or owed another copy, which its lane would come after. A value has
     /// RETAIN set, as in any answer to a SUBSCRIBE (MQTT 5.0, 3.8.3.1; MQTT
     /// 3.1.1, [MQTT-3.3.1-8]). A clear answers none: it has the bit of a
     /// message for an established subscription (MQTT 5.0, [MQTT-3.3.1-12] and
     /// [MQTT-3.3.1-13]; MQTT 3.1.1, [MQTT-3.3.1-9]). `recorded` says whether
     /// the message has its record of a loss.
-    fn plan_noted_subscribers(
+    fn noted_subscribers(
         &self,
         kept: &RetainedFlight,
         stored: &mut alloc::vec::Vec<super::routing::Selected>,
         recorded: &mut bool,
         draft: &mut Draft,
-    ) -> Result<Option<Live>, Stop> {
-        let InboundPacket::Publish {
-            topic,
-            payload,
-            expiry,
-            properties,
-            ..
-        } = &kept.packet
-        else {
+    ) -> Result<alloc::vec::Vec<super::DelegatedQos0Target>, Stop> {
+        let InboundPacket::Publish { topic, payload, .. } = &kept.packet else {
             return Err(IMPOSSIBLE);
         };
         let most = self.limits.ok_or(IMPOSSIBLE)?.max_targets as usize;
@@ -4928,21 +4952,7 @@ impl Owner {
             kept.dropped(left_out, Qos0DropReason::CapacityExceeded, draft)?;
             *recorded = true;
         }
-        if lanes.is_empty() {
-            return Ok(None);
-        }
-        let message = LiveMessage {
-            access_revision: self.access_revision(),
-            origin: Qos0Origin::Volatile {
-                publication: kept.origin,
-            },
-            topic: topic.clone(),
-            payload: payload.clone(),
-            expiry: *expiry,
-            properties: properties.clone(),
-        };
-        let count = lanes.len();
-        self.plan_live(message, lanes.into_iter(), count, draft)
+        Ok(lanes)
     }
 
     /// The retained command `operation` has its last answer. Committed, it

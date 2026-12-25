@@ -102,7 +102,9 @@ on `on`, and the store holds `off`.
   copies (`mut-a-late-reader-gets-what-waits`). It gets the second issue of a
   message that the store did not have by then
   (`mut-a-second-issue-goes-to-nobody`), unless a later message of the same
-  client came first. A later command counts once it is stored, not when it is
+  client came first. A second issue has its place in both orders as a message
+  received then: behind the older ones that wait
+  (`mut-a-second-issue-passes-what-waits`). A later command counts once it is stored, not when it is
   received: it may still be refused (`mut-a-note-ends-before-the-answer`). It
   has to be for this reader: one that subscribed after the command was received
   does not get it (`mut-an-answer-ends-every-note`).
@@ -164,6 +166,8 @@ Of `MRetainedValue`:
   way is any of them, not the one that holds the most. Without room the readers
   may end on an older value: that of the message that gave way is missing, and
   the journal has the loss.
+- The room of a second issue that waits. In the code it counts as the others,
+  and may give way: the journal has the loss.
 - A message that ends the second issue of an older one, then gives way itself:
   the reader gets neither, as in `retained-order`.
 - The readers that leave, and those that come back: `MQos0Queue` has them. The
@@ -217,7 +221,8 @@ Of `MRetainedValue`:
 | `Late` | The answer of a command does not come in time, or is lost. | `whoever_publishes_a_receiver_ends_with_the_stored_value` |
 | `Resolve` | The store says what became of the command, and will not execute it later. | `whoever_publishes_a_receiver_ends_with_the_stored_value` |
 | `Outdated` | A fenced message has a newer value after it, and ends. | `whoever_publishes_a_receiver_ends_with_the_stored_value` |
-| `Reissue` | A fenced message is given to the store again (`Owner::plan_fenced_retained_reissue`), and goes to the readers noted for it (`Owner::plan_noted_subscribers`). | `a_refused_message_does_not_end_a_second_issue`, `a_later_message_ends_the_second_issue_for_its_receivers_only` |
+| `Reissue` | A fenced message is given to the store again (`Owner::plan_fenced_retained_reissue`), and goes to the readers noted for it (`Owner::noted_subscribers`), at once or behind what waits (`Owner::plan_retained_live`). | `a_refused_message_does_not_end_a_second_issue`, `a_later_message_ends_the_second_issue_for_its_receivers_only` |
+| `LeaveSecond` | A second issue that waited leaves its queue (`Owner::plan_queue_leave`). | `a_second_issue_waits_behind_an_older_message_without_an_answer` |
 | `Subscribe` | A SUBSCRIBE is given to the store. What needs the routes waits at the door. | `a_reader_that_subscribes_meanwhile_gets_no_older_copy`, `whatever_the_faults_a_subscriber_ends_with_the_stored_value` |
 | `Subscribed` | Its answer: the stored value is sent, and the reader is noted for the messages that the store did not have. | `a_second_issue_reaches_the_client_that_subscribed_meanwhile`, `whatever_the_faults_a_subscriber_ends_with_the_stored_value` |
 | `Done` | Nothing is left to do. | none |
@@ -272,6 +277,7 @@ nothing else is said:
 | `repaired-a-late-reader` | One client, with and without RETAIN, and a reader that subscribes meanwhile | the same |
 | `repaired-two-lost-answers` | The same with two messages, and two lost answers | the same |
 | `repaired-subscribes-again` | A reader that repeats its SUBSCRIBE | the same |
+| `repaired-a-second-issue-waits` | The same, with and without RETAIN, two lost answers and one place for what waits | the same |
 | `mut-…` | The rule named above is left out | the invariant of the sidecar is violated |
 | `known-limit-a-session-passes-what-waits` | A reader at QoS 1, and a Will whose answer is lost | `NothingPassesFromASession` violated |
 | `known-limit-a-session-that-still-waits` | The same, with messages without RETAIN | `NeverBack` violated |
@@ -282,4 +288,5 @@ nothing else is said:
 | `reach-a-stored-command-gives-way` | A stored message at QoS 1 gives way | reached |
 | `reach-a-subscribe-while-copies-wait` | A reader is subscribed while older copies wait | reached |
 | `reach-a-second-issue-to-the-late-reader` | It gets a second issue | reached |
+| `reach-a-second-issue-waits` | A second issue waits | reached |
 | `reach-a-value-twice` | A reader that repeats its SUBSCRIBE gets an older copy | reached |

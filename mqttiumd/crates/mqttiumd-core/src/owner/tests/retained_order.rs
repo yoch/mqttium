@@ -7,7 +7,7 @@ use crate::contract::command::{
     ClaimDelivery, ConsumeDelivery, DeliveryCause, UpdateSubscriptions,
 };
 use crate::contract::message_expiry::MessageTime;
-use crate::contract::pubsub::{WorkCursor, WorkItem};
+use crate::contract::pubsub::{Qos0DropReason, WorkCursor, WorkItem};
 use crate::contract::replay_page::ReplayPage;
 use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
 use crate::contract::will::{WillIntent, WillSpec, WillState};
@@ -89,6 +89,8 @@ struct Flow {
     /// The records of a loss without a target, and the receivers they count.
     dropped: usize,
     missed: u32,
+    /// The target and the reason of each record.
+    lost: Vec<(Option<SessionId>, Qos0DropReason)>,
     /// The transport writes nothing, and what is sent holds its place until
     /// `writes_again`. A delivery shard loses what it is given.
     stuck: bool,
@@ -130,6 +132,7 @@ impl Flow {
             asked: Vec::new(),
             dropped: 0,
             missed: 0,
+            lost: Vec::new(),
             stuck: false,
             unwritten: Vec::new(),
             wills: None,
@@ -281,12 +284,16 @@ impl Flow {
                         self.applied(frame_written(id, connection));
                     }
                     Effect::Qos0Dropped {
-                        target: None,
+                        target,
                         receivers,
+                        reason,
                         ..
                     } => {
-                        self.dropped += 1;
-                        self.missed += receivers;
+                        self.lost.push((target, reason));
+                        if target.is_none() {
+                            self.dropped += 1;
+                            self.missed += receivers;
+                        }
                     }
                     _ => {}
                 }
@@ -689,6 +696,18 @@ impl Flow {
         for (id, connection) in std::mem::take(&mut self.unwritten) {
             self.offer(frame_written(id, connection), None);
         }
+    }
+
+    /// How many messages were lost for want of room, that `session` may miss.
+    fn short_of(&self, session: u64) -> usize {
+        let to_it = |(target, reason): &&(Option<SessionId>, Qos0DropReason)| {
+            target.is_none_or(|target| target.get() == session)
+                && matches!(
+                    reason,
+                    Qos0DropReason::CapacityExceeded | Qos0DropReason::OutputSaturated
+                )
+        };
+        self.lost.iter().filter(to_it).count()
     }
 
     /// The sessions read, and the store commits, until nothing is left.
@@ -1392,7 +1411,14 @@ fn asks_with(flow: &mut Flow, connection: u64, options: u8) -> OperationId {
 }
 
 fn asks_at(flow: &mut Flow, connection: u64, qos: Qos, options: u8) -> OperationId {
-    let mut input = subscribe(connection, 9, ASKED);
+    let input = asking(connection, 9, qos, options);
+    assert!(flow.offer(input, None), "it waits");
+    flow.newest()
+}
+
+/// A SUBSCRIBE of `connection` to `ASKED`.
+fn asking(connection: u64, packet: u16, qos: Qos, options: u8) -> Input {
+    let mut input = subscribe(connection, packet, ASKED);
     if let Input::Packet {
         packet: InboundPacket::Subscribe { filters, .. },
         ..
@@ -1404,8 +1430,7 @@ fn asks_at(flow: &mut Flow, connection: u64, qos: Qos, options: u8) -> Operation
             crate::contract::pubsub::SubscriptionOptions::from_bits(options).expect("options");
         *filters = crate::contract::pubsub::FilterList::copy_from(&[filter]).expect("short");
     }
-    assert!(flow.offer(input, None), "it waits");
-    flow.newest()
+    input
 }
 
 /// A SUBSCRIBE goes behind the commands in flight, whatever flow there is:
@@ -1838,6 +1863,78 @@ fn a_message_at_qos0_passes_those_at_qos1_that_wait() {
     let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
     assert_eq!(had, [&b"off"[..], b"first", b"on"]);
     assert_eq!(flow.value(), Some(&b"off"[..]));
+}
+
+/// A reader is up to date once its session is read to the end, also when another
+/// client subscribes meanwhile: its first message is in order.
+#[test]
+fn a_reader_is_up_to_date_while_another_client_subscribes() {
+    let mut flow = Flow::new();
+    flow.world.owner.enable_inline_claims();
+    asks_at(&mut flow, 11, Qos::AtLeastOnce, 0);
+    flow.commit();
+    asks_at(&mut flow, 12, Qos::AtLeastOnce, 0);
+    flow.read();
+    flow.commit();
+    flow.run();
+    assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"on"));
+    assert_eq!(claimed(flow.lane[0].1.recipe.get()).len(), 2);
+    assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"off"));
+    flow.run();
+    for to in [11, 12] {
+        let had = flow.frames.iter().filter(|frame| frame.0 == to);
+        let had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
+        assert_eq!(had, [&b"on"[..], b"off"], "to {to}");
+    }
+}
+
+/// A retained message waits in memory behind one whose answer is late, and gives
+/// its room to another; its command is fenced. A client subscribes again
+/// meanwhile, and reads the value before it. The second issue comes to it behind
+/// the older message, not before.
+#[test]
+fn a_second_issue_waits_behind_an_older_message_without_an_answer() {
+    for gives_way in [true, false] {
+        let accepting = if gives_way {
+            3 * pubsub::RECEIVER_BYTES
+        } else {
+            1 << 22
+        };
+        let mut flow = Flow::of(burst_world_with(1 << 22, accepting, Qos::AtMostOnce));
+        for connection in [11, 12] {
+            asks_at(&mut flow, connection, Qos::AtMostOnce, 0);
+            flow.commit();
+        }
+        assert!(flow.publish(Qos::AtLeastOnce, ASKED, b"on"));
+        let on = flow.newest();
+        let done = flow.execute();
+        flow.answer(done, StoreOutcome::PendingOrUnknown);
+        flow.from = 11;
+        assert!(flow.publish(Qos::AtMostOnce, ASKED, b"off"));
+        let off = flow.newest();
+        let _ = flow.lane.pop_back();
+        flow.fire(off);
+        flow.from = CONN;
+        assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"more"));
+        assert_eq!(flow.missed, if gives_way { 2 } else { 0 });
+        asks_at(&mut flow, 12, Qos::AtMostOnce, 0);
+        flow.commit();
+        assert_eq!(flow.frames, [(12, b"on".to_vec(), true)]);
+        flow.frames.clear();
+        flow.fire(off);
+        flow.commit();
+        assert_eq!(flow.stored[ASKED], b"off");
+        assert_eq!(flow.frames, [], "gives way: {gives_way}");
+        flow.fire(on);
+        flow.run();
+        let had = flow.frames.iter().filter(|frame| frame.0 == 12);
+        let mut had: Vec<_> = had.map(|(_, value, _)| &value[..]).collect();
+        assert_eq!(had.remove(0), b"on");
+        // No order binds it to `off`, which is of another client.
+        had.retain(|value| *value != b"more");
+        assert_eq!(had, [b"off"].repeat(if gives_way { 1 } else { 2 }));
+        assert!(flow.world.owner.qos0_queues.is_settled());
+    }
 }
 
 /// The copies of a message are for the readers that were there when it was
@@ -2587,6 +2684,107 @@ fn whoever_publishes_a_receiver_ends_with_the_stored_value() {
     assert!(
         unknown > 1000 && waited > 1000 && short > 200,
         "{unknown} {waited} {short}"
+    );
+}
+
+/// Two clients publish on one topic, at QoS 0 and 1, with RETAIN and without, the
+/// store refuses or its answers are lost, and there may be little room. A client
+/// at QoS 0 subscribes again at any moment, goes and comes back. Whatever it loses for
+/// want of room, the messages come in the order they were published, and once the
+/// commands are decided it ends with the stored value if that came as one of them.
+/// If it lost nothing on its connection, it ends with it once it has subscribed.
+#[test]
+fn whoever_subscribes_again_ends_with_the_stored_value() {
+    let (mut ended, mut again, mut short) = (0, 0, 0);
+    for seed in 1..=300u64 {
+        let mut random = Random(seed);
+        let accepting = if seed % 2 == 0 {
+            4 * pubsub::RECEIVER_BYTES
+        } else {
+            1 << 22
+        };
+        let mut flow = Flow::of(burst_world_with(1 << 22, accepting, Qos::AtMostOnce));
+        for connection in [11, 12] {
+            asks_at(&mut flow, connection, Qos::AtMostOnce, 0);
+            flow.commit();
+        }
+        let mut to = 12;
+        let mut retained = Vec::new();
+        // What it had lost at its connection, and which SUBSCRIBE was the last.
+        let mut connected = 0;
+        let mut asked = Some(flow.asked.len());
+        for turn in 1..=60u8 {
+            match random.below(10) {
+                0..4 => {
+                    flow.from = [CONN, 11][random.below(2)];
+                    let qos = [Qos::AtMostOnce, Qos::AtLeastOnce][random.below(2)];
+                    let retain = random.below(4) > 0;
+                    if flow.send(qos, retain, ASKED, &[turn]) && retain {
+                        retained.push(vec![turn]);
+                    }
+                }
+                4 | 5 if !flow.lane.is_empty() => {
+                    flow.commit();
+                }
+                6 if !flow.lane.is_empty() => {
+                    let done = flow.execute();
+                    flow.answer(done, StoreOutcome::PendingOrUnknown);
+                }
+                7 => {
+                    let before = flow.asked.len();
+                    let packet = u16::from(turn) + 1;
+                    if flow.offer(asking(to, packet, Qos::AtMostOnce, 0), None) {
+                        asked = Some(before + 1);
+                    }
+                }
+                8 if random.below(3) == 0
+                    && flow.world.owner.pubsub.deliveries.is_empty()
+                    && flow.world.owner.pubsub.qos0_holds.is_empty() =>
+                {
+                    close_wide(&mut flow.world, to);
+                    let _ = flow.world.drain();
+                    to += 1;
+                    (connected, asked) = (flow.short_of(3), None);
+                    for _ in 0..random.below(3) {
+                        if flow.publish(Qos::AtMostOnce, ASKED, &[turn]) {
+                            retained.push(vec![turn]);
+                        }
+                    }
+                    assert!(flow.offer(connect(to, b"p1-c"), None));
+                    assert!(flow.offer(product_settings(to, 8), None));
+                }
+                _ => {
+                    let waiting = flow.waiting();
+                    if !waiting.is_empty() {
+                        flow.fire(waiting[random.below(waiting.len())]);
+                    }
+                }
+            }
+        }
+        flow.settle();
+        flow.run();
+        assert_eq!(flow.waiting(), [], "seed {seed}: one is not decided");
+        assert!(flow.world.owner.qos0_queues.is_settled(), "seed {seed}");
+        again += flow.asked.len();
+        let had = (flow.frames.iter())
+            .filter(|(connection, value, _)| *connection == to && retained.contains(value));
+        let had: Vec<_> = had.map(|(_, value, retain)| (value, retain)).collect();
+        // RETAIN is set in what a SUBSCRIBE brings.
+        let live = had.iter().filter(|(_, retain)| !**retain);
+        let live: Vec<_> = live.map(|(value, _)| *value).collect();
+        assert!(live.is_sorted(), "seed {seed}");
+        let stored = flow.stored.get(ASKED);
+        let whole = connected == flow.short_of(3);
+        let subscribed = asked.is_some_and(|at| at <= flow.asked.len());
+        if stored.is_some_and(|value| live.contains(&value)) || whole && subscribed {
+            assert_eq!(had.last().map(|(value, _)| *value), stored, "seed {seed}");
+            ended += 1;
+            short += usize::from(!whole);
+        }
+    }
+    assert!(
+        ended > 200 && again > 1000 && short > 50,
+        "{ended} {again} {short}"
     );
 }
 

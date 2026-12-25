@@ -51,7 +51,8 @@
       ],
       "disabled_actions": {
         "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
-        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
       }
     },
     {
@@ -71,7 +72,8 @@
       ],
       "disabled_actions": {
         "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
-        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
       }
     },
     {
@@ -92,7 +94,8 @@
       "disabled_actions": {
         "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
         "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
-        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
       }
     },
     {
@@ -113,11 +116,31 @@
       "disabled_actions": {
         "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
         "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
-        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
       }
     },
     {
       "config": "MRetainedValue-repaired-subscribes-again.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-a-second-issue-waits.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -191,7 +214,8 @@
       "disabled_actions": {
         "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
         "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
-        "Subscribed": "every reader is there from the start; tested in repaired-the-readers"
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
       }
     },
     {
@@ -371,6 +395,18 @@
       ]
     },
     {
+      "config": "MRetainedValue-mut-a-second-issue-passes-what-waits.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_waits_behind_an_older_message_without_an_answer"
+        }
+      ]
+    },
+    {
       "config": "MRetainedValue-mut-an-answer-does-not-wait.cfg",
       "kind": "guard",
       "expect": "violation",
@@ -495,6 +531,12 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoSecondIssueToTheLateReaderWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-second-issue-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSecondIssueWaitsWitness"
     },
     {
       "config": "MRetainedValue-reach-a-subscribe-while-copies-wait.cfg",

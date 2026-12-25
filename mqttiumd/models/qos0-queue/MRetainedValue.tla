@@ -23,7 +23,8 @@
 (* command that is fenced is refused to its client. A retained message at  *)
 (* QoS 0 is given to the store again, once the later ones of its topic have*)
 (* their answer, and never over a newer value (`MRetainedOrder'). Its      *)
-(* second issue goes to the readers that subscribed meanwhile.             *)
+(* second issue goes to the readers that subscribed meanwhile, and takes   *)
+(* its place in both orders as a message received then.                    *)
 (*                                                                         *)
 (* The step that lets a message leave is asked for by the events that may  *)
 (* allow it, and `look' says so: a wake that is lost shows. It comes before*)
@@ -67,6 +68,7 @@ Mutations == {
     "an-order-for-each-connection",
     "a-late-reader-gets-what-waits",
     "a-second-issue-goes-to-nobody",
+    "a-second-issue-passes-what-waits",
     "a-refused-message-is-sent",
     "a-note-ends-before-the-answer",
     "an-answer-ends-every-note",
@@ -82,6 +84,8 @@ VARIABLES
     done,           \* the commands that the store has executed
     value,          \* [Topics -> the message that the store holds, 0 for the value of before]
     queue,          \* the messages whose copies wait
+    second,         \* [1..N -> how many messages there were when its second issue began to wait, 0
+                    \* if it does not]
     look,           \* BOOLEAN: the step that lets them leave is asked for
     sub,            \* the subscription of "late": "no", "sent", "in"
     found,          \* the value that its SUBSCRIBE found in the store
@@ -96,13 +100,14 @@ VARIABLES
     wrong,          \* history: the readers that got a message of a client after a later one
     back,           \* history: the readers that got a retained message after a newer one, and
                     \* "passed" for "acks", if the newer one came from its session
+    again,          \* history: the messages that "late" got a second issue of
     dropped,        \* the messages that gave way
     faults
 
 store == <<lane, answers, done, value>>
-memory == <<queue, look>>
+memory == <<queue, second, look>>
 late == <<sub, found, asked, forLate, noted, had>>
-seenBy == <<last, seen, wrong, back>>
+seenBy == <<last, seen, wrong, back, again>>
 vars == <<msgs, known, store, memory, late, conn, seenBy, dropped, faults>>
 
 \* A message of the client p on the topic t, "qos0", "qos1" or "will", with RETAIN or not.
@@ -126,12 +131,12 @@ Init ==
     /\ Mutation \in Mutations /\ Readers \subseteq {"early", "acks", "late"}
     /\ msgs = <<>> /\ known = [i \in Items |-> "none"]
     /\ lane = <<>> /\ answers = <<>> /\ done = {} /\ value = [t \in Topics |-> 0]
-    /\ queue = {} /\ look = FALSE
+    /\ queue = {} /\ second = [i \in Items |-> 0] /\ look = FALSE
     /\ sub = (IF Again THEN "in" ELSE "no") /\ found = 0 /\ asked = FALSE
     /\ forLate = {} /\ noted = {} /\ had = [i \in Items |-> 0]
     /\ conn = [p \in Clients |-> 1]
     /\ last = [r \in Readers |-> [t \in Topics |-> 0]] /\ seen = [r \in Readers |-> {}]
-    /\ wrong = {} /\ back = {} /\ dropped = {} /\ faults = 0
+    /\ wrong = {} /\ back = {} /\ again = {} /\ dropped = {} /\ faults = 0
 
 -----------------------------------------------------------------------------
 \* The two orders. They are asked of a list of messages `q', since a message that has just come is
@@ -167,12 +172,22 @@ Open(q, i, w, k, d) ==
 \* Nothing before i holds it back: `w' waits, `k' is known, `d' was given up.
 IsFree(q, i, w, k, d) ==
     /\ \A j \in w : j < i => ~SameClient(q[j], q[i])
+    /\ \A j \in Items : second[j] # 0 /\ second[j] < i => ~SameClient(q[j], q[i])
+                                                         /\ ~SameTopic(q[j], q[i])
     /\ Mutation # "only-its-client-counts" =>
            \A j \in 1..(i - 1) : SameTopic(q[j], q[i]) => ~Open(q, j, w, k, d)
 Answered(what) ==
     what = "stored" \/ (what = "refused" /\ Mutation = "a-refused-message-is-sent")
 MayLeave(q, i, w, k, d) == (Command(q[i]) => Answered(k[i])) /\ IsFree(q, i, w, k, d)
-SomeMayLeave == \E i \in queue : MayLeave(msgs, i, queue, known, dropped)
+\* Nothing holds back the second issue of i, which came once there were `at' messages.
+SecondIsFree(i, at) ==
+    /\ \A j \in 1..at : /\ j \in queue => ~SameClient(msgs[j], msgs[i])
+                        /\ SameTopic(msgs[j], msgs[i]) => ~Open(msgs, j, queue, known, dropped)
+    /\ \A j \in Items \ {i} : second[j] \in 1..at /\ j < i => /\ ~SameClient(msgs[j], msgs[i])
+                                                             /\ ~SameTopic(msgs[j], msgs[i])
+SomeMayLeave ==
+    \/ \E i \in queue : MayLeave(msgs, i, queue, known, dropped)
+    \/ \E i \in Items : second[i] # 0 /\ SecondIsFree(i, second[i])
 
 \* The step is asked for, unless there is nothing to do.
 Looks(asks) == look' = ((look \/ asks) /\ SomeMayLeave')
@@ -220,7 +235,8 @@ Sends(w, q, to, R) ==
 Now == [last |-> last, seen |-> seen, wrong |-> wrong, back |-> back]
 Send(q, to) ==
     LET w == Sends(Now, q, to, Readers)
-    IN last' = w.last /\ seen' = w.seen /\ wrong' = w.wrong /\ back' = w.back
+    IN /\ last' = w.last /\ seen' = w.seen /\ wrong' = w.wrong /\ back' = w.back
+       /\ UNCHANGED again
 \* "late" gets the value i, whatever it had from the client of i.
 SendValue(i) ==
     /\ last' = [last EXCEPT !["late"][1] = i]
@@ -265,6 +281,7 @@ Receive(x) ==
     \* A command ends them once it is stored (`Knows').
     /\ Notes(q, i, /\ i \in l
                    /\ ~Command(x) \/ (Mutation = "a-note-ends-before-the-answer" /\ ~x.r))
+    /\ UNCHANGED second
     /\ Looks(full /\ Mutation # "a-loss-asks-for-no-look")
     /\ UNCHANGED <<answers, done, value, sub, found, asked, conn, faults>>
 
@@ -272,7 +289,7 @@ Receive(x) ==
 Leave(i) ==
     /\ look /\ i \in queue /\ MayLeave(msgs, i, queue, known, dropped)
     /\ queue' = queue \ {i}
-    /\ UNCHANGED <<msgs, known, store, late, conn, dropped, faults>>
+    /\ UNCHANGED <<msgs, known, store, second, late, conn, dropped, faults>>
     /\ LET to == FromMemory(msgs, i, IF Mutation = "a-late-reader-gets-what-waits" /\ sub = "in"
                                         /\ msgs[i].t = 1
                                      THEN forLate \cup {i} ELSE forLate)
@@ -281,12 +298,19 @@ Leave(i) ==
                                     /\ MayLeave(msgs, j, queue', known, dropped)
        IN look' = (SomeMayLeave' /\ (Mutation = "a-message-that-leaves-asks-for-its-queue" => its))
 
+\* So does a second issue.
+LeaveSecond(i) ==
+    /\ look /\ second[i] # 0 /\ SecondIsFree(i, second[i])
+    /\ second' = [second EXCEPT ![i] = 0]
+    /\ UNCHANGED <<msgs, known, store, queue, late, conn, dropped, faults>>
+    /\ SendValue(i) /\ again' = again \cup {i} /\ look' = SomeMayLeave'
+
 \* The connection of a client ends, and it has another one. What it published stays.
 EndsNow(p) ==
     /\ p \in Ends /\ conn[p] = 1 /\ conn' = [conn EXCEPT ![p] = 2]
     /\ queue' = IF Mutation = "an-end-takes-its-messages"
                 THEN {i \in queue : msgs[i].p # p \/ Command(msgs[i])} ELSE queue
-    /\ UNCHANGED <<msgs, known, store, late, seenBy, dropped, faults>>
+    /\ UNCHANGED <<msgs, known, store, second, late, seenBy, dropped, faults>>
     /\ Looks(queue' # queue)
 
 -----------------------------------------------------------------------------
@@ -345,12 +369,12 @@ Knows(i, what) ==
         w == Sends(Now, msgs, [r \in Readers |-> IF r = "acks" THEN its ELSE {}], Readers)
         rest == IF none /\ Mutation # "a-refused-message-is-sent" THEN queue \ {i} ELSE queue
         full == Command(msgs[i]) /\ Full(msgs, i, rest, k, dropped)
-    IN /\ known' = k /\ UNCHANGED msgs
+    IN /\ known' = k /\ UNCHANGED <<msgs, second>>
        /\ IF full
           THEN \E out \in GivesWay(msgs, i, rest, k, dropped) :
                    queue' = rest \ {out} /\ dropped' = dropped \cup {out}
           ELSE queue' = rest /\ UNCHANGED dropped
-       /\ last' = w.last /\ seen' = w.seen /\ wrong' = w.wrong
+       /\ last' = w.last /\ seen' = w.seen /\ wrong' = w.wrong /\ UNCHANGED again
        /\ back' = IF TooSoon(its) THEN w.back \cup {"acks"} ELSE w.back
        /\ IF Command(msgs[i]) /\ ~msgs[i].r /\ what = "stored"
           THEN Notes(msgs, i, i \in forLate \/ Mutation = "an-answer-ends-every-note")
@@ -397,16 +421,19 @@ Reissue(i) ==
     /\ \A j \in SameValue(i) : /\ j > i => known[j] \notin Undecided
                                /\ j < i => known[j] # "fenced"
     /\ known' = [known EXCEPT ![i] = "given"] /\ lane' = Append(lane, i)
-    /\ LET again == MaxOf({j \in SameValue(i) : known[j] = "fenced"})
-           yes == /\ i \in noted /\ ~(had[i] # 0 /\ again >= had[i])
+    /\ LET newest == MaxOf({j \in SameValue(i) : known[j] = "fenced"})
+           yes == /\ i \in noted /\ ~(had[i] # 0 /\ newest >= had[i])
                   /\ Mutation # "a-second-issue-goes-to-nobody"
            older == {j \in noted : yes /\ j < i /\ msgs[j].t = msgs[i].t}
-       IN /\ IF yes THEN SendValue(i) ELSE UNCHANGED seenBy
+           waits == /\ yes /\ ~SecondIsFree(i, Len(msgs))
+                    /\ Mutation # "a-second-issue-passes-what-waits"
+       IN /\ IF yes /\ ~waits THEN SendValue(i) /\ again' = again \cup {i} ELSE UNCHANGED seenBy
+          /\ second' = IF waits THEN [second EXCEPT ![i] = Len(msgs)] ELSE second
           /\ noted' = noted \ ({i} \cup {j \in older : msgs[j].p = msgs[i].p})
           /\ had' = [j \in Items |-> IF j \in older /\ msgs[j].p # msgs[i].p /\ had[j] = 0
                                      THEN i ELSE had[j]]
-    /\ UNCHANGED <<msgs, answers, done, value, memory, sub, found, asked, forLate, conn, dropped,
-                   faults>>
+    /\ UNCHANGED <<msgs, answers, done, value, queue, look, sub, found, asked, forLate, conn,
+                   dropped, faults>>
 
 -----------------------------------------------------------------------------
 \* The reader that subscribes meanwhile
@@ -425,7 +452,7 @@ Subscribed ==
     /\ noted' = {i \in Got : /\ msgs[i].r /\ msgs[i].t = 1 /\ ~Command(msgs[i])
                              /\ known[i] \in Undecided \cup {"fenced"}}
     /\ had' = [i \in Items |-> 0]
-    /\ IF found = 0 THEN UNCHANGED seenBy ELSE SendValue(found)
+    /\ IF found = 0 THEN UNCHANGED seenBy ELSE SendValue(found) /\ UNCHANGED again
     /\ UNCHANGED <<msgs, known, lane, done, value, memory, found, asked, forLate, conn, dropped,
                    faults>>
 
@@ -433,12 +460,14 @@ Subscribed ==
 \* Nothing is on its way any more. A message whose second issue is still to come is.
 Quiet ==
     /\ lane = <<>> /\ answers = <<>> /\ queue = {} /\ sub # "sent"
+    /\ \A i \in Items : second[i] = 0
     /\ \A i \in Got : known[i] \notin Undecided \cup {"fenced"}
 Done == Quiet /\ Len(msgs) = N /\ UNCHANGED vars
 
 Next ==
     \/ \E x \in Kinds : Receive(x)
-    \/ \E i \in Items : Leave(i) \/ Late(i) \/ Resolve(i) \/ Outdated(i) \/ Reissue(i)
+    \/ \E i \in Items : Leave(i) \/ LeaveSecond(i) \/ Late(i) \/ Resolve(i) \/ Outdated(i)
+                         \/ Reissue(i)
     \/ \E p \in Clients : EndsNow(p)
     \/ \E k \in 1..Group, fails \in BOOLEAN : Serve(k, fails)
     \/ Answer \/ Subscribe \/ Subscribed \/ Done
@@ -453,20 +482,21 @@ TypeOK ==
     /\ known \in [Items -> {"none", "given", "unknown", "fenced", "stored", "refused",
                             "outdated"}]
     /\ value \in [Topics -> 0..N] /\ found \in 0..N /\ look \in BOOLEAN
-    /\ faults \in 0..MaxFaults /\ sub \in {"no", "sent", "in"}
+    /\ second \in [Items -> 0..N] /\ faults \in 0..MaxFaults /\ sub \in {"no", "sent", "in"}
 
 \* The store holds the last retained message of each topic that it did not refuse.
 TheLastIsStored ==
     Quiet => \A t \in Topics :
         value[t] = MaxOf({i \in Got : msgs[i].r /\ msgs[i].t = t /\ known[i] # "refused"})
 
-\* Every reader ends on the value of the store, unless its copy of that very message gave way, or
+\* Every reader ends on the value of the store, unless its only copy of it gave way, or
 \* "acks" had it from its session before an older one from memory. "late" does not get a second
 \* issue after a later message of the same client, retained or not.
 EveryReaderEndsOnTheValue ==
     Quiet => \A r \in Readers, t \in Topics :
         \/ last[r][t] = value[t]
-        \/ value[t] \in dropped /\ r \in FromMemory(msgs, value[t], forLate)
+        \/ /\ value[t] \in dropped /\ r \in FromMemory(msgs, value[t], forLate)
+           /\ r = "late" => value[t] \notin again
         \/ r # "early" /\ t # 1
         \/ r = "late" /\ sub = "no"
         \/ r = "acks" /\ "passed" \in back
@@ -494,14 +524,21 @@ WhatWaitsHasRoom ==
 
 \* What waits, waits for the answer of a command: its own, or that of an older message of its topic
 \* that is linked to it, of the same client or with RETAIN as itself, or by others that wait.
-RECURSIVE WaitsForAnAnswer(_)
-WaitsForAnAnswer(i) ==
-    \/ Command(msgs[i]) /\ known[i] \in Undecided
-    \/ \E j \in 1..(i - 1) :
-           /\ msgs[j].t = msgs[i].t /\ ((msgs[j].r /\ msgs[i].r) \/ msgs[j].p = msgs[i].p)
-           /\ j \in queue \/ (msgs[j].r /\ Command(msgs[j]) /\ known[j] \in Undecided)
-           /\ WaitsForAnAnswer(j)
-NobodyWaitsForNothing == look \/ \A i \in queue : WaitsForAnAnswer(i)
+\* `at' is the number of the messages before it: more than i - 1 for a second issue.
+RECURSIVE WaitsForAnAnswer(_, _)
+WaitsForAnAnswer(i, at) ==
+    LET linked(j) == msgs[j].t = msgs[i].t /\ ((msgs[j].r /\ msgs[i].r) \/ msgs[j].p = msgs[i].p)
+    IN \/ at < i /\ Command(msgs[i]) /\ known[i] \in Undecided
+       \/ \E j \in 1..at :
+              /\ linked(j) /\ WaitsForAnAnswer(j, j - 1)
+              /\ j \in queue \/ (msgs[j].r /\ Command(msgs[j]) /\ known[j] \in Undecided)
+       \/ \E j \in Items :
+              /\ second[j] \in 1..at /\ (second[j] < at \/ j < i)
+              /\ linked(j) /\ WaitsForAnAnswer(j, second[j])
+NobodyWaitsForNothing ==
+    \/ look
+    \/ /\ \A i \in queue : WaitsForAnAnswer(i, i - 1)
+       /\ \A i \in Items : second[i] # 0 => WaitsForAnAnswer(i, second[i])
 
 -----------------------------------------------------------------------------
 \* Situations that must be reached
@@ -523,5 +560,6 @@ NoStoredCommandGivesWayWitness == \A i \in dropped : ~Command(msgs[i])
 NoSubscribeWhileCopiesWaitWitness == ~(sub = "in" /\ asked /\ queue \ forLate # {})
 NoSecondIssueToTheLateReaderWitness ==
     ~(\E i \in Got : i \notin forLate \cup {found} /\ last["late"][1] = i)
+NoSecondIssueWaitsWitness == \A i \in Items : second[i] = 0
 NoValueTwiceWitness == "late" \notin back
 =============================================================================
