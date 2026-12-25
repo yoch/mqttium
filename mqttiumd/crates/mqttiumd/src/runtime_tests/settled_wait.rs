@@ -158,14 +158,14 @@ pub(super) fn passes_until_gone(
     passes_until_wait(runtime)
 }
 
-/// Lets the transports and the store finish what the set-up started, then
-/// restarts the periodic scans so that none falls due during the passes a
-/// case observes.
+/// Lets the transports and the store finish what the set-up started, the
+/// first read of the Wills included, then restarts the periodic scans so that
+/// none falls due during the passes a case observes.
 #[track_caller]
 pub(super) fn quiesce(runtime: &mut Runtime<'_>) {
     let deadline = Instant::now() + PATIENCE;
     let mut quiet = 0;
-    while quiet < 5 || !runtime.retiring.is_empty() {
+    while quiet < 5 || !runtime.retiring.is_empty() || runtime.will_discovery_startable() {
         assert!(Instant::now() < deadline, "the set-up did not settle");
         let before = runtime.progress;
         runtime.turn_at(Instant::now()).unwrap();

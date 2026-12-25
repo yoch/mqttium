@@ -12,7 +12,7 @@ pub(crate) mod lease_trace;
 mod notices;
 
 use notices::Notices;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,20 +29,22 @@ use mqttiumd_contract::access::SharedAccess;
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes, WorkUnits};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::{
-    CloseReason, Effect, EffectSink, FrameProgress, Input, Outbox, SubmitBlock, SubmitResult,
+    CloseReason, Effect, EffectSink, FrameProgress, Input, Outbox, OwnedEffect, SubmitBlock,
+    SubmitResult,
 };
 use mqttiumd_contract::flat_map::{ScopedFlatMap, SegmentedMap, SegmentedSet};
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, EffectId, LogicalDuration,
     LogicalOwnerId, LogicalTime, OperationId, OutboundPacketId, Revision, SessionId,
 };
-use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageTime};
+use mqttiumd_contract::live::{Freed, LiveFrame, OutputMark, Qos0Frame};
+use mqttiumd_contract::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::{InboundPacket, OutboundFrame, SharedBytes};
 use mqttiumd_contract::properties::PublishProperties;
 #[cfg(test)]
-use mqttiumd_contract::pubsub::Qos0Origin;
-use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason};
+use mqttiumd_contract::pubsub::LiveOrigin;
+use mqttiumd_contract::pubsub::{PubackTarget, Qos0DropReason, Qos0Origin};
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
@@ -53,7 +55,7 @@ use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
 
 use crate::codec::{self, Bounds, Packet, Version};
-use crate::emission::Lent;
+use crate::emission::{Lent, Taken};
 use crate::events::Events;
 use crate::net::{
     self, OutgoingHandle, ShardInbox, ShardIoEvent, ShardIoRoute, Write, WriteExpiry, WriteReport,
@@ -80,6 +82,7 @@ const BOUNDS: Bounds = Bounds {
     max_packet: net::MAX_PACKET_BYTES,
     max_client_id: crate::writer::MAX_CLIENT,
     max_topic: crate::writer::MAX_TOPIC,
+    max_filters: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
     max_payload: crate::writer::MAX_PAYLOAD,
 };
 
@@ -92,6 +95,8 @@ pub(crate) struct InlineClaimLease {
     acked_dirty_seq: SyncAtomicU64,
     eligible_gen: SyncAtomicU64,
     in_flight: SyncAtomicU32,
+    /// Twice the window of the client: as many again are claimed before they
+    /// have their place.
     preclaim_cap: SyncAtomicU32,
     used_pi: [SyncAtomicU64; 8],
     /// Deliveries of the session its shard finished or expired that the
@@ -131,8 +136,9 @@ impl InlineClaimLease {
     }
 
     #[inline]
-    fn try_reserve(&self) -> Option<(ConnectionGeneration, OutboundPacketId)> {
+    fn try_reserve(&self, at_once: bool) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         self.try_reserve_inner(
+            at_once,
             #[cfg(all(loom, test))]
             ReserveMutant::None,
         )
@@ -141,6 +147,7 @@ impl InlineClaimLease {
     #[inline]
     fn try_reserve_inner(
         &self,
+        at_once: bool,
         #[cfg(all(loom, test))] mutant: ReserveMutant,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         let dirty = self.dirty_seq.load(SyncOrdering::Relaxed);
@@ -164,6 +171,7 @@ impl InlineClaimLease {
             return None;
         }
         let cap = self.preclaim_cap.load(SyncOrdering::Relaxed);
+        let cap = if at_once { cap / 2 } else { cap };
         #[cfg(all(loom, test))]
         let check_cap = !matches!(mutant, ReserveMutant::SkipInFlightCapCheck);
         // The planted defect of the `inline-lease` trace check
@@ -357,6 +365,7 @@ pub(crate) enum CoordToShard {
     InlineCommitted {
         topic: SharedBytes,
         payload: SharedBytes,
+        expiry: Option<MessageExpiry>,
         properties: Option<Arc<PublishProperties>>,
         claims: Vec<DelegatedClaim>,
     },
@@ -386,22 +395,22 @@ pub(crate) enum ShardTest {
         reached: mpsc::SyncSender<()>,
         release: mpsc::Receiver<()>,
     },
-    /// Park one volatile QoS 0 message in `pending_qos0` with `NeedCapacity`
+    /// Park one volatile QoS 0 message before the core with `NeedCapacity`
     /// held active so shutdown must decide its outcome cleanly.
     ParkQos0BehindNeedCapacity {
-        origin: Qos0Origin,
+        origin: LiveOrigin,
         target: SessionId,
     },
-    /// Park one committed inline claim in `pending_inline` with
+    /// Park one committed inline claim before the core with
     /// `NeedCapacity` held active so shutdown must decide its outcome.
     ParkInlineBehindNeedCapacity { claim: DelegatedClaim },
     /// Hold every committed inline claim the shard receives from now on
-    /// in `pending_inline`, behind `NeedCapacity`.
+    /// before the core, behind `NeedCapacity`.
     HoldInlineBehindNeedCapacity,
     /// Stop holding the committed inline claims: those held are applied
     /// from the next pass.
     ReleaseHeldInline,
-    /// Send the packet identifiers of the claims in `pending_inline`.
+    /// Send the packet identifiers of the claims that wait for the core.
     PendingInline(mpsc::SyncSender<Vec<u16>>),
     /// Offer a request (`Request::Stop`, which commits nothing) to the
     /// writer on this shard's request lane, and send whether the lane took
@@ -882,11 +891,11 @@ impl SteppedShard {
             .and_then(|worker| worker.timers.earliest())
     }
 
-    /// The committed inline claims the shard holds in `pending_inline`.
+    /// The committed inline claims that wait for the core of the shard.
     pub(crate) fn pending_inline_for_test(&self) -> usize {
         self.worker
             .as_ref()
-            .map_or(0, |worker| worker.pending_inline.len())
+            .map_or(0, |worker| worker.waiting.claims().count())
     }
 }
 
@@ -948,6 +957,7 @@ struct HeldClaim {
     claim: DelegatedClaim,
     topic: SharedBytes,
     payload: SharedBytes,
+    expiry: Option<MessageExpiry>,
     properties: Option<Arc<PublishProperties>>,
 }
 
@@ -1331,7 +1341,7 @@ impl ShardPool {
                         .get(&operation)
                         .map(|record| &record.decision),
                     Some(mqttiumd_store_api::Decision::Committed(
-                        CommitFacts::PublicationAdmitted { .. }
+                        CommitFacts::PublicationAdmitted { .. } | CommitFacts::WillPublished { .. }
                     ))
                 )
             });
@@ -1541,6 +1551,7 @@ impl ShardPool {
                         claim: *claim,
                         topic: batch.topic.clone(),
                         payload: batch.payload.clone(),
+                        expiry: batch.expiry,
                         properties: batch.properties.clone(),
                     },
                 );
@@ -1571,6 +1582,7 @@ impl ShardPool {
                 CoordToShard::InlineCommitted {
                     topic: held.topic,
                     payload: held.payload,
+                    expiry: held.expiry,
                     properties: held.properties,
                     claims: vec![held.claim],
                 },
@@ -1588,6 +1600,7 @@ impl ShardPool {
                     CoordToShard::InlineCommitted {
                         topic: batch.topic,
                         payload: batch.payload,
+                        expiry: batch.expiry,
                         properties: batch.properties,
                         claims: batch.claims,
                     },
@@ -1607,6 +1620,7 @@ impl ShardPool {
                     CoordToShard::InlineCommitted {
                         topic: batch.topic.clone(),
                         payload: batch.payload.clone(),
+                        expiry: batch.expiry,
                         properties: batch.properties.clone(),
                         claims,
                     },
@@ -1981,11 +1995,12 @@ impl InlineClaimOracle for ShardPool {
         session: SessionId,
         qos: mqttiumd_contract::packet::Qos,
         _payload_bytes: u64,
+        at_once: bool,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         if qos == mqttiumd_contract::packet::Qos::AtMostOnce {
             return None;
         }
-        let reserved = self.leases.get(&session)?.try_reserve();
+        let reserved = self.leases.get(&session)?.try_reserve(at_once);
         #[cfg(feature = "model-trace")]
         if self.lease_trace.traced(session).is_some() {
             let [dirty, acked, cap, in_flight] = lease_trace::take_reserve_read();
@@ -2076,6 +2091,11 @@ impl Outputs for SegmentedMap<SessionId, ShardSession> {
         (session.generation == connection.generation).then(|| session.outgoing.output_progress())
     }
 
+    fn live_gone(&self, connection: ConnectionKey) -> Option<OutputMark> {
+        let session = self.get(&connection.session)?;
+        (session.generation == connection.generation).then_some(session.output.gone)
+    }
+
     fn try_again(&self, connection: ConnectionKey) {
         if let Some(session) = self.get(&connection.session)
             && session.generation == connection.generation
@@ -2109,6 +2129,33 @@ struct ShardSession {
     /// The last frame recorded for the connection in
     /// `DeliveryShardWorker::frames`.
     last_frame: FrameLink,
+    output: ShardOutput,
+}
+
+/// How far the output of a connection has got with its live messages, by the
+/// reports of their frames, and the point that its lane waits for
+/// (`net::live`, on one thread).
+#[derive(Clone, Copy, Default)]
+struct ShardOutput {
+    gone: OutputMark,
+    point: Option<OutputMark>,
+}
+
+impl ShardOutput {
+    /// `Effect::AwaitOutput`. Returns how far it has got if it is there.
+    fn ask(&mut self, point: OutputMark) -> Option<OutputMark> {
+        self.point = (!self.gone.reaches(point)).then_some(point);
+        self.point.is_none().then_some(self.gone)
+    }
+
+    /// A message of `bytes` has ended. Returns how far that takes it, if it is
+    /// to the point that the lane waits for.
+    fn left(&mut self, bytes: u64) -> Option<OutputMark> {
+        self.gone = self.gone.plus(1, bytes);
+        let gone = self.gone;
+        self.point.take_if(|point| gone.reaches(*point))?;
+        Some(gone)
+    }
 }
 
 struct ShardPendingFrame {
@@ -2122,13 +2169,79 @@ struct ShardPendingFrame {
     /// The frame recorded before it on its connection
     /// (`ShardSession::last_frame`).
     before: FrameLink,
+    /// A live message: the owner is told only how far the output has got.
+    live: Option<LiveFrame>,
 }
 
 struct PendingInlineItem {
     claim: DelegatedClaim,
     topic: SharedBytes,
     payload: SharedBytes,
+    expiry: Option<MessageExpiry>,
     properties: Option<Arc<PublishProperties>>,
+}
+
+/// What the coordinator has for the core of a shard, and it has not taken yet.
+enum Waits {
+    Claim(PendingInlineItem),
+    Message(DelegatedQos0Batch),
+}
+
+/// The line of what waits for the core, in the order it came: a client gets what
+/// is published at QoS 1 and at QoS 0 in one order.
+#[derive(Default)]
+struct WaitingLine {
+    line: VecDeque<Waits>,
+    /// The messages at QoS 0 in it, and what they count.
+    messages: usize,
+    bytes: u64,
+}
+
+impl WaitingLine {
+    fn is_empty(&self) -> bool {
+        self.line.is_empty()
+    }
+
+    fn claims(&self) -> impl Iterator<Item = &DelegatedClaim> {
+        self.line.iter().filter_map(|waits| match waits {
+            Waits::Claim(item) => Some(&item.claim),
+            Waits::Message(_) => None,
+        })
+    }
+
+    fn has_claim_of(&self, session: SessionId) -> bool {
+        self.claims().any(|claim| claim.target == session)
+    }
+
+    fn insert(&mut self, at: usize, waits: Waits) {
+        if let Waits::Message(batch) = &waits {
+            self.messages += 1;
+            self.bytes += batch.message.bytes(batch.targets.len());
+        }
+        self.line.insert(at, waits);
+    }
+
+    fn push(&mut self, waits: Waits) {
+        self.insert(self.line.len(), waits);
+    }
+
+    fn remove(&mut self, at: usize) -> Option<Waits> {
+        let waits = self.line.remove(at)?;
+        if let Waits::Message(batch) = &waits {
+            self.messages -= 1;
+            self.bytes -= batch.message.bytes(batch.targets.len());
+        }
+        Some(waits)
+    }
+
+    fn remove_oldest_message(&mut self) -> Option<DelegatedQos0Batch> {
+        let mut line = self.line.iter();
+        let at = line.position(|waits| matches!(waits, Waits::Message(_)))?;
+        match self.remove(at) {
+            Some(Waits::Message(batch)) => Some(batch),
+            _ => None,
+        }
+    }
 }
 
 struct DeliveryShardWorker {
@@ -2191,13 +2304,12 @@ struct DeliveryShardWorker {
     terminal_by_conn: SegmentedMap<ConnectionKey, usize>,
     queued_work_sessions: SegmentedSet<SessionId>,
     /// Sessions not read from the store while a committed inline claim of
-    /// theirs waits in `pending_inline` (`fence_after_message`).
+    /// theirs waits for the core (`fence_after_message`).
     inline_fenced: SegmentedSet<SessionId>,
-    pending_inline: VecDeque<PendingInlineItem>,
-    /// The delegated QoS 0 messages the core has not taken yet, and what
-    /// they count.
-    pending_qos0: VecDeque<DelegatedQos0Batch>,
-    pending_qos0_bytes: u64,
+    waiting: WaitingLine,
+    /// What the frames of the live messages have given back
+    /// (`Owner::live_freed`).
+    live_freed: Freed,
     io_scratch: VecDeque<ShardIoEvent>,
     /// The owner's completions of a pass, moved to the sessions' leases.
     completions: Vec<(SessionId, u32)>,
@@ -2279,9 +2391,8 @@ impl DeliveryShardWorker {
             terminal_by_conn: SegmentedMap::with_limit(sessions),
             queued_work_sessions: SegmentedSet::with_limit(sessions),
             inline_fenced: SegmentedSet::with_limit(sessions),
-            pending_inline: VecDeque::new(),
-            pending_qos0: VecDeque::new(),
-            pending_qos0_bytes: 0,
+            waiting: WaitingLine::default(),
+            live_freed: Freed::default(),
             io_scratch: VecDeque::new(),
             completions: Vec::new(),
             message_last_time: None,
@@ -2395,8 +2506,7 @@ impl DeliveryShardWorker {
             self.drain_inputs()?;
             self.drain_coord_messages()?;
             self.take_access();
-            self.drain_pending_inline()?;
-            self.drain_pending_qos0()?;
+            self.drain_waiting()?;
             self.due_deadlines(now)?;
             self.drain_inputs()?;
             self.dispatch()?;
@@ -2417,8 +2527,7 @@ impl DeliveryShardWorker {
                 + self.work_reads.len()
                 + self.control_inputs.len()
                 + self.retained_output.owed()
-                + self.pending_inline.len()
-                + self.pending_qos0.len();
+                + self.waiting.line.len();
             if left < self.fewest_at_stop {
                 self.fewest_at_stop = left;
                 self.notices.ending.completed();
@@ -2428,8 +2537,7 @@ impl DeliveryShardWorker {
                 && self.control_inputs.is_empty()
                 && self.owner.outbox_is_empty()
                 && self.retained_output.is_empty()
-                && self.pending_inline.is_empty()
-                && self.pending_qos0.is_empty()
+                && self.waiting.is_empty()
             {
                 crate::model_trace::emit(|| Some(self.trace_exit("drained")));
                 return Ok(ShardPass::Exit);
@@ -2438,7 +2546,7 @@ impl DeliveryShardWorker {
             // with its entry: one pass sheds at most its drain budget.
             if self.cancel.load(Ordering::Relaxed)
                 && self.inflight.is_empty()
-                && self.pending_qos0.is_empty()
+                && self.waiting.messages == 0
             {
                 crate::model_trace::emit(|| Some(self.trace_exit("cancelled")));
                 return Ok(ShardPass::Exit);
@@ -2448,8 +2556,7 @@ impl DeliveryShardWorker {
         if self.progress == before {
             let wait = if !self.owner.outbox_is_empty()
                 || !self.retained_output.is_empty()
-                || !self.pending_inline.is_empty()
-                || !self.pending_qos0.is_empty()
+                || !self.waiting.is_empty()
                 || self.stopping
             {
                 BACKPRESSURE_TICK
@@ -2677,14 +2784,10 @@ impl DeliveryShardWorker {
     /// claims are pending: one may commit, and a read would deliver its
     /// row before the claim arrives, then again. A message with a sequence
     /// comes after every claim committed for the session; those still
-    /// waiting in `pending_inline` are applied before the session is read.
+    /// waiting for the core are applied before the session is read.
     fn fence_after_message(&mut self, session: SessionId, dirty_seq: u64) {
         let pending = dirty_seq == 0;
-        let waiting = !pending
-            && self
-                .pending_inline
-                .iter()
-                .any(|item| item.claim.target == session);
+        let waiting = !pending && self.waiting.has_claim_of(session);
         if waiting {
             self.inline_fenced.insert(session);
         } else if !self.inline_fenced.is_empty() {
@@ -2699,12 +2802,7 @@ impl DeliveryShardWorker {
             .inline_fenced
             .iter()
             .copied()
-            .filter(|&session| {
-                !self
-                    .pending_inline
-                    .iter()
-                    .any(|item| item.claim.target == session)
-            })
+            .filter(|&session| !self.waiting.has_claim_of(session))
             .collect();
         for session in drained {
             self.inline_fenced.remove(&session);
@@ -2737,11 +2835,7 @@ impl DeliveryShardWorker {
         }
         // A committed inline claim not yet applied is no row of the core:
         // published now, the lease would not count its identifier.
-        if self
-            .pending_inline
-            .iter()
-            .any(|item| item.claim.target == session)
-        {
+        if self.waiting.has_claim_of(session) {
             return;
         }
         let generation = sess.generation;
@@ -2977,16 +3071,8 @@ impl DeliveryShardWorker {
                     ..
                 } => {
                     #[cfg(feature = "model-trace")]
-                    let traced = match &written {
-                        Written::NotStarted { correlation }
-                        | Written::Complete { correlation, .. }
-                        | Written::Failed { correlation, .. } => *correlation,
-                    };
-                    let reported = match &written {
-                        Written::NotStarted { correlation }
-                        | Written::Complete { correlation, .. }
-                        | Written::Failed { correlation, .. } => *correlation,
-                    };
+                    let traced = written.correlation();
+                    let reported = written.correlation();
                     self.note_detach_of(reported.map(|(_, key)| key.session));
                     self.handle_written(generation, written)?;
                     #[cfg(feature = "model-trace")]
@@ -3011,6 +3097,39 @@ impl DeliveryShardWorker {
             Some(session) => self.detach_looks.sessions.push(session),
             None => self.detach_looks.every = true,
         }
+    }
+
+    /// The frame of a live message to `connection` has ended: written, or lost
+    /// for `reason`.
+    fn live_ended(
+        &mut self,
+        connection: ConnectionKey,
+        live: LiveFrame,
+        reason: Option<Qos0DropReason>,
+    ) -> Result<(), Failure> {
+        let (origin, bytes) = (live.origin(), live.carried());
+        self.live_freed += live.end();
+        self.owner.live_freed(self.live_freed);
+        if let Some(reason) = reason {
+            self.events
+                .qos0_dropped(
+                    Qos0Origin::Live(origin),
+                    Some(connection.session),
+                    1,
+                    reason,
+                )
+                .map_err(|_| Failure::plain("events_unavailable"))?;
+        }
+        let session = (self.sessions.get_mut(&connection.session))
+            .filter(|session| session.generation == connection.generation);
+        if let Some(gone) = session.and_then(|session| session.output.left(bytes)) {
+            self.push_terminal_back(Input::OutputGone {
+                connection,
+                gone,
+                waited: true,
+            });
+        }
+        Ok(())
     }
 
     fn push_terminal_back(&mut self, input: Input) {
@@ -3049,7 +3168,9 @@ impl DeliveryShardWorker {
                 if self.written_frame_is_pending(route, effect, connection)?
                     && let Some(frame) = self.frames.remove(&effect)
                 {
-                    if frame.kind == FrameKind::Publish0 {
+                    if let Some(live) = frame.live {
+                        self.live_ended(connection, live, Some(Qos0DropReason::MessageExpired))?;
+                    } else if frame.kind == FrameKind::Publish0 {
                         self.push_terminal_back(Input::Qos0EmitRefused {
                             effect,
                             connection,
@@ -3101,6 +3222,9 @@ impl DeliveryShardWorker {
                             })
                             .map_err(|_| Failure::plain("events_unavailable"))?;
                     }
+                    if let Some(live) = frame.live {
+                        return self.live_ended(connection, live, None);
+                    }
                     self.push_terminal_back(Input::FrameResult {
                         effect,
                         connection,
@@ -3134,11 +3258,13 @@ impl DeliveryShardWorker {
                             })
                             .map_err(|_| Failure::plain("events_unavailable"))?;
                     }
-                    if frame.kind == FrameKind::Publish0 {
+                    if let Some(live) = frame.live {
+                        self.live_ended(connection, live, Some(Qos0DropReason::WriteFailed))?;
+                    } else if frame.kind == FrameKind::Publish0 {
                         self.push_terminal_back(Input::Qos0EmitRefused {
                             effect,
                             connection,
-                            reason: Qos0DropReason::ConnectionClosed,
+                            reason: Qos0DropReason::WriteFailed,
                         });
                     } else {
                         self.push_terminal_back(Input::FrameResult {
@@ -3242,7 +3368,7 @@ impl DeliveryShardWorker {
                 .filter(|session| session.generation == key.generation)
                 .map(|session| session.last_frame)
             {
-                self.cleanup_generation_state(key, last);
+                self.cleanup_generation_state(key, last)?;
             }
             self.owner
                 .shard_detach_session(key.session, key.generation)
@@ -3348,8 +3474,8 @@ impl DeliveryShardWorker {
             "control_inputs": self.control_inputs.len(),
             "outbox_empty": self.owner.outbox_is_empty(),
             "retained_output_empty": self.retained_output.is_empty(),
-            "pending_inline": self.pending_inline.len(),
-            "pending_qos0": self.pending_qos0.len(),
+            "pending_inline": self.waiting.claims().count(),
+            "pending_qos0": self.waiting.messages,
         });
         record.send(crate::model_trace::Cause::Named(format!("exit{owner}")))
     }
@@ -3384,8 +3510,12 @@ impl DeliveryShardWorker {
                     .get(&session)
                     .map(|held| (held.generation, held.last_frame));
                 let mut last_frame = FrameLink::NONE;
+                let mut output = ShardOutput::default();
                 match old {
-                    Some((attached, last)) if attached == generation => last_frame = last,
+                    Some((attached, last)) if attached == generation => {
+                        last_frame = last;
+                        output = self.sessions[&session].output;
+                    }
                     // A resumed connection cannot open until the old
                     // generation's detach receipt releases the peer.
                     Some((generation, last)) => {
@@ -3395,7 +3525,7 @@ impl DeliveryShardWorker {
                                 generation,
                             },
                             last,
-                        );
+                        )?;
                     }
                     None => {}
                 }
@@ -3426,6 +3556,7 @@ impl DeliveryShardWorker {
                         in_flight_load: None,
                         blocked_output: None,
                         last_frame,
+                        output,
                     },
                 );
                 self.fence_after_message(session, dirty_seq);
@@ -3471,7 +3602,7 @@ impl DeliveryShardWorker {
                         session,
                         generation: held.generation,
                     };
-                    self.cleanup_generation_state(connection, held.last_frame);
+                    self.cleanup_generation_state(connection, held.last_frame)?;
                 }
                 // A retired session no longer waits to read.
                 self.read_line.leave(session);
@@ -3535,16 +3666,18 @@ impl DeliveryShardWorker {
             CoordToShard::InlineCommitted {
                 topic,
                 payload,
+                expiry,
                 properties,
                 claims,
             } => {
                 for claim in claims {
-                    self.pending_inline.push_back(PendingInlineItem {
+                    self.waiting.push(Waits::Claim(PendingInlineItem {
                         claim,
                         topic: topic.clone(),
                         payload: payload.clone(),
+                        expiry,
                         properties: properties.clone(),
-                    });
+                    }));
                 }
             }
             CoordToShard::Qos0Deliver(batch) => self.wait_qos0(batch)?,
@@ -3583,12 +3716,13 @@ impl DeliveryShardWorker {
                 }
                 ShardTest::ParkInlineBehindNeedCapacity { claim } => {
                     self.force_inline_need_capacity = true;
-                    self.pending_inline.push_back(PendingInlineItem {
+                    self.waiting.push(Waits::Claim(PendingInlineItem {
                         claim,
                         topic: SharedBytes::copy_from(b"inline/parked", 64).unwrap(),
                         payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
+                        expiry: None,
                         properties: None,
-                    });
+                    }));
                 }
                 ShardTest::HoldInlineBehindNeedCapacity => {
                     self.force_inline_need_capacity = true;
@@ -3602,9 +3736,9 @@ impl DeliveryShardWorker {
                 }
                 ShardTest::PendingInline(reply) => {
                     let _ = reply.send(
-                        self.pending_inline
-                            .iter()
-                            .map(|item| item.claim.packet_id.get())
+                        self.waiting
+                            .claims()
+                            .map(|claim| claim.packet_id.get())
                             .collect(),
                     );
                 }
@@ -3640,7 +3774,11 @@ impl DeliveryShardWorker {
     /// last recorded is `last`, fail. Both are found from the connection:
     /// the bindings are those of the deliveries its session holds, read
     /// before the owner lets them go.
-    fn cleanup_generation_state(&mut self, connection: ConnectionKey, last: FrameLink) {
+    fn cleanup_generation_state(
+        &mut self,
+        connection: ConnectionKey,
+        last: FrameLink,
+    ) -> Result<(), Failure> {
         if !self.outgoing_bindings.is_empty() {
             for packet_id in self.owner.outgoing_packet_ids(connection.session) {
                 crate::runtime::note_end_visited(1);
@@ -3670,7 +3808,10 @@ impl DeliveryShardWorker {
         }
         for id in waiting {
             if let Some(frame) = self.frames.remove(&id) {
-                if frame.kind == FrameKind::Publish0 {
+                if let Some(live) = frame.live {
+                    let reason = Qos0DropReason::ConnectionClosed;
+                    self.live_ended(frame.connection, live, Some(reason))?;
+                } else if frame.kind == FrameKind::Publish0 {
                     self.push_terminal_back(Input::Qos0EmitRefused {
                         effect: id,
                         connection: frame.connection,
@@ -3685,105 +3826,155 @@ impl DeliveryShardWorker {
                 }
             }
         }
+        Ok(())
     }
 
-    fn drain_pending_inline(&mut self) -> Result<(), Failure> {
+    /// Gives the core what waits for it, in the order it came. A claim that it
+    /// has no room for keeps back the later ones, and the messages at QoS 0 for
+    /// the clients of these: the room may come from another client only.
+    fn drain_waiting(&mut self) -> Result<(), Failure> {
         let mut budget = 1024usize;
+        let mut at = 0;
+        let mut kept_back = BTreeSet::new();
         while budget > 0
-            && let Some(item) = self.pending_inline.pop_front()
+            && let Some(next) = self.waiting.line.get(at)
         {
-            budget -= 1;
-            #[cfg(feature = "model-trace")]
-            let rows_before = self.lease_rows(&item.claim);
-            let mut close_notices = Vec::new();
-            let mut sink = ShardSink {
-                store: &mut self.store,
-                sessions: &mut self.sessions,
-                outgoing_bindings: &mut self.outgoing_bindings,
-                frames: &mut self.frames,
-                inflight: &mut self.inflight,
-                work_reads: &mut self.work_reads,
-                planned_reads: &mut self.planned_reads,
-                timers: &mut self.timers,
-                inputs: &mut self.inputs,
-                terminal_inputs: &mut self.terminal_inputs,
-                terminal_by_conn: &mut self.terminal_by_conn,
-                events: &self.events,
-                limits: &self.limits,
-                close_notices: &mut close_notices,
-                error: None,
-            };
-            #[cfg(feature = "model-trace")]
-            lease_trace::apply_begin(&item.claim);
-            #[cfg(test)]
-            let outcome = if self.force_inline_need_capacity {
-                ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
-                    resource: mqttiumd_contract::capacity::Resource::EffectSlots,
-                    amount: 1,
-                    wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
-                })
-            } else {
-                self.owner.step_shard_inline_committed(
-                    &item.claim,
-                    item.topic.clone(),
-                    item.payload.clone(),
-                    item.properties.clone(),
-                    Some(&mut self.retained_output.sink(&mut sink)),
-                )
-            };
-            #[cfg(not(test))]
-            let outcome = self.owner.step_shard_inline_committed(
-                &item.claim,
-                item.topic.clone(),
-                item.payload.clone(),
-                item.properties.clone(),
-                Some(&mut self.retained_output.sink(&mut sink)),
-            );
-            let sink_err = sink.error.take();
-            #[cfg(feature = "model-trace")]
-            lease_trace::apply_end(
-                matches!(outcome, ShardStepOutcome::Applied { .. }),
-                rows_before,
-                self.lease_rows(&item.claim),
-            );
-            for notice in close_notices {
-                self.notify_coord(notice);
-            }
-            if let Some(err) = sink_err {
-                return Err(err);
-            }
-            match outcome {
-                ShardStepOutcome::Applied { .. } => {
-                    self.progress = self.progress.wrapping_add(1);
-                    if self.owner.last_step_may_unblock_work()
-                        && self.owner.has_ready_work(item.claim.target)
-                    {
-                        self.queue_work_front(item.claim.target);
+            match next {
+                Waits::Claim(item) => {
+                    let target = item.claim.target;
+                    if kept_back.is_empty() {
+                        // It goes to its connection in its step, a message at
+                        // QoS 0 in a later one: those before it go first.
+                        if !self.owner.live_qos0_is_served() {
+                            self.drain_inputs()?;
+                            if !self.owner.live_qos0_is_served() && !self.stopping {
+                                break;
+                            }
+                        }
+                        if self.apply_claim(at)? {
+                            budget -= 1;
+                            continue;
+                        }
                     }
-                    // The claim is a row now: the lease it held back may be
-                    // published, with its identifier.
-                    self.try_publish_lease(item.claim.target);
+                    kept_back.insert(target);
+                    at += 1;
                 }
-                ShardStepOutcome::NeedCapacity(_) => {
-                    if self.stopping {
-                        // Each queued claim is an outbound row committed
-                        // with its publication: a stopping shard drops its
-                        // copies, and the delivery is sent from the store on
-                        // the next connection (ADR 0066).
-                        self.pending_inline.clear();
+                Waits::Message(batch) => {
+                    let targets = || batch.targets.iter().map(|to| to.target);
+                    if !kept_back.is_empty() && targets().any(|to| kept_back.contains(&to)) {
+                        kept_back.extend(targets());
+                        at += 1;
+                        continue;
+                    }
+                    budget = budget.saturating_sub(batch.targets.len());
+                    if !self.apply_message(at)? {
                         break;
                     }
-                    self.pending_inline.push_front(item);
-                    break;
                 }
-                ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
-                ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
             }
         }
         if !self.inline_fenced.is_empty() {
             self.open_drained_fences();
         }
         Ok(())
+    }
+
+    /// Gives the core the claim at `at` of the line. `false`: it has no room, and
+    /// the claim stays.
+    fn apply_claim(&mut self, at: usize) -> Result<bool, Failure> {
+        let Some(Waits::Claim(item)) = self.waiting.remove(at) else {
+            return Err(Failure::plain("shard_core_fault"));
+        };
+        #[cfg(feature = "model-trace")]
+        let rows_before = self.lease_rows(&item.claim);
+        let mut close_notices = Vec::new();
+        let mut sink = ShardSink {
+            store: &mut self.store,
+            sessions: &mut self.sessions,
+            outgoing_bindings: &mut self.outgoing_bindings,
+            frames: &mut self.frames,
+            live_freed: &mut self.live_freed,
+            inflight: &mut self.inflight,
+            work_reads: &mut self.work_reads,
+            planned_reads: &mut self.planned_reads,
+            timers: &mut self.timers,
+            inputs: &mut self.inputs,
+            terminal_inputs: &mut self.terminal_inputs,
+            terminal_by_conn: &mut self.terminal_by_conn,
+            events: &self.events,
+            limits: &self.limits,
+            close_notices: &mut close_notices,
+            error: None,
+        };
+        #[cfg(feature = "model-trace")]
+        lease_trace::apply_begin(&item.claim);
+        #[cfg(test)]
+        let outcome = if self.force_inline_need_capacity {
+            ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
+                resource: mqttiumd_contract::capacity::Resource::EffectSlots,
+                amount: 1,
+                wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
+            })
+        } else {
+            self.owner.step_shard_inline_committed(
+                &item.claim,
+                item.topic.clone(),
+                item.payload.clone(),
+                item.expiry,
+                item.properties.clone(),
+                Some(&mut self.retained_output.sink(&mut sink)),
+            )
+        };
+        #[cfg(not(test))]
+        let outcome = self.owner.step_shard_inline_committed(
+            &item.claim,
+            item.topic.clone(),
+            item.payload.clone(),
+            item.expiry,
+            item.properties.clone(),
+            Some(&mut self.retained_output.sink(&mut sink)),
+        );
+        let sink_err = sink.error.take();
+        #[cfg(feature = "model-trace")]
+        lease_trace::apply_end(
+            matches!(outcome, ShardStepOutcome::Applied { .. }),
+            rows_before,
+            self.lease_rows(&item.claim),
+        );
+        for notice in close_notices {
+            self.notify_coord(notice);
+        }
+        if let Some(err) = sink_err {
+            return Err(err);
+        }
+        match outcome {
+            ShardStepOutcome::Applied { .. } => {
+                self.progress = self.progress.wrapping_add(1);
+                if self.owner.last_step_may_unblock_work()
+                    && self.owner.has_ready_work(item.claim.target)
+                {
+                    self.queue_work_front(item.claim.target);
+                }
+                // The claim is a row now: the lease it held back may be
+                // published, with its identifier.
+                self.try_publish_lease(item.claim.target);
+            }
+            ShardStepOutcome::NeedCapacity(_) => {
+                if self.stopping {
+                    // Each queued claim is an outbound row committed
+                    // with its publication: a stopping shard drops its
+                    // copies, and the delivery is sent from the store on
+                    // the next connection (ADR 0066).
+                    self.progress = self.progress.wrapping_add(1);
+                    return Ok(true);
+                }
+                self.waiting.insert(at, Waits::Claim(item));
+                return Ok(false);
+            }
+            ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
+            ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
+        }
+        Ok(true)
     }
 
     /// Drops a delegated QoS 0 message the shard has no room to keep, as
@@ -3795,101 +3986,95 @@ impl DeliveryShardWorker {
             _ => None,
         };
         let receivers = u32::try_from(batch.targets.len()).unwrap_or(u32::MAX);
-        let origin = batch.message.origin;
+        let origin = Qos0Origin::Live(batch.message.origin);
         self.events
             .qos0_dropped(origin, target, receivers, Qos0DropReason::CapacityExceeded)
             .map_err(|_| Failure::plain("events_unavailable"))
     }
 
-    /// Puts `batch` behind those the core has not taken yet. They count
-    /// what they will in its queue, and with it, within one limit. Beyond it
-    /// what waits there at the slowest clients gives way, then the oldest of
+    /// Puts `batch` behind what the core has not taken yet. The messages there
+    /// count what they will in its queue, and with it, within one limit. Beyond
+    /// it what waits there at the slowest clients gives way, then the oldest of
     /// the line are lost: like the queue, it keeps the newest. The first of
     /// the line is for the queue to judge.
     fn wait_qos0(&mut self, batch: DelegatedQos0Batch) -> Result<(), Failure> {
-        self.pending_qos0_bytes += batch.message.bytes(batch.targets.len());
-        self.pending_qos0.push_back(batch);
-        while self.pending_qos0.len() > 1
-            && !(self.owner.make_live_room(self.pending_qos0_bytes))
+        self.waiting.push(Waits::Message(batch));
+        while self.waiting.messages > 1
+            && !(self.owner.make_live_room(self.waiting.bytes))
                 .map_err(|_| Failure::plain("shard_core_fault"))?
-            && let Some(oldest) = self.pending_qos0.pop_front()
+            && let Some(oldest) = self.waiting.remove_oldest_message()
         {
-            self.pending_qos0_bytes -= oldest.message.bytes(oldest.targets.len());
             self.shed_qos0(&oldest)?;
         }
         Ok(())
     }
 
-    fn drain_pending_qos0(&mut self) -> Result<(), Failure> {
-        let mut budget = 1024usize;
-        while budget > 0
-            && let Some(batch) = self.pending_qos0.pop_front()
-        {
-            budget = budget.saturating_sub(batch.targets.len());
-            let bytes = batch.message.bytes(batch.targets.len());
-            self.pending_qos0_bytes -= bytes;
-            let mut close_notices = Vec::new();
-            let mut sink = ShardSink {
-                store: &mut self.store,
-                sessions: &mut self.sessions,
-                outgoing_bindings: &mut self.outgoing_bindings,
-                frames: &mut self.frames,
-                inflight: &mut self.inflight,
-                work_reads: &mut self.work_reads,
-                planned_reads: &mut self.planned_reads,
-                timers: &mut self.timers,
-                inputs: &mut self.inputs,
-                terminal_inputs: &mut self.terminal_inputs,
-                terminal_by_conn: &mut self.terminal_by_conn,
-                events: &self.events,
-                limits: &self.limits,
-                close_notices: &mut close_notices,
-                error: None,
-            };
-            #[cfg(test)]
-            let outcome = if self.force_qos0_need_capacity {
-                ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
-                    resource: mqttiumd_contract::capacity::Resource::EffectSlots,
-                    amount: 1,
-                    wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
-                })
-            } else {
-                self.owner
-                    .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)))
-            };
-            #[cfg(not(test))]
-            let outcome = self
-                .owner
-                .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)));
-            let sink_err = sink.error.take();
-            for notice in close_notices {
-                self.notify_coord(notice);
-            }
-            if let Some(err) = sink_err {
-                return Err(err);
-            }
-            match outcome {
-                ShardStepOutcome::Applied { .. } => {
-                    self.progress = self.progress.wrapping_add(1);
-                }
-                ShardStepOutcome::NeedCapacity(_) => {
-                    if self.stopping {
-                        // A volatile QoS 0 message is never worth a stop
-                        // deadline: it is shed with its journal entry, as the
-                        // core sheds one its queue cannot hold (review R5).
-                        self.shed_qos0(&batch)?;
-                        self.progress = self.progress.wrapping_add(1);
-                    } else {
-                        self.pending_qos0_bytes += bytes;
-                        self.pending_qos0.push_front(batch);
-                        break;
-                    }
-                }
-                ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
-                ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
-            }
+    /// Gives the core the message at `at` of the line, as `apply_claim`.
+    fn apply_message(&mut self, at: usize) -> Result<bool, Failure> {
+        let Some(Waits::Message(batch)) = self.waiting.remove(at) else {
+            return Err(Failure::plain("shard_core_fault"));
+        };
+        let mut close_notices = Vec::new();
+        let mut sink = ShardSink {
+            store: &mut self.store,
+            sessions: &mut self.sessions,
+            outgoing_bindings: &mut self.outgoing_bindings,
+            frames: &mut self.frames,
+            live_freed: &mut self.live_freed,
+            inflight: &mut self.inflight,
+            work_reads: &mut self.work_reads,
+            planned_reads: &mut self.planned_reads,
+            timers: &mut self.timers,
+            inputs: &mut self.inputs,
+            terminal_inputs: &mut self.terminal_inputs,
+            terminal_by_conn: &mut self.terminal_by_conn,
+            events: &self.events,
+            limits: &self.limits,
+            close_notices: &mut close_notices,
+            error: None,
+        };
+        #[cfg(test)]
+        let outcome = if self.force_qos0_need_capacity {
+            ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
+                resource: mqttiumd_contract::capacity::Resource::EffectSlots,
+                amount: 1,
+                wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
+            })
+        } else {
+            self.owner
+                .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)))
+        };
+        #[cfg(not(test))]
+        let outcome = self
+            .owner
+            .step_shard_qos0(&batch, Some(&mut self.retained_output.sink(&mut sink)));
+        let sink_err = sink.error.take();
+        for notice in close_notices {
+            self.notify_coord(notice);
         }
-        Ok(())
+        if let Some(err) = sink_err {
+            return Err(err);
+        }
+        match outcome {
+            ShardStepOutcome::Applied { .. } => {
+                self.progress = self.progress.wrapping_add(1);
+            }
+            ShardStepOutcome::NeedCapacity(_) => {
+                if self.stopping {
+                    // A volatile QoS 0 message is never worth a stop
+                    // deadline: it is shed with its journal entry, as the
+                    // core sheds one its queue cannot hold (review R5).
+                    self.shed_qos0(&batch)?;
+                    self.progress = self.progress.wrapping_add(1);
+                } else {
+                    self.waiting.insert(at, Waits::Message(batch));
+                    return Ok(false);
+                }
+            }
+            ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
+            ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
+        }
+        Ok(true)
     }
 
     fn due_deadlines(&mut self, now: Instant) -> Result<(), Failure> {
@@ -3923,6 +4108,7 @@ impl DeliveryShardWorker {
     }
 
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        self.owner.live_freed(self.live_freed);
         self.offer_first_reader();
         if !(self.inputs.is_empty()
             && self.store_inputs.is_empty()
@@ -4048,7 +4234,9 @@ impl DeliveryShardWorker {
                 Input::ObservedPuback { connection, .. }
                 | Input::ObservedQos2Ack { connection, .. }
                 | Input::FrameResult { connection, .. }
-                | Input::Qos0EmitRefused { connection, .. } => Some(connection.session),
+                | Input::Qos0EmitRefused { connection, .. }
+                | Input::LiveRefused { connection, .. }
+                | Input::OutputGone { connection, .. } => Some(connection.session),
                 Input::WorkAvailable { session } | Input::WorkPage { session, .. } => {
                     Some(*session)
                 }
@@ -4120,6 +4308,15 @@ impl DeliveryShardWorker {
                 _ => None,
             };
             let admitted = reader.is_some_and(|session| self.page_read_admitted(session));
+            // Only such a step takes a stored message for its connection. One
+            // stored because the client no longer reads is found by a step
+            // that sees it here: the coordinator said so before it gave the
+            // message to the store.
+            if let Some(held) = reader.and_then(|session| self.sessions.get(&session))
+                && held.outgoing.is_leaving()
+            {
+                self.owner.connection_leaves(held.generation);
+            }
 
             let mut close_notices = Vec::new();
             let mut sink = ShardSink {
@@ -4127,6 +4324,7 @@ impl DeliveryShardWorker {
                 sessions: &mut self.sessions,
                 outgoing_bindings: &mut self.outgoing_bindings,
                 frames: &mut self.frames,
+                live_freed: &mut self.live_freed,
                 inflight: &mut self.inflight,
                 work_reads: &mut self.work_reads,
                 planned_reads: &mut self.planned_reads,
@@ -4191,12 +4389,7 @@ impl DeliveryShardWorker {
                         self.receipt_pressure_blocked = false;
                         ack_blocked = false;
                         inputs_blocked = false;
-                        if receipt_more
-                            || self.owner.receipt_status().is_some_and(|(_, span, holes)| {
-                                span >= mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER
-                                    && span > holes
-                            })
-                        {
+                        if receipt_more || self.owner.collection_due() {
                             self.maintenance_needed = true;
                         }
                     }
@@ -4290,7 +4483,10 @@ impl DeliveryShardWorker {
                             self.control_inputs.push_front(input);
                             control_blocked = true;
                         }
-                        Input::FrameResult { .. } | Input::Qos0EmitRefused { .. } => {
+                        Input::FrameResult { .. }
+                        | Input::Qos0EmitRefused { .. }
+                        | Input::LiveRefused { .. }
+                        | Input::OutputGone { .. } => {
                             push_terminal_front(
                                 &mut self.terminal_inputs,
                                 &mut self.terminal_by_conn,
@@ -4352,6 +4548,7 @@ impl DeliveryShardWorker {
             sessions: &mut self.sessions,
             outgoing_bindings: &mut self.outgoing_bindings,
             frames: &mut self.frames,
+            live_freed: &mut self.live_freed,
             inflight: &mut self.inflight,
             work_reads: &mut self.work_reads,
             planned_reads: &mut self.planned_reads,
@@ -4389,9 +4586,7 @@ impl DeliveryShardWorker {
         }
         let urgent = self.receipt_pressure_blocked
             || crate::mono::since(self.last_maintenance_flush) >= IDLE_TICK
-            || self.owner.receipt_status().is_some_and(|(_, span, _)| {
-                span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS)
-            });
+            || self.owner.collection_due();
         if !urgent {
             return;
         }
@@ -4411,9 +4606,10 @@ impl DeliveryShardWorker {
 #[inline]
 fn terminal_conn(input: &Input) -> Option<ConnectionKey> {
     match input {
-        Input::FrameResult { connection, .. } | Input::Qos0EmitRefused { connection, .. } => {
-            Some(*connection)
-        }
+        Input::FrameResult { connection, .. }
+        | Input::Qos0EmitRefused { connection, .. }
+        | Input::LiveRefused { connection, .. }
+        | Input::OutputGone { connection, .. } => Some(*connection),
         _ => None,
     }
 }
@@ -4498,11 +4694,23 @@ fn shard_frame_info(frame: OutboundFrame) -> (&'static str, u16) {
     }
 }
 
+/// The live message of an emission that is not made.
+fn live_frame(effect: OwnedEffect) -> Option<LiveFrame> {
+    match effect.into_parts().1 {
+        Effect::EmitQos0 {
+            frame: Qos0Frame::Live(live),
+            ..
+        } => Some(live),
+        _ => None,
+    }
+}
+
 struct ShardSink<'a> {
     store: &'a mut ShardStoreHandle,
     sessions: &'a mut SegmentedMap<SessionId, ShardSession>,
     outgoing_bindings: &'a mut SegmentedMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     frames: &'a mut ScopedFlatMap<EffectId, ShardPendingFrame>,
+    live_freed: &'a mut Freed,
     inflight: &'a mut ScopedFlatMap<EffectId, OperationId>,
     work_reads: &'a mut ScopedFlatMap<EffectId, SessionId>,
     planned_reads: &'a mut usize,
@@ -4584,7 +4792,10 @@ impl EffectSink for ShardSink<'_> {
         }
         if matches!(
             effect.effect(),
-            Effect::EmitPublish { .. } | Effect::EmitFrame { .. } | Effect::EmitQos0 { .. }
+            Effect::EmitPublish { .. }
+                | Effect::EmitFrame { .. }
+                | Effect::EmitQos0 { .. }
+                | Effect::AwaitOutput { .. }
         ) && (self.frames.len() >= self.limits.frames
             || self
                 .terminal_inputs
@@ -4796,7 +5007,7 @@ impl EffectSink for ShardSink<'_> {
                     || write_expiry.is_some()
                     || sess.blocked_output == Some(id)
                     || self.events.records("frame_written");
-                let (lent, payload) = match Lent::take(effect) {
+                let (lent, Taken { payload, .. }) = match Lent::take(effect) {
                     Ok(taken) => taken,
                     Err(_) => unreachable!("matched Effect::EmitPublish"),
                 };
@@ -4810,6 +5021,7 @@ impl EffectSink for ShardSink<'_> {
                     } else {
                         WriteReport::None
                     },
+                    live: None,
                 }) {
                     Ok(()) => {
                         #[cfg(feature = "model-trace")]
@@ -4833,6 +5045,7 @@ impl EffectSink for ShardSink<'_> {
                                     packet_id: packet_id.get(),
                                     was_retained,
                                     before: sess.last_frame.follow(id),
+                                    live: None,
                                 },
                             );
                         }
@@ -4871,7 +5084,7 @@ impl EffectSink for ShardSink<'_> {
                         if sess.blocked_output.replace(id) != Some(id) {
                             self.emit_effect_retained(connection.generation, id, "PUBLISH");
                         }
-                        refused(lent.restore(frame.payload), SubmitBlock::TransportBackpressure)
+                        refused(lent.restore(frame.into()), SubmitBlock::TransportBackpressure)
                     }
                     Err(TrySendError::Disconnected(frame)) => {
                         self.outgoing_bindings.remove(&binding_key);
@@ -4882,7 +5095,7 @@ impl EffectSink for ShardSink<'_> {
                             disconnect_reason: None,
                             transport_ended: true,
                         });
-                        refused(lent.restore(frame.payload), SubmitBlock::Closed)
+                        refused(lent.restore(frame.into()), SubmitBlock::Closed)
                     }
                 }
             }
@@ -4970,6 +5183,7 @@ impl EffectSink for ShardSink<'_> {
                     bytes,
                     payload: None,
                     report: WriteReport::Complete,
+                    live: None,
                 }) {
                     Ok(()) => {
                         let was_retained = sess.blocked_output == Some(id);
@@ -4989,6 +5203,7 @@ impl EffectSink for ShardSink<'_> {
                                 packet_id: packet_id_val,
                                 was_retained,
                                 before: sess.last_frame.follow(id),
+                                live: None,
                             },
                         );
                         let _ = effect.into_parts();
@@ -5039,13 +5254,15 @@ impl EffectSink for ShardSink<'_> {
                 expiry,
                 properties,
                 connection,
-                origin,
+                frame,
                 cause,
                 retain,
                 topic,
                 payload,
             } => {
-                let (connection, origin) = (*connection, *origin);
+                let (connection, origin) = (*connection, frame.origin());
+                // What a live message that is not written held.
+                let mut lost = None;
                 let result = if let Some(sess) =
                     self.sessions.get_mut(&connection.session).filter(|s| {
                         s.generation == connection.generation
@@ -5080,7 +5297,7 @@ impl EffectSink for ShardSink<'_> {
                                     started: false,
                                 })
                             });
-                            let (lent, payload) = match Lent::take(effect) {
+                            let (lent, Taken { payload, live }) = match Lent::take(effect) {
                                 Ok(taken) => taken,
                                 Err(_) => unreachable!("matched Effect::EmitQos0"),
                             };
@@ -5090,29 +5307,40 @@ impl EffectSink for ShardSink<'_> {
                                 bytes: encoded.header,
                                 payload,
                                 report: WriteReport::Complete,
+                                live: None,
                             }) {
-                                Ok(()) => Ok(sess.last_frame.follow(id)),
+                                Ok(()) => Ok((sess.last_frame.follow(id), live)),
                                 Err(TrySendError::Full(frame))
                                     if cause == DeliveryCause::RetainedReplay =>
                                 {
+                                    let payload = frame.payload;
                                     return refused(
-                                        lent.restore(frame.payload),
+                                        lent.restore(Taken { payload, live }),
                                         SubmitBlock::TransportBackpressure,
                                     );
                                 }
-                                Err(TrySendError::Full(_)) => Err(Qos0DropReason::OutputSaturated),
-                                Err(TrySendError::Disconnected(_)) => {
-                                    Err(Qos0DropReason::ConnectionClosed)
+                                Err(refused) => {
+                                    lost = live;
+                                    Err(match refused {
+                                        TrySendError::Full(_) => Qos0DropReason::OutputSaturated,
+                                        TrySendError::Disconnected(_) => {
+                                            Qos0DropReason::ConnectionClosed
+                                        }
+                                    })
                                 }
                             }
                         }
-                        _ => Err(Qos0DropReason::PacketTooLarge),
+                        _ => {
+                            lost = live_frame(effect);
+                            Err(Qos0DropReason::PacketTooLarge)
+                        }
                     }
                 } else {
+                    lost = live_frame(effect);
                     Err(Qos0DropReason::ConnectionClosed)
                 };
                 match result {
-                    Ok(before) => {
+                    Ok((before, live)) => {
                         self.frames.insert(
                             id,
                             ShardPendingFrame {
@@ -5122,6 +5350,7 @@ impl EffectSink for ShardSink<'_> {
                                 packet_id: 0,
                                 was_retained: false,
                                 before,
+                                live,
                             },
                         );
                         if self
@@ -5143,13 +5372,40 @@ impl EffectSink for ShardSink<'_> {
                         }
                     }
                     Err(reason) => {
-                        self.push_terminal(Input::Qos0EmitRefused {
-                            effect: id,
-                            connection,
-                            reason,
-                        });
+                        let refused = match lost {
+                            Some(live) => {
+                                let (origin, bytes) = (live.origin(), live.carried());
+                                *self.live_freed += live.end();
+                                Input::LiveRefused {
+                                    connection,
+                                    origin,
+                                    bytes,
+                                    reason,
+                                }
+                            }
+                            None => Input::Qos0EmitRefused {
+                                effect: id,
+                                connection,
+                                reason,
+                            },
+                        };
+                        self.push_terminal(refused);
                     }
                 }
+                SubmitResult::Accepted
+            }
+            Effect::AwaitOutput { connection, point } => {
+                let (connection, point) = (*connection, *point);
+                let session = (self.sessions.get_mut(&connection.session))
+                    .filter(|session| session.generation == connection.generation);
+                if let Some(gone) = session.and_then(|session| session.output.ask(point)) {
+                    self.push_terminal(Input::OutputGone {
+                        connection,
+                        gone,
+                        waited: false,
+                    });
+                }
+                let _ = effect.into_parts();
                 SubmitResult::Accepted
             }
             Effect::CloseConnection { connection, reason } => {

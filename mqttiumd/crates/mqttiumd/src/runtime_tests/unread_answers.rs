@@ -291,6 +291,7 @@ fn answers_taken_with_room_another_frame_then_takes_pin_the_box() {
                 bytes: net::FrameBytes::from(vec![0x30, 3, 0, 1, b't']),
                 payload: None,
                 report: net::WriteReport::None,
+                live: None,
             })
             .is_ok()
         {}

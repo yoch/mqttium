@@ -23,8 +23,9 @@
 (*                                                                         *)
 (* A retained Will takes its place in the list as well. The broker never   *)
 (* issues it again itself: fenced, it leaves, and is read again later. Its *)
-(* receivers get it once it is stored, a message at once: so the messages  *)
-(* of its topic, and no others, wait for its answer.                       *)
+(* receivers get it once it is stored, a message at once: so the copies of *)
+(* the messages of its topic, and no others, wait for its answer in the    *)
+(* memory of the owner (`models/qos0-queue`). Their commands do not wait.  *)
 (*                                                                         *)
 (* One client reads topic 1. Connected, it gets each message at once, by   *)
 (* the lane of its connection. Away, it is stored a copy (a row), written  *)
@@ -72,9 +73,9 @@ CONSTANTS
     Mutation   \* "none" or the name of a model mutation
 
 Mutations == {"none", "IgnoreNewer", "IgnoreWill", "Closes", "WillWaits", "PassWill",
-              "SubscribeWaitsForAll", "ForgetSubscriber", "PassNewer", "PassAgain", "PassCopy",
-              "PassSubscribe", "ReissueAtOnce", "ForgetFenced", "PassSession", "ChangesFirst",
-              "PassPlain"}
+              "WaitsForWill", "SubscribeWaitsForAll", "ForgetSubscriber", "PassNewer", "PassAgain",
+              "PassCopy", "PassSubscribe", "ReissueAtOnce", "ForgetFenced", "PassSession",
+              "ChangesFirst", "PassPlain"}
 ASSUME /\ Room \in Nat \ {0} /\ Group \in Nat \ {0} /\ MaxFaults \in Nat
        /\ Client \in {"subscribes", "returns", "stays", "wanders", "repeats", "rests"}
        /\ Mutation \in Mutations
@@ -93,13 +94,14 @@ VARIABLES
     owed,    \* commands that may still store it a row
     row,     \* the last row stored for it and not read
     queued,  \* the last message in its lane
+    behind,  \* the last message that waits behind the open Will, to go there
     has,     \* the last value it read
     will,    \* the retained Will, on topic 1
     change,  \* what another client does to the routes
     due      \* the oldest fenced command waits for its turn
 
 flow == <<list, lane, answers, stored>>
-client == <<sub, subDone, owed, row, queued, has>>
+client == <<sub, subDone, owed, row, queued, behind, has>>
 routes == <<change, due>>
 vars == <<flow, faults, client, will, routes>>
 
@@ -128,6 +130,7 @@ Init ==
     /\ sub = (CASE Client = "returns" -> "away" [] Client = "stays" \/ Repeats -> "in"
                 [] OTHER -> "want")
     /\ subDone = FALSE /\ owed = 0 /\ row = NONE /\ queued = NONE
+    /\ behind = NONE
     /\ has = (IF Client \in {"subscribes", "wanders"} THEN STALE ELSE 0)
     /\ will = "none"
     /\ change = NoChange /\ due = FALSE
@@ -145,10 +148,11 @@ Behind == (Subscribing /\ subDone) \/ change.done
 
 HasRoom == Cardinality({p \in Pos : ~list[p].will}) < Room
 Noted(p) == ~list[p].will /\ list[p].noted = "yes"
+Waits == WillOpen /\ Mutation # "PassWill"
 
 Admit(t) ==
     /\ HasRoom /\ ~Subscribing /\ ~Changing
-    /\ t = 1 => (~WillOpen \/ Mutation = "PassWill")
+    /\ Mutation = "WaitsForWill" => t # 1 \/ ~WillOpen
     /\ Mutation = "Closes" => ~AfterFailure
     /\ LET p == Len(list) + 1
            away == t = 1 /\ sub = "away"
@@ -159,7 +163,8 @@ Admit(t) ==
                                     row |-> away, noted |-> "no", will |-> FALSE])
           /\ lane' = Append(lane, <<p, 1, Behind>>)
           /\ owed' = owed + Bit(away)
-          /\ queued' = IF t = 1 /\ sub = "in" THEN p ELSE queued
+          /\ queued' = IF t = 1 /\ sub = "in" /\ ~Waits THEN p ELSE queued
+          /\ behind' = IF t = 1 /\ sub = "in" /\ Waits THEN p ELSE behind
     /\ UNCHANGED <<answers, stored, faults, sub, subDone, row, has, will, routes>>
 
 \* A command the store may still execute: its operation is not fenced.
@@ -198,22 +203,26 @@ Serve(k, result) ==
                  <<items[n][1], items[n][2], IF result # "said" THEN "unknown"
                                              ELSE IF old(n) THEN "refused" ELSE "yes">>]
     /\ faults' = faults + Bit(result # "said")
-    /\ UNCHANGED <<sub, owed, queued, has, will, due>>
+    /\ UNCHANGED <<sub, owed, queued, behind, has, will, due>>
 
 \* A Will that is stored goes to the client that was connected when it was
-\* submitted; one that is not is read again after its retry deadline.
+\* submitted; one that is not is read again after its retry deadline. In both
+\* cases what waits behind it follows.
 Decide(p, ph) ==
     /\ list' = [list EXCEPT ![p].ph = ph]
     /\ owed' = owed - Bit(list[p].row /\ ~(Mutation = "ForgetFenced" /\ list[p].issue > 1))
-    /\ queued' = IF list[p].will /\ list[p].noted = "yes" /\ ph = "done" THEN p ELSE queued
+    /\ queued' = IF list[p].will /\ behind # NONE THEN behind
+                 ELSE IF list[p].will /\ list[p].noted = "yes" /\ ph = "done" THEN p ELSE queued
+    /\ behind' = IF list[p].will THEN NONE ELSE behind
     /\ will' = IF ~list[p].will THEN will ELSE IF ph = "done" THEN "done" ELSE "later"
-Undecide(p, ph) == list' = [list EXCEPT ![p].ph = ph] /\ UNCHANGED <<owed, queued, will>>
+Undecide(p, ph) ==
+    list' = [list EXCEPT ![p].ph = ph] /\ UNCHANGED <<owed, queued, behind, will>>
 
 DeliverPublish ==
     /\ answers # <<>> /\ Head(answers)[1] > 0
     /\ LET p == Head(answers)[1]
            mine == list[p].issue = Head(answers)[2] /\ list[p].ph \in Open
-       IN IF ~mine THEN UNCHANGED <<list, owed, queued, will>>
+       IN IF ~mine THEN UNCHANGED <<list, owed, queued, behind, will>>
           ELSE IF Head(answers)[3] = "yes" THEN Decide(p, "done")
           ELSE IF Head(answers)[3] = "refused" THEN Decide(p, "dropped")
           ELSE Undecide(p, "unknown")
@@ -278,7 +287,7 @@ Reissue(p) ==
           /\ queued' = IF live THEN p ELSE queued
           /\ has' = IF to /\ late THEN BACK ELSE has
     /\ due' = FALSE
-    /\ UNCHANGED <<answers, stored, faults, sub, subDone, row, will, change>>
+    /\ UNCHANGED <<answers, stored, faults, sub, subDone, row, behind, will, change>>
 
 Wait(p) ==
     /\ Client = "stays" /\ GoesNext(p) /\ ~RoutesStay /\ ~due
@@ -308,18 +317,19 @@ Leave(p) ==
                                                     answers[i][3]>>]
           /\ stored' = [t \in Topics |-> IF stored[t] = p THEN 0 ELSE down(stored[t])]
           /\ row' = value(row) /\ queued' = value(queued) /\ has' = value(has)
+          /\ behind' = value(behind)
     /\ UNCHANGED <<faults, sub, subDone, owed, will, routes>>
 
 ---------------------------------------------------------------------------
 \* The client.
 
-Resting == row = NONE /\ queued = NONE /\ owed = 0
+Resting == row = NONE /\ queued = NONE /\ behind = NONE /\ owed = 0
 
 Subscribe ==
     /\ sub = "want" \/ (Repeats /\ sub = "in" /\ (Client = "repeats" \/ Resting))
     /\ list = <<>> \/ Mutation # "SubscribeWaitsForAll"
     /\ sub' = "sent" /\ subDone' = FALSE /\ lane' = Append(lane, <<0, 0, FALSE>>)
-    /\ UNCHANGED <<list, answers, stored, faults, owed, row, queued, has, will, routes>>
+    /\ UNCHANGED <<list, answers, stored, faults, owed, row, queued, behind, has, will, routes>>
 
 \* The SUBSCRIBE is known to be stored: what its client reads begins again.
 Subscribed(yes) ==
@@ -333,7 +343,8 @@ DeliverSubscribe ==
     /\ sub' = IF Head(answers)[3] = "yes" THEN "in" ELSE "unknown"
     /\ Subscribed(Head(answers)[3] = "yes")
     /\ answers' = Tail(answers)
-    /\ UNCHANGED <<lane, stored, faults, subDone, owed, row, queued, will, routes>>
+    /\ UNCHANGED <<lane, stored, faults, subDone, owed, row, queued, behind, will,
+                   routes>>
 
 \* A fenced SUBSCRIBE is refused to its client, which sends it again. It keeps
 \* the subscription it had.
@@ -341,25 +352,28 @@ ResolveSubscribe ==
     /\ sub = "unknown"
     /\ sub' = IF subDone \/ Repeats THEN "in" ELSE "want"
     /\ Subscribed(subDone)
-    /\ UNCHANGED <<lane, answers, stored, faults, subDone, owed, row, queued, will, routes>>
+    /\ UNCHANGED <<lane, answers, stored, faults, subDone, owed, row, queued, behind, will,
+                   routes>>
 
 \* What a connection that ends takes with it is lost: it had read everything.
 GoAway ==
-    /\ Client = "wanders" /\ sub = "in" /\ row = NONE /\ queued = NONE
+    /\ Client = "wanders" /\ sub = "in" /\ row = NONE /\ queued = NONE /\ behind = NONE
     /\ ~(\E p \in Pos : list[p].will /\ list[p].noted = "yes" /\ list[p].ph \in Open)
     /\ sub' = "away"
-    /\ UNCHANGED <<flow, faults, subDone, owed, row, queued, has, will, routes>>
+    /\ UNCHANGED <<flow, faults, subDone, owed, row, queued, behind, has, will, routes>>
 
 Return ==
     /\ sub = "away" /\ sub' = "in"
-    /\ UNCHANGED <<flow, faults, subDone, owed, row, queued, has, will, routes>>
+    /\ UNCHANGED <<flow, faults, subDone, owed, row, queued, behind, has, will, routes>>
 
-\* A message that is not retained goes at once to the client. Without a noted
-\* command it changes nothing here.
+\* A message that is not retained goes at once to the client, or behind the
+\* messages of its publisher that wait. Without a noted command it changes
+\* nothing here.
 Plain ==
     /\ sub = "in" /\ ~Changing /\ \E p \in Pos : Noted(p)
     /\ list' = [p \in Pos |-> IF Noted(p) THEN [list[p] EXCEPT !.noted = "late"] ELSE list[p]]
-    /\ queued' = PLAIN
+    /\ IF behind = NONE THEN queued' = PLAIN /\ UNCHANGED behind
+       ELSE behind' = PLAIN /\ UNCHANGED queued
     /\ UNCHANGED <<lane, answers, stored, faults, sub, subDone, owed, row, has, will, routes>>
 
 Read(value) == has' = IF value < has /\ value # PLAIN THEN BACK ELSE value
@@ -367,12 +381,12 @@ Read(value) == has' = IF value < has /\ value # PLAIN THEN BACK ELSE value
 ReadRows ==
     /\ sub = "in" /\ row # NONE
     /\ Read(row) /\ row' = NONE
-    /\ UNCHANGED <<flow, faults, sub, subDone, owed, queued, will, routes>>
+    /\ UNCHANGED <<flow, faults, sub, subDone, owed, queued, behind, will, routes>>
 
 ReadLane ==
     /\ sub = "in" /\ queued # NONE /\ row = NONE /\ owed = 0
     /\ Read(queued) /\ queued' = NONE
-    /\ UNCHANGED <<flow, faults, sub, subDone, owed, row, will, routes>>
+    /\ UNCHANGED <<flow, faults, sub, subDone, owed, row, behind, will, routes>>
 
 ---------------------------------------------------------------------------
 \* The retained Will of another client, at QoS 0.
@@ -381,8 +395,8 @@ WillReady ==
     /\ will = "none" /\ Client # "stays" /\ will' = "ready"
     /\ UNCHANGED <<flow, faults, client, routes>>
 
-\* It takes another lane than the messages, but goes behind those submitted
-\* before it and before those submitted after: its place is one of the lane.
+\* It takes the lane of the messages: behind those submitted before it, and
+\* before those submitted after.
 WillSend ==
     /\ will = "ready" /\ ~Subscribing
     /\ list = <<>> \/ Mutation # "WillWaits"
@@ -392,7 +406,7 @@ WillSend ==
                              noted |-> IF sub = "in" THEN "yes" ELSE "no"])
     /\ lane' = Append(lane, <<Len(list) + 1, 1, Behind>>)
     /\ owed' = owed + Bit(sub = "away")
-    /\ UNCHANGED <<answers, stored, faults, sub, subDone, row, queued, has, routes>>
+    /\ UNCHANGED <<answers, stored, faults, sub, subDone, row, queued, behind, has, routes>>
 
 \* Its retry deadline.
 WillAgain ==
@@ -498,18 +512,19 @@ TypeOK ==
                                    noted : {"no", "yes", "late"}, will : BOOLEAN]
     /\ stored \in [Topics -> 0..Places] /\ faults \in 0..MaxFaults
     /\ sub \in {"want", "sent", "unknown", "in", "away"} /\ subDone \in BOOLEAN
-    /\ owed \in 0..Places /\ row \in Value /\ queued \in Value \cup {PLAIN}
+    /\ owed \in 0..Places /\ row \in Value
+    /\ {queued, behind} \subseteq Value \cup {PLAIN} /\ (behind # NONE => WillOpen)
     /\ has \in Value \cup {BACK, PLAIN}
     /\ will \in {"none", "ready", "sent", "later", "done"}
     /\ change \in [kind : {"none", "unsubscribe", "end"}, done : BOOLEAN,
                    ph : {"none", "held", "sent", "served", "unknown"}]
     /\ due \in BOOLEAN
 
-\* What a list with room makes wait: a change of the routes, and the Will the
-\* messages of its topic. Nothing else does, whatever is unknown or fenced.
+\* With room in the list only a change of the routes makes a message wait for
+\* its place. Nothing else does, whatever is unknown or fenced, nor a Will.
 NobodyWaits ==
     /\ HasRoom /\ ~Subscribing /\ ~Changing =>
-           ENABLED Admit(2) /\ (WillOpen \/ ENABLED Admit(1))
+           ENABLED Admit(1) /\ ENABLED Admit(2)
     /\ sub = "want" => ENABLED Subscribe
     /\ will = "ready" /\ ~Subscribing => ENABLED WillSend
 

@@ -43,6 +43,9 @@ and, the rule chosen for progress (below):
   given to the store: not one at QoS 0 without RETAIN, or a Will) waits for
   the lifecycle (`BarrierOnRoute`), nothing joins a live lifecycle: it
   drains (the drain barrier);
+- a group formed with no flight live takes all that fits, the barrier raised
+  or not (`WholeGroup`): what waits is tried before it, and again as soon as
+  it has ended;
 - operations other than opens take at most `MaxConcurrent - OpenReserve`
   places (`OpenReserve`, the places reserved for opens).
 
@@ -51,6 +54,7 @@ and, the rule chosen for progress (below):
 | Constant | Code | Shipped |
 | - | - | - |
 | `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step | yes |
+| `WholeGroup` | `LifecycleQueue::decide`, whose set ends at an exclusive operation, not at the barrier; the owner's barrier is raised only for an operation that joins without a plan, a fenced end issued again | yes |
 | `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins`, and in the set the runtime's lifecycle choice forms (`LifecycleQueue::decide`) | yes |
 | `ExpiryPerPass` | none since the lifecycle choice: no budget of expiries is offered per pass. `SESSION_EXPIRY_PER_TURN` (16) now bounds only how many due expiries `Runtime::expire_sessions` queues per pass; they are admitted by the choice (below) | no |
 | `BarrierOnOpen` | none: a waiting open raising the barrier, explored and not kept | no |
@@ -122,7 +126,14 @@ no flight live.
 | `progress-batched-publication-starved` | batched, no rule, PUBLISH | `PublicationServedWithin` violated | the lifecycle is refilled after each answer before it empties: the PUBLISH waits for the whole expiry | `a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains` (runtime) |
 | `progress-batched-barrier-without-reserve` | barrier only, both | `OpenServedWithin` violated | as `full-budget`: the barrier does not stop expiries taking every place | `lifecycle_batch_leaves_places_to_opens` |
 | `progress-batched-reserve-without-barrier` | reserve only, both | `PublicationServedWithin` violated | the reserve leaves the lifecycle refilled: the PUBLISH starves | `lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle` |
-| `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, reserve 1), open and PUBLISH, `Bound = 1` | pass, with every safety invariant | | the tests above |
+| `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, `WholeGroup`, reserve 1), open and PUBLISH, `Bound = 1` | pass, with every safety invariant | | the tests above |
+| `progress-store-full-one-by-one` | `StoreFull`, groups of one operation under the barrier | `OpenServedWithin` violated | messages wait for a place and another waits as soon as one goes: the barrier never falls, and the open waits for one group commit per expiry | `clients_go_in_together_while_a_message_waits_for_a_place` (runtime) |
+| `progress-store-full` | `StoreFull`, `WholeGroup` | pass, with every safety invariant | | `a_message_goes_after_one_group_of_clients_at_most` (runtime) |
+
+`StoreFull` stands for a store whose places are all taken by messages while
+others wait for one. Such a message raises the barrier as one that waits for
+the lifecycle does: it is that one as soon as its place is free and a flight
+is live. `PubBound` then counts from the last message that went.
 
 Explored and not kept: a barrier raised by a waiting open instead of the
 reserve admits the open only after a drain and one more group (3 group
@@ -136,8 +147,9 @@ configuration covers them. In the product: `OPEN_RESERVE = 4` of the 16
 places; expiries, detachments, closes and Will ends take at most 12 per
 group, so 4 095 simultaneous expiries need 342 group commits instead of
 256 (one per expiry in the released design). The barrier costs one drain
-per wave of held route admissions: while one waits the lifecycle forms no
-group beside a live one, which is the released behaviour, never worse.
+per wave of held route admissions: while one waits nothing joins a live
+group. A held route admission waits for one group commit, whatever the size
+of the group.
 
 The sidecar lists the same tests under `counterexample_tests` and `replays`;
 the core tests are in `crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`,
@@ -149,9 +161,9 @@ the runtime tests in `crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
   of one client, a connection reused by another client, and the
   transportless expiry's placeholder connection are not modelled. The code
   must compare connections of transport-bearing flights only.
-- One held PUBLISH (progress) and one subscription change (safety) stand
+- One held PUBLISH at a time (progress) and one subscription change (safety) stand
   for the route admissions that wait while a lifecycle flight is live, the
-  Wills among them; the PUBLISH is assumed to wait for the lifecycle only.
+  Wills among them; the PUBLISH waits for the lifecycle only, or, with `StoreFull`, for a place that is never free long enough for all.
 - The resolution room, the prompt resolutions of opens (ADR 0071) and the
   persist room are not modelled; a resolution is always admitted.
 - A route-mutating operation always advances the revision (the store does
@@ -214,42 +226,6 @@ The runtime tests that replay the progress counterexamples (the sidecar's
 selection changed: they now exercise the barrier and the reserve through the
 plan.
 
-## The turn of a subscription change
-
-`MChangeTurn` is a second, small model: subscription changes, session
-commands and Wills that all come without pause. A change goes to the store
-alone, and the changes that wait are tried again at each answer before any
-other work, so without a turn two clients that subscribe hold every open,
-every end and every Will (`mut-never-gives-way`). The change at the head of
-the line gives way once, to one group of session commands. It then waits for
-that group and for one Will at most, and no session command goes meanwhile:
-the read of the next Will would find it with the store, and that Will would
-pass the change in its turn (`mut-sessions-go-meanwhile`, which needs a flow
-of Wills none of which is put off).
-
-The read of a Will waits for no session command. If it did, clients that
-come and go without pause would hold it for ever
-(`mut-read-needs-no-session`). It holds none either: only a Will that was
-read, and waits for those with the store, has the others wait
-(`mut-session-passes-page`).
-
-The Wills are read in passes, and one that is put off is read again by each.
-Only the start of a pass waits for the delay between two: with that delay
-inside a pass, one Will put off slows all the others
-(`mut-delay-inside-a-pass`). A Will names its receivers and the routes: it
-waits for the change and the session commands ahead of it, and those that
-follow go behind it. The store refuses it otherwise
-(`mut-page-passes-change`, `mut-page-passes-session`,
-`mut-session-passes-will`).
-
-One change at most goes ahead of a Will once its read has started: the store
-answers that read before the change sent after it, and the Will then stands
-before the line. If the changes that come later could pass it, it would never
-leave (`mut-change-passes-page`, `mut-change-passes-page-for-ever`).
-This holds for a writer on its own thread. One that runs in the broker's pass
-answers a change at once and the read at the end of the pass: the changes of
-one pass, whose number is bounded, may go ahead of the Will.
-
 ## Running
 
 From `mqttiumd/`:
@@ -292,18 +268,3 @@ python ../tools/formal/run_tlc.py --models-dir models/lifecycle-batch
 | `WillPutOff` | `Owner::plan_will_page` on a Will that finds no receipt (`WillDeferredReason::ReceiptCapacity`) (`MReceiptWindow`). | see the sidecar's `replays` |
 | `AdmitWill` | `Owner::will_receipts_released`, the read that goes on where the pass waits (`Change::Wait`), then `Owner::plan_will_page`; the other continuations leave it the last receipt (`receipts::State::free`) (`MReceiptWindow`). | see the sidecar's `replays` |
 | `AdmitWillBehind` | The pass over the Wills that went on behind the one put off: only the defect `receipt-to-the-next-will` has it (`MReceiptWindow`). | see the sidecar's `replays` |
-| `SessionAsks` | a CONNECT, a DISCONNECT, a lost connection or an expiry, waiting in the runtime's `LifecycleQueue` | see the sidecar's `replays` |
-| `WillIsDue` | a pending Will whose delay is over: `Owner::will_discovery_owed` | see the sidecar's `replays` |
-| `SubscriptionComes` | a SUBSCRIBE or UNSUBSCRIBE that cannot go yet: `Runtime::defer`, which notes when it waits for the others and not for another change (`others_went`) | see the sidecar's `replays` |
-| `OthersGo` | with no packet deferred, `Runtime::discover_work_at`, then `Runtime::lifecycle_plan` in the same pass | see the sidecar's `replays` |
-| `GivesWay` | `Runtime::change_gives_way`, `Runtime::before_change`, called first by `Runtime::pop_selected_input` when an answer of the store has the deferred packets tried again | see the sidecar's `replays` |
-| `ReadGoes` | `Runtime::before_change`, called for the change at the head of the line whether it gave way or not. No session command goes meanwhile: the lifecycle choice offers none (`External::room`) and `Owner::lifecycle_joins` refuses one | `a_session_end_does_not_pass_a_subscription_that_waits_for_a_will` |
-| `ChangeGoes` | the deferred change admitted by `Owner::plan_pubsub_packet`, which needs an empty lifecycle and no Will (`Owner::will_holds_changes`) | see the sidecar's `replays` |
-| `ChangeAnswered` | the commit of the change applied, then `Runtime::retry_deferred` | see the sidecar's `replays` |
-| `SessionAnswered` | `Owner::plan_session_result`, `Owner::apply_session` | see the sidecar's `replays` |
-| `DelayEnds` | `WILL_DISCOVERY_THROTTLE` since the last read (`last_will_scan`), which `Runtime::will_read_goes` does without inside a pass | see the sidecar's `replays` |
-| `PageComes` | the answer to `LoadWills`, `Input::WillPage` | see the sidecar's `replays` |
-| `PageTaken` | `Owner::plan_will_page`; the page that waits for a change or a session command goes back to the head of the deferred packets (`Runtime::defer_will_page`) | see the sidecar's `replays` |
-| `WillPublished` | the answer to the Will's publication: `Owner::plan_will_result`; `Owner::dispatch` has the session commands behind it | see the sidecar's `replays` |
-| `Store` | the three answers of the store above | see the sidecar's `replays` |
-| `Broker` | the steps the broker takes by itself, for the fairness | see the sidecar's `replays` |

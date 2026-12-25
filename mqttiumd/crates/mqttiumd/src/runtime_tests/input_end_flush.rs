@@ -332,7 +332,7 @@ fn a_shard_pubrel_queued_before_the_peers_end_is_written_before_the_close() {
 /// written, never refused.
 #[test]
 fn a_qos0_completion_past_the_lanes_slots_is_collected_before_the_close() {
-    with_runtime(128, |runtime, _| {
+    with_runtime(128, |runtime, directory| {
         let (generation, mut client) = connected(runtime, b"qos0-past-slots");
         runtime
             .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
@@ -353,6 +353,7 @@ fn a_qos0_completion_past_the_lanes_slots_is_collected_before_the_close() {
                 bytes: net::FrameBytes::from(vec![0xd0, 0]),
                 payload: None,
                 report: net::WriteReport::Complete,
+                live: None,
             }) {
                 Ok(()) => sent += 1,
                 Err(_) => thread::sleep(Duration::from_millis(1)),
@@ -365,22 +366,7 @@ fn a_qos0_completion_past_the_lanes_slots_is_collected_before_the_close() {
         runtime
             .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
             .unwrap();
-        for _ in 0..8 {
-            runtime.drain_inputs().unwrap();
-            if runtime
-                .frames
-                .values()
-                .any(|f| f.kind == FrameKind::Publish0)
-            {
-                break;
-            }
-        }
-        let effect = runtime
-            .frames
-            .iter()
-            .find(|(_, f)| f.kind == FrameKind::Publish0)
-            .expect("set-up: the QoS 0 delivery")
-            .0;
+        super::given_live(runtime, generation);
         client.set_read_timeout(Some(PATIENCE)).unwrap();
         loop {
             let (kind, _) = read_frame(&mut client);
@@ -397,18 +383,10 @@ fn a_qos0_completion_past_the_lanes_slots_is_collected_before_the_close() {
             assert!(Instant::now() < deadline, "set-up: the task never finished");
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(runtime.frames.contains_key(&effect), "set-up: collected");
         runtime.close(generation, "shutdown").unwrap();
-        let refused = |lane: &VecDeque<Input>| {
-            lane.iter()
-                .any(|i| matches!(i, Input::Qos0EmitRefused { effect: e, .. } if *e == effect))
-        };
-        assert!(
-            !refused(&runtime.terminal_inputs) && !refused(&runtime.inputs),
-            "a QoS 0 frame the transport wrote was reported refused"
-        );
-        assert!(!runtime.frames.contains_key(&effect));
-        runtime.drain_inputs().unwrap();
+        super::gone(runtime, generation);
+        assert_eq!(super::qos0_drops(directory), 0, "it was written");
+        assert!(frame_written(directory, generation, "PUBLISH"));
     });
 }
 
@@ -483,6 +461,7 @@ fn a_write_timeout_during_the_flush_keeps_the_latched_close_code() {
                     bytes: net::FrameBytes::from(vec![0x30; 1 << 20]),
                     payload: None,
                     report: net::WriteReport::None,
+                    live: None,
                 })
                 .unwrap();
         }
@@ -501,7 +480,11 @@ fn a_write_timeout_during_the_flush_keeps_the_latched_close_code() {
 }
 
 /// Whether the journal records a `frame_written` of `kind` on `generation`.
-fn frame_written(directory: &Path, generation: ConnectionGeneration, kind: &str) -> bool {
+pub(super) fn frame_written(
+    directory: &Path,
+    generation: ConnectionGeneration,
+    kind: &str,
+) -> bool {
     let events = super::journal_file_text(directory.join("events.jsonl"));
     events.lines().any(|line| {
         serde_json::from_str::<serde_json::Value>(line).is_ok_and(|event| {

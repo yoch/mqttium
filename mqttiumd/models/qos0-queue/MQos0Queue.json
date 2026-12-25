@@ -1,0 +1,264 @@
+{
+  "module": "MQos0Queue.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The order of what one client publishes on one topic, for a reader whose subscription is granted QoS 0, when some of it is published at QoS 1 or 2 and waits for its commit. The coordinator has one queue for each client and topic. When a command is given to the store, a connected reader is given a copy in memory, which ends with its connection, and an absent one a row, for which the lane is closed when it comes back. Answers that come late, refusals, a publisher and a reader that come back, a full queue and a full lane.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+    "mqttiumd/crates/mqttiumd/tests/qos0_order_wire.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MQos0Queue-repaired-queue.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "NoCommandIsLost",
+        "NothingIsDroppedWithRoom",
+        "TheNewestIsSent"
+      ],
+      "disabled_actions": {
+        "Mark": "tested in repaired-reader",
+        "Leave": "tested in repaired-reader",
+        "Return": "tested in repaired-reader",
+        "ReadRows": "tested in repaired-reader",
+        "SendRow": "tested in repaired-reader"
+      }
+    },
+    {
+      "config": "MQos0Queue-repaired-reader.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "NoCommandIsLost",
+        "NothingIsDroppedWithRoom",
+        "TheNewestIsSent"
+      ],
+      "disabled_actions": {
+        "Reconnect": "tested in repaired-queue"
+      }
+    },
+    {
+      "config": "MQos0Queue-repaired-reader-twice.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "NoCommandIsLost",
+        "NothingIsDroppedWithRoom",
+        "TheNewestIsSent"
+      ],
+      "disabled_actions": {
+        "Reconnect": "tested in repaired-queue"
+      }
+    },
+    {
+      "config": "MQos0Queue-repaired-reader-with-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "NoCommandIsLost",
+        "NothingIsDroppedWithRoom",
+        "TheNewestIsSent"
+      ],
+      "disabled_actions": {
+        "Reconnect": "tested in repaired-queue"
+      }
+    },
+    {
+      "config": "MQos0Queue-repaired-others.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "InOrder",
+        "NoCommandIsLost",
+        "NothingIsDroppedWithRoom",
+        "TheNewestIsSent"
+      ],
+      "disabled_actions": {
+        "Reconnect": "tested in repaired-queue"
+      }
+    },
+    {
+      "config": "MQos0Queue-mut-wait-tied-to-the-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_message_waits_for_those_of_an_earlier_connection_of_its_publisher"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/qos0_order_wire.rs",
+          "test": "a_message_comes_after_those_of_the_connection_before"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-second-command-before-the-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_message_known_early_waits_for_the_one_before_it"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-copy-follows-the-session.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_copy_ends_with_the_connection_of_its_reader"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-return-asks-for-no-command.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_reader_that_comes_back_gets_its_row_first"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-absent-reader-gets-a-copy.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCommandIsLost",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "only_an_absent_reader_has_a_row"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-marked-connection-takes-a-row.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCommandIsLost",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_connection_that_no_longer_reads_takes_no_row"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-mark-seen-with-the-rows-only.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCommandIsLost",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_row_read_before_the_mark_is_not_taken"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-newest-is-dropped.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheNewestIsSent",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "the_oldest_message_that_waits_gives_its_room"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-answer-drops-a-later-message.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheNewestIsSent",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_stored_message_without_room_gives_way_to_a_later_one"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-mut-late-reader-gets-a-row.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "only_an_absent_reader_has_a_row"
+        }
+      ]
+    },
+    {
+      "config": "MQos0Queue-reach-wait-across-connections.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitAcrossConnectionsWitness"
+    },
+    {
+      "config": "MQos0Queue-reach-known-command-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoKnownCommandWaitsWitness"
+    },
+    {
+      "config": "MQos0Queue-reach-row-open-at-the-return.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowIsOpenAtTheReturnWitness"
+    },
+    {
+      "config": "MQos0Queue-reach-row-kept-for-the-next.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowIsKeptWitness"
+    },
+    {
+      "config": "MQos0Queue-reach-row-sent-before-its-answer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRowSentBeforeItsAnswerWitness"
+    },
+    {
+      "config": "MQos0Queue-reach-copy-without-its-connection.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyWithoutItsConnectionWitness"
+    },
+    {
+      "config": "MQos0Queue-reach-copy-is-dropped.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyIsDroppedWitness"
+    }
+  ]
+}

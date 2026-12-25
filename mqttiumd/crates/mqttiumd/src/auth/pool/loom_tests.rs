@@ -222,7 +222,7 @@ fn connect() -> crate::codec::Connect {
         request_problem_information: true,
         credentials: crate::codec::Credentials {
             user_name: Some("alice".into()),
-            password: Some(Zeroizing::new(b"alice-pw".to_vec())),
+            password: Some(Zeroizing::new(b"alice-pw".to_vec()).into()),
             flagged: true,
         },
     }
@@ -340,8 +340,8 @@ fn pool_stop(stop: Stop, job: bool) {
                     connection: ConnectionGeneration::new(1),
                     table_generation: 1,
                     table: std::sync::Arc::new(AtOnce),
-                    user: "alice".into(),
-                    password: Zeroizing::new(b"alice-pw".to_vec()),
+                    user: kept("alice"),
+                    password: kept(Zeroizing::new(b"alice-pw".to_vec())),
                     deadline: crate::mono::now() + Duration::from_secs(60),
                     cancel: Arc::new(AtomicBool::new(false)),
                 })
@@ -396,8 +396,8 @@ fn job(n: u64, cancel: &Arc<AtomicBool>) -> Job<AtOnce> {
         connection: ConnectionGeneration::new(n),
         table_generation: 1,
         table: std::sync::Arc::new(AtOnce),
-        user: "alice".into(),
-        password: Zeroizing::new(b"alice-pw".to_vec()),
+        user: kept("alice"),
+        password: kept(Zeroizing::new(b"alice-pw".to_vec())),
         deadline: crate::mono::now() + Duration::from_secs(60),
         cancel: Arc::clone(cancel),
     }

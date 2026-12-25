@@ -51,8 +51,8 @@ fn job(table: &Arc<Counting>, n: u64, user: &str, deadline: Instant) -> Job<Coun
         connection: generation(n),
         table_generation: 1,
         table: Arc::clone(table),
-        user: user.into(),
-        password: Zeroizing::new(b"pw".to_vec()),
+        user: kept(user),
+        password: kept(Zeroizing::new(b"pw".to_vec())),
         deadline,
         cancel: Arc::new(AtomicBool::new(false)),
     }
@@ -313,8 +313,8 @@ fn served(jobs: Vec<Timed>) -> (Vec<(usize, bool)>, Vec<usize>) {
             connection: generation(n as u64),
             table_generation: 1,
             table: Arc::clone(&table),
-            user: n.to_string().into(),
-            password: Zeroizing::new(b"pw".to_vec()),
+            user: kept(n.to_string()),
+            password: kept(Zeroizing::new(b"pw".to_vec())),
             deadline: start + Duration::from_millis(one.due),
             cancel: Arc::new(AtomicBool::new(false)),
         });

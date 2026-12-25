@@ -34,6 +34,7 @@ fn a_quiet_will_barrier_is_signalled_when_a_later_takeover_fails() {
         let pending = |connect| PendingWillConnect {
             connect,
             awaiting: false,
+            answered: false,
             reported_pending: false,
             retry_at: Some(crate::mono::now()),
         };

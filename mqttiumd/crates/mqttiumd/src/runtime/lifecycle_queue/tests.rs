@@ -427,7 +427,6 @@ impl St {
             self.turn.bg_next,
             self.turn.cohort_bg,
             self.fresh_cohort,
-            self.turn.cohort_draining,
             self.retry,
         ] {
             put(u8::from(b), 1);
@@ -449,7 +448,6 @@ impl St {
         s.fresh_room = take(2);
         s.cut = take(2);
         s.retry = take(1) != 0;
-        s.turn.cohort_draining = take(1) != 0;
         s.fresh_cohort = take(1) != 0;
         s.turn.cohort_bg = take(1) != 0;
         s.turn.bg_next = take(1) != 0;
@@ -505,7 +503,7 @@ impl std::fmt::Display for St {
         write!(
             f,
             "I=[{}] B=[{}] live=[{}] fenced={:03b} route={} \
-             persist={} control={} fresh_room={} in_writer={} retry={} bg_next={} cohort_bg={} draining={} group={}",
+             persist={} control={} fresh_room={} in_writer={} retry={} bg_next={} cohort_bg={} group={}",
             ops(self.iq()),
             ops(self.bq()),
             live,
@@ -518,7 +516,6 @@ impl std::fmt::Display for St {
             self.retry,
             self.turn.bg_next,
             self.turn.cohort_bg,
-            self.turn.cohort_draining,
             self.group
         )
     }
@@ -675,17 +672,6 @@ fn check_choice(st: &St, decision: Decision, cfg: &Cfg) -> Result<(), Violation>
                     detail: format!("{class:?} {idx}"),
                 });
             }
-            if cfg.variant == Variant::Corrected
-                && st.nl > 0
-                && st.turn.cohort_draining
-                && (0..st.queue(other(lead_class(st))).len())
-                    .any(|k| eligible(st, other(lead_class(st)), k))
-            {
-                return Err(Violation {
-                    property: "drain: admitted while the cohort drains and the other class waits",
-                    detail: format!("{class:?} {idx}"),
-                });
-            }
             let age = st.queue(class)[idx].age;
             for k in 0..st.queue(class).len() {
                 let o = st.entry(class, k);
@@ -744,11 +730,9 @@ fn check_choice(st: &St, decision: Decision, cfg: &Cfg) -> Result<(), Violation>
                 if !owner_admits(st, &e, limits, st.nl == 0) {
                     continue;
                 }
-                let corrected = cfg.variant == Variant::Corrected;
                 let set = cfg.variant == Variant::SetForming;
-                let exempt = (!corrected && !set && writer_drain(st, limits))
-                    || ((corrected || set) && st.nl == 0 && st.retry)
-                    || (corrected && st.nl > 0 && st.turn.cohort_draining && other_waits(st))
+                let exempt = (!set && writer_drain(st, limits))
+                    || (set && st.nl == 0 && st.retry)
                     || (set && st.nl > 0 && other_waits(st))
                     || predecessor_waits(st, class, idx)
                     || order[..pos]
@@ -961,7 +945,10 @@ fn settle(mut st: St, cfg: &Cfg) -> Result<St, Violation> {
                         .iter()
                         .filter(|&&(c, r)| c == class && r < orig)
                         .count();
-                checked(&st, Decision::Admit(class, idx as u64), cfg)?;
+                // Behind the first of a set the barrier no longer counts.
+                let mut seen = st;
+                seen.route &= removed.is_empty();
+                checked(&seen, Decision::Admit(class, idx as u64), cfg)?;
                 let was_empty = st.nl == 0;
                 admit_one(&mut st, class, idx, cfg)?;
                 if was_empty {
@@ -1121,12 +1108,7 @@ fn apply_v(mut st: St, ev: Ev, variant: Variant) -> St {
                 client: s,
             };
             st.nl += 1;
-            let class = if bg {
-                Class::Background
-            } else {
-                Class::Interactive
-            };
-            st.turn = reissued(variant, st.turn, class, was_empty, st.nb > 0);
+            st.turn = reissued(variant, st.turn, was_empty, st.nb > 0);
         }
         Ev::RouteRetry => st.retry = !st.retry,
         Ev::Refuse(k) => st.cut = k + 1,
@@ -1144,8 +1126,6 @@ struct Bound {
     /// Every fenced set and external condition, or none (no fenced end,
     /// no condition raised, room for one fresh session).
     ext: bool,
-    /// Both values of the drain bit of the corrected rules (else clear).
-    draining: bool,
 }
 
 fn queues(kinds: &[Kind], n: usize) -> Vec<Vec<(Kind, u8)>> {
@@ -1259,14 +1239,10 @@ fn seeds(bound: Bound, limits: Limits, mut each: impl FnMut(St)) {
                             if !ext_all && fresh_room != 1 {
                                 continue;
                             }
-                            for turn in 0..8u8 {
-                                if turn & 4 != 0 && (!bound.draining || live.is_empty()) {
-                                    continue;
-                                }
+                            for turn in 0..4u8 {
                                 let turn = Turn {
                                     bg_next: turn & 1 != 0,
                                     cohort_bg: turn & 2 != 0,
-                                    cohort_draining: turn & 4 != 0,
                                 };
                                 for in_writer in [false, true] {
                                     if live.is_empty() && in_writer {
@@ -1348,10 +1324,6 @@ const MAX_STATES: usize = 6_000_000;
 /// choices of every seed, without storing anything.
 fn explore(bound: Bound, cfg: &Cfg) -> Report {
     let start = Instant::now();
-    let bound = Bound {
-        draining: cfg.variant == Variant::Corrected,
-        ..bound
-    };
     let mut report = Report {
         seeds: 0,
         classes: 0,
@@ -1495,13 +1467,9 @@ fn cfg(variant: Variant, depth: usize) -> Cfg {
         qb: 2,
         depth,
         // At most the rest of the running group plus one group (the first
-        // candidate's reading); the corrected one: a group of places plus
-        // the end places, plus one reissue. The set-forming rules: their
-        // claims, in `admit_one`.
-        overtakes: match variant {
-            Variant::Corrected => 3 + 2 + 1,
-            _ => 2 * 3,
-        },
+        // candidate's reading). The set-forming rules: their claims, in
+        // `admit_one`.
+        overtakes: 2 * 3,
         check_group: false,
         check_overtakes: true,
         ignore: &[],
@@ -1527,7 +1495,6 @@ fn bounds(name: &str, default: [usize; 5]) -> (Bound, usize) {
             b: v[1],
             live: v[2],
             ext: v[3] != 0,
-            draining: false,
         },
         v[4],
     )
@@ -1538,9 +1505,8 @@ fn bounds(name: &str, default: [usize; 5]) -> (Bound, usize) {
 /// sequence of events up to its depth (the first violation, with a
 /// shortest trace); and the search for reachable cycles in which an
 /// eligible operation waits for ever.
-fn exploration(variant: Variant, ignore: &'static [&'static str]) -> [Option<String>; 3] {
+fn exploration(variant: Variant) -> [Option<String>; 3] {
     let mut c = cfg(variant, 0);
-    c.ignore = ignore;
     c.check_group = true;
     // Wider runs: `MQTTIUMD_LIFECYCLE_CHOICES=1,1,3,1,0` (minutes each)
     // and `MQTTIUMD_LIFECYCLE_SEQUENCES=1,1,1,0,3`.
@@ -1564,27 +1530,17 @@ fn exploration(variant: Variant, ignore: &'static [&'static str]) -> [Option<Str
 /// The first candidate, as written: what the exploration finds unaided.
 #[test]
 fn exploration_of_the_function_as_written() {
-    let found = exploration(Variant::Specified, &[]);
+    let found = exploration(Variant::Specified);
     println!("as written: {found:?}");
     assert!(found.iter().any(Option::is_some));
-    let found = exploration(Variant::Specified, &["work conservation"]);
-    println!("as written, work conservation passed over: {found:?}");
 }
 
 /// The reading that passes an interactive end at full end places.
 #[test]
 fn exploration_of_the_function_passing_interactive_ends() {
-    let found = exploration(Variant::PassInteractiveEnds, &[]);
+    let found = exploration(Variant::PassInteractiveEnds);
     println!("passing interactive ends: {found:?}");
     assert!(found.iter().any(Option::is_some));
-}
-
-/// The corrected candidate: the same exploration, with the bounds it
-/// states as invariants.
-#[test]
-fn exploration_of_the_corrected_function() {
-    let found = exploration(Variant::Corrected, &[]);
-    println!("corrected: {found:?}");
 }
 
 /// The set-forming candidate: the same exploration; every member of
@@ -1592,7 +1548,7 @@ fn exploration_of_the_corrected_function() {
 /// before it, and in class order.
 #[test]
 fn exploration_of_the_set_forming_function() {
-    let found = exploration(Variant::SetForming, &[]);
+    let found = exploration(Variant::SetForming);
     println!("set forming: {found:?}");
     assert_eq!(found, [None, None, None]);
 }
@@ -1682,10 +1638,6 @@ impl std::fmt::Display for Lasso {
 /// it overtakes that operation without bound.
 fn find_lasso(bound: Bound, cfg: &Cfg) -> Lasso {
     let start = Instant::now();
-    let bound = Bound {
-        draining: cfg.variant == Variant::Corrected,
-        ..bound
-    };
     let mut nodes: Vec<Node> = Vec::new();
     let mut index: HashMap<u128, u32> = HashMap::new();
     let mut add = |nodes: &mut Vec<Node>, st: St, parent: u32, event: Option<Ev>| -> Option<u32> {
@@ -2013,7 +1965,6 @@ fn background_cohort(interactive: Kind) -> St {
     st.turn = Turn {
         bg_next: false,
         cohort_bg: true,
-        cohort_draining: false,
     };
     st.push(Class::Background, Kind::Expire, 1);
     st.push(Class::Interactive, interactive, 2);
@@ -2190,7 +2141,6 @@ fn f7_a_scan_reads_the_whole_class() {
     let turn = Turn {
         bg_next: false,
         cohort_bg: true,
-        cohort_draining: false,
     };
     let (d, ..) = offer(
         Variant::PassInteractiveEnds,

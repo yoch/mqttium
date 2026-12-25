@@ -1,8 +1,8 @@
-//! The answer to a PUBLISH refused for want of the write right, on the wire
-//! (record 0081): MQTT 5 carries 0x87 in the PUBACK or the PUBREC, which ends
-//! a QoS 2 exchange; MQTT 3.1.1 has no reason code, so the answer is the
-//! plain one and the QoS 2 flow goes on to its PUBCOMP, as Mosquitto 2.1.4
-//! answers.
+//! The answer to a PUBLISH refused for want of the write right (record
+//! 0081) or for its size (`message_size_limit`), on the wire: MQTT 5 carries
+//! 0x87 or 0x97 in the PUBACK or the PUBREC, which ends a QoS 2 exchange;
+//! MQTT 3.1.1 has no reason code, so the answer is the plain one and the
+//! QoS 2 flow goes on to its PUBCOMP, as Mosquitto 2.1.4 answers.
 
 use mqttiumd::codec::{self, Version};
 use mqttiumd_contract::ids::InboundPacketId;
@@ -49,4 +49,20 @@ fn mqtt311_refusal_is_the_plain_flow() {
         reason: AckReason::PacketIdentifierNotFound,
     };
     assert_eq!(wire(Version::V311, pubcomp), [0x70, 2, 1, 2]);
+}
+
+#[test]
+fn a_message_over_the_size_limit_is_told_in_mqtt5_and_plain_in_mqtt311() {
+    let puback = OutboundFrame::Puback {
+        packet_id: id(),
+        reason: PubackReason::OverSizeLimit,
+    };
+    let pubrec = OutboundFrame::Pubrec {
+        packet_id: id(),
+        reason: AckReason::OverSizeLimit,
+    };
+    assert_eq!(wire(Version::V5, puback), [0x40, 3, 1, 2, 0x97]);
+    assert_eq!(wire(Version::V5, pubrec), [0x50, 3, 1, 2, 0x97]);
+    assert_eq!(wire(Version::V311, puback), [0x40, 2, 1, 2]);
+    assert_eq!(wire(Version::V311, pubrec), [0x50, 2, 1, 2]);
 }

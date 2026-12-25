@@ -21,6 +21,7 @@ const BOUNDS: Bounds = Bounds {
     max_packet: mqttiumd::net::MAX_PACKET_BYTES,
     max_client_id: 1024,
     max_topic: 1024,
+    max_filters: 16_384,
     max_payload: 1_048_576,
 };
 

@@ -149,6 +149,7 @@ impl FaultAction {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WorkKind {
     AnnotatedPublication,
+    WithClaims,
     WillPublication,
     ExpiringPublication,
     TimedReplaySubscriptions,
@@ -177,6 +178,7 @@ impl WorkKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::AnnotatedPublication => "AnnotatedPublication",
+            Self::WithClaims => "WithClaims",
             Self::WillPublication => "WillPublication",
             Self::ExpiringPublication => "ExpiringPublication",
             Self::TimedReplaySubscriptions => "TimedReplaySubscriptions",
@@ -551,6 +553,15 @@ fn describe(work: &Work) -> (WorkKind, Option<OperationId>, Source) {
         Work::Persist(command) => match command.recipe.get() {
             Recipe::AnnotatedPublication(_) => (
                 WorkKind::AnnotatedPublication,
+                Some(command.recipe.operation()),
+                command
+                    .recipe
+                    .get()
+                    .admission()
+                    .map(|a| (a.source.session, a.source.packet_id)),
+            ),
+            Recipe::WithClaims(_) => (
+                WorkKind::WithClaims,
                 Some(command.recipe.operation()),
                 command
                     .recipe

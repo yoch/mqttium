@@ -1,16 +1,17 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3499,9 +3499,11 @@ impl Owner {
-                     SlotState::AwaitPubrel => match self.plan_pubrel(slot, draft)? {
+@@ -4102,10 +4102,12 @@
+                     SlotState::AwaitPubrel => match self.plan_pubrel(slot, origin, draft)? {
                          Ok(change) | Err(change) => Ok(change),
                      },
 +                    // MUTANT repeat-closes: a repeated PUBREL of a requested
 +                    // release closes the connection.
 +                    SlotState::ReleaseRequested => protocol_error(draft),
-                     // No second release, and no PUBCOMP before the commit.
+                     // No second release, and no PUBCOMP before the commit:
+                     // it goes to the connection of this copy.
 -                    SlotState::ReleaseRequested
 -                    | SlotState::ReleasePending(_)
 +                    SlotState::ReleasePending(_)
-                     | SlotState::ReleaseRetry(_) => Ok(Change::Nothing),
-                     SlotState::AckPending { .. } => Err(IMPOSSIBLE),
-                 }
+                     | SlotState::ReleaseRetry(_) => {
+                         if held
+                             .place_origin

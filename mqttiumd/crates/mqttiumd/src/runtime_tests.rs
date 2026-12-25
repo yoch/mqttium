@@ -114,6 +114,10 @@ struct TurnGate {
     gated: AtomicBool,
     open: AtomicBool,
     parks: AtomicU64,
+    /// How often the gate was closed, and the last closing that the writer,
+    /// parked, has seen.
+    closings: AtomicU64,
+    seen: AtomicU64,
     /// The size of each group the writer committed with a consume.
     consume_groups: std::sync::Mutex<Vec<usize>>,
     /// The medium takes no write (a durable store), once the run was told
@@ -121,10 +125,13 @@ struct TurnGate {
     refuses: AtomicBool,
     /// The groups it committed.
     commits: AtomicU64,
+    /// What each of them takes more, in microseconds.
+    longer: AtomicU64,
 }
 
 impl TurnGate {
     fn before_commit(&self, members: &[crate::writer::Member]) {
+        thread::sleep(Duration::from_micros(self.longer.load(Ordering::Acquire)));
         self.commits.fetch_add(1, Ordering::AcqRel);
         let consumes = members
             .iter()
@@ -152,6 +159,8 @@ impl TurnGate {
             && !self.open.load(Ordering::Acquire)
             && Instant::now() < deadline
         {
+            let closings = self.closings.load(Ordering::Acquire);
+            self.seen.store(closings, Ordering::Release);
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -165,12 +174,14 @@ impl TurnGate {
         }
     }
 
-    /// Closes the gate and waits until the writer is parked at it.
+    /// Closes the gate and waits until the writer is parked at it. It may be
+    /// so already: a gate that was free for less than a millisecond did not let
+    /// it go.
     fn close(&self) {
-        let parks = self.parks.load(Ordering::Acquire);
         self.open.store(false, Ordering::Release);
         self.gated.store(true, Ordering::Release);
-        self.wait_parked(parks);
+        let closing = self.closings.fetch_add(1, Ordering::AcqRel) + 1;
+        Self::wait_writer(|| self.seen.load(Ordering::Acquire) == closing);
     }
 
     /// Lets the writer take turns until it finds nothing to do, and waits
@@ -178,21 +189,59 @@ impl TurnGate {
     fn grant(&self) {
         let parks = self.parks.load(Ordering::Acquire);
         self.open.store(true, Ordering::Release);
-        self.wait_parked(parks);
+        Self::wait_writer(|| self.parks.load(Ordering::Acquire) != parks);
     }
 
-    fn wait_parked(&self, parks: u64) {
+    fn wait_writer(parked: impl Fn() -> bool) {
         let deadline = Instant::now() + PATIENCE;
-        while self.parks.load(Ordering::Acquire) == parks {
+        while !parked() {
             assert!(Instant::now() < deadline, "the writer parks at its gate");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Each commit takes `longer` more from now on, as on a slow disk.
+    fn slow_down(&self, longer: Duration) {
+        let longer = u64::try_from(longer.as_micros()).unwrap();
+        self.longer.store(longer, Ordering::Release);
     }
 
     /// Lets the writer run freely again.
     fn free(&self) {
         self.gated.store(false, Ordering::Release);
     }
+}
+
+/// A gate freed and closed again before its writer looked holds the writer all
+/// the same, and `close` returns as soon as the writer has seen it.
+#[test]
+fn a_gate_closed_right_after_it_was_free_is_seen() {
+    let gate = Arc::new(TurnGate::default());
+    let turns = Arc::new(AtomicU64::new(0));
+    let (of_writer, counted) = (Arc::clone(&gate), Arc::clone(&turns));
+    // It ends with the test, which holds the gate until then.
+    let writer = thread::spawn(move || {
+        while Arc::strong_count(&of_writer) > 1 {
+            of_writer.before_turn();
+            counted.fetch_add(1, Ordering::AcqRel);
+            of_writer.idle();
+        }
+    });
+    gate.close();
+    for _ in 0..100 {
+        let began = Instant::now();
+        gate.free();
+        gate.close();
+        assert!(began.elapsed() < PATIENCE / 2, "it waits for its patience");
+        let held = turns.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(3));
+        assert_eq!(turns.load(Ordering::Acquire), held, "a turn, closed");
+        gate.grant();
+        assert_eq!(turns.load(Ordering::Acquire), held + 1, "one turn");
+    }
+    gate.free();
+    drop(gate);
+    writer.join().unwrap();
 }
 
 /// A writer of `mode` whose loop runs on a thread of the test, through `gate`.
@@ -542,8 +591,9 @@ fn with_runtime_at(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_receipt: None,
+        deferred_refusal: None,
         others_went: false,
+        will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
             line: Instant::now(),
@@ -577,10 +627,6 @@ fn with_runtime_at(
         force_work_capacity: None,
         #[cfg(test)]
         held_results: Vec::new(),
-        #[cfg(test)]
-        immediate_reply_off: false,
-        #[cfg(test)]
-        immediate_replies: 0,
         #[cfg(test)]
         selection_trace: None,
         #[cfg(feature = "model-trace")]
@@ -863,6 +909,7 @@ fn peer_with_budget(
             created_ns,
             connect_taken_ns: u64::MAX,
             last_packet_ns: now_ns,
+            live_given: false,
             ingress: 0,
             opened_by_seq: 0,
             session: None,
@@ -932,12 +979,38 @@ fn next_control_reply(runtime: &mut Runtime<'_>) -> ControlResponse {
             .recv_timeout(remaining)
             .unwrap();
         if matches!(&response, ControlResponse::WillBarrier { .. }) {
+            settings_applied(runtime);
             runtime.apply_control_response(response).unwrap();
             runtime.drain_inputs().unwrap();
         } else {
             return response;
         }
     }
+}
+
+/// The core is given the connections of the CONNECTs just taken, and nothing
+/// else: a test that reads the answers of the store without a pass has their
+/// sessions opened by those answers. As in a pass, a connection that is gone
+/// is not given.
+fn settings_applied(runtime: &mut Runtime<'_>) {
+    while let Some(at) =
+        (runtime.inputs.iter()).position(|input| matches!(input, Input::ConnectionSettings { .. }))
+    {
+        let settings = runtime.inputs.remove(at).unwrap();
+        if let Input::ConnectionSettings { connection, .. } = &settings
+            && !runtime.connect_ended(*connection)
+        {
+            step_settings(runtime, settings);
+        }
+    }
+}
+
+fn step_settings(runtime: &mut Runtime<'_>, settings: Input) {
+    let grant = TurnGrant {
+        work_limit: runtime.limits.turn_work,
+    };
+    let outcome = runtime.owner.step(settings, grant);
+    assert!(matches!(outcome, StepOutcome::Applied { .. }));
 }
 
 fn pump(runtime: &mut Runtime<'_>) {
@@ -1043,9 +1116,32 @@ fn publish_body(packet_id: u16) -> Vec<u8> {
     let [high, low] = packet_id.to_be_bytes();
     vec![0, 1, b't', high, low, 0, b'v']
 }
+/// Runs the core until it has given a live message to `generation`.
+#[track_caller]
+fn given_live(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
+    for _ in 0..8 {
+        runtime.drain_inputs().unwrap();
+        if runtime.peers[&generation].live_given {
+            return;
+        }
+    }
+    panic!("the message was not given to its connection");
+}
+
+/// Visits the connections until `generation`, which is closed, is gone.
+#[track_caller]
+fn gone(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.peers.contains_key(&generation) {
+        assert!(Instant::now() < deadline, "the close never ended");
+        runtime.connections().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
-    with_runtime(128, |runtime, _| {
+    with_runtime(128, |runtime, directory| {
         let (generation, mut client) = peer(runtime);
         runtime
             .connect(generation, connect_packet(b"qos0-close"))
@@ -1057,48 +1153,130 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
             .unwrap();
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x90);
-        // The test holds the output: the frame is never written, so the
-        // close has no completion to report and refuses it.
-        let (lane, _held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
-        let _original = std::mem::replace(
-            &mut runtime.peers.get_mut(&generation).unwrap().io.outgoing,
-            lane.into(),
-        );
+        // The transport keeps the frame: it never writes it.
+        runtime.peers[&generation].io.hold_output(true);
         runtime
             .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
             .unwrap();
-        for _ in 0..8 {
-            runtime.drain_inputs().unwrap();
-            if runtime
-                .frames
-                .values()
-                .any(|f| f.kind == FrameKind::Publish0)
-            {
-                break;
-            }
-        }
-        let effect = runtime
-            .frames
-            .iter()
-            .find(|(_, f)| f.kind == FrameKind::Publish0)
-            .expect("actual adapter accepted QoS0 attempt")
-            .0;
+        given_live(runtime, generation);
         runtime
             .close(generation, "test_close_before_written")
             .unwrap();
-        // The close waits for the transport to finish: its last receipts
-        // come first, then the close fails what none of them answered.
-        let deadline = Instant::now() + PATIENCE;
-        while runtime.frames.contains_key(&effect) {
-            assert!(
-                Instant::now() < deadline,
-                "closed transport must not retain a write receipt forever"
-            );
+        gone(runtime, generation);
+        assert_eq!(qos0_drops(directory), 1, "the loss has its record");
+        let freed = runtime.ready_peers.live.freed();
+        assert!(freed.memory > 0 && freed.memory == freed.writing);
+    });
+}
+
+/// The transport of a connection ends while the core closes it: a frame that it
+/// kept is over, and its report is not there yet. The core waits for it, so the
+/// loss has its record.
+#[test]
+fn a_close_waits_for_the_report_of_a_live_message_that_its_transport_lost() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = connected(runtime, b"lost-at-the-close");
+        runtime
+            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x90);
+        let output = runtime.peers[&generation].io.wire_pause();
+        output.hold_output(true);
+        runtime
+            .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
+            .unwrap();
+        given_live(runtime, generation);
+        // The transport ends the frame and says so, then stops before its report.
+        let (at_hold, release) = output.hold_reports();
+        output.close();
+        at_hold.recv_timeout(PATIENCE).unwrap();
+        runtime.close(generation, "test_close").unwrap();
+        for _ in 0..20 {
             runtime.connections().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(runtime.terminal_inputs.iter().any(|i|matches!(i,Input::Qos0EmitRefused{effect:e,connection,reason:Qos0DropReason::ConnectionClosed} if *e==effect && connection.generation==generation)),"the owner must receive exact terminal loss, not lose an accepted effect silently");
-        runtime.drain_inputs().unwrap();
+        release.send(()).unwrap();
+        gone(runtime, generation);
+        assert_eq!(qos0_drops(directory), 1, "the loss has its record");
+        let journal = journal_file_text(directory.join("events.jsonl"));
+        let mut losses = (journal.lines()).filter(|line| line.contains("\"qos0_dropped\""));
+        assert!(losses.all(|line| line.contains("\"write_failed\"")));
+    });
+}
+
+/// With delivery shards such a loss has the same reason: the write failed. The
+/// end of the connection is not what lost it.
+#[test]
+fn a_live_message_that_a_shard_loses_in_its_output_has_the_same_reason() {
+    let shards = TestWriter::Sharded(NonZeroUsize::new(2).unwrap());
+    with_runtime_layout(128, shards, Hooks::default(), |runtime, directory| {
+        let (generation, mut client) = connected(runtime, b"lost-in-a-shard");
+        runtime
+            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x90);
+        let has = |kind: &str, detail: &str| {
+            journal_file_text(directory.join("events.jsonl"))
+                .lines()
+                .any(|line| line.contains(kind) && line.contains(detail))
+        };
+        let output = runtime.peers[&generation].io.wire_pause();
+        output.hold_output(true);
+        runtime
+            .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
+            .unwrap();
+        until(runtime, |_| has("\"frame_queued\"", "\"PUBLISH\""));
+        output.close();
+        until(runtime, |r| {
+            !r.peers.contains_key(&generation) && qos0_drops(directory) == 1
+        });
+        assert!(has("\"qos0_dropped\"", "\"write_failed\""));
+    });
+}
+
+/// A message that expired in the output of its client has the two records of
+/// such a loss: its frame did not begin, and the message was dropped.
+#[test]
+fn a_qos0_message_that_expired_in_an_output_has_its_record() {
+    use mqttiumd_contract::ids::{EffectSeq, RunEpoch};
+    use mqttiumd_contract::pubsub::{LiveOrigin, VolatilePublicationId};
+    with_runtime(128, |runtime, directory| {
+        let (generation, _client) = connected(runtime, b"expired");
+        let connection = ConnectionKey {
+            session: runtime.peers[&generation].session.expect("its session"),
+            generation,
+        };
+        let publication = VolatilePublicationId {
+            source: connection,
+            ingress_order: 1,
+        };
+        runtime
+            .live_ended(net::LiveEnd {
+                effect: EffectId {
+                    epoch: RunEpoch::new(1),
+                    owner: LogicalOwnerId::new(1),
+                    sequence: EffectSeq::new(1),
+                },
+                connection,
+                origin: LiveOrigin::Volatile { publication },
+                end: net::FrameEnd::Expired,
+            })
+            .unwrap();
+        let journal = journal_file_text(directory.join("events.jsonl"));
+        let of = |kind: &str| {
+            (journal.lines())
+                .filter(|line| line.contains(kind))
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let not_started = of("\"message_transmission_not_started\"");
+        assert_eq!(not_started.len(), 1);
+        assert_eq!(not_started[0]["details"]["reason"], "Expired");
+        let dropped = of("\"qos0_dropped\"");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0]["details"]["reason"], "message_expired");
     });
 }
 
@@ -1109,7 +1287,7 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
 /// shutdown, a takeover) reports the frame written, never refused.
 #[test]
 fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused() {
-    with_runtime(128, |runtime, _| {
+    with_runtime(128, |runtime, directory| {
         let (generation, mut client) = peer(runtime);
         runtime
             .connect(generation, connect_packet(b"qos0-written-close"))
@@ -1125,40 +1303,19 @@ fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused()
         runtime
             .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
             .unwrap();
-        for _ in 0..8 {
-            runtime.drain_inputs().unwrap();
-            if runtime
-                .frames
-                .values()
-                .any(|f| f.kind == FrameKind::Publish0)
-            {
-                break;
-            }
-        }
-        let effect = runtime
-            .frames
-            .iter()
-            .find(|(_, f)| f.kind == FrameKind::Publish0)
-            .expect("actual adapter accepted QoS0 attempt")
-            .0;
+        given_live(runtime, generation);
         assert_eq!(read_frame(&mut client).0, 0x30, "the frame was written");
         let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.has_pending_written() {
             assert!(Instant::now() < deadline, "no completion was published");
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(runtime.frames.contains_key(&effect), "not collected yet");
         runtime.close(generation, "shutdown").unwrap();
-        let refused = |lane: &VecDeque<Input>| {
-            lane.iter()
-                .any(|i| matches!(i, Input::Qos0EmitRefused { effect: e, .. } if *e == effect))
-        };
-        assert!(
-            !refused(&runtime.terminal_inputs) && !refused(&runtime.inputs),
-            "a QoS 0 frame the transport wrote was reported refused"
-        );
-        assert!(!runtime.frames.contains_key(&effect));
-        runtime.drain_inputs().unwrap();
+        gone(runtime, generation);
+        assert_eq!(qos0_drops(directory), 0, "it was written");
+        assert!(input_end_flush::frame_written(
+            directory, generation, "PUBLISH"
+        ));
     });
 }
 
@@ -1253,7 +1410,6 @@ fn burst_reaches_a_subscriber_whose_output_is_held(
                 frames.len()
             );
             for frame in frames {
-                let (effect, connection) = frame.correlation.expect("a correlated PUBLISH");
                 // The payload is the rank of the message, on two bytes.
                 let mut bytes = frame.bytes.as_slice().to_vec();
                 if let Some(payload) = &frame.payload {
@@ -1261,9 +1417,17 @@ fn burst_reaches_a_subscriber_whose_output_is_held(
                 }
                 let rank = &bytes[bytes.len() - 2..];
                 delivered.push(u16::from_be_bytes([rank[0], rank[1]]));
-                runtime
-                    .written_complete(effect, connection, frame.total_len())
-                    .unwrap();
+                if frame.live.is_some() {
+                    let written = runtime.peers[&subscriber].io.live_is_written(frame);
+                    runtime
+                        .live_ended(written.expect("its record is asked for"))
+                        .unwrap();
+                } else {
+                    let (effect, connection) = frame.correlation.expect("a correlated PUBLISH");
+                    runtime
+                        .written_complete(effect, connection, frame.total_len())
+                        .unwrap();
+                }
             }
             settle(runtime);
         }
@@ -1320,25 +1484,26 @@ fn durable_publications_to_a_qos0_subscription_wait_for_its_output() {
 
 /// The counterpart of the burst tests' Keep Alive zero: a subscriber that
 /// negotiated a Keep Alive of 10 s and stays silent past one and a half
-/// times it is closed for it (MQTT-3.1.2-22), output held or not, and the
-/// consumed QoS 0 frames its output held are reported dropped, each for
-/// its closed connection. The delivery beyond the window was never
-/// consumed and is not dropped.
+/// times it is closed for it (MQTT-3.1.2-22), output held or not. It came
+/// back to messages stored in its absence: the consumed QoS 0 frames its
+/// output held are reported dropped, each for its closed connection. The
+/// delivery beyond the window was never consumed and is not dropped.
 #[test]
 fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
     use mqttiumd_core::owner::QOS0_CONSUMED_WINDOW;
     let messages = u16::try_from(QOS0_CONSUMED_WINDOW).unwrap() + 1;
     with_runtime(4096, |runtime, directory| {
         let (subscriber, mut reader) = peer(runtime);
-        let connect = connect_packet(b"silent-consumed");
-        assert_eq!(connect.keep_alive, 10);
-        runtime.connect(subscriber, connect).unwrap();
+        let connect = || connect_packet(b"silent-consumed");
+        assert_eq!(connect().keep_alive, 10);
+        runtime.connect(subscriber, connect()).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut reader).0, 0x20);
         runtime
             .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
             .unwrap();
         assert_eq!(served_frame(runtime, &mut reader).0, 0x90);
+        qos0_order::leave(runtime, subscriber);
         let (publisher, mut writer) = peer(runtime);
         runtime
             .connect(publisher, connect_packet(b"silent-publisher"))
@@ -1350,11 +1515,6 @@ fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
         });
         // The clock stands still: only the advance below makes S silent.
         let clock = crate::mono::Frozen::at(crate::mono::now());
-        let (lane, held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
-        let _original = std::mem::replace(
-            &mut runtime.peers.get_mut(&subscriber).unwrap().io.outgoing,
-            lane.into(),
-        );
         for index in 0..messages {
             let [high, low] = (index + 1).to_be_bytes();
             let [first, second] = index.to_be_bytes();
@@ -1368,12 +1528,21 @@ fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
             until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
             assert_eq!(served_frame(runtime, &mut writer).0, 0x40);
         }
+        let (subscriber, _reader) = peer(runtime);
+        runtime.connect(subscriber, connect()).unwrap();
+        let (lane, held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+        let _original = std::mem::replace(
+            &mut runtime.peers.get_mut(&subscriber).unwrap().io.outgoing,
+            lane.into(),
+        );
         // Each frame of the window is emitted once the store has consumed
-        // its delivery, after the PUBACK: the window is waited for, then
+        // its delivery, after the CONNACK: the window is waited for, then
         // the passes go on and the delivery beyond it must not follow.
         let held_frames = std::cell::Cell::new(0);
         let count_held = || {
-            held_frames.set(held_frames.get() + held.try_iter().count());
+            let new = held.try_iter();
+            let messages = new.filter(|frame| frame.bytes.as_slice()[0] == 0x30);
+            held_frames.set(held_frames.get() + messages.count());
             held_frames.get()
         };
         until(runtime, |_| count_held() >= QOS0_CONSUMED_WINDOW);
@@ -1470,6 +1639,7 @@ fn check_retained_qos0_replay(version: codec::Version) {
                     bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                     payload: None,
                     report: net::WriteReport::None,
+                    live: None,
                 })
                 .unwrap();
         }
@@ -1670,6 +1840,7 @@ fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
             }
             // Collect all 12 WillBarrier replies so all 12 OpenSessionWillAt
             // inputs enter the core together and coalesce into Writer::apply_group.
+            settings_applied(runtime);
             let barrier_deadline = Instant::now() + PATIENCE;
             while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
                 runtime.writer_results().unwrap();
@@ -1729,6 +1900,7 @@ fn a_burst_of_session_opens_with_wills_is_one_group_of_the_durable_store() {
         }
         // Every answer of the Will barrier is collected first, so the opens
         // enter the core together and reach the writer one after the other.
+        settings_applied(runtime);
         let barrier_deadline = Instant::now() + PATIENCE;
         while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
             runtime.writer_results().unwrap();
@@ -1838,6 +2010,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
             runtime
                 .connect(resumed, connect_packet(b"r7-resume"))
                 .unwrap();
+            settings_applied(runtime);
             let barrier_deadline = Instant::now() + PATIENCE;
             while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
                 runtime.writer_results().unwrap();
@@ -4135,9 +4308,6 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
         seven_qos2(runtime, generation, &mut client);
         runtime.packet(generation, 0x32, publish_body(8)).unwrap();
         until(runtime, |r| r.deferred_ack.is_some());
-        // With test hooks the inline dispatch, and with it the immediate
-        // store result, is compiled off: a held barrier sees the queued path.
-        assert_eq!(runtime.immediate_replies, 0);
         assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
         let mut bytes = vec![0x32, 7];
         bytes.extend_from_slice(&publish_body(9));
@@ -4328,6 +4498,7 @@ fn full_output() -> (
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: net::WriteReport::Complete,
+                live: None,
             })
             .unwrap();
     }
@@ -4557,6 +4728,7 @@ fn a_slow_transport_holds_its_acks_while_an_independent_exchange_progresses() {
                         bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .unwrap();
             }
@@ -4978,6 +5150,7 @@ fn a_saturated_four_slot_output_retains_the_committed_puback_until_terminal_fail
                     bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                     payload: None,
                     report: net::WriteReport::Complete,
+                    live: None,
                 })
                 .unwrap();
         }
@@ -5079,6 +5252,7 @@ fn concatenated_subscription_waits_for_connack(known: bool) {
         {
             runtime.writer_results().unwrap();
             runtime.connections().unwrap();
+            settings_applied(runtime);
             thread::sleep(Duration::from_millis(1));
         }
         assert!(runtime.lifecycle.all().any(|waiting| matches!(&waiting.input, Input::OpenSessionWillAt { connection, .. } | Input::OpenSession { connection, .. } | Input::OpenSessionAt {connection,..} if *connection == generation)), "every fresh or known CONNECT reaches the correlated owner lifecycle path");
@@ -6070,7 +6244,7 @@ fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() 
         });
         super::start::BEFORE_SHARD_STOP.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(|pool: &mut crate::delivery_shard::ShardPool| {
-                let origin = mqttiumd_contract::pubsub::Qos0Origin::Volatile {
+                let origin = mqttiumd_contract::pubsub::LiveOrigin::Volatile {
                     publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                         source: ConnectionKey {
                             session: SessionId::new(1),
@@ -7291,6 +7465,8 @@ fn a_writer_that_answers_stop_at_its_deadline_has_its_answer_counted() {
 
 #[test]
 fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_lane() {
+    use mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER;
+    let closed = RECEIPT_COLLECTION_TRIGGER as u64;
     with_runtime(8, |runtime, path| {
         runtime.queue(Input::MaintainReceipts).unwrap();
         until(runtime, |r| r.owner.collection_ready());
@@ -7305,7 +7481,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             known_open_span, 1,
             "the confirmed Open owns one consumed receipt before publications"
         );
-        for _ in known_open_span..63 {
+        for _ in known_open_span..RECEIPT_COLLECTION_TRIGGER - 1 {
             runtime.packet(generation, 0x32, publish_body(1)).unwrap();
             until(runtime, |r| {
                 r.frames.values().any(|f| f.kind == FrameKind::Puback)
@@ -7320,7 +7496,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         while !runtime
             .owner
             .receipt_status()
-            .is_some_and(|(_, span, holes)| span == 64 && holes == 0)
+            .is_some_and(|(_, span, holes)| span == RECEIPT_COLLECTION_TRIGGER && holes == 0)
             && Instant::now() < deadline
         {
             event_turn_without_scan(runtime);
@@ -7330,7 +7506,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             runtime
                 .owner
                 .receipt_status()
-                .is_some_and(|(_, s, h)| s == 64 && h == 0)
+                .is_some_and(|(_, s, h)| s == RECEIPT_COLLECTION_TRIGGER && h == 0)
         );
         runtime.drain_inputs().unwrap(); // submit the real closure, leave its reply unread
         assert_eq!(runtime.timers.len(), 1);
@@ -7386,7 +7562,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             .unwrap()
             .receipt_frontiers
             .values()
-            .any(|f| f.through.get() == 64)
+            .any(|f| f.through.get() == closed)
             && Instant::now() < committed_by
         {
             thread::sleep(Duration::from_millis(1));
@@ -7396,7 +7572,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
                 .unwrap()
                 .receipt_frontiers
                 .values()
-                .any(|f| f.through.get() == 64),
+                .any(|f| f.through.get() == closed),
             "the precise closure must really commit before the input-pressure check"
         );
         let deadline = Instant::now() + PATIENCE;
@@ -7421,7 +7597,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             durable
                 .receipt_frontiers
                 .values()
-                .any(|f| f.through.get() == 64)
+                .any(|f| f.through.get() == closed)
         );
         assert!(
             result.is_ok(),
@@ -7442,7 +7618,10 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             ),
             StepOutcome::Applied { .. }
         ));
-        assert_eq!(runtime.owner.receipt_status().unwrap().0.through.get(), 64);
+        assert_eq!(
+            runtime.owner.receipt_status().unwrap().0.through.get(),
+            closed
+        );
     });
 }
 
@@ -7856,9 +8035,17 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
                 blocked_persist,
                 "the same ordinary effect remains retained with its original identity"
             );
-            assert!(
-                runtime.peers[&new_generation].pending,
-                "CONNACK remains behind the older ordinary Persist until that exact operation can be submitted"
+            until_phase(
+                runtime,
+                path,
+                "CONNACK does not wait for the older ordinary Persist",
+                |r| !r.peers[&new_generation].pending,
+            );
+            assert_eq!(read_frame(&mut new).0, 0x20);
+            assert_eq!(
+                runtime.owner.outbox().pending().next().unwrap().id(),
+                blocked_persist,
+                "nothing released a store slot for it"
             );
             runtime
                 .queue(Input::ObservedPuback {
@@ -7909,14 +8096,10 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
             until_phase(
                 runtime,
                 path,
-                "one ordinary reply releases only the retained Persist and CONNACK",
-                |r| {
-                    !r.peers.contains_key(&old_generation)
-                        && r.peers.get(&new_generation).is_some_and(|p| !p.pending)
-                },
+                "one ordinary reply releases only the retained Persist",
+                |r| !(r.owner.outbox().pending()).any(|effect| effect.id() == blocked_persist),
             );
             assert_eq!(runtime.inflight.len(), IN_FLIGHT);
-            assert_eq!(read_frame(&mut new).0, 0x20);
             runtime.packet(new_generation, 0xc0, vec![]).unwrap();
             runtime.packet(third, 0xc0, vec![]).unwrap();
             runtime.drain_inputs().unwrap();
@@ -10631,6 +10814,7 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: net::WriteReport::Complete,
+                live: None,
             })
             .unwrap();
         let deadline = Instant::now() + PATIENCE;
@@ -11857,6 +12041,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                         bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                         payload: None,
                         report: net::WriteReport::Complete,
+                        live: None,
                     })
                     .unwrap();
             }
@@ -12256,8 +12441,9 @@ fn direct_runtime<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_receipt: None,
+        deferred_refusal: None,
         others_went: false,
+        will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
             credit: Instant::now(),
             line: Instant::now(),
@@ -12291,10 +12477,6 @@ fn direct_runtime<'a>(
         force_work_capacity: None,
         #[cfg(test)]
         held_results: Vec::new(),
-        #[cfg(test)]
-        immediate_reply_off: false,
-        #[cfg(test)]
-        immediate_replies: 0,
         #[cfg(test)]
         selection_trace: None,
         #[cfg(feature = "model-trace")]
@@ -12634,6 +12816,7 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
                     bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                     payload: None,
                     report: net::WriteReport::Complete,
+                    live: None,
                 })
                 .unwrap();
             }
@@ -12747,8 +12930,6 @@ mod idle_shrink_grid;
 mod idle_shrink_retry;
 #[path = "runtime_tests/idle_shrink_wake.rs"]
 mod idle_shrink_wake;
-#[path = "runtime_tests/immediate_reply.rs"]
-mod immediate_reply;
 #[path = "runtime_tests/incomplete_stop.rs"]
 mod incomplete_stop;
 #[path = "runtime_tests/inflight_release.rs"]
@@ -12759,6 +12940,8 @@ mod inline_notifications;
 mod input_end_flush;
 #[path = "runtime_tests/journal_refused.rs"]
 mod journal_refused;
+#[path = "runtime_tests/late_settings.rs"]
+mod late_settings;
 #[path = "runtime_tests/lifecycle_batch.rs"]
 mod lifecycle_batch;
 #[path = "runtime_tests/lifecycle_plan.rs"]
@@ -12789,6 +12972,8 @@ mod output_end;
 mod page_admission;
 #[path = "runtime_tests/parked_heads.rs"]
 mod parked_heads;
+#[path = "runtime_tests/past_the_store.rs"]
+mod past_the_store;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
 #[path = "runtime_tests/per_pass.rs"]
@@ -13018,11 +13203,15 @@ mod connect_tls_handshake;
 #[path = "runtime_tests/connect_take_settle.rs"]
 mod connect_take_settle;
 
+#[path = "runtime_tests/clients_beside_a_full_store.rs"]
+mod clients_beside_a_full_store;
 #[path = "runtime_tests/closed_collection.rs"]
 mod closed_collection;
 
 #[path = "runtime_tests/page_behind_an_end.rs"]
 mod page_behind_an_end;
+#[path = "runtime_tests/scripted_answers.rs"]
+mod scripted_answers;
 
 #[path = "runtime_tests/will_behind_subscription.rs"]
 mod will_behind_subscription;
@@ -13035,3 +13224,10 @@ mod will_beside_session_ends;
 
 #[path = "runtime_tests/will_beside_sessions.rs"]
 mod will_beside_sessions;
+
+#[cfg(feature = "test-hooks")]
+#[path = "runtime_tests/will_unknown_outcome.rs"]
+mod will_unknown_outcome;
+
+#[path = "runtime_tests/wills_of_one_topic.rs"]
+mod wills_of_one_topic;

@@ -33,6 +33,8 @@ pub(super) struct State {
     registered: bool,
     acknowledged: ReceiptClosure,
     entries: VecDeque<Entry>,
+    /// The entries in front of the first unconsumed one.
+    consumed: usize,
     unconsumed: usize,
     /// The entries that session opens took, and other new work.
     opens: usize,
@@ -64,6 +66,7 @@ impl State {
             registered: false,
             acknowledged: ReceiptClosure::empty(origin),
             entries,
+            consumed: 0,
             unconsumed: 0,
             opens: 0,
             business: 0,
@@ -119,15 +122,14 @@ impl State {
     }
 
     fn next_collection(&self) -> Option<ReceiptCollection> {
-        let mut closure = self.acknowledged;
-        let mut consumed = 0;
-        for entry in self.entries.iter().take(usize::from(MAX_COLLECTION_ROWS)) {
-            if !entry.consumed && !MUTANT_CONFIRM_UNKNOWN {
-                break;
-            }
-            closure = entry.boundary;
-            consumed += 1;
-        }
+        let consumed = if MUTANT_CONFIRM_UNKNOWN {
+            self.entries.len()
+        } else {
+            self.consumed
+        };
+        let consumed = consumed.min(usize::from(MAX_COLLECTION_ROWS));
+        let last = consumed.checked_sub(1).map(|last| &self.entries[last]);
+        let closure = last.map_or(self.acknowledged, |entry| entry.boundary);
         let pressured =
             !self.will_available() || ReceiptClass::ALL.iter().any(|class| self.free(*class) == 0);
         if self.registered
@@ -143,6 +145,11 @@ impl State {
         })
     }
 
+    /// Whether a maintenance would start a collection.
+    fn collects(&self) -> bool {
+        self.enabled && self.pending.is_none() && self.next_collection().is_some()
+    }
+
     pub(super) fn apply_issued(&mut self, entry: Option<Entry>) -> Result<(), CoreFault> {
         if let Some(entry) = entry {
             if self.entries.len() >= RECEIPT_WINDOW {
@@ -155,8 +162,17 @@ impl State {
             self.business += usize::from(entry.class == ReceiptClass::Business);
             self.bytes[entry.class as usize] += entry.bytes as usize;
             self.entries.push_back(entry);
+            self.count_consumed();
         }
         Ok(())
+    }
+
+    fn count_consumed(&mut self) {
+        while let Some(entry) = self.entries.get(self.consumed)
+            && entry.consumed
+        {
+            self.consumed += 1;
+        }
     }
 
     pub(super) fn consume(&mut self, operation: Option<OperationId>) -> Result<(), CoreFault> {
@@ -192,6 +208,7 @@ impl State {
                 entry.consumed = true;
                 self.unconsumed = self.unconsumed.saturating_sub(1);
             }
+            self.count_consumed();
         }
         Ok(())
     }
@@ -214,7 +231,9 @@ impl State {
                     self.business -= usize::from(front.class == ReceiptClass::Business);
                     self.bytes[front.class as usize] -= front.bytes as usize;
                     let _ = self.entries.pop_front();
+                    self.consumed = self.consumed.saturating_sub(1);
                 }
+                self.count_consumed();
                 self.acknowledged = closure;
                 self.registered = true;
                 self.pending = None;
@@ -286,6 +305,12 @@ impl Owner {
     #[must_use]
     pub fn collection_ready(&self) -> bool {
         self.receipts.enabled && self.receipts.registered
+    }
+
+    /// Whether a receipt maintenance asked for now would start a collection.
+    #[must_use]
+    pub fn collection_due(&self) -> bool {
+        self.receipts.collects()
     }
 
     /// Bounded transport correlation for the current collector attempt and
@@ -469,7 +494,7 @@ impl Owner {
     ) -> Result<(), Stop> {
         let class = ReceiptClass::of(recipe);
         // A Will is planned once it finds one, which may be the one kept.
-        if matches!(recipe, Recipe::WillPublication(_)) {
+        if matches!(recipe.inner_publication(), Recipe::WillPublication(_)) {
             debug_assert!(self.receipts.will_available());
         } else {
             self.receipts.check(class)?;
@@ -762,6 +787,120 @@ mod tests {
             RECEIPT_WINDOW - RECEIPT_DATA_WINDOW
         );
         assert!(state.next_collection().is_none());
+    }
+
+    /// A collection costs a commit, whatever it takes.
+    #[test]
+    fn a_collection_without_pressure_takes_as_many_receipts_as_it_may() {
+        let mut state = state();
+        for sequence in 1..=u64::from(MAX_COLLECTION_ROWS) {
+            assert!(state.next_collection().is_none(), "{sequence}");
+            state
+                .apply_issued(Some(entry(&state, sequence, true)))
+                .unwrap();
+        }
+        let closure = state.next_collection().unwrap().closure;
+        assert_eq!(closure.through.get(), u64::from(MAX_COLLECTION_ROWS));
+    }
+
+    /// Commands that wait for their answer make no collection due, however many
+    /// they are, nor do the receipts that a collection under way does not take.
+    #[test]
+    fn a_collection_is_due_when_it_would_start() {
+        let mut state = state();
+        for sequence in 1..=u64::from(MAX_COLLECTION_ROWS) {
+            let entry = entry(&state, sequence, sequence != 1);
+            state.apply_issued(Some(entry)).unwrap();
+        }
+        assert!(!state.collects(), "the first command has no answer");
+        let ReceiptOrigin {
+            incarnation,
+            epoch,
+            owner,
+        } = state.acknowledged.origin;
+        let first = OperationId::new(incarnation, epoch, owner, OperationSeq::new(1));
+        state.consume(Some(first)).unwrap();
+        assert!(state.collects());
+        let effect = EffectId {
+            epoch,
+            owner,
+            sequence: EffectSeq::new(1),
+        };
+        let flight = Flight {
+            collection: state.next_collection().unwrap(),
+            answers: Answers::new(effect),
+            effect,
+            deadline: DeadlineToken::new(1),
+        };
+        let activate = false;
+        state.apply(Change::Submit { flight, activate }).unwrap();
+        assert!(!state.collects(), "one is under way");
+    }
+
+    /// Whichever kind the receipts that wait for a collection are of, each kind
+    /// finds what is kept for it.
+    #[test]
+    fn the_receipts_that_wait_leave_every_kind_its_part() {
+        for class in ReceiptClass::ALL {
+            let mut state = state();
+            for sequence in 1..RECEIPT_COLLECTION_TRIGGER as u64 {
+                let entry = Entry {
+                    class,
+                    ..entry(&state, sequence, true)
+                };
+                state.apply_issued(Some(entry)).unwrap();
+            }
+            assert!(state.next_collection().is_none());
+            let parts = [
+                RECEIPT_OPEN_PART,
+                RECEIPT_BUSINESS_PART,
+                RECEIPT_WINDOW - RECEIPT_DATA_WINDOW,
+            ];
+            for (kind, part) in ReceiptClass::ALL.into_iter().zip(parts) {
+                let part = kind.within(part, 0);
+                assert!(state.free(kind) >= part, "{kind:?} behind {class:?}");
+            }
+        }
+    }
+
+    /// The count of the consumed entries in front is what a walk finds, whatever
+    /// the order in which the commands end.
+    #[test]
+    fn the_consumed_entries_in_front_are_counted() {
+        let mut state = state();
+        let (mut random, mut next, mut asked) = (7u64, 0u64, None);
+        for _ in 0..20_000 {
+            random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            let pick = (random >> 33) as usize;
+            match pick % 9 {
+                0..=3 if state.entries.len() < RECEIPT_WINDOW => {
+                    next += 1;
+                    let consumed = pick.is_multiple_of(5);
+                    let entry = entry(&state, next, consumed);
+                    state.apply_issued(Some(entry)).unwrap();
+                }
+                4..=7 if state.entries.len() > state.consumed => {
+                    let among = (state.entries.len() - state.consumed).min(40);
+                    let ended = state.consumed + pick / 9 % among;
+                    let through = state.entries[ended].boundary.through;
+                    let origin = state.acknowledged.origin;
+                    let operation =
+                        OperationId::new(origin.incarnation, origin.epoch, origin.owner, through);
+                    state.consume(Some(operation)).unwrap();
+                }
+                8 => match asked.take() {
+                    Some(closure) => {
+                        let more = false;
+                        state.apply(Change::Confirm { closure, more }).unwrap();
+                    }
+                    None => asked = state.next_collection().map(|c| c.closure),
+                },
+                _ => {}
+            }
+            let walked = state.entries.iter().take_while(|e| e.consumed).count();
+            assert_eq!(state.consumed, walked);
+        }
+        assert!(state.acknowledged.through.get() > 1_000);
     }
 
     #[test]

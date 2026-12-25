@@ -171,7 +171,7 @@ and `Owner::shard_fence_scans` with
 | `Resolve` | `Effect::ResolveAndFence`, `Owner::apply_draft` | `a_stored_publication_committed_by_a_resolution_is_delivered` |
 | `CoordSend` | `ShardPool::send_to`, each message a `ReplayCommit`, `Reply` or `Resolve` step decided (`attach_session`, `notify_dirty`, `flush_dirty_barrier_if_pending`, `send_inline_committed`, `release_held_claims`), in order; the coordinator takes no other step before the last is sent | Every test above that sends to a shard |
 | `Recv` | `DeliveryShardWorker::drain_coord_messages`, `DeliveryShardWorker::fence_after_message` | `a_shard_claim_takes_no_identifier_the_coordinator_reserved` |
-| `ApplyInline` | `DeliveryShardWorker::drain_pending_inline`, `Owner::step_shard_inline_committed` | `a_session_is_read_only_after_the_claims_that_came_before_its_barrier` |
+| `ApplyInline` | `DeliveryShardWorker::drain_waiting`, `Owner::step_shard_inline_committed` | `a_session_is_read_only_after_the_claims_that_came_before_its_barrier` |
 | `Scan` | `Owner::plan_work`, `Deliveries::free_packet_id` | `a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes` |
 | `Emit` | `Owner::plan_delivery_emit` on the shard | `an_inline_claim_does_not_overtake_one_whose_outcome_is_unknown` |
 | `Ack` | the shard's finish of a delivery, `InlineClaimLease::release_pi` | `a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes` |
@@ -452,11 +452,12 @@ those of `MShardReplayHold`. The memory of the shard has room for every row: wha
 a read does without it is not here. A copy finishes in the store and in the shard's
 memory in one step.
 
-The coordinator makes one change of subscriptions at a time (`Control`), and the
-wait for a removal relies on it. Were a SUBSCRIBE applied before the answer to an
-earlier UNSUBSCRIBE, the count of the replay that this one ended would pass to the
-next: a page of one copy would be asked, and refused, beside copies that have not
-expired, and the coordinator would wait for a removal that is not to come.
+A client has one change of its subscriptions with the store at a time
+(`Changes::of`), and the wait for a removal relies on it. Were a SUBSCRIBE applied
+before the answer to an earlier UNSUBSCRIBE of the same client, the count of the
+replay that this one ended would pass to the next: a page of one copy would be
+asked, and refused, beside copies that have not expired, and the coordinator would
+wait for a removal that is not to come.
 
 ## MLeaseOwnRead: a read the shard decides by itself
 
@@ -604,7 +605,7 @@ has not received, which `RM` bounds).
 | `Reply` | coord | `Runtime::shard_post_step`, the reply captured in `drain_inputs` before the step that applied it | `Reply` | the operation, the outcome, the batch's operation, the session's claims |
 | `Send` | coord | `ShardPool::send_to` to the expected shard, once sent | `CoordSend`; a message for no traced session is a stutter | the kind, the sessions it concerns, the session's claims |
 | `Recv` | dshard | `DeliveryShardWorker::handle_coord_message`, on entry | `Recv`; as `Send` | as `Send` |
-| `Apply` | dshard | `drain_pending_inline`: before the first thing the step emits, or after the step applied | `ApplyInline` | the claim, identifier and delivery; whether the row was inserted (the step emitted, or the session's rows in the core, `Owner::shard_inline_eligibility`, grew by it) |
+| `Apply` | dshard | `drain_waiting`: before the first thing the step emits, or after the step applied | `ApplyInline` | the claim, identifier and delivery; whether the row was inserted (the step emitted, or the session's rows in the core, `Owner::shard_inline_eligibility`, grew by it) |
 | `Emit` | dshard | `ShardSink::offer`, a PUBLISH the connection took | `Emit`, within the window | the identifier |
 | `Read` | coord | the test, a PUBLISH read from the subscriber's socket | stutter: the next PUBLISH on the wire | the identifier, the payload |
 | `Puback` | coord | the test, the PUBACK written | stutter | the identifier |

@@ -21,10 +21,12 @@ other.
    second issues that wait go in their order as soon as that answer is known,
    before any further change.
 4. A retained Will takes its place in the list and waits for nothing there.
-   Its receivers get it once it is stored, a message at once: the messages of
-   its topic wait for its answer, and no others. The broker does not issue it
-   again from the list: fenced, it leaves, and is read again at its retry
-   deadline.
+   Its receivers get it once it is stored, a message at once. The messages of
+   its topic do not wait for their place: their commands go to the writer
+   behind that of the Will. Their copies for the connected receivers wait for
+   its answer, in the queue of `models/qos0-queue`. The broker does not issue
+   a Will again from the list: fenced, it leaves, and is read again at its
+   retry deadline.
 5. A SUBSCRIBE sent behind commands in flight marks those of its topics. If
    they are fenced, their second issues go to that client too, in their order,
    but those before a later message of the topic that was for it, at once or by
@@ -32,12 +34,12 @@ other.
    the client then lost that message at QoS 0. While a copy is still owed to it,
    a second issue is one more copy: its lane would come after.
 
-   A known limit: a client that sends its SUBSCRIBE again while
-   messages wait in its lane gets the stored value before them, and the second
-   issues, which this SUBSCRIBE asked for too, after them. So it may get a
-   message once more after a later one, and then the later one again: it ends on
-   the stored value. What waits in a lane is known to its delivery shard, not to
-   the coordinator, which decides the second issues.
+   A known limit: a client that sends its SUBSCRIBE again while messages wait
+   for it, in its lane or behind a Will, gets the stored value before them, and
+   the second issues, which this SUBSCRIBE asked for too, after them. So it may
+   get a message once more after a later one, and then the later one again: it
+   ends on the stored value. What waits in a lane is known to its delivery
+   shard, not to the coordinator, which decides the second issues.
 6. The commands that may still store a copy for a session are counted, by
    session, beside the list.
 
@@ -84,13 +86,14 @@ is told of its connection (`AttachGoesFirst` of `models/qos0-hold`). With
 likes, when nothing is on its way to it, which it would lose. With
 `Client = "repeats"` it is subscribed
 and sends its SUBSCRIBE again at any time, and with `Client = "rests"` only when
-nothing waits in its lane. A connected client gets a message at once,
-by the lane, before the commit; the copies of a client that is away are written
-by the message's own command.
+nothing waits in its lane or behind a Will. A connected client gets a message at
+once, by the lane, before the commit, or behind the open Will of its topic; the
+copies of a client that is away are written by the message's own command.
 
 With `Client = "stays"` it is connected and subscribed, and the other
-clients change the routes without a pause, one change at a time: an
-UNSUBSCRIBE, which goes behind the commands in flight, a fenced command or
+clients change the routes without a pause, one change at a time (the broker
+gives several to the store together: a fenced command waits for all of them as
+for one, `models/changes-together`): an UNSUBSCRIBE, which goes behind the commands in flight, a fenced command or
 not; or the end of a session, which overtakes them in the writer and is
 therefore sent once none is left there. Both are free to come at any time
 but one: when the turn of a fenced command has come.
@@ -116,18 +119,19 @@ the store commits as its value alone, or as a clear
 (`a_message_without_room_is_committed_in_its_place`); a message that the client
 loses on its way, in a full queue or by a delivery shard, which ends the older
 ones for it as one that it has
-(`a_later_message_ends_the_older_ones_for_a_client_that_lost_it`); a message of another
-publisher that is not retained, which has no order with the list; a SUBSCRIBE
-whose retained messages come in pages
-(`a_second_issue_comes_after_the_pages_of_a_subscribe`); a later message at
-QoS 1 or 2, or a Will, that is not retained
+(`a_later_message_ends_the_older_ones_for_a_client_that_lost_it`); a message of
+another publisher that is not retained, which has no order with the list; the
+queue in which the copies wait, its other reasons to wait and its room
+(`models/qos0-queue`); a SUBSCRIBE whose retained messages come in pages
+(`a_second_issue_comes_after_the_pages_of_a_subscribe`); a later message at QoS
+1 or 2, or a Will, that is not retained
 (`a_will_that_is_not_retained_passes_the_older_messages_of_its_client`); two
 publishers, one of which ends its session
 (`a_client_that_subscribed_behind_two_messages_gets_the_one_the_store_keeps`);
-the bounds of the list (256 commands and a byte budget of its own)
-and of the lane, which drops the newest; the delay before a second issue; the
-end of the session of a reader, an UNSUBSCRIBE of the reader and the access
-rules, by which a second issue chooses its receivers again
+the bounds of the list (256 commands and a byte budget of its own) and of the
+lane, which drops the newest; the delay before a second issue; the end of the
+session of a reader, an UNSUBSCRIBE of the reader and the access rules, by
+which a second issue chooses its receivers again
 (`a_second_issue_leaves_out_who_may_not_get_it_any_more`); the delivery shards;
 a crash, after which a retained QoS 0 message that was not committed is lost.
 
@@ -138,7 +142,7 @@ a crash, after which a retained QoS 0 message that was not committed is lost.
 | `LastValueStored` | once the commands of a topic are decided, the store holds the last value admitted on it |
 | `ClientHasStoredValue` | once nothing is on its way to the client, the last value it read is the stored one, or a message that is not retained after it |
 | `NeverBack` | after its SUBSCRIBE, the client reads no value after a later one; `known-limit-repeats` keeps the counterexample of a client that repeats it while messages wait in its lane |
-| `NobodyWaits` | while the list has room, only a change of the routes, or a Will of the topic, makes a message wait; nothing makes a SUBSCRIBE or a Will wait but a change of the routes |
+| `NobodyWaits` | while the list has room, only a change of the routes makes a message wait for its place, or a SUBSCRIBE or a Will |
 | `NoneRefused` | no command names a past revision of the routes when the store takes it |
 | `CountExact` | the count is the number of commands that may still store the client a copy |
 | `WillIsPublished` | a retained Will that is ready is published, whatever the flow does |
@@ -156,7 +160,8 @@ assumed of the flow, the client, the changes of the routes or the failures.
 | `closes` | rule 2: a failure closes the list until it is decided | `NobodyWaits` |
 | `will-waits` | rule 4: the Will waits for an empty list | `WillIsPublished` |
 | `ignore-will` | the drop of a fenced command behind a newer Will | `LastValueStored` |
-| `pass-will` | the wait of a message for the Will of its topic | `ClientHasStoredValue` |
+| `pass-will` | the wait of a copy for the Will of its topic | `ClientHasStoredValue` |
+| `waits-for-will` | rule 4: a message waits for its place until the Will of its topic has its answer | `NobodyWaits` |
 | `subscribe-waits-for-all` | rule 2 for a SUBSCRIBE: it waits for an empty list | `SubscribeIsAnswered` |
 | `forget-subscriber` | the mark of rule 5 | `ClientHasStoredValue` |
 | `pass-newer` | its end by a later message that the client had at once | `ClientHasStoredValue` |
@@ -185,20 +190,21 @@ python -B models/check_models.py
 python ../tools/formal/run_tlc.py --models-dir models/retained-order
 ```
 
-41 configurations, 28 minutes of processor time in all with one worker on a
-4-core ARM board; the largest explores 370,545 states.
+42 configurations, 57 minutes in all with one worker on a 4-core ARM board that
+had other work; the longest takes 503 seconds, and the largest explores 500,029
+states.
 
 ## Correspondence
 
-The tests are those of `owner/tests/retained_order.rs` and
-`owner/will/behind_retained.rs` in the core, and of
-`runtime_tests/retained_flow.rs` and `runtime_tests/fenced_retained.rs` on the
-real writer and store. The sidecar names, for each mutant, the test that fails
-with the same defect.
+The tests are those of `owner/tests/retained_order.rs`,
+`owner/tests/qos0_queue.rs` and `owner/will/behind_retained.rs` in the core,
+and of `runtime_tests/retained_flow.rs` and `runtime_tests/fenced_retained.rs`
+on the real writer and store. The sidecar names, for each mutant, the test that
+fails with the same defect.
 
 | Model action | Code | Replay |
 | - | - | - |
-| `AdmitAny` | `Owner::plan_retained_qos0`, `RetainedList::submitted`; refused without a place (`RetainedList::admits`) or behind a Will of the topic (`Owner::retained_will_on`) | `retained_messages_enter_without_waiting_for_each_other`, `a_flow_of_retained_messages_shares_its_commits` |
+| `AdmitAny` | `Owner::plan_retained_qos0`, `RetainedList::submitted`; refused without a place (`RetainedList::admits`); behind a Will of the topic, its copies wait (`Owner::waits_in_queue`) | `retained_messages_enter_without_waiting_for_each_other`, `a_flow_of_retained_messages_shares_its_commits`, `a_retained_message_waits_for_no_retained_will`, `a_retained_message_waits_for_the_retained_will_of_another_client` |
 | `ServeAny` | `Writer::turn`: the group taken from the business lane, `apply_group` | `a_flow_of_retained_messages_shares_its_commits` |
 | `DeliverPublish` | `Owner::plan_retained_qos0_result`, `RetainedList::decided` | `whatever_the_faults_the_last_retained_value_is_stored` |
 | `TimeoutAny` | the deadline of the command, then `Effect::ResolveAndFence` | `a_command_without_a_certain_answer_holds_nobody` |
@@ -213,6 +219,6 @@ with the same defect.
 | `Plain` | `Owner::passes_older`, `RetainedList::passed_by` | `a_second_issue_never_passes_a_later_message_of_its_topic` |
 | `GoAway`, `Return` | the end of a connection and the attach of a session: `Owner::stored_qos0_open`, `RetainedList::owes` | `a_lane_opens_once_every_command_that_owes_a_copy_is_decided`, `whatever_the_faults_a_subscriber_ends_with_the_stored_value` |
 | `ReadRows`, `ReadLane` | the stored copies read, then the lane of the connection opens | `a_session_that_returns_in_a_flow_reads_it_in_order` |
-| `WillReady`, `WillSend` | `Owner::plan_will_page`, `RetainedList::admitted_behind`; its publication goes to the writer's control lane, in the order of submission | `a_retained_will_waits_for_no_retained_message`, `a_retained_message_waits_for_a_retained_will_of_its_topic_only` |
+| `WillReady`, `WillSend` | `Owner::plan_will_page`, `RetainedList::admitted_behind`; its publication goes to the writer by the lane of the messages, in the order of submission | `a_retained_will_waits_for_no_retained_message`, `a_retained_message_waits_for_no_retained_will` |
 | `DeliverPublish`, `ResolveAny` for a Will | `Owner::plan_will_result`, `RetainedList::decided` | `a_message_kept_since_before_a_retained_will_does_not_come_back_over_it`, `a_message_kept_since_before_a_retained_will_waits_for_its_answer` |
 | `WillAgain` | the Will's retry deadline | `a_message_kept_since_before_a_retained_will_does_not_come_back_over_it` |

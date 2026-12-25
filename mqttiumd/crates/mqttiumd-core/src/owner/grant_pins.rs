@@ -664,6 +664,8 @@ fn beyond(input: &Input) -> Option<u64> {
         | Input::MaintainReceipts
         | Input::ReceiptsCollected { .. }
         | Input::Qos0EmitRefused { .. }
+        | Input::LiveRefused { .. }
+        | Input::OutputGone { .. }
         | Input::ConnectionSettings { .. }
         | Input::ConnectionClosed { .. }
         | Input::WorkAvailable { .. }
@@ -698,7 +700,10 @@ fn every_ordinary_input_fits_the_grant_of_other_bounds() {
 /// The most `owner` charges an ordinary input, none above `turn`.
 fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
     use crate::contract::ids::{ContinuationId, LogicalTime};
-    use crate::contract::pubsub::{Qos0DropReason, WORK_PAGE_LIMIT};
+    use crate::contract::live::OutputMark;
+    use crate::contract::pubsub::{
+        LiveOrigin, Qos0DropReason, VolatilePublicationId, WORK_PAGE_LIMIT,
+    };
     use crate::contract::receipts::{
         ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
     };
@@ -847,6 +852,22 @@ fn largest_ordinary_charge(mut owner: Owner, turn: u64) -> u64 {
             effect,
             connection: key,
             reason: Qos0DropReason::OutputSaturated,
+        },
+        Input::LiveRefused {
+            connection: key,
+            origin: LiveOrigin::Volatile {
+                publication: VolatilePublicationId {
+                    source: key,
+                    ingress_order: 1,
+                },
+            },
+            bytes: 1,
+            reason: Qos0DropReason::OutputSaturated,
+        },
+        Input::OutputGone {
+            connection: key,
+            gone: OutputMark::new(1, 1),
+            waited: true,
         },
         Input::ConnectionSettings {
             connection,

@@ -725,7 +725,7 @@ pub(super) fn alice(client: &[u8], version: codec::Version) -> codec::Connect {
         version,
         credentials: codec::Credentials {
             user_name: Some("alice".into()),
-            password: Some(zeroize::Zeroizing::new(b"alice-pw".to_vec())),
+            password: Some(zeroize::Zeroizing::new(b"alice-pw".to_vec()).into()),
             flagged: true,
         },
         ..connect_packet(client)
@@ -973,7 +973,7 @@ fn reconcile_removed_users_will_is_handled_once() {
         let bob = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("bob".into()),
-                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"watcher")
@@ -1062,6 +1062,7 @@ fn reconcile_open_waiting_in_the_lifecycle_queue_of_a_removed_user() {
                 crate::security::PeerAuth::User(SharedBytes::copy_from(b"alice", 64).unwrap());
         }
         runtime.connect_admitted(again, connect).unwrap();
+        settings_applied(runtime);
         let deadline = Instant::now() + PATIENCE;
         while runtime.lifecycle.is_empty() {
             assert!(
@@ -1303,7 +1304,7 @@ fn reconcile_a_password_changed_by_a_second_reload_is_not_admitted_by_the_first_
         let connect = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("alice".into()),
-                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"a")
@@ -1364,7 +1365,7 @@ fn reconcile_a_check_spanning_three_reloads_is_decided_under_the_last_table() {
         let connect = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("alice".into()),
-                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"old-pw".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"a")
@@ -1440,7 +1441,7 @@ fn reconcile_a_user_with_nothing_at_sighup_gets_no_copy_she_may_no_longer_read()
         let bob = |client: &[u8]| codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("bob".into()),
-                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(client)
@@ -1557,7 +1558,7 @@ fn reconcile_a_user_connecting_between_swap_and_purge_is_held() {
         let bob = codec::Connect {
             credentials: codec::Credentials {
                 user_name: Some("bob".into()),
-                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                 flagged: true,
             },
             ..connect_packet(b"publisher")
@@ -1666,6 +1667,7 @@ fn stop_reading(runtime: &mut Runtime<'_>, connection: ConnectionGeneration) {
             bytes: net::FrameBytes::from(vec![0xd0, 0]),
             payload: None,
             report: net::WriteReport::None,
+            live: None,
         })
         .is_ok()
     {}
@@ -1701,7 +1703,7 @@ fn logged_in(
     let mut connect = codec::Connect {
         credentials: codec::Credentials {
             user_name: Some(user.into()),
-            password: Some(zeroize::Zeroizing::new(b"pw".to_vec())),
+            password: Some(zeroize::Zeroizing::new(b"pw".to_vec()).into()),
             flagged: true,
         },
         ..connect_packet(client)
@@ -1980,7 +1982,7 @@ fn reconcile_a_session_owner_reconnecting_between_swap_and_purge_is_held() {
                 codec::Connect {
                     credentials: codec::Credentials {
                         user_name: Some("bob".into()),
-                        password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec())),
+                        password: Some(zeroize::Zeroizing::new(b"b0b:pw$x".to_vec()).into()),
                         flagged: true,
                     },
                     ..connect_packet(b"publisher")
@@ -2226,6 +2228,7 @@ fn open_waiting_at_sighup_waits_for_the_purge(at: OpenAt) {
             .connect_admitted(again, connect_packet(b"narrowed"))
             .unwrap();
         if let OpenAt::LifecycleQueue = at {
+            settings_applied(runtime);
             let deadline = Instant::now() + PATIENCE;
             while runtime.lifecycle.is_empty() {
                 assert!(

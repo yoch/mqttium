@@ -83,7 +83,7 @@ use rusqlite::{
 };
 use sha2::{Digest, Sha256};
 
-use mqttiumd_contract::admission::{Admission, Kept};
+use mqttiumd_contract::admission::{Admission, Kept, WillMessage};
 use mqttiumd_contract::capacity::{
     BoundedVec, ExchangeSlots, PayloadBytes, ReceiptSlots, References, Resource,
 };
@@ -153,6 +153,8 @@ pub(crate) type ActiveSession = (Revision, Option<SessionIdentity>);
 #[derive(Default)]
 pub(crate) struct StoreCaches {
     data_version: Option<i64>,
+    /// The stored sessions whose row and claims were checked (`pubsub::work`):
+    /// each leaves with its session.
     pub(crate) work_verified: BTreeSet<SessionId>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, retained::OriginWitness>,
     pub(crate) open_receipts: Option<OpenReceipts>,
@@ -217,6 +219,7 @@ impl StoreCaches {
 
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
         self.clear_receipt_caches();
+        self.work_verified.clear();
         self.active_sessions.clear();
         self.retained = None;
     }
@@ -283,6 +286,7 @@ pub(crate) struct TxDelta {
     pub(crate) open_receipts: OpenReceipts,
     pub(crate) max_op: Vec<(ReceiptOrigin, u64)>,
     pub(crate) sessions_invalidated: bool,
+    pub(crate) ended_sessions: Vec<SessionId>,
     pub(crate) retained_changes: BTreeMap<Vec<u8>, retained::RetainedDelta>,
 }
 
@@ -309,6 +313,7 @@ impl TxDelta {
             self.record_op(origin, seq);
         }
         self.sessions_invalidated |= other.sessions_invalidated;
+        self.ended_sessions.extend(other.ended_sessions);
         for (topic, change) in other.retained_changes {
             self.retained_changes.insert(topic, change);
         }
@@ -330,6 +335,9 @@ impl TxDelta {
         }
         if self.sessions_invalidated {
             caches.active_sessions.clear();
+        }
+        for session in self.ended_sessions {
+            caches.work_verified.remove(&session);
         }
         if let Some(retained) = &mut caches.retained {
             for (topic, change) in self.retained_changes {
@@ -482,6 +490,9 @@ pub enum OpenError {
     /// read: refused from its header, whose version this is, before anything
     /// is replayed or cut.
     UnsupportedLogFormat(u16),
+    /// The log beside this image holds what the image does not: it is taken
+    /// into it first. Refused before anything is written.
+    LogHoldsMore,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
     /// `PRAGMA quick_check` found the file damaged; its first lines.
@@ -1616,9 +1627,10 @@ fn stage_publication(
     } else {
         false
     };
-    // Nothing is kept either of a message there is no room for.
-    let expired = expired || admit.kept == Kept::Nothing;
     let (targets, inline_claims) = (admit.targets, admit.claims);
+    // Claimed copies are kept, for the owner that made the claims ends
+    // them. Nothing is kept either of a message there is no room for.
+    let expired = (expired && inline_claims.is_empty()) || admit.kept == Kept::Nothing;
     if targets.len() > meta.limits.max_targets_per_admission
         || (admit.will_source.is_none() && admit.topic.len() > meta.limits.max_topic_bytes)
         || admit.route_revision != meta.route_revision
@@ -1982,13 +1994,14 @@ fn stage_release(
     })
 }
 
-/// Ends one obligation and releases exactly what it held.
+/// Ends one obligation and releases exactly what it held: the length of its
+/// payload.
 fn end_obligation(
     conn: &Connection,
     meta: &mut Meta,
     publication: &[u8],
     index: i64,
-) -> Result<(), Abort<AdminRefused>> {
+) -> Result<u64, Abort<AdminRefused>> {
     end_obligation_inner(conn, meta, publication, index, false)
 }
 
@@ -1998,7 +2011,7 @@ fn end_obligation_inner(
     publication: &[u8],
     index: i64,
     outbound_removed: bool,
-) -> Result<(), Abort<AdminRefused>> {
+) -> Result<u64, Abort<AdminRefused>> {
     let removed = if outbound_removed {
         1
     } else {
@@ -2017,13 +2030,14 @@ fn end_obligation_inner(
     release_copies(conn, meta, publication, 1)
 }
 
-/// Releases what `copies` copies of a message held, whose rows have left.
+/// Releases what `copies` copies of a message held, whose rows have left: the
+/// length of its payload.
 fn release_copies(
     conn: &Connection,
     meta: &mut Meta,
     publication: &[u8],
     copies: u64,
-) -> Result<(), Abort<AdminRefused>> {
+) -> Result<u64, Abort<AdminRefused>> {
     let broken = Abort::Refused(AdminRefused::Inconsistent);
     let Some(held) = meta.released.find(conn, publication)? else {
         return Err(broken);
@@ -2036,7 +2050,7 @@ fn release_copies(
     if refs > 0 {
         meta.released.keep(conn, released::Held { refs, ..held })?;
         if !message.retain {
-            return Ok(());
+            return Ok(held.length);
         }
     } else {
         meta.released.forget(&held.payload);
@@ -2052,11 +2066,11 @@ fn release_copies(
             if deleted == 1 {
                 publication_left(meta, message.expiring, message.own_bytes)?;
             }
-            return Ok(());
+            return Ok(held.length);
         }
     }
     discard_completed_publication(conn, meta, publication)?;
-    Ok(())
+    Ok(held.length)
 }
 
 fn admin_refused<T>(refusal: AdminRefused) -> Result<T, Abort<AdminRefused>> {
@@ -2392,8 +2406,11 @@ fn stage_command(
         | Recipe::RetainedPublication(_)
         | Recipe::RetainedQos0(_)
         | Recipe::WideAdmit(_)
-        | Recipe::WideRetainedQos0(_) => match Admission::of(recipe) {
-            Some(admit) => stage_publication(
+        | Recipe::WideRetainedQos0(_)
+        | Recipe::WillPublication(_)
+        | Recipe::WideWill(_)
+        | Recipe::WithClaims(_) => match (Admission::of(recipe), WillMessage::of(recipe)) {
+            (Some(admit), _) => stage_publication(
                 conn,
                 meta,
                 caches,
@@ -2402,26 +2419,17 @@ fn stage_command(
                 admit.keeping(kept),
                 payload,
             )?,
-            None => return refused(RejectReason::PreconditionFailed),
+            (None, Some(value)) => will::publish(
+                conn,
+                meta,
+                caches,
+                group_delta,
+                member_delta,
+                &value,
+                payload,
+            )?,
+            (None, None) => return refused(RejectReason::PreconditionFailed),
         },
-        Recipe::WillPublication(value) => will::publish(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            &value.into(),
-            payload,
-        )?,
-        Recipe::WideWill(value) => will::publish(
-            conn,
-            meta,
-            caches,
-            group_delta,
-            member_delta,
-            &value.into(),
-            payload,
-        )?,
         Recipe::ReplaySubscriptions(value) => {
             replay::subscribe(conn, meta, caches, group_delta, value, None)?
         }
@@ -2456,6 +2464,7 @@ fn stage_command(
         Recipe::SessionLifecycle(command) => {
             let facts = sessions::stage(conn, meta, &mut caches.sessions, command)?;
             member_delta.sessions_invalidated = true;
+            member_delta.ended_sessions.extend(sessions::ended(&facts));
             facts
         }
         Recipe::ReplayPage(command) => replay::page(conn, meta, caches, group_delta, command)?,
@@ -3294,9 +3303,21 @@ impl SqliteStore {
         run: impl Into<RunLimits>,
         policy: Option<&StoragePolicy>,
     ) -> Result<(Self, Option<SessionClockAnchor>), OpenError> {
+        Self::open_under_if(path, run, policy, || Ok(()))
+    }
+
+    /// [`open_under`](Self::open_under), unless `admits` refuses it: called
+    /// under the writer's lock, before the file is opened for writing.
+    pub fn open_under_if(
+        path: &Path,
+        run: impl Into<RunLimits>,
+        policy: Option<&StoragePolicy>,
+        admits: impl FnOnce() -> Result<(), OpenError>,
+    ) -> Result<(Self, Option<SessionClockAnchor>), OpenError> {
         let run = run.into();
         let ((meta, held), stored) =
             StoredState::read_as::<PayloadSize, _>(path, policy, |rows| {
+                admits()?;
                 Ok((rows.meta(), rows.held()?))
             })?;
         run.admit(&meta.limits, &held)
@@ -4244,7 +4265,7 @@ impl SqliteStore {
             return Err(Fault::Corrupt);
         }
         let publications = InventoryRows::FORMAT.publications();
-        message_expiry::validate(conn, publications, None)?;
+        message_expiry::validate(conn, publications)?;
         Ok(())
     }
 
@@ -4765,6 +4786,7 @@ impl DurableStore for SqliteStore {
                     caches.clear_receipt_caches();
                 }
                 if touches_sessions {
+                    caches.work_verified.clear();
                     caches.active_sessions.clear();
                 }
                 Ok(done)
@@ -5059,6 +5081,12 @@ mod transaction_read_tests {
 
 #[cfg(test)]
 mod counts_tests;
+
+#[cfg(test)]
+mod work_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod start_reads_tests;
 
 #[cfg(test)]
 mod retained_cache_tests;

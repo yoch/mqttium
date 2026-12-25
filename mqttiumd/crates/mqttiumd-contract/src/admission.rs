@@ -119,6 +119,10 @@ impl<'a> Admission<'a> {
                 properties: Some(&value.properties),
                 ..Self::of(&value.inner)?
             },
+            Recipe::WithClaims(value) => Self {
+                claims: value.claims.as_slice(),
+                ..Self::of(&value.inner)?
+            },
             Recipe::ExpiringPublication(value) => Self {
                 expiry: Some(value.expiry),
                 ..match &value.admission {
@@ -158,6 +162,7 @@ impl<'a> Admission<'a> {
         let value = self.payload.length.get() > 0;
         Self {
             targets: Targets::Listed(&[], None),
+            claims: &[],
             costs: Costs {
                 references: References::new(value.into()),
                 ..self.costs
@@ -275,6 +280,7 @@ pub struct WillMessage<'a> {
     payload: PayloadRef,
     costs: Costs,
     targets: Targets<'a>,
+    claims: &'a [InlineClaim],
 }
 
 impl<'a> From<&'a WillPublication> for WillMessage<'a> {
@@ -289,6 +295,7 @@ impl<'a> From<&'a WillPublication> for WillMessage<'a> {
             payload: value.payload,
             costs: value.costs,
             targets: Targets::Listed(value.targets.as_slice(), value.live_retain.as_ref()),
+            claims: &[],
         }
     }
 }
@@ -305,11 +312,26 @@ impl<'a> From<&'a WideWill> for WillMessage<'a> {
             payload: value.message.payload,
             costs: value.message.costs,
             targets: Targets::Packed(&value.message.targets),
+            claims: &[],
         }
     }
 }
 
 impl<'a> WillMessage<'a> {
+    /// The Will that `recipe` publishes: None if it is not one's.
+    #[must_use]
+    pub fn of(recipe: &'a Recipe) -> Option<Self> {
+        Some(match recipe {
+            Recipe::WithClaims(value) => Self {
+                claims: value.claims.as_slice(),
+                ..Self::of(&value.inner)?
+            },
+            Recipe::WillPublication(value) => value.into(),
+            Recipe::WideWill(value) => value.into(),
+            _ => return None,
+        })
+    }
+
     /// What it admits as the message of `intent`, with `payload`: None if it
     /// is not that message, or not due.
     #[must_use]
@@ -347,7 +369,7 @@ impl<'a> WillMessage<'a> {
             payload: self.payload,
             costs: self.costs,
             targets,
-            claims: &[],
+            claims: self.claims,
             kept: Kept::Whole,
         })
     }

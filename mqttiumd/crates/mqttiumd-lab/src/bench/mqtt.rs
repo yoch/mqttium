@@ -511,7 +511,7 @@ pub mod transport {
         match reason {
             AckReason::Success => 0x00,
             AckReason::PacketIdentifierNotFound => 0x92,
-            AckReason::QuotaExceeded => 0x97,
+            AckReason::QuotaExceeded | AckReason::OverSizeLimit => 0x97,
             AckReason::ImplementationSpecificError => 0x83,
             AckReason::NotAuthorized => 0x87,
         }

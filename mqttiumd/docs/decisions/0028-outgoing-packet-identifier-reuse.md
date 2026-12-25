@@ -4,6 +4,9 @@ Status: **Accepted** (21 November 2026, by the repository owner). A local extens
 of 0027 (accepted) and of 0025 (accepted with amendments), whose identifier
 rule it replaces; not a claim of complete MQTT conformance.
 
+Amended 24 December 2026, by the project owner (the target of an
+acknowledgement is read from the owner's own delivery).
+
 ## Resource numbers and durable authority
 
 An outgoing QoS 1 Packet Identifier is a reusable nonzero number in 1..65535,
@@ -40,13 +43,16 @@ an input into the runtime's owner-input queue**. The reader channel still
 carries raw framed bytes. Bytes in that channel or in the socket are upstream
 of this boundary and are not promised to have an immutable association yet.
 
-Before a PUBLISH can leave the adapter's socket-writer queue, the adapter
-registers its accepted emission's bounded target: DeliveryId, claim OperationId
-and frame EffectId, under the exact ConnectionKey/PI. A refused queue transfer
-does not leave a registration. The runtime corroborates it against the owner
-and prunes stale entries as the owner applies results or closes a connection.
-This registration does not wait for a local Written callback: the peer may
-already have received the frame and sent PUBACK while that callback is delayed.
+The target of an acknowledgement is the owner's own live delivery that holds
+the Packet Identifier on that exact connection: its DeliveryId, claim
+OperationId and frame EffectId. The adapter keeps no copy. A frame that the
+connection's output has not accepted, or that was given up because the
+connection closes, names nothing. The local Written callback is not awaited:
+the peer may already have received the frame and sent PUBACK while that
+callback is delayed. A delivery shard, which cannot read the owner's rows,
+still registers the same target under the exact ConnectionKey/PI before the
+frame can leave, and prunes it when the owner applies results or a connection
+closes.
 
 `Input::ObservedPuback` contains the connection, PI, validated reason and an
 immutable `Option<PubackTarget>`. A missing target stays missing. A target is

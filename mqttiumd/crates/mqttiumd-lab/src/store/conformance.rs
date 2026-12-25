@@ -68,6 +68,30 @@ pub fn fixture_limits() -> Limits {
     }
 }
 
+/// What a power loss can leave of `written`, the last write of a file, at `at`
+/// among zeros: each sector kept or lost. Of a long write, its first two
+/// sectors, its last two, and all that is between them.
+pub fn power_cuts(at: u64, written: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    const SECTOR: usize = 512;
+    let first = SECTOR - at as usize % SECTOR;
+    let mut ends: Vec<_> = (first..written.len()).step_by(SECTOR).collect();
+    ends.push(written.len());
+    if ends.len() > 5 {
+        ends.drain(2..ends.len() - 3);
+    }
+    (0..1u32 << ends.len()).map(move |lost| {
+        let mut left = written.to_vec();
+        let mut start = 0;
+        for (sector, &end) in ends.iter().enumerate() {
+            if lost & (1 << sector) != 0 {
+                left[start..end].fill(0);
+            }
+            start = end;
+        }
+        left
+    })
+}
+
 /// What `messages` of `content` bytes in all take, each for one recipient.
 #[must_use]
 pub const fn message_bytes(messages: u64, content: u64) -> u64 {

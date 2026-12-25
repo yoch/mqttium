@@ -62,7 +62,8 @@ pub enum Belief {
     /// ends, a waiting refusal ends the exchange and a waiting PUBREC is
     /// taken as sent: nothing can carry it any more.
     AnswerHeld { resent: bool, refusal: bool },
-    /// Its PUBREC left, or the admission committed without a connection.
+    /// Its PUBREC left, or the admission committed with no connection to send
+    /// it on (`Shadow::carried`).
     AwaitPubrel,
     /// Its PUBREL was applied and no release command came of it: the
     /// release is requested and waits for the owner's wake (record 0074).
@@ -96,8 +97,11 @@ pub struct Exchange {
     pub publish_conns: Vec<ConnectionGeneration>,
     /// The ingress order of its first PUBLISH on each such connection.
     pub places: Vec<(ConnectionGeneration, u64)>,
-    /// The connection of its latest PUBLISH.
+    /// The connection of its latest PUBLISH: the only one that PUBREC may
+    /// leave on.
     pub last_publish: ConnectionGeneration,
+    /// The connection of its latest PUBREL: the same for PUBCOMP.
+    pub last_pubrel: Option<ConnectionGeneration>,
     pub admission: usize,
     pub releases: Vec<usize>,
     pub belief: Belief,
@@ -292,6 +296,18 @@ impl Shadow {
             .map(|(_, order)| *order)
     }
 
+    /// Whether the current connection carried the packet that the end of `op`
+    /// answers: the latest PUBLISH of its exchange for an admission, the latest
+    /// PUBREL for a release.
+    pub fn carried(&self, op: usize) -> bool {
+        let Op { pid, kind, .. } = self.ops[op];
+        let packet = self.slots.get(&pid).and_then(|slot| match kind {
+            OpKind::Admit => Some(slot.last_publish),
+            OpKind::Release => slot.last_pubrel,
+        });
+        self.conn.is_some() && packet == self.conn
+    }
+
     /// Whether the exchange of `pid` has no answer yet: its admission
     /// pending or its own answer held.
     pub fn unanswered(&self, pid: u16) -> bool {
@@ -454,6 +470,7 @@ impl Shadow {
                                     publish_conns: vec![conn],
                                     places: vec![(conn, order)],
                                     last_publish: conn,
+                                    last_pubrel: None,
                                     admission: op,
                                     releases: Vec::new(),
                                     belief: Belief::AdmissionPending { op },
@@ -541,10 +558,14 @@ impl Shadow {
             // A PUBREL served with no release command of its exchange is
             // consumed into a requested release (record 0074).
             Input::Packet {
+                connection,
                 packet: InboundPacket::Pubrel { packet_id },
                 ..
             } => {
                 let pid = packet_id.get();
+                if let Some(slot) = self.slots.get_mut(&pid) {
+                    slot.last_pubrel = Some(*connection);
+                }
                 let released = touched.is_some_and(|op| {
                     self.ops[op].kind == OpKind::Release && self.ops[op].pid == pid
                 });
@@ -697,7 +718,7 @@ impl Shadow {
         if self.waiting(pid) != Some(op) || !self.names(op, effect) {
             return;
         }
-        let connected = self.conn.is_some();
+        let carried = self.carried(op);
         let frame_left = answered.iter().any(|(p, _)| *p == pid);
         let kind = self.ops[op].kind;
         match outcome {
@@ -707,7 +728,7 @@ impl Shadow {
                     return;
                 };
                 match kind {
-                    OpKind::Admit if frame_left || !connected => slot.belief = Belief::AwaitPubrel,
+                    OpKind::Admit if frame_left || !carried => slot.belief = Belief::AwaitPubrel,
                     OpKind::Admit => {
                         slot.belief = Belief::AnswerHeld {
                             resent: false,
@@ -720,7 +741,7 @@ impl Shadow {
             StoreOutcome::RejectedCertain(reason) => {
                 self.end(op, Terminal::Rejected);
                 match kind {
-                    OpKind::Admit if frame_left || !connected => self.ending.push((pid, op, false)),
+                    OpKind::Admit if frame_left || !carried => self.ending.push((pid, op, false)),
                     OpKind::Admit => {
                         if let Some(slot) = self.slots.get_mut(&pid) {
                             slot.belief = Belief::AnswerHeld {

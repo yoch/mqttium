@@ -7,8 +7,8 @@ absent session, and by a SUBSCRIBE that brings a copy of the retained value: it
 is read back, consumed in the store, then sent. `MQos0Hold` states the rule
 that keeps both in the order of reception, but for the known gap below, in a
 broker without shards; `MShardQos0Hold` has the messages between the
-coordinator and a shard. Both are refinement models. A message published at
-QoS 1 or 2 and sent at QoS 0 is outside the rule.
+coordinator and a shard. Both are refinement models. The place of a message
+published at QoS 1 or 2 and sent at QoS 0 is the subject of `qos0-queue`.
 
 ## The rule
 
@@ -256,7 +256,7 @@ python ../tools/formal/run_tlc.py --models-dir models/qos0-hold
 | `Disconnect` | `MShardQos0Hold`: the transport of the connection has ended, and the shard is told (`ShardPool::detach_session`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `Closed` | `MShardQos0Hold`: the shard has let the connection go, and only then is the session absent (`Runtime::finish_close`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `Take` | `MShardQos0Hold`: the shard takes the next message of the queue (`DeliveryShardWorker::handle_coord_message`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
-| `StepLive` | `MShardQos0Hold`: the shard steps a live message it received (`DeliveryShardWorker::drain_pending_qos0`, `Owner::step_shard_qos0`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
+| `StepLive` | `MShardQos0Hold`: the shard steps a live message it received (`DeliveryShardWorker::drain_waiting`, `Owner::step_shard_qos0`). | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `SendRow` | `MShardQos0Hold`: a row is consumed and sent. | `a_qos0_message_does_not_pass_the_one_stored_for_an_absent_session` |
 | `EndHold` | `MShardQos0Hold`: the hold ends (`Owner::plan_work`). | `a_full_closed_lane_drops_the_oldest_and_opens_in_order` |
 | `Done` | Nothing is left to do | every configuration |

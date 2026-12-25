@@ -492,8 +492,10 @@ Timeout(o) ==
                    tFencing, tResult, conn, external, client, env, history>>
 
 \* PUBREC goes to the exchange the identity is attached to, on the
-\* connection that is current now. An identity detached by a reset of the
-\* session is reconciled and answers nothing.
+\* connection that is current now. The core sends it only if that connection
+\* carried a copy of the PUBLISH (MAnswerConnection): this model allows more.
+\* An identity detached by a reset of the session is reconciled and answers
+\* nothing.
 Authorize ==
     /\ proc = "up" /\ vSlot = "AdmissionPending"
     /\ vKnow[vOp] = "Committed"

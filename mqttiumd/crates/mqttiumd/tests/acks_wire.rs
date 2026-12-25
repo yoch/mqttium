@@ -821,6 +821,35 @@ fn puback_and_pubrec_stay_within_the_maximum_packet_size() {
     }
 }
 
+/// A PUBREL with the reason 0x92 (Packet Identifier not found) is one a
+/// client may send (MQTT 5 table 3-6), and every PUBREL is answered by a
+/// PUBCOMP (MQTT-4.3.3-11). It ends the exchange as any PUBREL does: the
+/// message stays delivered once, and the identifier is free for a new one.
+#[test]
+fn a_pubrel_with_reason_0x92_ends_its_exchange_and_the_connection_stays() {
+    let broker = Broker::start();
+    let mut reader = connected(&broker, V5, b"reader", None);
+    reader.send(&packet(0x82, &list_body(V5, 1, &[(b"r/92", Some(0))])));
+    assert!(matches!(reader.read(), Read1::Packet(0x90, _)));
+    let mut client = connected(&broker, V5, b"device", None);
+    let release = packet(0x62, &[0, 7, 0x92]);
+    for payload in [b"first", b"again"] {
+        client.send(&publish_v5(b"r/92", 2, false, 7, payload));
+        assert_eq!(client.read(), Read1::Packet(0x50, vec![0, 7]));
+        client.send(&release);
+        assert_eq!(client.read(), Read1::Packet(0x70, vec![0, 7]));
+        let Read1::Packet(0x30, delivered) = reader.read() else {
+            panic!("the message is delivered")
+        };
+        assert!(delivered.ends_with(payload), "{delivered:02x?}");
+    }
+    // Nobody knows the identifier any more: the answer says so.
+    client.send(&release);
+    assert_eq!(client.read(), Read1::Packet(0x70, vec![0, 7, 0x92]));
+    client.send(&packet(0xc0, &[]));
+    assert_eq!(client.read(), Read1::Packet(0xd0, vec![]));
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

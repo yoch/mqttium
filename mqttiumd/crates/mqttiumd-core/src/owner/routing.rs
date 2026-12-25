@@ -630,21 +630,21 @@ pub enum PublishRefusal {
     /// Its payload exceeds `message_size_limit` (MQTT 5 reason code 0x97:
     /// Mosquitto answers 0x95, which MQTT 5 does not list for a PUBACK or
     /// a PUBREC).
-    QuotaExceeded,
+    OverSizeLimit,
 }
 
 impl PublishRefusal {
     const fn puback(self) -> PubackReason {
         match self {
             Self::NotAuthorized => PubackReason::NotAuthorized,
-            Self::QuotaExceeded => PubackReason::QuotaExceeded,
+            Self::OverSizeLimit => PubackReason::OverSizeLimit,
         }
     }
 
     const fn pubrec(self) -> AckReason {
         match self {
             Self::NotAuthorized => AckReason::NotAuthorized,
-            Self::QuotaExceeded => AckReason::QuotaExceeded,
+            Self::OverSizeLimit => AckReason::OverSizeLimit,
         }
     }
 }
@@ -663,7 +663,8 @@ pub fn reserved_for_broker(topic: &[u8]) -> bool {
 
 impl Owner {
     /// Sets `message_size_limit`: a PUBLISH whose payload exceeds it is
-    /// answered (0x97 in MQTT 5), not admitted, and its connection stays.
+    /// answered (0x97 in MQTT 5, plainly in 3.1.1), not admitted, and its
+    /// connection stays.
     pub fn set_message_size_limit(&mut self, limit: Option<u32>) {
         self.route_index.payload_limit = limit;
     }
@@ -692,7 +693,7 @@ impl Owner {
             .payload_limit
             .is_some_and(|limit| u32::try_from(payload_len).map_or(true, |len| len > limit))
         {
-            return Some(PublishRefusal::QuotaExceeded);
+            return Some(PublishRefusal::OverSizeLimit);
         }
         let allowed = self.may_write(
             session.owner.as_ref().map(SharedBytes::as_slice),
@@ -786,7 +787,7 @@ impl Owner {
             let slot = &self.slots[index];
             matches!(
                 slot.state,
-                SlotState::AdmissionPending(_) | SlotState::AnswerHeld { .. }
+                SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. }
             ) && slot
                 .place_origin
                 .is_some_and(|(origin, earlier)| origin == generation && earlier < order)
@@ -3023,11 +3024,11 @@ mod tests {
 
     // --- L17 slice E ---
 
-    /// `message_size_limit`: a payload above it is answered 0x97 (QoS 1
-    /// PUBACK, QoS 2 PUBREC), dropped at QoS 0, never admitted or routed;
+    /// `message_size_limit`: a payload above it is answered (QoS 1 PUBACK,
+    /// QoS 2 PUBREC), dropped at QoS 0, never admitted or routed;
     /// the connection goes on. A payload at the limit is admitted.
     #[test]
-    fn message_size_limit_answers_quota_exceeded_not_routed_not_closed() {
+    fn a_payload_over_message_size_limit_is_answered_not_routed_not_closed() {
         let routes = [route(b"#", 2, Qos::AtLeastOnce, false)];
         // `publish_on` carries the 7 bytes `payload`.
         for qos in [Qos::AtMostOnce, Qos::AtLeastOnce, Qos::ExactlyOnce] {
@@ -3047,11 +3048,11 @@ mod tests {
                 Qos::AtMostOnce => vec![],
                 Qos::AtLeastOnce => vec![OutboundFrame::Puback {
                     packet_id: id,
-                    reason: PubackReason::QuotaExceeded,
+                    reason: PubackReason::OverSizeLimit,
                 }],
                 Qos::ExactlyOnce => vec![OutboundFrame::Pubrec {
                     packet_id: id,
-                    reason: AckReason::QuotaExceeded,
+                    reason: AckReason::OverSizeLimit,
                 }],
             };
             assert_eq!(frames(&effects), expected, "{qos:?}");
@@ -3167,7 +3168,7 @@ mod tests {
         assert_eq!(refusal(&owner, b"$share/g/t"), not_authorized);
         // The size limit is read at each PUBLISH, under any policy.
         owner.set_message_size_limit(Some(6));
-        assert_eq!(refusal(&owner, b"a/x"), Some(PublishRefusal::QuotaExceeded));
+        assert_eq!(refusal(&owner, b"a/x"), Some(PublishRefusal::OverSizeLimit));
         // A PUBLISH goes through the same decision.
         owner.set_message_size_limit(None);
         owner.set_access(rules(b"", &[b"#"], Some(b"a/")));

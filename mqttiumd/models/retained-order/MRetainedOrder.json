@@ -3,12 +3,13 @@
   "status": "refinement",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The retained QoS 0 messages in flight between the owner and the store as one ordered list (RetainedList, Owner::plan_retained_qos0; record 0071 section 4). Messages of two topics enter without waiting for one another, up to three at a time, under a flow that never ends; the writer commits them in groups of two; a group fails, or commits and says so to nobody, or a command times out. Nothing closes the list: an unknown or a fenced command holds nobody. The order is that of each topic: a fenced command is issued again before the later ones of its topic, once those have their answer, or dropped when one of them is committed. A retained Will takes its place in the list and waits for nothing there; the messages of its topic, and no others, wait for its answer. A command names the revision of the routes that the owner knows, and the store refuses it for good if they have changed: other clients change them without a pause, by an UNSUBSCRIBE, which goes behind the commands in flight, or by the end of a session, sent once none is left there; a second issue whose delay ends meanwhile waits, and goes before any further change. One client reads one of the topics: connected, by the lane of its connection, at once; away, by a row that the command stores; it returns, and its lane waits until a count kept beside the list says that no command may store it another row; or it subscribes under the flow, behind commands that are then fenced, stays, goes and comes back, or sends its SUBSCRIBE again; a message of the topic that is not retained, from the same publisher, may reach it before the second issue. Checked: with room in the list nobody waits but for a change of the routes or the Will of the topic; the store ends on the last value admitted on each topic, the client reads that value last and never one after a later one, unless messages still waited in its lane when it subscribed again (a known limit, kept as a counterexample), the count is exact, no command is refused; the Will is published, the SUBSCRIBE answered, a failure decided and the lane opened, whatever the flow does. Not modelled: retained QoS 1 and 2 admissions (same order, no second issue by the broker), a refusal by the store for another reason, a message without room (a commit like another, of the value or of none), a message that the client loses on its way (it ends the older ones for it as one that it has), the bounds of the list and of the lane, the delay before a second issue, a message of another publisher that is not retained, the end of the session of a publisher or of a reader, an UNSUBSCRIBE of the reader and the access rules, the delivery shards, a crash.",
+  "summary": "The retained QoS 0 messages in flight between the owner and the store as one ordered list (RetainedList, Owner::plan_retained_qos0; record 0071 section 4). Messages of two topics enter without waiting for one another, up to three at a time, under a flow that never ends; the writer commits them in groups of two; a group fails, or commits and says so to nobody, or a command times out. Nothing closes the list: an unknown or a fenced command holds nobody. The order is that of each topic: a fenced command is issued again before the later ones of its topic, once those have their answer, or dropped when one of them is committed. A retained Will takes its place in the list and waits for nothing there; the messages of its topic do not wait for their place, and their copies for a connected client wait for its answer. A command names the revision of the routes that the owner knows, and the store refuses it for good if they have changed: other clients change them without a pause, by an UNSUBSCRIBE, which goes behind the commands in flight, or by the end of a session, sent once none is left there; a second issue whose delay ends meanwhile waits, and goes before any further change. One client reads one of the topics: connected, by the lane of its connection, at once; away, by a row that the command stores; it returns, and its lane waits until a count kept beside the list says that no command may store it another row; or it subscribes under the flow, behind commands that are then fenced, stays, goes and comes back, or sends its SUBSCRIBE again; a message of the topic that is not retained, from the same publisher, may reach it before the second issue. Checked: with room in the list nobody waits for a place but for a change of the routes; the store ends on the last value admitted on each topic, the client reads that value last and never one after a later one, unless messages still waited for it when it subscribed again (a known limit, kept as a counterexample), the count is exact, no command is refused; the Will is published, the SUBSCRIBE answered, a failure decided and the lane opened, whatever the flow does. Not modelled: retained QoS 1 and 2 admissions (same order, no second issue by the broker), a refusal by the store for another reason, a message without room (a commit like another, of the value or of none), a message that the client loses on its way (it ends the older ones for it as one that it has), the bounds of the list and of the lane, the delay before a second issue, a message of another publisher that is not retained, the end of the session of a publisher or of a reader, an UNSUBSCRIBE of the reader and the access rules, the delivery shards, a crash.",
   "issues": [
     648
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/retained_flow.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_retained.rs"
@@ -40,7 +41,7 @@
     },
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
-      "test": "a_retained_message_waits_for_a_retained_will_of_its_topic_only"
+      "test": "a_retained_message_waits_for_no_retained_will"
     },
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
@@ -494,8 +495,20 @@
       "invariant": "ClientHasStoredValue",
       "replayed_by": [
         {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_the_retained_will_of_another_client"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedOrder-mut-waits-for-will.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaits",
+      "replayed_by": [
+        {
           "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/behind_retained.rs",
-          "test": "a_retained_message_waits_for_a_retained_will_of_its_topic_only"
+          "test": "a_retained_message_waits_for_no_retained_will"
         }
       ]
     },

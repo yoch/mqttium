@@ -26,8 +26,8 @@ fn table() -> Arc<PasswordFile> {
 
 fn creds(user: Option<&str>, password: Option<&[u8]>) -> Credentials {
     Credentials {
-        user_name: user.map(Box::from),
-        password: password.map(|p| zeroize::Zeroizing::new(p.to_vec())),
+        user_name: user.map(Arc::from),
+        password: password.map(|p| zeroize::Zeroizing::new(p.to_vec()).into()),
         flagged: user.is_some() || password.is_some(),
     }
 }
@@ -230,4 +230,39 @@ fn the_scoped_policy_admits_who_some_listener_admits() {
     let policy = scoped(Vec::new());
     assert!(policy.admits(None));
     assert!(!policy.admits(alice));
+}
+
+/// The check of a CONNECT has no copy of its password, and none is left in the
+/// queue of the workers by a connection that goes.
+#[test]
+fn a_check_that_outlives_its_connection_holds_no_password() {
+    let scope = ListenerAuth {
+        offered: true,
+        allow_anonymous: false,
+        passwords: Some(table()),
+    };
+    let mut auth = AuthState::new(vec![scope], Duration::from_secs(3));
+    auth.allow_checks(Some(0));
+    let connect = Connect {
+        version: crate::codec::Version::V5,
+        will: None,
+        client_id: mqttiumd_contract::packet::SharedBytes::copy_from(b"c", 1).unwrap(),
+        clean_start: true,
+        expiry: mqttiumd_contract::session::SessionExpiry::OnDisconnect,
+        keep_alive: 10,
+        max_packet_size: 65_536,
+        receive_maximum: 8,
+        topic_alias_maximum: 0,
+        request_problem_information: true,
+        credentials: creds(Some("alice"), Some(&[b'p'; 65_535])),
+    };
+    let password = Arc::downgrade(connect.credentials.password.as_ref().unwrap());
+    let connection = ConnectionGeneration::new(1);
+    let deadline = crate::mono::now() + Duration::from_secs(60);
+    let wake = crate::wake::Wake::new();
+    let queued = auth.submit(connection, 0, connect, None, deadline, &wake);
+    assert!(queued.is_ok());
+    assert_eq!((auth.queued_checks(), password.strong_count()), (1, 1));
+    auth.forget(connection);
+    assert_eq!((auth.queued_checks(), password.strong_count()), (1, 0));
 }

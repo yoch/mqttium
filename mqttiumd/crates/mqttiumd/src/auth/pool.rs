@@ -18,6 +18,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::Weak;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
@@ -73,12 +74,22 @@ pub struct Job<V> {
     /// The generation of `table`: a reload increments it.
     pub table_generation: u64,
     pub table: std::sync::Arc<V>,
-    pub user: Box<str>,
-    pub password: Zeroizing<Vec<u8>>,
+    /// Its connection keeps them. Once it has gone, the password is wiped and
+    /// freed, at the latest when the check under way ends. The memory of the
+    /// user name, 64 KiB at most, is freed with the job.
+    pub user: Weak<str>,
+    pub password: Weak<Zeroizing<Vec<u8>>>,
     /// The CONNECT deadline: past it the job is dropped unhashed.
     pub deadline: Instant,
     /// Set by the coordinator when the connection has gone.
     pub cancel: Arc<AtomicBool>,
+}
+
+/// The user name or the password of a connection that never goes (tests).
+#[cfg(test)]
+fn kept<T: ?Sized>(value: impl Into<std::sync::Arc<T>>) -> Weak<T> {
+    let value = std::mem::ManuallyDrop::new(value.into());
+    std::sync::Arc::downgrade(&value)
 }
 
 /// A worker's verdict on the credentials of one CONNECT.
@@ -356,10 +367,14 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
             }
         };
         let begun = crate::mono::now();
-        if job.cancel.load(Ordering::Acquire) || begun >= job.deadline {
+        let (Some(user), Some(password), false) = (
+            job.user.upgrade(),
+            job.password.upgrade(),
+            job.cancel.load(Ordering::Acquire) || begun >= job.deadline,
+        ) else {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
-        }
+        };
         // The connection may go while its check runs, or the check prove too
         // slow for the time left: it stops.
         let pace = RefCell::new(Pace::new(begun));
@@ -369,7 +384,7 @@ fn work<V: Verifier>(shared: &Shared<V>, results: &ResultSender) {
         };
         #[cfg(test)]
         shared.progress.0.fetch_add(1, Ordering::AcqRel);
-        let accepted = job.table.check(&job.user, &job.password, &stop);
+        let accepted = job.table.check(&user, &password, &stop);
         let ended = if accepted.is_some() {
             &shared.hashed
         } else {

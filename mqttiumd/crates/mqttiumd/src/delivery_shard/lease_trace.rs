@@ -250,20 +250,18 @@ pub(super) fn message(msg: &CoordToShard, traced: u64) -> serde_json::Value {
 /// operation and the session's inline claims, `[operation, identifier,
 /// delivery]` each; `None` if the recipe names no delivery to it.
 pub(crate) fn submitted(recipe: &Recipe, traced: u64) -> Option<serde_json::Value> {
-    let (admission, claimed): (_, Vec<_>) = match recipe {
-        Recipe::AdmitPublication(admission) => (admission, Vec::new()),
-        Recipe::ClaimedPublication(claimed) => (&claimed.admission, vec![claimed.claim]),
-        Recipe::MultiClaimedPublication(claimed) => {
-            (&claimed.admission, claimed.claims.as_slice().to_vec())
+    let (operation_id, targets) = match recipe.inner_publication() {
+        Recipe::WillPublication(will) => (will.operation, will.targets.as_slice()),
+        _ => {
+            let admission = recipe.admission()?;
+            (admission.operation, admission.targets.as_slice())
         }
-        _ => return None,
     };
-    let targets = admission.targets.as_slice();
     if !targets.iter().any(|target| target.session.get() == traced) {
         return None;
     }
-    let op = operation(admission.operation);
-    let carried: Vec<_> = claimed
+    let op = operation(operation_id);
+    let carried: Vec<_> = (recipe.claims())
         .iter()
         .filter_map(|claim| {
             let target = targets.get(usize::from(claim.target_index))?;
@@ -272,7 +270,7 @@ pub(crate) fn submitted(recipe: &Recipe, traced: u64) -> Option<serde_json::Valu
         })
         .collect();
     Some(serde_json::json!({ "op": op, "claims": carried }))
-        .inspect(|_| coord_submitted(admission.operation))
+        .inspect(|_| coord_submitted(operation_id))
 }
 
 /// The coordinator's record of `action`.

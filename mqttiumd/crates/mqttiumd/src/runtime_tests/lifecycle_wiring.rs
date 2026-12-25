@@ -20,6 +20,7 @@ fn quiet_connect(client: &[u8]) -> codec::Connect {
 }
 
 fn read_will_checks(runtime: &mut Runtime<'_>) {
+    settings_applied(runtime);
     let deadline = Instant::now() + PATIENCE;
     while runtime.will_connects.values().any(|w| w.awaiting) && Instant::now() < deadline {
         runtime.writer_results().unwrap();
@@ -437,13 +438,7 @@ fn a_set_is_dispatched_at_its_end_before_any_other_input() {
         runtime.packet(pinger, 0xc0, vec![]).unwrap();
         runtime.selection_trace = Some(Vec::new());
         runtime.drain_inputs().unwrap();
-        let trace: Vec<String> = runtime
-            .selection_trace
-            .take()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|line| !line.starts_with("state"))
-            .collect();
+        let trace = runtime.selection_trace.take().unwrap_or_default();
         let opened: Vec<usize> = trace
             .iter()
             .enumerate()

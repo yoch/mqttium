@@ -1584,19 +1584,6 @@ fn identical_late_answers_of_a_committed_open_change_nothing() {
     });
 }
 
-/// Collects the writer's answers on its ordinary lane (Will pages
-/// included) while its control lane answers wait for the caller.
-fn business_results(runtime: &mut Runtime<'_>) {
-    let (_sender, receiver) = crate::wake::bounded(crate::writer::CONTROL_QUEUE);
-    let control = std::mem::replace(
-        &mut runtime.writer.threaded_mut().control_receiver,
-        receiver,
-    );
-    let result = runtime.writer_results();
-    runtime.writer.threaded_mut().control_receiver = control;
-    result.unwrap();
-}
-
 /// The ordinary inputs waking a session's work.
 fn work_wakes(runtime: &Runtime<'_>) -> usize {
     runtime
@@ -1716,37 +1703,12 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
         assert_eq!(read_frame(&mut client).0, 0x20);
         runtime.close(generation, "keep_alive").unwrap();
         // The Will flight's own answer is kept back.
-        let mut late = None;
-        let deadline = Instant::now() + PATIENCE;
-        while late.is_none() {
-            assert!(Instant::now() < deadline, "no Will was published");
-            business_results(runtime);
-            runtime.connections().unwrap();
-            runtime.discover_work();
-            runtime.drain_inputs().unwrap();
-            runtime.dispatch().unwrap();
-            while let Ok(response) = runtime.writer.threaded_mut().control_receiver.try_recv() {
-                match response {
-                    ControlResponse::Lifecycle {
-                        reply:
-                            StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished {
-                                ..
-                            })),
-                        ..
-                    } if late.is_none() => late = Some(response),
-                    other => runtime.apply_control_response(other).unwrap(),
-                }
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        let late = late.unwrap();
-        let ControlResponse::Lifecycle {
-            operation: will, ..
-        } = &late
-        else {
-            unreachable!("matched above");
-        };
-        let will = *will;
+        let (effect, will, reply) = withheld_will_answer(runtime, |reply| {
+            matches!(
+                reply,
+                StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished { .. }))
+            )
+        });
         assert!(runtime.owner.will_operation_is_live(will));
         // Its resolution publishes it from the receipt and settles it.
         runtime.timers.all_due_at(Instant::now());
@@ -1760,7 +1722,13 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
 
         let wakes = work_wakes(runtime);
         let status = runtime.owner.will_status();
-        relay_control_reply(runtime, late);
+        runtime
+            .queue(Input::StoreResult {
+                effect,
+                operation: will,
+                reply,
+            })
+            .unwrap();
         runtime.drain_inputs().unwrap();
         assert_eq!(work_wakes(runtime), wakes, "no session woken");
         assert!(
@@ -1777,40 +1745,40 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
 }
 
 /// Serves the runtime until the writer answers the live Will flight with a
-/// reply `wanted` selects, and keeps that answer back: every other control
-/// answer is applied.
-#[cfg(feature = "test-hooks")]
-fn withheld_will_answer(
+/// reply `wanted` selects, and keeps that answer back: every other answer is
+/// applied.
+pub(super) fn withheld_will_answer(
     runtime: &mut Runtime<'_>,
     wanted: impl Fn(&StoreReply) -> bool,
-) -> ControlResponse {
+) -> (EffectId, OperationId, StoreReply) {
     let deadline = Instant::now() + PATIENCE;
     loop {
         assert!(Instant::now() < deadline, "no Will was answered");
-        business_results(runtime);
+        runtime.writer_results().unwrap();
+        let owner = &runtime.owner;
+        let answer = runtime.inputs.iter().position(|input| {
+            matches!(input, Input::StoreResult { operation, reply, .. }
+                if owner.will_operation_is_live(*operation) && wanted(reply))
+        });
+        if let Some(Input::StoreResult {
+            effect,
+            operation,
+            reply,
+        }) = answer.and_then(|at| runtime.inputs.remove(at))
+        {
+            return (effect, operation, reply);
+        }
         runtime.connections().unwrap();
         runtime.discover_work();
         runtime.drain_inputs().unwrap();
         runtime.dispatch().unwrap();
-        while let Ok(response) = runtime.writer.threaded_mut().control_receiver.try_recv() {
-            match response {
-                ControlResponse::Lifecycle {
-                    operation,
-                    ref reply,
-                    ..
-                } if runtime.owner.will_operation_is_live(operation) && wanted(reply) => {
-                    return response;
-                }
-                other => runtime.apply_control_response(other).unwrap(),
-            }
-        }
         thread::sleep(Duration::from_millis(1));
     }
 }
 
 /// A committed Will wakes the sessions even when its duplicate is absorbed
 /// in a drain nested in the step that applied it. The authentic
-/// `WillPublished` answer and a copy of it wait in the control lane. The
+/// `WillPublished` answer and a copy of it wait in the ordinary lane. The
 /// dispatch that follows the step of the first closes an unrelated
 /// connection whose publication frame is not written yet; that close
 /// drains the inputs again, so the copy is stepped, and absorbed, before
@@ -1872,18 +1840,12 @@ fn a_will_wake_survives_a_nested_drain_that_absorbs_its_duplicate() {
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
         runtime.close(generation, "keep_alive").unwrap();
-        let published = withheld_will_answer(runtime, |reply| {
+        let (effect, will, reply) = withheld_will_answer(runtime, |reply| {
             matches!(
                 reply,
                 StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished { .. }))
             )
         });
-        let ControlResponse::Lifecycle {
-            operation: will, ..
-        } = published
-        else {
-            unreachable!("a Lifecycle answer");
-        };
         until(runtime, |r| {
             r.control_inputs.is_empty() && r.inflight.is_empty() && r.inputs.is_empty()
         });
@@ -1892,9 +1854,15 @@ fn a_will_wake_survives_a_nested_drain_that_absorbs_its_duplicate() {
         // The close the next dispatch carries out.
         assert!(runtime.peers[&other].closing().is_none());
         runtime.sink_close.push((other, "protocol_error"));
-        relay_control_reply(runtime, published.clone());
-        relay_control_reply(runtime, published);
-        assert_eq!(runtime.control_inputs.len(), 2, "the answer and its copy");
+        for reply in [reply, reply] {
+            let answer = Input::StoreResult {
+                effect,
+                operation: will,
+                reply,
+            };
+            runtime.queue(answer).unwrap();
+        }
+        assert_eq!(runtime.inputs.total(), 2, "the answer and its copy");
         runtime.drain_inputs().unwrap();
         assert!(!runtime.owner.will_operation_is_live(will));
         assert!(
@@ -1906,8 +1874,8 @@ fn a_will_wake_survives_a_nested_drain_that_absorbs_its_duplicate() {
         );
         assert!(
             !runtime
-                .control_inputs
-                .iter()
+                .inputs
+                .all()
                 .any(|input| matches!(input, Input::StoreResult { .. })),
             "both answers were stepped"
         );
@@ -1968,18 +1936,17 @@ fn a_repeated_undecided_answer_of_a_will_is_no_credit_progress() {
             assert_eq!(read_frame(&mut client).0, 0x20);
             std::fs::write(controls.0.join("drop-next-will-admission-result"), b"").unwrap();
             runtime.close(generation, "keep_alive").unwrap();
-            let undecided = withheld_will_answer(runtime, |reply| {
+            let (effect, will, reply) = withheld_will_answer(runtime, |reply| {
                 matches!(reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown))
             });
-            let ControlResponse::Lifecycle {
-                operation: will, ..
-            } = undecided
-            else {
-                unreachable!("a Lifecycle answer");
+            let undecided = || Input::StoreResult {
+                effect,
+                operation: will,
+                reply,
             };
 
             // The first copy makes the Will undecided.
-            relay_control_reply(runtime, undecided.clone());
+            runtime.queue(undecided()).unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
             until(runtime, |r| {
@@ -1994,7 +1961,7 @@ fn a_repeated_undecided_answer_of_a_will_is_no_credit_progress() {
             let status = runtime.owner.will_status();
             let dispatch = runtime.owner.will_dispatch();
 
-            relay_control_reply(runtime, undecided);
+            runtime.queue(undecided()).unwrap();
             runtime.drain_inputs().unwrap();
             assert!(runtime.owner.will_operation_is_live(will));
             assert_eq!(runtime.owner.will_status(), status);

@@ -12,6 +12,9 @@ reported).
 Amended 23 December 2026, by the project owner (the stop's wait for the image
 is bounded by its progress).
 
+Amended 24 December 2026, by the project owner (a start in another storage
+mode serves what the log holds).
+
 ## Context
 
 In `--storage-mode log` the store appends each committed group to
@@ -516,13 +519,24 @@ once a rotation is promoted, `.mlog` is unsealed and an older binary opens
 the directory in `log` mode. While a rotation is in progress, or after a
 crash during one, start the new binary once (recovery completes the rotation),
 stop it cleanly, then downgrade. A sealed `.mlog` alone also refuses an older
-binary until the next rotation. The fence covers only readers of `.mlog`:
-the `sqlite` storage mode and the offline policy maintenance
-(`policy_transition.rs`) open the SQLite checkpoint without reading `.mlog`
-or `.mlog.next`, of any binary, so they require a durably completed log
-checkpoint (a clean stop whose checkpoint reported success) before they are
-pointed at a `log` directory. A reader of v1 logs only cannot open a v2 log
-at all.
+binary until the next rotation. The fence covers only readers of `.mlog`.
+
+**Changing the storage mode.** A start in `durable` mode, or in
+`volatile` mode with snapshots, serves everything that the last run in
+`log` mode acknowledged, whether that run was stopped or killed. If the
+log holds something and `log` mode would refuse it (damaged, of another
+store, of an unknown format), these modes refuse it with the same report
+and change no file. A crash at any moment of such a start loses nothing:
+the next start, in any mode, finds the same state. After a kill, such a
+start costs one checkpoint image, or two if a rotation was in progress,
+and the memory that `log` mode takes for this store. The offline policy
+maintenance refuses a directory whose log holds more than its
+checkpoint, and changes nothing; one start and one clean stop of the
+broker bring the checkpoint up to date. An older binary does not have
+these guarantees: its other modes and its policy maintenance still
+require a clean stop first.
+
+A reader of v1 logs only cannot open a v2 log at all.
 
 The fence no longer relies on the medium writing a sector whole: the seal
 is one byte. The log's torn-tail rules still assume `SECTOR_BYTES` for

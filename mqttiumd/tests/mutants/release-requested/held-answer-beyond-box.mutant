@@ -1,6 +1,6 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -4377,8 +4377,9 @@ impl Owner {
+@@ -5009,8 +5009,9 @@
      /// keeps when receipts are collected (the check of `step`). A plan
      /// larger than this waits for ever, even with the box empty.
      fn usable_effect_slots(&self) -> usize {
@@ -11,4 +11,4 @@
 +        usize::MAX
      }
  
-     /// The frame that answers an exchange goes to the connection that is
+     /// `plan_answer_frame`, for an answer whose write nothing waits for.

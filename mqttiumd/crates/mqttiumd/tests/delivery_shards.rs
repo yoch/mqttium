@@ -1242,12 +1242,12 @@ fn sharded_sigkill_crash_and_cross_mode_recovery_log_and_durable() {
 
 #[test]
 fn sharded_receipt_collection_under_sustained_fanout() {
-    // Sustained 1:8 fan-out of 600 QoS 1 publications across 3 delivery shards
-    // generates >4,800 shard FinishDelivery operations, forcing multiple
-    // per-shard and Coordinator receipt-collection cycles.
+    // Sustained 1:8 fan-out of 1,200 QoS 1 publications across 3 delivery
+    // shards generates 9,600 shard FinishDelivery operations, forcing several
+    // receipt collections on the shards and on the coordinator.
     let broker = Broker::start("receipt-wrap", "log", 3);
     let addr = broker.address;
-    let total = 600usize;
+    let total = 1_200usize;
     let n_subs = 8usize;
 
     let ready = Arc::new(AtomicUsize::new(0));

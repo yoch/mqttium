@@ -674,9 +674,8 @@ impl VolatileStore {
     /// in that identity range first.
     fn handles_inline_rows(recipe: &Recipe) -> bool {
         matches!(
-            recipe,
-            Recipe::AnnotatedPublication(_)
-                | Recipe::AdmitPublication(_)
+            recipe.inner_publication(),
+            Recipe::AdmitPublication(_)
                 | Recipe::ClaimedPublication(_)
                 | Recipe::MultiClaimedPublication(_)
                 | Recipe::RetainedPublication(_)
@@ -1851,9 +1850,10 @@ impl VolatileStore {
         } else {
             false
         };
-        // Nothing is kept either of a message there is no room for.
-        let expired = expired || admit.kept == Kept::Nothing;
         let (targets, inline_claims) = (admit.targets, admit.claims);
+        // Claimed copies are kept, for the owner that made the claims ends
+        // them. Nothing is kept either of a message there is no room for.
+        let expired = (expired && inline_claims.is_empty()) || admit.kept == Kept::Nothing;
         // Those a claim may come with, and that name their delivery.
         let listed = targets.listed();
         if targets.len() > self.limits.max_targets_per_admission
@@ -3379,14 +3379,14 @@ impl VolatileStore {
                 | Recipe::RetainedPublication(_)
                 | Recipe::RetainedQos0(_)
                 | Recipe::WideAdmit(_)
-                | Recipe::WideRetainedQos0(_) => match Admission::of(recipe) {
-                    Some(admit) => self.exec_publication(admit, &mut payload, None),
-                    None => Err(CommitErr::Refused(RejectReason::PreconditionFailed)),
+                | Recipe::WideRetainedQos0(_)
+                | Recipe::WillPublication(_)
+                | Recipe::WideWill(_)
+                | Recipe::WithClaims(_) => match (Admission::of(recipe), WillMessage::of(recipe)) {
+                    (Some(admit), _) => self.exec_publication(admit, &mut payload, None),
+                    (None, Some(will)) => self.exec_will_publish(&will, &mut payload),
+                    (None, None) => Err(CommitErr::Refused(RejectReason::PreconditionFailed)),
                 },
-                Recipe::WillPublication(value) => {
-                    self.exec_will_publish(&value.into(), &mut payload)
-                }
-                Recipe::WideWill(value) => self.exec_will_publish(&value.into(), &mut payload),
                 Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => {
                     let ruled = match ruling {
                         Ruling::Subscribe(ruled) => Some(ruled),

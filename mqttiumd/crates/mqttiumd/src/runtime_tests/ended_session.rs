@@ -334,7 +334,7 @@ impl EffectSink for SwallowClose {
 }
 
 /// Whether the owner's box holds a session Close.
-fn close_in_box(runtime: &Runtime<'_>) -> bool {
+pub(super) fn close_in_box(runtime: &Runtime<'_>) -> bool {
     runtime.owner.outbox().pending().any(|pending| {
         matches!(pending.effect(), Effect::Persist { command }
             if matches!(command.recipe.get(), Recipe::SessionLifecycle(lifecycle)
@@ -480,12 +480,7 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
         );
         runtime.peers[&d].io.hold_output(true);
         runtime.packet(d, 0x30, vec![0, 1, b'd', 0, b'x']).unwrap();
-        let unwritten = |runtime: &Runtime<'_>| {
-            runtime
-                .frames
-                .values()
-                .any(|frame| frame.connection.generation == d && frame.kind == FrameKind::Publish0)
-        };
+        let unwritten = |runtime: &Runtime<'_>| runtime.peers[&d].live_given;
         let deadline = Instant::now() + PATIENCE;
         while !unwritten(runtime) {
             assert!(
@@ -567,6 +562,7 @@ fn a_definitive_refusal_of_an_end_stops_before_a_nested_drain_submits_the_succes
                     bytes: net::FrameBytes::from(codec::disconnect_reason(0)),
                     payload: None,
                     report: net::WriteReport::None,
+                    live: None,
                 })
                 .unwrap();
             runtime

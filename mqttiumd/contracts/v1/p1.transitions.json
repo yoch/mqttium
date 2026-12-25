@@ -369,7 +369,7 @@
         "DEM-MU-04",
         "MU-01"
       ],
-      "justification": "ADR 0001: the replay creates no command and no acknowledgement. The pending resolution continues, and PUBREC goes to the connection that is current when it completes."
+      "justification": "ADR 0001: the replay creates no command and no acknowledgement. The pending resolution continues, and PUBREC goes to the connection of this copy once it completes."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.repeat_on_live_connection",
@@ -2330,7 +2330,7 @@
       "mutations": [
         "MU-01"
       ],
-      "justification": "ADR 0001: a PUBREC is emitted only on the connection current when the admission completes, and the commit is reconciled even when there is none. The session has no connection: the exchange awaits its PUBREL with nothing emitted, and the client, which received no PUBREC, sends its PUBLISH again when it resumes (MQTT 5.0, section 4.4); the PUBREC leaves then. The step takes no place of the box (record 0078)."
+      "justification": "ADR 0001: a PUBREC is emitted only on the connection that carried the last copy of the PUBLISH, while it is the current one, and the commit is reconciled even when it is not. The exchange awaits its PUBREL with nothing emitted, and the client, which received no PUBREC, sends its PUBLISH again when it resumes (MQTT 5.0, section 4.4); the PUBREC leaves then. The step takes no place of the box (record 0078)."
     },
     {
       "id": "inbound_qos2.admission_pending.rejected.detached",
@@ -2375,7 +2375,7 @@
       "mutations": [
         "MU-08"
       ],
-      "justification": "ARC-011: a certain refusal ends the exchange without distribution. The session has no connection, so the refusing PUBREC is not emitted (ADR 0001): a client that resumes and sends its PUBLISH again finds no exchange and has it admitted afresh. The step takes no place of the box (record 0078)."
+      "justification": "ARC-011: a certain refusal ends the exchange without distribution. The connection that carried the last copy of the PUBLISH is no longer the current one, so the refusing PUBREC is not emitted (ADR 0001): a client that resumes and sends its PUBLISH again finds no exchange and has it admitted afresh. The step takes no place of the box (record 0078)."
     },
     {
       "id": "inbound_qos2.admission_pending.unknown.arm",
@@ -4007,7 +4007,7 @@
         "MU-05",
         "MU-01"
       ],
-      "justification": "ADM-005 and ACK-001: a replayed PUBREL asks for no second release and gets no PUBCOMP before the release is known committed. PUBCOMP goes to the connection that is current when the release completes."
+      "justification": "ADM-005 and ACK-001: a replayed PUBREL asks for no second release and gets no PUBCOMP before the release is known committed. PUBCOMP goes to the connection of the last copy of the PUBREL."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.prepare_again",
@@ -4498,7 +4498,7 @@
       "mutations": [
         "MU-01"
       ],
-      "justification": "ADR 0001: PUBCOMP goes to the connection current when the release completes, and the commit is reconciled when there is none. The exchange ends with nothing emitted; a client that resumes and sends its PUBREL again is answered PUBCOMP with Packet Identifier not found (inbound_qos2.absent.pubrel.not_found). The step takes no place of the box (record 0078)."
+      "justification": "ADR 0001: PUBCOMP goes only to the connection that carried the last copy of the PUBREL, while it is the current one, and the commit is reconciled when it is not. The exchange ends with nothing emitted; a client that resumes and sends its PUBREL again is answered PUBCOMP with Packet Identifier not found (inbound_qos2.absent.pubrel.not_found). The step takes no place of the box (record 0078)."
     },
     {
       "id": "inbound_qos2.release_pending.unknown.arm",

@@ -33,8 +33,8 @@ use mqttiumd_store_api::{
     AdminCommand, Budget, DurableState, DurableStore, Limits, ReceiptLimit, Shares,
 };
 use mqttiumd_store_sqlite::{OpenError, SqliteStore, StoragePolicy};
-use mqttiumd_store_volatile::LogStore;
 use mqttiumd_store_volatile::log::{CAP_WORKER_WAIT, ImageGate, StoreHook, StorePoint};
+use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -595,6 +595,12 @@ fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, O
     }
 }
 
+/// What the broker does before it opens the store at `path` in another mode.
+fn take_in(path: &Path, limits: Limits) -> Result<bool, OpenError> {
+    settle();
+    LogStore::take_in(path, &limits.into(), None)
+}
+
 /// A directory a crash left, and the state it must recover.
 struct Crashed {
     dir: TempDir,
@@ -648,10 +654,42 @@ impl Crashed {
         assert_eq!(again.snapshot().unwrap(), after, "{what}, again");
     }
 
+    /// The broker started in another mode finds the state, once the log is
+    /// taken in, and goes on; then the `log` mode finds what it wrote.
+    fn opens_in_another_mode(&self, what: &str) {
+        for durable in [true, false] {
+            let copy = self.copy("another-mode");
+            take_in(&copy.path, limits()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let more = AdminCommand::CreateSession {
+                client_id: b"in-another-mode".to_vec(),
+            };
+            let after = if durable {
+                let (mut store, _) = SqliteStore::open_under(&copy.path, limits(), None).unwrap();
+                assert_eq!(store.snapshot().unwrap(), self.expected, "{what}, durable");
+                store.admin(more).unwrap();
+                store.snapshot().unwrap()
+            } else {
+                let incarnation = StoreIncarnation::new(9);
+                let mut store =
+                    VolatileHandle::open_or_create(&copy.path, incarnation, limits(), None, true)
+                        .unwrap();
+                assert_eq!(store.snapshot().unwrap(), self.expected, "{what}, volatile");
+                store.admin(more).unwrap();
+                store.save_snapshot().unwrap();
+                store.snapshot().unwrap()
+            };
+            let again = copy.open().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(again.snapshot().unwrap(), after, "{what}, {durable}");
+        }
+    }
+
     /// The open is refused as corrupt and changes no file.
     fn refused(&self, what: &str) {
         let before = self.files();
         let error = self.open().expect_err(what);
+        assert!(matches!(error, OpenError::Corrupt), "{what}: {error:?}");
+        assert_eq!(self.files(), before, "{what}: every file is kept");
+        let error = take_in(&self.path, limits()).expect_err(what);
         assert!(matches!(error, OpenError::Corrupt), "{what}: {error:?}");
         assert_eq!(self.files(), before, "{what}: every file is kept");
     }
@@ -773,6 +811,58 @@ fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_ack
     }
 }
 
+/// The other modes read the image alone: what a crash at any boundary left in
+/// the log is taken into it first. A crash at any step of that leaves a store
+/// that opens whole in the three modes.
+#[test]
+fn a_log_is_taken_into_the_image_whole_whatever_step_is_interrupted() {
+    for point in EARLY.into_iter().chain(LATE) {
+        let crashed = crash_at(point, |_| Vec::new());
+        // At each of the steps, then with none interrupted.
+        for step in 0.. {
+            let copy = crashed.copy("taken");
+            let script = Arc::new(Mutex::new(Script::default()));
+            let mut note = hook(&script);
+            let mut left = step;
+            let taken = catch_unwind(AssertUnwindSafe(|| {
+                settle();
+                let crash = move |at| {
+                    note(at)?;
+                    if left == 0 {
+                        std::panic::panic_any(CRASH);
+                    }
+                    left -= 1;
+                    Ok(())
+                };
+                LogStore::take_in_with_store_hook(
+                    &copy.path,
+                    &limits().into(),
+                    None,
+                    Box::new(crash),
+                )
+            }));
+            let at = script.lock().unwrap().seen.last().copied();
+            let what = format!("{point:?}, taken in up to {at:?} ({step})");
+            let done = match taken {
+                Ok(taken) => {
+                    assert!(taken.unwrap_or_else(|e| panic!("{what}: {e:?}")), "{what}");
+                    assert!(!LogStore::holds_more(&copy.path).unwrap(), "{what}");
+                    true
+                }
+                Err(payload) => {
+                    assert!(is_crash(payload.as_ref()), "{what}");
+                    false
+                }
+            };
+            copy.opens_in_another_mode(&what);
+            copy.recovers(&what);
+            if done {
+                break;
+            }
+        }
+    }
+}
+
 /// A power loss can undo a rename whose directory sync had not returned.
 /// Each such state recovers the same: `.mlog.next` lost before any frame
 /// was acknowledged in it; the checkpoint at `R1` lost (the one at `R0`
@@ -805,6 +895,113 @@ fn a_rename_undone_by_a_power_loss_recovers_the_acknowledged_state() {
     std::fs::rename(suffixed(&crashed.path, ".sealed"), crashed.wal()).unwrap();
     assert_eq!(header_of(&crashed.wal()).0, FLAGS_SEALED);
     crashed.recovers("the promotion lost");
+}
+
+/// A rotation stopped at its end leaves a log whose name may not be durable. A
+/// start in another mode makes it so before it writes an image: a power loss
+/// that undid the name and kept that image would leave files that no start
+/// accepts.
+#[test]
+fn another_mode_makes_the_name_of_the_log_durable_before_it_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let crashed = crash_at(StorePoint::NextRenamed, |_| Vec::new());
+    let sealed = suffixed(&crashed.path, ".sealed");
+    let script = Arc::new(Mutex::new(Script {
+        crash_at: Some((StorePoint::RecoveryPromoted, 0)),
+        copy_at: vec![(StorePoint::RecoveryPromoting, crashed.wal(), sealed.clone())],
+        ..Script::default()
+    }));
+    assert!(matches!(open_scripted(&crashed.path, &script), Err(None)));
+    assert!(!crashed.next().exists());
+    assert!(
+        !take_in(&crashed.path, limits()).unwrap(),
+        "nothing to take in"
+    );
+    let open = |path: &Path| {
+        settle();
+        VolatileHandle::open_or_create(path, StoreIncarnation::new(9), limits(), None, true)
+    };
+
+    // The directory cannot be synchronised: it cannot be read.
+    let mode = |mode| std::fs::set_permissions(&*crashed.dir, PermissionsExt::from_mode(mode));
+    mode(0o300).unwrap();
+    let readable = std::fs::read_dir(&*crashed.dir).is_ok();
+    let refused = open(&crashed.path).map(drop);
+    mode(0o700).unwrap();
+    if readable {
+        eprintln!("SKIPPED: this user reads a directory without the permission to");
+    } else {
+        assert!(
+            matches!(refused, Err(OpenError::WriterLock(_))),
+            "{refused:?}"
+        );
+    }
+
+    // What a power loss could leave without it.
+    let mut store = open(&crashed.path).unwrap();
+    assert_eq!(store.snapshot().unwrap(), crashed.expected);
+    let client_id = b"in-another-mode".to_vec();
+    store
+        .admin(AdminCommand::CreateSession { client_id })
+        .unwrap();
+    store.save_snapshot().unwrap();
+    drop(store);
+    std::fs::rename(crashed.wal(), crashed.next()).unwrap();
+    std::fs::rename(sealed, crashed.wal()).unwrap();
+    crashed.refused("the name of the log undone, and the later image kept");
+}
+
+/// A change of the access policy writes the image in place, and leaves its
+/// revision. A power loss that then gives the log and the one before it their
+/// names back leaves a rotation to complete, like one that nothing followed.
+#[test]
+fn a_policy_changed_before_the_names_of_the_log_are_undone_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("policy-names");
+    let path = dir.join("store.sqlite");
+    let (wal, sealed) = (suffixed(&path, ".mlog"), suffixed(&path, ".sealed"));
+    let mut old = StoragePolicy {
+        fingerprint: [0x5a; 32],
+        owners: std::collections::BTreeMap::new(),
+    };
+    for (client, owner) in [("p1-producer", "alice"), ("p1-b", "bob"), ("p1-c", "carol")] {
+        old.owners.insert(client.into(), owner.to_owned());
+    }
+    let mut new = old.clone();
+    new.fingerprint = [0x5b; 32];
+    new.owners.insert(b"p1-d".to_vec(), "dave".to_owned());
+
+    let script = Arc::new(Mutex::new(Script {
+        copy_at: vec![(StorePoint::Promoting, wal.clone(), sealed.clone())],
+        ..Script::default()
+    }));
+    let mut world = World::with_limits(
+        &|incarnation, limits| {
+            let policy = Some(old.clone());
+            open_log_hooked(&path, incarnation, limits, policy, false, hook(&script)).expect("log")
+        },
+        limits(),
+    );
+    let admission = world.admission(1, 7, b"payload", &[world.b]);
+    assert!(world.store.apply(&admission).committed_now());
+    world.store.compact().expect("a whole rotation");
+    let expected = world.store.snapshot().unwrap();
+    drop(world);
+    assert!(!LogStore::holds_more(&path).unwrap());
+
+    settle();
+    let backup = dir.join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::set_permissions(&backup, PermissionsExt::from_mode(0o700)).unwrap();
+    let state = SqliteStore::inspect_policy(&path, &old).unwrap();
+    let copy = backup.join("before.sqlite");
+    SqliteStore::apply_policy(&path, &old, &new, &state, &copy, |_| {}).unwrap();
+
+    std::fs::rename(&wal, suffixed(&path, ".mlog.next")).unwrap();
+    std::fs::rename(&sealed, &wal).unwrap();
+    assert_eq!(header_of(&wal).0, FLAGS_SEALED);
+    let store = open_log(&path, StoreIncarnation::new(9), limits(), Some(new), true).unwrap();
+    assert_eq!(store.snapshot().unwrap(), expected);
 }
 
 /// Damage in each segment. With the checkpoint at `R0`: a torn tail of
@@ -3961,6 +4158,9 @@ fn a_store_over_the_limits_of_the_run_is_refused_and_untouched() {
                 if over.limit == "max_sessions" && over.held == sessions as u64),
             "{point:?}: {error:?}"
         );
+        assert_eq!(every_file(&crashed.dir), before, "{point:?}");
+        let error = take_in(&crashed.path, low).expect_err("the store holds more");
+        assert!(matches!(error, OpenError::OverLimit(_)), "{error:?}");
         assert_eq!(every_file(&crashed.dir), before, "{point:?}");
         crashed.recovers(&format!("{point:?}"));
     }

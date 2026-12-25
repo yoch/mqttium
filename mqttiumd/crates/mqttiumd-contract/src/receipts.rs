@@ -42,7 +42,11 @@ pub const RECEIPT_WINDOW_MOST: usize = RECEIPT_OPEN_MOST
     + RECEIPT_WINDOW * Recipe::FIXED;
 pub const MAX_RECEIPT_ORIGINS: usize = 64;
 pub const MAX_COLLECTION_ROWS: u16 = 512;
-pub const RECEIPT_COLLECTION_TRIGGER: usize = 64;
+/// The receipts that nobody waits for any more, before they are collected
+/// without pressure. A collection has a commit of its own, which delays the
+/// commands behind it: it takes as many as one collection may.
+pub const RECEIPT_COLLECTION_TRIGGER: usize = 512;
+const _: () = assert!(RECEIPT_COLLECTION_TRIGGER <= MAX_COLLECTION_ROWS as usize);
 
 /// One producer's never-reused sequence spaces.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -203,6 +207,10 @@ impl ReceiptClass {
     pub const fn of(recipe: &Recipe) -> Self {
         match recipe {
             Recipe::SessionLifecycle(change) => Self::of_lifecycle(change.action.opens()),
+            Recipe::WithClaims(value) => match *value.inner {
+                Recipe::WillPublication(_) => Self::Control,
+                _ => Self::Business,
+            },
             Recipe::AnnotatedPublication(_)
             | Recipe::ExpiringPublication(_)
             | Recipe::TimedReplaySubscriptions(_)

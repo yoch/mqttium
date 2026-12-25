@@ -335,6 +335,7 @@ fn a_barrier_answered_while_its_incumbent_is_open_defers_its_open() {
             PendingWillConnect {
                 connect,
                 awaiting: true,
+                answered: false,
                 reported_pending: false,
                 retry_at: None,
             },

@@ -261,6 +261,8 @@ def _scope_unmet(contracts, scenario_path, trace_path):
                 if isinstance(inner, recipes.AnnotatedPublication):
                     publish_properties = True
                     inner = inner.inner
+                if isinstance(inner, recipes.WithClaims):
+                    inner = inner.inner
                 if isinstance(inner, recipes.ExpiringPublication):
                     message_expiry = True
                     inner = inner.admission
@@ -282,7 +284,7 @@ def _scope_unmet(contracts, scenario_path, trace_path):
         payload = record.payload
         unsupported |= payload.get("command_kind") in {
             "ChangeSubscriptions", "UpdateSubscriptions", "ClaimDelivery", "FinishDelivery", "PreparePubrel",
-            "ClaimedPublication", "MultiClaimedPublication",
+            "ClaimedPublication", "MultiClaimedPublication", "WithClaims",
         }
         qos0_delivery |= payload.get("command_kind") == "ConsumeDelivery"
         session_lifecycle |= payload.get("command_kind") == "SessionLifecycle"

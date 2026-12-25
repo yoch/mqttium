@@ -185,7 +185,7 @@ while another failed.
 | `OwnerFrameResult` | `plan_frame_result` (`owner.rs`) | `a_failed_frame_leaves_the_end_of_its_connection_to_the_close`: a Failed of another generation or session, or of the bound one, is absorbed; `qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does` |
 | `OwnerClosed` | `Input::ConnectionClosed`; `pop_closing_input` | `copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_id` (`runtime_tests.rs`, feature `test-hooks`) |
 | `OwnerOpen` | `Input::OpenSessionWillAt` applied | `takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will` |
-| `TaskTake`, `TaskReport` | `ConnCore::pop_outgoing_batch`; `Task::push_completion` in `output_turn` | `output_is_confirmed_only_after_all_bytes_are_written` (`net.rs`) |
+| `TaskTake`, `TaskReport` | `ConnCore::pop_outgoing_batch`; `Kept::written` in `output_turn` | `output_is_confirmed_only_after_all_bytes_are_written` (`net.rs`) |
 | `TaskCheck`, `TaskWrite` | `is_cancelled()` then `stream.write` in `output_turn` and `write_attempt` of the plain task; the TLS task writes without that check | No deterministic replay of the window of `mut-record-before-shutdown` |
 | `TaskCancelled` | `is_cancelled()` at the start of `turn` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more`, `cancellation_reports_every_accepted_output_frame` (`net.rs`) |
 | `TaskError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |

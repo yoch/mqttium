@@ -327,6 +327,10 @@ fn a_fenced_retained_message_that_is_dropped_gives_its_room_to_the_next_one() {
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(served_frame(runtime, &mut leaving).0, 0x20);
         assert_eq!(served_frame(runtime, &mut sender).0, 0x20);
+        // Nothing else waits: the read of the Wills made at the start is over.
+        until(runtime, |r| {
+            !r.owner.will_discovery_owed() && !r.owner.will_status().reading
+        });
         step_retained(runtime, gone, b"r", b"12345678");
         fence_pending_retained(runtime);
         runtime

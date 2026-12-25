@@ -1,7 +1,7 @@
-//! A Will among clients that connect without pause, on the real writer. Its
-//! read starts beside their opens; once read, it waits for those with the
-//! store and holds the others: it leaves whatever the flow. A subscription
-//! that waits for one Will is not passed by the next.
+//! A Will among clients that come and go without pause, on the real writer.
+//! Its read starts beside their session commands; once read, it waits for
+//! those with the store that may move the routes, and holds the others: it
+//! leaves whatever the flow. A subscription goes behind it at once.
 use super::*;
 
 const TOPIC: &[u8] = b"atelier/sensor/status";
@@ -116,53 +116,85 @@ fn a_will_goes_while_session_ends_overlap_without_pause() {
     });
 }
 
-/// The opens in flight hold every permit of the store, their answers not
-/// taken yet: a Will that was read waits for one, and gets the first,
-/// before the opens that wait.
+/// A session that ends takes its subscriptions with it: a Will that was read
+/// waits for the answer, and the sessions that come meanwhile go after it.
 #[test]
-fn a_will_without_a_permit_goes_before_the_opens_that_wait() {
-    const PLACES: usize = mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
+fn a_page_is_not_passed_by_new_sessions() {
     gated(|runtime, gate| {
+        let ends = SessionExpiry::OnDisconnect;
+        let (leaving, _left) = external_release::connected(runtime, b"leaving", ends);
+        let (next, _next) = external_release::connected(runtime, b"next", ends);
         let (dying, _client) = sensor(runtime);
         runtime.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| {
             !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
         });
-        leave_answers(runtime);
-        let mut clients: Vec<_> = (0..2 * PLACES).map(|n| newcomer(runtime, n)).collect();
+        gate.close();
+        runtime.close(leaving, "test_close").unwrap();
+        until(runtime, |r| in_flight(r) == 1);
+        let ahead = *runtime.lifecycle_inflight.values().next().expect("its end");
+        let page = runtime.held_results.pop().expect("a page held");
+        runtime.inputs.push_back(page);
+        until(runtime, |r| r.will_page_waits());
+        runtime.close(next, "test_close").unwrap();
+        // The store has to say first that it has no Will of this one.
+        let mut client = newcomer(runtime, 0);
+        until(runtime, |r| r.lifecycle.len() == 1);
+        for _ in 0..3 {
+            pump(runtime);
+        }
+        assert_eq!(in_flight(runtime), 1, "a session command joined it");
+        gate.grant();
+        let passed = |r: &Runtime<'_>| {
+            r.lifecycle_inflight
+                .values()
+                .any(|command| *command != ahead)
+        };
+        until(runtime, |r| publishing(r) || passed(r));
+        assert!(!passed(runtime), "a session command passed the Will");
+        gate.free();
+        assert_eq!(served_frame(runtime, &mut client).0, 0x20);
+    });
+}
+
+/// A Will is with the store: the end of a session that would take a receiver
+/// of it away goes after its answer.
+#[test]
+fn a_session_command_waits_for_the_wills_before_it() {
+    gated(|runtime, gate| {
+        let ends = SessionExpiry::OnDisconnect;
+        let (leaving, _left) = external_release::connected(runtime, b"leaving", ends);
+        let (dying, _client) = sensor(runtime);
+        runtime.hold_will_page = true;
+        runtime.close(dying, "test_close").unwrap();
         until(runtime, |r| {
-            r.control_answers() == PLACES && r.lifecycle.len() == PLACES
+            !r.held_results.is_empty() && r.lifecycle_inflight.is_empty()
         });
         gate.close();
         let page = runtime.held_results.pop().expect("a page held");
         runtime.inputs.push_back(page);
-        pump(runtime);
-        assert!(!publishing(runtime), "there was a permit for the Will");
-        take_answers(runtime);
-        until(runtime, |r| publishing(r) || r.lifecycle.len() < PLACES);
-        assert!(publishing(runtime), "the Will still waits");
-        let first = runtime.lifecycle_inflight.values().next().unwrap();
-        assert!(
-            !runtime.owner.lifecycle_operation_is_live(*first),
-            "opens went before it"
-        );
-        gate.free();
-        for client in &mut clients {
-            assert_eq!(served_frame(runtime, client).0, 0x20);
+        until(runtime, publishing);
+        runtime.close(leaving, "test_close").unwrap();
+        // Its command is planned, and stays in the box.
+        until(runtime, |r| r.owner.lifecycle_count() == 1);
+        for _ in 0..3 {
+            pump(runtime);
         }
+        assert_eq!(in_flight(runtime), 0, "the end passed the Will");
+        gate.free();
+        until(runtime, |r| {
+            !publishing(r) && r.owner.lifecycle_count() == 0
+        });
     });
 }
 
-/// A Will is being published and a subscription waits for it. A session that
-/// ends then goes after the subscription: with the store when the Will is
-/// published, it would hold the subscription until the next Will is read and
-/// goes first, and so on without end.
+/// A subscription goes behind the Will that is with the store, by the same
+/// lane: it does not wait for the answer.
 #[test]
-fn a_session_end_does_not_pass_a_subscription_that_waits_for_a_will() {
+fn a_subscription_goes_behind_a_will_at_once() {
     gated(|runtime, gate| {
         let (subscriber, mut receiving) = qos0_order::client(runtime, b"dashboard", 8);
-        let (leaving, _left) = leaver(runtime, "leaving");
         let (dying, _client) = sensor(runtime);
         runtime.hold_will_page = true;
         runtime.close(dying, "test_close").unwrap();
@@ -174,19 +206,85 @@ fn a_session_end_does_not_pass_a_subscription_that_waits_for_a_will() {
         runtime.inputs.push_back(page);
         until(runtime, publishing);
         subscribe(runtime, subscriber);
-        until(runtime, |r| r.deferred_inputs.len() == 1);
-        runtime.close(leaving, "test_close").unwrap();
-        until(runtime, |r| !r.lifecycle.is_empty() || in_flight(r) != 0);
-        for _ in 0..3 {
-            pump(runtime);
-        }
-        assert_eq!(in_flight(runtime), 0, "the end passed the subscription");
-        gate.grant();
-        until(runtime, |r| !publishing(r) && !r.inflight.is_empty());
-        assert_eq!(in_flight(runtime), 0, "the end passed the subscription");
+        until(runtime, |r| r.inflight.len() == 2);
+        assert!(publishing(runtime));
         gate.free();
         assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
-        until(runtime, |r| r.lifecycle.is_empty() && in_flight(r) == 0);
+        assert!(runtime.owner.will_retry().is_none(), "the Will was refused");
+    });
+}
+
+/// Clients end without pause, each before the answer to the one ahead. The
+/// subscription that waits for the first one goes before the next: they do not
+/// pass it one after the other.
+#[test]
+fn a_subscription_is_not_passed_by_session_commands_without_end() {
+    gated(|runtime, gate| {
+        let (subscriber, mut receiving) = qos0_order::client(runtime, b"dashboard", 8);
+        let (first, _first) = leaver(runtime, "first");
+        let (next, _next) = leaver(runtime, "next");
+        gate.close();
+        runtime.close(first, "test_close").unwrap();
+        until(runtime, |r| in_flight(r) == 1);
+        let ahead = *runtime.lifecycle_inflight.values().next().expect("its end");
+        subscribe(runtime, subscriber);
+        until(runtime, |r| r.deferred_inputs.len() == 1);
+        runtime.close(next, "test_close").unwrap();
+        until(runtime, |r| r.lifecycle.len() == 1);
+        gate.grant();
+        let passed = |r: &Runtime<'_>| r.lifecycle_inflight.values().any(|id| *id != ahead);
+        until(runtime, |r| !r.inflight.is_empty() || passed(r));
+        assert!(!passed(runtime), "the next end passed the subscription");
+        gate.free();
+        assert_eq!(served_frame(runtime, &mut receiving).0, 0x90);
+        until(runtime, |r| in_flight(r) == 0 && r.lifecycle.is_empty());
+    });
+}
+
+/// The end of a client waits in the queue of the session commands when the
+/// read of a Will has its turn: it is handed over first, since the page that
+/// the read brings holds those that are not.
+#[test]
+fn a_session_command_is_handed_over_before_the_read_of_a_will() {
+    gated(|runtime, gate| {
+        let (dashboard, _receiving) =
+            connected_version(runtime, b"dashboard", codec::Version::V311);
+        let (first, _first) = leaver(runtime, "first");
+        let (next, _next) = leaver(runtime, "next");
+        let (dying, _client) = sensor(runtime);
+        runtime.owner.set_will_gated(true);
+        runtime.close(dying, "test_close").unwrap();
+        until(runtime, |r| {
+            r.closing_facts() == 0
+                && r.lifecycle_inflight.is_empty()
+                && r.owner.will_discovery_owed()
+        });
+        gate.close();
+        runtime.close(first, "test_close").unwrap();
+        until(runtime, |r| in_flight(r) == 1);
+        // It waits, and will be refused: it needs no command.
+        let refused = will_behind_subscription::refused_subscribe();
+        runtime.packet(dashboard, 0x82, refused).unwrap();
+        until(runtime, |r| r.deferred_inputs.len() == 1);
+        // The last pass over the Wills is long over.
+        runtime.last_will_scan -= Duration::from_secs(1);
+        runtime.owner.set_will_gated(false);
+        until(runtime, |r| r.deferred_inputs.len() == 2);
+        runtime.close(next, "test_close").unwrap();
+        until(runtime, |r| r.lifecycle.len() == 1);
+        runtime.selection_trace = Some(Vec::new());
+        gate.free();
+        until(runtime, |r| r.owner.will_status().reading);
+        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let applied = |what: &str| {
+            (trace.iter()).position(|line| line.contains(what) && line.contains("Applied"))
+        };
+        let read = applied("DiscoverWills").expect("the read");
+        let end = applied("DetachSession");
+        assert!(end.is_some_and(|end| end < read), "{trace:#?}");
+        until(runtime, |r| {
+            in_flight(r) == 0 && !r.owner.will_discovery_owed() && !publishing(r)
+        });
     });
 }
 
@@ -215,10 +313,10 @@ fn an_end_that_keeps_its_session_holds_no_will() {
 }
 
 /// A client that ended waits for its subscription, which waits in the line
-/// behind a Will. The Will that leaves the line is progress: the limit of that
-/// wait counts from then.
+/// behind a Will. The Will leaves the line, and that is progress: the limit of
+/// that wait would count from then. The subscription leaves it with the Will.
 #[test]
-fn an_end_behind_a_will_waits_on_when_the_will_leaves() {
+fn an_end_behind_a_will_goes_on_when_the_will_leaves() {
     gated(|runtime, gate| {
         let (ending, mut sending) = qos0_order::client(runtime, b"ending", 8);
         let ends = SessionExpiry::OnDisconnect;
@@ -246,7 +344,7 @@ fn an_end_behind_a_will_waits_on_when_the_will_leaves() {
         gate.grant();
         until(runtime, publishing);
         assert!(runtime.progress_at.line > before, "no progress was noted");
-        assert!(ends_take_their_turn::end_wait(runtime, ending).is_some());
+        until(runtime, |r| r.inflight.len() == 2);
         gate.free();
         until(runtime, |r| !r.peers.contains_key(&ending));
     });

@@ -128,8 +128,8 @@ fn purge_claims_nothing_new_while_its_first_page_is_deferred_in_log_storage() {
     claims_nothing_new(TestWriter::Log, AckDuring::DeferredFirstPage);
 }
 
-/// A live subscriber with QoS 0 copies stored behind a full window of
-/// consumed ones, its output held: most on a topic the event takes from
+/// A subscriber that came back to QoS 0 copies, stored behind a full window
+/// of consumed ones, its output held: most on a topic the event takes from
 /// it, the last on one it keeps. Its output goes on while the purge is
 /// deferred: only the window consumed before the event reaches it. Once
 /// the purge has ended, the copy it may still read does.
@@ -139,16 +139,12 @@ fn sends_no_revoked_qos0(writer: TestWriter) {
         // Moved by the passes below alone, faster than the time they take:
         // a fenced consumption waits ten seconds.
         let clock = crate::mono::Frozen::at(crate::mono::now());
+        let connect = || codec::Connect {
+            keep_alive: 0,
+            ..connect_packet(b"narrowed")
+        };
         let (subscriber, mut sub) = peer(runtime);
-        runtime
-            .connect(
-                subscriber,
-                codec::Connect {
-                    keep_alive: 0,
-                    ..connect_packet(b"narrowed")
-                },
-            )
-            .unwrap();
+        runtime.connect(subscriber, connect()).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut sub).0, 0x20);
         runtime
@@ -159,8 +155,8 @@ fn sends_no_revoked_qos0(writer: TestWriter) {
             )
             .unwrap();
         assert_eq!(served_frame(runtime, &mut sub).0, 0x90);
+        qos0_order::leave(runtime, subscriber);
         let (source, mut publisher) = connected(runtime, b"publisher");
-        runtime.peers[&subscriber].io.hold_output(true);
         let revoked = 2 * QOS0_CONSUMED_WINDOW as u16 + 4;
         for id in 1..=revoked + 1 {
             let mut body = publish_body(id);
@@ -171,9 +167,13 @@ fn sends_no_revoked_qos0(writer: TestWriter) {
             until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
             assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
         }
+        let (subscriber, mut sub) = peer(runtime);
+        runtime.connect(subscriber, connect()).unwrap();
+        runtime.peers[&subscriber].io.hold_output(true);
+        until(runtime, |r| r.session_requests.is_empty());
         sub.set_read_timeout(Some(Duration::from_millis(1)))
             .unwrap();
-        // The topics of the frames received until `done` or for `window`.
+        // The topics of the messages received until `done` or for `window`.
         let mut topics = |runtime: &mut Runtime<'_>,
                           window: Duration,
                           done: &dyn Fn(&Runtime<'_>, &[u8]) -> bool| {
@@ -183,12 +183,19 @@ fn sends_no_revoked_qos0(writer: TestWriter) {
                 clock.advance(Duration::from_millis(10));
                 runtime.turn_at(clock.now()).unwrap();
                 while let Ok((first, body)) = try_read_frame(&mut sub) {
-                    assert_eq!(first, 0x30);
-                    seen.push(body[2]);
+                    // The CONNACK was held with them.
+                    if first != 0x20 {
+                        assert_eq!(first, 0x30);
+                        seen.push(body[2]);
+                    }
                 }
             }
             seen
         };
+        topics(runtime, PATIENCE, &|r, _| {
+            let held = r.peers[&subscriber].io.queued_first_bytes();
+            held.iter().filter(|first| **first == 0x30).count() >= QOS0_CONSUMED_WINDOW
+        });
         topics(runtime, Duration::from_millis(100), &|_, _| false);
         runtime.reload.test_deferrals = u32::MAX;
         runtime.reload_begin_rules(Arc::new(crate::auth::acl::AclPolicy::new(

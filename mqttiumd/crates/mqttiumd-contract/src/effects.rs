@@ -22,12 +22,13 @@ use crate::ids::{
     ExchangeId, InboundPacketId, LogicalDuration, LogicalOwnerId, LogicalTime, OperationId,
     OutboundPacketId, OutboxSerial, PublicationId, Revision, RunEpoch, SessionId, StoreIncarnation,
 };
+use crate::live::{OutputMark, Qos0Frame};
 use crate::message_expiry::{ExpiredDelivery, MessageExpiry, MessageTime};
 use crate::outcome::{EpochGrant, Knowledge, StoreReply};
 use crate::packet::{InboundPacket, OutboundFrame, Qos, Qos2Ack, SharedBytes};
 use crate::pubsub::{
-    DeliveryClaim, DeliveryDiscardReason, PubackTarget, Qos0DropReason, Qos0Origin, WorkCursor,
-    WorkItem,
+    DeliveryClaim, DeliveryDiscardReason, LiveOrigin, PubackTarget, Qos0DropReason, Qos0Origin,
+    WorkCursor, WorkItem,
 };
 
 /// Durable phase of an inbound QoS 2 exchange.
@@ -316,11 +317,28 @@ pub enum Input {
         collection: crate::receipts::ReceiptCollection,
         reply: crate::receipts::ReceiptCollectionReply,
     },
-    /// Adapter refused or failed this exact volatile attempt. The owner decides its loss.
+    /// The adapter refused or failed this frame of a stored message at QoS 0.
+    /// The owner decides its loss.
     Qos0EmitRefused {
         effect: EffectId,
         connection: ConnectionKey,
         reason: Qos0DropReason,
+    },
+    /// The output of `connection` did not take a live message, which carries
+    /// `bytes` (`LiveFrame::carried`). The owner decides its loss.
+    LiveRefused {
+        connection: ConnectionKey,
+        origin: LiveOrigin,
+        bytes: u64,
+        reason: Qos0DropReason,
+    },
+    /// The live messages of `connection` have got as far as `gone`, the point
+    /// that the owner asked for or further (`Effect::AwaitOutput`). `waited`:
+    /// it was not there yet when the owner asked.
+    OutputGone {
+        connection: ConnectionKey,
+        gone: OutputMark,
+        waited: bool,
     },
     ConnectionSettings {
         connection: ConnectionGeneration,
@@ -450,13 +468,24 @@ pub enum Effect {
     /// One volatile attempt. No Packet Identifier, durable claim, or retry permission.
     EmitQos0 {
         connection: ConnectionKey,
-        origin: Qos0Origin,
+        frame: Qos0Frame,
         cause: crate::command::DeliveryCause,
         retain: bool,
         expiry: Option<alloc::boxed::Box<MessageExpiry>>,
         properties: Option<alloc::sync::Arc<crate::properties::PublishProperties>>,
         topic: SharedBytes,
         payload: SharedBytes,
+    },
+    /// A live message waits for the output of `connection`: `OutputGone` once
+    /// the messages that it was given have got to `point`, at once if they have
+    /// already. A newer point takes the place of the one before.
+    ///
+    /// It passes the frames of its connection that wait in the box. The answer
+    /// is what the output has written, so these frames and those that the
+    /// output has never make more than one window.
+    AwaitOutput {
+        connection: ConnectionKey,
+        point: OutputMark,
     },
     /// An explicit bounded owner decision, including drops before any adapter transfer.
     Qos0Dropped {
@@ -521,7 +550,10 @@ pub enum Effect {
         /// Identity to bind when the first PUBREL of a generation is queued.
         pubrel: Option<(DeliveryId, OperationId)>,
     },
-    /// Close the designated connection.
+    /// Close the designated connection. It passes the frames of this connection
+    /// that wait in the box, an acknowledgement among them: the close must not
+    /// wait for a client that reads nothing. The client that gets no
+    /// acknowledgement sends its message again.
     CloseConnection {
         connection: ConnectionGeneration,
         reason: CloseReason,
@@ -554,6 +586,34 @@ impl Effect {
             | Self::EmitPublish { connection, .. }
             | Self::EmitFrame { connection, .. } => Some(connection.generation),
             _ => None,
+        }
+    }
+
+    /// Whether the effect may leave while an older one waits for the store. It
+    /// was decided by answers that the broker has, so it waits for nothing
+    /// that the older one will bring. A command, a read or a question to the
+    /// store keeps its place, and so does a deadline, which may watch the
+    /// command that waits.
+    #[must_use]
+    pub fn passes_the_store(&self) -> bool {
+        match self {
+            Self::SessionRefused { .. }
+            | Self::SessionChanged { .. }
+            | Self::EmitQos0 { .. }
+            | Self::AwaitOutput { .. }
+            | Self::Qos0Dropped { .. }
+            | Self::DeliveryDiscarded { .. }
+            | Self::EmitPublish { .. }
+            | Self::EmitFrame { .. }
+            | Self::CloseConnection { .. }
+            | Self::SessionQueueDropped { .. } => true,
+            Self::LoadWills { .. }
+            | Self::CollectReceipts { .. }
+            | Self::Persist { .. }
+            | Self::ResolveAndFence { .. }
+            | Self::LoadWork { .. }
+            | Self::ArmDeadline { .. }
+            | Self::Continue { .. } => false,
         }
     }
 }
@@ -980,59 +1040,60 @@ pub struct DispatchReport {
 struct ControlCounts {
     receipt: u32,
     session: u32,
-    will: u32,
-    /// The lifecycle and Will `Persist`s, of either kind above.
+    /// The lifecycle `Persist`s, counted above too.
     persist: u32,
     /// The other `Persist`s: the store commands of the ordinary lane.
     business_persists: u32,
     /// The effects whose answer the business lane of the store adapter
     /// keeps: the other `Persist`s, the Will reads, and the resolutions
-    /// (a lifecycle or Will resolution counted with them).
+    /// (a lifecycle resolution counted with them).
     replies: u32,
     /// The resolutions, of any operation.
     resolutions: u32,
+    /// What may leave while the store has no place ([`Effect::passes_the_store`]).
+    passing: u32,
 }
 
 impl ControlCounts {
-    /// Receipt, session and Will control, whether it is a lifecycle or
-    /// Will `Persist`, and whether its answer is a business reply.
-    fn classify(effect: &Effect) -> (bool, bool, bool, bool, bool) {
+    /// Receipt and session control, whether it is a lifecycle `Persist`,
+    /// and whether its answer is a business reply.
+    fn classify(effect: &Effect) -> (bool, bool, bool, bool) {
         match effect {
-            Effect::CollectReceipts { .. } => (true, false, false, false, false),
+            Effect::CollectReceipts { .. } => (true, false, false, false),
             Effect::CloseConnection { .. }
             | Effect::SessionChanged { .. }
-            | Effect::SessionRefused { .. } => (false, true, false, false, false),
-            Effect::LoadWills { .. } => (false, false, true, false, true),
+            | Effect::SessionRefused { .. } => (false, true, false, false),
             Effect::Persist { command } => match command.recipe.get() {
-                crate::command::Recipe::SessionLifecycle(_) => (false, true, false, true, false),
-                crate::command::Recipe::WillPublication(_) => (false, false, true, true, false),
-                _ => (false, false, false, false, true),
+                crate::command::Recipe::SessionLifecycle(_) => (false, true, true, false),
+                _ => (false, false, false, true),
             },
-            Effect::ResolveAndFence { .. } => (false, false, false, false, true),
-            _ => (false, false, false, false, false),
+            Effect::LoadWills { .. } | Effect::ResolveAndFence { .. } => {
+                (false, false, false, true)
+            }
+            _ => (false, false, false, false),
         }
     }
 
     fn add(&mut self, effect: &Effect) {
-        let (r, s, w, p, b) = Self::classify(effect);
+        let (r, s, p, b) = Self::classify(effect);
         self.receipt += u32::from(r);
         self.session += u32::from(s);
-        self.will += u32::from(w);
         self.persist += u32::from(p);
         self.business_persists += u32::from(!p && matches!(effect, Effect::Persist { .. }));
         self.replies += u32::from(b);
         self.resolutions += u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
+        self.passing += u32::from(effect.passes_the_store());
     }
 
     fn sub(&mut self, effect: &Effect) {
-        let (r, s, w, p, b) = Self::classify(effect);
+        let (r, s, p, b) = Self::classify(effect);
         self.receipt -= u32::from(r);
         self.session -= u32::from(s);
-        self.will -= u32::from(w);
         self.persist -= u32::from(p);
         self.business_persists -= u32::from(!p && matches!(effect, Effect::Persist { .. }));
         self.replies -= u32::from(b);
         self.resolutions -= u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
+        self.passing -= u32::from(effect.passes_the_store());
     }
 }
 
@@ -1040,8 +1101,9 @@ impl ControlCounts {
 ///
 /// A transition reserves its slots, mutates, then publishes into the
 /// reserved slots; publication cannot fail for lack of room. The dispatcher
-/// moves effects to an adapter in order and puts a refused effect back in
-/// its place without recreating it.
+/// offers the effects to an adapter in order and keeps a refused effect in
+/// its place without recreating it. What may pass it is stated at
+/// [`Outbox::dispatch`].
 ///
 /// Invariant: effects held plus slots reserved never exceed the capacity,
 /// and the slots reserved equal the sum over the live reservations.
@@ -1096,14 +1158,8 @@ impl Outbox {
         self.controls.session != 0
     }
 
-    /// Whether the box currently holds any Will publication/load control effect.
-    #[must_use]
-    pub fn has_will_control(&self) -> bool {
-        self.controls.will != 0
-    }
-
-    /// The lifecycle and Will `Persist`s the box holds, not yet accepted
-    /// by an adapter.
+    /// The lifecycle `Persist`s the box holds, not yet accepted by an
+    /// adapter.
     #[must_use]
     pub fn control_persists(&self) -> usize {
         self.controls.persist as usize
@@ -1111,7 +1167,7 @@ impl Outbox {
 
     /// The `Persist`s the box holds, not yet accepted by an adapter, that
     /// travel on the store's ordinary lane: every one but the lifecycle
-    /// and Will `Persist`s. Frames are not counted.
+    /// `Persist`s. Frames are not counted.
     #[must_use]
     pub fn business_persists(&self) -> usize {
         self.controls.business_persists as usize
@@ -1119,8 +1175,8 @@ impl Outbox {
 
     /// The effects the box holds, not yet accepted by an adapter, whose
     /// answer the business lane of the store adapter keeps: business
-    /// `Persist`s, Will reads and resolutions, a lifecycle or Will
-    /// resolution included.
+    /// `Persist`s, Will reads and resolutions, a lifecycle resolution
+    /// included.
     #[must_use]
     pub fn business_replies(&self) -> usize {
         self.controls.replies as usize
@@ -1145,19 +1201,6 @@ impl Outbox {
     fn push_back_tracked(&mut self, effect: OwnedEffect) -> Result<(), OwnedEffect> {
         self.controls.add(effect.effect());
         if let Err(effect) = self.queue.try_push_back(effect) {
-            self.controls.sub(effect.effect());
-            return Err(effect);
-        }
-        Ok(())
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "returns the unpushed OwnedEffect by value without heap allocation"
-    )]
-    fn push_front_tracked(&mut self, effect: OwnedEffect) -> Result<(), OwnedEffect> {
-        self.controls.add(effect.effect());
-        if let Err(effect) = self.queue.try_push_front(effect) {
             self.controls.sub(effect.effect());
             return Err(effect);
         }
@@ -1587,110 +1630,74 @@ impl Outbox {
         DispatchReport { accepted, blocked }
     }
 
-    /// Bounded independent Will work also bypasses a blocked network effect.
-    pub fn dispatch_will_controls(
-        &mut self,
-        sink: &mut dyn EffectSink,
-        flight: Option<(OperationId, DeadlineToken)>,
-    ) -> DispatchReport {
-        if self.queue.is_empty() || (flight.is_none() && self.controls.will == 0) {
-            return DispatchReport::default();
-        }
-        let mut waiting = self.controls.will != 0
-            && flight.is_some_and(|(operation, _)| {
-                self.queue.iter().any(|e| {
-                    matches!(e.effect(), Effect::Persist {command} if command.recipe.operation() == operation)
-                })
-            });
+    /// Hands the effects to `sink` in order, in one bounded scan. Two refusals
+    /// do not end it:
+    ///
+    /// - a full wire queue holds the later writes of its generation;
+    /// - an effect that waits for the store holds the later ones that wait for
+    ///   it too ([`Effect::passes_the_store`]).
+    ///
+    /// What stays keeps its order.
+    pub fn dispatch(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
+        self.scan(sink, false)
+    }
+
+    /// [`Self::dispatch`] once the store has refused an effect: only what
+    /// passes the store is offered.
+    pub fn dispatch_past_the_store(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
+        self.scan(sink, true)
+    }
+
+    fn scan(&mut self, sink: &mut dyn EffectSink, mut store_waits: bool) -> DispatchReport {
         let mut accepted = 0;
         let mut blocked = None;
-        let count = self.queue.len();
-        for _ in 0..count {
-            let Some(effect) = self.pop_front_tracked() else {
+        // The visited effects that stay, which go behind the unvisited ones
+        // until the scan ends, and the writes among them.
+        let mut held = 0;
+        let mut held_writes = 0;
+        for unvisited in (0..self.queue.len()).rev() {
+            if store_waits && self.controls.passing as usize == held_writes {
                 break;
+            }
+            let effect = self.pop_front_tracked().expect("unvisited effect");
+            let wire = effect.effect().wire_generation();
+            let passes = effect.effect().passes_the_store();
+            let stays = if passes {
+                wire.is_some()
+                    && held_writes != 0
+                    && self
+                        .queue
+                        .iter()
+                        .skip(unvisited)
+                        .any(|older| older.effect().wire_generation() == wire)
+            } else {
+                store_waits
             };
-            let lifecycle_persist = matches!(effect.effect(), Effect::Persist {command} if matches!(command.recipe.get(), crate::command::Recipe::WillPublication(_)));
-            let lifecycle_resolve = !waiting
-                && matches!(effect.effect(), Effect::ResolveAndFence {operation} if flight.is_some_and(|(current,_)| *operation == current));
-            let lifecycle_deadline = !waiting
-                && matches!(effect.effect(), Effect::ArmDeadline {token,..} if flight.is_some_and(|(_,current)| *token == current));
-            let selected = lifecycle_persist
-                || lifecycle_resolve
-                || lifecycle_deadline
-                || matches!(effect.effect(), Effect::LoadWills { .. });
-            let restore = if selected && blocked.is_none() {
+            let (effect, goes_on) = if stays {
+                (effect, true)
+            } else {
                 match sink.try_submit(effect) {
                     SubmitResult::Accepted => {
                         accepted += 1;
-                        if lifecycle_persist {
-                            waiting = false;
-                        }
-                        None
+                        continue;
                     }
                     SubmitResult::NotSubmitted { effect, reason } => {
-                        blocked = Some(reason);
-                        Some(effect)
+                        blocked.get_or_insert(reason);
+                        store_waits |= !passes;
+                        let write = wire.is_some() && reason == SubmitBlock::TransportBackpressure;
+                        (effect, write || !passes)
                     }
                 }
-            } else {
-                Some(effect)
             };
-            if let Some(effect) = restore {
-                let restored = self.push_back_tracked(effect);
-                debug_assert!(restored.is_ok(), "the scanned slot was taken");
+            held += 1;
+            held_writes += usize::from(wire.is_some());
+            let restored = self.push_back_tracked(effect);
+            debug_assert!(restored.is_ok(), "the popped slot was taken");
+            if !goes_on {
+                break;
             }
         }
-        DispatchReport { accepted, blocked }
-    }
-
-    /// A full wire queue holds later writes on that generation. Other effects
-    /// can pass it in one bounded scan. Global refusals still stop the scan.
-    pub fn dispatch(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
-        let mut accepted = 0;
-        let mut held = 0;
-        let mut blocked = None;
-        for remaining in (0..self.queue.len()).rev() {
-            let effect = self.pop_front_tracked().expect("unvisited effect");
-            let wire = effect.effect().wire_generation();
-            if let Some(key) = wire
-                && held != 0
-                && self
-                    .queue
-                    .iter()
-                    .skip(remaining)
-                    .any(|older| older.effect().wire_generation() == Some(key))
-            {
-                let restored = self.push_back_tracked(effect);
-                debug_assert!(restored.is_ok(), "the popped slot was taken");
-                held += 1;
-                continue;
-            }
-            match sink.try_submit(effect) {
-                SubmitResult::Accepted => accepted += 1,
-                SubmitResult::NotSubmitted { effect, reason } => {
-                    blocked.get_or_insert(reason);
-                    let transport_only =
-                        reason == SubmitBlock::TransportBackpressure && wire.is_some();
-                    if !transport_only && held == 0 {
-                        let restored = self.push_front_tracked(effect);
-                        debug_assert!(restored.is_ok(), "the popped slot was taken");
-                        break;
-                    }
-                    let restored = self.push_back_tracked(effect);
-                    debug_assert!(restored.is_ok(), "the popped slot was taken");
-                    if !transport_only {
-                        // Put the already visited refusals before the unvisited tail.
-                        for _ in 0..remaining {
-                            let effect = self.pop_front_tracked().expect("unvisited effect");
-                            let restored = self.push_back_tracked(effect);
-                            debug_assert!(restored.is_ok(), "the popped slot was taken");
-                        }
-                        break;
-                    }
-                    held += 1;
-                }
-            }
-        }
+        self.queue.rotate_right(held);
         DispatchReport { accepted, blocked }
     }
 }
@@ -2767,6 +2774,184 @@ mod tests {
             "the deadline overtook the effect it watches"
         );
         assert_eq!(sequences(&outbox), vec![0, 1]);
+    }
+
+    /// What a box of [`Mixed`] holds.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Kind {
+        /// A question to the store.
+        Command,
+        Deadline,
+        /// A frame of one of two connections.
+        Frame(u64),
+        /// The end of another connection.
+        Close,
+    }
+
+    impl Kind {
+        const ALL: [Self; 5] = [
+            Self::Command,
+            Self::Deadline,
+            Self::Frame(1),
+            Self::Frame(2),
+            Self::Close,
+        ];
+
+        fn effect(self) -> Effect {
+            use crate::ids::OperationSeq;
+
+            match self {
+                Self::Command => Effect::ResolveAndFence {
+                    operation: OperationId::new(
+                        StoreIncarnation::new(1),
+                        RunEpoch::new(1),
+                        LogicalOwnerId::new(0),
+                        OperationSeq::new(1),
+                    ),
+                },
+                Self::Deadline => Effect::ArmDeadline {
+                    token: DeadlineToken::new(1),
+                    after: LogicalDuration::new(5),
+                },
+                Self::Frame(generation) => Effect::EmitFrame {
+                    connection: ConnectionKey {
+                        session: SessionId::new(generation),
+                        generation: ConnectionGeneration::new(generation),
+                    },
+                    frame: OutboundFrame::Pingresp,
+                    publish_order: None,
+                    pubrel: None,
+                },
+                Self::Close => Effect::CloseConnection {
+                    connection: ConnectionGeneration::new(3),
+                    reason: CloseReason::ProtocolError,
+                },
+            }
+        }
+
+        fn waits_for_the_store(self) -> bool {
+            matches!(self, Self::Command | Self::Deadline)
+        }
+    }
+
+    /// A sink with little room, and every offer made to it.
+    struct Mixed {
+        /// The commands that the store still takes.
+        commands: usize,
+        /// How often the wire queue of connection 1 is full before it has room.
+        wire_full: usize,
+        /// The effects that it takes before it refuses everything.
+        shared: usize,
+        offers: Vec<(u64, Result<(), SubmitBlock>)>,
+    }
+
+    impl EffectSink for Mixed {
+        fn offer<'o>(&mut self, offer: EffectOffer<'o>) -> SubmitDecision<'o> {
+            let effect = offer.effect();
+            let id = effect.id().sequence.get();
+            let command = matches!(effect.effect(), Effect::ResolveAndFence { .. });
+            let first = ConnectionGeneration::new(1);
+            let answer = if self.shared == 0 {
+                Err(SubmitBlock::QueueFull)
+            } else if command && self.commands == 0 {
+                Err(SubmitBlock::InFlightLimit)
+            } else if self.wire_full > 0 && effect.effect().wire_generation() == Some(first) {
+                self.wire_full -= 1;
+                Err(SubmitBlock::TransportBackpressure)
+            } else {
+                self.shared -= 1;
+                self.commands -= usize::from(command);
+                Ok(())
+            };
+            self.offers.push((id, answer));
+            match answer {
+                Ok(()) => offer.accept_mut(|_| {}),
+                Err(reason) => offer.refuse(reason),
+            }
+        }
+    }
+
+    /// Every box of five effects at most, before every sink: what waits for
+    /// the store and the frames of each connection keep their order, each
+    /// effect is offered once at most, and one that stays has a reason to.
+    #[test]
+    fn an_effect_stays_in_the_box_only_for_a_reason() {
+        for length in 1..=5u32 {
+            for shape in 0..5usize.pow(length) {
+                let kinds: Vec<Kind> = (0..length)
+                    .map(|at| Kind::ALL[shape / 5usize.pow(at) % 5])
+                    .collect();
+                for commands in 0..=1 {
+                    for wire_full in [0, 1, kinds.len()] {
+                        for shared in 0..=kinds.len() {
+                            one_scan(
+                                &kinds,
+                                Mixed {
+                                    commands,
+                                    wire_full,
+                                    shared,
+                                    offers: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn one_scan(kinds: &[Kind], mut sink: Mixed) {
+        let mut outbox = outbox_of(0, kinds.len() as u64);
+        let key = outbox.reserve(slots(kinds.len())).expect("room");
+        for (sequence, kind) in kinds.iter().enumerate() {
+            let id = effect(sequence as u64).id();
+            let effect = OwnedEffect::new(id, kind.effect());
+            outbox.publish(key, effect).expect("reserved");
+        }
+        let report = outbox.dispatch(&mut sink);
+        let case = format!("{kinds:?}, offers {:?}", sink.offers);
+
+        let left = |at: usize| sink.offers.contains(&(at as u64, Ok(())));
+        let stay: Vec<usize> = (0..kinds.len()).filter(|at| !left(*at)).collect();
+        let in_the_box: Vec<usize> = sequences(&outbox).iter().map(|id| *id as usize).collect();
+        assert_eq!(in_the_box, stay, "{case}");
+        assert_eq!(report.accepted, kinds.len() - stay.len(), "{case}");
+        assert_eq!(report.blocked.is_some(), !stay.is_empty(), "{case}");
+        assert!(
+            sink.offers.is_sorted_by(|one, next| one.0 < next.0),
+            "offered twice, or out of order: {case}"
+        );
+
+        let refusal = |at: usize| {
+            let offer = sink.offers.iter().find(|(id, _)| *id == at as u64);
+            offer.and_then(|(_, answer)| answer.err())
+        };
+        // The queue that refused an effect that passes the store has no room
+        // for another; the one that refused a command is not theirs.
+        let ended = (0..kinds.len()).find(|&at| {
+            refusal(at) == Some(SubmitBlock::QueueFull) && !kinds[at].waits_for_the_store()
+        });
+        if let Some(end) = ended {
+            let last = sink.offers.last().expect("an offer").0;
+            assert_eq!(last, end as u64, "offered to a queue that is full: {case}");
+        }
+        for (at, kind) in kinds.iter().enumerate() {
+            let behind = stay.iter().take_while(|older| **older < at).any(|older| {
+                if kind.waits_for_the_store() {
+                    kinds[*older].waits_for_the_store()
+                } else {
+                    matches!(kind, Kind::Frame(_)) && kinds[*older] == *kind
+                }
+            });
+            if left(at) {
+                assert!(!behind, "{at} passed its elder: {case}");
+            } else {
+                assert!(
+                    refusal(at).is_some() || behind || ended.is_some_and(|end| end < at),
+                    "{at} stays without a reason: {case}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -267,10 +267,8 @@ pub(super) fn subscribe(
         } = &mut facts
         {
             *replayed = queued(plans.iter().map(|(.., qos)| *qos))?;
-            let published_at_qos0 = plans
-                .iter()
-                .filter(|(_, entry, _)| entry.qos == Qos::AtMostOnce);
-            *replayed_qos0 = u32::try_from(published_at_qos0.count()).map_err(|_| Abort::Fault)?;
+            let at_qos0 = plans.iter().filter(|(.., qos)| *qos == Qos::AtMostOnce);
+            *replayed_qos0 = u32::try_from(at_qos0.count()).map_err(|_| Abort::Fault)?;
         }
         let queue = Queue {
             operation: update.operation,

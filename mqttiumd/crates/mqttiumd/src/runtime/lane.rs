@@ -94,7 +94,8 @@ impl Lane {
         self.queue.remove(index)
     }
 
-    /// Keeps the inputs `keep` accepts, the refused ones still counted.
+    /// Keeps the inputs `keep` accepts, the refused ones still counted. Tests.
+    #[cfg(test)]
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Input) -> bool) {
         let first_refused = self.queue.len() - self.refused.min(self.queue.len());
         let mut index = 0;
@@ -349,9 +350,10 @@ impl Results {
 /// The connection whose frame `input` gives the result of.
 fn result_of(input: &Input) -> Option<ConnectionGeneration> {
     match input {
-        Input::FrameResult { connection, .. } | Input::Qos0EmitRefused { connection, .. } => {
-            Some(connection.generation)
-        }
+        Input::FrameResult { connection, .. }
+        | Input::Qos0EmitRefused { connection, .. }
+        | Input::LiveRefused { connection, .. }
+        | Input::OutputGone { connection, .. } => Some(connection.generation),
         _ => None,
     }
 }

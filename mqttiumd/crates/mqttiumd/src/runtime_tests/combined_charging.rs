@@ -1,5 +1,5 @@
 //! The reservations made before a request is emitted, at their limits
-//! together: the Persist permits of lifecycle and Will `Persist`s
+//! together: the Persist permits of lifecycle `Persist`s
 //! (`permits::Pool::Persist`, sixteen), the business places of the writer's
 //! reply storage (`reply_room`) and the room for the stored messages, which
 //! a read takes with its page permit (`Pool::Page`). Each was brought to its
@@ -20,7 +20,7 @@
 //! the runtime counts wherever it counts the share: an overcharge, never
 //! an undercharge.
 use super::page_admission::{received, subscriber};
-use super::reply_permits::{held_will_page, will_decided};
+use super::reply_permits::{held_will_page, leaving, will_decided};
 use super::*;
 use crate::writer::permits::Pool;
 use std::cell::Cell;
@@ -62,8 +62,9 @@ const ROOM: usize = READS;
 /// The QoS 2 exchanges whose PUBRELs ask for the business places, one
 /// more than there are.
 const RELEASES: [u8; ROOM + 1] = [21, 22, 23];
-/// The opens whose answers hold every Persist permit.
-const OPENS: usize = 16;
+/// The session commands whose answers hold every Persist permit: an end, for
+/// which the Will waits, and opens.
+const COMMANDS: usize = 16;
 
 /// Runs `test` on `mode`'s writer, with sixteen bytes for the stored
 /// messages, `READS` reads of work admitted at once, and a reply storage of
@@ -129,6 +130,7 @@ fn unreported() -> net::Write {
         bytes: net::FrameBytes::from(vec![0xd0, 0]),
         payload: None,
         report: net::WriteReport::None,
+        live: None,
     }
 }
 
@@ -212,6 +214,7 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             subscriber(runtime, b"combined-business", 8, SessionExpiry::Never, b'q');
         let (wire, mut wire_client) =
             subscriber(runtime, b"combined-wire", 8, SessionExpiry::Never, b'w');
+        let (ending, _ending_client) = leaving(runtime, b"combined-end");
         // A's delivery leaves no room: the subscribers of `b` wait.
         runtime.peers[&a].io.hold_output(true);
         runtime
@@ -254,7 +257,8 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             });
             assert!(pubrec, "{mode:?}: PUBREC {id}");
         }
-        // The Will of a lost connection, its page held back.
+        // The Will of a lost connection, its page held back. It waits for the
+        // end of `ending`, which moves the routes.
         let (page, _will_client) = held_will_page(runtime);
         runtime.held_results.push(page);
         let renewed = runtime.owner.renew_box(
@@ -263,11 +267,12 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             NonZeroU32::new(65_536).unwrap(),
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
-        // The Persist limit: sixteen opens, their answers refused.
+        // The Persist limit: sixteen session commands, their answers refused.
         runtime.force_result_slots = Some(refused_result);
         REFUSED.with(|r| r.set(true));
+        runtime.close(ending, "test_close").unwrap();
         let mut clients = Vec::new();
-        for index in 0..OPENS {
+        for index in 1..COMMANDS {
             let (generation, client) = peer(runtime);
             let connect = codec::Connect {
                 keep_alive: 0,
@@ -277,11 +282,11 @@ fn the_reservations_at_their_limits_release_with_the_wire(mode: Mode) {
             clients.push(client);
         }
         let retained = rounds_until(runtime, Duration::from_secs(5), |r| {
-            r.control_answers() >= OPENS
+            r.control_answers() >= COMMANDS
         });
         assert!(
             retained,
-            "{mode:?}: the open answers were not retained: {:?}; {}",
+            "{mode:?}: the answers were not retained: {:?}; {}",
             occupancy(runtime),
             runtime.rest_report()
         );

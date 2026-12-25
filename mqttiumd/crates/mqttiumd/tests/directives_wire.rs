@@ -1,8 +1,8 @@
 //! Directives of `mosquitto.conf` that change what the wire sees, against
 //! the real executable over loopback TCP, with bytes written here:
 //! `max_packet_size` (announced to MQTT 5 clients, applied to every
-//! client, as Mosquitto 2.1.4 does) and the per-listener
-//! `max_connections`.
+//! client, as Mosquitto 2.1.4 does), the per-listener `max_connections`
+//! and `message_size_limit`.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -251,6 +251,111 @@ fn max_packet_size_is_announced_with_an_assigned_client_id() {
         let (_legacy, connack) = connect(broker.addr, id, 4);
         assert_eq!(connack, [0, 0], "MQTT 3.1.1 CONNACK");
     }
+    drop(broker);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A PUBLISH of `payload` bytes on `s/t`, with the identifier `id` above
+/// QoS 0.
+fn sized_publish(level: u8, qos: u8, id: u8, payload: usize) -> Vec<u8> {
+    let mut body = vec![0, 3, b's', b'/', b't'];
+    if qos > 0 {
+        body.extend_from_slice(&[0, id]);
+    }
+    if level == 5 {
+        body.push(0);
+    }
+    body.extend(std::iter::repeat_n(b'x', payload));
+    let mut packet = vec![0x30 | (qos << 1), body.len() as u8];
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// A message over `message_size_limit` reaches nobody, and its client keeps
+/// its connection at both levels: MQTT 5 reads Quota exceeded, MQTT 3.1.1,
+/// which has no code for it, the plain acknowledgement. The journal at `audit`
+/// names each message refused. A message of exactly the limit passes.
+#[test]
+fn a_message_over_the_size_limit_is_answered_and_dropped_and_its_client_stays() {
+    let dir = temp_dir("message-size");
+    let directives = "message_size_limit 50\nmqttiumd_event_level audit\n";
+    let broker = Broker::start(&dir, directives);
+    let (mut reader, _) = connect(broker.addr, b"reader", 5);
+    reader
+        .write_all(&[0x82, 9, 0, 1, 0, 0, 3, b's', b'/', b't', 0])
+        .unwrap();
+    assert_eq!(read_packet(&mut reader).unwrap().0, 0x90, "SUBACK");
+    for level in [5, 4] {
+        let (mut client, _) = connect(broker.addr, &[b'c', level + b'0'], level);
+        let mut answer = |sent: &[u8]| {
+            client.write_all(sent).unwrap();
+            read_packet(&mut client).expect("an answer, and the connection stays")
+        };
+        let refused: &[u8] = if level == 5 { &[0x97] } else { &[] };
+        assert_eq!(
+            answer(&sized_publish(level, 1, 1, 51)),
+            (0x40, [&[0, 1], refused].concat())
+        );
+        assert_eq!(
+            answer(&sized_publish(level, 2, 2, 51)),
+            (0x50, [&[0, 2], refused].concat())
+        );
+        if level == 4 {
+            assert_eq!(answer(&[0x62, 2, 0, 2]), (0x70, vec![0, 2]));
+        }
+        // At QoS 0 nothing answers but the PINGREQ behind it.
+        let quiet = [sized_publish(level, 0, 0, 51), vec![0xc0, 0]].concat();
+        assert_eq!(answer(&quiet), (0xd0, vec![]));
+        assert_eq!(answer(&sized_publish(level, 1, 3, 50)), (0x40, vec![0, 3]));
+        // The first message the reader gets is the one within the limit.
+        let (_, delivered) = read_packet(&mut reader).unwrap();
+        assert_eq!(delivered.len(), 5 + 1 + 50, "level {level}");
+    }
+    drop(broker);
+    let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let refused: Vec<_> = journal
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|row| row["kind"] == "publish_refused")
+        .map(|row| row["details"].clone())
+        .collect();
+    let one = |qos: u8| {
+        serde_json::json!({
+            "cause": "message_size_limit", "qos": qos,
+            "payload_bytes": "51", "limit_bytes": "50",
+        })
+    };
+    assert_eq!(refused, [one(1), one(2), one(0), one(1), one(2), one(0)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// At the default level of the journal the messages over
+/// `message_size_limit` are counted: a client that sends nothing else does
+/// not turn the file over.
+#[test]
+fn the_messages_over_the_size_limit_are_counted_and_not_written_one_by_one() {
+    let dir = temp_dir("message-size-counted");
+    let broker = Broker::start(&dir, "message_size_limit 50\nmqttiumd_event_level ops\n");
+    let (mut client, _) = connect(broker.addr, b"sensor", 4);
+    let sent = [sized_publish(4, 0, 0, 51).repeat(20), vec![0xc0, 0]].concat();
+    client.write_all(&sent).unwrap();
+    assert_eq!(read_packet(&mut client).unwrap(), (0xd0, vec![]));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut counted = 0;
+    while counted < 20 {
+        assert!(std::time::Instant::now() < deadline, "{counted} counted");
+        std::thread::sleep(Duration::from_millis(50));
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let rows = (journal.lines())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect::<Vec<_>>();
+        assert!(rows.iter().all(|row| row["kind"] != "publish_refused"));
+        counted = (rows.iter())
+            .filter_map(|row| row["details"]["counts"]["publish_refused"].as_str())
+            .map(|count| count.parse::<u32>().unwrap())
+            .sum();
+    }
+    assert_eq!(counted, 20);
     drop(broker);
     let _ = std::fs::remove_dir_all(&dir);
 }

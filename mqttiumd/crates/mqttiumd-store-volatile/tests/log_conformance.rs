@@ -16,7 +16,9 @@ use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_lab::store::child_spawns::{settle, spawning};
-use mqttiumd_lab::store::conformance::{self, World, fixture_limits, operation_id, publication_id};
+use mqttiumd_lab::store::conformance::{
+    self, World, fixture_limits, operation_id, power_cuts, publication_id,
+};
 use mqttiumd_lab::store::ownership_conformance::{open_command, opened};
 use mqttiumd_lab::store::{
     account_conformance, bounds_conformance, limits_conformance, retained_conformance,
@@ -362,6 +364,35 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
     drop(reopened);
     drop(sql_world);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Will and its claims, one command, come back from the log after a crash, and
+/// from the image after a checkpoint. The same command is then answered as before.
+#[test]
+fn a_will_and_its_claims_survive_a_restart() {
+    for kind in [(Qos::AtLeastOnce, false), (Qos::ExactlyOnce, true)] {
+        let dir = temp_dir("will-claims");
+        let path = dir.join("log.sqlite");
+        let limits = retained_conformance::limits();
+        let make = |incarnation, limits: Limits| {
+            open_log(&path, incarnation, limits, None, false).expect("log")
+        };
+        let (mut w, will) = retained_conformance::will_due(&make, limits, kind);
+        let command = retained_conformance::will_to_three(&w, 4, will, kind, Some((5, 5)));
+        let answer = w.store.apply(&command).reply();
+        let expected = w.store.snapshot().unwrap();
+        assert_eq!(expected.outbound.len(), 3, "the older one, and two claims");
+        drop(w);
+        for _ in 0..2 {
+            let mut log = open_log(&path, StoreIncarnation::new(9), limits, None, true)
+                .expect("the log opens again");
+            assert_eq!(log.snapshot().unwrap(), expected);
+            assert_eq!(log.apply(&command).reply(), answer);
+            assert_eq!(log.snapshot().unwrap(), expected);
+            log.compact().expect("a checkpoint");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A group the writer may legitimately form must survive a restart whatever
@@ -1166,6 +1197,92 @@ fn log_recovers_from_a_torn_frame_whose_first_sector_was_lost() {
         "the residue is cut"
     );
     let _ = std::fs::remove_dir_all(&log.dir);
+}
+
+/// A power loss may keep any sectors of the last frame, wherever it begins, its
+/// length on two of them included. Nobody had an answer for it: the log opens
+/// with all that comes before. With one more frame behind, the same bytes are
+/// damage, and the log is refused as it is.
+#[test]
+fn log_opens_whatever_sectors_a_power_loss_keeps_of_the_last_frame() {
+    let limits = Limits {
+        budget: Budget::of(1024 * 1024),
+        references: Shares::of(64),
+        exchange_slots: ExchangeSlots::new(64),
+        receipt_slots: ReceiptLimit::of(128),
+        max_topic_bytes: 1024,
+        max_payload_bytes: 128 * 1024,
+        ..fixture_limits()
+    };
+    let route = |world: &mut World<LogStore>, length: u64, first: u8| {
+        let mut topic = vec![b't'; length as usize];
+        topic[0] = first;
+        let before = world.store.wal_len();
+        let (session, qos) = (world.b, Qos::AtLeastOnce);
+        let route = AdminCommand::AddRoute {
+            topic,
+            session,
+            qos,
+        };
+        world.store.admin(route).expect("a route");
+        world.store.wal_len() - before
+    };
+    for at in 508..=SECTOR {
+        for length in [100, 300, 700, 1_000, 66_000] {
+            let dir = temp_dir("cut-last-frame");
+            let path = dir.join("store.sqlite");
+            let wal_path = dir.join("store.sqlite.mlog");
+            let mut world = World::with_limits(
+                &|incarnation, lim| open_log(&path, incarnation, lim, None, false).expect("log"),
+                limits,
+            );
+            // The frame before ends at `at` in its sector.
+            let around = route(&mut world, 10, b'a') - 10;
+            let missing = (at + 2 * SECTOR - (world.store.wal_len() + around) % SECTOR) % SECTOR;
+            route(
+                &mut world,
+                if missing == 0 { SECTOR } else { missing },
+                b'b',
+            );
+            let pos = world.store.wal_len();
+            assert_eq!(pos % SECTOR, at % SECTOR);
+            let before = world.store.snapshot().unwrap();
+            world.route_revision = before.route_revision;
+            if length < 1024 {
+                route(&mut world, length, b'c');
+            } else {
+                let long = world.admission(1, 7, &vec![0xa5; length as usize], &[world.b]);
+                assert!(world.store.apply(&long).committed_now());
+            }
+            let end = world.store.wal_len();
+            let whole = world.store.snapshot().unwrap();
+            route(&mut world, 10, b'd');
+            drop(world);
+
+            let log = std::fs::read(&wal_path).unwrap();
+            let (from, to) = (pos as usize, end as usize);
+            for (lost, image) in power_cuts(pos, &log[from..to]).enumerate() {
+                let what = format!("{length} bytes at {at}, lost {lost:b}");
+                let open = |bytes: &[u8]| {
+                    std::fs::write(&wal_path, bytes).unwrap();
+                    open_log(&path, StoreIncarnation::new(9), limits, None, true)
+                };
+                let is_whole = image == log[from..to];
+                let last = [&log[..from], &image, &vec![0; log.len() - to]].concat();
+                let store = open(&last).unwrap_or_else(|error| panic!("{what}: {error:?}"));
+                let expected = if is_whole { &whole } else { &before };
+                assert_eq!(&store.snapshot().unwrap(), expected, "{what}");
+                drop(store);
+                if !is_whole {
+                    let followed = [&log[..from], &image, &log[to..]].concat();
+                    let error = open(&followed).expect_err(&what);
+                    assert!(matches!(error, OpenError::Corrupt), "{what}: {error:?}");
+                    assert_eq!(std::fs::read(&wal_path).unwrap(), followed, "{what}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 /// What a single frame cannot have left is not a torn tail. A zero length

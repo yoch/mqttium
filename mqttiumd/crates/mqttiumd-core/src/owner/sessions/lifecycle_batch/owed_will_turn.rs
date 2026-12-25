@@ -64,12 +64,7 @@ fn an_owed_will_goes_while_unrelated_opens_overlap() {
         planned
             .iter()
             .any(|(_, effect)| matches!(effect, Effect::Persist { command }
-                if matches!(command.recipe.get(), Recipe::WillPublication(_)))),
+                if matches!(command.recipe.get().inner_publication(), Recipe::WillPublication(_)))),
         "{planned:?}"
     );
-    // Nor does one join them while a packet waits for that Will.
-    assert_eq!(owner.lifecycle_count(), 0);
-    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_none());
-    owner.set_lifecycle_barrier(false);
-    assert!(admitted(&mut owner, open_input(3, &[3], EXPIRY)).is_some());
 }

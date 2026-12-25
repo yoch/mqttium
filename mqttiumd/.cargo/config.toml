@@ -1,0 +1,4 @@
+# SQLite calls fdatasync at each commit. Without this it calls fsync, which also writes the date of the file: one more
+# flush of the disk. It asks to be told that the system has a right fdatasync, and keeps fsync on macOS by itself.
+[env]
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=1"

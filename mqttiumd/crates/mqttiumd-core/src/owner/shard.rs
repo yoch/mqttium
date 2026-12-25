@@ -25,6 +25,7 @@ use crate::contract::ids::{
     ConnectionGeneration, ConnectionKey, DeliveryId, OperationId, OutboundPacketId, Revision,
     SessionId,
 };
+use crate::contract::message_expiry::MessageExpiry;
 use crate::contract::packet::{Qos, SharedBytes};
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{DeliveryClaim, Qos0DropReason, Qos0Origin};
@@ -68,12 +69,14 @@ impl ShardAckProgress {
 pub trait InlineClaimOracle {
     /// Attempts to reserve an inline claim slot and a free outbound Packet
     /// Identifier (`1..=512`) for `session` to receive a live QoS 1/2
-    /// publication of `payload_bytes`.
+    /// publication of `payload_bytes`. With `at_once`, only if the message has
+    /// its place in the window of the client then.
     fn try_reserve(
         &mut self,
         session: SessionId,
         qos: Qos,
         payload_bytes: u64,
+        at_once: bool,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)>;
 
     /// Marks `session` ineligible for further inline claims until the owning
@@ -113,6 +116,8 @@ pub struct DelegatedClaim {
     pub target: SessionId,
     pub target_revision: Revision,
     pub qos: Qos,
+    /// The RETAIN bit of its frame.
+    pub retain: bool,
     pub claim_operation: OperationId,
     pub packet_id: OutboundPacketId,
     pub generation: ConnectionGeneration,
@@ -125,6 +130,7 @@ pub struct DelegatedInlineBatch {
     pub operation: OperationId,
     pub topic: SharedBytes,
     pub payload: SharedBytes,
+    pub expiry: Option<MessageExpiry>,
     pub properties: Option<Arc<PublishProperties>>,
     pub claims: Vec<DelegatedClaim>,
 }
@@ -165,6 +171,13 @@ pub struct DelegatedQos0Target {
 pub struct DelegatedQos0Batch {
     pub message: LiveMessage,
     pub targets: Vec<DelegatedQos0Target>,
+}
+
+impl DelegatedQos0Batch {
+    /// Whether it goes to `session`: its targets are in order.
+    pub(super) fn reaches(&self, session: SessionId) -> bool {
+        (self.targets.binary_search_by_key(&session, |to| to.target)).is_ok()
+    }
 }
 
 /// Outcome of a direct shard-only step (`step_shard_inline_committed` or
@@ -232,9 +245,8 @@ impl Owner {
     /// The next message to the delivery shard of `connection` attaches it. A
     /// message accepted before is stored for the session, as while it is away,
     /// and the shard reads it; one accepted from now on comes behind the
-    /// attach. It is so until the connection is closed here, which the shard
-    /// is told first: what comes in between is lost with the connection. A copy
-    /// stored then could be read, and consumed, for the one that ends.
+    /// attach. It is so until its client no longer reads
+    /// (`Owner::connection_leaves`).
     pub fn shard_attached(&mut self, connection: ConnectionKey) {
         self.pubsub.connections.attach(connection.generation);
         self.hand_discovery_owed(connection.session);
@@ -536,6 +548,7 @@ impl Owner {
             unread: super::connections::NOT_UNREAD,
             leased: false,
             attached: true,
+            leaves: false,
         };
         if let Some(cidx) = self.pubsub.connection(connection) {
             self.pubsub.connections.replace(cidx, settings)?;
@@ -731,6 +744,7 @@ impl Owner {
         claim: &DelegatedClaim,
         topic: SharedBytes,
         payload: SharedBytes,
+        expiry: Option<MessageExpiry>,
         properties: Option<Arc<PublishProperties>>,
         sink: Option<&mut dyn EffectSink>,
     ) -> ShardStepOutcome {
@@ -814,6 +828,8 @@ impl Owner {
         delivery.phase = Phase::AwaitPuback;
         delivery.may_have_started = false;
         delivery.certain_never_started = true;
+        delivery.retain = claim.retain;
+        delivery.expiry = expiry.map(alloc::boxed::Box::new);
         if room {
             delivery.topic = Some(topic);
             delivery.payload = Some(payload);
@@ -1043,6 +1059,7 @@ mod tests {
         AccountId, EffectId, InboundPacketId, LogicalDuration, LogicalOwnerId, RunEpoch,
         StoreIncarnation,
     };
+    use crate::contract::message_expiry::MessageTime;
     use crate::contract::outcome::{
         CommitFacts, EpochOpened, EpochOpening, OpeningOutcome, OpeningReply, RejectReason,
         StoreOutcome, StoreReply,
@@ -1133,13 +1150,15 @@ mod tests {
             session: SessionId,
             qos: Qos,
             _payload_bytes: u64,
+            at_once: bool,
         ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
             if qos == Qos::AtMostOnce {
                 return None;
             }
             let lease = self.leases.get_mut(&session)?;
             let generation = lease.eligible_gen?;
-            if lease.in_flight >= lease.preclaim_cap {
+            let cap = lease.preclaim_cap;
+            if lease.in_flight >= if at_once { cap / 2 } else { cap } {
                 return None;
             }
             for (word_idx, word) in lease.used_pi.iter_mut().enumerate() {
@@ -1380,6 +1399,47 @@ mod tests {
         (coord, shard1, shard2)
     }
 
+    /// A message that expires is claimed on the lease of a shard only within the
+    /// window of its client; the other receivers have their claims.
+    #[test]
+    fn a_lease_has_no_claim_beyond_the_window_for_a_message_that_expires() {
+        for expires in [false, true] {
+            let mut coord = build_cluster().0;
+            let mut oracle = TestOracle::new();
+            for (session, connection, given) in [(2, 20, 2), (3, 30, 0)] {
+                let used = [(1 << given) - 1, 0, 0, 0, 0, 0, 0, 0];
+                let connection = ConnectionGeneration::new(connection);
+                oracle.set_eligible(SessionId::new(session), connection, 4, given, used);
+            }
+            let mut sink = Taking(Vec::new());
+            let (out, _) = coord.step_and_dispatch_with_oracle(
+                Input::Packet {
+                    connection: ConnectionGeneration::new(10),
+                    ingress_order: 2,
+                    packet: InboundPacket::Publish {
+                        qos: Qos::AtLeastOnce,
+                        dup: false,
+                        retain: false,
+                        packet_id: InboundPacketId::new(1),
+                        topic: bytes(b"t/a"),
+                        payload: bytes(b"last"),
+                        expiry: expires.then_some(MessageExpiry {
+                            observed: MessageTime { logical: 1 },
+                            interval: 2,
+                        }),
+                        properties: None,
+                    },
+                },
+                TURN,
+                &mut sink,
+                &mut oracle,
+            );
+            assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+            let claimed = [2, 3].map(|s| coord.pending_delegated_inline_count(SessionId::new(s)));
+            assert_eq!(claimed, [usize::from(!expires), 1], "expires: {expires}");
+        }
+    }
+
     #[test]
     fn coordinator_and_two_shards_inline_fanout_rm_and_finish() {
         let (mut coord, mut shard1, mut shard2) = build_cluster();
@@ -1501,6 +1561,7 @@ mod tests {
                     claim,
                     batch.topic.clone(),
                     batch.payload.clone(),
+                    batch.expiry,
                     batch.properties.clone(),
                     Some(&mut sh_sink),
                 );
@@ -1779,6 +1840,7 @@ mod tests {
                 &batch.claims[0],
                 batch.topic.clone(),
                 batch.payload.clone(),
+                batch.expiry,
                 None,
                 Some(&mut s1_sink),
             ),
@@ -2028,6 +2090,7 @@ mod tests {
             target: SessionId::new(3),
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(
                 StoreIncarnation::new(1),
                 RunEpoch::new(2),
@@ -2043,6 +2106,7 @@ mod tests {
                 &big_claim,
                 bytes(b"t/a"),
                 bytes(b"payload-longer-than-10-bytes"),
+                None,
                 None,
                 Some(&mut big_sink),
             ),
@@ -2295,30 +2359,35 @@ mod tests {
         assert_eq!(claims, 0, "the first may still commit");
     }
 
-    /// With shards, the commit of a Will takes the leases of its receivers
-    /// back in its own step: what is published next to them waits for the
-    /// read that brings the Will.
-    #[test]
-    fn a_will_takes_the_leases_of_its_receivers_back_at_its_commit() {
-        use crate::contract::will::{WillIntent, WillSpec, WillState};
-        let (mut coord, _, _) = build_cluster();
-        let mut oracle = TestOracle::new();
-        for (session, generation) in [(2, 20), (3, 30)] {
-            oracle.set_eligible(
-                SessionId::new(session),
-                ConnectionGeneration::new(generation),
-                4,
-                0,
-                [0; 8],
-            );
-        }
-        let step = |coord: &mut Owner, oracle: &mut TestOracle, input: Input| {
-            let mut sink = Taking(Vec::new());
-            let (out, _) = coord.step_and_dispatch_with_oracle(input, TURN, &mut sink, oracle);
-            assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
-            sink.0
+    /// The Will of `t/a`, given to the store for both subscribers: the effect and
+    /// the operation of its command, how many claims it makes, and its facts.
+    fn will_to_both(
+        coord: &mut Owner,
+        oracle: &mut TestOracle,
+    ) -> (EffectId, OperationId, usize, CommitFacts) {
+        let page = will_page(coord, oracle);
+        let sent = stepped(coord, oracle, page);
+        let (effect, recipe) = sent
+            .iter()
+            .find_map(|e| match e.effect() {
+                Effect::Persist { command } => Some((e.id(), command.recipe.get())),
+                _ => None,
+            })
+            .unwrap();
+        let Recipe::WillPublication(will) = recipe.inner_publication() else {
+            panic!("a Will: {recipe:?}");
         };
-        let read = step(&mut coord, &mut oracle, Input::DiscoverWills);
+        let facts = CommitFacts::WillPublished {
+            will: will.will,
+            publication: will.publication,
+        };
+        (effect, will.operation, recipe.claims().len(), facts)
+    }
+
+    /// The page with the Will of `t/a`, asked for and not given yet.
+    fn will_page(coord: &mut Owner, oracle: &mut TestOracle) -> Input {
+        use crate::contract::will::{WillIntent, WillSpec, WillState};
+        let read = stepped(coord, oracle, Input::DiscoverWills);
         let will = WillIntent {
             id: OperationId::new(
                 StoreIncarnation::new(1),
@@ -2337,43 +2406,112 @@ mod tests {
             },
             state: WillState::Pending,
         };
-        let sent = step(
-            &mut coord,
-            &mut oracle,
-            Input::WillPage {
-                effect: read[0].id(),
-                items: crate::contract::capacity::BoundedVec::from_slice(&[will], 1).unwrap(),
-                next: None,
-            },
-        );
-        let (effect, operation, facts) = sent
-            .iter()
-            .find_map(|e| match e.effect() {
-                Effect::Persist { command } => match command.recipe.get() {
-                    Recipe::WillPublication(will) => Some((
-                        e.id(),
-                        will.operation,
-                        CommitFacts::WillPublished {
-                            will: will.will,
-                            publication: will.publication,
-                        },
-                    )),
-                    other => panic!("a Will: {other:?}"),
-                },
-                _ => None,
-            })
-            .unwrap();
+        Input::WillPage {
+            effect: read[0].id(),
+            items: crate::contract::capacity::BoundedVec::from_slice(&[will], 1).unwrap(),
+            next: None,
+        }
+    }
+
+    fn stepped(coord: &mut Owner, oracle: &mut TestOracle, input: Input) -> Vec<OwnedEffect> {
+        let mut sink = Taking(Vec::new());
+        let (out, _) = coord.step_and_dispatch_with_oracle(input, TURN, &mut sink, oracle);
+        assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+        sink.0
+    }
+
+    fn answer(effect: EffectId, operation: OperationId, outcome: StoreOutcome) -> Input {
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(outcome),
+        }
+    }
+
+    /// With shards, the commit of a Will without a claim takes the leases of its
+    /// receivers back in its own step: what is published next to them waits for
+    /// the read that brings the Will.
+    #[test]
+    fn a_will_takes_the_leases_of_its_receivers_back_at_its_commit() {
+        let (mut coord, mut oracle) = leased_cluster();
+        for lease in oracle.leases.values_mut() {
+            lease.preclaim_cap = 0;
+        }
+        let (effect, operation, claims, facts) = will_to_both(&mut coord, &mut oracle);
+        assert_eq!(claims, 0, "no receiver has room");
         assert_eq!(oracle.ineligible_marks, 0, "the Will may be refused");
-        let _ = step(
-            &mut coord,
-            &mut oracle,
-            Input::StoreResult {
-                effect,
-                operation,
-                reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
-            },
-        );
+        let committed = answer(effect, operation, StoreOutcome::Committed(facts));
+        let _ = stepped(&mut coord, &mut oracle, committed);
         assert_eq!(oracle.ineligible_marks, 2, "one lease for each receiver");
+    }
+
+    /// With shards, the answer of a Will hands them its claims. If it was not
+    /// stored, they have their identifiers back. While its outcome is unknown,
+    /// its receivers have no other claim.
+    #[test]
+    fn a_will_hands_its_claims_to_the_shards_with_its_answer() {
+        for stored in [true, false] {
+            for lost in [false, true] {
+                let (mut coord, mut oracle) = leased_cluster();
+                let (effect, operation, claims, facts) = will_to_both(&mut coord, &mut oracle);
+                assert_eq!(claims, 2);
+                assert_eq!(publish_to_both(&mut coord, &mut oracle, 1).2, 2);
+                if lost {
+                    let unknown = answer(effect, operation, StoreOutcome::PendingOrUnknown);
+                    let _ = stepped(&mut coord, &mut oracle, unknown);
+                    assert!(coord.delegated_inline_unknown(SessionId::new(2)));
+                    assert_eq!(publish_to_both(&mut coord, &mut oracle, 2).2, 0);
+                }
+                let marks = oracle.ineligible_marks;
+                let outcome = if stored {
+                    StoreOutcome::Committed(facts)
+                } else {
+                    StoreOutcome::RejectedCertain(RejectReason::Fenced)
+                };
+                let _ = stepped(&mut coord, &mut oracle, answer(effect, operation, outcome));
+                let handed = coord.take_last_delegated_committed();
+                assert_eq!(handed.map(|batch| batch.claims.len()), stored.then_some(2));
+                assert_eq!(oracle.rollbacks, if stored { 0 } else { 2 });
+                assert_eq!(oracle.ineligible_marks, marks, "nothing is to be read");
+                assert!(!coord.delegated_inline_unknown(SessionId::new(2)));
+                assert_eq!(coord.pending_delegated_inline_count(SessionId::new(2)), 1);
+            }
+        }
+    }
+
+    /// A message whose effects find no room gives back the identifiers that its
+    /// claims reserved, whether a PUBLISH or a Will. It is taken again later.
+    #[test]
+    fn a_message_without_room_gives_its_claims_back() {
+        for will in [false, true] {
+            let (mut coord, mut oracle) = leased_cluster();
+            let input = if will {
+                will_page(&mut coord, &mut oracle)
+            } else {
+                publication(1)
+            };
+            let free = NonZeroUsize::new(coord.outbox.free_slots()).unwrap();
+            let taken = coord.outbox.reserve(free).unwrap();
+            let mut sink = Taking(Vec::new());
+            let (refused, _) =
+                coord.step_and_dispatch_with_oracle(input, TURN, &mut sink, &mut oracle);
+            let StepOutcome::NeedCapacity { input, need, .. } = refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(need.resource, Resource::EffectSlots);
+            assert_eq!(oracle.rollbacks, 2, "a Will: {will}");
+            let held = |oracle: &TestOracle| -> Vec<usize> {
+                oracle
+                    .leases
+                    .values()
+                    .map(|lease| lease.in_flight)
+                    .collect()
+            };
+            assert_eq!(held(&oracle), [0, 0]);
+            coord.outbox.release(taken).unwrap();
+            let _ = stepped(&mut coord, &mut oracle, input);
+            assert_eq!(held(&oracle), [1, 1]);
+        }
     }
 
     /// The absorption hint describes the last step only: a QoS 0 delivery
@@ -2544,6 +2682,7 @@ mod tests {
             target,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(
                 StoreIncarnation::new(1),
                 RunEpoch::new(2),
@@ -2558,6 +2697,7 @@ mod tests {
                 &claim,
                 bytes(b"t/a"),
                 bytes(b"claimed"),
+                None,
                 None,
                 Some(&mut Taking(Vec::new())),
             ),

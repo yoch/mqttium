@@ -251,7 +251,7 @@ command and the liveness properties to M1a.
 
 | Addition | Actions | Predicates of the store or the core |
 | - | - | - |
-| Connection reset without a crash; replay of a PUBLISH while the admission is unresolved | `ConnectionReset`, `ClientReconnect`, `ClientResend`, `Receive` | A replay creates no command and no acknowledgement; PUBREC goes to the connection that is current when it is authorised |
+| Connection reset without a crash; replay of a PUBLISH while the admission is unresolved | `ConnectionReset`, `ClientReconnect`, `ClientResend`, `Receive` | A replay creates no command and no acknowledgement; PUBREC goes to the connection that is current when it is authorised, whether it carried a copy or not. The core sends it only if it did (`models/answer-connection/`), so M1b allows more than the core does |
 | Reset of the producer's session | `SourceSessionReset` | The inbound slot is removed, committed obligations stay, the old identity is detached from the slot and still reconciled; a command of the old exchange is refused |
 | Reset of a destination session; settlement of an obligation | `DestSessionReset`, `Settle` | A command whose target generation is no longer current is refused |
 | Durable capacity per destination | `ApplyCommand` | A full capacity is a certain rejection, durable: it stays after the capacity is free again |

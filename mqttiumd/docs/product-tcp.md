@@ -125,10 +125,10 @@ in its `restart_required` record.
 | `global_max_connections` | Connections of all the listeners; the next one is closed at once, as at `max_connections`, the limit of one listener. Mosquitto's directive; `-1`, no limit there, is the default here. `--max-connections` on the command line wins | As many as `global_max_clients`, if the open files and an eighth of the memory allow it | 1 to 1,000,000; no more than `global_max_clients` are served | Lowering keeps memory and open files for the rest. A value that is written is not lowered by the memory, only by the sessions and the open files, with a start-up warning |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
-| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each of its receivers, a retained one and a Will once. An eighth of them is for the Wills. Past it a publication is refused (0x97) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
-| `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused (0x97). At most seven eighths of `mqttiumd_max_stored_messages` | 4,096 | 1 to 4,096 | Lowering bounds what one subscription may be sent at once |
-| `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x80, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
-| `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none and its publisher is told (0x97); a SUBSCRIBE of one more client to the same filter is refused | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
+| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2 or is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a message at QoS 1 or 2 is refused (0x97, or the connection is closed in MQTT 3.1.1: see below the table) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
+| `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused in the same way. Above 4,096 retained topics an MQTT 3.1.1 client is therefore closed, sends the same message again when it comes back, and is closed again: a site with more must not use this version yet. At most seven eighths of `mqttiumd_max_stored_messages` | 4,096 | 1 to 4,096 | Lowering bounds what one subscription may be sent at once |
+| `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x97, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
+| `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none: at QoS 1 or 2 the connection of its publisher is closed (DISCONNECT 0x97 in MQTT 5), at QoS 0 there is one `qos0_dropped` record. A SUBSCRIBE of one more client to the same filter is refused (0x97, or 0x80 in MQTT 3.1.1) | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
 
 These eight say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
 shard (`--delivery-shards`) reserves half as much again.
@@ -187,7 +187,7 @@ queue. The limit is never passed: as long as the store stays full, the messages
 of the Wills that no receiver has acknowledged take from the ninth of the
 Wills. The last ninth is set apart for the retained messages that are replaced
 while a new subscriber has yet to receive them; nothing takes it in this
-version. Once the Wills fill theirs, a CONNECT with a Will is refused (0x80, or
+version. Once the Wills fill theirs, a CONNECT with a Will is refused (0x97, or
 return code 3 in MQTT 3.1.1), and a Will for several absent receivers may have
 to wait, each of them after the first counting 256 bytes more. The number of
 the stored messages is limited too (`mqttiumd_max_stored_messages`): of
@@ -199,6 +199,30 @@ is free, or taken by the store already), `limit_bytes`, the whole,
 `stored_bytes`, the eight ninths of the messages and the Wills, and its shares
 `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
+
+A message at QoS 1 or 2 is refused when it has no room: in the number of the
+stored messages, in their bytes or, for a retained one, in the number of the
+topics. No receiver gets it. An MQTT 5 client reads 0x97 in the PUBACK or the
+PUBREC and stays connected; no record of the journal names that refusal. MQTT
+3.1.1 has no code for it, and its PUBACK would say that the message is accepted:
+the connection is closed without a packet, and the journal has a
+`connection_closed` record with `capacity_exceeded`. The session is kept as at
+any other end. A client that sends the message again when it comes back is
+closed again, as long as there is no room. The record does not say which limit
+was reached. By default the number is 57,344: raise
+`mqttiumd_max_stored_messages` if so many messages wait for absent clients,
+`mqttiumd_stored_messages_limit` if they are large, or
+`mqttiumd_max_retained_messages` for the topics, where it is set lower than its
+greatest value. `max_queued_messages` limits what waits for one client.
+
+A message whose payload is over `message_size_limit` is another case: it would
+be refused at every attempt. No receiver gets it and its client stays
+connected. MQTT 5 answers 0x97; MQTT 3.1.1 answers the plain acknowledgement,
+as for a message that the access rules refuse, since a client that is closed
+instead sends the message again each time it comes back. The journal counts
+them as `publish_refused` in its `counters` record; with `--event-level audit`
+each one has its own record, with the connection, `cause`, `qos`,
+`payload_bytes` and `limit_bytes`.
 
 `mqttiumd_transit_messages_limit` is the limit of the messages in transit, in
 three equal parts: the messages at QoS 0 that wait for the turn of their
@@ -217,14 +241,20 @@ its connection (`packet_room_needed`). The others keep their time
 (`mqttiumd_partial_packet_timeout`), and one always does: a packet larger than
 the part can still arrive.
 
-The messages being accepted, from their admission to the answer of the store,
-do not count in it. They have 3% of the memory, 4 MiB at least and 64 MiB at
-most, and no setting changes it. Each counts its payload, its topic and its
-properties, and one that finds no room there waits. Three quarters are for the
-messages at QoS 1 and 2. One quarter is for the retained messages at QoS 0: one
-that the store did not execute is kept until it is sent there again, and does
-not hold back the messages at QoS 1 and 2. The longest message has room as soon
-as half of that quarter is free.
+The messages being accepted, from their admission to the answer of the store, do
+not count in it. They have 3% of the memory, 4 MiB at least and 64 MiB at most,
+and no setting changes it. Each counts its payload, its topic and its
+properties, and one that finds no room there waits. The messages that wait
+behind another one to be sent at QoS 0 (see [their
+order](#the-order-of-qos-0-messages-and-what-may-be-lost)) count there too,
+whatever the QoS at which they were published, each with 320 bytes and its topic
+and properties for each receiver. They are the first to go: when room is
+lacking, the oldest of the client and topic that hold the most is dropped, with
+the reason `capacity_exceeded`. One that the store has not answered yet is not
+dropped. Three quarters are for the messages at QoS 1 and 2. One quarter is for
+the retained messages at QoS 0: one that the store did not execute is kept until
+it is sent there again, and does not hold back the messages at QoS 1 and 2. The
+longest message has room as soon as half of that quarter is free.
 
 No limit in bytes counts the packets that are whole and wait for their
 admission. Their number is limited for each connection: one that sends messages
@@ -275,12 +305,14 @@ counts like what it takes, and so does any stop of the broker in reading it,
 because its packets wait. For the others, the
 connection tries to write once more, and a tenth of a second later it is closed
 after one last attempt (`write_room_needed`): the least advanced first, no more
-of them than the need asks for. If a stored message has waited 2 s for room and
+of them than the need asks for. If a stored message has waited 4 s for room and
 none could be read for anybody meanwhile, the broker goes on with the clients
 that advance or that it does not read, in the same order, once each has had its
-2 s. A message at QoS 1 or 2 thus waits a little
-over 2 s for clients that take nothing, as many times as they fill the share,
-and 4 s at most for those that advance. Known limit: if tens of thousands of
+2 s. The system may still take some bytes for a client that reads nothing: it
+advances in its first 2 s, not in the next ones. A message at QoS 1 or 2 thus
+waits a little over 2 s for clients that take nothing, or over 4 s in that case,
+as many times as they fill the share,
+and 6 s at most for those that advance. Known limit: if tens of thousands of
 clients hold messages at that moment, it can be twice as long, and the broker
 may stop for some tenths of a second when it looks for room. At QoS 0 nothing
 waits, and the broker looks at the clients only when a message is lost for want
@@ -366,6 +398,11 @@ are listed in `docs/reception/open-conditions.md`.
 
 The distributed executable is built with
 `cargo build -p mqttiumd --profile dist --locked`.
+
+Start a build in `mqttiumd/` or below: `.cargo/config.toml` there has SQLite
+call `fdatasync`. A build started elsewhere, or with a `LIBSQLITE3_FLAGS` of
+your own, is as safe, but in the `durable` mode a commit then costs one more
+flush of the disk; add `-DHAVE_FDATASYNC=1` to that variable to avoid it.
 
 Database and event paths in these examples must be fresh. The database may be
 absent, with an existing parent directory. A failed open never falls back to
@@ -723,6 +760,13 @@ topic name has the same two bounds: a PUBLISH past one closes the connection
 (0x90), and a CONNECT whose Will is past one is refused (0x90, return code 3 in
 MQTT 3.1.1).
 
+One SUBSCRIBE is served for as many filters as a client may have subscriptions
+(`mqttiumd_max_subscriptions_per_client`, 16,384 by default): the first ones,
+which are granted or refused as in any SUBSCRIBE. Those behind them are refused,
+each with its own code (0x97, 0x80 in MQTT 3.1.1). A filter given several times
+counts each time. If the last one is refused so, the subscription stays as the
+one before made it.
+
 ## Bounds and transport
 
 The executable reports its profile, `tcp-will-pubsub-v1` or
@@ -750,7 +794,7 @@ with it, at sixteen connections.
 | Writer queue | 32 | 1,024 |
 | Commands in flight | 16 | 16 per sixteen connections, at most 512 |
 | Timers | 512 | 512 per sixteen connections |
-| Stored messages, one for each receiver (`mqttiumd_max_stored_messages`, `references` in the journal) | - | 65,536 by default: seven eighths, 57,344, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 8,192: more than the 4,096 a store keeps by default (`mqttiumd_max_wills`) |
+| Stored messages, one for each receiver that gets it at QoS 1 or 2 or is absent (`mqttiumd_max_stored_messages`, `references` in the journal) | - | 65,536 by default: seven eighths, 57,344, for the messages, and the whole for those the Wills become. The Wills, armed or waiting to be published, may take an eighth of the number, 8,192: more than the 4,096 a store keeps by default (`mqttiumd_max_wills`) |
 | Physical receipts | 8,192 | 65,536 |
 | Closed generations remembered | 8 | 8 |
 | TLS handshakes in progress at once | 8 | 64 per TLS listener (`mqttiumd_tls_max_handshakes`) |
@@ -1075,7 +1119,8 @@ paces QoS 0 per connection
 frames, or fewer if they reach the limit in bytes of the client (above, with
 `mqttiumd_transit_messages_limit`), are in the output queue of a
 connection, which has 256 places, and the
-next ones leave as writes complete. Up to 1,024 deliveries wait for a connection,
+next ones leave once half of these have been written, or as soon as one has when 912 deliveries or more
+wait. Up to 1,024 deliveries wait for a connection,
 in order; past that the oldest is dropped with `output_saturated`. For a required retained replay at QoS 0, a full queue
 leaves the send pending on its original connection. Each generation holds
 up to 16 consumed deliveries. They preserve order while other subscribers
@@ -1125,16 +1170,43 @@ for, or a closed, absent, slow/saturated or undersized one, while the others and
 the controls progress. A local or ambiguous write
 outcome never grants a new attempt on another connection.
 
-A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path, at
-once. Its command stores the value, and one copy for each absent session. A
-Will at QoS 0 does the same once its command is committed: a crash cannot send
-it twice. With delivery shards, a session that comes back counts as absent
-until its CONNACK is queued: its copy then comes before the live messages.
+A QoS 0 PUBLISH with RETAIN reaches the connected sessions by the same path. It
+does not wait for its own command, which stores the value and one copy for each
+absent session, but may wait for older messages of its topic, as said below. A
+Will, whatever its QoS, reaches the connected sessions that get it at QoS 0 by
+the same path, once its command is committed: a crash cannot send it twice. It
+goes to the connection that a session had when the Will was given to the store:
+a client that reconnects before the commit does not get it. With delivery
+shards, a session that comes back counts as absent until its CONNACK is queued:
+its copy then comes before the live messages.
 
 ### The order of QoS 0 messages, and what may be lost
 
-A session receives the messages published at QoS 0 in the order the broker
-received them. When the store holds some for it, published while it was absent
+A session receives the messages sent to it at QoS 0 in the order the broker
+received them from each client on each topic, whatever the QoS at which they were
+published. One published at QoS 1 or 2, or a Will, is sent once the store has
+committed it. Those that the same client publishes on the same topic after it,
+at QoS 0, wait behind it: usually for one commit, for about 10 seconds and a
+commit when an answer of the store is lost, and for as long as the store gives
+no answer at all. What is published on another topic does not wait for them, nor
+does what another client publishes, unless it is retained.
+
+The retained messages of a topic, the retained Wills among them, have one order
+more: they are sent at QoS 0 in the order the broker received them, whoever
+published them. A connected session thus ends on the value that the store holds.
+A retained message waits for the older ones of its topic that were published at
+QoS 1 or 2, or are a Will, and that the store has not answered, and for those
+that wait themselves: as long as above. Its own command does not wait, nor does
+the PUBACK or the PUBREC of its publisher.
+
+A client that subscribes at QoS 1 or 2 gets them in the same order while it keeps
+up: it has had the messages stored for it, it acknowledges those it is sent, and
+its connection takes them. One that is behind can get a message at QoS 0 before
+one published earlier at QoS 1 or 2, or after a later one, on the same topic too.
+So can any client when the store is near its limit or gave no answer. For a topic
+that holds a state, publish at one QoS.
+
+When the store holds QoS 0 messages for a session, published while it was absent
 or copied by its SUBSCRIBE, the live ones wait in the queue of its connection
 until those are sent. They are read in the order of all the stored messages, so
 a session that is slow to acknowledge QoS 1 or 2 messages stored before them
@@ -1148,9 +1220,24 @@ the access rules meanwhile. By the rules then in force, a client that may not
 read its topic does not receive it, and the drop is recorded with
 `access_revoked`.
 
-At QoS 0, a message may be lost, and in four rare cases a client may miss a
+At QoS 0, a message may be lost, and in a few rare cases a client may miss a
 retained value or read an older one after it:
 
+- A message published at QoS 1 or 2 is a QoS 0 message for a client whose
+  subscription is granted QoS 0. A connected client does not get it later if its
+  connection ends before it is sent, or if it is dropped for want of room, in
+  the queue of its connection or while it waits behind another one. A client
+  counts as connected until the broker sees that its connection is lost: at once
+  in most cases, and after one and a half times the Keep Alive at the latest, if
+  the client set one. What is sent to it at QoS 0 before that is lost, also for
+  a session that stays. A client that must lose nothing subscribes at QoS 1.
+- Such a message is acknowledged to its publisher once it is committed, and is
+  then in memory only for a connected client at QoS 0. If the broker stops or
+  crashes before it is sent, the client does not get it after the restart, even
+  if its session stays. At most 1,024 messages wait for a client that is slow to
+  read, and one that takes nothing is closed after `mqttiumd_write_timeout`.
+- A client that closes only its sending side gets no message at QoS 0 from then
+  on, not even one that it published itself just before on a topic that it reads.
 - A session that ends its connection before a message was sent on it does not
   receive it later, with RETAIN or not. It may miss a Will that was being
   committed then, even if it has come back meanwhile.
@@ -1161,22 +1248,24 @@ retained value or read an older one after it:
   second case the message comes after that value, with RETAIN 1 if it is not
   empty, unless the session of its publisher has ended meanwhile, or its
   publisher has sent another message on the topic, even if the client lost that
-  one for want of room.
+  one for want of room. One at QoS 1 or 2, or a Will, counts once it is stored.
 - The queue of a connection is full and drops a retained message. A SUBSCRIBE
   then brings its value before the older messages that still wait.
 - A client that is subscribed sends its SUBSCRIBE again while QoS 0 messages
   still wait to be sent to it, just after it came back for instance. It gets the
   stored value first, with RETAIN 1, then the messages that waited, in their
   order: it reads the newest value, older ones, and the newest again. It ends on
-  the stored value, unless its queue was full.
+  the stored value, unless a message for it was dropped for want of room.
 
 ## Durable obligations delivered at QoS 0
 
-QoS 1/2 admissions atomically include all recipient obligations, also those
-whose effective QoS is 0. Publisher PUBACK/PUBREC success depends on known
-admission, not recipient completion. In this bounded profile an absent
-recipient's QoS 0 obligation may wait durably for its next connection. This
-choice differs from initially QoS 0 traffic and is not a general MQTT mandate.
+QoS 1/2 admissions atomically include all recipient obligations at QoS 1 and 2,
+and at QoS 0 those of the recipients that are absent. A connected recipient at
+QoS 0 gets the message from memory, once the admission is known. Publisher
+PUBACK/PUBREC success depends on known admission, not recipient completion. In
+this bounded profile an absent recipient's QoS 0 obligation may wait durably for
+its next connection. This choice differs from initially QoS 0 traffic and is not
+a general MQTT mandate.
 
 The owner loads payload into bounded RAM, captures the current ConnectionKey,
 and submits conditional, canonical, idempotent ConsumeDelivery. Only known
@@ -1202,7 +1291,9 @@ reference, independently of command-result receipt retirement.
 ## Incoming and outgoing QoS 1/2 guarantees
 
 A positive incoming PUBACK/PUBREC requires known atomic admission. Certain
-refusal may use Quota Exceeded (0x97) or Implementation Specific Error (0x83);
+refusal may use Quota Exceeded (0x97) or Implementation Specific Error (0x83).
+MQTT 3.1.1 has no code for either: the connection is closed without a packet
+(`capacity_exceeded`, or `failure_without_wire_ack` for the second). An
 unknown outcome allows neither success nor certain rejection and keeps the
 OperationId for resolution. Incoming QoS 1 has no durable AwaitPubrel marker,
 no durable exchange charge and no ReleaseInbound; its admission/pending PUBACK
@@ -1311,8 +1402,9 @@ summary). The only bounded re-check is the boot-time timer's fallback
 the coordinator keeps a 20 ms tick.
 
 Correlations/stamps reject stale pages after finish, consumption or takeover.
-Readers validate durable domains before QoS-specific selection, so an invalid
-obligation cannot appear as absent work. Artificial SQL changes after readiness
+The start checks every stored row, and each page of work the rows that it
+gives, so an invalid obligation cannot appear as absent work: it is refused
+when its page is read. Artificial SQL changes after readiness
 are corruption controls, not supported product operations; typed failures stop
 the runtime safely. Payload reads obey separate byte budgets.
 
@@ -1428,6 +1520,22 @@ the last whole snapshot is lost. A periodic snapshot under way at the signal
 is given up and none starts after it, since the last one holds all of it: a
 broker killed during the last one goes back to the snapshot before both.
 
+**Changing the storage mode.** A start in another mode finds what a start in
+the same mode would find, after a clean stop and after a kill. After a kill in
+`log` mode, a start in `durable` mode or in `volatile` mode with snapshots
+first writes a whole image of the store, or two if one was being written: it
+takes that time once, and the memory that `log` mode takes for this store. The
+journal then has `log_checkpoint_saved` with `forced` true. A stop asked for
+meanwhile waits for the image. What a killed run left in a log that `log` mode
+refuses, damaged or of another store, refuses the start in these modes too, and
+the log is kept. A start in these modes while a broker in `log` mode is still
+ending may be refused with `store_log_not_in_image`: start again. `volatile`
+mode without snapshots reads no store.
+
+`mqttiumd policy plan` and `apply` do not write that image. They refuse a
+store that a killed `log` mode left, with `store_log_not_in_image`: start the
+broker on it once and stop it, then run them again.
+
 ## Live receipt retirement
 
 [ADR 0027](decisions/0027-live-receipt-retirement.md) separates result
@@ -1462,9 +1570,11 @@ separate ordinary work and recovery page budget allows 10 MiB per read
 and 2 MiB per field. The startup `receipt_policy` event reports the
 collection row, byte and field limits. A known absolute closure
 returns issuance capacity once; repeated/lost replies never grant credits twice.
-The usual trigger is 64 consumed results. Hole-blocked or empty producers do
-not spin. A deferred fenced Release can consume its terminal result at a full
-window and prepare its new attempt only after collection makes room.
+The usual trigger is 512 consumed results, as many as one pass collects: a
+pass has a commit of its own, which the commands behind it wait for. A kind of
+command without room for one more triggers it sooner. Hole-blocked or empty
+producers do not spin. A deferred fenced Release can consume its terminal result
+at a full window and prepare its new attempt only after collection makes room.
 
 SQLite atomically installs all three monotone guards, deletes bounded receipt/
 fence rows and updates actual receipt accounting. Old OperationIds return
@@ -1584,7 +1694,7 @@ files, each at the `ops` level and once per occurrence
 | `log_store_stalled` | `cause: checkpoint_rename_undetermined`, `recovery: reopen` | a rename's effect could not be told: nothing more is written (writes answered unknown) until the broker is restarted, which reads which checkpoint holds |
 | `log_checkpoint_stalled` | `cause: image_write_pending`, `recovery: automatic` | the log reached twice the checkpoint size while the checkpoint image was still being written: writes are refused at once (operations stay undecided, are resolved later, and are refused or issued again) until the image is written, then the store writes again by itself. At the default size this needs 256 MiB of log during one image write (an overloaded or hung medium); a small configured checkpoint size makes it ordinary |
 | `log_checkpoint_failed` | `cause: <read error>`, `forced: false`, and `refusing_since_ms` while writes are refused | an attempt of the automatic checkpoint failed (no space, an error of the medium in `<db>.mqttiumd-tmp`; a promotion or directory sync that failed; a checkpoint that could not begin, after which the log keeps growing and the next attempt waits for one more checkpoint size of it; or, with `cause: InvalidData`, a state that no start would accept, a defect of the broker with which every attempt fails, while the files keep every acknowledged write): reported once at the failure, without `refusing_since_ms`. After a failed image, if the second segment then reaches its cap, writes are refused there: reported again at that moment with `refusing_since_ms: 0`, then every 30 s with the milliseconds since; attempts go on once a second and the broker keeps serving, its own maintenance writes waiting. A failed promotion or directory sync is not waited for at the cap (see below). Free the space or repair the medium: the end of every run so reported is reported by `log_checkpoint_saved` |
-| `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop) |
+| `log_checkpoint_saved` | `forced: false` | the automatic checkpoint completed after a run of failures (with `forced: true`, the checkpoint of a clean stop, or that of a start in another mode after a kill in `log` mode) |
 
 The checkpoint of a clean stop that fails is reported as
 `log_checkpoint_failed` with its `cause` and `forced: true`, and the stop
@@ -1645,6 +1755,23 @@ still cannot be written (the file system of `<db>.mqttiumd-tmp` full)
 does not start: the open's recovery must write that image first. The
 error names that directory; both segments are kept, and the next start
 after space is freed recovers every acknowledged write.
+
+A `log` store whose start is refused with `"code":"durable_read"`,
+`"cause":"InvalidData"` and `"phase":"Open"` has a file that is damaged. **Do
+not delete `<db>.mlog` nor `<db>.mlog.next`:** messages that were
+acknowledged may be nowhere else. The refused start changed neither.
+
+1. Stop the broker, copy every file whose name begins with that of the
+   database, and keep the copy. Compare the size of each file with its
+   copy: a log that is cut short can open without an error, and what was
+   acknowledged in the missing part is lost.
+2. Start this version. Those before it also refused some logs whose last
+   record a power cut had cut short, though nothing acknowledged was lost.
+   This version opens them.
+3. If it refuses too, restore a backup. Without one, the last resort is to
+   remove `<db>.mlog` and `<db>.mlog.next`, once they are copied. If the
+   database itself is whole, the broker starts from its last checkpoint. What
+   was acknowledged since is lost.
 
 ## System reception
 
@@ -1913,9 +2040,11 @@ a later value or clear of its topic is committed, or once the session of its
 publisher has ended. A client that subscribed between the two issues gets it
 too: a value with RETAIN 1, a clear with RETAIN 0, or 1 with Retain As
 Published. It does not if a later message of the topic was for it meanwhile,
-sent or lost, from the same publisher, or retained and still to be stored. A
-retained Will takes its place in the same order. Its receivers get it once it is
-stored: the retained QoS0 messages of its topic, and no others, wait for that.
+sent or lost, from the same publisher, or retained and still to be stored; one of
+the same publisher at QoS1/2, or its Will, counts once it is stored. A retained
+Will takes its place in the same order. The connected sessions that get them at
+QoS0 get them in the order in which the broker received them (see [their
+order](#the-order-of-qos-0-messages-and-what-may-be-lost)).
 
 Ordinary QoS0 remains volatile. Client QoS0 completion alone is not evidence of
 broker commit, nor is the message at a client that was already connected;
@@ -2062,6 +2191,9 @@ The Wills are read in the order in which their clients connected, in passes over
 those there were when the pass began: newer clients that keep dying do not hold
 back the Will of an older one. A CONNECT that waits for the Will of its ClientID
 asks the store for it once, then again when that Will has gone.
+Between a Will and what other clients publish on its topic, their Wills included,
+no order is promised when the store refused or lost the Will: it is published
+again, after them, and a retained one stays the value of the topic.
 No historical intention row remains after cancellation or admission.
 
 The original Will uses kind 8 actions 5/6 and kind 17 for the admission. The
@@ -2092,10 +2224,11 @@ live RAP bitmap. Older canonical encodings are unchanged. The retained reference
 live obligations, intent consumption and receipt have one commit boundary.
 Same-ClientID CONNECT waits on the durable Will barrier, so that nothing the
 client publishes once back comes before its Will. Messages that fill the store
-do not make it wait, the Will having its place; two causes may, until its
+do not make it wait, the Will having its place; three causes may, until its
 deadline: a retained inventory with no room for a retained Will (another topic,
-or more bytes than the value it replaces), and a Will for more receivers than
-`mqttiumd_max_receivers`. The event `will_connect_deferred`
+or more bytes than the value it replaces), a Will for more receivers than
+`mqttiumd_max_receivers`, and a Will whose answer was lost, for the ten seconds
+until its receipt is asked for. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
 Existing and unrelated connections keep progressing. SQLite schemas 16 and
 17 reject older formats before modification. The [decision](decisions/0037-retained-will.md)

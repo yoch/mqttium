@@ -167,7 +167,7 @@ impl Runtime<'_> {
 
     /// When `schedule_maintenance` queues the receipt maintenance owed:
     /// at once when it is urgent (receipts refused for their window, a
-    /// full collection span, or a build that does not throttle it), else
+    /// collection that it would start, or a build that does not throttle it), else
     /// one tick after the last flush. Nothing while none is owed, while
     /// one is queued, or while the control lane has no room (its untried
     /// inputs make another pass at once).
@@ -186,9 +186,7 @@ impl Runtime<'_> {
         }
         let urgent = !super::throttles_maintenance()
             || self.receipt_pressure_blocked
-            || self.owner.receipt_status().is_some_and(|(_, span, _)| {
-                span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS)
-            });
+            || self.owner.collection_due();
         if urgent {
             Some(now)
         } else {
@@ -201,14 +199,7 @@ impl Runtime<'_> {
     /// or the owner would discard it: `will_discovery_startable`), while
     /// one is queued, or while the control lane has no room.
     pub(super) fn will_discovery_due(&self) -> Option<Instant> {
-        if !self.will_discovery_startable()
-            || self.control_room() == 0
-            || self
-                .control_inputs
-                .iter()
-                .chain(self.inputs.all())
-                .any(|input| matches!(input, Input::DiscoverWills))
-        {
+        if !self.will_discovery_startable() || self.control_room() == 0 || self.will_read_asked() {
             return None;
         }
         if self.owner.will_read_at_once() {
@@ -403,10 +394,9 @@ impl Runtime<'_> {
             && !maintenance_queued
             && crate::writer::CONTROL_QUEUE > control_taken
         {
-            let span = self.owner.receipt_status().map_or(0, |(_, span, _)| span);
             let urgent = !super::throttles_maintenance()
                 || self.receipt_pressure_blocked
-                || span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS);
+                || self.owner.collection_due();
             owed.push((
                 DeadlineSource::Maintenance,
                 if urgent {
@@ -417,10 +407,9 @@ impl Runtime<'_> {
             ));
         }
         // The Will discovery: `discover_work_at`.
-        let discovery_queued = self
-            .control_inputs
-            .iter()
+        let discovery_queued = (self.control_inputs.iter())
             .chain(self.inputs.all())
+            .chain(&self.deferred_inputs)
             .any(|input| matches!(input, Input::DiscoverWills));
         if self.will_discovery_startable()
             && !discovery_queued

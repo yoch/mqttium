@@ -41,6 +41,7 @@ fn pingresp() -> net::Write {
         bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
         payload: None,
         report: net::WriteReport::Complete,
+        live: None,
     }
 }
 

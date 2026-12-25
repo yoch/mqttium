@@ -4,8 +4,8 @@
 mechanism of proposed ADR 0027 and ARC-019/021. It does not extend the broker's
 M1 proof, prove MQTT liveness, or replace SQLite/crash/system reception. The
 existing 52 configurations under `models/m1/` remain unchanged. This directory
-adds twelve expected outcomes: three safety passes, three reachability witnesses
-and six mutations.
+adds fourteen expected outcomes: four safety passes, three reachability
+witnesses and seven mutations.
 
 From `mqttiumd/`:
 
@@ -27,11 +27,15 @@ of old origins behind `EpochLedger.collected_through` is outside it.
 
 The scaled origin window is three issued sequences beyond its **acknowledged
 absolute floor**. New business can use only span two; a continuation operation
-can use the third position. The production bounds are 1024/768, with receipt
-reserve and queue limits described by ADR 0027. The model checks a bounded
-window and independent maintenance capacity, not that those production values
-prove scheduling liveness for arbitrary traffic. No fairness or latency is
-assumed, and `Idle` permits a scheduler that does not make progress.
+can use the third position. `repaired-two-receipts` and
+`mut-receipt-forgets-payload` have one position more for each. With the smaller
+window a receipt that names a payload is always closed before the next payload
+is issued, so nothing there tests that the receipts are looked at. The
+production bounds are 1024/768, with receipt reserve and queue limits described
+by ADR 0027. The model checks a bounded window and independent maintenance
+capacity, not that those production values prove scheduling liveness for
+arbitrary traffic. No fairness or latency is assumed, and `Idle` permits a
+scheduler that does not make progress.
 
 Operation 1 represents a subscription/business command, 2 an admission, 3 a
 continuation and 4 another admission. Publication and payload counters advance
@@ -117,8 +121,10 @@ verifier histories are never read by guards and are not implementation state.
 | `mut-delete-unclosed` | Violate `DeletedOnlyAfterClosure`: delete a row while its durable closure update is omitted. |
 | `mut-old-publication` | Violate `PublicationIdentityUnique`: forget the publication frontier, retaining only live/full-receipt checks. |
 | `mut-old-payload` | Violate `PayloadIdentityUnique`: forget the independent payload frontier. |
+| `mut-receipt-forgets-payload` | Violate `PayloadIdentityUnique`: a payload is looked for among the live publications and below the frontier, but not in the receipts. The publication has settled and its receipt still stands. |
 | `mut-double-credit` | Violate `CreditsExact`: a single-row pass with at least three retained rows returns two credits. |
 | `repaired-wide-replay` | All safety invariants pass across a compact wide digest receipt (`MQDD`), a `ReplayPage` reserving a multi-ID publication range with an unused tail, collection, physical deletion, and adversarial reuse attempts. |
+| `repaired-two-receipts` | All safety invariants pass when the receipts of two publications can stand together. |
 | `mut-drop-replay-page-range` | Violate `PublicationIdentityUnique`: retiring a `ReplayPage` receipt advances `publicationFloor` only to `first_publication` instead of `first_publication + limit - 1`, letting a later admission execute an unused ID from the retired range. |
 
 The mutation configurations must compile and reach their named invariant.

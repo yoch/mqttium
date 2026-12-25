@@ -19,7 +19,7 @@ use mqttiumd_contract::capacity::{
 };
 use mqttiumd_contract::command::{
     AnnotatedPublication, ClaimedPublication, Command, ConsumeDelivery, Costs, DeliveryCause,
-    FinishDelivery, FrozenRecipe, InlineClaim, PayloadRef, Recipe, Target,
+    FinishDelivery, FrozenRecipe, InlineClaim, LAST_KIND, PayloadRef, Recipe, Target,
 };
 use mqttiumd_contract::ids::{
     DeliveryId, LogicalOwnerId, OperationId, OutboundPacketId, PayloadId, PayloadSeq,
@@ -395,7 +395,7 @@ impl<S: DurableStore> Run<'_, S> {
             .encode_canonical(&mut canonical)
             .expect("well formed");
         let bytes = encoded(Some(&properties));
-        let inner = Recipe::decode_canonical(&canonical, 16, 1024).expect("well formed");
+        let inner = Recipe::decode_up_to(LAST_KIND, &canonical, 16, 1024).expect("well formed");
         let recipe = Recipe::AnnotatedPublication(AnnotatedPublication {
             inner: Box::new(inner),
             properties: std::sync::Arc::new(properties),
@@ -602,6 +602,9 @@ impl<S: DurableStore> Run<'_, S> {
                     interval: 1 + self.random.below(20) as u32,
                 },
             );
+        }
+        if qos != Qos::AtMostOnce && !targets.is_empty() && self.random.below(2) == 0 {
+            command = expiry::claiming(command, &[(0, self.sequence as u16)]);
         }
         let (command, properties) = self.annotated(command);
         let described = topic.len() as u64 + properties;

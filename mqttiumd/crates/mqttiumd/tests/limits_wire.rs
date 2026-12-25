@@ -42,8 +42,6 @@ const CONNECTIONS: usize = 4_096;
 
 /// Quota exceeded.
 const QUOTA_EXCEEDED: u8 = 0x97;
-/// Unspecified error: a CONNECT whose Will has no place.
-const UNSPECIFIED: u8 = 0x80;
 /// Infinite Session Expiry Interval.
 const KEEP: u32 = 0xFFFF_FFFF;
 
@@ -963,11 +961,25 @@ fn small_limits_of_subscriptions() {
         assert_eq!(one.subscribe(1, &[("a", 1), ("b", 1)]), vec![1, 1]);
         assert_eq!(one.subscribe(2, &[("c", 1)]), vec![QUOTA_EXCEEDED]);
         assert_eq!(one.subscribe(3, &[("b", 0)]), vec![0]);
+        // One packet is worth as many filters as a client may have, those that
+        // repeat another too: the last one is refused, so "a" keeps QoS 1. Each
+        // filter has its code (MQTT-3.8.4-6), which may say that the
+        // subscription failed (MQTT-3.8.4-7).
+        let repeated = one.subscribe(5, &[("b", 0), ("a", 1), ("a", 0)]);
+        assert_eq!(repeated, vec![0, 1, QUOTA_EXCEEDED]);
         let (mut two, _) = Client::session(addr, "two", true, 0);
         assert_eq!(two.subscribe(1, &[("a", 1)]), vec![1]);
         assert_eq!(two.subscribe(2, &[("b", 1)]), vec![QUOTA_EXCEEDED]);
         assert_eq!(one.unsubscribe(4, &["b"]), vec![0]);
         assert_eq!(two.subscribe(3, &[("b", 1)]), vec![1]);
+        // MQTT 3.1.1 has one code for it (MQTT-3.8.4-5).
+        assert_eq!(two.unsubscribe(4, &["a", "b"]), vec![0, 0]);
+        let mut old = Client::open(addr, "old");
+        old.send(&packet(0x10, b"\0\x04MQTT\x04\x02\0\0\0\x03old"));
+        assert_eq!(old.expect(0x20), [0, 0]);
+        old.send(&packet(0x82, b"\0\x01\0\x01a\x01\0\x01a\0\0\x01a\x02"));
+        assert_eq!(old.expect(0x90), [0, 1, 1, 0, 0x80]);
+        old.disconnect();
         one.disconnect();
         two.disconnect();
     });
@@ -1128,8 +1140,8 @@ fn a_small_limit_of_retained_messages() {
     });
 }
 
-/// `mqttiumd_max_wills` 1: a second client with a Will is refused, one
-/// without is served, and the first one's end leaves its place.
+/// `mqttiumd_max_wills` 1: a second client with a Will is refused for the
+/// quota, one without is served, and the first one's end leaves its place.
 #[test]
 fn a_small_limit_of_wills() {
     small("mqttiumd_max_wills 1\n", |broker| {
@@ -1141,7 +1153,7 @@ fn a_small_limit_of_wills() {
         };
         let (_, reason, first) = try_session(addr, "first", 0, Some(&will));
         assert_eq!(reason, 0);
-        refused(addr, "second", Some(&will), UNSPECIFIED);
+        refused(addr, "second", Some(&will), QUOTA_EXCEEDED);
         Client::session(addr, "without", true, 0).0.disconnect();
         first.disconnect();
         let second = once_free(|| {
@@ -1497,14 +1509,15 @@ fn a_small_limit_of_receivers() {
 // -- 1. References -------------------------------------------------------------
 
 /// The message references the messages may hold (57,344, seven eighths of
-/// 65,536): offline QoS 1 obligations hold all but one; a publication to two
-/// online subscribers (QoS 0 and QoS 1) needs two and is refused whole
-/// (PUBACK 0x97, `publication_rejected`), neither subscriber receiving it; the
-/// publication that takes the last reference is accepted, the next refused.
+/// 65,536): offline QoS 1 obligations hold all but one; a publication to three
+/// online subscribers needs two, for those at QoS 1, and is refused whole
+/// (PUBACK 0x97, `publication_rejected`): no subscriber receives it, not even
+/// the one at QoS 0, which holds no reference. The publication that takes the
+/// last reference is accepted, the next refused.
 /// A client is cut there, its Will for one of the held sessions: the Will is
 /// published, and the client comes back. When that session drains its 113
 /// deliveries, exactly 112 references are usable again, and the mixed
-/// publication is then admitted and served to both.
+/// publication is then admitted and served to all three.
 #[test]
 fn references_at_their_limit() {
     let broker = Broker::start(&[]);
@@ -1525,15 +1538,18 @@ fn references_at_their_limit() {
     elapsed(start, "held sessions");
     let (mut zero, _) = Client::session(addr, "mixed-zero", true, 0);
     assert_eq!(zero.subscribe(1, &[("mixed", 0)]), vec![0]);
-    let (mut one, _) = Client::session(addr, "mixed-one", true, 0);
-    assert_eq!(one.subscribe(1, &[("mixed", 1)]), vec![1]);
+    let mut ones = ["mixed-one", "mixed-two"].map(|name| {
+        let (mut client, _) = Client::session(addr, name, true, 0);
+        assert_eq!(client.subscribe(1, &[("mixed", 1)]), vec![1]);
+        client
+    });
     let (mut source, _) = Client::session(addr, "source", true, 0);
     // 56 x 1,023 + 55 = 57,343 references: one left.
     assert_eq!(56 * HELD + 55, REFERENCES / 8 * 7 - 1);
     let most = source.publish1_many("held/most", false, None, &payloads("most", 56));
     assert!(most.iter().all(|&r| r == 0), "held/most: {most:02x?}");
-    let ones = source.publish1_many("held/one", false, None, &payloads("one", 55));
-    assert!(ones.iter().all(|&r| r == 0), "held/one: {ones:02x?}");
+    let last = source.publish1_many("held/one", false, None, &payloads("one", 55));
+    assert!(last.iter().all(|&r| r == 0), "held/one: {last:02x?}");
     elapsed(start, "57,343 references held");
 
     // Two references needed, one left: refused whole.
@@ -1552,7 +1568,9 @@ fn references_at_their_limit() {
         "no certain refusal of the admission"
     );
     zero.silent_for(Duration::from_millis(200));
-    one.silent_for(Duration::from_millis(200));
+    for one in &mut ones {
+        one.silent_for(Duration::from_millis(200));
+    }
     // The last reference, then none.
     assert_eq!(
         source.publish1("held/one", false, 1, None, b"last"),
@@ -1616,17 +1634,15 @@ fn references_at_their_limit() {
         source.publish1("mixed", false, 1, None, b"capacity-restored"),
         0
     );
-    let (z, o) = (zero.next_message(), one.next_message());
-    assert_eq!(
-        (z.payload.as_slice(), z.qos),
-        (&b"capacity-restored"[..], 0)
-    );
-    assert_eq!(
-        (o.payload.as_slice(), o.qos),
-        (&b"capacity-restored"[..], 1)
-    );
-    zero.silent_for(Duration::from_millis(150));
-    one.silent_for(Duration::from_millis(150));
+    let [first, second] = &mut ones;
+    for (reader, qos) in [(&mut zero, 0), (first, 1), (second, 1)] {
+        let value = reader.next_message();
+        assert_eq!(
+            (value.payload.as_slice(), value.qos),
+            (&b"capacity-restored"[..], qos)
+        );
+        reader.silent_for(Duration::from_millis(150));
+    }
     elapsed(start, "references");
 }
 
@@ -3384,7 +3400,7 @@ fn the_tls_connection_limit() {
 
 /// Three TLS clients take nothing of what they are sent, and the message of
 /// another needs the room of two of them. One sends a long record meanwhile,
-/// 4 KiB per second: it is not silent, and stays. The two that are closed send
+/// 2 KiB per second: it is not silent, and stays. The two that are closed send
 /// nothing, and 200 bytes of their record per second.
 #[test]
 fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
@@ -3400,16 +3416,19 @@ fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
     let pki = tls::pki(&dir, &ids);
     // 2 MiB for the stored messages: three of `all`, or one and that of `other`.
     let broker = tls::broker(&pki, "mqttiumd_transit_messages_limit 6M\n");
-    let open = |id: &str, expiry: u32| {
+    let secured = || {
         let tcp = TcpStream::connect(broker.addr).unwrap();
         // Small, so that the sockets hold less than what is sent.
         let socket = socket2::SockRef::from(&tcp);
         socket.set_recv_buffer_size(65_536).unwrap();
-        let mut client = tls::TlsClient::open_on(tcp, &pki.config).unwrap();
+        tls::TlsClient::open_on(tcp, &pki.config).unwrap()
+    };
+    let enter = |mut client: tls::TlsClient, id: &str, expiry: u32| {
         client.send(&connect(id, expiry == 0, expiry, None));
         assert_eq!(client.read().expect("CONNACK").0, 0x20);
         client
     };
+    let open = |id: &str, expiry: u32| enter(secured(), id, expiry);
     let subscribed = |id: &str, expiry: u32, topic: &str| {
         let mut client = open(id, expiry);
         client.send(&subscribe(1, &[(&format!("{TOPIC}/{topic}"), 1)]));
@@ -3435,14 +3454,17 @@ fn a_tls_client_that_sends_a_long_record_slowly_is_not_silent() {
     let message = publish("atelier/capteur-1/etat", 1, false, 1, None, &[b'x'; 20_000]);
     let (sent, few) = (sender.seal(&message), little.seal(&message));
     let (first, rest) = sent.split_at(16 * 1024 + 22);
+    // Its handshake can be long on a machine that is busy.
+    let other = secured();
     std::thread::scope(|scope| {
         let other = scope.spawn(|| {
-            std::thread::sleep(PAUSE);
-            let first = open("other", 3_600).read().expect("its message");
+            let mut other = enter(other, "other", 3_600);
+            let first = other.read().expect("its message");
             assert_eq!(first.0, 0x32);
         });
-        // Four seconds for a record; the silent have two.
-        for (part, few) in first.chunks(first.len().div_ceil(16)).zip(few.chunks(50)) {
+        // Eight seconds for a record: the second client is closed after four, a
+        // little later on a machine that is busy.
+        for (part, few) in first.chunks(first.len().div_ceil(32)).zip(few.chunks(50)) {
             sender.send_sealed(part).expect("closed while it sends");
             // This one is closed on the way.
             let _ = little.send_sealed(few);

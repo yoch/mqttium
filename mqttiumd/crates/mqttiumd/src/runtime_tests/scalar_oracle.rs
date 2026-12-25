@@ -123,6 +123,7 @@ fn the_oracle_catches_each_defect_of_the_will_barriers() {
         let pending = |awaiting, retry_at| PendingWillConnect {
             connect: connect_packet(b"oracle-barrier"),
             awaiting,
+            answered: false,
             reported_pending: true,
             retry_at: Some(retry_at),
         };
@@ -193,6 +194,7 @@ fn the_oracle_catches_an_omission_hidden_behind_an_earlier_obligation() {
             PendingWillConnect {
                 connect: connect_packet(b"oracle-hidden-barrier"),
                 awaiting: false,
+                answered: false,
                 reported_pending: true,
                 retry_at: Some(now + Duration::from_millis(80)),
             },

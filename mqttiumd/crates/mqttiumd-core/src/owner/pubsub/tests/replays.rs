@@ -1,8 +1,11 @@
 //! Retained replays that come in pages (`Owner::replays`).
 use super::order::{PUBLISHER, at, claimable, is_claimed, item, persisted, publish, scan, stored};
 use super::*;
+use crate::contract::live::Qos0Frame;
 use crate::contract::message_expiry::ExpiredDelivery;
-use crate::contract::pubsub::{FilterList, Qos0Origin, SubscriptionFilter, SubscriptionOptions};
+use crate::contract::pubsub::{
+    FilterList, LiveOrigin, Qos0Origin, SubscriptionFilter, SubscriptionOptions,
+};
 use crate::contract::replay_page::{PAGE_SIZE, ReplayPage};
 
 /// The answer to the read `effect` of the target's stored work: `items`, the
@@ -499,13 +502,18 @@ fn sent_and_dropped(
                     },
                 )),
                 Effect::EmitQos0 {
-                    origin: Qos0Origin::Volatile { publication },
+                    frame: Qos0Frame::Live(live),
                     ..
-                } => sent.push(publication.ingress_order),
+                } => match live.origin() {
+                    LiveOrigin::Volatile { publication } => sent.push(publication.ingress_order),
+                    will => panic!("{will:?}"),
+                },
                 Effect::Qos0Dropped {
-                    origin: Qos0Origin::Volatile { publication },
+                    origin: Qos0Origin::Live(LiveOrigin::Volatile { publication }),
                     ..
                 } => dropped.push(publication.ingress_order),
+                // Its window is full: nothing is written here.
+                Effect::AwaitOutput { .. } => {}
                 other => panic!("{other:?}"),
             }
         }

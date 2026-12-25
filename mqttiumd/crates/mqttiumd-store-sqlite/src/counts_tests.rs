@@ -1,5 +1,6 @@
 //! The counts of the stored sessions and routes are those of the file, and
-//! an operation does not count the rows to know them.
+//! an operation does not count the rows to know them. The sessions that the
+//! store remembers it has checked are sessions of the file.
 
 use std::path::PathBuf;
 
@@ -114,6 +115,25 @@ impl Bench {
                 reason: SessionEndReason::Disconnect,
             },
         )
+    }
+
+    /// The first page of the queue of `session`: it has no message.
+    fn read(&self, session: SessionId) {
+        let page = self.world.store.read_work(session, None, 1).expect("page");
+        assert!(page.items.as_slice().is_empty() && page.next.is_none());
+    }
+
+    /// The sessions that the store remembers it has checked, once other
+    /// connections' commits are taken into account. Each must be in the file.
+    fn checked(&mut self, after: &str) -> usize {
+        let store = &mut self.world.store;
+        let caches = store.caches.get_mut();
+        caches.sync(&store.conn).expect("sync");
+        for &session in &caches.work_verified {
+            let stored = session_row(&store.conn, session).expect("session");
+            assert!(stored.is_some(), "{session:?} has ended, after {after}");
+        }
+        caches.work_verified.len()
     }
 
     /// Each topic subscribed or unsubscribed by `session`.
@@ -260,7 +280,7 @@ fn a_known_count_is_that_of_the_file_after_any_operation() {
         random ^= random << 17;
         (random % bound as u64) as usize
     };
-    let mut known = [0usize; 2];
+    let (mut known, mut checked) = ([0usize; 2], 0);
     let (mut committed, mut refused, mut mixed_groups) = (0, 0, 0);
     let steps = 900;
     for step in 0..steps {
@@ -286,6 +306,12 @@ fn a_known_count_is_that_of_the_file_after_any_operation() {
             })
             .collect();
         let members: Vec<&Command> = commands.iter().collect();
+        // One page read before the step, and one after it, which was asked for
+        // before: its session may have ended.
+        let [before, late] = [0; 2].map(|_| bench.guard(CLIENTS[below(CLIENTS.len())]));
+        if let Some(guard) = before {
+            bench.read(guard.session);
+        }
         let kind = match below(12) {
             0 => {
                 let client = CLIENTS[below(CLIENTS.len())];
@@ -346,6 +372,10 @@ fn a_known_count_is_that_of_the_file_after_any_operation() {
                 "commands"
             }
         };
+        if let Some(guard) = late {
+            bench.read(guard.session);
+        }
+        checked += bench.checked(&format!("step {step}, {kind}"));
         let now = bench.exact(&format!("step {step}, {kind}"));
         for (known, now) in known.iter_mut().zip(now) {
             *known += usize::from(now);
@@ -353,9 +383,37 @@ fn a_known_count_is_that_of_the_file_after_any_operation() {
     }
     // The walk went through what it is for.
     assert!(known.iter().all(|&n| n > steps / 3), "known {known:?}");
+    assert!(checked > steps, "{checked} sessions checked, all steps");
     assert!(committed > 200, "{committed} committed");
     assert!(refused > 50, "{refused} refused");
     assert!(mixed_groups > 10, "{mixed_groups} groups with both");
+}
+
+/// Clients come with a clean start, read their queue and leave: the store
+/// remembers those that stay, and none of the others.
+#[test]
+fn a_session_that_ended_is_not_remembered() {
+    let mut bench = Bench::new("remembered", 8);
+    bench.read(bench.world.b);
+    for n in 0..40u32 {
+        let client = format!("clean-{}", n % 2);
+        let open = bench.open(client.as_bytes(), None, true);
+        assert!(bench.world.store.apply(&open).committed_now());
+        let first = bench.guard(client.as_bytes()).expect("open");
+        bench.read(first.session);
+        // The same client again, with a clean start: the session is another.
+        let open = bench.open(client.as_bytes(), Some(first), true);
+        assert!(bench.world.store.apply(&open).committed_now());
+        let second = bench.guard(client.as_bytes()).expect("open");
+        assert_ne!(first.session, second.session);
+        bench.read(second.session);
+        assert_eq!(bench.checked("a clean start"), 2, "client {n}");
+        let close = bench.close(second);
+        assert!(bench.world.store.apply(&close).committed_now());
+        // A page asked for before the end.
+        bench.read(second.session);
+        assert_eq!(bench.checked("an end"), 1, "client {n}");
+    }
 }
 
 /// Sessions created and deleted by administration count for the next

@@ -191,7 +191,7 @@ pub(super) fn bounds(recipe: &Recipe) -> Result<Option<IdentityBounds>, Fault> {
     if let Some(wide) = recipe.wide() {
         return Ok(one(wide.publication(), wide.message().payload.id));
     }
-    if let Recipe::WillPublication(a) = recipe {
+    if let Recipe::WillPublication(a) = recipe.inner_publication() {
         return Ok(one(a.publication, a.payload.id));
     }
     if let Some(a) = recipe.admission() {
@@ -281,7 +281,7 @@ pub(super) fn receipt_bounds(
         let valid = match decision {
             Decision::Rejected(_) => bounds.burned_when_refused(),
             Decision::Committed(CommitFacts::WillPublished { will, publication }) => {
-                matches!(&recipe,Recipe::WillPublication(a) if a.will==will && a.publication==publication)
+                matches!(recipe.inner_publication(),Recipe::WillPublication(a) if a.will==will && a.publication==publication)
             }
             Decision::Committed(CommitFacts::PublicationAdmitted {
                 publication,

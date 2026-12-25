@@ -66,6 +66,7 @@ fn an_unrelated_open_joins_the_groups_of_queued_expiries() {
         runtime
             .connect(newcomer, connect_packet(b"newcomer"))
             .unwrap();
+        settings_applied(runtime);
         let deadline = Instant::now() + PATIENCE;
         while !runtime.will_connects.is_empty() && Instant::now() < deadline {
             runtime.writer_results().unwrap();
@@ -367,12 +368,11 @@ fn reconnect_waiting_behind_live_expiries(
 }
 
 /// A retained Will that comes due while a retained QoS 0 message is with the
-/// store goes behind it (record 0071). It waits in the box for that answer
-/// and is not read again meanwhile, though a CONNECT waits for it: over 50
-/// passes on a frozen clock, at most one read is asked. Then the Will goes,
-/// and the client is served.
+/// store goes behind it, by the same lane (record 0071). It is not read again
+/// meanwhile, though a CONNECT waits for it: over 50 passes on a frozen clock,
+/// at most one read is asked. The store takes both, and the client is served.
 #[test]
-fn a_retained_will_goes_once_the_retained_message_before_it_is_stored() {
+fn a_retained_will_goes_behind_the_retained_message_before_it() {
     let clock = Arc::new(FakeClock::new(sample(0)));
     with_runtime_clock(128, clock.clone(), |runtime, _| {
         let (holder, mut first) = peer(runtime);
@@ -474,10 +474,10 @@ fn a_retained_will_goes_once_the_retained_message_before_it_is_stored() {
         );
         assert!(runtime.owner.will_status().admission_pending, "{state}");
         assert!(awaits_its_will(runtime, reconnect), "{state}");
-        assert_eq!(held_persists.len(), 1, "{state}");
+        assert_eq!(held_persists.len(), 2, "{state}");
         assert!(
             reads <= 1,
-            "{reads} reads of the Will inventory were asked over 50 passes while the Will waited in the box"
+            "{reads} reads of the Will inventory were asked over 50 passes while the Will was with the store"
         );
         // The store takes the message, then the Will.
         for request in held_persists.drain(..) {

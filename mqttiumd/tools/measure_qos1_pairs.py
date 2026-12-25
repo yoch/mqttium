@@ -3,7 +3,8 @@
 
 PAIRS publishers each send MESSAGES QoS 1 publications to a topic of their
 own, keeping WINDOW of them unacknowledged; one subscriber per topic
-subscribes at QoS 1 and acknowledges every PUBLISH it receives. The broker
+subscribes at QoS 1 and acknowledges every PUBLISH it receives, or reads at
+QoS 0 with `--read-qos 0` and answers nothing. The broker
 runs on the volatile store by default, so that synchronous writes do not
 hide the cost of the core (report 0043).
 
@@ -114,17 +115,18 @@ def connect(address: tuple[str, int], client: bytes) -> tuple[socket.socket, Rea
     return stream, reader
 
 
-def subscriber(address, index: int, messages: int, ready: threading.Event, counts: list) -> None:
+def subscriber(address, index: int, messages: int, qos: int, ready: threading.Event, counts: list) -> None:
     stream, reader = connect(address, b"measure-q1-sub-%d" % index)
-    stream.sendall(packet(0x82, bytes([0, 1, 0]) + text(b"measure/q1/%d" % index) + bytes([1])))
+    stream.sendall(packet(0x82, bytes([0, 1, 0]) + text(b"measure/q1/%d" % index) + bytes([qos])))
     received = 0
     for first, body in reader.packets():
         if first >> 4 == 9:
             ready.set()
             continue
         if first >> 4 == 3:
-            topic_length = int.from_bytes(body[:2], "big")
-            stream.sendall(puback(body[2 + topic_length:4 + topic_length]))
+            if first & 6:
+                topic_length = int.from_bytes(body[:2], "big")
+                stream.sendall(puback(body[2 + topic_length:4 + topic_length]))
             received += 1
             if received == messages:
                 counts[index] = received
@@ -165,7 +167,8 @@ def measure(args: argparse.Namespace) -> dict:
         ready = [threading.Event() for _ in range(args.pairs)]
         counts = [0] * args.pairs
         ends = [0.0] * args.pairs
-        subscribers = [threading.Thread(target=subscriber, args=(address, i, args.messages, ready[i], counts),
+        subscribers = [threading.Thread(target=subscriber,
+                                        args=(address, i, args.messages, args.read_qos, ready[i], counts),
                                         daemon=True) for i in range(args.pairs)]
         for thread in subscribers:
             thread.start()
@@ -189,6 +192,7 @@ def measure(args: argparse.Namespace) -> dict:
             "messages": args.messages,
             "window": args.window,
             "payload_bytes": args.payload,
+            "read_qos": args.read_qos,
             "storage": args.storage,
             "received": received,
             "acked_per_second": round(args.pairs * args.messages / elapsed) if elapsed > 0 else None,
@@ -211,6 +215,7 @@ def main() -> int:
     parser.add_argument("--window", type=int, default=8,
                         help="publications in flight per publisher; the broker announces 8")
     parser.add_argument("--payload", type=int, default=64, help="payload bytes of each message")
+    parser.add_argument("--read-qos", type=int, default=1, choices=(0, 1), help="QoS of the subscriptions")
     parser.add_argument("--storage", default="volatile", choices=("durable", "log", "volatile"))
     parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()

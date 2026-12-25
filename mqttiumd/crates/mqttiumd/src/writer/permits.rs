@@ -1,6 +1,6 @@
 //! Reply permits: the room a coordinator reserves for the answer of a
-//! control request before the request is accepted (lifecycle and Will
-//! commands and their resolutions, receipt collections), and for the page
+//! control request before the request is accepted (lifecycle commands and
+//! their resolutions, receipt collections), and for the page
 //! of a read of a session's stored work before the core emits the read.
 //!
 //! A permit is taken from its coordinator's pool before the request is
@@ -24,9 +24,9 @@ use std::sync::{Arc, Mutex};
 /// The pools of one coordinator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Pool {
-    /// A lifecycle or Will `Persist`.
+    /// A lifecycle `Persist`.
     Persist,
-    /// A lifecycle or Will `ResolveAndFence`.
+    /// A lifecycle `ResolveAndFence`.
     Resolve,
     /// A receipt collection: the coordinator's dedicated collector slot.
     Collector,

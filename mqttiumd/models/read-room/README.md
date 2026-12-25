@@ -42,7 +42,7 @@ of its tests.
    has two seconds for it**, from the moment it is seen to have it. What it had
    then is counted. A client that has taken nothing after its two seconds, not
    even at a last attempt to write to it, is closed. One that has taken some, or
-   all that it had, has two seconds again. If somebody has waited two seconds
+   all that it had, has two seconds again. If somebody has waited four seconds
    and no read has been under way in all that time, those that take some are
    closed too, the least advanced first, once each client has had its time. No
    more are closed than the need asks for. The first in the line is tried again
@@ -428,7 +428,7 @@ In the code before, `RoomNote::close` ended the connection itself:
 - The window of a client is the same on each of its connections.
 - Times have no length here: each ends at any moment after it began. That the
   first in the line waits 2 s for silent clients, as many times as they fill the
-  part, and 4 s at most for the others, follows from the rules, as no other read
+  part, and 6 s at most for the others, follows from the rules, as no other read
   starts while it waits, but is not checked.
 - How a silent client is told from the others is in `MWriteAttempt`, which has
   no line and no contents: the lack of room comes and goes there as it likes.
@@ -447,7 +447,9 @@ In the code before, `RoomNote::close` ended the connection itself:
   takes (rule 9): only the end of what it had when its time began spares it.
 - Bytes. "Nothing" is less than 1 KiB, which a client takes at once or never
   here. Those that take some are closed in any order: that the least advanced is
-  the first is not said.
+  the first is not said, nor that the system may take some for a client that
+  reads nothing. Hence the four seconds of rule 9. Test:
+  `one_for_which_only_the_system_takes_bytes_is_closed_before_one_that_sends`.
 - Above the threshold the owner knows of each write when it ends. The code may
   ask for one report for several writes.
 - A message at QoS 0 leaves the store and is written in one step. How many are

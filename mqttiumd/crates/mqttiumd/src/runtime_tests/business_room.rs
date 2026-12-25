@@ -430,9 +430,9 @@ fn every_connections_window_awaits_its_acknowledgements() {
 /// sink's refusals). The writer is held on the business requests it reads
 /// (`hold-ordinary`) and the in-flight limit is one: a publisher's first
 /// QoS 1 publication is in flight, the second one's `Persist` waits at the
-/// head of the box, and another connection's PINGRESPs fill the box
+/// head of the box, and another connection's publications fill the box
 /// behind it. The coordinator is served until nothing moves; then only the
-/// writer is released: both PUBACKs and every PINGRESP must arrive.
+/// writer is released: every PUBACK must arrive.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn the_writer_alone_releases_the_in_flight_limit() {
@@ -453,7 +453,7 @@ fn the_writer_alone_releases_the_in_flight_limit() {
         assert!(renewed.is_ok(), "{renewed:?}");
         let (publisher, mut publisher_client) =
             connected_without_keep_alive(runtime, b"held-publisher");
-        let (pinger, mut pinger_client) = connected_without_keep_alive(runtime, b"held-pinger");
+        let (other, mut other_client) = connected_without_keep_alive(runtime, b"held-other");
         std::fs::write(controls.join("hold-ordinary"), b"").unwrap();
         runtime.set_in_flight_limit(1);
         for id in 1..=2u8 {
@@ -474,11 +474,13 @@ fn the_writer_alone_releases_the_in_flight_limit() {
             thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(runtime.inflight.len(), 1, "{}", runtime.rest_report());
-        let mut pings = 0;
-        while runtime.deferred_inputs.is_empty() && pings < 64 {
-            runtime.packet(pinger, 0xc0, Vec::new()).unwrap();
+        let mut others = 0;
+        while runtime.deferred_inputs.is_empty() && others < 64 {
+            others += 1;
+            runtime
+                .packet(other, 0x32, vec![0, 1, b'o', 0, others, 0, b'v'])
+                .unwrap();
             round(runtime, Instant::now());
-            pings += 1;
         }
         assert!(!runtime.deferred_inputs.is_empty(), "the box is not full");
         // Quiescence: nothing moves while the writer is held.
@@ -486,14 +488,15 @@ fn the_writer_alone_releases_the_in_flight_limit() {
             round(runtime, Instant::now());
         }
         assert!(super::page_admission::received(&mut publisher_client).is_empty());
-        assert!(super::page_admission::received(&mut pinger_client).is_empty());
+        assert!(super::page_admission::received(&mut other_client).is_empty());
         // Only the writer is released.
         std::fs::remove_file(controls.join("hold-ordinary")).unwrap();
         let pubacks = frames_of(runtime, &mut publisher_client, 0x40, 2);
-        let pingresps = frames_of(runtime, &mut pinger_client, 0xd0, pings);
+        let others = usize::from(others);
+        let other_pubacks = frames_of(runtime, &mut other_client, 0x40, others);
         assert_eq!(
-            (pubacks, pingresps),
-            (2, pings),
+            (pubacks, other_pubacks),
+            (2, others),
             "{}",
             runtime.rest_report()
         );
@@ -916,36 +919,17 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
         );
         assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
         runtime.set_in_flight_limit(WRITER_INPUTS - ROOM);
-        let (_, mut subscriber) = super::page_admission::subscriber(
+        let (reader, mut subscriber) = super::page_admission::subscriber(
             runtime,
             b"held-subscriber",
-            8,
+            1,
             SessionExpiry::Never,
             b'r',
         );
         let (publisher, mut publisher_client) = connected(runtime, b"held-publisher");
-        // A publication that expires: its delivery is claimed by a command
-        // of its own, and the answer of that command is held back.
-        runtime.hold_delivery_claimed = true;
-        runtime
-            .packet(
-                publisher,
-                0x32,
-                vec![0, 1, b'r', 0, 1, 5, 0x02, 0, 0, 0, 60, b'v'],
-            )
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while runtime.held_results.is_empty() && Instant::now() < deadline {
-            round(runtime, Instant::now());
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(
-            runtime.held_results.len(),
-            1,
-            "{mode:?}: no answer of a claim held"
-        );
-        let first = frames_of(runtime, &mut publisher_client, 0x40, 1);
-        for id in 2..=ROOM as u8 + 1 {
+        let clients = [&mut subscriber, &mut publisher_client];
+        super::release_path::hold_the_answer_of_a_claim(runtime, reader, publisher, clients, b'r');
+        for id in 1..=ROOM as u8 {
             runtime
                 .packet(publisher, 0x32, vec![0, 1, b'x', 0, id, 0, b'v'])
                 .unwrap();
@@ -957,8 +941,8 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
         let after = frames_of(runtime, &mut publisher_client, 0x40, ROOM - before);
         let delivered = frames_of(runtime, &mut subscriber, 0x32, 1);
         assert_eq!(
-            (first, before + after, delivered),
-            (1, ROOM, 1),
+            (before + after, delivered),
+            (ROOM, 1),
             "{mode:?}: {}",
             runtime.rest_report()
         );

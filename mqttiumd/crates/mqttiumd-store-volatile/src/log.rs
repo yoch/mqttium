@@ -1371,14 +1371,94 @@ impl LogStore {
         policy: Option<StoragePolicy>,
         require_existing: bool,
     ) -> Result<Self, OpenError> {
-        Self::open_with_points(
+        Self::open_for(
             path,
             incarnation,
-            run.into(),
+            &run.into(),
             policy,
             require_existing,
             Points::default(),
         )
+    }
+
+    /// Whether the log beside the image at `path` may hold what the image does
+    /// not. A clean stop leaves a log without a frame, which holds nothing,
+    /// whatever store it is of. Nothing is changed.
+    ///
+    /// Without the lock of the store, the answer is that of a moment: a run
+    /// that lives may write more.
+    pub fn holds_more(path: &Path) -> Result<bool, OpenError> {
+        let wal_path = wal_path_for(path);
+        if !names_nothing(&next_path_for(path)) {
+            return Ok(true);
+        }
+        match named(&wal_path).map_err(OpenError::WriterLock)? {
+            Named::Missing => return Ok(false),
+            Named::File(_) => {}
+            Named::Other => return Ok(true),
+        }
+        let mut file = File::open(&wal_path).map_err(OpenError::WriterLock)?;
+        let len = file.metadata().map_err(OpenError::WriterLock)?.len();
+        Ok(read_wal_header(&file).is_err()
+            || !path.try_exists().map_err(OpenError::WriterLock)?
+            || !remaining_is_all_zero(&mut file, WAL_HEADER_LEN, len)?)
+    }
+
+    /// Refuses a store whose log [`holds_more`](Self::holds_more) than its
+    /// image, to one that opens the image alone and has the lock. The name of
+    /// the log is made durable: if a power loss gave it back to the log before
+    /// it, the images written since would follow neither.
+    pub fn holds_no_more(path: &Path) -> Result<(), OpenError> {
+        if Self::holds_more(path)? {
+            return Err(OpenError::LogHoldsMore);
+        }
+        if names_nothing(&wal_path_for(path)) {
+            return Ok(());
+        }
+        sync_parent_dir(path)
+    }
+
+    /// Writes what the log beside the image at `path` holds into the image,
+    /// as a start and a clean stop of this store do: the other stores read
+    /// the image alone. `false`: it held nothing. One that holds something and
+    /// that the open refuses is refused here too, as is a store that `run`
+    /// does not hold, and no file is changed.
+    pub fn take_in(
+        path: &Path,
+        run: &RunLimits,
+        policy: Option<&StoragePolicy>,
+    ) -> Result<bool, OpenError> {
+        Self::take_in_with_points(path, run, policy, Points::default())
+    }
+
+    /// [`take_in`](Self::take_in) with a hook at the store points.
+    #[cfg(feature = "log-write-points")]
+    pub fn take_in_with_store_hook(
+        path: &Path,
+        run: &RunLimits,
+        policy: Option<&StoragePolicy>,
+        hook: StoreHook,
+    ) -> Result<bool, OpenError> {
+        Self::take_in_with_points(path, run, policy, Points { hook: Some(hook) })
+    }
+
+    fn take_in_with_points(
+        path: &Path,
+        run: &RunLimits,
+        policy: Option<&StoragePolicy>,
+        points: Points,
+    ) -> Result<bool, OpenError> {
+        if !Self::holds_more(path)? {
+            return Ok(false);
+        }
+        if !path.try_exists().map_err(OpenError::WriterLock)? {
+            return Err(OpenError::Corrupt);
+        }
+        // Never used: the store exists.
+        let incarnation = StoreIncarnation::new(1);
+        // Under the limits it has: the store that opens next takes its own.
+        Self::open_with_points(path, incarnation, run, policy.cloned(), true, points)?.compact()?;
+        Ok(true)
     }
 
     /// [`open_or_create`](Self::open_or_create) with a hook at the store
@@ -1392,10 +1472,10 @@ impl LogStore {
         require_existing: bool,
         hook: StoreHook,
     ) -> Result<Self, OpenError> {
-        Self::open_with_points(
+        Self::open_for(
             path,
             incarnation,
-            run.into(),
+            &run.into(),
             policy,
             require_existing,
             Points { hook: Some(hook) },
@@ -1408,10 +1488,25 @@ impl LogStore {
         self.points.hook = hook;
     }
 
+    fn open_for(
+        path: &Path,
+        incarnation: StoreIncarnation,
+        run: &RunLimits,
+        policy: Option<StoragePolicy>,
+        require_existing: bool,
+        points: Points,
+    ) -> Result<Self, OpenError> {
+        let mut opened =
+            Self::open_with_points(path, incarnation, run, policy, require_existing, points)?;
+        opened.adopt(run)?;
+        Ok(opened)
+    }
+
+    /// Opens a store that `run` holds. One that exists keeps its own limits.
     fn open_with_points(
         path: &Path,
         incarnation: StoreIncarnation,
-        run: RunLimits,
+        run: &RunLimits,
         policy: Option<StoragePolicy>,
         require_existing: bool,
         mut points: Points,
@@ -1526,7 +1621,7 @@ impl LogStore {
             next_path: &next_path,
         };
         let read = read_log(&paths, &mut store, checkpoint_rev, incarnation)?;
-        store.check(&run)?;
+        store.check(run)?;
         // The first write: what a killed `durable` run left in the write-ahead
         // log of its file goes into the file, before that name is removed.
         let lease = checkpoint.into_lease()?;
@@ -1596,7 +1691,7 @@ impl LogStore {
             alloc_len: wal_alloc_len,
         } = segment;
 
-        let mut opened = Self {
+        Ok(Self {
             store,
             path: path.to_path_buf(),
             temp_dir,
@@ -1648,9 +1743,7 @@ impl LogStore {
             #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),
-        };
-        opened.adopt(&run)?;
-        Ok(opened)
+        })
     }
 
     /// Puts the store under the limits of this run. A replay decides the
@@ -1967,6 +2060,11 @@ impl LogStore {
         // not done.
         if self.repair.is_some() {
             self.repair_now()?;
+        }
+        // Frames that wrote nothing, which a crash left before their cut: they
+        // moved no revision, and a clean stop leaves a log without a frame.
+        if self.store.revision == self.wal_base_rev && self.wal_len > WAL_HEADER_LEN {
+            self.rollback_wal_to(WAL_HEADER_LEN);
         }
         // A checkpoint is reported done only once the log holds nothing
         // past its end (a frame that was not committed and whose cut
@@ -4088,18 +4186,17 @@ fn last_nonzero_end(file: &mut File, start: u64, end: u64) -> Result<u64, OpenEr
 /// proving committed frame damage at or after `pos`:
 /// - any valid footer with `computed_start > pos` proves a subsequent frame was
 ///   written past `pos`;
-/// - when `declared_len` is `Some(l)` (non-zero damaged header at `pos`), a
-///   valid footer with `computed_start == pos` and `body_len != l` proves the
-///   frame's own header length was corrupted (a torn tail cannot leave a
-///   nonzero header disagreeing with its own authenticated footer).
+/// - a valid footer with `computed_start == pos` is that of the frame itself:
+///   its `body_len` must be the `length` read there, but for the bits of a
+///   `lost` sector, and nothing follows it.
 fn has_conflicting_frame_footer(
     file: &mut File,
     key: &FooterKey,
     pos: u64,
-    declared_len: Option<u32>,
-    scan_start: u64,
+    (length, lost): (u32, u32),
     scan_end: u64,
 ) -> Result<bool, OpenError> {
+    let scan_start = pos + FRAME_HEADER_LEN;
     let last_nz = last_nonzero_end(file, scan_start, scan_end)?;
     if last_nz < scan_start.saturating_add(4) {
         return Ok(false);
@@ -4139,7 +4236,7 @@ fn has_conflicting_frame_footer(
                         if let Some(computed_start) = frame_end_off.checked_sub(total_frame)
                             && (computed_start > pos
                                 || (computed_start == pos
-                                    && declared_len.is_some_and(|declared| body_len != declared)))
+                                    && (body_len & !lost != length || frame_end_off < last_nz)))
                             && tags_equal(tag, &key.footer_tag(computed_start, body_len))
                         {
                             return Ok(true);
@@ -4152,6 +4249,49 @@ fn has_conflicting_frame_footer(
         offset += want as u64;
     }
     Ok(false)
+}
+
+/// Whether the frame at `pos`, which is not whole, can be the last write, cut
+/// by a power loss before its sync: nobody had an answer for it. Anything else
+/// is damage, which may hide frames that were answered. A cut write has:
+/// - in each sector what was written, or the zeros that were there before. The
+///   length may lie on two sectors: the bits of one that is all zeros are not
+///   known;
+/// - only zeros past the farthest end that its length allows;
+/// - no footer that proves another frame behind it, or another length.
+///
+/// What the sectors of the body held is not known, so some damage is taken for
+/// a cut write: most of what can reach the last frame, any that leaves its
+/// length and some that changes it where the footer is damaged too. And, where
+/// the length lies on two sectors, one bad sector that holds the footers of the
+/// last two frames. A file that ends inside a frame passes too: no cut write
+/// leaves one, since the space is allocated first, but a copy that stopped
+/// half-way does. One that stopped between two frames cannot be seen either.
+fn is_cut_write(
+    file: &mut File,
+    key: &FooterKey,
+    pos: u64,
+    length: u32,
+    file_len: u64,
+) -> Result<bool, OpenError> {
+    let sector_end = (pos / SECTOR_BYTES + 1) * SECTOR_BYTES;
+    let next_sector_end = sector_end + SECTOR_BYTES;
+    // The bits of the length that lie in the next sector.
+    let in_next = (1u32 << (8 * FRAME_HEADER_LEN.saturating_sub(sector_end - pos))) - 1;
+    let mut lost = 0;
+    if remaining_is_all_zero(file, pos, sector_end.min(file_len))? {
+        lost |= !in_next;
+    }
+    if in_next != 0 && remaining_is_all_zero(file, sector_end, next_sector_end.min(file_len))? {
+        lost |= in_next;
+    }
+    let longest = (length | lost).min(MAX_FRAME_BYTES as u32);
+    if longest < length.max(2) {
+        return Ok(false);
+    }
+    let end = pos + FRAME_OVERHEAD + u64::from(longest);
+    Ok(remaining_is_all_zero(file, end, file_len)?
+        && !has_conflicting_frame_footer(file, key, pos, (length, lost), end.min(file_len))?)
 }
 
 fn replay_wal(
@@ -4174,109 +4314,34 @@ fn replay_wal(
         let mut len_bytes = [0u8; 4];
         file.read_exact(&mut len_bytes)
             .map_err(OpenError::WriterLock)?;
-        let body_len = u32::from_be_bytes(len_bytes) as usize;
-        if body_len == 0 {
-            // The zero-filled tail of the allocation.
-            if remaining_is_all_zero(file, pos + 4, file_len)? {
-                return Ok((pos, true));
-            }
-            // Or a single uncommitted frame cut by a power loss that kept
-            // later sectors and lost its first. That sector holds zeros from
-            // `pos` to its end, nothing lies past the reach of one frame, and
-            // no self-authenticating footer proves a subsequent frame
-            // started strictly past `pos`. Anything else is damage.
-            let sector_end = (pos / SECTOR_BYTES + 1) * SECTOR_BYTES;
-            let frame_end = pos
-                .saturating_add(FRAME_OVERHEAD)
-                .saturating_add(MAX_FRAME_BYTES as u64);
-            if remaining_is_all_zero(file, pos + 4, sector_end.min(file_len))?
-                && remaining_is_all_zero(file, frame_end, file_len)?
-                && !has_conflicting_frame_footer(
-                    file,
-                    key,
-                    pos,
-                    None,
-                    sector_end,
-                    frame_end.min(file_len),
-                )?
-            {
+        let length = u32::from_be_bytes(len_bytes);
+        let body_len = length as usize;
+        // The zero-filled tail of the allocation.
+        if length == 0 && remaining_is_all_zero(file, pos + 4, file_len)? {
+            return Ok((pos, true));
+        }
+        let total_frame = FRAME_OVERHEAD + u64::from(length);
+        let whole = (2..=MAX_FRAME_BYTES).contains(&body_len) && total_frame <= remaining && {
+            frame_buf.clear();
+            frame_buf
+                .try_reserve_exact(4 + body_len)
+                .map_err(|_| OpenError::Read(ReadError::AllocationFailed))?;
+            frame_buf.extend_from_slice(&len_bytes);
+            frame_buf.resize(4 + body_len, 0);
+            file.read_exact(&mut frame_buf[4..])
+                .map_err(OpenError::WriterLock)?;
+            let mut footer = [0u8; FRAME_FOOTER_LEN as usize];
+            file.read_exact(&mut footer)
+                .map_err(OpenError::WriterLock)?;
+            footer[..4] == crc32c(&frame_buf).to_be_bytes()
+                && footer[4..8] == len_bytes
+                && footer[8 + FOOTER_TAG_LEN..] == *FRAME_FOOTER_MAGIC
+                && tags_equal(&footer[8..8 + FOOTER_TAG_LEN], &key.footer_tag(pos, length))
+        };
+        if !whole {
+            if is_cut_write(file, key, pos, length, file_len)? {
                 return Ok((pos, false));
             }
-            return Err(OpenError::Corrupt);
-        }
-        let declared_len = Some(u32::from_be_bytes(len_bytes));
-        if remaining < FRAME_OVERHEAD + 2 {
-            return Ok((pos, false));
-        }
-        if !(2..=MAX_FRAME_BYTES).contains(&body_len) {
-            if remaining <= 4096
-                && !has_conflicting_frame_footer(
-                    file,
-                    key,
-                    pos,
-                    declared_len,
-                    pos + FRAME_HEADER_LEN,
-                    file_len,
-                )?
-            {
-                return Ok((pos, false));
-            }
-            return Err(OpenError::Corrupt);
-        }
-        let total_frame = FRAME_OVERHEAD
-            .checked_add(body_len as u64)
-            .ok_or(OpenError::Corrupt)?;
-        if total_frame > remaining {
-            // Torn tail frame at EOF before fdatasync completed: truncate here
-            // unless a subsequent or contradicting footer proves length damage.
-            if has_conflicting_frame_footer(
-                file,
-                key,
-                pos,
-                declared_len,
-                pos + FRAME_HEADER_LEN,
-                file_len,
-            )? {
-                return Err(OpenError::Corrupt);
-            }
-            return Ok((pos, false));
-        }
-        frame_buf.clear();
-        frame_buf
-            .try_reserve_exact(4 + body_len)
-            .map_err(|_| OpenError::Read(ReadError::AllocationFailed))?;
-        frame_buf.extend_from_slice(&len_bytes);
-        frame_buf.resize(4 + body_len, 0);
-        file.read_exact(&mut frame_buf[4..])
-            .map_err(OpenError::WriterLock)?;
-        let mut footer = [0u8; FRAME_FOOTER_LEN as usize];
-        file.read_exact(&mut footer)
-            .map_err(OpenError::WriterLock)?;
-        let expected_crc = u32::from_be_bytes([footer[0], footer[1], footer[2], footer[3]]);
-        let trailer_len = u32::from_be_bytes([footer[4], footer[5], footer[6], footer[7]]);
-        let footer_tag = &footer[8..8 + FOOTER_TAG_LEN];
-        let footer_magic = &footer[8 + FOOTER_TAG_LEN..];
-        let actual_crc = crc32c(&frame_buf);
-        if actual_crc != expected_crc
-            || trailer_len as usize != body_len
-            || footer_magic != FRAME_FOOTER_MAGIC
-            || !tags_equal(footer_tag, &key.footer_tag(pos, body_len as u32))
-        {
-            if (pos + total_frame == file_len
-                || remaining_is_all_zero(file, pos + total_frame, file_len)?)
-                && !has_conflicting_frame_footer(
-                    file,
-                    key,
-                    pos,
-                    declared_len,
-                    pos + FRAME_HEADER_LEN,
-                    file_len,
-                )?
-            {
-                // Corrupt final frame at EOF / pre-allocated tail (torn write before fdatasync).
-                return Ok((pos, false));
-            }
-            // Corruption before non-zero frames means an earlier committed frame was damaged.
             return Err(OpenError::Corrupt);
         }
         replay_frame_body(&frame_buf[4..], store)?;
@@ -4521,7 +4586,7 @@ mod tests {
     use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
     use mqttiumd_contract::retained::ReplaySubscriptions;
     use mqttiumd_lab::store::conformance::{
-        World, fixture_limits, operation_id, publication_id, wide,
+        World, fixture_limits, operation_id, power_cuts, publication_id, wide,
     };
     use mqttiumd_lab::store::replay_conformance;
     use mqttiumd_lab::store::retained_conformance::expiry::at;
@@ -4532,14 +4597,146 @@ mod tests {
 
     use super::{
         AdminCommand, AdminDone, Arc, AtomicU64, CHECKPOINT_RETRY_AFTER, Command, DurableStore,
-        Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_HEADER_LEN, FooterKey, FrozenRecipe,
-        Limits, LogPaths, LogRead, LogStore, MessageTime, Ordering, Points, Qos, ReadError, Recipe,
-        SharedBytes, StoredState, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore, complete_rotation,
-        crc32c, decode_wal_header, encode_command_record, encode_expire_messages_record,
-        encode_wal_header, own_temp_dir, read_log, replay_frame_body, seal_segment, tags_equal,
+        Duration, ExpiryCursor, FRAME_FOOTER_LEN, FRAME_FOOTER_MAGIC, FRAME_HEADER_LEN, FooterKey,
+        FrozenRecipe, Limits, LogPaths, LogRead, LogStore, MessageTime, Ordering, Points, Qos,
+        ReadError, Recipe, SharedBytes, StoredState, TAG_COMMAND, TAG_SERVED_REPLAY, VolatileStore,
+        complete_rotation, crc32c, decode_wal_header, encode_command_record,
+        encode_expire_messages_record, encode_wal_header, is_cut_write, own_temp_dir, read_log,
+        replay_frame_body, seal_segment, tags_equal,
     };
     use super::{InlineBounds, Path, TAG_REPLAY_IN_PAGES};
     use super::{next_path_for, wal_path_for};
+
+    /// A frame that wrote nothing is cut from the log. A crash between the two
+    /// leaves it: the checkpoint cuts it, though no revision moved.
+    #[test]
+    fn a_checkpoint_leaves_no_frame_that_wrote_nothing() {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-idle-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let incarnation = StoreIncarnation::new(1);
+        let open = || LogStore::open_or_create(&path, incarnation, limits(), None, false).unwrap();
+        let mut store = open();
+        let expected = store.snapshot().unwrap();
+        assert!(!LogStore::holds_more(&path).unwrap());
+        store.prepare_frame(1, |buf| {
+            encode_expire_messages_record(buf, at(1), None, 1);
+        });
+        store.flush_prepared_frame().unwrap();
+        drop(store);
+        assert!(LogStore::holds_more(&path).unwrap());
+        assert!(LogStore::take_in(&path, &limits().into(), None).unwrap());
+        assert!(!LogStore::holds_more(&path).unwrap());
+        assert_eq!(open().snapshot().unwrap(), expected);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The same, when the cut fails: the checkpoint is not done, and a frame
+    /// written after it is not followed by those.
+    #[cfg(feature = "log-write-points")]
+    #[test]
+    fn a_frame_written_after_a_failed_cut_is_the_last_of_its_log() {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-failed-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("store.db");
+        let incarnation = StoreIncarnation::new(1);
+        let open = || LogStore::open_or_create(&path, incarnation, limits(), None, false);
+        let mut store = open().unwrap();
+        for _ in 0..4 {
+            store.prepare_frame(1, |buf| {
+                encode_expire_messages_record(buf, at(1), None, 1);
+            });
+            store.flush_prepared_frame().unwrap();
+        }
+        store.set_store_hook(Some(Box::new(|point| match point {
+            super::StorePoint::FrameCut => Err(std::io::ErrorKind::Other.into()),
+            _ => Ok(()),
+        })));
+        assert!(store.compact().is_err());
+        store.set_store_hook(None);
+        let client_id = b"after".to_vec();
+        store
+            .admin(AdminCommand::CreateSession { client_id })
+            .unwrap();
+        let expected = store.snapshot().unwrap();
+        drop(store);
+        assert_eq!(open().unwrap().snapshot().unwrap(), expected);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A frame of `body` at `pos`.
+    fn frame_at(key: &FooterKey, pos: u64, body: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(body.len()).unwrap();
+        let mut frame = [&length.to_be_bytes(), body].concat();
+        let check = crc32c(&frame);
+        frame.extend(check.to_be_bytes());
+        frame.extend(length.to_be_bytes());
+        frame.extend(key.footer_tag(pos, length));
+        frame.extend(FRAME_FOOTER_MAGIC);
+        frame
+    }
+
+    /// The end of a log may be the last write, cut by a power loss, or damage,
+    /// which hides what was answered. With every length on both sides of a
+    /// sector's end, every image of a cut write is known as one, and none is
+    /// once a frame follows. A length that changed is damage, unless the image
+    /// is that of a cut.
+    #[test]
+    fn a_cut_write_is_told_from_damage_wherever_the_length_lies() {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-cut-write-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(directory.join("log"))
+            .unwrap();
+        let key = FooterKey::new(&[7; 16]);
+        let mut is_cut = |pos: u64, bytes: &[u8]| {
+            use std::os::unix::fs::FileExt;
+            let file_len = pos + bytes.len() as u64 + 4096;
+            file.set_len(0).unwrap();
+            file.set_len(file_len).unwrap();
+            file.write_all_at(bytes, pos).unwrap();
+            let length = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+            is_cut_write(&mut file, &key, pos, length, file_len).unwrap()
+        };
+        let short = [2, 40, 255, 256, 300, 511, 512, 700, 1_100];
+        let near = (500..524).flat_map(|at| short.map(|length| (at, length)));
+        let long = (508..513).flat_map(|at| [65_535, 65_536, 65_900].map(|length| (at, length)));
+        // The longest puts one byte of its length in a sector. It takes long:
+        // of its cuts, those of the two sectors of its length alone.
+        let longest = 1 << 24;
+        for (at, length) in near.chain(long).chain([(511, longest)]) {
+            let pos = 1024 + at;
+            let frame = frame_at(&key, pos, &vec![0xa5; length]);
+            let after = frame_at(&key, pos + frame.len() as u64, &[0x5a; 40]);
+            let taken = if length == longest { 4 } else { 32 };
+            let images: Vec<_> = power_cuts(pos, &frame).take(taken).collect();
+            for (lost, image) in images.iter().enumerate() {
+                let what = format!("{length} bytes at {at}, lost {lost:b}");
+                assert!(is_cut(pos, image), "{what}");
+                assert!(
+                    !is_cut(pos, &[image, &after[..]].concat()),
+                    "{what}, and a frame"
+                );
+            }
+            for byte in (0..4).filter(|_| length < longest) {
+                for flip in [1, 0x80, 0xff] {
+                    let mut image = frame.clone();
+                    image[byte] ^= flip;
+                    let what = format!("{length} bytes at {at}, {flip:x} in byte {byte}");
+                    assert_eq!(is_cut(pos, &image), images.contains(&image), "{what}");
+                    image.extend(&after);
+                    assert!(!is_cut(pos, &image), "{what}, and a frame");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 
     /// The frame of each of `commands` in a log whose store has `policy`.
     fn frames(

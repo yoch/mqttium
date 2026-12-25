@@ -265,7 +265,7 @@ Recv ==
                     dirty, acked, elig, inflight, used, count, nonInline, barrier, held, outbox,
                     scanned, rows, rowPi, sent, emitted >>
 
-\* DeliveryShardWorker::drain_pending_inline, Owner::step_shard_inline_committed:
+\* DeliveryShardWorker::drain_waiting, Owner::step_shard_inline_committed:
 \* a delivery the core holds is left as it is; any other is inserted.
 ApplyInline ==
     /\ pendingInl # << >>

@@ -5,6 +5,8 @@ impl super::Answers {
     }
 }
 
+mod qos0_queue;
+
 use super::*;
 use crate::contract::command::StartupNonce;
 use crate::contract::effects::{EffectSink, InboundPhase, OwnerAuthority, SubmitResult};
@@ -12,9 +14,11 @@ use crate::contract::ids::LogicalTime;
 use crate::contract::outcome::{
     EpochOpened, EpochOpening, Knowledge, OpeningOutcome, OpeningReply, RejectReason,
 };
+use crate::contract::pubsub::LiveOrigin;
 use crate::contract::step::PlanStamp;
 
 mod retained_order;
+pub(super) mod wire;
 
 /// A refused plan, with the work its planning spent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,6 +70,7 @@ impl Owner {
             queue_planned: None,
             page_refused: false,
             changes_awaited: false,
+            qos0_queues: None,
         };
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let change = match if self.revision.checked_next().is_ok() {
@@ -170,6 +175,8 @@ struct World {
     owner: Owner,
     /// The commands submitted so far, in order.
     flights: Vec<Flight>,
+    /// The outputs of its connections.
+    wire: wire::Wire,
 }
 
 /// Everything a refusal must leave unchanged: the state, the identity
@@ -198,8 +205,9 @@ struct Snapshot {
     slots: Vec<Slot>,
     outgoing_connections: Vec<pubsub::Connection>,
     outgoing_deliveries: Vec<pubsub::Delivery>,
-    volatile: (Vec<pubsub::InFlightVolatile>, Vec<pubsub::Volatile>),
+    volatile: (Vec<pubsub::LaneMarks>, Vec<pubsub::Volatile>),
     retained_qos0: Vec<pubsub::RetainedFlight>,
+    qos0_queues: Vec<(super::qos0_queue::Source, Vec<super::qos0_queue::Entry>)>,
     continuation: (Option<crate::contract::ids::ContinuationId>, bool),
     subscriptions: Vec<ControlSnapshot>,
     leases: (Credits, Vec<crate::leases::LeaseSlotView>),
@@ -442,6 +450,7 @@ fn kind(effect: &Effect) -> &'static str {
         Effect::LoadWills { .. } => "LoadWills",
         Effect::EmitPublish { .. } => "EmitPublish",
         Effect::EmitQos0 { .. } => "EmitQos0",
+        Effect::AwaitOutput { .. } => "AwaitOutput",
         Effect::Qos0Dropped { .. } => "Qos0Dropped",
         Effect::SessionQueueDropped { .. } => "SessionQueueDropped",
         Effect::DeliveryDiscarded { .. } => "DeliveryDiscarded",
@@ -493,6 +502,7 @@ impl World {
             authority,
             owner,
             flights: Vec::new(),
+            wire: wire::Wire::default(),
         }
     }
 
@@ -555,7 +565,18 @@ impl World {
         self.owner.step_checked(input, GRANT)
     }
 
+    /// The end of the frame of a live message is for its output: the core
+    /// learns of it when it looks (`drain`).
+    fn ends(&mut self, input: Input) -> Option<Input> {
+        let input = self.wire.ends(input);
+        self.owner.live_freed(self.wire.freed());
+        input
+    }
+
     fn applied(&mut self, input: Input) {
+        let Some(input) = self.ends(input) else {
+            return;
+        };
         let outcome = self.step(input);
         assert!(
             matches!(outcome, StepOutcome::Applied { .. }),
@@ -569,11 +590,26 @@ impl World {
         kinds(&self.drain())
     }
 
-    /// Hands every waiting effect to an adapter that takes it.
+    /// Hands every waiting effect to an adapter that takes it. The outputs that
+    /// a lane waits for answer it.
     fn drain(&mut self) -> Vec<(EffectId, Effect)> {
-        let mut sink = Taking(Vec::new());
-        let _ = self.owner.dispatch(&mut sink);
-        sink.0.into_iter().map(OwnedEffect::into_parts).collect()
+        let mut answers = self.wire.passed();
+        let mut taken = Vec::new();
+        loop {
+            for answer in answers.drain(..) {
+                self.applied(answer);
+            }
+            let mut sink = Taking(Vec::new());
+            let _ = self.owner.dispatch(&mut sink);
+            for (id, effect) in sink.0.into_iter().map(OwnedEffect::into_parts) {
+                let (effect, answer) = self.wire.given(id, effect);
+                taken.extend(effect.map(|effect| (id, effect)));
+                answers.extend(answer);
+            }
+            if answers.is_empty() {
+                return taken;
+            }
+        }
     }
 
     /// Applies an input that submits a command, and records the command.
@@ -602,8 +638,7 @@ impl World {
         };
         assert_eq!(*after, LogicalDuration::new(5));
         let facts = match command.recipe.get() {
-            Recipe::AnnotatedPublication(_)
-            | Recipe::ExpiringPublication(_)
+            Recipe::ExpiringPublication(_)
             | Recipe::TimedReplaySubscriptions(_)
             | Recipe::PreparePubrel(_)
             | Recipe::ExpireDelivery(_)
@@ -618,29 +653,20 @@ impl World {
             Recipe::SessionLifecycle(_) | Recipe::WillPublication(_) => {
                 panic!("lifecycle command needs its own facts")
             }
-            Recipe::RetainedPublication(_)
-            | Recipe::RetainedQos0(_)
-            | Recipe::ReplaySubscriptions(_)
-            | Recipe::ReplayPage(_) => panic!("retained command needs its own facts"),
-            Recipe::AdmitPublication(admit) => {
+            Recipe::RetainedQos0(_) | Recipe::ReplaySubscriptions(_) | Recipe::ReplayPage(_) => {
+                panic!("retained command needs its own facts")
+            }
+            Recipe::AdmitPublication(_)
+            | Recipe::RetainedPublication(_)
+            | Recipe::ClaimedPublication(_)
+            | Recipe::MultiClaimedPublication(_)
+            | Recipe::WithClaims(_)
+            | Recipe::AnnotatedPublication(_) => {
                 assert!(command.payload.is_some());
+                let admit = command.recipe.get().admission().expect("an admission");
                 CommitFacts::PublicationAdmitted {
                     publication: admit.publication,
                     exchange: admit.source.exchange,
-                }
-            }
-            Recipe::ClaimedPublication(claimed) => {
-                assert!(command.payload.is_some());
-                CommitFacts::PublicationAdmitted {
-                    publication: claimed.admission.publication,
-                    exchange: claimed.admission.source.exchange,
-                }
-            }
-            Recipe::MultiClaimedPublication(claimed) => {
-                assert!(command.payload.is_some());
-                CommitFacts::PublicationAdmitted {
-                    publication: claimed.admission.publication,
-                    exchange: claimed.admission.source.exchange,
                 }
             }
             Recipe::ReleaseInbound(release) => {
@@ -723,6 +749,7 @@ impl World {
             outgoing_deliveries: owner.pubsub.deliveries.to_vec(),
             volatile: owner.pubsub.volatile.to_vec(),
             retained_qos0: owner.pubsub.retained.flights().cloned().collect(),
+            qos0_queues: owner.qos0_queues.to_vec(),
             continuation: (
                 owner.pubsub.continuation,
                 owner.pubsub.continuations_started,
@@ -2043,6 +2070,183 @@ fn qos1_reused_identifier_precedes_the_old_puback_write_receipt() {
     assert!(world.owner.slots.is_empty());
 }
 
+/// The frames that leave, each with its connection.
+fn frames(world: &mut World) -> Vec<(&'static str, u64)> {
+    let effects = world.drain();
+    let frames = effects.iter().filter_map(|(_, effect)| match effect {
+        Effect::EmitFrame { connection, .. } => Some((kind(effect), connection.generation.get())),
+        _ => None,
+    });
+    frames.collect()
+}
+
+/// `input`, a packet, received on `connection`.
+fn on(connection: u64, mut input: Input) -> Input {
+    let Input::Packet { connection: on, .. } = &mut input else {
+        panic!("a packet")
+    };
+    *on = ConnectionGeneration::new(connection);
+    input
+}
+
+/// The client comes back before its message is stored: the PUBACK goes to no
+/// connection but that of the PUBLISH. On the next one it would free the
+/// identifier for a second message, which would pass for one more copy of the
+/// first, be acknowledged and be lost.
+#[test]
+fn a_puback_goes_only_to_the_connection_of_its_publish() {
+    let mut world = World::connected();
+    let first = world.submit(qos1_publish(7, 11, false));
+    assert_eq!(
+        world.sent(connect(11, b"p1-producer")),
+        ["CloseConnection", "EmitConnack"]
+    );
+    assert!(world.sent(committed(&first)).is_empty());
+    // The copy is a new publication, and has the only PUBACK.
+    let copy = world.submit(on(11, qos1_publish(7, 0, true)));
+    world.applied(committed(&copy));
+    assert_eq!(frames(&mut world), [("EmitPuback", 11)]);
+    // The identifier is free: the next message is no copy.
+    let second = world.submit(on(11, qos1_publish(7, 1, false)));
+    assert_ne!(copy.facts, second.facts);
+    world.applied(committed(&second));
+    assert_eq!(frames(&mut world), [("EmitPuback", 11)]);
+}
+
+/// The same for a PUBREC, that of a refusal too. The exchange that a message
+/// has once stored waits for its copy.
+#[test]
+fn a_pubrec_goes_only_to_the_connection_of_its_publish() {
+    let mut world = World::admission_pending();
+    world.sent(connect(11, b"p1-producer"));
+    assert!(world.sent(committed(&world.flights[0].clone())).is_empty());
+    assert_eq!(world.phase(7), AWAIT);
+    world.applied(on(11, publish(7)));
+    assert_eq!(frames(&mut world), [("EmitPubrec", 11)]);
+    assert_eq!(world.flights.len(), 1, "the message is stored once");
+
+    let mut world = World::admission_pending();
+    world.sent(connect(11, b"p1-producer"));
+    assert!(world.sent(rejected(&world.flights[0].clone())).is_empty());
+    assert_eq!(world.phase(7), None);
+    let _ = world.submit(on(11, publish(7)));
+}
+
+/// The copy of a PUBLISH that finds its command under way joins it, and takes
+/// the answer to its own connection.
+#[test]
+fn the_copy_of_a_publish_takes_the_answer_with_it() {
+    for (qos, answer) in [
+        (Qos::AtLeastOnce, "EmitPuback"),
+        (Qos::ExactlyOnce, "EmitPubrec"),
+    ] {
+        let mut world = World::connected();
+        let first = world.submit(ordered(CONN, 7, qos, 1));
+        world.sent(connect(11, b"p1-producer"));
+        assert!(world.sent(ordered(11, 7, qos, 1)).is_empty(), "{qos:?}");
+        world.applied(committed(&first));
+        assert_eq!(frames(&mut world), [(answer, 11)], "{qos:?}");
+    }
+}
+
+/// An exchange with the PUBREL of its client, received on `connection`, in each
+/// state of the release that it asks for. The last operation is that release, if
+/// there is one.
+fn releases(connection: u64) -> [(&'static str, World); 3] {
+    let awaiting = || {
+        let mut world = World::await_pubrel();
+        if connection != CONN {
+            world.sent(connect(connection, b"p1-producer"));
+        }
+        world
+    };
+    let pubrel = || on(connection, pubrel(7));
+    let mut requested = awaiting();
+    let hold = nonzero(requested.outbox().free_slots() - 1);
+    let held = requested.outbox().reserve(hold).expect("free");
+    requested.applied(pubrel());
+    assert_eq!(requested.outbox().release(held), Ok(hold.get()));
+    assert_eq!(requested.phase(7), Some(ExchangePhase::ReleaseRequested));
+    let mut pending = awaiting();
+    let _ = pending.submit(pubrel());
+    let mut fenced_once = awaiting();
+    let release = fenced_once.submit(pubrel());
+    fenced_once.applied(fenced(&release));
+    fenced_once.drain();
+    [
+        ("requested", requested),
+        ("pending", pending),
+        ("fenced", fenced_once),
+    ]
+}
+
+/// Goes through the release of the exchange, whatever its state.
+fn released(world: &mut World, state: &str) {
+    match state {
+        "requested" => {
+            world.applied(Input::MaintainReceipts);
+            let [(_, Effect::Continue { continuation })] = world.drain()[..] else {
+                panic!("a wake")
+            };
+            let _ = world.submit(Input::Continue {
+                continuation,
+                budget: WorkUnits::new(64),
+            });
+        }
+        "fenced" => {
+            let _ = world.submit(deadline(world.in_flight(7).deadline));
+        }
+        _ => {}
+    }
+    let release = *world.flights.last().expect("a release");
+    world.applied(committed(&release));
+}
+
+/// A PUBCOMP goes to the connection of the PUBREL, the last one received if
+/// the client has come back: a copy of the PUBREL takes the answer with it,
+/// and without one no connection has it.
+#[test]
+fn a_pubcomp_goes_only_to_the_connection_of_the_last_pubrel() {
+    // The PUBLISH came on the connection before: only the PUBREL counts.
+    for (state, mut world) in releases(11) {
+        released(&mut world, state);
+        assert_eq!(frames(&mut world), [("EmitPubcomp", 11)], "{state}");
+    }
+    for copied in [false, true] {
+        for (state, mut world) in releases(CONN) {
+            world.sent(connect(11, b"p1-producer"));
+            if copied {
+                assert!(world.sent(on(11, pubrel(7))).is_empty(), "{state}");
+                // Received again there, it changes nothing.
+                absorbed(&mut world, on(11, pubrel(7)));
+            }
+            released(&mut world, state);
+            let answer: &[_] = if copied { &[("EmitPubcomp", 11)] } else { &[] };
+            assert_eq!(frames(&mut world), answer, "{state}, copied: {copied}");
+            assert_eq!(world.phase(7), None, "{state}");
+            if !copied {
+                // The copy finds no exchange, and is answered there.
+                assert_eq!(world.sent(on(11, pubrel(7))), ["EmitPubcompNotFound"]);
+            }
+        }
+    }
+}
+
+/// An answer held behind an earlier one ends with its connection, whatever ends
+/// the wait: the next one does not have it (record 0050).
+#[test]
+fn a_held_answer_goes_only_to_the_connection_of_its_publish() {
+    for qos in [Qos::AtLeastOnce, Qos::ExactlyOnce] {
+        let mut world = World::connected();
+        let earlier = world.submit(ordered(CONN, 7, qos, 1));
+        let later = world.submit(ordered(CONN, 8, qos, 2));
+        assert!(world.sent(committed(&later)).is_empty());
+        world.sent(connect(11, b"p1-producer"));
+        world.applied(committed(&earlier));
+        assert_eq!(frames(&mut world), [], "{qos:?}");
+    }
+}
+
 #[test]
 fn qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does() {
     let mut world = World::connected();
@@ -2141,6 +2345,7 @@ fn two_messages_given(world: &mut World) {
             target: session,
             target_revision: Revision::new(11),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(
                 StoreIncarnation::new(INCARNATION),
                 RunEpoch::new(EPOCH),
@@ -2152,7 +2357,8 @@ fn two_messages_given(world: &mut World) {
         };
         let payload = SharedBytes::copy_from(&vec![0; length], length).unwrap();
         let topic = bytes(b"p1/example");
-        let outcome = (world.owner).step_shard_inline_committed(&claim, topic, payload, None, None);
+        let outcome =
+            (world.owner).step_shard_inline_committed(&claim, topic, payload, None, None, None);
         assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
         for (_, effect) in world.drain() {
             let Effect::EmitPublish { report, .. } = effect else {
@@ -2546,6 +2752,7 @@ fn rule_inbound_qos2_absent_publish_admit() {
             phase: CommandPhase::Submitted,
             deadline: flight.deadline,
             answers: Answers::new(flight.effect),
+            store_answered: false,
         }
     );
     // The exchange is charged to the account of the owner.
@@ -2576,7 +2783,7 @@ fn rule_inbound_qos2_admission_pending_publish_replay_after_reconnect() {
         "only the PUBLISH correlation and its place changed"
     );
     assert_eq!(world.flights.len(), 1);
-    // PUBREC goes to the connection that is current at the commit.
+    // PUBREC goes to the connection of the copy.
     world.applied(committed(&world.flights[0]));
     assert_eq!(world.drain()[0].1, frame_to(11, pubrec(AckReason::Success)));
 }
@@ -2824,6 +3031,7 @@ fn rule_inbound_qos2_admission_pending_unknown_keep() {
             phase: CommandPhase::Indeterminate,
             deadline: admission.deadline,
             answers: Answers::new(admission.effect),
+            store_answered: true,
         }
     );
 }
@@ -3040,6 +3248,7 @@ fn rule_inbound_qos2_release_pending_unknown_keep() {
             phase: CommandPhase::Indeterminate,
             deadline: release.deadline,
             answers: Answers::new(release.effect),
+            store_answered: true,
         }
     );
 }
@@ -3100,6 +3309,7 @@ fn a_deadline_starts_a_resolution_and_arms_the_next_deadline() {
             phase: CommandPhase::Indeterminate,
             deadline: token,
             answers: Answers::new(admission.effect).with(first[0].0),
+            store_answered: false,
         }
     );
     // The deadline that was replaced is stale.
@@ -5627,12 +5837,24 @@ fn burst_world() -> World {
 /// `burst_world` with `outgoing_bytes` for the messages on their way out, of
 /// 1 MiB at most.
 fn burst_world_of(outgoing_bytes: u64) -> World {
+    burst_world_with(outgoing_bytes, 1 << 22, Qos::AtLeastOnce)
+}
+
+/// The same with `accepting_bytes` for the messages being accepted. Its
+/// subscriptions are granted `qos`.
+fn burst_world_with(outgoing_bytes: u64, accepting_bytes: u64, qos: Qos) -> World {
+    burst_world_for(8, outgoing_bytes, accepting_bytes, qos)
+}
+
+/// The same with room for `deliveries` at once, 8 in the others: the window of one
+/// reader.
+fn burst_world_for(deliveries: u32, outgoing_bytes: u64, accepting_bytes: u64, qos: Qos) -> World {
     let mut wide = config();
     wide.max_routes = bound(5);
     wide.max_exchanges = bound(4096);
-    wide.max_deliveries = bound(8);
+    wide.max_deliveries = bound(deliveries);
     wide.outgoing_bytes = outgoing_bytes;
-    wide.payload_bytes = PayloadBytes::new(1 << 22);
+    wide.payload_bytes = PayloadBytes::new(accepting_bytes);
     let mut world = World::with(wide, EPOCH, CAPACITY);
     let mut facts = fixture(EPOCH);
     if let RecoveredFact::Limits {
@@ -5640,6 +5862,11 @@ fn burst_world_of(outgoing_bytes: u64) -> World {
     } = &mut facts[1]
     {
         *max_payload_bytes = PayloadBytes::new(1 << 20);
+    }
+    for fact in &mut facts {
+        if let RecoveredFact::Route { max_qos, .. } = fact {
+            *max_qos = qos;
+        }
     }
     world.applied(page(&facts, true));
     for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {
@@ -5694,11 +5921,14 @@ fn volatile_frames(
         .filter_map(|(id, effect)| match effect {
             Effect::EmitQos0 {
                 connection,
-                origin: crate::contract::pubsub::Qos0Origin::Volatile { publication },
+                frame: Qos0Frame::Live(live),
                 ..
-            } if connection.generation.get() == generation => {
-                Some((*id, *connection, publication.ingress_order))
-            }
+            } if connection.generation.get() == generation => match live.origin() {
+                LiveOrigin::Volatile { publication } => {
+                    Some((*id, *connection, publication.ingress_order))
+                }
+                LiveOrigin::Will { .. } => None,
+            },
             _ => None,
         })
         .collect()
@@ -5716,7 +5946,7 @@ fn frame_written(effect: EffectId, connection: ConnectionKey) -> Input {
 }
 
 /// Record 0063: the owner emits a window of QoS 0 frames to a
-/// connection and the next ones as their writes complete. A burst is
+/// connection and the next ones once half of them have left. A burst is
 /// not handed whole to an output queue that drops what it cannot hold.
 #[test]
 fn product_qos0_burst_is_paced_by_the_window_and_resumes_in_order() {
@@ -5752,17 +5982,22 @@ fn product_qos0_burst_is_paced_by_the_window_and_resumes_in_order() {
         "nothing runs while every connection has its window in flight"
     );
 
-    // One write of connection 11 completes: one frame follows, for that
-    // connection, and it is the next publication.
-    let (effect, connection, _) = waiting.get_mut(&11).unwrap().pop_front().unwrap();
-    world.applied(frame_written(effect, connection));
-    let next = run_volatile(&mut world);
-    assert!(volatile_frames(&next, 12).is_empty());
-    let frames = volatile_frames(&next, 11);
-    assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].2, WINDOW as u64 + 1);
-    delivered.get_mut(&11).unwrap().push(WINDOW as u64 + 1);
-    waiting.get_mut(&11).unwrap().push_back(frames[0]);
+    // The writes of connection 11 complete. The core looks at it again once
+    // half of its window has left: all that wait follow, for that connection, and
+    // they are the next publications.
+    const HALF: usize = WINDOW / 2;
+    for written in 1..=HALF {
+        let (effect, connection, _) = waiting.get_mut(&11).unwrap().pop_front().unwrap();
+        world.applied(frame_written(effect, connection));
+        let next = run_volatile(&mut world);
+        assert!(volatile_frames(&next, 12).is_empty());
+        let frames = volatile_frames(&next, 11);
+        assert_eq!(frames.len(), if written < HALF { 0 } else { 68 });
+        for frame in frames {
+            delivered.get_mut(&11).unwrap().push(frame.2);
+            waiting.get_mut(&11).unwrap().push_back(frame);
+        }
+    }
 
     // Every write completes in its turn.
     while let Some((&generation, _)) = waiting.iter().find(|(_, frames)| !frames.is_empty()) {
@@ -5798,7 +6033,8 @@ fn dropped(
         .iter()
         .filter_map(|(_, effect)| match effect {
             Effect::Qos0Dropped {
-                origin: crate::contract::pubsub::Qos0Origin::Volatile { publication },
+                origin:
+                    crate::contract::pubsub::Qos0Origin::Live(LiveOrigin::Volatile { publication }),
                 target: Some(target),
                 reason,
                 ..
@@ -5835,7 +6071,8 @@ fn product_qos0_past_what_a_connection_keeps_waiting_the_oldest_is_dropped() {
             "session {session}"
         );
     }
-    assert_eq!(world.owner.pubsub.volatile.len(), 2 * KEPT as usize);
+    let waiting = 2 * pubsub::QOS0_PARKED;
+    assert_eq!(world.owner.pubsub.volatile.len(), waiting);
     let mut waiting: VecDeque<_> = [11, 12]
         .iter()
         .flat_map(|generation| volatile_frames(&first, *generation))
@@ -5856,6 +6093,33 @@ fn product_qos0_past_what_a_connection_keeps_waiting_the_oldest_is_dropped() {
     }
     assert_eq!(delivered, BTreeMap::from([(11, KEPT), (12, KEPT)]));
     assert!(world.owner.pubsub.volatile.is_empty());
+}
+
+/// Each client takes a message for each that comes, with nearly as many waiting
+/// as it may keep. It loses none: its output is asked for the first place then,
+/// not for half of the window.
+#[test]
+fn a_client_that_keeps_up_near_its_limit_loses_no_qos0_message() {
+    use std::collections::VecDeque;
+    const WAIT: u64 = (pubsub::QOS0_WINDOW + pubsub::QOS0_PARKED) as u64 - 20;
+    let mut world = burst_world();
+    for order in 1..=WAIT {
+        world.applied(qos0_packet(CONN, order, b"p1/example"));
+    }
+    let first = run_volatile(&mut world);
+    let mut outputs = [11, 12].map(|to| VecDeque::from(volatile_frames(&first, to)));
+    for order in WAIT + 1..=WAIT + 500 {
+        for output in &mut outputs {
+            let (effect, connection, _) = output.pop_front().expect("a full window");
+            world.applied(frame_written(effect, connection));
+        }
+        world.applied(qos0_packet(CONN, order, b"p1/example"));
+        let next = run_volatile(&mut world);
+        assert!(losses(&next).is_empty(), "{order}");
+        for (output, to) in outputs.iter_mut().zip([11, 12]) {
+            output.extend(volatile_frames(&next, to));
+        }
+    }
 }
 
 /// A message counts its payload once, and a part for each receiver. Those
@@ -5943,7 +6207,7 @@ fn losses(
 }
 
 /// The frames of a connection hold 256 KiB, or one longer message. The next
-/// ones wait, and leave as the first are written.
+/// ones wait, and leave once half of these are written.
 #[test]
 fn the_window_of_a_connection_counts_its_bytes() {
     let mut world = burst_world();
@@ -5967,14 +6231,15 @@ fn the_window_of_a_connection_counts_its_bytes() {
         seen.push(orders(&sent));
         frames.extend(volatile_frames(&sent, 11));
     }
-    // 200 KiB are left after the first, then 200, 100 with the message of
-    // 300 KiB, and nothing beside it.
-    assert_eq!(seen, [vec![4], vec![5], vec![], vec![], vec![6], vec![]]);
+    // Two of the three first, then all of the others: 400 KiB are left with one
+    // of them.
+    assert_eq!(seen, [vec![], vec![4, 5], vec![], vec![], vec![6], vec![]]);
 }
 
 /// A turn of the runtime tells the owner of all the frames written since the
 /// last one: a client gets in a turn what it may have in flight, no more. One
-/// that takes all it is given gets twice as much the next time.
+/// that takes all it is given gets twice as much the next time. It begins again
+/// once it has it all and nothing waits.
 #[test]
 fn a_client_that_reads_gets_long_messages_in_few_turns() {
     const COUNT: u64 = 64;
@@ -5994,6 +6259,36 @@ fn a_client_that_reads_gets_long_messages_in_few_turns() {
     }
     assert_eq!(read, (1..=COUNT).collect::<Vec<_>>());
     assert_eq!(turns, [4, 8, 16, 32, 4]);
+    for order in 1..=8 {
+        world.applied(qos0_of(COUNT + order, 64 << 10));
+    }
+    let frames = volatile_frames(&run_volatile(&mut world), 11);
+    assert_eq!(frames.len(), 4, "it begins again");
+}
+
+/// It took all it had before the next one came. The core learns it only then:
+/// that client did not wait for the broker, and gets no more.
+#[test]
+fn a_client_that_had_taken_all_already_gets_no_more() {
+    let mut world = burst_world_of(1 << 24);
+    for burst in 0..4 {
+        for order in 1..=12 {
+            world.applied(qos0_of(12 * burst + order, 64 << 10));
+            if order == 4 {
+                for (effect, connection, _) in volatile_frames(&run_volatile(&mut world), 11) {
+                    world.applied(frame_written(effect, connection));
+                }
+            }
+        }
+        let mut frames = volatile_frames(&run_volatile(&mut world), 11);
+        assert_eq!(frames.len(), 4, "of the 8 that wait");
+        // One left each time: it is never without something to write.
+        while !frames.is_empty() {
+            let (effect, connection, _) = frames.remove(0);
+            world.applied(frame_written(effect, connection));
+            frames.extend(volatile_frames(&run_volatile(&mut world), 11));
+        }
+    }
 }
 
 /// One that has something left to write each time is not waiting for the
@@ -6309,16 +6604,23 @@ fn a_qos0_message_that_lacks_room_knows_who_holds_it() {
     assert!((over..over + (1 << 16) + 1024).contains(&missing.bytes));
     assert_eq!((missing.places, world.owner.take_qos0_lack()), (0, None));
     let (one, other) = (volatile_frames(&first, 12), volatile_frames(&first, 11));
-    let mut holders: Vec<_> = (world.owner.qos0_holders().iter())
+    let mut holders: Vec<_> = (world.owner.qos0_holders(|_| None).iter())
         .map(|holder| (holder.connection, holder.room.places))
         .collect();
     holders.sort_by_key(|(connection, _)| connection.generation);
-    assert_eq!(holders, [(other[0].1, 1), (one[0].1, 1)]);
+    assert_eq!(holders, [(other[0].1, 0), (one[0].1, 0)], "none waits");
+    // One of the two has written it all, and nobody told the core.
+    let written =
+        crate::contract::live::OutputMark::new(1, (1 << 20) + bytes(b"p1/example").len() as u64);
+    let gone = |connection| (connection == one[0].1).then_some(written);
+    let holders = world.owner.qos0_holders(gone);
+    assert_eq!(holders.len(), 1);
+    assert_eq!(holders[0].connection, other[0].1);
 
     for (effect, connection, _) in one.iter().chain(&other) {
         world.applied(frame_written(*effect, *connection));
     }
-    assert!(world.owner.qos0_holders().is_empty());
+    assert_eq!(world.owner.pubsub.volatile.counted(), 0);
     world.applied(qos0_of(3, 1 << 20));
     assert!(losses(&run_volatile(&mut world)).is_empty());
 }
@@ -7036,13 +7338,13 @@ fn a_connection_that_ends_drops_what_waits_in_its_closed_lane() {
         world.applied(qos0_packet(CONN, order, b"p1/example"));
     }
     let other = volatile_frames(&run_volatile(&mut world), 12);
-    assert_eq!(world.owner.pubsub.volatile.len(), 3 + other.len());
+    assert_eq!((world.owner.pubsub.volatile.len(), other.len()), (3, 3));
     close_wide(&mut world, 11);
     assert_eq!(
         dropped(&run_volatile(&mut world), 2),
         [1, 2, 3].map(|order| (order, Qos0DropReason::ConnectionClosed))
     );
-    assert_eq!(world.owner.pubsub.volatile.len(), other.len());
+    assert!(world.owner.pubsub.volatile.is_empty());
 
     world.applied(connect(13, b"p1-b"));
     world.applied(product_settings(13, 8));
@@ -7180,10 +7482,11 @@ fn product_qos0_deliveries_that_wait_end_with_their_connection() {
         matches!(outcome, StepOutcome::Applied { .. }),
         "{outcome:?}"
     );
-    let _ = world.drain();
-    // The runtime reports each frame the closed connection had in
-    // flight; the first report brings the waiting deliveries out.
-    let mut ended = Vec::new();
+    // Those that wait end with the connection.
+    let effects = run_volatile(&mut world);
+    let mut ended = dropped(&effects, 2);
+    assert_eq!(ended.len() as u64, BURST - WINDOW as u64);
+    // The runtime reports each frame it had in flight.
     for (effect, connection, _) in closing {
         world.applied(Input::Qos0EmitRefused {
             effect,
@@ -7235,14 +7538,15 @@ fn product_qos0_deliveries_that_wait_end_with_their_connection() {
 /// publishes before it changes anything (P1-19).
 #[test]
 fn product_qos0_serving_a_waiting_delivery_is_handed_back_at_each_boundary() {
-    fn one_place_back() -> World {
+    fn room_again() -> World {
         let mut world = burst_world();
-        for order in 1..=pubsub::QOS0_WINDOW as u64 + 8 {
+        for order in 1..=pubsub::QOS0_WINDOW as u64 + 1 {
             world.applied(qos0_packet(CONN, order, b"p1/example"));
         }
         let first = run_volatile(&mut world);
-        let (effect, connection, _) = volatile_frames(&first, 11)[0];
-        world.applied(frame_written(effect, connection));
+        for (effect, connection, _) in &volatile_frames(&first, 11)[..pubsub::QOS0_WINDOW / 2] {
+            world.applied(frame_written(*effect, *connection));
+        }
         // The continuation it armed is taken, not applied.
         assert_eq!(kinds(&world.drain()), ["Continue"]);
         world
@@ -7251,10 +7555,10 @@ fn product_qos0_serving_a_waiting_delivery_is_handed_back_at_each_boundary() {
         continuation: world.owner.pubsub.continuation.expect("armed"),
         budget: WorkUnits::new(65536),
     };
-    // One frame: the window is full again and nothing else is pending.
+    // One delivery waits, and nothing else is pending.
     // With no slot left in the box the input comes back and nothing
     // changed.
-    let mut world = one_place_back();
+    let mut world = room_again();
     let all = nonzero(world.outbox().free_slots());
     let held = world.outbox().reserve(all).expect("free");
     let before = world.snapshot();
@@ -7285,10 +7589,10 @@ fn product_qos0_write_failure_is_observed_once_and_does_not_touch_mqtt_credits()
         .iter()
         .find_map(|(id, e)| {
             if let Effect::EmitQos0 {
-                connection, origin, ..
+                connection, frame, ..
             } = e
             {
-                Some((*id, *connection, *origin))
+                Some((*id, *connection, frame.origin()))
             } else {
                 None
             }
@@ -7308,15 +7612,18 @@ fn product_qos0_write_failure_is_observed_once_and_does_not_touch_mqtt_credits()
         reason: crate::contract::pubsub::Qos0DropReason::OutputSaturated,
     });
     assert!(world.drain().is_empty());
+    assert_eq!(world.owner.pubsub.volatile.counted(), 0);
     let next = begin_volatile(&mut world, 2);
+    let held = world.owner.pubsub.volatile.counted();
+    assert!(held > 0);
     let (_, next_connection, next_origin) = next
         .iter()
         .find_map(|(id, e)| {
             if let Effect::EmitQos0 {
-                connection, origin, ..
+                connection, frame, ..
             } = e
             {
-                Some((*id, *connection, *origin))
+                Some((*id, *connection, frame.origin()))
             } else {
                 None
             }
@@ -7337,8 +7644,8 @@ fn product_qos0_write_failure_is_observed_once_and_does_not_touch_mqtt_credits()
     });
     assert!(world.drain().is_empty());
     assert_eq!(
-        world.owner.pubsub.volatile.len(),
-        1,
+        world.owner.pubsub.volatile.counted(),
+        held,
         "the old receipt cannot free the new occurrence"
     );
 }
@@ -7571,12 +7878,11 @@ fn product_qos0_filter_replacement_preserves_the_qos_of_existing_work() {
         let Recipe::AdmitPublication(admission) = command.recipe.get() else {
             panic!("admission");
         };
-        assert_eq!(admission.targets.len(), 1);
-        assert_eq!(
-            admission.targets.as_slice()[0].session,
-            SessionId::new(PRODUCER)
-        );
-        assert_eq!(admission.targets.as_slice()[0].effective_qos, new);
+        let targets = admission.targets.as_slice().iter();
+        let rows: Vec<_> = targets.map(|to| (to.session, to.effective_qos)).collect();
+        // A connected reader at QoS 0 gets a copy, and no row.
+        let row = (new != Qos::AtMostOnce).then_some((SessionId::new(PRODUCER), new));
+        assert_eq!(rows, Vec::from_iter(row));
     }
 }
 
@@ -8695,12 +9001,13 @@ fn gc_complete_qos1(world: &mut World, flight: &Flight) {
 
 #[test]
 fn receipt_frontier_waits_for_consumption_and_ignores_finished_history_eviction() {
+    const COLLECTED: usize = crate::contract::receipts::RECEIPT_COLLECTION_TRIGGER;
     let mut world = World::connected();
     gc_register(&mut world);
     let hole = gc_admit(&mut world, 7, Qos::ExactlyOnce);
     gc_apply(&mut world, unknown(&hole));
     assert!(world.owner.deadline_is_live(hole.deadline));
-    for _ in 0..64 {
+    for _ in 1..COLLECTED {
         let flight = gc_admit(&mut world, 8, Qos::AtLeastOnce);
         gc_complete_qos1(&mut world, &flight);
         assert!(!world.owner.deadline_is_live(flight.deadline));
@@ -8709,7 +9016,7 @@ fn receipt_frontier_waits_for_consumption_and_ignores_finished_history_eviction(
     gc_apply(&mut world, Input::MaintainReceipts);
     assert!(world.drain().is_empty(), "closure_crossed_unknown");
     let (closure, span, holes) = world.owner.receipt_status().unwrap();
-    assert_eq!((closure.through.get(), span, holes), (0, 65, 1));
+    assert_eq!((closure.through.get(), span, holes), (0, COLLECTED, 1));
     gc_apply(&mut world, committed(&hole));
     assert!(!world.owner.deadline_is_live(hole.deadline));
     assert_eq!(kinds(&world.drain()), ["EmitPubrec"]);
@@ -8718,8 +9025,11 @@ fn receipt_frontier_waits_for_consumption_and_ignores_finished_history_eviction(
     let Effect::CollectReceipts { collection } = effects[0].1 else {
         panic!("collection")
     };
-    assert_eq!(collection.closure.through.get(), 65);
-    assert_eq!(collection.closure.publication_through.get(), 65);
+    assert_eq!(collection.closure.through.get(), COLLECTED as u64);
+    assert_eq!(
+        collection.closure.publication_through.get(),
+        COLLECTED as u64
+    );
     gc_apply(
         &mut world,
         Input::ReceiptsCollected {
@@ -8727,7 +9037,7 @@ fn receipt_frontier_waits_for_consumption_and_ignores_finished_history_eviction(
             collection,
             reply: crate::contract::receipts::ReceiptCollectionReply::Applied {
                 closure: collection.closure,
-                removed: 65,
+                removed: u16::try_from(COLLECTED).unwrap(),
                 retained: 0,
                 more: false,
             },

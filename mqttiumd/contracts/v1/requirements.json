@@ -162,7 +162,7 @@
     {
       "decision": "0028",
       "path": "docs/decisions/0028-outgoing-packet-identifier-reuse.md",
-      "sha256": "3876330a6cd14f66d293cc1be17eae659ef5b3ce0b2dcf3c724348a7e3a77054"
+      "sha256": "0a21fc840eb8cd46f8fabbe06c394bce6f8d4409b2de057abe3e901b6a63360f"
     },
     {
       "decision": "0029",
@@ -382,7 +382,7 @@
     {
       "decision": "0075",
       "path": "docs/decisions/0075-log-checkpoint-rotation-off-the-acknowledgement-path.md",
-      "sha256": "63fb7df571be227474d85dc29da195badb6e58477730694a6ecd83c32ae931b1"
+      "sha256": "3478d955a6ce86bef2e7e53009407c4aa126c8bb62c7b6238bd59fc7e73bfc24"
     },
     {
       "decision": "0076",

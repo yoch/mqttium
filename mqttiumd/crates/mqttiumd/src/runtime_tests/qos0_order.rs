@@ -393,7 +393,10 @@ fn a_qos0_message_does_not_pass_the_retained_one_of_a_subscribe() {
                 settle(runtime);
                 subscribe(runtime, subscriber, TOPIC, granted);
                 committed(runtime, directory, 1);
-                runtime.writer_results().unwrap();
+                // The journal has the commit before the runtime has its answer.
+                while !runtime.inflight.is_empty() {
+                    runtime.writer_results().unwrap();
+                }
                 publish(runtime, publisher, later, TOPIC, b'b');
                 let read = payloads(runtime, &mut subscribed, 2, true);
                 seen.borrow_mut().push((mode.to_string(), read));
@@ -463,6 +466,108 @@ fn a_qos0_message_does_not_pass_a_retained_one_behind_a_full_window() {
     let mut wrong = seen.into_inner();
     wrong.retain(|(_, read)| read != "ab");
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The messages being accepted have the room of one, its topic and its payload:
+/// each waits until the one before it has left for its reader. The answers of
+/// the store and the steps of the owner are enough for that: no PUBACK is seen
+/// to be written meanwhile.
+#[test]
+fn a_message_waits_for_the_room_of_the_one_before_it() {
+    PAYLOAD_BYTES.with(|bytes| bytes.set(2));
+    both_modes(|mode, runtime, _| {
+        let (subscriber, mut subscribed) = client(runtime, b"subscriber", 8);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        subscribe(runtime, subscriber, TOPIC, 0);
+        settle(runtime);
+        assert_eq!(read_frame(&mut subscribed).0, 0x90);
+        quiet(runtime);
+        // As many as the Receive Maximum allows.
+        for body in b'a'..=b'h' {
+            publish(runtime, publisher, 0x32, TOPIC, body);
+        }
+        runtime.drain_inputs().unwrap();
+        assert!(!runtime.deferred_inputs.is_empty(), "{mode}: one waits");
+        let deadline = Instant::now() + PATIENCE;
+        while !(runtime.deferred_inputs.is_empty() && runtime.inputs.is_empty()) {
+            assert!(Instant::now() < deadline, "{mode}: nobody wakes it");
+            runtime.dispatch().unwrap();
+            runtime.writer_results().unwrap();
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let read = payloads(runtime, &mut subscribed, 8, true);
+        assert_eq!(read, "abcdefgh", "{mode}");
+    });
+    PAYLOAD_BYTES.with(|bytes| bytes.set(4 << 20));
+}
+
+/// One client publishes at QoS 1, 0 and 1 on a topic within one commit. The
+/// message at QoS 0 waits for the first one, and leaves before the answer to the
+/// last one is handled: a reader at QoS 1, which gets those two with their
+/// answers (inline claims), has the same order.
+#[test]
+fn a_message_that_waits_leaves_between_two_answers_of_one_commit() {
+    both_modes(|mode, runtime, _| {
+        runtime.owner.enable_inline_claims();
+        let (publisher, _publishing) = client(runtime, b"publisher", 100);
+        let mut readers = [(&b"zero"[..], 0), (b"one", 1)].map(|(id, qos)| {
+            let (generation, socket) = client(runtime, id, 8);
+            subscribe(runtime, generation, TOPIC, qos);
+            settle(runtime);
+            socket
+        });
+        quiet(runtime);
+        for (header, body) in [(0x32, b'1'), (PLAIN, b'2'), (0x32, b'3')] {
+            publish(runtime, publisher, header, TOPIC, body);
+        }
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        // Both answers are there when the runtime looks for them.
+        std::thread::sleep(Duration::from_millis(100));
+        for (qos, socket) in readers.iter_mut().enumerate() {
+            assert_eq!(
+                payloads(runtime, socket, 3, true),
+                "123",
+                "{mode}, QoS {qos}"
+            );
+        }
+    });
+}
+
+/// A client publishes a retained message while the retained Will of another one
+/// is with the store, on the same topic. The store ends on the message, and so
+/// does a reader at QoS 0: it has the Will first, whichever of the two is ready
+/// when the answer for the Will comes.
+#[test]
+fn a_retained_message_does_not_pass_the_will_before_it() {
+    both_modes(|mode, runtime, _| {
+        let (reader, mut reading) = client(runtime, b"reader", 8);
+        subscribe(runtime, reader, TOPIC, 0);
+        settle(runtime);
+        let (publisher, _publishing) = client(runtime, b"publisher", 8);
+        let (lost, mut client_lost) = peer(runtime);
+        let mut connect = will_connect(b"lost", SessionExpiry::OnDisconnect);
+        connect.keep_alive = 0;
+        let will = connect.will.as_mut().unwrap();
+        will.retain = true;
+        will.topic = SharedBytes::copy_from(&[TOPIC], 1).unwrap();
+        will.payload = SharedBytes::copy_from(b"w", 1).unwrap();
+        runtime.connect(lost, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client_lost).0, 0x20);
+        quiet(runtime);
+        runtime.close(lost, "test_close").unwrap();
+        until(runtime, |r| r.owner.will_status().admission_pending);
+        publish(runtime, publisher, KEPT, TOPIC, b'm');
+        runtime.drain_inputs().unwrap();
+        assert!(runtime.owner.will_status().admission_pending);
+        assert_eq!(payloads(runtime, &mut reading, 2, true), "wm", "{mode}");
+        settle(runtime);
+        let (late, mut late_reading) = client(runtime, b"late", 8);
+        subscribe(runtime, late, TOPIC, 0);
+        assert_eq!(payloads(runtime, &mut late_reading, 1, true), "m", "{mode}");
+    });
 }
 
 /// A message stored at QoS 1 closes no lane: the first is not acknowledged,

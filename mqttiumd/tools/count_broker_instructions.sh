@@ -11,6 +11,7 @@
 #   QoS 0 to N subscribers, `messages` publications.
 # --shape qos1-pairs: tools/measure_qos1_pairs.py, N QoS 1 pairs on the
 #   volatile store, `messages` publications per pair.
+# --shape qos1-read-at-qos0: the same publications, read at QoS 0.
 # --clients N: subscribers or pairs, 1 by default.
 #
 # The gate's four shapes, with the sizes of reports 0047 and 0048:
@@ -22,7 +23,7 @@
 # Prints one total per play. Needs valgrind.
 set -euo pipefail
 
-usage="usage: tools/count_broker_instructions.sh [--shape qos0-bursts|qos1-pairs] [--clients N] <mqttiumd> [plays] [messages]"
+usage="usage: tools/count_broker_instructions.sh [--shape qos0-bursts|qos1-pairs|qos1-read-at-qos0] [--clients N] <mqttiumd> [plays] [messages]"
 shape=qos0-bursts
 clients=1
 while [[ $# -gt 0 && $1 == --* ]]; do
@@ -46,6 +47,9 @@ case $shape in
         ;;
     qos1-pairs)
         driver=("$here/measure_qos1_pairs.py" --pairs "$clients" --storage volatile)
+        ;;
+    qos1-read-at-qos0)
+        driver=("$here/measure_qos1_pairs.py" --pairs "$clients" --storage volatile --read-qos 0)
         ;;
     *) echo "$usage" >&2; exit 2 ;;
 esac

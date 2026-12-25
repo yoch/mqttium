@@ -993,6 +993,7 @@ impl<'a> TraceWriter<'a> {
                         }),
                     ),
                     WorkKind::AnnotatedPublication
+                    | WorkKind::WithClaims
                     | WorkKind::WillPublication
                     | WorkKind::ExpiringPublication
                     | WorkKind::TimedReplaySubscriptions

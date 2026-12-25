@@ -5,7 +5,7 @@ use crate::session_time::{
     BrokerClock, CivilClock, ClockStart, SessionClock, SystemClock, start_reading,
 };
 use mqttiumd_contract::capacity::ExchangeSlots;
-use mqttiumd_contract::command::{Recipe, StartupNonce};
+use mqttiumd_contract::command::{InlineClaim, Recipe, StartupNonce, Target};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::{
     ConnectionGeneration, EffectId, OperationId, PublicationId, Revision, SessionId,
@@ -829,7 +829,9 @@ impl CommandKind {
     #[must_use]
     pub fn of(recipe: &Recipe) -> Self {
         match recipe {
-            Recipe::AnnotatedPublication(value) => Self::of(value.inner.as_ref()),
+            Recipe::AnnotatedPublication(_) | Recipe::WithClaims(_) => {
+                Self::of(recipe.inner_publication())
+            }
             Recipe::WillPublication(_) | Recipe::WideWill(_) => Self::WillAdmission,
             Recipe::SessionLifecycle(change) => match change.action {
                 SessionAction::Open { .. }
@@ -1063,7 +1065,7 @@ pub enum ControlRequest {
         expected: SessionClockAnchor,
         reading: SessionClockReading,
     },
-    /// A lifecycle or Will command or resolution, with the permit
+    /// A lifecycle command or resolution, with the permit
     /// reserved for its answer, which the answer carries.
     Lifecycle(OwnedEffect, ReplyPermit),
     /// Answered in the order of the control lane and touching no store:
@@ -2967,10 +2969,6 @@ pub(crate) enum ScriptedReply {
 
 #[cfg(test)]
 thread_local! {
-    /// The incarnation an in-memory volatile store of this thread takes,
-    /// so two stores of one differential test number identically.
-    pub(crate) static TEST_INCARNATION: std::cell::Cell<Option<u64>> =
-        const { std::cell::Cell::new(None) };
     /// The fixed session clock a direct store of this thread boots with.
     pub(crate) static TEST_CLOCK_READING: std::cell::Cell<Option<SessionClockReading>> =
         const { std::cell::Cell::new(None) };
@@ -3089,19 +3087,14 @@ impl DirectWriter {
             }
         };
         let command_kind = CommandKind::of(command.recipe.get());
-        let is_will = matches!(command.recipe.get(), Recipe::WillPublication(_));
-        let needs_result_record = matches!(
-            command.recipe.get(),
-            Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-        ) || self.events.records("store_result");
-        let is_all_inline_claimed = match command.recipe.get().inner_publication() {
-            Recipe::ClaimedPublication(claimed) => claimed.admission.targets.len() <= 1,
-            Recipe::MultiClaimedPublication(claimed) => {
-                claimed.claims.len() == claimed.admission.targets.len()
-            }
-            _ => false,
-        };
-        let pushes_targets = !is_all_inline_claimed && has_targets(command.recipe.get());
+        let is_will = matches!(
+            command.recipe.get().inner_publication(),
+            Recipe::WillPublication(_)
+        );
+        let needs_result_record = is_will
+            || matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
+            || self.events.records("store_result");
+        let pushes_targets = has_targets(command.recipe.get());
         let recipe_for_post = if is_will || needs_result_record || pushes_targets {
             Some(command.recipe.clone())
         } else {
@@ -3643,58 +3636,40 @@ fn business_response(
     }
 }
 
-/// Whether [`push_targets_of`] can push a session for `recipe`: a delivery
-/// or inbound-exchange command names no target and needs no clone of its
-/// recipe after the store took it.
+/// The targets of a publication: none for another command.
+fn publication_targets(recipe: &Recipe) -> &[Target] {
+    match recipe.inner_publication() {
+        Recipe::WillPublication(a) => a.targets.as_slice(),
+        recipe => match (recipe.admission(), recipe.retained_qos0()) {
+            (Some(a), _) => a.targets.as_slice(),
+            (None, Some(a)) => a.targets.as_slice(),
+            (None, None) => &[],
+        },
+    }
+}
+
+/// Whether [`push_targets_of`] can push a session for `recipe`: one that names
+/// no target, or claims for all of them, needs no clone of its recipe after the
+/// store took it.
 fn has_targets(recipe: &Recipe) -> bool {
-    matches!(recipe, Recipe::WillPublication(_))
-        || recipe.admission().is_some()
-        || recipe.retained_qos0().is_some()
+    recipe.claims().len() < publication_targets(recipe).len()
         || recipe.replay_subscriptions().is_some()
 }
 
 /// The sessions a committed command may have given work to.
 #[inline]
 fn push_targets_of(recipe: &Recipe, out: &mut Vec<SessionId>) {
-    match recipe.inner_publication() {
-        Recipe::ClaimedPublication(claimed) => {
-            if claimed.admission.targets.len() <= 1 {
-                return;
-            }
-            let claimed_idx = usize::from(claimed.claim.target_index);
-            for (i, t) in claimed.admission.targets.as_slice().iter().enumerate() {
-                if i != claimed_idx {
-                    out.push(t.session);
-                }
-            }
-            return;
-        }
-        Recipe::MultiClaimedPublication(claimed) => {
-            let targets = claimed.admission.targets.as_slice();
-            let claims = claimed.claims.as_slice();
-            if claims.len() == targets.len() {
-                return;
-            }
-            let mut c = 0usize;
-            for (i, t) in targets.iter().enumerate() {
-                if c < claims.len() && usize::from(claims[c].target_index) == i {
-                    c += 1;
-                } else {
-                    out.push(t.session);
-                }
-            }
-            return;
-        }
-        _ => {}
-    }
-    if let Recipe::WillPublication(a) = recipe {
-        out.extend(a.targets.as_slice().iter().map(|t| t.session));
-    } else if let Some(a) = recipe.admission() {
-        out.extend(a.targets.as_slice().iter().map(|t| t.session));
-    } else if let Some(a) = recipe.retained_qos0() {
-        out.extend(a.targets.as_slice().iter().map(|t| t.session));
-    } else if let Some(a) = recipe.replay_subscriptions() {
+    if let Some(a) = recipe.replay_subscriptions() {
         out.push(a.update.session);
+        return;
+    }
+    // The claims are in the order of the targets.
+    let mut claims = recipe.claims().iter().peekable();
+    for (index, target) in publication_targets(recipe).iter().enumerate() {
+        let claimed = |claim: &&InlineClaim| usize::from(claim.target_index) == index;
+        if claims.next_if(claimed).is_none() {
+            out.push(target.session);
+        }
     }
 }
 
@@ -3746,7 +3721,7 @@ fn record_result(
     if applied.committed_now() {
         use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
         // Each record is built only when its kind is written.
-        let written = match (recipe, applied.reply()) {
+        let written = match (recipe.inner_publication(), applied.reply()) {
             (
                 Recipe::SessionLifecycle(change),
                 StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(_))),
@@ -4185,6 +4160,7 @@ fn store_fault_label_plain(recipe: &Recipe) -> &'static str {
         Recipe::AdmitPublication(_) => "admission",
         Recipe::ClaimedPublication(_) | Recipe::MultiClaimedPublication(_) => "admission-claimed",
         Recipe::RetainedPublication(_) => "retained",
+        Recipe::WithClaims(_) => "with-claims",
         Recipe::RetainedQos0(_) => "retained0",
         Recipe::WillPublication(_) => "will",
         Recipe::SessionLifecycle(change) => match change.action {
@@ -5489,7 +5465,7 @@ fn replay_controls(
     hooks: &Hooks,
     events: &Events,
 ) -> Result<(), Failure> {
-    use mqttiumd_contract::command::{Command, FrozenRecipe};
+    use mqttiumd_contract::command::{Command, FrozenRecipe, LAST_KIND};
     use mqttiumd_contract::ids::{
         ExchangeGeneration, OperationSeq, PayloadId, PayloadSeq, PublicationId, PublicationSeq,
         RequestId, RequestSeq,
@@ -5515,9 +5491,14 @@ fn replay_controls(
             .get()
             .encode_canonical(&mut bytes)
             .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
-        let mut recipe = Recipe::decode_canonical(&bytes, MAX_RETAIN_MASK_TARGETS, MAX_TOPIC)
-            .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
-        let admission = match &mut recipe {
+        let mut recipe =
+            Recipe::decode_up_to(LAST_KIND, &bytes, MAX_RETAIN_MASK_TARGETS, MAX_TOPIC)
+                .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
+        let publication = match &mut recipe {
+            Recipe::WithClaims(value) => value.inner.as_mut(),
+            other => other,
+        };
+        let admission = match publication {
             Recipe::AdmitPublication(a) => a,
             Recipe::ClaimedPublication(a) => &mut a.admission,
             Recipe::MultiClaimedPublication(a) => &mut a.admission,
@@ -5561,9 +5542,13 @@ fn replay_controls(
             // Refresh the unrelated identity above both the compact guard and
             // every retained recipe, even when its business object was freed.
             for record in before.operations.values() {
-                let known =
-                    Recipe::decode_canonical(&record.recipe, MAX_RETAIN_MASK_TARGETS, MAX_TOPIC)
-                        .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
+                let known = Recipe::decode_up_to(
+                    LAST_KIND,
+                    &record.recipe,
+                    MAX_RETAIN_MASK_TARGETS,
+                    MAX_TOPIC,
+                )
+                .map_err(|_| Failure::plain("receipt_replay_recipe"))?;
                 if mqttiumd_contract::receipts::ReceiptOrigin::of(known.operation()) != origin {
                     continue;
                 }
@@ -6128,7 +6113,7 @@ fn hold_ordinary(hooks: &Hooks) {
 }
 #[cfg(feature = "test-hooks")]
 fn recipe_identity_highwater(recipe: &Recipe) -> Result<(u64, u64), Failure> {
-    if let Recipe::WillPublication(value) = recipe {
+    if let Recipe::WillPublication(value) = recipe.inner_publication() {
         return Ok((
             value.publication.sequence().get(),
             value.payload.id.sequence().get(),
@@ -6210,6 +6195,10 @@ fn database_open_error(error: mqttiumd_store_sqlite::OpenError) -> Failure {
             mqttiumd_store_sqlite::SCHEMA_VERSION | mqttiumd_store_sqlite::SECURE_SCHEMA_VERSION,
         ) => Failure::plain("security_policy_mismatch"),
         OpenError::OverLimit(over) => Failure::over_limit(&over),
+        OpenError::LogHoldsMore => Failure {
+            names: vec![("recovery", "start the broker again".to_owned())],
+            ..Failure::plain("store_log_not_in_image")
+        },
         OpenError::SchemaVersion(version) => Failure::other_format(
             format!("schema {version}"),
             format!(
@@ -6308,6 +6297,41 @@ fn still_starting() -> Result<(), Failure> {
     }
 }
 
+/// Opens the store of the `durable` mode, whose log was taken in. It is looked
+/// at once more, under the lock: a run in `log` mode may have lived at the
+/// first look, and be gone since. (The store of the `volatile` mode does it
+/// by itself.)
+fn open_durable(
+    path: &Path,
+    limits: RunLimits,
+    policy: Option<&mqttiumd_store_sqlite::StoragePolicy>,
+) -> Result<(SqliteStore, Option<SessionClockAnchor>), Failure> {
+    SqliteStore::open_under_if(path, limits, policy, || {
+        mqttiumd_store_volatile::LogStore::holds_no_more(path)
+    })
+    .map_err(database_open_error)
+}
+
+/// Puts into the store what a run of the `log` mode that was killed left in
+/// its log: the other modes do not read it. A stop asked for meanwhile is
+/// heard once the image is written.
+fn take_log_in(
+    path: &Path,
+    limits: &RunLimits,
+    policy: Option<&mqttiumd_store_sqlite::StoragePolicy>,
+    events: Option<&Events>,
+) -> Result<(), Failure> {
+    let taken = mqttiumd_store_volatile::LogStore::take_in(path, limits, policy)
+        .map_err(database_open_error)?;
+    if !taken {
+        return Ok(());
+    }
+    if let Some(events) = events {
+        let _ = events.emit("log_checkpoint_saved", json!({"details":{"forced":true}}));
+    }
+    still_starting()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_store_and_epoch(
     path: &Path,
@@ -6331,9 +6355,9 @@ fn open_store_and_epoch(
             if !exists && require_existing {
                 return Err(Failure::plain("existing_database_missing"));
             }
+            take_log_in(path, &limits, policy.as_ref(), clock_wait.events)?;
             let sqlite = if exists {
-                let (sqlite, clock) = SqliteStore::open_under(path, limits, policy.as_ref())
-                    .map_err(database_open_error)?;
+                let (sqlite, clock) = open_durable(path, limits, policy.as_ref())?;
                 session_clock = Some(clock);
                 sqlite
             } else {
@@ -6376,10 +6400,6 @@ fn open_store_and_epoch(
             // database file on disk.
             let mut random = [0u8; 8];
             getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
-            #[cfg(test)]
-            if let Some(pinned) = TEST_INCARNATION.with(std::cell::Cell::get) {
-                random = pinned.to_be_bytes();
-            }
             let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
             let handle = mqttiumd_store_volatile::VolatileHandle::in_memory(
                 incarnation,
@@ -6401,6 +6421,7 @@ fn open_store_and_epoch(
             if !exists && require_existing {
                 return Err(Failure::plain("existing_database_missing"));
             }
+            take_log_in(path, &limits, policy.as_ref(), clock_wait.events)?;
             let mut random = [0u8; 8];
             getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
             let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
@@ -6835,6 +6856,174 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files of `dir`, with their bytes.
+    fn files(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let paths = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        paths
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect()
+    }
+
+    /// A stop asked for at any step of a start that takes the log in: the
+    /// start ends as stopped or goes on, and the next one finds everything.
+    /// A log that `log` mode refuses is refused in its words in these modes,
+    /// beside a stop too.
+    #[test]
+    fn a_stop_while_the_log_is_taken_in_loses_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-stopped-take-in-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("store.sqlite");
+        let open = |opening: &Progress, storage_mode| {
+            crate::child_spawns::settle();
+            let limits = limits(STORED_BYTES).into();
+            let (clock, wait) = (Arc::new(SystemClock::new().unwrap()), ClockWait::NONE);
+            bootstrap_bound(
+                opening,
+                &path,
+                clock,
+                false,
+                None,
+                false,
+                storage_mode,
+                limits,
+                wait,
+            )
+        };
+        let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened().get();
+        // The epoch of this run is in its log alone.
+        let (store, _) = open(&Progress::default(), StorageMode::Log).unwrap();
+        let first = last_opened(&store);
+        drop(store);
+        let left = files(&dir);
+        let restore = |left: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>| {
+            for path in files(&dir).keys() {
+                std::fs::remove_file(path).unwrap();
+            }
+            for (path, bytes) in left {
+                std::fs::write(path, bytes).unwrap();
+            }
+        };
+        let snapshot_interval = Some(Duration::from_secs(3600));
+        let volatile = StorageMode::Volatile { snapshot_interval };
+        let mut refusals = Vec::new();
+        for storage_mode in [StorageMode::Log, StorageMode::Durable, volatile] {
+            restore(&left);
+            let whole = Progress::default();
+            drop(open(&whole, storage_mode).unwrap());
+            let mut stopped = 0;
+            let apart = usize::try_from(whole.steps() / 40).unwrap() + 1;
+            for step in (0..=whole.steps()).step_by(apart) {
+                restore(&left);
+                let stop = Arc::new(AtomicBool::new(step == 0));
+                let opening = Progress::until(Arc::clone(&stop));
+                let done = AtomicBool::new(false);
+                let opened = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while opening.steps() < step && !done.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                    });
+                    let opened = open(&opening, storage_mode);
+                    done.store(true, Ordering::Relaxed);
+                    opened.map(|(store, _)| last_opened(&store))
+                });
+                match opened {
+                    Ok(epoch) => assert_eq!(epoch, first + 1),
+                    Err(refused) => {
+                        assert_eq!(refused.code, "startup_cancelled");
+                        stopped += 1;
+                        let (store, _) = open(&Progress::default(), storage_mode).unwrap();
+                        // The stopped run may have opened its own just before.
+                        assert!(last_opened(&store) > first, "stopped at {step}");
+                    }
+                }
+            }
+            assert!(stopped > 0);
+
+            // Of a format that this version does not read.
+            let mut other = left.clone();
+            other.get_mut(&dir.join("store.sqlite.mlog")).unwrap()[4..6].copy_from_slice(&[0, 99]);
+            restore(&other);
+            let refused = open(&Progress::default(), storage_mode).err().unwrap();
+            assert_eq!(refused.code, "store_format_unsupported");
+            let stop = Progress::until(Arc::new(AtomicBool::new(true)));
+            let beside_a_stop = open(&stop, storage_mode).err().unwrap();
+            refusals.push([refused.fields(), beside_a_stop.fields()]);
+            assert!(files(&dir) == other, "a file changed");
+        }
+        assert_eq!(refusals[1], refusals[0]);
+        assert_eq!(refusals[2], refusals[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run in `log` mode that lives when another one looks at its log, and
+    /// is killed before that one has the lock of the store: the start is
+    /// refused, changes no file and says what to do. The next one finds
+    /// everything.
+    #[test]
+    fn a_log_written_after_it_was_looked_at_refuses_the_start() {
+        let snapshot_interval = Some(Duration::from_secs(3600));
+        let volatile = StorageMode::Volatile { snapshot_interval };
+        for (mode, storage_mode) in [("durable", StorageMode::Durable), ("volatile", volatile)] {
+            let dir = std::env::temp_dir().join(format!(
+                "mqttiumd-late-log-{mode}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("store.sqlite");
+            let limits = RunLimits::from(limits(STORED_BYTES));
+            let open = |storage_mode| {
+                crate::child_spawns::settle();
+                let opened = bootstrap_bound(
+                    &Progress::default(),
+                    &path,
+                    Arc::new(SystemClock::new().unwrap()),
+                    false,
+                    None,
+                    false,
+                    storage_mode,
+                    limits,
+                    ClockWait::NONE,
+                );
+                opened.unwrap().0
+            };
+            let last_opened = |store: &StoreBackend| store.ledger().unwrap().last_opened();
+            // The epoch of this run is in its log alone.
+            let first = last_opened(&open(StorageMode::Log));
+            let before = files(&dir);
+            crate::child_spawns::settle();
+            let refused = if mode == "durable" {
+                open_durable(&path, limits, None).err()
+            } else {
+                let incarnation = StoreIncarnation::new(1);
+                mqttiumd_store_volatile::VolatileHandle::open_or_create(
+                    &path,
+                    incarnation,
+                    limits,
+                    None,
+                    false,
+                )
+                .map_err(database_open_error)
+                .err()
+            };
+            let refused = refused.expect("the log holds more");
+            assert_eq!(refused.code, "store_log_not_in_image", "{mode}");
+            let recovery = ("recovery", "start the broker again".to_owned());
+            assert_eq!(refused.names, [recovery], "{mode}");
+            assert!(files(&dir) == before, "{mode}: a file changed");
+            let next = last_opened(&open(storage_mode));
+            assert_eq!(next.get(), first.get() + 1, "{mode}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A store that holds more than the budget calculated for this run starts,

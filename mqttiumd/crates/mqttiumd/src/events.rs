@@ -528,6 +528,18 @@ impl LocalTallies {
     }
 }
 
+/// The count of `frame_written`, for any thread.
+pub(crate) struct FramesWritten(crate::sync::Arc<Tallies>);
+
+impl FramesWritten {
+    /// The place of `frame_written` among the fast kinds.
+    const INDEX: usize = 6;
+
+    pub(crate) fn add(&self, count: u64) {
+        self.0.fast_many(Self::INDEX, count);
+    }
+}
+
 impl Drop for LocalTallies {
     fn drop(&mut self) {
         self.add_into_shared();
@@ -1028,6 +1040,12 @@ impl Events {
     /// clones, sets it for good.
     pub(crate) fn notify(&self, wake: &Wake) {
         let _ = self.tallies.wake.set(wake.clone());
+    }
+
+    /// Where the threads that write count the frames they wrote and no report
+    /// tells.
+    pub(crate) fn frames_written(&self) -> FramesWritten {
+        FramesWritten(self.tallies.clone())
     }
 
     /// The coordinator's own counts of the fast kinds (`LocalTallies`).

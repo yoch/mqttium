@@ -24,7 +24,7 @@ use mqttiumd_store_sqlite::{
     OpenError, StoragePolicy, StoredState, WriterLease, acquire_writer_lock, save_state_atomic,
 };
 
-use crate::VolatileStore;
+use crate::{LogStore, VolatileStore};
 
 /// Owns a `VolatileStore` alongside an optional exclusive `<path>.writer-lock`
 /// lease for periodic or shutdown atomic snapshots.
@@ -69,7 +69,8 @@ impl VolatileHandle {
 
     /// Opens an existing SQLite database into RAM (transferring the writer
     /// lease with no lock gap), or creates an empty `VolatileStore` under the
-    /// exclusive writer lease if `path` does not yet exist.
+    /// exclusive writer lease if `path` does not yet exist. One whose log
+    /// holds more than the database is refused, and unchanged.
     pub fn open_or_create(
         path: &Path,
         incarnation: StoreIncarnation,
@@ -80,8 +81,10 @@ impl VolatileHandle {
         let run = run.into();
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if exists {
-            let (mut store, stored) =
-                StoredState::read(path, policy.as_ref(), |rows| VolatileStore::of_rows(rows))?;
+            let (mut store, stored) = StoredState::read(path, policy.as_ref(), |rows| {
+                LogStore::holds_no_more(path)?;
+                VolatileStore::of_rows(rows)
+            })?;
             store.adopt(&run)?;
             let lease = stored.into_lease()?;
             Ok(Self {
@@ -97,6 +100,7 @@ impl VolatileHandle {
                 policy.validate()?;
             }
             let lease = acquire_writer_lock(path)?;
+            LogStore::holds_no_more(path)?;
             let store = VolatileStore::create(incarnation, run.limits);
             Ok(Self {
                 store,

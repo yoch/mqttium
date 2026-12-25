@@ -47,6 +47,9 @@
 //!   the kind-5 fields, received:8 interval_seconds:u32 observed:8
 //! kinds 26 to 28, publications to more than 1,024 targets: see `wide`
 //! kind 29, ReplayPage: see `replay_page`
+//! kind 30, WithClaims:
+//!   claim_count:u16, then per claim: target_index:u16 packet_id:2
+//!   nested_len:u32 nested_recipe (kind 10, 13, 17, 18, 20 or 22)
 //! ```
 
 use alloc::boxed::Box;
@@ -85,9 +88,10 @@ const KIND_SUBSCRIPTION_OPTIONS: u8 = 9;
 const KIND_ANNOTATED_PUBLICATION: u8 = 23;
 const KIND_CLAIMED_PUBLICATION: u8 = 24;
 const KIND_MULTI_CLAIMED_PUBLICATION: u8 = 25;
+const KIND_WITH_CLAIMS: u8 = 30;
 
 /// The last kind there is.
-pub const LAST_KIND: u8 = KIND_REPLAY_PAGE;
+pub const LAST_KIND: u8 = KIND_WITH_CLAIMS;
 
 /// Why an obligation exists. The cause stays inspectable by the oracle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -492,41 +496,118 @@ impl MultiClaimedPublication {
         if self.admission.retain {
             return Err(RecipeError::InvalidField("inline_claim_retain"));
         }
-        let claims = self.claims.as_slice();
-        let targets = self.admission.targets.as_slice();
-        if claims.len() < 2 || claims.len() > targets.len() {
+        if self.claims.len() < 2 {
             return Err(RecipeError::InvalidField("inline_claim_count"));
         }
-        let mut prev_index: Option<u16> = None;
-        for (pos, claim) in claims.iter().enumerate() {
-            if prev_index.is_some_and(|prev| claim.target_index <= prev) {
-                return Err(RecipeError::InvalidField("inline_claim_order"));
-            }
-            prev_index = Some(claim.target_index);
-            let Some(target) = targets.get(usize::from(claim.target_index)) else {
-                return Err(RecipeError::InvalidField("inline_claim_target"));
-            };
-            if target.effective_qos == Qos::AtMostOnce {
-                return Err(RecipeError::InvalidField("inline_claim_qos"));
-            }
-            if claims.len() <= 16 {
-                for earlier in &claims[..pos] {
-                    if targets[usize::from(earlier.target_index)].session == target.session {
-                        return Err(RecipeError::InvalidField("inline_claim_duplicate_session"));
-                    }
-                }
-            }
+        check_claims(self.claims.as_slice(), self.admission.targets.as_slice())
+    }
+}
+
+/// Each of the `claims` is for one of the `targets` at QoS 1 or 2, in their
+/// order, and none for the same session as another.
+fn check_claims(claims: &[InlineClaim], targets: &[Target]) -> Result<(), RecipeError> {
+    if claims.is_empty() || claims.len() > targets.len() {
+        return Err(RecipeError::InvalidField("inline_claim_count"));
+    }
+    let mut prev_index: Option<u16> = None;
+    for (pos, claim) in claims.iter().enumerate() {
+        if prev_index.is_some_and(|prev| claim.target_index <= prev) {
+            return Err(RecipeError::InvalidField("inline_claim_order"));
         }
-        if claims.len() > 16 {
-            let mut seen = alloc::collections::BTreeSet::new();
-            for claim in claims {
-                let session = targets[usize::from(claim.target_index)].session;
-                if !seen.insert(session) {
+        prev_index = Some(claim.target_index);
+        let Some(target) = targets.get(usize::from(claim.target_index)) else {
+            return Err(RecipeError::InvalidField("inline_claim_target"));
+        };
+        if target.effective_qos == Qos::AtMostOnce {
+            return Err(RecipeError::InvalidField("inline_claim_qos"));
+        }
+        if claims.len() <= 16 {
+            for earlier in &claims[..pos] {
+                if targets[usize::from(earlier.target_index)].session == target.session {
                     return Err(RecipeError::InvalidField("inline_claim_duplicate_session"));
                 }
             }
         }
-        Ok(())
+    }
+    if claims.len() > 16 {
+        let mut seen = alloc::collections::BTreeSet::new();
+        for claim in claims {
+            let session = targets[usize::from(claim.target_index)].session;
+            if !seen.insert(session) {
+                return Err(RecipeError::InvalidField("inline_claim_duplicate_session"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_claims(claims: &[InlineClaim], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(claims.len() as u16).to_be_bytes());
+    for claim in claims {
+        out.extend_from_slice(&claim.target_index.to_be_bytes());
+        out.extend_from_slice(&claim.packet_id.get().to_be_bytes());
+    }
+}
+
+/// A publication with RETAIN or an expiry, or that of a Will, and the claims
+/// that its commit makes for some of its targets at QoS 1 or 2 (recipe kind
+/// 30). Any other has its claims in the kinds 24 and 25.
+#[derive(Debug)]
+pub struct WithClaims {
+    pub inner: Box<Recipe>,
+    pub claims: BoundedVec<InlineClaim>,
+}
+
+impl PartialEq for WithClaims {
+    fn eq(&self, other: &Self) -> bool {
+        let Self { inner, claims } = self;
+        *inner == other.inner && claims.as_slice() == other.claims.as_slice()
+    }
+}
+
+impl Eq for WithClaims {}
+
+impl WithClaims {
+    pub(crate) fn check(&self) -> Result<(), RecipeError> {
+        let targets = match self.inner.as_ref() {
+            Recipe::RetainedPublication(value) => value.admission.targets.as_slice(),
+            Recipe::ExpiringPublication(ExpiringPublication {
+                admission: ExpiringAdmission::Qos12(value),
+                ..
+            }) => value.admission.targets.as_slice(),
+            Recipe::WillPublication(value) => value.targets.as_slice(),
+            _ => return Err(RecipeError::InvalidField("with_claims_inner_kind")),
+        };
+        self.inner.check()?;
+        check_claims(self.claims.as_slice(), targets)
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), RecipeError> {
+        out.push(KIND_WITH_CLAIMS);
+        encode_claims(self.claims.as_slice(), out);
+        crate::message_expiry::encode_nested(out, |out| self.inner.encode_canonical(out))
+    }
+
+    pub(crate) fn decode(
+        last_kind: u8,
+        reader: &mut Reader<'_>,
+        max_targets: usize,
+        max_topic_len: usize,
+    ) -> Result<Self, RecipeError> {
+        let claims = reader.claims(max_targets)?;
+        let nested_len = usize::try_from(reader.u32()?)
+            .map_err(|_| RecipeError::InvalidField("with_claims_nested_length"))?;
+        let nested = reader.take(nested_len)?;
+        if nested.len() < 7 || !matches!(nested[6], 10 | 13 | 17 | 18 | 20 | 22) {
+            return Err(RecipeError::InvalidField("with_claims_inner_kind"));
+        }
+        let inner = Recipe::decode_up_to(last_kind, nested, max_targets, max_topic_len)?;
+        let value = Self {
+            inner: Box::new(inner),
+            claims,
+        };
+        value.check()?;
+        Ok(value)
     }
 }
 
@@ -553,6 +634,11 @@ impl AnnotatedPublication {
             | Recipe::ExpiringPublication(_)
             | Recipe::WideAdmit(_)
             | Recipe::WideRetainedQos0(_) => self.inner.check(),
+            Recipe::WithClaims(value)
+                if !matches!(value.inner.as_ref(), Recipe::WillPublication(_)) =>
+            {
+                value.check()
+            }
             _ => Err(RecipeError::InvalidField(
                 "annotated_publication_inner_kind",
             )),
@@ -592,7 +678,16 @@ impl AnnotatedPublication {
         if nested.len() < 7
             || !matches!(
                 nested[6],
-                1 | 10 | 11 | 13 | 20 | 21 | 24 | 25 | KIND_WIDE_ADMIT | KIND_WIDE_RETAINED_QOS0
+                1 | 10
+                    | 11
+                    | 13
+                    | 20
+                    | 21
+                    | 24
+                    | 25
+                    | KIND_WIDE_ADMIT
+                    | KIND_WIDE_RETAINED_QOS0
+                    | KIND_WITH_CLAIMS
             )
         {
             return Err(RecipeError::InvalidField(
@@ -638,6 +733,7 @@ pub enum Recipe {
     WideRetainedQos0(WideRetainedQos0),
     WideWill(WideWill),
     ReplayPage(ReplayPage),
+    WithClaims(WithClaims),
 }
 
 /// A recipe is not well formed, or cannot be decoded.
@@ -694,6 +790,7 @@ impl Recipe {
     pub fn admission(&self) -> Option<&AdmitPublication> {
         match self {
             Self::AnnotatedPublication(value) => value.inner.admission(),
+            Self::WithClaims(value) => value.inner.admission(),
             Self::AdmitPublication(admission) => Some(admission),
             Self::ClaimedPublication(claimed) => Some(&claimed.admission),
             Self::MultiClaimedPublication(claimed) => Some(&claimed.admission),
@@ -726,12 +823,25 @@ impl Recipe {
             _ => None,
         }
     }
-    /// Unwraps an `AnnotatedPublication` envelope to its inner publication recipe.
+    /// The publication without its properties (`AnnotatedPublication`) nor the
+    /// claims it comes with (`WithClaims`, `claims`).
     #[must_use]
     pub fn inner_publication(&self) -> &Self {
         match self {
-            Self::AnnotatedPublication(value) => value.inner.as_ref(),
+            Self::AnnotatedPublication(value) => value.inner.inner_publication(),
+            Self::WithClaims(value) => value.inner.as_ref(),
             other => other,
+        }
+    }
+    /// The claims that its commit makes, in the order of its targets.
+    #[must_use]
+    pub fn claims(&self) -> &[InlineClaim] {
+        match self {
+            Self::AnnotatedPublication(value) => value.inner.claims(),
+            Self::ClaimedPublication(value) => core::slice::from_ref(&value.claim),
+            Self::MultiClaimedPublication(value) => value.claims.as_slice(),
+            Self::WithClaims(value) => value.claims.as_slice(),
+            _ => &[],
         }
     }
     /// The publication of the kinds 26 to 28 that this recipe is, or wraps.
@@ -776,6 +886,7 @@ impl Recipe {
     pub fn operation(&self) -> OperationId {
         match self {
             Self::AnnotatedPublication(value) => value.inner.operation(),
+            Self::WithClaims(value) => value.inner.operation(),
             Self::WillPublication(value) => value.operation,
             Self::ExpiringPublication(value) => match &value.admission {
                 ExpiringAdmission::Qos12(value) => value.admission.operation,
@@ -870,6 +981,7 @@ impl Recipe {
             Self::WideRetainedQos0(value) => value.check(),
             Self::WideWill(value) => value.check(),
             Self::ReplayPage(value) => value.check(),
+            Self::WithClaims(value) => value.check(),
         }
     }
 
@@ -973,11 +1085,7 @@ impl Recipe {
             Self::MultiClaimedPublication(claimed) => {
                 out.push(KIND_MULTI_CLAIMED_PUBLICATION);
                 claimed.admission.encode_body(out);
-                out.extend_from_slice(&(claimed.claims.len() as u16).to_be_bytes());
-                for claim in claimed.claims.as_slice() {
-                    out.extend_from_slice(&claim.target_index.to_be_bytes());
-                    out.extend_from_slice(&claim.packet_id.get().to_be_bytes());
-                }
+                encode_claims(claimed.claims.as_slice(), out);
             }
             Self::ReleaseInbound(release) => {
                 out.push(KIND_RELEASE_INBOUND);
@@ -990,6 +1098,7 @@ impl Recipe {
             Self::WideRetainedQos0(value) => value.encode(out),
             Self::WideWill(value) => value.encode(out),
             Self::ReplayPage(value) => value.encode(out),
+            Self::WithClaims(value) => value.encode(out)?,
         }
         Ok(())
     }
@@ -1016,8 +1125,8 @@ impl Recipe {
     /// Identities, revisions, costs, lengths and the headers of the recipes
     /// nested in one another.
     pub(crate) const FIXED: usize = 512;
-    /// A target and its claim. A publication with claims has no retain mask,
-    /// whose bit for each target takes less.
+    /// A target and its claim. The retain mask, a bit for each target, is in
+    /// `FIXED`.
     pub(crate) const TARGET: usize = 22 + 4;
     /// The length of a filter, its grant and its options.
     const FILTER: usize = 4;
@@ -1074,6 +1183,7 @@ impl Recipe {
                 ExpiringAdmission::WideQos0(v) => v.message.topic.len(),
             },
             Self::AnnotatedPublication(v) => v.properties.canonical_len() + v.inner.varying(),
+            Self::WithClaims(v) => v.inner.varying(),
             Self::WillPublication(v) => to(&v.topic, v.targets.len()),
             Self::ChangeSubscriptions(v) => {
                 let changes = v.changes.as_slice().iter();
@@ -1128,6 +1238,12 @@ impl Recipe {
             return Err(RecipeError::UnknownKind(kind));
         }
         let recipe = match kind {
+            KIND_WITH_CLAIMS => Self::WithClaims(WithClaims::decode(
+                last_kind,
+                &mut reader,
+                max_targets,
+                max_topic_len,
+            )?),
             KIND_ANNOTATED_PUBLICATION => Self::AnnotatedPublication(AnnotatedPublication::decode(
                 last_kind,
                 &mut reader,
@@ -1330,23 +1446,7 @@ impl Recipe {
             KIND_MULTI_CLAIMED_PUBLICATION => {
                 let admission =
                     AdmitPublication::decode_body(&mut reader, max_targets, max_topic_len)?;
-                let count = usize::from(reader.u16()?);
-                if count < 2 || count > admission.targets.len() {
-                    return Err(RecipeError::InvalidField("inline_claim_count"));
-                }
-                let mut claims =
-                    BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
-                for _ in 0..count {
-                    let target_index = reader.u16()?;
-                    let packet_id = OutboundPacketId::new(reader.u16()?)
-                        .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
-                    claims
-                        .try_push(InlineClaim {
-                            target_index,
-                            packet_id,
-                        })
-                        .map_err(|_| RecipeError::AllocationFailed)?;
-                }
+                let claims = reader.claims(admission.targets.len())?;
                 Self::MultiClaimedPublication(MultiClaimedPublication { admission, claims })
             }
             KIND_RELEASE_INBOUND => {
@@ -1415,6 +1515,27 @@ impl<'a> Reader<'a> {
         let packet = OutboundPacketId::new(self.u16()?)
             .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
         Ok((operation, delivery, target, revision, packet))
+    }
+    /// The claims of a publication to `targets` targets at most.
+    fn claims(&mut self, targets: usize) -> Result<BoundedVec<InlineClaim>, RecipeError> {
+        let count = usize::from(self.u16()?);
+        if count > targets {
+            return Err(RecipeError::InvalidField("inline_claim_count"));
+        }
+        let mut claims =
+            BoundedVec::with_capacity(count).map_err(|_| RecipeError::AllocationFailed)?;
+        for _ in 0..count {
+            let target_index = self.u16()?;
+            let packet_id = OutboundPacketId::new(self.u16()?)
+                .ok_or(RecipeError::InvalidField("outbound_packet_id"))?;
+            claims
+                .try_push(InlineClaim {
+                    target_index,
+                    packet_id,
+                })
+                .map_err(|_| RecipeError::AllocationFailed)?;
+        }
+        Ok(claims)
     }
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], RecipeError> {
         if self.bytes.len() < len {
@@ -2962,6 +3083,129 @@ mod tests {
             })),
             Err(RecipeError::InvalidField("inline_claim_retain"))
         );
+    }
+
+    /// A publication with RETAIN or an expiry, or that of a Will, has its claims
+    /// beside it, under the rules of `MultiClaimedPublication`.
+    #[test]
+    fn with_claims_canonical_roundtrip_and_guards() {
+        use crate::message_expiry::{MessageExpiry, MessageTime};
+        use crate::retained::{RetainMask, RetainedPublication};
+        let targets = [target(11, 0), target(12, 1), target(13, 2)];
+        let retained = |targets: &[Target]| {
+            let Recipe::AdmitPublication(mut admission) = admission(targets) else {
+                panic!("an admission");
+            };
+            admission.retain = true;
+            RetainedPublication {
+                admission,
+                retain_targets: RetainMask::from_predicate(targets.len(), |i| i == 1).unwrap(),
+            }
+        };
+        let with = |inner: Recipe, claims: &[(u16, u16)]| {
+            let claims: Vec<_> = (claims.iter())
+                .map(|&(target_index, packet_id)| InlineClaim {
+                    target_index,
+                    packet_id: OutboundPacketId::new(packet_id).unwrap(),
+                })
+                .collect();
+            Recipe::WithClaims(WithClaims {
+                inner: Box::new(inner),
+                claims: BoundedVec::from_slice(&claims, claims.len()).unwrap(),
+            })
+        };
+        let expiring = |admission| {
+            Recipe::ExpiringPublication(ExpiringPublication {
+                admission,
+                expiry: MessageExpiry {
+                    observed: MessageTime { logical: 5 },
+                    interval: 9,
+                },
+            })
+        };
+        let will = |live_retain| {
+            let (incarnation, epoch, owner) = scope();
+            Recipe::WillPublication(crate::will::WillPublication {
+                operation: OperationId::new(incarnation, epoch, owner, OperationSeq::new(3)),
+                will: OperationId::new(incarnation, epoch, owner, OperationSeq::new(1)),
+                publication: publication(),
+                route_revision: Revision::new(1),
+                topic: SharedBytes::copy_from(b"p1/will", 64).unwrap(),
+                payload: PayloadRef {
+                    id: PayloadId::new(incarnation, epoch, owner, PayloadSeq::new(6)),
+                    length: PayloadBytes::new(7),
+                },
+                costs: Costs {
+                    payload_bytes: PayloadBytes::new(7),
+                    references: References::new(targets.len() as u64 + 1),
+                    exchange_slots: ExchangeSlots::ZERO,
+                    receipt_slots: ReceiptSlots::new(1),
+                },
+                targets: BoundedVec::from_slice(&targets, targets.len()).unwrap(),
+                live_retain,
+            })
+        };
+        let inners = [
+            Recipe::RetainedPublication(retained(&targets)),
+            expiring(ExpiringAdmission::Qos12(retained(&targets))),
+            will(None),
+            will(Some(retained(&targets).retain_targets)),
+        ];
+        for inner in inners {
+            let (of_a_will, operation) = (inner.admission().is_none(), inner.operation());
+            let recipe = with(inner, &[(0, 17), (2, 29)]);
+            assert_eq!(recipe.claims().len(), 2);
+            assert_eq!(recipe.operation(), operation);
+            assert!(!matches!(recipe.inner_publication(), Recipe::WithClaims(_)));
+            let bytes = encode(&recipe);
+            assert_eq!(bytes[6], KIND_WITH_CLAIMS);
+            assert!(bytes.len() <= recipe.receipt_most());
+            let read = |bytes: &[u8]| Recipe::decode_up_to(LAST_KIND, bytes, 4, 64);
+            assert_eq!(read(&bytes).as_ref(), Ok(&recipe));
+            let unknown = Recipe::decode_canonical(&bytes, 4, 64);
+            assert_eq!(unknown, Err(RecipeError::UnknownKind(KIND_WITH_CLAIMS)));
+            let annotated = Recipe::AnnotatedPublication(AnnotatedPublication {
+                inner: Box::new(recipe),
+                properties: Arc::new(crate::properties::PublishProperties {
+                    payload_format_indicator: Some(1),
+                    ..Default::default()
+                }),
+            });
+            if of_a_will {
+                let refused = FrozenRecipe::freeze(annotated);
+                let name = "annotated_publication_inner_kind";
+                assert_eq!(refused, Err(RecipeError::InvalidField(name)));
+                continue;
+            }
+            let bytes = encode(&annotated);
+            assert_eq!(read(&bytes).as_ref(), Ok(&annotated));
+            assert_eq!(annotated.claims().len(), 2);
+        }
+
+        let refused = |inner, claims: &[(u16, u16)]| FrozenRecipe::freeze(with(inner, claims));
+        let of = |targets: &[Target]| Recipe::RetainedPublication(retained(targets));
+        let error = |name| Err(RecipeError::InvalidField(name));
+        assert_eq!(refused(of(&targets), &[]), error("inline_claim_count"));
+        assert_eq!(
+            refused(of(&targets), &[(1, 1), (0, 2)]),
+            error("inline_claim_order")
+        );
+        assert_eq!(
+            refused(of(&targets), &[(3, 1)]),
+            error("inline_claim_target")
+        );
+        let mut at_qos0 = targets;
+        at_qos0[0].effective_qos = Qos::AtMostOnce;
+        assert_eq!(refused(of(&at_qos0), &[(0, 1)]), error("inline_claim_qos"));
+        let twice = [target(11, 0), target(11, 1)];
+        assert_eq!(
+            refused(of(&twice), &[(0, 1), (1, 2)]),
+            error("inline_claim_duplicate_session")
+        );
+        // Those that have a form of their own, or no such copies.
+        for inner in [admission(&targets), with(of(&targets), &[(0, 1)])] {
+            assert_eq!(refused(inner, &[(0, 1)]), error("with_claims_inner_kind"));
+        }
     }
 
     #[test]

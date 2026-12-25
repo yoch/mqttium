@@ -1,9 +1,9 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 0fc019223..1ef115ac2 100644
+index 587fb50c9..f176ce40d 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -3084,6 +3084,14 @@ impl Owner {
-         if !self.lifecycle.is_empty() || self.will_holds_changes() {
+@@ -3361,6 +3361,14 @@ impl Owner {
+         if !self.lifecycle.is_empty() {
              return Err(blocked());
          }
 +        // MUTANT MQTT-3.3.4-10: a SUBSCRIBE or UNSUBSCRIBE waits, and so

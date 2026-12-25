@@ -1103,6 +1103,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     reconcile_purge_skips_started_and_is_idempotent(make);
     purge_fences_claims_until_its_last_page(make);
     super::retained_conformance::retained_records_producer_owner(make);
+    super::retained_conformance::a_will_comes_with_its_claims(make);
     retained_will_refused_at_fire(&mut World::with_limits(make, limits()));
     super::retained_conformance::retained_replay_follows_current_rights(make);
 }

@@ -34,9 +34,10 @@ pub enum Cause {
     /// behind an earlier unanswered PUBLISH: nothing is emitted, no slot is
     /// needed, and the exchange is `AnswerHeld { resent: true }`.
     HeldResend,
-    /// With no current connection the answer of a finished admission or
-    /// release is not emitted (`Owner::plan_answer_frame`); the commit is
-    /// applied all the same (ADR 0001).
+    /// With no current connection, or one that has not carried the packet to
+    /// answer, the answer of a finished admission or release is not emitted
+    /// (`Owner::plan_answer_frame`); the commit is applied all the same (ADR
+    /// 0001).
     Detached,
     /// A fresh admission defers for the session's QoS 2 exchange bound or
     /// closes the connection for a permanent limit (payload larger than

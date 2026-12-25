@@ -3307,6 +3307,8 @@ pub(super) fn runtime_on_boot<'a>(
                 })
         })
         .collect();
+    let ready_peers = net::ReadyQueue::new();
+    ready_peers.live.count_in(events.frames_written());
     Ok(Runtime {
         progress: 0,
         wake,
@@ -3367,7 +3369,7 @@ pub(super) fn runtime_on_boot<'a>(
         events: events.clone(),
         peers: PeerTable::new(sessions),
         topic_cache: codec::TopicCache::new(),
-        ready_peers: net::ReadyQueue::new(),
+        ready_peers,
         room_wanted: true,
         arriving: Arc::new(net::Arriving::new(limits.settings.arriving_bytes)),
         ready_raw: Vec::new(),
@@ -3419,8 +3421,9 @@ pub(super) fn runtime_on_boot<'a>(
         deferred_route_packets: 0,
         effects_awaited: false,
         deferred_retries: 0,
-        deferred_receipt: None,
+        deferred_refusal: None,
         others_went: false,
+        will_read_waits: false,
         progress_at: peer_deadlines::Progress {
             credit: crate::mono::now(),
             line: crate::mono::now(),
@@ -3457,10 +3460,6 @@ pub(super) fn runtime_on_boot<'a>(
         force_work_capacity: None,
         #[cfg(test)]
         held_results: Vec::new(),
-        #[cfg(test)]
-        immediate_reply_off: false,
-        #[cfg(test)]
-        immediate_replies: 0,
         #[cfg(test)]
         selection_trace: None,
         #[cfg(feature = "model-trace")]

@@ -1,8 +1,8 @@
 //! The command of a Will names its receivers and the revision of the routes.
 //! A session with subscriptions that ends at the same time changes them, by
-//! the same lane to the store: the Will waits for the one that went before
-//! it, and the one that comes after it goes behind it. The store refuses it
-//! otherwise, and it is late by the ten seconds of its retry. On the real
+//! another lane to the store: the Will waits for the one that went before it,
+//! and the one that comes after it waits for its answer. The store refuses the
+//! Will otherwise, and it is late by the ten seconds of its retry. On the real
 //! writer and store.
 use super::*;
 
@@ -80,8 +80,8 @@ fn a_will_waits_for_the_session_that_ended_while_it_was_read() {
     });
 }
 
-/// A message is with the store: the Will waits in the box for its answer,
-/// and the session that ends meanwhile does not go ahead of it.
+/// A message is with the store, and the Will behind it: the session that ends
+/// meanwhile does not go ahead of the Will.
 #[test]
 fn a_session_that_ends_goes_behind_the_will_that_waits_for_a_message() {
     a_receiver_leaves(|runtime, leaving, gate| {
@@ -92,7 +92,9 @@ fn a_session_that_ends_goes_behind_the_will_that_waits_for_a_message() {
         give_the_page(runtime);
         until(runtime, |r| r.owner.will_status().admission_pending);
         runtime.close(leaving, "test_close").unwrap();
-        until(runtime, |r| r.owner.lifecycle_count() != 0);
+        until(runtime, |r| {
+            !r.lifecycle.is_empty() || r.owner.lifecycle_count() != 0
+        });
         pump(runtime);
     });
 }

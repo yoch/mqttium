@@ -96,8 +96,9 @@ pub struct VolatilePublicationId {
     pub source: ConnectionKey,
     pub ingress_order: u64,
 }
+/// Where a message comes from that is given at QoS 0 without being stored.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Qos0Origin {
+pub enum LiveOrigin {
     Volatile {
         publication: VolatilePublicationId,
     },
@@ -105,6 +106,10 @@ pub enum Qos0Origin {
     Will {
         will: OperationId,
     },
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Qos0Origin {
+    Live(LiveOrigin),
     Consumed {
         delivery: DeliveryId,
         operation: OperationId,

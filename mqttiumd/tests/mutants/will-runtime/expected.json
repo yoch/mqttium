@@ -8,7 +8,7 @@
       "source": "mqttiumd/crates/mqttiumd/src/runtime.rs",
       "patch": "turn-read-before-giving-way.mutant",
       "test": "runtime::tests::will_behind_subscription::a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client",
-      "reason": "attempt to subtract with overflow"
+      "reason": "the change that waits was tried twice for one wake"
     }
   ]
 }

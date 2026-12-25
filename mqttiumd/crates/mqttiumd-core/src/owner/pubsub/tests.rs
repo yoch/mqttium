@@ -2,9 +2,9 @@
 #[test]
 fn a_live_message_reaches_its_clients_in_any_order() {
     let clients = [2, 5, 9].map(SessionId::new);
-    let shared = alloc::sync::Arc::new(super::QueuedMessage::from(super::LiveMessage {
+    let shared = alloc::sync::Arc::new(LiveContent::from(super::LiveMessage {
         access_revision: 0,
-        origin: Qos0Origin::Volatile {
+        origin: LiveOrigin::Volatile {
             publication: super::VolatilePublicationId {
                 source: ConnectionKey {
                     session: SessionId::new(1),
@@ -40,12 +40,13 @@ fn a_live_message_reaches_its_clients_in_any_order() {
 impl super::VolatileQueue {
     pub(in crate::owner) fn to_vec(
         &self,
-    ) -> (
-        alloc::vec::Vec<super::InFlightVolatile>,
-        alloc::vec::Vec<Volatile>,
-    ) {
-        let inflight: alloc::vec::Vec<super::InFlightVolatile> =
-            self.inflight.values().cloned().collect();
+    ) -> (alloc::vec::Vec<super::LaneMarks>, alloc::vec::Vec<Volatile>) {
+        let marks = self.sent.iter().map(|(generation, sent)| {
+            let lane = self.lanes.get(generation);
+            let asked = lane.is_some_and(|lane| lane.asked.is_some());
+            (*generation, sent.given, sent.gone, asked)
+        });
+        let marks = marks.collect();
         let mut queued = alloc::vec::Vec::with_capacity(self.parked_len + self.pending.len());
         queued.extend(
             self.lanes
@@ -53,7 +54,7 @@ impl super::VolatileQueue {
                 .flat_map(|lane| lane.parked.iter().cloned()),
         );
         queued.extend(self.pending.iter().cloned());
-        (inflight, queued)
+        (marks, queued)
     }
 
     /// What its messages count.
@@ -962,6 +963,7 @@ fn flight(sequence: u64) -> InFlight {
             owner: LogicalOwnerId::new(4),
             sequence: EffectSeq::new(sequence),
         }),
+        store_answered: true,
     }
 }
 
@@ -1959,7 +1961,8 @@ fn product_subscribe() -> Input {
 }
 #[test]
 fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmation() {
-    use crate::contract::receipts::ReceiptCollectionReply;
+    use crate::contract::receipts::{RECEIPT_COLLECTION_TRIGGER, ReceiptCollectionReply};
+    let collected = RECEIPT_COLLECTION_TRIGGER as u64;
     let mut owner = world();
     owner.lifecycle_enabled = true;
     let collection = apply(&mut owner, Input::MaintainReceipts);
@@ -2030,7 +2033,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
     // Result consumption is separate from the replay obligations' lifetime.
     let status = owner.receipt_status().unwrap();
     assert_eq!((status.1, status.2), (1, 0));
-    for revision in 2..=64 {
+    for revision in 2..=collected {
         let effects = apply(&mut owner, product_subscribe());
         let (effect, operation) = effects
             .iter()
@@ -2066,7 +2069,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
         .unwrap();
     assert_eq!(
         closure.publication_through.get(),
-        first + 64 * crate::contract::retained::MAX_REPLAYS as u64 - 1,
+        first + collected * crate::contract::retained::MAX_REPLAYS as u64 - 1,
         "receipt_closure_lost_burned_replay_suffix"
     );
     // The issue record itself proves the entire range belongs to this op;
@@ -2084,7 +2087,7 @@ fn subscription_replay_reserves_the_whole_range_before_submission_and_confirmati
     };
     assert_eq!(
         next.publication.sequence().get(),
-        first + 64 * crate::contract::retained::MAX_REPLAYS as u64
+        first + collected * crate::contract::retained::MAX_REPLAYS as u64
     );
 }
 #[test]
@@ -5626,20 +5629,16 @@ fn a_fenced_discard_closes_nothing_and_is_decided_again() {
 
 #[test]
 fn a_discard_refused_for_another_reason_keeps_the_rule_of_a_refused_finish() {
-    let mut owner = limited(18, 8);
-    sized(&mut owner, 0, Qos::AtLeastOnce, false, 7);
-    let (claim, _) = claim_next(&mut owner, TARGET);
-    let (effect, discard, _) = discard_next(&mut owner, TARGET, &claim);
-    let refused = apply(
-        &mut owner,
-        Input::StoreResult {
-            effect,
-            operation: discard.recipe.operation(),
-            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed,
-            )),
-        },
-    );
+    let refuse = |reason| {
+        let mut owner = limited(18, 8);
+        sized(&mut owner, 0, Qos::AtLeastOnce, false, 7);
+        let (claim, _) = claim_next(&mut owner, TARGET);
+        let (effect, discard, _) = discard_next(&mut owner, TARGET, &claim);
+        let refusal = outcome(effect, &discard, StoreOutcome::RejectedCertain(reason));
+        let effects = apply(&mut owner, refusal);
+        (owner, effects)
+    };
+    let (owner, refused) = refuse(RejectReason::EpochClosed);
     assert!(matches!(
         &refused[..],
         [(
@@ -5652,6 +5651,14 @@ fn a_discard_refused_for_another_reason_keeps_the_rule_of_a_refused_finish() {
     ));
     assert_eq!(owner.pubsub.deliveries.len(), 1);
     assert_eq!(owner.pubsub.free_packet_id(TARGET, 4).unwrap().get(), 2);
+
+    // The message is gone: nothing is left to discard.
+    let (owner, refused) = refuse(RejectReason::PreconditionFailed);
+    assert!(
+        !(refused.iter()).any(|(_, effect)| matches!(effect, Effect::CloseConnection { .. })),
+        "{refused:?}"
+    );
+    assert!(owner.pubsub.deliveries.is_empty());
 }
 
 #[test]
@@ -6614,12 +6621,10 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
     assert!(!owner.has_ready_work(TARGET));
 }
 
-#[test]
-fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
-    let mut owner = world();
+/// `TARGET` reads `t/direct` at QoS 0, on `CONNECTION`. Returns the owner and
+/// the connection of another client.
+fn a_reader_at_qos0(mut owner: Owner) -> (Owner, ConnectionGeneration) {
     owner.enable_inline_claims();
-    owner.pubsub.volatile = VolatileQueue::new(512, 8);
-    owner.pubsub.outgoing_limit = 1_048_576;
     let pub_conn = ConnectionGeneration::new(11);
     let sub_conn = CONNECTION;
     let sub_session = TARGET;
@@ -6681,8 +6686,17 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
         },
     );
 
+    (owner, pub_conn)
+}
+
+#[test]
+fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
+    let mut owner = world();
+    owner.pubsub.volatile = VolatileQueue::new(512, 8);
+    owner.pubsub.outgoing_limit = 1_048_576;
+    let (mut owner, pub_conn) = a_reader_at_qos0(owner);
+
     // First QOS0_WINDOW publishes emit Effect::EmitQos0 directly without Effect::Continue.
-    let mut emitted_effects = alloc::vec::Vec::new();
     for seq in 1..=(QOS0_WINDOW as u64) {
         let effects = apply(
             &mut owner,
@@ -6702,11 +6716,10 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
             },
         );
         assert_eq!(effects.len(), 1);
-        let (eid, Effect::EmitQos0 { payload, .. }) = &effects[0] else {
+        let (_, Effect::EmitQos0 { payload, .. }) = &effects[0] else {
             panic!("expected direct EmitQos0 at seq {seq}, got {effects:?}");
         };
         assert_eq!(payload.as_slice(), &seq.to_be_bytes());
-        emitted_effects.push(*eid);
     }
 
     // Message QOS0_WINDOW + 1 must spill into VolatileQueue::pending -> park via Continue.
@@ -6732,6 +6745,17 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
     let (_, Effect::Continue { continuation }) = spill[0] else {
         panic!("expected Continue when window full, got {spill:?}");
     };
+    // It waits, and its lane is looked at.
+    let waits = apply(
+        &mut owner,
+        Input::Continue {
+            continuation,
+            budget: WorkUnits::new(64),
+        },
+    );
+    let [(_, Effect::Continue { continuation })] = waits[..] else {
+        panic!("expected a look at the lane, got {waits:?}");
+    };
     let parked = apply(
         &mut owner,
         Input::Continue {
@@ -6739,21 +6763,20 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
             budget: WorkUnits::new(64),
         },
     );
-    assert!(parked.is_empty());
+    let [(_, Effect::AwaitOutput { connection, point })] = parked[..] else {
+        panic!("expected the output to be asked, got {parked:?}");
+    };
+    // The topic and the payload are eight bytes each.
+    const HALF: u16 = QOS0_WINDOW as u16 / 2;
+    assert_eq!(point, OutputMark::new(HALF, u64::from(HALF) * 16));
 
-    // Completing the first emitted frame wakes the parked spillover message in order.
+    // Half of those emitted have left: the parked spillover message follows.
     let done = apply(
         &mut owner,
-        Input::FrameResult {
-            effect: emitted_effects[0],
-            connection: ConnectionKey {
-                session: sub_session,
-                generation: sub_conn,
-            },
-            progress: FrameProgress::Written {
-                confirmed: 20,
-                total: 20,
-            },
+        Input::OutputGone {
+            connection,
+            gone: point,
+            waited: true,
         },
     );
     assert_eq!(done.len(), 1);
@@ -8019,6 +8042,7 @@ mod fenced_delivery {
 }
 
 mod any_order;
+mod full_output;
 mod gone;
 mod lent_bytes;
 mod order;
@@ -8027,3 +8051,4 @@ mod page_admission;
 mod queue_bound;
 mod replays;
 mod rest;
+mod will_claims;

@@ -3,7 +3,7 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "The one order (order_rev, publication) of a session's deliveries (records 0032, 0051, 0063, and 0079), against the claims made inline, which the owner orders before their commit is known: groups of commands committed with one revision each, answers lost and resolved at any later time, a Will on a lane that overtakes the ordinary one, retained values copied after live messages of a greater revision, by one replay or by two whose messages the store holds back at the lowest cutoff, a bounded window and payload cache, the loss of the connection and of the process, and rows that lose their bytes and keep their place, after a restart or while the session is absent. First sendings follow the commits, and messages sent again follow their first sending (MQTT-4.6.0-1).",
+  "summary": "The one order (order_rev, publication) of a session's deliveries (records 0032, 0051, 0063, and 0079), against the claims made inline, which the owner orders before their commit is known: groups of commands committed with one revision each, answers lost and resolved at any later time, a Will among them, retained values copied after live messages of a greater revision, by one replay or by two whose messages the store holds back at the lowest cutoff, a bounded window and payload cache, the loss of the connection and of the process, and rows that lose their bytes and keep their place, after a restart or while the session is absent. First sendings follow the commits, and messages sent again follow their first sending (MQTT-4.6.0-1).",
   "issues": [
     648
   ],
@@ -15,7 +15,10 @@
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
   ],
-  "mutant_actions": {},
+  "mutant_actions": {
+    "CommitWill": "will-overtakes-claim only: a Will with a lane of its own",
+    "AnswerWill": "will-overtakes-claim only: the answer of a Will with a lane of its own"
+  },
   "witnesses": {},
   "configs": [
     {
@@ -214,7 +217,7 @@
         },
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/fenced_will.rs",
-          "test": "a_will_waits_for_the_answers_of_the_publications_before_it"
+          "test": "a_will_goes_behind_the_publications_before_it"
         }
       ]
     },
@@ -301,10 +304,10 @@
       "invariant": "NoLateResolutionWitness"
     },
     {
-      "config": "MDeliveryOrder-reach-crossed-will.cfg",
+      "config": "MDeliveryOrder-reach-unknown-will.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoCrossedWillWitness"
+      "invariant": "NoUnknownWillWitness"
     },
     {
       "config": "MDeliveryOrder-reach-recovered-claim.cfg",

@@ -184,18 +184,20 @@ fn submitted_ack_precedes_detach_even_when_the_writer_withholds_credit() {
         target: session,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
         packet_id: pi,
         generation,
     };
     let bytes = |s| SharedBytes::copy_from(s, 1024).unwrap();
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim,
         topic: bytes(b"t"),
         payload: bytes(b"p"),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
     let target = worker
         .owner
         .puback_target(key, pi)
@@ -292,7 +294,7 @@ fn a_write_fits_in_what_a_receiver_counts() {
 }
 
 /// What the coordinator delegates to a shard whose core cannot take it yet
-/// waits in `pending_qos0`. That line and the queue of the core have one
+/// waits in its line. That line and the queue of the core have one
 /// bound in bytes: beyond it the oldest of the line are shed, and the drops are
 /// journaled.
 #[test]
@@ -317,7 +319,7 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
             .send(CoordToShard::Qos0Deliver(DelegatedQos0Batch {
                 message: mqttiumd_core::owner::LiveMessage {
                     access_revision: 0,
-                    origin: Qos0Origin::Volatile {
+                    origin: LiveOrigin::Volatile {
                         publication: mqttiumd_contract::pubsub::VolatilePublicationId {
                             source,
                             ingress_order,
@@ -337,11 +339,11 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
             .unwrap();
         worker.drain_coord_messages().unwrap();
         if ingress_order == QUEUED as u64 {
-            worker.drain_pending_qos0().unwrap();
-            assert!(worker.pending_qos0.is_empty());
+            worker.drain_waiting().unwrap();
+            assert!(worker.waiting.is_empty());
         }
     }
-    let waiting = QUEUED + worker.pending_qos0.len();
+    let waiting = QUEUED + worker.waiting.messages;
     assert!(
         waiting * LENGTH <= 64 << 20 && waiting >= 60,
         "{waiting} messages of {LENGTH} bytes wait"
@@ -352,12 +354,152 @@ fn delegated_qos0_waiting_for_the_core_is_bounded() {
         .filter(|line| line.contains("\"qos0_dropped\"") && line.contains("capacity_exceeded"))
         .count();
     assert_eq!(drops as u64, SENT - waiting as u64);
-    let newest = worker.pending_qos0.back().map(|batch| batch.message.origin);
+    let newest = worker.waiting.line.back().map(|waits| match waits {
+        Waits::Message(batch) => batch.message.origin,
+        Waits::Claim(_) => panic!("a claim"),
+    });
     assert!(
-        matches!(newest, Some(Qos0Origin::Volatile { publication }) if publication.ingress_order == SENT),
+        matches!(newest, Some(LiveOrigin::Volatile { publication }) if publication.ingress_order == SENT),
         "{newest:?}"
     );
     std::fs::remove_file(&events).unwrap();
+}
+
+/// The claims and the messages at QoS 0 wait in one line. A pass that stops in it,
+/// at the end of its budget or for want of room, leaves what follows for the next.
+#[test]
+fn what_waits_in_a_shard_leaves_in_the_order_it_came() {
+    for zero_first in [true, false] {
+        let Harness {
+            incarnation,
+            epoch,
+            mut worker,
+            commands,
+            events,
+            _lanes,
+        } = harness_sized(
+            if zero_first { "line-0-1" } else { "line-1-0" },
+            OUTGOING_BYTES,
+            4096,
+            Limits::BOUNDED,
+        );
+        std::fs::remove_file(&events).unwrap();
+        let session = SessionId::new(1);
+        let (mut client, socket) = connected(&worker, session);
+        let generation = ConnectionGeneration::new(11);
+        let connection = ConnectionKey {
+            session,
+            generation,
+        };
+        commands
+            .send(CoordToShard::Attach {
+                session,
+                reader: reader(),
+                revision: Revision::new(1),
+                generation,
+                receive_maximum: 2,
+                maximum_packet_size: 1024,
+                version: Version::V5,
+                outgoing: socket.outgoing_handle(),
+                lease: InlineClaimLease::new(),
+                dirty_seq: 1,
+                awaits_qos0: false,
+            })
+            .unwrap();
+        worker.pass().unwrap();
+
+        let bytes = |s| SharedBytes::copy_from(s, 1024).unwrap();
+        let zero = |ingress_order, payload, targets| {
+            let source = ConnectionKey {
+                session: SessionId::new(9),
+                generation: ConnectionGeneration::new(90),
+            };
+            CoordToShard::Qos0Deliver(DelegatedQos0Batch {
+                message: mqttiumd_core::owner::LiveMessage {
+                    access_revision: 0,
+                    origin: LiveOrigin::Volatile {
+                        publication: mqttiumd_contract::pubsub::VolatilePublicationId {
+                            source,
+                            ingress_order,
+                        },
+                    },
+                    topic: bytes(b"t"),
+                    payload: bytes(payload),
+                    expiry: None,
+                    properties: None,
+                },
+                targets,
+            })
+        };
+        let to = |target, connection| DelegatedQos0Target {
+            target,
+            connection,
+            retain: false,
+        };
+        let source = LogicalOwnerId::new(0);
+        let one = |payload| CoordToShard::InlineCommitted {
+            topic: bytes(b"t"),
+            payload: bytes(payload),
+            expiry: None,
+            properties: None,
+            claims: vec![DelegatedClaim {
+                delivery: DeliveryId {
+                    publication: PublicationId::new(
+                        incarnation,
+                        epoch,
+                        source,
+                        PublicationSeq::new(1),
+                    ),
+                    index: 0,
+                },
+                target: session,
+                target_revision: Revision::new(1),
+                qos: Qos::AtLeastOnce,
+                retain: false,
+                claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
+                packet_id: OutboundPacketId::new(1).unwrap(),
+                generation,
+            }],
+        };
+        if zero_first {
+            // More than one pass takes, and more than it sends.
+            let absent = vec![to(SessionId::new(100), None); 4096];
+            commands.send(zero(1, b"0", absent)).unwrap();
+            commands
+                .send(zero(2, b"1", vec![to(session, Some(connection))]))
+                .unwrap();
+            commands.send(one(b"2")).unwrap();
+        } else {
+            worker.force_inline_need_capacity = true;
+            commands.send(one(b"1")).unwrap();
+            commands
+                .send(zero(1, b"2", vec![to(session, Some(connection))]))
+                .unwrap();
+            // Another client does not wait for the room of this one.
+            commands
+                .send(zero(2, b"0", vec![to(SessionId::new(100), None)]))
+                .unwrap();
+            for _ in 0..3 {
+                worker.pass().unwrap();
+            }
+            assert_eq!(worker.waiting.line.len(), 2);
+            worker.force_inline_need_capacity = false;
+        }
+        for _ in 0..64 {
+            worker.pass().unwrap();
+        }
+        let had = frames_read(&mut client, Duration::from_millis(500));
+        let had: Vec<_> = (had.iter())
+            .map(|(kind, body)| (*kind, *body.last().unwrap()))
+            .collect();
+        let expected = if zero_first {
+            [(0x30, b'1'), (0x32, b'2')]
+        } else {
+            [(0x32, b'1'), (0x30, b'2')]
+        };
+        assert_eq!(had, expected, "QoS 0 first: {zero_first}");
+        socket.close();
+    }
 }
 
 /// The count of claims in flight on a lease never wraps: releasing an
@@ -371,6 +513,24 @@ fn a_lease_never_counts_fewer_than_no_claim_in_flight() {
     assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), 0);
 }
 
+/// A lease grants as many claims as the window has places, and as many again for
+/// what may wait claimed.
+#[test]
+fn a_lease_grants_half_of_its_claims_to_what_leaves_at_once() {
+    let lease = InlineClaimLease::new();
+    let seq = lease.mark_dirty();
+    lease.publish_eligible(
+        ConnectionGeneration::new(10),
+        4,
+        1,
+        [1, 0, 0, 0, 0, 0, 0, 0],
+        seq,
+    );
+    let granted = [true, true, false, false, false].map(|at_once| lease.try_reserve(at_once));
+    let granted = granted.map(|place| place.map(|(_, id)| id.get()));
+    assert_eq!(granted, [Some(2), None, Some(3), Some(4), None]);
+}
+
 /// Releasing a counted identifier above the 512-bit bitmap (`id > 512`) lowers
 /// `in_flight` by one without disturbing any live in-bitmap claim bit, letting
 /// the freed slot be reused only for a distinct unused identifier.
@@ -382,7 +542,7 @@ fn release_above_bitmap_preserves_other_live_claim_when_counted() {
     let mut used = [0u64; 8];
     used[0] = 1u64; // PI 1 live inside the bitmap; PI 600 live above it.
     lease.publish_eligible(generation, 2, 2, used, seq);
-    assert_eq!(lease.try_reserve(), None, "at preclaim_cap=2");
+    assert_eq!(lease.try_reserve(false), None, "at preclaim_cap=2");
 
     lease.release_pi(OutboundPacketId::new(600).unwrap());
     assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), 1);
@@ -393,7 +553,7 @@ fn release_above_bitmap_preserves_other_live_claim_when_counted() {
     );
 
     let reserved = lease
-        .try_reserve()
+        .try_reserve(false)
         .expect("releasing counted PI 600 frees one cap slot");
     assert_eq!(
         reserved,
@@ -406,7 +566,7 @@ fn release_above_bitmap_preserves_other_live_claim_when_counted() {
 
 /// An inline claim the coordinator committed reaches the shard before the
 /// barrier that lets the shard publish the session's lease again. While it
-/// waits in `pending_inline` it is not a row of the core yet: the lease the
+/// waits in the line it is not a row of the core yet: the lease the
 /// shard publishes must still count its identifier, or the coordinator can
 /// reserve that identifier a second time.
 #[test]
@@ -457,7 +617,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
     let source = LogicalOwnerId::new(0);
     let pi = OutboundPacketId::new(1).unwrap();
     let bytes = |s| SharedBytes::copy_from(s, 1024).unwrap();
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim: DelegatedClaim {
             delivery: DeliveryId {
                 publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
@@ -466,14 +626,16 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
             target: session,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
             packet_id: pi,
             generation,
         },
         topic: bytes(b"t"),
         payload: bytes(b"p"),
+        expiry: None,
         properties: None,
-    });
+    }));
 
     // The scan ends: the session is caught up and its lease may be published.
     reply
@@ -491,7 +653,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
         .unwrap();
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
-    let reserved = lease.try_reserve().map(|(_, id)| id);
+    let reserved = lease.try_reserve(false).map(|(_, id)| id);
     assert_ne!(
         reserved,
         Some(pi),
@@ -502,8 +664,8 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
     }
 
     // Once the claim is a row, the lease is published with its identifier.
-    worker.drain_pending_inline().unwrap();
-    let reserved = lease.try_reserve().map(|(_, id)| id);
+    worker.drain_waiting().unwrap();
+    let reserved = lease.try_reserve(false).map(|(_, id)| id);
     assert!(reserved.is_some(), "the lease was not published");
     assert_ne!(reserved, Some(pi));
     socket.close();
@@ -552,7 +714,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
     // A pass of the shard's loop over its lane, up to the read it makes.
     let pass = |worker: &mut DeliveryShardWorker| {
         worker.drain_coord_messages().unwrap();
-        worker.drain_pending_inline().unwrap();
+        worker.drain_waiting().unwrap();
         worker.drain_inputs().unwrap();
         worker.dispatch().unwrap();
     };
@@ -605,7 +767,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
     // The coordinator reserves an identifier for an inline claim; its
     // admission is pending when a dirty event marks the lease. The shard
     // does not read the session.
-    let (claim_generation, reserved) = lease.try_reserve().expect("the lease was published");
+    let (claim_generation, reserved) = lease.try_reserve(false).expect("the lease was published");
     let barrier = lease.mark_dirty();
     commands
         .send(CoordToShard::NotifyDirty {
@@ -629,6 +791,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
         .send(CoordToShard::InlineCommitted {
             topic: bytes(b"t"),
             payload: bytes(b"c"),
+            expiry: None,
             properties: None,
             claims: vec![DelegatedClaim {
                 delivery: DeliveryId {
@@ -643,6 +806,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
                 target: session,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
+                retain: false,
                 claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(4)),
                 packet_id: reserved,
                 generation: claim_generation,
@@ -686,7 +850,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
 }
 
 /// A barrier comes after every claim the coordinator committed for the
-/// session, and the claims that wait in `pending_inline` when the shard
+/// session, and the claims that wait in the line when the shard
 /// reads the barrier are applied before the session is read. Read earlier,
 /// the session's store would hold a claim's committed row the shard does
 /// not hold yet: it would deliver that row, and the claim again once
@@ -756,7 +920,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
         .unwrap();
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
-    let (claim_generation, reserved) = lease.try_reserve().expect("the lease was published");
+    let (claim_generation, reserved) = lease.try_reserve(false).expect("the lease was published");
 
     // The claim commits and the coordinator sends it, then the barrier of a
     // mark made while it was pending. The shard reads both and has not
@@ -768,6 +932,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
         .send(CoordToShard::InlineCommitted {
             topic: bytes(b"t"),
             payload: bytes(b"c"),
+            expiry: None,
             properties: None,
             claims: vec![DelegatedClaim {
                 delivery: DeliveryId {
@@ -782,6 +947,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
                 target: session,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
+                retain: false,
                 claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(4)),
                 packet_id: reserved,
                 generation: claim_generation,
@@ -803,7 +969,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
     );
 
     // Once the claim is applied, the session is read.
-    worker.drain_pending_inline().unwrap();
+    worker.drain_waiting().unwrap();
     worker.drain_inputs().unwrap();
     worker.dispatch().unwrap();
     assert_eq!(
@@ -876,7 +1042,10 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
         .unwrap();
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
-    assert!(lease.try_reserve().is_some(), "the lease was not published");
+    assert!(
+        lease.try_reserve(false).is_some(),
+        "the lease was not published"
+    );
 
     // A dirty message while the claim is pending: the session waits for its
     // barrier, and nothing of it is ready work meanwhile.
@@ -889,7 +1058,7 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
-    worker.drain_pending_inline().unwrap();
+    worker.drain_waiting().unwrap();
     worker.drain_inputs().unwrap();
     worker.dispatch().unwrap();
     assert!(
@@ -988,6 +1157,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
             sessions: &mut worker.sessions,
             outgoing_bindings: &mut worker.outgoing_bindings,
             frames: &mut worker.frames,
+            live_freed: &mut worker.live_freed,
             inflight: &mut worker.inflight,
             work_reads: &mut worker.work_reads,
             planned_reads: &mut worker.planned_reads,
@@ -1115,6 +1285,7 @@ fn a_stale_pubrel_fails_before_the_shards_full_binding_table() {
         sessions: &mut worker.sessions,
         outgoing_bindings: &mut worker.outgoing_bindings,
         frames: &mut worker.frames,
+        live_freed: &mut worker.live_freed,
         inflight: &mut worker.inflight,
         work_reads: &mut worker.work_reads,
         planned_reads: &mut worker.planned_reads,
@@ -1194,6 +1365,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
         .send(CoordToShard::InlineCommitted {
             topic: bytes(b"t"),
             payload: bytes(b"p"),
+            expiry: None,
             properties: None,
             claims: vec![DelegatedClaim {
                 delivery: DeliveryId {
@@ -1208,6 +1380,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
                 target: session,
                 target_revision: Revision::new(1),
                 qos: Qos::AtLeastOnce,
+                retain: false,
                 claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
                 packet_id: OutboundPacketId::new(1).unwrap(),
                 generation,
@@ -1226,7 +1399,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
         })
         .unwrap();
     worker.drain_coord_messages().unwrap();
-    worker.drain_pending_inline().unwrap();
+    worker.drain_waiting().unwrap();
     worker.drain_inputs().unwrap();
     worker.dispatch().unwrap();
     worker.drain_coord_messages().unwrap();
@@ -1239,10 +1412,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
         Vec::<u8>::new(),
         "a frame was queued for the closed generation"
     );
-    assert!(
-        worker.pending_inline.is_empty(),
-        "the claim was left behind"
-    );
+    assert!(worker.waiting.is_empty(), "the claim was left behind");
     socket.close();
 }
 
@@ -1299,19 +1469,21 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
         target: session,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(seq)),
         packet_id: OutboundPacketId::new(pi).unwrap(),
         generation,
     };
 
     // 1. First small PUBLISH queues and must journal `frame_queued`.
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim: make_claim(1, 1),
         topic: bytes(b"t"),
         payload: bytes(b"a"),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
     worker.dispatch().unwrap();
 
     // 2. Fill the remaining outgoing slots, then submit a second PUBLISH:
@@ -1324,16 +1496,18 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: WriteReport::None,
+                live: None,
             })
             .unwrap();
     }
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim: make_claim(2, 2),
         topic: bytes(b"t"),
         payload: bytes(b"b"),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
     worker.dispatch().unwrap();
     worker.dispatch().unwrap();
 
@@ -1373,9 +1547,10 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
             bytes: net::FrameBytes::from_slice(&[0xe0, 0]),
             payload: None,
             report: WriteReport::None,
+            live: None,
         })
         .unwrap();
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim: DelegatedClaim {
             delivery: DeliveryId {
                 publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(3)),
@@ -1384,15 +1559,17 @@ fn shard_sink_journals_frame_lifecycle_and_notifies_close_on_disconnected_or_ove
             target: session2,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(3)),
             packet_id: OutboundPacketId::new(1).unwrap(),
             generation: gen2,
         },
         topic: bytes(b"t"),
         payload: bytes(b"c"),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
     worker.dispatch().unwrap();
 
     let mut notices = Vec::new();
@@ -1479,7 +1656,7 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
     socket.mark_closing();
     let source = LogicalOwnerId::new(0);
     let bytes = |s: &[u8]| SharedBytes::copy_from(s, 1024).unwrap();
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim: DelegatedClaim {
             delivery: DeliveryId {
                 publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
@@ -1488,15 +1665,17 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
             target: session,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
             packet_id: OutboundPacketId::new(1).unwrap(),
             generation,
         },
         topic: bytes(b"t"),
         payload: bytes(b"a"),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
     worker.dispatch().unwrap();
     assert_eq!(
         socket.queued_first_bytes(),
@@ -1533,7 +1712,7 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
     // Shrink shard-side max_packet below the encoded PUBLISH size to hit the
     // sink's defensive oversize check (matching runtime/sink.rs:1198).
     worker.sessions.get_mut(&session2).unwrap().max_packet = 8;
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim: DelegatedClaim {
             delivery: DeliveryId {
                 publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(2)),
@@ -1542,15 +1721,17 @@ fn shard_sink_refuses_writes_to_closing_connection_and_oversize_publish() {
             target: session2,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(2)),
             packet_id: OutboundPacketId::new(1).unwrap(),
             generation: gen2,
         },
         topic: bytes(b"topic"),
         payload: bytes(b"oversized-payload"),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
     assert!(
         socket2.outgoing_handle().is_closing(),
         "oversize PUBLISH did not mark outgoing closing"
@@ -1724,6 +1905,7 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
                 packet_id: 3,
                 was_retained: false,
                 before: FrameLink::NONE,
+                live: None,
             },
         );
         let written = if complete {
@@ -1840,6 +2022,7 @@ fn shard_write_report_is_checked_before_it_changes_anything() {
                 packet_id: 3,
                 was_retained: true,
                 before: FrameLink::NONE,
+                live: None,
             },
         );
         let before = std::fs::read_to_string(&events).unwrap();
@@ -1916,6 +2099,7 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
         target: session,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(seq)),
         packet_id: OutboundPacketId::new(pi).unwrap(),
         generation,
@@ -1930,16 +2114,18 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
                 bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
                 payload: None,
                 report: WriteReport::None,
+                live: None,
             })
             .unwrap();
     }
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim: claim(1, 1),
         topic: bytes(b"t"),
         payload: bytes(b"a"),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
     worker.dispatch().unwrap();
     let journal = std::fs::read_to_string(&events).unwrap();
     assert!(
@@ -2069,7 +2255,7 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
         },
         Effect::EmitQos0 {
             connection,
-            origin: Qos0Origin::Consumed {
+            frame: Qos0Frame::Stored {
                 delivery: DeliveryId {
                     publication: PublicationId::new(
                         incarnation,
@@ -2098,7 +2284,7 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
     );
     assert_eq!(worker.retained_output.pending(generation), 1);
     // B: a later frame of the same generation, dispatched by its step.
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim: DelegatedClaim {
             delivery: DeliveryId {
                 publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(2)),
@@ -2107,16 +2293,18 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
             target: session,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(2)),
             packet_id: OutboundPacketId::new(1).unwrap(),
             generation,
         },
         topic: bytes(b"t"),
         payload: bytes(b"B"),
+        expiry: None,
         properties: None,
-    });
+    }));
     assert!(socket.outgoing_handle().has_write_receipt_credit());
-    worker.drain_pending_inline().unwrap();
+    worker.drain_waiting().unwrap();
     worker.dispatch().unwrap();
     let queued = socket.queued_payloads();
     assert_eq!(
@@ -2239,9 +2427,9 @@ fn a_read_without_room_waits_for_the_write_that_gives_it_back() {
     // A's message, claimed and not written, holds seven bytes of the eight.
     socket.hold_output(true);
     worker
-        .pending_inline
-        .push_back(claimed(incarnation, epoch, a, b"aaaaaa"));
-    worker.drain_pending_inline().unwrap();
+        .waiting
+        .push(Waits::Claim(claimed(incarnation, epoch, a, b"aaaaaa")));
+    worker.drain_waiting().unwrap();
     let reads = attach_all(&mut worker, &commands, &requests, &socket, &[b]);
     assert!(reads.is_empty(), "a read without room for its page");
     for _ in 0..50 {
@@ -2318,9 +2506,9 @@ fn a_connection_that_ends_lets_the_next_session_read() {
     // A's message, claimed and not written, holds seven bytes of the eight.
     socket.hold_output(true);
     worker
-        .pending_inline
-        .push_back(claimed(incarnation, epoch, a, b"aaaaaa"));
-    worker.drain_pending_inline().unwrap();
+        .waiting
+        .push(Waits::Claim(claimed(incarnation, epoch, a, b"aaaaaa")));
+    worker.drain_waiting().unwrap();
     let reads = attach_all(&mut worker, &commands, &requests, &socket, &[b]);
     assert!(reads.is_empty() && worker.read_line.is_first(b));
 
@@ -2370,11 +2558,11 @@ fn a_claim_without_room_is_read_in_its_turn() {
     clients[0].1.hold_output(true);
     for (session, payload) in [(a, b"aaaaaa"), (b, b"bbbbbb")] {
         worker
-            .pending_inline
-            .push_back(claimed(incarnation, epoch, session, payload));
+            .waiting
+            .push(Waits::Claim(claimed(incarnation, epoch, session, payload)));
     }
-    worker.drain_pending_inline().unwrap();
-    assert!(worker.pending_inline.is_empty(), "B's claim waits apart");
+    worker.drain_waiting().unwrap();
+    assert!(worker.waiting.is_empty(), "B's claim waits apart");
 
     clients[0].1.hold_output(false);
     let read = read_of(&mut worker, &requests, b).expect("B's work is read once A's is written");
@@ -2462,6 +2650,7 @@ fn claimed(
             target: session,
             target_revision: Revision::new(1),
             qos: Qos::AtLeastOnce,
+            retain: false,
             claim_operation: OperationId::new(
                 incarnation,
                 epoch,
@@ -2473,6 +2662,7 @@ fn claimed(
         },
         topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
         payload: SharedBytes::copy_from(payload, 1024).unwrap(),
+        expiry: None,
         properties: None,
     }
 }
@@ -2654,17 +2844,19 @@ fn a_finish_is_not_held_behind_a_read_the_credits_refuse() {
         target: a,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
         packet_id: OutboundPacketId::new(1).unwrap(),
         generation: ConnectionGeneration::new(11),
     };
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim,
         topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
         payload: SharedBytes::copy_from(b"aaaaaaaa", 1024).unwrap(),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
 
     // Five sessions more, each with a page of one byte: the store does not
     // answer the first two reads.
@@ -2820,17 +3012,19 @@ fn a_retired_session_leaves_the_read_waiters() {
         target: a,
         target_revision: Revision::new(1),
         qos: Qos::AtLeastOnce,
+        retain: false,
         claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
         packet_id: OutboundPacketId::new(1).unwrap(),
         generation: ConnectionGeneration::new(11),
     };
-    worker.pending_inline.push_back(PendingInlineItem {
+    worker.waiting.push(Waits::Claim(PendingInlineItem {
         claim,
         topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
         payload: SharedBytes::copy_from(b"aaaaaaaa", 1024).unwrap(),
+        expiry: None,
         properties: None,
-    });
-    worker.drain_pending_inline().unwrap();
+    }));
+    worker.drain_waiting().unwrap();
 
     // Five sessions more, each with a page of one byte: the store does not
     // answer the first two reads.
@@ -3042,8 +3236,8 @@ fn a_detached_session_does_not_hold_the_room_of_the_others() {
     let pending = claimed(incarnation, epoch, a, b"aaaaaa");
     let claim = pending.claim;
     socket.hold_output(true);
-    worker.pending_inline.push_back(pending);
-    worker.drain_pending_inline().unwrap();
+    worker.waiting.push(Waits::Claim(pending));
+    worker.drain_waiting().unwrap();
 
     // A goes offline, its delivery not written.
     let completed = Arc::<AtomicBool>::default();

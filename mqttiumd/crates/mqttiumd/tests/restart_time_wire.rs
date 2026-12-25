@@ -204,14 +204,21 @@ struct Client {
 impl Client {
     /// Clean Start 0 with this Session Expiry Interval, in seconds.
     fn connect(addr: SocketAddr, id: &str, expiry: u32) -> Self {
+        Self::with_window(addr, id, expiry, u16::MAX)
+    }
+
+    /// `connect`, with this Receive Maximum.
+    fn with_window(addr: SocketAddr, id: &str, expiry: u32, window: u16) -> Self {
         let stream = TcpStream::connect(addr).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         let mut body = Vec::new();
         text("MQTT", &mut body);
-        body.extend_from_slice(&[5, 0, 0, 60, 5, 0x11]);
+        body.extend_from_slice(&[5, 0, 0, 60, 8, 0x11]);
         body.extend_from_slice(&expiry.to_be_bytes());
+        body.push(0x21);
+        body.extend_from_slice(&window.to_be_bytes());
         text(id, &mut body);
         let mut client = Self {
             stream,
@@ -494,6 +501,49 @@ fn an_unacknowledged_message_is_sent_again_with_what_is_left() {
         for (again, sent) in again.iter().zip(&sent) {
             assert_eq!((again.id, again.duplicate), (sent.id, true), "{again:?}");
             assert_remaining(again, 60, published, STOPPED);
+        }
+        broker.stop();
+    });
+}
+
+/// Publications that wait behind a full window, whose interval passes while the
+/// broker is stopped: they were never sent, and are not (MQTT-3.3.2-5). The one
+/// that filled the window was, and is sent again: its exchange has begun.
+#[test]
+fn what_waits_behind_a_full_window_ends_with_its_interval() {
+    in_every_mode("window", |store| {
+        const INTERVAL: u32 = 3;
+        let broker = store.start();
+        // They come while one client is there, and before the other comes back.
+        let mut there = Client::with_window(broker.addr, "there", 300, 1);
+        there.subscribe("window/#");
+        let mut away = Client::connect(broker.addr, "away", 300);
+        away.subscribe("window/#");
+        away.disconnect();
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        for number in 1..=4 {
+            publisher.publish("window/a", &number.to_string(), 1, false, Some(INTERVAL));
+        }
+        let published = Instant::now();
+        let mut away = Client::with_window(broker.addr, "away", 300, 1);
+        for client in [&mut there, &mut away] {
+            assert_eq!(client.next_publish().payload, "1");
+        }
+        // The time to do for the others what may be done.
+        publisher.publish("elsewhere", "", 1, false, None);
+        std::thread::sleep(Duration::from_millis(300));
+        broker.stop();
+        sleep_until(published + Duration::from_secs(u64::from(INTERVAL) + 1));
+        let broker = store.start();
+
+        let mut clients = ["there", "away"].map(|id| Client::connect(broker.addr, id, 300));
+        let mut publisher = Client::connect(broker.addr, "publisher", 0);
+        publisher.publish("window/z", "last", 1, false, None);
+        for client in &mut clients {
+            assert!(client.session_present);
+            let again = client.publishes_before("last");
+            assert_eq!(payloads(&again), ["1"]);
+            assert!(again[0].duplicate);
         }
         broker.stop();
     });

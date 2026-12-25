@@ -1,0 +1,572 @@
+{
+  "module": "MRetainedValue.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The retained messages of a topic, from several clients and at any QoS, for the readers that get them from memory: they leave in the order of their reception, one that waits for the others included, so that every reader ends on the value of the store. Lost answers, refusals, second issues, a reader that subscribes meanwhile, publishers that end, and messages that give way for want of room.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MRetainedValue-repaired-a-late-reader.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-a-will.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-a-will-without-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-no-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-one-topic.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-subscribes-again.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-a-second-issue-waits.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-the-readers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-two-lost-answers.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will"
+      }
+    },
+    {
+      "config": "MRetainedValue-repaired-two-topics.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLastIsStored",
+        "EveryReaderEndsOnTheValue",
+        "NeverBack",
+        "OneClientInOrder",
+        "EachIsSent",
+        "NoCommandGivesWay",
+        "WhatWaitsHasRoom",
+        "NobodyWaitsForNothing"
+      ],
+      "disabled_actions": {
+        "EndsNow": "no connection of a publisher ends; tested in repaired-a-will",
+        "Subscribe": "every reader is there from the start; tested in repaired-the-readers",
+        "Subscribed": "every reader is there from the start; tested in repaired-the-readers",
+        "LeaveSecond": "no second issue has an older message to wait for; tested in repaired-a-second-issue-waits"
+      }
+    },
+    {
+      "config": "MRetainedValue-mut-a-command-gives-way.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCommandGivesWay",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "several_messages_give_way_behind_a_line_of_commands"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-stored-message-keeps-its-place.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhatWaitsHasRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_stored_message_that_waits_counts_its_receivers"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-command-without-copies-does-not-count.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_retained_message_waits_for_a_command_without_copies"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-late-reader-gets-what-waits.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_reader_that_subscribes_meanwhile_gets_no_older_copy"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-loss-asks-for-no-look.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "the_next_of_a_topic_leaves_when_the_one_before_it_gives_its_room"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-an-answer-that-drops-asks-for-no-look.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_stored_message_that_waits_counts_its_receivers"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-message-given-up-stays-open.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "the_next_of_a_topic_leaves_when_the_one_before_it_gives_its_room"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-message-that-leaves-asks-for-its-queue.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_one_that_waits_itself"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-message-without-retain-waits-too.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_the_one_of_another_client"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-note-ends-before-the-answer.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_refused_message_does_not_end_a_second_issue"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-refusal-asks-for-no-look.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_the_one_of_another_client"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_message_refused_behind_another_lets_the_next_of_its_topic_leave"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-refused-message-is-sent.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EachIsSent",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_the_one_of_another_client"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_refused_message_leaves_its_queue"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-refused-message-stays-open.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_the_one_of_another_client"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-second-issue-goes-to-nobody.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_reaches_the_client_that_subscribed_meanwhile"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-a-second-issue-passes-what-waits.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_second_issue_waits_behind_an_older_message_without_an_answer"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-an-answer-does-not-wait.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
+          "test": "a_message_that_waits_leaves_between_two_answers_of_one_commit"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-an-answer-ends-every-note.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_later_message_ends_the_second_issue_for_its_receivers_only"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-an-end-takes-its-messages.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "what_waits_leaves_after_the_end_of_its_publisher"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-an-order-for-each-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneClientInOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_message_waits_for_those_of_an_earlier_connection_of_its_publisher"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-one-order-for-all-topics.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForNothing",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_the_one_of_another_client"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-only-its-client-counts.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_the_one_of_another_client"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-mut-only-the-answers-count.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EveryReaderEndsOnTheValue",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/qos0_queue.rs",
+          "test": "a_retained_message_waits_for_one_that_waits_itself"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-known-limit-a-session-passes-what-waits.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "NothingPassesFromASession",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_message_at_qos1_passes_a_will_that_waits"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-known-limit-a-session-that-still-waits.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "NeverBack",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests/retained_order.rs",
+          "test": "a_message_at_qos0_passes_those_at_qos1_that_wait"
+        }
+      ]
+    },
+    {
+      "config": "MRetainedValue-reach-a-lost-answer.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoStoredOneIsUnknownWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-refusal-in-the-middle.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRefusalInTheMiddleWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-second-issue-to-the-late-reader.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSecondIssueToTheLateReaderWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-second-issue-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSecondIssueWaitsWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-subscribe-while-copies-wait.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSubscribeWhileCopiesWaitWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-value-twice.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoValueTwiceWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-wait-for-one-that-waits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWaitForOneThatWaitsWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-the-first-gives-way.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFirstGivesWayWitness"
+    },
+    {
+      "config": "MRetainedValue-reach-a-stored-command-gives-way.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoStoredCommandGivesWayWitness"
+    }
+  ]
+}

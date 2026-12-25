@@ -1,0 +1,174 @@
+{
+  "acceptance": 2,
+  "module": "MWillsBesidePublications.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "Pages of Wills and publications in one lane of the writer, neither of which ever pauses: the next read is asked for after the answers of the last page and stands in the line behind the publications that wait, so one page at most goes before each of them. With a narrow lane, and a publication that holds the line for want of an exchange that a client keeps: the read goes past it.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_unknown_outcome.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryPublicationGoes": [
+      "MWillsBesidePublications-reach-mine-behind-a-page.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MWillsBesidePublications-repaired-every-publication.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APublicationWaitsForOnePage",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "EveryPublicationGoes",
+      "disabled_actions": {
+        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-repaired-every-page.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APublicationWaitsForOnePage",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "ThePagesGoOn",
+      "disabled_actions": {
+        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-repaired-a-narrow-lane.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APublicationWaitsForOnePage",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "EveryPublicationGoes",
+      "disabled_actions": {
+        "WaitsForAClient": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "TheClientGives": "no client keeps anything; tested in repaired-a-client-that-keeps",
+        "ReadGoesPast": "no client keeps anything; tested in repaired-a-client-that-keeps"
+      }
+    },
+    {
+      "config": "MWillsBesidePublications-repaired-a-client-that-keeps.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "APageWaitsForABoundedPart"
+      ],
+      "property": "ThePagesGoOn"
+    },
+    {
+      "config": "MWillsBesidePublications-mut-reads-before-the-answers.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "APublicationWaitsForOnePage",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+          "test": "the_next_page_waits_for_the_first_answers_only"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesidePublications-mut-the-read-goes-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "APublicationWaitsForOnePage",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "the_read_of_the_wills_waits_in_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesidePublications-mut-the-line-goes-first.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ThePagesGoOn",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "a_page_of_wills_goes_before_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesidePublications-mut-passes-the-line.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryPublicationGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "a_publication_does_not_pass_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesidePublications-mut-waits-for-the-client.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ThePagesGoOn",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "the_read_of_the_wills_goes_past_a_message_that_waits_for_an_exchange"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesidePublications-reach-mine-behind-a-page.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoMineBehindAPageWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-read-behind-others.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadBehindOthersWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-read-past-the-line.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadPastTheLineWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-read-before-others.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadBeforeOthersWitness"
+    },
+    {
+      "config": "MWillsBesidePublications-reach-commit-of-both.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCommitOfBothWitness"
+    }
+  ]
+}

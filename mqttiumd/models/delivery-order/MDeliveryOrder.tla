@@ -11,8 +11,8 @@
 (* - the ordinary request lane, first in first out, committing groups of   *)
 (*   commands with one revision per member, and answers that are lost: the *)
 (*   outcome stays unknown to the owner until a resolution reads it;       *)
-(* - a Will, on a lane of its own that overtakes the ordinary one, and the *)
-(*   two rules that keep it from crossing an inline claim;                 *)
+(* - a Will, on the same lane, and the rule that keeps an inline claim    *)
+(*   from passing it;                                                      *)
 (* - SUBSCRIBEs whose retained values are copied later, below the live     *)
 (*   messages of the meantime: the replays go one after the other, the     *)
 (*   lowest cutoff first, and the store shows nothing beyond that one;     *)
@@ -196,7 +196,9 @@ PlanWill ==
     /\ AllowWill
     /\ \A p \in Used : kind[p] # "will"
     /\ New("will")
-    /\ UNCHANGED <<store, own, key, replaying, connected, scan, wire, faults>>
+    /\ lane' = IF Mutation = "will-overtakes-claim" THEN lane ELSE Append(lane, nextId)
+    /\ UNCHANGED <<rev, last, streams, answers, own, key, replaying, connected,
+                   scan, wire, faults>>
 
 \* The owner makes one change of subscriptions at a time.
 PlanSubscribe ==
@@ -249,12 +251,11 @@ CommitGroup ==
     /\ UNCHANGED <<nextId, kind, status, own, key, replaying, connected, scan,
                    wire, faults>>
 
-\* The lane of the Will overtakes the ordinary one. The Will is handed to the
-\* store only once the store answered every request of the ordinary lane.
+\* The defect: a Will has a lane of its own, which overtakes the ordinary one.
 CommitWill ==
+    /\ Mutation = "will-overtakes-claim"
     /\ \E p \in Open :
         /\ kind[p] = "will" /\ rev[p] = 0
-        /\ Mutation = "will-overtakes-claim" \/ (lane = <<>> /\ answers = <<>>)
         /\ rev' = [rev EXCEPT ![p] = last + 1]
         /\ last' = last + 1
     /\ UNCHANGED <<nextId, kind, streams, lane, answers, status, own, key,
@@ -313,7 +314,9 @@ Resolve ==
     /\ UNCHANGED <<nextId, kind, store, connected, read, page, sent, first,
                    resentBad, faults>>
 
+\* The answer of a Will that has a lane of its own.
 AnswerWill ==
+    /\ Mutation = "will-overtakes-claim"
     /\ \E p \in Open :
         /\ kind[p] = "will" /\ rev[p] > 0
         /\ Committed(p, FALSE)
@@ -512,10 +515,10 @@ NoLateResolutionWitness ==
     ~(\E p, q \in InMemory : kind[p] = "claim" /\ status[p] = "unknown"
           /\ rev[p] > 0 /\ q > p /\ own[q] = "loaded" /\ q \notin sent)
 
-\* A Will committed after a publication of a greater identity.
-NoCrossedWillWitness ==
-    ~(\E p, q \in Stored : kind[p] = "will" /\ kind[q] \in {"live", "claim"}
-          /\ p < q /\ rev[p] > rev[q])
+\* A Will committed with the claim before it, and the owner knows of neither.
+NoUnknownWillWitness ==
+    ~(\E p, q \in Stored : kind[p] = "will" /\ kind[q] = "claim"
+          /\ rev[p] = rev[q] + 1 /\ status[p] = "unknown" /\ status[q] = "unknown")
 
 \* A claim made inline and recovered after a crash is sent again.
 NoRecoveredClaimWitness ==

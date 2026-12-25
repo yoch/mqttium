@@ -1,0 +1,266 @@
+{
+  "acceptance": 2,
+  "module": "MWillsBesideChanges.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "Pages of Wills beside subscription changes and session commands, none of which ever pauses: a page waits for what may move the routes, what comes after it goes behind it, the read of the Wills stands behind one change of the line at most, a change lets the session commands go before it once, whoever leaves the line without a command lets the next one try, and the session commands that may go are handed over before the next read is asked for.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_session_ends.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryChangeGoes": [
+      "MWillsBesideChanges-reach-page-behind-sessions.cfg"
+    ],
+    "EverySessionGoes": [
+      "MWillsBesideChanges-reach-session-behind-two-pages.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MWillsBesideChanges-repaired-every-change.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoWillIsRefused",
+        "ChangeGoesAlone",
+        "NobodyIsLeft",
+        "AChangeWaitsForAPageEach",
+        "AReadWaitsForOneChange",
+        "AWillWaitsForThreeCommits",
+        "ASessionWaitsForTwoPages"
+      ],
+      "property": "EveryChangeGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWillsBesideChanges-repaired-every-session.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoWillIsRefused",
+        "ChangeGoesAlone",
+        "NobodyIsLeft",
+        "AChangeWaitsForAPageEach",
+        "AReadWaitsForOneChange",
+        "AWillWaitsForThreeCommits",
+        "ASessionWaitsForTwoPages"
+      ],
+      "property": "EverySessionGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWillsBesideChanges-repaired-every-page.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoWillIsRefused",
+        "ChangeGoesAlone",
+        "NobodyIsLeft",
+        "AChangeWaitsForAPageEach",
+        "AReadWaitsForOneChange",
+        "AWillWaitsForThreeCommits",
+        "ASessionWaitsForTwoPages"
+      ],
+      "property": "ThePagesGoOn",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWillsBesideChanges-repaired-three-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoWillIsRefused",
+        "ChangeGoesAlone",
+        "NobodyIsLeft",
+        "AChangeWaitsForAPageEach",
+        "AReadWaitsForOneChange",
+        "AWillWaitsForThreeCommits",
+        "ASessionWaitsForTwoPages"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWillsBesideChanges-mut-page-passes-sessions.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoWillIsRefused",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_session_ends.rs",
+          "test": "a_will_waits_for_the_session_that_ended_while_it_was_read"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-page-passes-a-change.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoWillIsRefused",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+          "test": "a_subscription_during_the_read_of_a_will_refuses_neither_the_will_nor_its_client"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-session-passes-wills.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoWillIsRefused",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs",
+          "test": "a_session_command_waits_for_the_wills_before_it"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-sessions-join-before-the-page.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ThePagesGoOn",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs",
+          "test": "a_page_is_not_passed_by_new_sessions"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-never-gives-way.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EverySessionGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+          "test": "clients_that_subscribe_without_pause_hold_no_open"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-always-gives-way.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryChangeGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs",
+          "test": "a_subscription_is_not_passed_by_session_commands_without_end"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-reads-before-the-sessions.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EverySessionGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_sessions.rs",
+          "test": "a_session_command_is_handed_over_before_the_read_of_a_will"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-the-read-goes-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AChangeWaitsForAPageEach",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_beside_publications.rs",
+          "test": "the_read_of_the_wills_waits_in_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-the-read-goes-last.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AReadWaitsForOneChange",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+          "test": "the_read_of_a_will_waits_for_one_change_of_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-mut-the-tries-are-counted.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLeft",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+          "test": "the_read_of_a_will_goes_after_a_packet_that_needs_no_command"
+        }
+      ]
+    },
+    {
+      "config": "MWillsBesideChanges-reach-page-behind-sessions.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageBehindSessionsWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-page-behind-a-change.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageBehindAChangeWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-session-held.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSessionHeldWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-change-behind-wills.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoChangeBehindWillsWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-session-behind-two-pages.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSessionBehindTwoPagesWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-change-behind-a-page-each.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoChangeBehindAPageEachWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-read-behind-a-change.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReadBehindAChangeWitness"
+    },
+    {
+      "config": "MWillsBesideChanges-reach-will-behind-three-commits.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillBehindThreeCommitsWitness"
+    }
+  ]
+}

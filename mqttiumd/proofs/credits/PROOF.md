@@ -25,7 +25,7 @@ it; see "What is not done".
 | - | - |
 | Text of the function | `sha256:f1f4d430f508faa837db8c82d3ecb841bfc9c72f4a18c62f2a67969a83bd5cd1` |
 | `crates/mqttiumd-core/src/credits.rs` | `sha256:51d60af62dbb7e9f197008e0f86449a81b78ec204f2e92f7487fddadee5e1c40` |
-| `crates/mqttiumd-contract/src/capacity.rs` | `sha256:7137872566aeb6892d00a8134b1ba1908c16c89dd75cf1c2790fa4ec2f9e235b` |
+| `crates/mqttiumd-contract/src/capacity.rs` | `sha256:79748888d3bc8fa2eaf2ef5ab195e08ed3072bc03c3131ef0446b685fbf5da4b` |
 | `crates/mqttiumd-contract/src/ids.rs` | `sha256:c7ab95d573bee210f8f2668c4f13770e68ed93a95e9c704b33e63838a317679e` |
 | `proofs/credits/src/lib.rs`, the harnesses | `sha256:cff057a4624567777a460fb728f6283b48272400e5197eb11633013aa859f605` |
 | `proofs/credits/harnesses.txt` | `sha256:54f85cc0270a7956d07fceaa2914f5741982b6567503d3fd380cdeca64c17ca1` |
