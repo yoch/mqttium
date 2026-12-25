@@ -292,7 +292,7 @@ pub const DEFAULT_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
 const WAL_MAGIC: &[u8; 4] = b"MQLG";
 /// The only version that is read or written. A log of another one is refused
 /// (`OpenError::UnsupportedLogFormat`) before anything is changed.
-pub const WAL_VERSION: u16 = 3;
+pub const WAL_VERSION: u16 = 4;
 /// The header of a log:
 /// `[b"MQLG"][version: u16 BE][flags: u16 BE][incarnation: u64 BE][base_revision: u64 BE]
 /// [footer_key: [u8; 16]][header_crc: u32 BE]`,

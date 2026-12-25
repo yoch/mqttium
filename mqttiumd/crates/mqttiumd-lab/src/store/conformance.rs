@@ -2439,6 +2439,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     qos0_consumption_preserves_unknown_and_atomic_capacity(make);
     replacing_and_removing_qos0_routes_preserves_older_work(make);
     subscriptions_replace_and_remove_without_duplicate_or_hole(make);
+    changes_of_two_sessions_may_name_one_number(make);
     qos1_claim_and_finish_are_conditional_and_idempotent(make);
     outgoing_work_is_bounded_and_independent_of_notifications(make);
     a_session_is_served_in_the_order_of_the_commits(make);
@@ -2911,6 +2912,69 @@ pub fn replacing_and_removing_qos0_routes_preserves_older_work<S: DurableStore>(
             && ended.inbound.is_empty()
     );
     assert_eq!(accounts_match_what_is_held(&ended), Ok(()));
+}
+
+/// The changes of two sessions are sent together, and name the same number of
+/// all the subscriptions: both are kept, each with a number of its own. A
+/// publication names the present number, and a change none that was not reached.
+pub fn changes_of_two_sessions_may_name_one_number<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    use mqttiumd_contract::command::ChangeSubscriptions;
+    use mqttiumd_contract::pubsub::SubscriptionChange;
+    let mut world = World::new(make);
+    let sent = world.route_revision;
+    let next = |number: Revision| number.checked_next().unwrap();
+    let change = |sequence, session, number, subscribe| Command {
+        recipe: FrozenRecipe::freeze(Recipe::ChangeSubscriptions(ChangeSubscriptions {
+            operation: operation_id(world.epoch, sequence),
+            session,
+            session_revision: Revision::new(1),
+            route_revision: number,
+            changes: BoundedVec::from_slice(
+                &[SubscriptionChange {
+                    topic: SharedBytes::copy_from(TOPIC, 128).unwrap(),
+                    subscribe,
+                }],
+                1,
+            )
+            .unwrap(),
+        }))
+        .unwrap(),
+        payload: None,
+    };
+    let kept = |session, number| {
+        StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
+            session,
+            route_revision: number,
+            replayed: 0,
+            replayed_qos0: 0,
+            cutoff_rev: None,
+        }))
+    };
+    let refused = StoreReply::Outcome(StoreOutcome::RejectedCertain(
+        RejectReason::PreconditionFailed,
+    ));
+    let (first, second) = (
+        change(21, world.producer, sent, true),
+        change(22, world.b, sent, false),
+    );
+    let (one, two) = (next(sent), next(next(sent)));
+    let stale = world.admission(23, 7, b"stale", &[world.b, world.c]);
+    let ahead = change(24, world.c, next(two), false);
+    assert_eq!(world.store.apply(&first).reply(), kept(world.producer, one));
+    assert_eq!(world.store.apply(&second).reply(), kept(world.b, two));
+    let after = world.store.snapshot().unwrap();
+    assert_eq!(after.route_revision, two);
+    assert_eq!(
+        (after.routes[TOPIC].iter().map(|r| r.session)).collect::<Vec<_>>(),
+        [world.c, world.producer]
+    );
+    assert_eq!(world.store.apply(&stale).reply(), refused);
+    assert_eq!(world.store.apply(&ahead).reply(), refused);
+    // Asked again, each change answers what it did.
+    assert_eq!(world.store.apply(&first).reply(), kept(world.producer, one));
+    assert_eq!(world.store.snapshot().unwrap().routes, after.routes);
 }
 
 /// A network subscription mutation is a normal receipted operation: replacing

@@ -74,7 +74,9 @@ fn route_updates<'a>(
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
     active_session(conn, session, session_revision)?;
-    if meta.route_revision != route_revision {
+    // Changes of other sessions may have moved the number of all the
+    // subscriptions since this one was sent. Only one never reached is wrong.
+    if meta.route_revision < route_revision {
         return refused(failed);
     }
     let staged = meta.routes_staged;
