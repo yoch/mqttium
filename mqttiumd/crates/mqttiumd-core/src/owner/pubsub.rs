@@ -3569,7 +3569,8 @@ impl Owner {
                         .as_slice()
                         .iter()
                         .any(|c| c.topic == *topic && c.granted.is_none());
-                    let present = !removed_before
+                    let present = allowed
+                        && !removed_before
                         && self.route_by_key.contains_key(&(session, topic.clone()));
                     codes[len] = if !allowed {
                         0x8f
@@ -3579,7 +3580,9 @@ impl Owner {
                         0x11
                     };
                     len += 1;
-                    if allowed {
+                    // Nothing to remove, nothing for the store: no change of
+                    // this session is under way (`plan_pubsub_packet`).
+                    if present {
                         changes
                             .try_push(GrantedSubscriptionChange {
                                 topic: topic.clone(),
