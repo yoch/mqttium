@@ -14,7 +14,8 @@ EXTENDS Integers, FiniteSets, TLC
 CONSTANTS Origins, NumOps, Window, DataWindow, MaxAdvance, AllowWideAndReplay, Mutation
 
 Mutations == {"none", "CrossHole", "DeleteUnclosed", "OldPublication",
-              "OldPayload", "DoubleCredit", "DropReplayPageRange"}
+              "OldPayload", "DoubleCredit", "DropReplayPageRange",
+              "ReceiptForgetsPayload"}
 ASSUME /\ Origins # {} /\ IsFiniteSet(Origins)
        /\ NumOps \in Nat /\ NumOps >= 2
        /\ Window \in Nat /\ DataWindow \in Nat
@@ -150,11 +151,12 @@ NamesPublication(o, p) ==
 
 NamesPayload(o, b) ==
     \/ \E object \in live : object.op.origin = o /\ object.payload = b
-    \/ \E s \in Seqs :
-        LET op == Op(o, s) IN
-        /\ rows[op] = "Committed"
-        /\ canonical[op].kind \in {"Admission", "WideAdmission"}
-        /\ canonical[op].payload = b
+    \/ /\ Mutation # "ReceiptForgetsPayload"
+       /\ \E s \in Seqs :
+            LET op == Op(o, s) IN
+            /\ rows[op] = "Committed"
+            /\ canonical[op].kind \in {"Admission", "WideAdmission"}
+            /\ canonical[op].payload = b
 
 FreshPublication(o, p) ==
     /\ ~NamesPublication(o, p)

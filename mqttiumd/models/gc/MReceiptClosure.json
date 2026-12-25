@@ -9,6 +9,7 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/receipts.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs",
     "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs"
   ],
@@ -51,6 +52,23 @@
     },
     {
       "config": "MReceiptClosure-repaired-wide-replay.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ClosedResultsConsumed",
+        "DeletedOnlyAfterClosure",
+        "CreditsExact",
+        "WithinWindow",
+        "OriginMetadataBounded",
+        "ClosureKnowledgeSound",
+        "AdmissionIdentityUnique",
+        "PublicationIdentityUnique",
+        "PayloadIdentityUnique"
+      ]
+    },
+    {
+      "config": "MReceiptClosure-repaired-two-receipts.cfg",
       "kind": "repaired",
       "expect": "pass",
       "invariants": [
@@ -129,6 +147,18 @@
         {
           "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/receipts.rs",
           "test": "holes_and_identity_guards"
+        }
+      ]
+    },
+    {
+      "config": "MReceiptClosure-mut-receipt-forgets-payload.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "PayloadIdentityUnique",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/conformance.rs",
+          "test": "an_admission_without_targets_holds_no_payload_bytes"
         }
       ]
     },
