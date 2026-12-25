@@ -135,7 +135,8 @@ fn check_schema(conn: &Connection) -> Result<(), PolicyMaintenanceError> {
 
 // Fixed queries for the secure schema. Include the semantic schema and owner rows that
 // must stay fixed. Exclude only the two authority tables that can change. Do
-// not depend on page layout, checkpoints, query planner or row insertion order.
+// not depend on page layout, checkpoints or query planner. The numbers of the
+// contents are counted: the two states are one file and its copy, page by page.
 const BUSINESS_ROWS: [(&str, &str); 17] = [
     (
         "sqlite_schema",
