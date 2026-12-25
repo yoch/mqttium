@@ -226,7 +226,7 @@
       "receipt_slots": "1"
     },
     "limits": {
-      "payload_bytes": "4096",
+      "payload_bytes": "8192",
       "references": "16",
       "exchange_slots": "4",
       "receipt_slots": "8",

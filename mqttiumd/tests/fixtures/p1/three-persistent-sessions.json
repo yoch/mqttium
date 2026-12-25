@@ -45,7 +45,7 @@
     "effect_slots": "8",
     "result_slots": "8",
     "store_operations_in_flight": "2",
-    "payload_bytes": "4096",
+    "payload_bytes": "8192",
     "references": "16",
     "exchange_slots": "4",
     "receipt_slots": "8",
