@@ -13164,6 +13164,8 @@ mod connect_tls_handshake;
 #[path = "runtime_tests/connect_take_settle.rs"]
 mod connect_take_settle;
 
+#[path = "runtime_tests/clients_beside_a_full_store.rs"]
+mod clients_beside_a_full_store;
 #[path = "runtime_tests/closed_collection.rs"]
 mod closed_collection;
 
