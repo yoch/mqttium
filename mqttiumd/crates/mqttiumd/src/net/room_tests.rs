@@ -236,7 +236,8 @@ fn the_time_of_a_client_begins_with_what_it_takes() {
     bench.change(2, |held| (held.whole, held.stuck) = (OWN + 58, true));
     // Then the store gives nothing back: a shortage.
     bench.stuck(0, true);
-    assert_eq!(bench.told(1).last(), Some(&HasRoom));
+    // Told again: the time at which it must look has changed.
+    assert_eq!(bench.told(1), [First, First, HasRoom]);
     bench.pass(4);
     bench.look_at(3);
     assert_eq!((bench.told(0), bench.told(2)), (vec![], vec![]));
