@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 3e34d917..9f401a22 100644
+index 97c626349..bbd33a856 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -793,6 +793,8 @@ struct Slot {
+@@ -937,6 +937,8 @@ struct Slot {
      /// A known durable lifecycle cut cancelled this session's own exchange.
      /// Unknown command knowledge remains here until its receipt is consumed.
      retired: bool,
@@ -11,7 +11,7 @@ index 3e34d917..9f401a22 100644
  }
  
  impl Slot {
-@@ -4007,7 +4009,19 @@ impl Owner {
+@@ -5213,7 +5215,19 @@ impl Owner {
                          }
                      }
                  } else {
@@ -32,29 +32,31 @@ index 3e34d917..9f401a22 100644
                      Change::End {
                          slot: index,
                          finished,
-@@ -4645,6 +4659,13 @@ impl Owner {
-                     None => {}
-                 }
+@@ -5991,13 +6005,13 @@ impl Owner {
+                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                  let op = in_flight.operation;
-+                let expiry = match input.as_ref() {
-+                    Some(Input::Packet {
-+                        packet: InboundPacket::Publish { expiry, .. },
-+                        ..
-+                    }) => *expiry,
-+                    _ => None,
-+                };
-                 self.push_slot(|| Slot {
-                     session,
-                     packet_id,
-@@ -4659,6 +4680,7 @@ impl Owner {
+                 let Some(Input::Packet {
+-                    packet: InboundPacket::Publish { topic, .. },
++                    packet: InboundPacket::Publish { topic, expiry, .. },
+                     ..
+                 }) = input
+                 else {
+                     return Err(STALE);
+                 };
+-                let topic = topic.clone();
++                let (topic, expiry) = (topic.clone(), *expiry);
+                 // Committed, it ends the older ones of its topic.
+                 if retain {
+                     self.pubsub.retained.admitted_behind(&in_flight, &topic);
+@@ -6019,6 +6033,7 @@ impl Owner {
                      release_preparations: 0,
-                     state: SlotState::AdmissionPending(in_flight),
+                     state: SlotState::AdmissionPending(in_flight, topic),
                      retired: false,
 +                    expiry,
                  })?;
                  if !inline_claims.is_empty() {
                      let Some(Input::Packet {
-@@ -5145,6 +5167,7 @@ impl Owner {
+@@ -6585,6 +6600,7 @@ impl Owner {
                      release_preparations: 0,
                      state: SlotState::AwaitPubrel,
                      retired: false,
