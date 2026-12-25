@@ -2749,6 +2749,7 @@ fn rule_inbound_qos2_absent_publish_admit() {
             phase: CommandPhase::Submitted,
             deadline: flight.deadline,
             answers: Answers::new(flight.effect),
+            store_answered: false,
         }
     );
     // The exchange is charged to the account of the owner.
@@ -3027,6 +3028,7 @@ fn rule_inbound_qos2_admission_pending_unknown_keep() {
             phase: CommandPhase::Indeterminate,
             deadline: admission.deadline,
             answers: Answers::new(admission.effect),
+            store_answered: true,
         }
     );
 }
@@ -3243,6 +3245,7 @@ fn rule_inbound_qos2_release_pending_unknown_keep() {
             phase: CommandPhase::Indeterminate,
             deadline: release.deadline,
             answers: Answers::new(release.effect),
+            store_answered: true,
         }
     );
 }
@@ -3303,6 +3306,7 @@ fn a_deadline_starts_a_resolution_and_arms_the_next_deadline() {
             phase: CommandPhase::Indeterminate,
             deadline: token,
             answers: Answers::new(admission.effect).with(first[0].0),
+            store_answered: false,
         }
     );
     // The deadline that was replaced is stale.

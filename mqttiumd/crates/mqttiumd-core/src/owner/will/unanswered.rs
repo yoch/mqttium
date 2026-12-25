@@ -164,6 +164,29 @@ fn the_next_page_waits_for_the_first_answers_only() {
     Sent::next(&mut owner, &stored);
 }
 
+/// A deadline that passes is no answer: the command may still be on its way to
+/// the store. The next Will waits, and the changes of the routes, until the
+/// store says something of it, be it that it does not know.
+#[test]
+fn a_deadline_that_passes_is_no_answer() {
+    for asked_again in [1, 2] {
+        let stored = three();
+        let mut owner = world();
+        let first = Sent::next(&mut owner, &stored);
+        let mut deadline = first.deadline;
+        for _ in 0..asked_again {
+            let effects = ends(&mut owner, deadline);
+            assert!(matches!(effects[0].1, Effect::ResolveAndFence { .. }));
+            deadline = delay(&effects[1..]);
+            assert!(!owner.will_discovery_startable());
+            assert!(owner.has_pending_route_admissions());
+        }
+        first.unknown(&mut owner);
+        assert!(!owner.has_pending_route_admissions());
+        Sent::next(&mut owner, &stored);
+    }
+}
+
 /// The outcome of the first of three Wills stays unknown: the two others go,
 /// and their clients are free.
 #[test]

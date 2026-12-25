@@ -128,9 +128,10 @@ pub(super) struct State {
     gated: bool,
 }
 impl Flight {
-    /// Whether nothing is known yet of what the store did with it.
+    /// Whether the store has said nothing of it yet: its deadline may have
+    /// passed.
     fn awaits_first_answer(&self) -> bool {
-        self.in_flight.phase == CommandPhase::Submitted
+        !self.in_flight.store_answered
     }
 }
 impl State {
@@ -172,9 +173,11 @@ impl State {
     pub(super) fn awaits_first_answer(&self) -> bool {
         self.flights.iter().any(Flight::awaits_first_answer)
     }
-    /// The same for the one that `operation` publishes, if it is a Will.
-    pub(super) fn awaits_answer_of(&self, operation: OperationId) -> bool {
-        self.of(operation).is_some_and(Flight::awaits_first_answer)
+    /// Whether `operation` publishes a Will, has no answer, and its deadline has
+    /// not passed.
+    pub(super) fn is_submitted(&self, operation: OperationId) -> bool {
+        self.of(operation)
+            .is_some_and(|flight| flight.in_flight.phase == CommandPhase::Submitted)
     }
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
         self.retry == Some(token) || self.due_at(token).is_some()
@@ -229,9 +232,9 @@ pub(super) enum Change {
     Await {
         operation: OperationId,
         phase: CommandPhase,
-        /// The next deadline of its outcome, unless one runs already.
-        deadline: Option<DeadlineToken>,
-        resolution: Option<EffectId>,
+        /// `InFlight::still_unknown`.
+        resolution: Option<(DeadlineToken, EffectId)>,
+        armed: Option<DeadlineToken>,
     },
     Done {
         finished: Finished,
@@ -729,25 +732,25 @@ impl Owner {
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(_),
             ) => (CommandPhase::RejectedCertain, None, true),
-            // Undecided again: the phase stays and no deadline or
-            // resolution changes, so the answer is absorbed.
+            // Undecided again: no deadline or resolution changes, so the
+            // answer is absorbed.
             (Verdict::Transition(CommandPhase::Indeterminate), _)
-                if flight.in_flight.phase == CommandPhase::Indeterminate =>
+                if flight.in_flight.store_answered =>
             {
                 return Ok(Some(super::Change::Nothing));
             }
             (Verdict::Transition(CommandPhase::Indeterminate), _) => {
                 // A store that answers at once has no deadline to pass
                 // until its answer leaves the outcome unknown.
-                let deadline = match flight.in_flight.deadline() {
+                let armed = match flight.in_flight.deadline() {
                     Some(_) => None,
                     None => Some(self.arm_deadline(draft)?),
                 };
                 return Ok(Some(changed(Change::Await {
                     operation,
                     phase: CommandPhase::Indeterminate,
-                    deadline,
                     resolution: None,
+                    armed,
                 })));
             }
             // A receipt cannot retire before this owner consumed its known result.
@@ -808,8 +811,8 @@ impl Owner {
         Ok(Some(changed(Change::Await {
             operation: flight.in_flight.operation,
             phase,
-            deadline: Some(deadline),
-            resolution: Some(effect),
+            resolution: Some((deadline, effect)),
+            armed: None,
         })))
     }
     pub(super) fn apply_will<'o>(
@@ -896,19 +899,11 @@ impl Owner {
             Change::Await {
                 operation,
                 phase,
-                deadline,
                 resolution,
+                armed,
             } => {
                 let flight = self.wills.of_mut(operation)?;
-                flight.in_flight.phase = phase;
-                if let Some(deadline) = deadline {
-                    flight.in_flight.deadline = deadline;
-                }
-                if let Some(effect) = resolution {
-                    let prev =
-                        core::mem::replace(&mut flight.in_flight.answers, Answers::new(effect));
-                    flight.in_flight.answers = prev.with(effect);
-                }
+                (flight.in_flight).still_unknown(phase, resolution, armed);
                 if phase == CommandPhase::Indeterminate {
                     self.claims_unknown(operation);
                 }
