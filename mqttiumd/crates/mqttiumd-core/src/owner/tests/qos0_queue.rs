@@ -111,7 +111,7 @@ fn will_with(world: &mut World, qos: Qos, retain: bool, payload: &[u8]) -> (Flig
     else {
         unreachable!()
     };
-    let Recipe::WillPublication(value) = command.recipe.get() else {
+    let Recipe::WillPublication(value) = command.recipe.get().inner_publication() else {
         panic!("the command of a Will: {command:?}")
     };
     let rows = value.targets.as_slice().iter();

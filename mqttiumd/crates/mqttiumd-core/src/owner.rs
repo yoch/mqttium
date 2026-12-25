@@ -1247,6 +1247,8 @@ enum Change {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Unclaimed {
     session: SessionId,
+    /// At which it was chosen.
+    revision: Revision,
     /// It is absent, and gets the message at QoS 0 (`qos0_queue`).
     at_qos0: bool,
 }
@@ -1255,6 +1257,7 @@ impl From<&routing::Selected> for Unclaimed {
     fn from(target: &routing::Selected) -> Self {
         Self {
             session: target.session,
+            revision: target.revision,
             at_qos0: target.qos == Qos::AtMostOnce,
         }
     }
@@ -3578,7 +3581,7 @@ impl Owner {
                 effect,
                 items,
                 next,
-            } => self.plan_will_page(*effect, items.as_slice(), *next, draft, oracle.as_deref()),
+            } => self.plan_will_page(*effect, items.as_slice(), *next, draft, oracle),
             Input::MessageClock { .. } => Err(IMPOSSIBLE),
             Input::MessagesExpired { deliveries } => {
                 self.plan_messages_expired(deliveries.as_slice())
@@ -4452,19 +4455,14 @@ impl Owner {
             },
             targets: list,
         };
-        let (inline_claims, dirty_targets) = if self.delegated_deliveries {
-            if targets > 0
-                && self.inline_claims_globally_allowed()
-                && let Some(oracle_ref) = oracle.as_deref_mut()
-            {
-                self.delegated_claims(&selected, (*retain, expiry.is_some()), length, oracle_ref)
-            } else {
-                (InlineClaimPlans::None, Self::unclaimed_of(&selected))
-            }
-        } else {
-            let bytes = pubsub::carried_bytes(topic, payload, properties.as_deref());
-            self.local_claims(&selected, (*retain, expiry.is_some()), bytes)
-        };
+        let bytes = || pubsub::carried_bytes(topic, payload, properties.as_deref());
+        let (inline_claims, dirty_targets) = self.plan_claims(
+            &selected,
+            (*retain, expiry.is_some()),
+            length,
+            bytes,
+            oracle,
+        );
         // The command's payload is the PUBLISH's own, moved in once the step
         // is committed (`Owner::lend_admitted_payload`).
         let recipe = Self::admission_recipe(admission, &selected, *expiry, &inline_claims);
@@ -4566,14 +4564,43 @@ impl Owner {
             }),
             None => Recipe::RetainedPublication(retained),
         };
+        Self::with_claims(recipe, claims)
+    }
+
+    /// The command `inner`, whose commit makes `claims`.
+    fn with_claims(inner: Recipe, claims: &InlineClaimPlans) -> Result<Recipe, Stop> {
         Ok(if claims.is_empty() {
-            recipe
+            inner
         } else {
             Recipe::WithClaims(WithClaims {
-                inner: alloc::boxed::Box::new(recipe),
+                inner: alloc::boxed::Box::new(inner),
                 claims: Self::claims_of(claims.as_slice())?,
             })
         })
+    }
+
+    /// The claims that the commit of a message for `selected` makes, and the
+    /// receivers without one. The message has `retain` and expires or not, its
+    /// payload has `length` bytes, and it counts for `bytes`.
+    fn plan_claims<'o>(
+        &self,
+        selected: &routing::Selection,
+        (retain, expires): (bool, bool),
+        length: u64,
+        bytes: impl FnOnce() -> u64,
+        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
+    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
+        if !self.delegated_deliveries {
+            return self.local_claims(selected, (retain, expires), bytes());
+        }
+        if selected.len() > 0
+            && self.inline_claims_globally_allowed()
+            && let Some(oracle) = oracle.as_deref_mut()
+        {
+            self.delegated_claims(selected, (retain, expires), length, oracle)
+        } else {
+            (InlineClaimPlans::None, Self::unclaimed_of(selected))
+        }
     }
 
     /// The inline claims the shards reserve for an admission: one for
@@ -4669,6 +4696,96 @@ impl Owner {
             claims.try_push(plan.claim()).map_err(|_| IMPOSSIBLE)?;
         }
         Ok(claims)
+    }
+
+    /// The command `operation` is given to the store: the copies of `message`,
+    /// its topic, payload, expiry and properties, wait for its answer with their
+    /// `claims`.
+    fn apply_claims(
+        &mut self,
+        operation: OperationId,
+        publication: PublicationId,
+        claims: InlineClaimPlans,
+        message: (
+            SharedBytes,
+            SharedBytes,
+            Option<MessageExpiry>,
+            Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
+        ),
+    ) -> Result<(), CoreFault> {
+        let (topic, payload, expiry, properties) = message;
+        if self.delegated_deliveries {
+            let plans = claims.as_slice();
+            let mut claims = alloc::vec::Vec::with_capacity(plans.len());
+            for plan in plans {
+                *self
+                    .delegated_inline_by_session
+                    .get_or_insert_default(plan.target) += 1;
+                claims.push(plan.of(publication, operation));
+            }
+            let batch = DelegatedInlineBatch {
+                operation,
+                topic,
+                payload,
+                expiry,
+                properties,
+                claims,
+            };
+            self.delegated_inline_by_op.insert(operation, batch);
+            return Ok(());
+        }
+        match claims {
+            InlineClaimPlans::None => {}
+            InlineClaimPlans::One(plan) => {
+                let claim = plan.of(publication, operation);
+                self.apply_inline_claim_insert(claim, topic, payload, expiry, properties)?;
+            }
+            InlineClaimPlans::Many(plans) => {
+                for plan in plans {
+                    self.apply_inline_claim_insert(
+                        plan.of(publication, operation),
+                        topic.clone(),
+                        payload.clone(),
+                        expiry,
+                        properties.clone(),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The claims of `operation` have an unknown outcome from now on.
+    fn claims_unknown(&mut self, operation: OperationId) {
+        if self.delegated_inline_by_op.contains_key(&operation) {
+            self.delegated_inline_unknown.insert(operation);
+        }
+    }
+
+    /// Whether the command `operation`, of a PUBLISH or of a Will, waits for its
+    /// first answer.
+    fn awaits_first_answer(&self, operation: OperationId) -> bool {
+        match self.slot_by_op.get(&operation) {
+            Some(&slot) => matches!(
+                &self.slots[slot].state,
+                SlotState::AdmissionPending(f, _) if f.phase == CommandPhase::Submitted
+            ),
+            None => self.wills.awaits_answer_of(operation),
+        }
+    }
+
+    /// What the answer of `operation` does to its claims.
+    fn plan_claims_answer(
+        &self,
+        operation: OperationId,
+        committed: bool,
+        draft: &mut Draft,
+    ) -> Result<(), Stop> {
+        draft.inline_outcome = self.plan_inline_claim_result(operation, committed, draft)?;
+        if self.delegated_deliveries && self.delegated_inline_by_op.contains_key(&operation) {
+            draft.delegated_inline_resolved = Some((operation, committed));
+        }
+        Ok(())
     }
 
     /// Gives back to the shards the identifiers they reserved for the
@@ -5254,12 +5371,7 @@ impl Owner {
                 if admission {
                     draft.queue_resolved = Some((operation, true));
                     self.queue_answered(operation, true, draft);
-                    draft.inline_outcome = self.plan_inline_claim_result(operation, true, draft)?;
-                    if self.delegated_deliveries
-                        && self.delegated_inline_by_op.contains_key(&operation)
-                    {
-                        draft.delegated_inline_resolved = Some((operation, true));
-                    }
+                    self.plan_claims_answer(operation, true, draft)?;
                     if !self.non_inline_targets_by_op.is_empty() {
                         draft.non_inline_resolved = Some((operation, true));
                     }
@@ -5275,13 +5387,7 @@ impl Owner {
                 if admission {
                     draft.queue_resolved = Some((operation, false));
                     self.queue_answered(operation, false, draft);
-                    draft.inline_outcome =
-                        self.plan_inline_claim_result(operation, false, draft)?;
-                    if self.delegated_deliveries
-                        && self.delegated_inline_by_op.contains_key(&operation)
-                    {
-                        draft.delegated_inline_resolved = Some((operation, false));
-                    }
+                    self.plan_claims_answer(operation, false, draft)?;
                     if !self.non_inline_targets_by_op.is_empty() {
                         draft.non_inline_resolved = Some((operation, false));
                     }
@@ -5799,6 +5905,8 @@ impl Owner {
             }
             _ => None,
         };
+        // The answer of a Will frees more than the places of its copies.
+        let of_will = matches!(&*change, Change::Will(_));
         self.apply_change(change, input, oracle)?;
         if let Some((connection, effect)) = passed {
             self.frames_passed(connection, effect);
@@ -5828,10 +5936,11 @@ impl Owner {
         {
             self.last_step_absorbed = false;
         }
-        let has_non_inline = draft
-            .non_inline_resolved
-            .as_ref()
-            .is_some_and(|(op, _)| self.non_inline_targets_by_op.contains_key(op));
+        let has_non_inline = of_will
+            || draft
+                .non_inline_resolved
+                .as_ref()
+                .is_some_and(|(op, _)| self.non_inline_targets_by_op.contains_key(op));
         if let Some(outcome) = inline_outcome.take() {
             self.apply_inline_claim_outcome(outcome, has_non_inline)?;
         }
@@ -5871,6 +5980,7 @@ impl Owner {
             for Unclaimed {
                 session: target,
                 at_qos0,
+                ..
             } in targets
             {
                 if at_qos0 {
@@ -6076,57 +6186,15 @@ impl Owner {
                     else {
                         return Err(STALE);
                     };
-                    if self.delegated_deliveries {
-                        let plans = inline_claims.as_slice();
-                        let mut claims = alloc::vec::Vec::with_capacity(plans.len());
-                        for plan in plans {
-                            *self
-                                .delegated_inline_by_session
-                                .get_or_insert_default(plan.target) += 1;
-                            claims.push(plan.of(publication, op));
-                        }
-                        self.delegated_inline_by_op.insert(
-                            op,
-                            DelegatedInlineBatch {
-                                operation: op,
-                                topic,
-                                payload,
-                                expiry,
-                                properties,
-                                claims,
-                            },
-                        );
-                    } else {
-                        match inline_claims {
-                            InlineClaimPlans::None => {}
-                            InlineClaimPlans::One(plan) => {
-                                self.apply_inline_claim_insert(
-                                    plan.of(publication, op),
-                                    topic,
-                                    payload,
-                                    expiry,
-                                    properties,
-                                )?;
-                            }
-                            InlineClaimPlans::Many(plans) => {
-                                for plan in plans {
-                                    self.apply_inline_claim_insert(
-                                        plan.of(publication, op),
-                                        topic.clone(),
-                                        payload.clone(),
-                                        expiry,
-                                        properties.clone(),
-                                    )?;
-                                }
-                            }
-                        }
-                    }
+                    let message = (topic, payload, expiry, properties);
+                    self.apply_claims(op, publication, inline_claims, message)?;
                 }
                 if let Some(dirty_targets) = dirty_targets {
                     let dirty_targets = dirty_targets.into_vec();
                     for &Unclaimed {
                         session: target,
                         at_qos0,
+                        ..
                     } in &dirty_targets
                     {
                         if at_qos0 {
@@ -6278,8 +6346,8 @@ impl Owner {
                     in_flight.deadline = deadline;
                 }
                 self.index_slot_state(slot);
-                if unknown_now && self.delegated_inline_by_op.contains_key(&operation) {
-                    self.delegated_inline_unknown.insert(operation);
+                if unknown_now {
+                    self.claims_unknown(operation);
                 }
             }
             Change::ReleaseDeferred { slot, refused } => {

@@ -604,7 +604,7 @@ impl<S: DurableStore> Run<'_, S> {
             );
         }
         if qos != Qos::AtMostOnce && !targets.is_empty() && self.random.below(2) == 0 {
-            command = expiry::claiming(command, self.sequence as u16);
+            command = expiry::claiming(command, &[(0, self.sequence as u16)]);
         }
         let (command, properties) = self.annotated(command);
         let described = topic.len() as u64 + properties;

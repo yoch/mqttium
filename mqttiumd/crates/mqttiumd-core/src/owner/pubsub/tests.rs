@@ -8040,3 +8040,4 @@ mod page_admission;
 mod queue_bound;
 mod replays;
 mod rest;
+mod will_claims;

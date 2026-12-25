@@ -273,7 +273,7 @@ fn an_unsubscribe_reads_again_a_will_deferred_for_its_fanout() {
     let Some((_, Effect::Persist { command })) = effects.first() else {
         panic!("the Will is not admitted: {effects:?}");
     };
-    let Recipe::WillPublication(value) = command.recipe.get() else {
+    let Recipe::WillPublication(value) = command.recipe.get().inner_publication() else {
         panic!("wrong recipe");
     };
     assert_eq!(value.targets.len(), LIMIT as usize);

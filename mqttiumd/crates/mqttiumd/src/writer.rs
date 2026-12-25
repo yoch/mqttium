@@ -3087,11 +3087,13 @@ impl DirectWriter {
             }
         };
         let command_kind = CommandKind::of(command.recipe.get());
-        let is_will = matches!(command.recipe.get(), Recipe::WillPublication(_));
-        let needs_result_record = matches!(
-            command.recipe.get(),
-            Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-        ) || self.events.records("store_result");
+        let is_will = matches!(
+            command.recipe.get().inner_publication(),
+            Recipe::WillPublication(_)
+        );
+        let needs_result_record = is_will
+            || matches!(command.recipe.get(), Recipe::SessionLifecycle(_))
+            || self.events.records("store_result");
         let pushes_targets = has_targets(command.recipe.get());
         let recipe_for_post = if is_will || needs_result_record || pushes_targets {
             Some(command.recipe.clone())
@@ -3719,7 +3721,7 @@ fn record_result(
     if applied.committed_now() {
         use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
         // Each record is built only when its kind is written.
-        let written = match (recipe, applied.reply()) {
+        let written = match (recipe.inner_publication(), applied.reply()) {
             (
                 Recipe::SessionLifecycle(change),
                 StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(_))),

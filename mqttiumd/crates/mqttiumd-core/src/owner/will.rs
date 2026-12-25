@@ -37,10 +37,11 @@ pub(super) struct Flight {
     client_id: SharedBytes,
     publication: PublicationId,
     in_flight: InFlight,
-    /// The sessions its recipe stores a delivery for, at the revision
-    /// each matched: on its commit, those that survive owe a scan. One that
-    /// gets it at QoS 0 was not connected.
-    targets: alloc::boxed::Box<[super::routing::Selected]>,
+    /// How many sessions its commit stores a message for.
+    receivers: usize,
+    /// Those that the commit makes no claim for: on it, those that
+    /// survive owe a scan. One that gets it at QoS 0 was not connected.
+    unclaimed: alloc::boxed::Box<[Unclaimed]>,
     /// Whether a session gets it, from a row or from memory (`qos0_queue`).
     received: bool,
     /// Whose Will it is, and its topic.
@@ -67,8 +68,8 @@ struct Released {
 impl Flight {
     /// The sessions that have a row to be sent at QoS 0.
     fn at_qos0(&self) -> impl Iterator<Item = (SessionId, Revision)> {
-        (self.targets.iter())
-            .filter(|target| target.qos == Qos::AtMostOnce)
+        (self.unclaimed.iter())
+            .filter(|target| target.at_qos0)
             .map(|target| (target.session, target.revision))
     }
 }
@@ -171,6 +172,10 @@ impl State {
     pub(super) fn awaits_first_answer(&self) -> bool {
         self.flights.iter().any(Flight::awaits_first_answer)
     }
+    /// The same for the one that `operation` publishes, if it is a Will.
+    pub(super) fn awaits_answer_of(&self, operation: OperationId) -> bool {
+        self.of(operation).is_some_and(Flight::awaits_first_answer)
+    }
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
         self.retry == Some(token) || self.due_at(token).is_some()
     }
@@ -216,6 +221,9 @@ pub(super) enum Change {
     },
     Submit {
         flight: Flight,
+        /// The claims that its commit makes, and what they hold.
+        claims: InlineClaimPlans,
+        payload: SharedBytes,
         next: Option<OperationId>,
     },
     Await {
@@ -368,7 +376,7 @@ impl Owner {
         if let Input::StoreResult { operation, .. } = input {
             // Its commit visits each of its targets.
             return (self.wills.of(*operation)).map_or(0, |flight| {
-                super::pubsub::stored_targets_work(flight.targets.len())
+                super::pubsub::stored_targets_work(flight.receivers)
             });
         }
         if !matches!(input, Input::WillPage { .. }) {
@@ -435,13 +443,13 @@ impl Owner {
             after: self.wills.after,
         })))
     }
-    pub(super) fn plan_will_page(
+    pub(super) fn plan_will_page<'o>(
         &self,
         effect: EffectId,
         items: &[WillIntent],
         next: Option<OperationId>,
         draft: &mut Draft,
-        oracle: Option<&dyn InlineClaimOracle>,
+        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<super::Change, Stop> {
         let Some(read) = self.wills.read.filter(|read| read.effect == effect) else {
             return Ok(super::Change::Nothing);
@@ -558,7 +566,7 @@ impl Owner {
         // A QoS 1/2 receiver at its queue bound is skipped, as for any
         // publication, after the completions its delivery shard reported
         // (`oracle`) are counted; the Will goes to the others.
-        let queue = self.plan_queue(&mut selected, oracle);
+        let queue = self.plan_queue(&mut selected, oracle.as_deref());
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let connected = self.take_connected(&mut selected, retain);
         let received = selected.len() > 0 || !connected.is_empty();
@@ -605,7 +613,7 @@ impl Owner {
             None
         };
         let length = PayloadBytes::new(intent.spec.payload.len() as u64);
-        let recipe = Recipe::WillPublication(WillPublication {
+        let will = Recipe::WillPublication(WillPublication {
             operation,
             will: intent.id,
             publication,
@@ -626,16 +634,31 @@ impl Owner {
             targets,
             live_retain,
         });
-        let in_flight =
-            self.plan_submission(operation, recipe, Some(intent.spec.payload.clone()), draft)?;
+        // The copies of those that keep up leave with the commit, as those of a
+        // PUBLISH do. Read after it, they could come behind what the client says
+        // next (`models/wills-together`).
+        let (topic, payload) = (&intent.spec.topic, &intent.spec.payload);
+        let bytes = || super::pubsub::carried_bytes(topic, payload, None);
+        let (claims, unclaimed) =
+            self.plan_claims(&selected, (retain, false), length.get(), bytes, oracle);
+        let submitted = Self::with_claims(will, &claims).and_then(|recipe| {
+            self.plan_submission(operation, recipe, Some(payload.clone()), draft)
+        });
+        let in_flight = match submitted {
+            Ok(in_flight) => in_flight,
+            Err(stop) => {
+                Self::roll_back_claims(oracle, &claims);
+                return Err(stop);
+            }
+        };
         // Those that get it at QoS 0 get it once it is known committed. Sent
         // before, it could be sent again after a crash.
         if retain || !connected.is_empty() {
             let message = LiveMessage {
                 access_revision: self.access_revision(),
                 origin: LiveOrigin::Will { will: intent.id },
-                topic: intent.spec.topic.clone(),
-                payload: intent.spec.payload.clone(),
+                topic: topic.clone(),
+                payload: payload.clone(),
                 expiry: None,
                 properties: None,
             };
@@ -647,15 +670,21 @@ impl Owner {
             client_id: intent.client_id.clone(),
             publication,
             in_flight,
-            targets: selected.iter().copied().collect(),
+            receivers: selected.len(),
+            unclaimed: unclaimed.unwrap_or_default(),
             received,
             source: intent.session,
-            topic: intent.spec.topic.clone(),
+            topic: topic.clone(),
             retain,
             queue,
             released: self.wills.released,
         };
-        Ok(changed(Change::Submit { flight, next }))
+        Ok(changed(Change::Submit {
+            flight,
+            claims,
+            payload: payload.clone(),
+            next,
+        }))
     }
     pub(super) fn plan_will_result(
         &self,
@@ -733,6 +762,7 @@ impl Owner {
             None
         };
         self.queue_answered(operation, !deferred, draft);
+        self.plan_claims_answer(operation, !deferred, draft)?;
         draft.receipt_consumed = Some(operation);
         Ok(Some(changed(Change::Done {
             finished: Finished::new(operation, flight.in_flight.answers.clone(), phase, facts),
@@ -830,7 +860,12 @@ impl Owner {
                     self.wills.retry = retry;
                 }
             }
-            Change::Submit { mut flight, next } => {
+            Change::Submit {
+                mut flight,
+                claims,
+                payload,
+                next,
+            } => {
                 self.wills.read = None;
                 self.wills.go_on(next);
                 self.receipts.will_waits = false;
@@ -848,8 +883,13 @@ impl Owner {
                 }
                 self.pubsub.open_stored(
                     flight.publication,
-                    flight.targets.iter().map(|target| target.session),
+                    flight.unclaimed.iter().map(|target| target.session),
                 );
+                if !claims.is_empty() {
+                    let message = (flight.topic.clone(), payload, None, None);
+                    let operation = flight.in_flight.operation;
+                    self.apply_claims(operation, flight.publication, claims, message)?;
+                }
                 self.wills.flights.push(flight);
                 self.wills.deferred = None;
             }
@@ -869,6 +909,9 @@ impl Owner {
                         core::mem::replace(&mut flight.in_flight.answers, Answers::new(effect));
                     flight.in_flight.answers = prev.with(effect);
                 }
+                if phase == CommandPhase::Indeterminate {
+                    self.claims_unknown(operation);
+                }
             }
             Change::Done {
                 finished,
@@ -881,7 +924,7 @@ impl Owner {
                 self.retained_decided(flight.in_flight.operation, !deferred);
                 self.pubsub.close_stored(
                     flight.publication,
-                    flight.targets.iter().map(|target| target.session),
+                    flight.unclaimed.iter().map(|target| target.session),
                 );
                 match waits {
                     Some(Waits::Receipts) => {
@@ -911,17 +954,17 @@ impl Owner {
                     if self.delegated_deliveries
                         && let Some(oracle) = oracle.as_deref_mut()
                     {
-                        for target in &flight.targets {
+                        for target in &flight.unclaimed {
                             oracle.mark_ineligible(target.session);
                         }
                     }
                     self.stored_targets_committed(
                         flight.publication,
-                        flight.targets.iter().map(|to| (to.session, to.revision)),
+                        flight.unclaimed.iter().map(|to| (to.session, to.revision)),
                     );
                     // A retained Will cleared or replaced a retained value;
                     // one stored for nobody returned its own room.
-                    if flight.retain || flight.targets.is_empty() {
+                    if flight.retain || flight.receivers == 0 {
                         self.will_stored_released();
                     }
                 }
@@ -1383,17 +1426,11 @@ mod tests {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
         };
-        let target = |id| super::super::routing::Selected {
-            session: SessionId::new(id),
-            revision: Revision::new(1),
-            qos: Qos::AtLeastOnce,
-            rap: false,
-        };
-        owner.wills.flights[0].targets = alloc::boxed::Box::new([target(1)]);
+        owner.wills.flights[0].receivers = 1;
         let grant = TurnGrant {
             work_limit: owner.cost(&input()),
         };
-        owner.wills.flights[0].targets = (1..=1024).map(|n| target(1000 + n)).collect();
+        owner.wills.flights[0].receivers = 1024;
         match owner.step_checked(input(), grant) {
             StepOutcome::NeedCapacity {
                 input: back, need, ..

@@ -657,7 +657,7 @@ impl Flow {
     /// and the one that it claims or consumes.
     fn write_rows(&mut self, command: &Command) {
         let recipe = command.recipe.get();
-        let (topic, targets) = match recipe {
+        let (topic, targets) = match recipe.inner_publication() {
             Recipe::ClaimDelivery(ClaimDelivery { delivery, .. })
             | Recipe::ConsumeDelivery(ConsumeDelivery { delivery, .. }) => {
                 self.rows.retain(|row| row.delivery != *delivery);
@@ -858,7 +858,10 @@ impl Flow {
 
 /// The sessions that `recipe` gives its message without a reading.
 fn claimed(recipe: &Recipe) -> Vec<SessionId> {
-    let targets = recipe.admission().map_or(&[][..], |c| c.targets.as_slice());
+    let targets = match recipe.inner_publication() {
+        Recipe::WillPublication(c) => c.targets.as_slice(),
+        other => other.admission().map_or(&[][..], |c| c.targets.as_slice()),
+    };
     (recipe.claims().iter())
         .map(|claim| targets[usize::from(claim.target_index)].session)
         .collect()

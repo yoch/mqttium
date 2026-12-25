@@ -16709,7 +16709,7 @@ thread_local! {
 
 /// `model-trace`: the reply of the store a step of the coordinator
 /// applies, as the `inline-lease` family records it: its operation and
-/// `committed` (an admission's), `rejected`, `unknown` or `other`.
+/// `committed` (an admission's, or a Will's), `rejected`, `unknown` or `other`.
 #[cfg(feature = "model-trace")]
 fn trace_lease_reply(input: &Input) -> Option<(OperationId, &'static str)> {
     let Input::StoreResult {
@@ -16719,9 +16719,9 @@ fn trace_lease_reply(input: &Input) -> Option<(OperationId, &'static str)> {
         return None;
     };
     let kind = match reply {
-        StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::PublicationAdmitted {
-            ..
-        })) => "committed",
+        StoreReply::Outcome(StoreOutcome::Committed(
+            CommitFacts::PublicationAdmitted { .. } | CommitFacts::WillPublished { .. },
+        )) => "committed",
         StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "rejected",
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
         _ => "other",

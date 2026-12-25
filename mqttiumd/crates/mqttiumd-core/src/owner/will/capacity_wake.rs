@@ -208,7 +208,7 @@ pub(super) fn admission(effects: &[(EffectId, Effect)]) -> (EffectId, OperationI
     let Some((effect, Effect::Persist { command })) = effects.first() else {
         panic!("the Will is not admitted: {effects:?}");
     };
-    let Recipe::WillPublication(value) = command.recipe.get() else {
+    let Recipe::WillPublication(value) = command.recipe.get().inner_publication() else {
         panic!("wrong recipe");
     };
     (

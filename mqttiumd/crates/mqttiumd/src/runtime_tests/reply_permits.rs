@@ -630,7 +630,7 @@ fn a_will_that_waits_does_not_fence_the_answers_it_waits_for(mode: Mode) {
                 .owner
                 .outbox()
                 .pending()
-                .filter(|effect| matches!(effect.effect(), Effect::Persist { command } if matches!(command.recipe.get(), Recipe::WillPublication(_))))
+                .filter(|effect| matches!(effect.effect(), Effect::Persist { command } if matches!(command.recipe.get().inner_publication(), Recipe::WillPublication(_))))
                 .count(),
             runtime
                 .reply_pools

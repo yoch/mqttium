@@ -21,7 +21,10 @@ pub(super) fn pending_will(runtime: &Runtime<'_>) -> Option<(EffectId, Operation
         .pending()
         .find_map(|pending| match pending.effect() {
             Effect::Persist { command }
-                if matches!(command.recipe.get(), Recipe::WillPublication(_)) =>
+                if matches!(
+                    command.recipe.get().inner_publication(),
+                    Recipe::WillPublication(_)
+                ) =>
             {
                 Some((pending.id(), command.recipe.operation()))
             }

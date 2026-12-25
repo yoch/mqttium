@@ -13,7 +13,7 @@ use mqttiumd_contract::command::{
 };
 use mqttiumd_contract::ids::{
     ConnectionGeneration, DeliveryId, ExchangeGeneration, ExchangeId, InboundPacketId,
-    LogicalOwnerId, PayloadId, PayloadSeq, RequestId, RequestSeq, Revision, SessionId,
+    LogicalOwnerId, OperationId, PayloadId, PayloadSeq, RequestId, RequestSeq, Revision, SessionId,
     StoreIncarnation,
 };
 use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
@@ -805,7 +805,7 @@ pub fn rejected_replay_ranges_remain_reserved<S: DurableStore>(
 pub fn retained_records_producer_owner<S: DurableStore>(
     make: &dyn Fn(StoreIncarnation, Limits) -> S,
 ) {
-    use super::ownership_conformance::{open_as, opened, will};
+    use super::ownership_conformance::{open_as, opened, will as asked};
     let mut w = World::with_limits(make, limits());
     let anonymous = w.producer;
     let alice = opened(
@@ -849,7 +849,7 @@ pub fn retained_records_producer_owner<S: DurableStore>(
             Some(b"bob"),
             None,
             false,
-            Some(will(b"r/will", Qos::ExactlyOnce, true)),
+            Some(asked(b"r/will", Qos::ExactlyOnce, true)),
         ),
         w.epoch,
         105,
@@ -869,40 +869,10 @@ pub fn retained_records_producer_owner<S: DurableStore>(
             None,
         ),
     );
-    let seq = 107;
-    let publication = publication_id(w.epoch, seq);
-    let payload = PayloadRef {
-        id: PayloadId::new(
-            INCARNATION,
-            w.epoch,
-            LogicalOwnerId::new(0),
-            PayloadSeq::new(seq),
-        ),
-        length: PayloadBytes::new(4),
-    };
-    let route_revision = w.store.snapshot().unwrap().route_revision;
-    commit(
-        &mut w.store,
-        &frozen(
-            Recipe::WillPublication(mqttiumd_contract::will::WillPublication {
-                operation: operation_id(w.epoch, seq),
-                will: bob.opened_by.unwrap(),
-                publication,
-                route_revision,
-                topic: bytes(b"r/will"),
-                payload,
-                costs: Costs {
-                    payload_bytes: payload.length,
-                    references: References::new(1),
-                    exchange_slots: ExchangeSlots::ZERO,
-                    receipt_slots: ReceiptSlots::new(1),
-                },
-                targets: BoundedVec::with_capacity(0).unwrap(),
-                live_retain: Some(mqttiumd_contract::retained::RetainMask::from_u16(0)),
-            }),
-            Some(b"gone"),
-        ),
-    );
+    let publication = publication_id(w.epoch, 107);
+    let will = bob.opened_by.unwrap();
+    let command = will_publication(&w, 107, will, (Qos::ExactlyOnce, true), &[]);
+    commit(&mut w.store, &command);
     let state = w.store.snapshot().unwrap();
     assert!(!state.sessions.contains_key(&bob.session));
     assert_eq!(owner(&state, b"r/will"), Some(b"bob".to_vec()));
@@ -915,6 +885,171 @@ pub fn retained_records_producer_owner<S: DurableStore>(
         Qos::ExactlyOnce,
         "a retained Will keeps the QoS its client asked for"
     );
+}
+
+/// The publication of `will`, a Will of `r/will` with the payload `gone`, to
+/// `targets`. `qos` and `retain` are those of the Will.
+fn will_publication<S: DurableStore>(
+    w: &World<S>,
+    seq: u64,
+    will: OperationId,
+    (qos, retain): (Qos, bool),
+    targets: &[SessionId],
+) -> Command {
+    let publication = publication_id(w.epoch, seq);
+    let payload = PayloadRef {
+        id: PayloadId::new(
+            INCARNATION,
+            w.epoch,
+            LogicalOwnerId::new(0),
+            PayloadSeq::new(seq),
+        ),
+        length: PayloadBytes::new(4),
+    };
+    let targets: Vec<Target> = (0u32..)
+        .zip(targets)
+        .map(|(index, session)| Target {
+            session: *session,
+            session_revision: Revision::new(1),
+            delivery: DeliveryId { publication, index },
+            effective_qos: qos,
+            cause: DeliveryCause::LiveExact,
+        })
+        .collect();
+    let recipe = Recipe::WillPublication(mqttiumd_contract::will::WillPublication {
+        operation: operation_id(w.epoch, seq),
+        will,
+        publication,
+        route_revision: w.store.snapshot().unwrap().route_revision,
+        topic: bytes(b"r/will"),
+        payload,
+        costs: Costs {
+            payload_bytes: payload.length,
+            references: References::new(targets.len() as u64 + u64::from(retain)),
+            exchange_slots: ExchangeSlots::ZERO,
+            receipt_slots: ReceiptSlots::new(1),
+        },
+        targets: BoundedVec::from_slice(&targets, targets.len()).unwrap(),
+        live_retain: retain.then_some(mqttiumd_contract::retained::RetainMask::EMPTY),
+    });
+    frozen(recipe, Some(b"gone"))
+}
+
+/// A store with a Will to be published, of QoS and RETAIN `kind`, and the Will.
+/// An older message of its topic is retained, and `c` has it under the packet
+/// identifier 4.
+pub fn will_due<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+    limits: Limits,
+    kind: (Qos, bool),
+) -> (World<S>, OperationId) {
+    use super::ownership_conformance::{open_as, opened, will as asked};
+    use mqttiumd_contract::session::{SessionAction, SessionExpiry, SessionLifecycle};
+    let mut w = World::with_limits(make, limits);
+    let old = admitted(&w, 1, b"r/will", b"old", Qos::AtLeastOnce, &[w.c]);
+    commit(&mut w.store, &expiry::claiming(old, &[(0, 4)]));
+    let spec = asked(b"r/will", kind.0, kind.1);
+    let store = &mut w.store;
+    let open = open_as(store, w.epoch, 2, b"gone-c", None, None, false, Some(spec));
+    let guard = opened(open, w.epoch, 2);
+    let end = Recipe::SessionLifecycle(SessionLifecycle {
+        operation: operation_id(w.epoch, 3),
+        action: SessionAction::EndWill {
+            guard,
+            expiry: SessionExpiry::OnDisconnect,
+            observed_at: 0,
+            publish: true,
+        },
+    });
+    commit(&mut w.store, &frozen(end, None));
+    (w, guard.opened_by.unwrap())
+}
+
+/// The publication of `will`, one of `will_due`, to three readers. The first and
+/// the last have it under the packet identifiers of `claims`, if there are any.
+pub fn will_to_three<S: DurableStore>(
+    w: &World<S>,
+    seq: u64,
+    will: OperationId,
+    kind: (Qos, bool),
+    claims: Option<(u16, u16)>,
+) -> Command {
+    let command = will_publication(w, seq, will, kind, &[w.producer, w.b, w.c]);
+    match claims {
+        Some((first, last)) => expiry::claiming(command, &[(0, first), (2, last)]),
+        None => command,
+    }
+}
+
+/// The commit of a Will claims its copies, as the commands after it would: the
+/// same rows and the same sums. If it cannot claim them all, it does nothing, and
+/// the Will is still there.
+pub fn a_will_comes_with_its_claims<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
+    for kind in [
+        (Qos::AtLeastOnce, false),
+        (Qos::AtLeastOnce, true),
+        (Qos::ExactlyOnce, false),
+        (Qos::ExactlyOnce, true),
+    ] {
+        let (mut w, will) = will_due(make, limits(), kind);
+        let command = will_to_three(&w, 4, will, kind, Some((5, 5)));
+        let facts = commit(&mut w.store, &command);
+        let at_once = w.store.snapshot().unwrap();
+        assert!(at_once.wills.is_empty());
+        assert_eq!(accounts_match_what_is_held(&at_once), Ok(()));
+        let again = w.store.apply(&command).reply();
+        assert_eq!(again, StoreReply::Outcome(StoreOutcome::Committed(facts)));
+        assert_eq!(
+            w.store.snapshot().unwrap(),
+            at_once,
+            "the same command twice"
+        );
+
+        let (mut w, will) = will_due(make, limits(), kind);
+        let plain = will_to_three(&w, 4, will, kind, None);
+        commit(&mut w.store, &plain);
+        let publication = publication_id(w.epoch, 4);
+        for (seq, index, target) in [(5, 0, w.producer), (6, 2, w.c)] {
+            let delivery = DeliveryId { publication, index };
+            let _ = expiry::claim(&mut w, seq, delivery, target, 5);
+        }
+        let mut after = w.store.snapshot().unwrap();
+        for (delivery, row) in &mut after.outbound {
+            if delivery.publication == publication {
+                row.claim = operation_id(w.epoch, 4);
+            }
+        }
+        after.accounts.receipt_slots = at_once.accounts.receipt_slots;
+        assert_eq!(at_once.accounts, after.accounts);
+        assert_eq!(at_once.outbound, after.outbound);
+        assert_eq!(at_once.obligations, after.obligations);
+        assert_eq!(at_once.publications, after.publications);
+        assert_eq!(at_once.retained, after.retained);
+        assert_eq!(at_once.payloads, after.payloads);
+
+        // The second claim is refused: its identifier is taken, or no place is left.
+        for (exchange_slots, last) in [(128, 4), (2, 5)] {
+            let limits = Limits {
+                exchange_slots: ExchangeSlots::new(exchange_slots),
+                ..limits()
+            };
+            let (mut w, will) = will_due(make, limits, kind);
+            let before = w.store.snapshot().unwrap();
+            let refused = will_to_three(&w, 4, will, kind, Some((5, last)));
+            let reply = w.store.apply(&refused).reply();
+            let certain = matches!(reply, StoreReply::Outcome(StoreOutcome::RejectedCertain(_)));
+            assert!(certain, "{reply:?}");
+            let state = w.store.snapshot().unwrap();
+            assert_eq!(state.wills, before.wills);
+            assert_eq!(state.outbound, before.outbound);
+            assert_eq!(state.obligations, before.obligations);
+            assert_eq!(state.publications, before.publications);
+            assert_eq!(state.retained, before.retained);
+            assert_eq!(state.payloads, before.payloads);
+            let plain = will_to_three(&w, 5, will, kind, None);
+            commit(&mut w.store, &plain);
+        }
+    }
 }
 
 // --- L17 slice B ---
@@ -1408,19 +1543,21 @@ pub mod expiry {
             interval: seconds,
         }
     }
-    /// `command`, an admission with RETAIN, that claims its first target under
-    /// `packet`.
-    pub(crate) fn claiming(command: Command, packet: u16) -> Command {
+    /// `command`, the admission of a message with RETAIN or of a Will, with
+    /// `claims`: a target, and the packet identifier it gets.
+    pub(crate) fn claiming(command: Command, claims: &[(u16, u16)]) -> Command {
         let mut canonical = Vec::new();
         let recipe = command.recipe.get();
         recipe.encode_canonical(&mut canonical).unwrap();
-        let claim = InlineClaim {
-            target_index: 0,
-            packet_id: OutboundPacketId::new(packet).unwrap(),
-        };
+        let claims: Vec<_> = (claims.iter())
+            .map(|&(target_index, packet)| InlineClaim {
+                target_index,
+                packet_id: OutboundPacketId::new(packet).unwrap(),
+            })
+            .collect();
         let recipe = Recipe::WithClaims(WithClaims {
             inner: Box::new(Recipe::decode_canonical(&canonical, 16, 65535).unwrap()),
-            claims: BoundedVec::from_slice(&[claim], 1).unwrap(),
+            claims: BoundedVec::from_slice(&claims, claims.len()).unwrap(),
         });
         Command {
             payload: command.payload,
@@ -1621,7 +1758,7 @@ pub mod expiry {
                 publication: publication_id(w.epoch, 1),
                 index: 0,
             };
-            let command = claiming(of(&w), 5);
+            let command = claiming(of(&w), &[(0, 5)]);
             commit(&mut w.store, &command);
             let state = w.store.snapshot().unwrap();
             let row = &state.outbound[&delivery];

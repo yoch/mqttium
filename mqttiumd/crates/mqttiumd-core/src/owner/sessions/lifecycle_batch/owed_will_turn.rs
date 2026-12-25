@@ -64,7 +64,7 @@ fn an_owed_will_goes_while_unrelated_opens_overlap() {
         planned
             .iter()
             .any(|(_, effect)| matches!(effect, Effect::Persist { command }
-                if matches!(command.recipe.get(), Recipe::WillPublication(_)))),
+                if matches!(command.recipe.get().inner_publication(), Recipe::WillPublication(_)))),
         "{planned:?}"
     );
 }

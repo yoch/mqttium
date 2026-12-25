@@ -97,6 +97,6 @@ fn a_will_goes_while_messages_follow_one_another() {
     };
     leaves_amid_messages(&mut owner, page, |effect| {
         matches!(effect, Effect::Persist { command }
-            if matches!(command.recipe.get(), Recipe::WillPublication(_)))
+            if matches!(command.recipe.get().inner_publication(), Recipe::WillPublication(_)))
     });
 }

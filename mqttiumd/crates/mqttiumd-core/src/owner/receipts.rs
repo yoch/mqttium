@@ -494,7 +494,7 @@ impl Owner {
     ) -> Result<(), Stop> {
         let class = ReceiptClass::of(recipe);
         // A Will is planned once it finds one, which may be the one kept.
-        if matches!(recipe, Recipe::WillPublication(_)) {
+        if matches!(recipe.inner_publication(), Recipe::WillPublication(_)) {
             debug_assert!(self.receipts.will_available());
         } else {
             self.receipts.check(class)?;

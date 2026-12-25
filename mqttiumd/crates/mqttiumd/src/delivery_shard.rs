@@ -1341,7 +1341,7 @@ impl ShardPool {
                         .get(&operation)
                         .map(|record| &record.decision),
                     Some(mqttiumd_store_api::Decision::Committed(
-                        CommitFacts::PublicationAdmitted { .. }
+                        CommitFacts::PublicationAdmitted { .. } | CommitFacts::WillPublished { .. }
                     ))
                 )
             });

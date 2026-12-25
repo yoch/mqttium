@@ -18,7 +18,7 @@
 //!   not hold the stored ones;
 //! - its session is still read for, after a CONNECT or a SUBSCRIBE;
 //! - the store or the memory is near its limit: the command makes no claim, and
-//!   the stored one is read again. So is a Will at QoS 1 or 2, at any time;
+//!   the stored one is read again;
 //! - an answer of the store is lost: the commands behind that one do not wait.
 //!
 //! What is published with RETAIN has an order for each topic as well, whoever

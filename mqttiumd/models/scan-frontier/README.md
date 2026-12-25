@@ -84,7 +84,7 @@ python ../tools/formal/run_tlc.py --models-dir models/scan-frontier
 | `Disconnect` | `Owner::apply_draft` (`draft.closed`), `Owner::set_session_connection`, `Owner::keep_discovery_of`, `Connections::discovery_unfinished` | `the_discovery_owed_to_a_connected_session_survives_its_disconnection` |
 | `Rebind` | `Owner::hand_discovery_owed`, `Connections::mark_dirty` | `the_discovery_owed_to_a_session_survives_a_second_resume` |
 | `Done` | quiescent state (no pending work) | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
-| `AdmitWill` | A Will, counted with the publications stored for the session (`pending_non_inline_pubs`) (`MWorkCursorFrontier`). | `a_pending_will_refuses_claims_of_its_receivers_only` |
+| `AdmitWill` | A Will without a claim for the session, counted with the publications stored for it (`pending_non_inline_pubs`) (`MWorkCursorFrontier`). With one it is `AdmitInline`. | `a_pending_will_refuses_claims_of_its_receivers_only` |
 | `AdmitLive` | Ordinary-lane non-inline live admission recorded in pending publications (`MWorkCursorFrontier`). | `higher_publication_commit_during_load_preserves_page_cursor_and_known_through` |
 | `AdmitInline` | A caught-up session claims a publication inline (`Owner::plan_inline_claim_target`, `Owner::apply_inline_claim_insert`): its row is in memory before its commit, at the greatest `order_rev` held or read (`MWorkCursorFrontier`). | `a_claim_goes_after_every_row_held` |
 | `AnswerClaim` | The commit of an inline claim is known and nothing is owed; its finish then invalidates an in-flight read unless its key and its identity both put it before the cursor (`MWorkCursorFrontier`). | `a_finish_spares_a_read_only_when_key_and_id_are_before_it` |

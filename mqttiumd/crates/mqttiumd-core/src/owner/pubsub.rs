@@ -5671,12 +5671,7 @@ impl Owner {
                 for idx in &sd.inline_pending {
                     let d = self.pubsub.deliveries.row(idx);
                     if let Phase::InlineClaimPending(op) = &d.phase {
-                        if !self.slot_by_op.get(op).is_some_and(|&slot_idx| {
-                            matches!(
-                                &self.slots[slot_idx].state,
-                                SlotState::AdmissionPending(f, _) if f.phase == CommandPhase::Submitted
-                            )
-                        }) {
+                        if !self.awaits_first_answer(*op) {
                             return None;
                         }
                     } else {
@@ -5692,13 +5687,7 @@ impl Owner {
                     match &d.phase {
                         Phase::AwaitPuback => {}
                         Phase::ClaimPending(f) if f.phase == CommandPhase::Submitted => {}
-                        Phase::InlineClaimPending(op)
-                            if self.slot_by_op.get(op).is_some_and(|&slot_idx| {
-                                matches!(
-                                    &self.slots[slot_idx].state,
-                                    SlotState::AdmissionPending(f, _) if f.phase == CommandPhase::Submitted
-                                )
-                            }) => {}
+                        Phase::InlineClaimPending(op) if self.awaits_first_answer(*op) => {}
                         _ => return None,
                     }
                 }

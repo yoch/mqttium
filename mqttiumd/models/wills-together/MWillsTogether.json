@@ -3,7 +3,7 @@
   "module": "MWillsTogether.tla",
   "status": "specification",
   "applies_to": "head",
-  "summary": "The order in which receivers and the store see several Wills that are with the store at once, and the retained QoS 0 messages that share their commits: each Will is a command of its own, given once its commit is known, and what is retained on a topic reaches them in the order of the commands: behind a Will without a last answer it waits in memory, and nothing waits before its command. With commits that fail or whose answers are lost, Wills refused alone, one whose outcome is never known, pages cut in two, a client that comes back while its Will is due, and one whose user loses its access meanwhile.",
+  "summary": "The order in which receivers and the store see several Wills that are with the store at once, and the retained QoS 0 messages that share their commits: each Will is a command of its own, given once its commit is known, and what is retained on a topic reaches them in the order of the commands: behind a Will without a last answer it waits in memory, and nothing waits before its command. With commits that fail or whose answers are lost, Wills refused alone, one whose outcome is never known, pages cut in two, a client that comes back while its Will is due, and one whose user loses its access meanwhile. A reader at QoS 1 has its copy with the commit that stores the Will, or reads it after when its window is full or the outcome of an earlier claim is unknown.",
   "issues": [
     648
   ],
@@ -14,7 +14,9 @@
     "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/will_unknown_outcome.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests/qos0_order.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/wills_of_one_topic.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/wills_of_one_topic.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/will_claims.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_claims.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -39,7 +41,9 @@
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
-        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "ReadsLate": "no reader at QoS 1; tested in repaired-a-window-of-one",
+        "Acknowledged": "no reader at QoS 1; tested in repaired-a-window-of-one"
       }
     },
     {
@@ -62,7 +66,9 @@
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
-        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "ReadsLate": "no reader at QoS 1; tested in repaired-a-window-of-one",
+        "Acknowledged": "no reader at QoS 1; tested in repaired-a-window-of-one"
       }
     },
     {
@@ -85,7 +91,9 @@
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
-        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "ReadsLate": "no reader at QoS 1; tested in repaired-a-window-of-one",
+        "Acknowledged": "no reader at QoS 1; tested in repaired-a-window-of-one"
       }
     },
     {
@@ -107,7 +115,9 @@
       "disabled_actions": {
         "Again": "no message; tested in repaired-messages",
         "MessageComes": "no message; tested in repaired-messages",
-        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "ReadsLate": "no reader at QoS 1; tested in repaired-a-window-of-one",
+        "Acknowledged": "no reader at QoS 1; tested in repaired-a-window-of-one"
       }
     },
     {
@@ -129,7 +139,9 @@
       "disabled_actions": {
         "Again": "no message; tested in repaired-messages",
         "MessageComes": "no message; tested in repaired-messages",
-        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "ReadsLate": "no reader at QoS 1; tested in repaired-a-window-of-one",
+        "Acknowledged": "no reader at QoS 1; tested in repaired-a-window-of-one"
       }
     },
     {
@@ -150,7 +162,9 @@
       "property": "TheClientGetsIn",
       "disabled_actions": {
         "Again": "no message; tested in repaired-messages",
-        "MessageComes": "no message; tested in repaired-messages"
+        "MessageComes": "no message; tested in repaired-messages",
+        "ReadsLate": "no reader at QoS 1; tested in repaired-a-window-of-one",
+        "Acknowledged": "no reader at QoS 1; tested in repaired-a-window-of-one"
       }
     },
     {
@@ -173,7 +187,9 @@
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
-        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "ReadsLate": "no reader at QoS 1; tested in repaired-a-window-of-one",
+        "Acknowledged": "no reader at QoS 1; tested in repaired-a-window-of-one"
       }
     },
     {
@@ -198,7 +214,88 @@
         "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
         "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
-        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access"
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "ReadsLate": "no reader at QoS 1; tested in repaired-a-window-of-one",
+        "Acknowledged": "no reader at QoS 1; tested in repaired-a-window-of-one"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-claimed-with-its-commit.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy",
+        "AClaimHasItsCommand",
+        "NoCopyComesTwice",
+        "OwnWillFirstAtQos1",
+        "TheOtherEndsOnTheValue"
+      ],
+      "property": "EveryCopyComes",
+      "disabled_actions": {
+        "Receipts": "no answer is lost; tested in repaired-two-failures",
+        "ServeReceipt": "no answer is lost; tested in repaired-two-failures",
+        "Again": "no answer is lost; tested in repaired-two-failures",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "ReadsLate": "every Will finds room in the window; tested in repaired-a-window-of-one"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-a-window-of-one.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy",
+        "AClaimHasItsCommand",
+        "NoCopyComesTwice"
+      ],
+      "property": "EveryCopyComes",
+      "disabled_actions": {
+        "Again": "no message; tested in repaired-messages",
+        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back",
+        "WillIsRemoved": "nobody loses its access; tested in repaired-its-user-loses-its-access",
+        "MessageComes": "no message; tested in repaired-messages"
+      }
+    },
+    {
+      "config": "MWillsTogether-repaired-a-claim-of-unknown-outcome.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCommandEach",
+        "WithinTheTable",
+        "NoWillIsLost",
+        "NoWillComesTwice",
+        "ReaderEndsOnTheValue",
+        "OwnWillFirst",
+        "NobodyWaitsForNothing",
+        "OnlyAWillHoldsACopy",
+        "AClaimHasItsCommand",
+        "NoCopyComesTwice"
+      ],
+      "property": "EveryCopyComes",
+      "disabled_actions": {
+        "ClientAsks": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientIsRefused": "no client comes back; tested in repaired-the-client-comes-back",
+        "ClientPublishes": "no client comes back; tested in repaired-the-client-comes-back"
       }
     },
     {
@@ -310,6 +407,42 @@
       ]
     },
     {
+      "config": "MWillsTogether-mut-reads-them-all.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OwnWillFirstAtQos1",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_claims.rs",
+          "test": "a_client_that_comes_back_speaks_behind_its_will_at_qos1"
+        }
+      ]
+    },
+    {
+      "config": "MWillsTogether-mut-refused-keeps-its-claim.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AClaimHasItsCommand",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/will_claims.rs",
+          "test": "a_will_that_is_not_stored_gives_its_identifiers_back"
+        }
+      ]
+    },
+    {
+      "config": "MWillsTogether-mut-reads-beside-an-unknown.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NoCopyComesTwice",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/will_claims.rs",
+          "test": "a_reader_waits_for_the_outcome_of_the_will_that_it_was_claimed_for"
+        }
+      ]
+    },
+    {
       "config": "MWillsTogether-mut-forgets-the-refused.cfg",
       "kind": "guard",
       "expect": "liveness",
@@ -388,6 +521,18 @@
       "kind": "reach",
       "expect": "violation",
       "invariant": "NoOlderValueWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-copy-behind-an-unknown.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyBehindAnUnknownWitness"
+    },
+    {
+      "config": "MWillsTogether-reach-full-window.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullWindowWitness"
     }
   ]
 }

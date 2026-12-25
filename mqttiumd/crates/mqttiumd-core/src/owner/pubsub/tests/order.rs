@@ -117,7 +117,7 @@ pub(super) fn is_claimed(command: &Command) -> bool {
 }
 
 /// The delivery to the target of the publication `command` admits.
-fn delivery_of(command: &Command) -> DeliveryId {
+pub(super) fn delivery_of(command: &Command) -> DeliveryId {
     let publication = match command.recipe.get() {
         Recipe::AdmitPublication(admission) => admission.publication,
         Recipe::ClaimedPublication(claimed) => claimed.admission.publication,
@@ -130,7 +130,11 @@ fn delivery_of(command: &Command) -> DeliveryId {
 }
 
 /// The store committed the publication `command` admits.
-fn admitted(owner: &mut Owner, effect: EffectId, command: &Command) -> Vec<(EffectId, Effect)> {
+pub(super) fn admitted(
+    owner: &mut Owner,
+    effect: EffectId,
+    command: &Command,
+) -> Vec<(EffectId, Effect)> {
     let exchange = match command.recipe.get() {
         Recipe::AdmitPublication(admission) => admission.source.exchange,
         Recipe::ClaimedPublication(claimed) => claimed.admission.source.exchange,
@@ -160,7 +164,7 @@ pub(super) fn scan(owner: &mut Owner) -> (EffectId, Option<WorkCursor>) {
         .expect("a read of the stored work")
 }
 
-fn page(
+pub(super) fn page(
     owner: &mut Owner,
     effect: EffectId,
     items: &[WorkItem],
@@ -220,7 +224,7 @@ pub(super) fn item(place: WorkCursor) -> WorkItem {
 }
 
 /// The answer to `read`: one pending Will, to `topic`.
-fn will_page(read: EffectId, topic: &[u8]) -> Input {
+pub(super) fn will_page(read: EffectId, topic: &[u8]) -> Input {
     let will = WillIntent {
         id: OperationId::new(
             StoreIncarnation::new(1),
@@ -248,7 +252,7 @@ fn will_page(read: EffectId, topic: &[u8]) -> Input {
 
 fn is_will(effect: &Effect) -> bool {
     matches!(effect, Effect::Persist { command }
-        if matches!(command.recipe.get(), Recipe::WillPublication(_)))
+        if matches!(command.recipe.get().inner_publication(), Recipe::WillPublication(_)))
 }
 
 /// For each command to the store of `effects`, whether it is a Will's.
@@ -368,7 +372,7 @@ fn a_page_that_brings_bytes_back_keeps_the_key() {
 }
 
 /// The deliveries sent among `effects`, in order.
-fn sent(effects: &[(EffectId, Effect)]) -> Vec<DeliveryId> {
+pub(super) fn sent(effects: &[(EffectId, Effect)]) -> Vec<DeliveryId> {
     effects
         .iter()
         .filter_map(|(_, effect)| match effect {
@@ -381,7 +385,7 @@ fn sent(effects: &[(EffectId, Effect)]) -> Vec<DeliveryId> {
 /// Offers the target its work until it has none, each command of it
 /// committed at once and each read finding nothing: the deliveries sent, in
 /// order.
-fn sent_of_all_work(owner: &mut Owner) -> Vec<DeliveryId> {
+pub(super) fn sent_of_all_work(owner: &mut Owner) -> Vec<DeliveryId> {
     let mut all = Vec::new();
     for _ in 0..8 {
         let effects = apply(owner, Input::WorkAvailable { session: TARGET });
@@ -592,9 +596,9 @@ fn a_finish_spares_a_read_only_when_key_and_id_are_before_it() {
     assert!(!spared(at(6, stored(4)), None), "a read from the start");
 }
 
-/// A Will in flight forbids the claims of the sessions it is stored for,
-/// from its submission until the read that follows its commit, and those of
-/// no other session.
+/// A Will in flight without a claim forbids those of the sessions it is stored
+/// for, from its submission until the read that follows its commit, and those
+/// of no other session.
 #[test]
 fn a_pending_will_refuses_claims_of_its_receivers_only() {
     for (topic, receiver) in [(b"t/order", true), (b"t/other", false)] {
@@ -619,7 +623,9 @@ fn a_pending_will_refuses_claims_of_its_receivers_only() {
             let [(read, Effect::LoadWills { .. })] = read.as_slice() else {
                 panic!("the pending Wills are read: {read:?}");
             };
+            owner.inline_claim_enabled = false;
             let (effect, will) = persisted(apply(&mut owner, will_page(*read, topic)));
+            owner.inline_claim_enabled = true;
             let Recipe::WillPublication(planned) = will.recipe.get() else {
                 panic!("a Will: {will:?}");
             };

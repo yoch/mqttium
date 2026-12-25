@@ -366,6 +366,35 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Will and its claims, one command, come back from the log after a crash, and
+/// from the image after a checkpoint. The same command is then answered as before.
+#[test]
+fn a_will_and_its_claims_survive_a_restart() {
+    for kind in [(Qos::AtLeastOnce, false), (Qos::ExactlyOnce, true)] {
+        let dir = temp_dir("will-claims");
+        let path = dir.join("log.sqlite");
+        let limits = retained_conformance::limits();
+        let make = |incarnation, limits: Limits| {
+            open_log(&path, incarnation, limits, None, false).expect("log")
+        };
+        let (mut w, will) = retained_conformance::will_due(&make, limits, kind);
+        let command = retained_conformance::will_to_three(&w, 4, will, kind, Some((5, 5)));
+        let answer = w.store.apply(&command).reply();
+        let expected = w.store.snapshot().unwrap();
+        assert_eq!(expected.outbound.len(), 3, "the older one, and two claims");
+        drop(w);
+        for _ in 0..2 {
+            let mut log = open_log(&path, StoreIncarnation::new(9), limits, None, true)
+                .expect("the log opens again");
+            assert_eq!(log.snapshot().unwrap(), expected);
+            assert_eq!(log.apply(&command).reply(), answer);
+            assert_eq!(log.snapshot().unwrap(), expected);
+            log.compact().expect("a checkpoint");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A group the writer may legitimately form must survive a restart whatever
 /// its size on disk. Seventy admissions of one mebibyte each are one group
 /// of the writer (at most `LOG_MAX_GROUP` commands, each within the payload
