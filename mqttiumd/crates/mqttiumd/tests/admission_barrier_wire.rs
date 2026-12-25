@@ -768,7 +768,7 @@ fn a_message_under_the_identifier_of_one_being_stored_is_stored_too() {
             }
             comes.back.send(&next);
             assert_eq!(comes.back.until_pong(), [], "{case}: nothing is stored yet");
-            comes.stored();
+            comes.admits();
             assert!(
                 comes.broker.held(PREPARED, comes.admitted + 1).is_some(),
                 "{case}: the second message goes to the store"
@@ -782,7 +782,14 @@ fn a_message_under_the_identifier_of_one_being_stored_is_stored_too() {
             let answer = comes.back.read(Duration::from_secs(5));
             let wanted = if second == 1 { 0x40 } else { 0x50 };
             assert!(accepting(&answer, wanted), "{case}: {answer:02x?}");
-            assert_eq!(comes.rest(), [b"second".to_vec()], "{case}: once each");
+            // The reader has the first one now only: the store, which its
+            // delivery needs too, was held at the second.
+            assert_eq!(
+                comes.read(2),
+                [b"first".to_vec(), b"second".to_vec()],
+                "{case}: both, in their order"
+            );
+            assert_eq!(comes.rest(), Vec::<Vec<u8>>::new(), "{case}: once each");
         }
     }
 }
