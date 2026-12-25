@@ -332,7 +332,8 @@ pub(super) struct Qos0Hold {
     /// The reads of this connection have passed the bound.
     passed: bool,
     /// A command submitted before the session came back, or a retained replay
-    /// under way, may still store one for it (`Owner::stored_qos0_open`).
+    /// under way, may still store one for it, or it is owed a SUBACK
+    /// (`Owner::stored_qos0_open`).
     awaits: bool,
 }
 
@@ -1379,13 +1380,21 @@ impl State {
         self.deliveries.active(generation)
     }
 
+    /// Whether one more message at QoS 1 or 2 may be sent to `connection`: its
+    /// Receive Maximum is not reached, and no SUBACK goes before it.
+    fn takes_message(&self, connection: &Connection) -> bool {
+        !connection.suback_owed
+            && self.active(connection.generation) < usize::from(connection.receive_maximum)
+    }
+
     /// Whether one more QoS 0 delivery of `session` may be consumed for
     /// `generation` (record 0063). None once its client no longer reads: the
-    /// next connection gets them.
+    /// next connection gets them. None before a SUBACK that it is owed.
     fn qos0_consume_room(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         self.deliveries
             .qos0_consumed_below(session, generation, QOS0_CONSUMED_WINDOW)
             && !self.connections.leaves(generation)
+            && !self.connections.suback_owed(generation)
     }
 
     fn next_send(
@@ -1649,7 +1658,7 @@ impl Owner {
             return None;
         }
         let settings = self.pubsub.connections.as_slice()[index];
-        let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
+        let room = self.pubsub.takes_message(&settings);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
         if let Some(sd) = sd
             && !sd.all.is_empty()
@@ -1797,14 +1806,44 @@ impl Owner {
         self.pubsub.volatile.hold(generation);
     }
 
+    /// A SUBSCRIBE of `session` is served as several requests, and its SUBACK
+    /// is sent after the last of them (`suback_sent`). Until then its connection
+    /// is sent no message, stored or not: with one request a client reads the
+    /// SUBACK before the messages of its filters, and it does with several. With
+    /// delivery shards the connection itself holds the messages.
+    pub fn owe_suback(&mut self, session: SessionId) {
+        if self.delegated_deliveries {
+            return;
+        }
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.set_suback_owed(generation, true);
+            self.pubsub.qos0_holds.entry(session).or_default().awaits = true;
+            self.pubsub.volatile.hold(generation);
+        }
+    }
+
+    /// The SUBACK that `session` was owed is sent: what it held is work again.
+    pub fn suback_sent(&mut self, session: SessionId) {
+        if self.delegated_deliveries {
+            return;
+        }
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.set_suback_owed(generation, false);
+            self.hold_qos0(session, false);
+        }
+    }
+
     /// Whether a command without its last answer, fenced or not, or a retained
-    /// replay under way, may store a message to be sent at QoS 0 for `session`.
+    /// replay under way, may store a message to be sent at QoS 0 for `session`, or
+    /// a SUBACK goes before it.
     #[must_use]
     pub fn stored_qos0_open(&self, session: SessionId) -> bool {
         self.pubsub.stored_qos0.contains_key(&session)
             || self.pubsub.retained.owes(session)
             || self.will_qos0_open(session)
             || self.replaying(session)
+            || (self.connection_of(session))
+                .is_some_and(|generation| self.pubsub.connections.suback_owed(generation))
     }
 
     /// Whether nothing keeps the lane of `session` closed any more. That of a
@@ -2724,7 +2763,7 @@ impl Owner {
         }
         let generation = self.connection_of(connection.session)?;
         let settings = self.pubsub.connections.as_slice()[self.pubsub.connection(generation)?];
-        let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
+        let room = self.pubsub.takes_message(&settings);
         self.pubsub
             .next_send(connection.session, generation, self.message_now, room)
             .filter(|(_, d)| {
@@ -3011,6 +3050,7 @@ impl Owner {
             leased: false,
             attached: !self.delegated_deliveries,
             leaves: false,
+            suback_owed: false,
         };
         if let Some(index) = index {
             let current = self.pubsub.connections.as_slice()[index];
@@ -3710,7 +3750,7 @@ impl Owner {
             return Ok(super::Change::Nothing);
         }
         let settings = self.pubsub.connections.as_slice()[connection];
-        let room = self.pubsub.active(generation) < usize::from(settings.receive_maximum);
+        let room = self.pubsub.takes_message(&settings);
         let loading = self.read_held(session, generation);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
         if let Some(sd) = self.pubsub.deliveries.session(session)
@@ -4190,9 +4230,7 @@ impl Owner {
                 report: false,
             }));
         }
-        if delivery.window != Some(generation)
-            && self.pubsub.active(generation) >= usize::from(settings.receive_maximum)
-        {
+        if delivery.window != Some(generation) && !self.pubsub.takes_message(&settings) {
             return Ok(Emission::Held);
         }
         let held = self.pubsub.deliveries.session(delivery.target);
@@ -5725,8 +5763,7 @@ impl Owner {
     /// `generation` at once: there is one, and no earlier message waits for it.
     fn takes_window(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         let room = self.pubsub.connection(generation).is_some_and(|i| {
-            let settings = self.pubsub.connections.as_slice()[i];
-            self.pubsub.active(generation) < usize::from(settings.receive_maximum)
+            (self.pubsub).takes_message(&self.pubsub.connections.as_slice()[i])
         });
         let waits = |sd: &deliveries::SessionDeliveries| {
             sd.waiting_candidates(generation).iter().any(|index| {

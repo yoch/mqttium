@@ -6243,9 +6243,6 @@ impl Runtime<'_> {
         ) else {
             return self.close(generation, "failure_without_wire_ack");
         };
-        if bytes.len() > p.max_packet as usize {
-            return self.close(generation, "outgoing_packet_limit");
-        }
         #[cfg(feature = "mutants")]
         let bytes = crate::mutant::assembled_suback(version, unsubscribe, bytes);
         let write = net::Write {
@@ -6266,11 +6263,13 @@ impl Runtime<'_> {
             cold.requests = None;
             p.gc_cold();
             self.progress = self.progress.wrapping_add(1);
-            if let Some(session) = notify_session
-                && self.shards.is_some()
-                && self.pending_suback_notify.remove(&session)
-            {
-                self.notify_work(session)?;
+            if let Some(session) = notify_session {
+                if !shards_active {
+                    self.owner.suback_sent(session);
+                    self.notify_work(session)?;
+                } else if self.pending_suback_notify.remove(&session) {
+                    self.notify_work(session)?;
+                }
             }
         }
         Ok(())
@@ -13993,13 +13992,21 @@ impl Runtime<'_> {
                 if !p.connected {
                     return self.close(generation, "packet_before_connack");
                 }
-                if shards_active && !requests.unsubscribe {
-                    p.io.owe_suback();
+                // Known before the first of its requests, which the store keeps.
+                if requests.answer_len() > p.max_packet as usize {
+                    return self.close(generation, "outgoing_packet_limit");
                 }
-                let cold = p.cold_mut();
-                if cold.requests.is_some() {
+                if p.cold.as_deref().is_some_and(|cold| cold.requests.is_some()) {
                     return Err(Failure::plain("requests_overlap"));
                 }
+                if !requests.unsubscribe {
+                    if shards_active {
+                        p.io.owe_suback();
+                    } else if let Some(session) = p.session {
+                        self.owner.owe_suback(session);
+                    }
+                }
+                let cold = p.cold_mut();
                 cold.requests = Some(Requests {
                     left: requests,
                     body,
