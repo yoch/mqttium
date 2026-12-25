@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::codec::ANNOUNCED_PACKET_BYTES;
+use crate::codec::{ANNOUNCED_PACKET_BYTES, Versions};
 
 /// The largest payload this version carries (a fixed limit).
 const MAX_PAYLOAD_BYTES: u32 = crate::writer::MAX_PAYLOAD as u32;
@@ -165,6 +165,8 @@ pub struct ParsedListener {
     /// `per_listener_settings true`, the broker's otherwise, defaults
     /// applied (every field is `Some`).
     pub security: SecurityScope,
+    /// `accept_protocol_versions` of this listener.
+    pub versions: Versions,
     /// `max_connections` of this listener; `None`: the broker's bound only.
     pub max_connections: Option<usize>,
 }
@@ -352,6 +354,8 @@ struct ListenerAcc {
     /// This listener's security settings, in force with
     /// `per_listener_settings true`.
     security: SecurityScope,
+    /// `accept_protocol_versions` of this listener.
+    versions: Versions,
     /// `max_connections` of this listener (a listener setting in
     /// Mosquitto, whatever `per_listener_settings` says).
     max_connections: Option<usize>,
@@ -1099,6 +1103,45 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     directive,
                     DirectiveStatus::Blocking,
                     format!("protocol `{rest}` is unsupported (only `mqtt` is supported)"),
+                );
+            }
+        }
+        "accept_protocol_versions" => {
+            let levels: Vec<&str> = rest
+                .split([',', ' ', '\t'])
+                .filter(|level| !level.is_empty())
+                .collect();
+            let versions = Versions {
+                v311: levels.contains(&"4"),
+                v5: levels.contains(&"5"),
+            };
+            let refusal = if acc.current.is_none() {
+                Some("accept_protocol_versions follows the `listener` line that it belongs to")
+            } else if levels.is_empty() || levels.iter().any(|v| !["3", "4", "5"].contains(v)) {
+                Some(
+                    "accept_protocol_versions expects a list of 3 (MQTT 3.1), 4 (MQTT 3.1.1) and 5",
+                )
+            } else if !versions.v311 && !versions.v5 {
+                Some(
+                    "accept_protocol_versions 3: this version does not serve MQTT 3.1, and nobody could connect to the listener; add 4 (MQTT 3.1.1) or 5",
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                acc.record(path, line_no, directive, DirectiveStatus::Blocking, reason);
+                return true;
+            }
+            acc.listener().versions = versions;
+            if levels.contains(&"3") {
+                acc.without_effect(line, "MQTT 3.1 (3) is not served in this version");
+            } else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    "a CONNECT of another version is refused (return code 1, or 0x84 in MQTT 5)",
                 );
             }
         }
@@ -2467,6 +2510,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             bind,
             transport,
             security,
+            versions: acc.listeners[index].versions,
             max_connections: acc.listeners[index].max_connections,
         });
     }
@@ -4692,6 +4736,67 @@ log_dest file ./events.jsonl
         assert!(late.reports.iter().any(
             |r| r.directive == "per_listener_settings" && r.status == DirectiveStatus::Blocking
         ));
+    }
+
+    /// `accept_protocol_versions`: each list of Mosquitto's own test that
+    /// leaves a version this broker serves starts it, whatever the order and
+    /// the blanks, and says that MQTT 3.1 is not served when it is asked for.
+    #[test]
+    fn the_versions_that_a_listener_accepts() {
+        for (list, v311, v5) in [
+            ("3,4,5", true, true),
+            ("5,4,3", true, true),
+            ("3 ,4, 5", true, true),
+            (",   3   ,    4  ,   5    ", true, true),
+            ("4", true, false),
+            ("5", false, true),
+            ("3,4", true, false),
+            ("3,5", false, true),
+            ("4\t5", true, true),
+        ] {
+            let (report, parsed) = parse(
+                "versions",
+                &format!(
+                    "listener 1883\nallow_anonymous true\naccept_protocol_versions {list}\nlistener 1884\n"
+                ),
+            );
+            let parsed = parsed.unwrap_or_else(|| panic!("{list}: {:?}", report.reports));
+            assert_eq!(
+                parsed
+                    .listeners
+                    .iter()
+                    .map(|l| l.versions)
+                    .collect::<Vec<_>>(),
+                [Versions { v311, v5 }, Versions::default()],
+                "{list}"
+            );
+            assert_eq!(
+                report.warnings.iter().any(|w| w.contains("MQTT 3.1 (3)")),
+                list.contains('3'),
+                "{list}: {:?}",
+                report.warnings
+            );
+        }
+        for (body, reason) in [
+            ("listener 1883\naccept_protocol_versions 3\n", "nobody"),
+            ("listener 1883\naccept_protocol_versions ,\n", "a list of"),
+            ("listener 1883\naccept_protocol_versions 4,6\n", "a list of"),
+            ("listener 1883\naccept_protocol_versions 45\n", "a list of"),
+            (
+                "accept_protocol_versions 4\nlistener 1883\n",
+                "follows the `listener`",
+            ),
+        ] {
+            let report = refused("versions-refused", body);
+            assert!(
+                report
+                    .reports
+                    .iter()
+                    .any(|r| r.status == DirectiveStatus::Blocking && r.reason.contains(reason)),
+                "{body}: {:?}",
+                report.reports
+            );
+        }
     }
 
     /// TLS: the floor values, the pinned-certificate listener alone, TLS

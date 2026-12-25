@@ -444,6 +444,7 @@ fn prepare_listeners(
                 tls,
                 min_tls_version,
                 scope: listener.security.clone(),
+                versions: listener.versions,
                 max_connections: listener.max_connections,
                 // As many as the settings say once the run has them.
                 open: 0,

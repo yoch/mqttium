@@ -41,6 +41,27 @@ pub fn connect_response_version(body: &[u8]) -> Option<Version> {
     })
 }
 
+/// The protocol versions that a listener serves
+/// (`accept_protocol_versions`), both unless it says otherwise.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Versions {
+    pub v311: bool,
+    pub v5: bool,
+}
+
+impl Versions {
+    pub const BOTH: Self = Self {
+        v311: true,
+        v5: true,
+    };
+}
+
+impl Default for Versions {
+    fn default() -> Self {
+        Self::BOTH
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
     pub max_packet: usize,
@@ -112,6 +133,10 @@ thread_local! {
     /// (`offer_credentials`): the decoder runs on the coordinator, which
     /// sets it before each CONNECT. False by default: today's profile.
     static CREDENTIALS_OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The protocol versions that this listener serves (`serve_versions`),
+    /// set with it. Both by default.
+    static VERSIONS_SERVED: std::cell::Cell<Versions> =
+        const { std::cell::Cell::new(Versions::BOTH) };
 }
 
 /// Sets whether the next CONNECT decoded on this thread comes through a
@@ -121,6 +146,13 @@ thread_local! {
 /// the profile: MQTT 5 0x83, MQTT 3.1.1 return code 4.
 pub fn offer_credentials(offered: bool) {
     CREDENTIALS_OFFERED.with(|cell| cell.set(offered));
+}
+
+/// Sets the protocol versions that the listener of the next CONNECT decoded
+/// on this thread serves. A CONNECT of another one is refused as one of an
+/// unknown protocol level is, before the rest of it is read.
+pub fn serve_versions(served: Versions) {
+    VERSIONS_SERVED.with(|cell| cell.set(served));
 }
 
 /// The CONNECT flags the profile checks: the credential flags count only
@@ -866,9 +898,10 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             return Err(malformed("InvalidProtocolName"));
         }
     }
+    let served = VERSIONS_SERVED.with(std::cell::Cell::get);
     let version = match input.byte()? {
-        4 => Version::V311,
-        5 => Version::V5,
+        4 if served.v311 => Version::V311,
+        5 if served.v5 => Version::V5,
         _ => {
             return Err(Error {
                 reason: 0x84,

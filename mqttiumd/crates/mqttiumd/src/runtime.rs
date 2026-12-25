@@ -12314,6 +12314,15 @@ impl Runtime<'_> {
         }
     }
 
+    /// The protocol versions that the listener of `generation` serves.
+    fn versions(&self, generation: ConnectionGeneration) -> codec::Versions {
+        self.peers
+            .get(&generation)
+            .and_then(|peer| self.listeners.get(peer.listener.index()))
+            .map(|listener| listener.versions)
+            .unwrap_or_default()
+    }
+
     /// Whether the listener of `generation` offers credentials
     /// (`ListenerAuth::offered`).
     fn credentials_offered(&self, generation: ConnectionGeneration) -> bool {
@@ -13987,9 +13996,11 @@ impl Runtime<'_> {
         }
         // A CONNECT's credentials are read only on a listener that offers
         // them; elsewhere the decoder refuses them as outside the profile.
-        // Only the decoding of a CONNECT reads the flag.
+        // A listener serves the protocol versions of its settings. Only the
+        // decoding of a CONNECT reads the two.
         if first >> 4 == 1 {
             codec::offer_credentials(self.credentials_offered(generation));
+            codec::serve_versions(self.versions(generation));
         }
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),

@@ -187,6 +187,8 @@ pub struct ListenerRuntime {
     /// The security settings in force on this listener (its own with
     /// `per_listener_settings true`, the broker's otherwise).
     pub scope: crate::config::SecurityScope,
+    /// `accept_protocol_versions` of this listener.
+    pub versions: crate::codec::Versions,
     /// `max_connections` of this listener: a connection it accepts beyond
     /// is refused at once, as Mosquitto refuses it. `None`: only the
     /// broker's bound.
@@ -218,6 +220,7 @@ impl ListenerRuntime {
                 auto_id_prefix: Some(crate::config::DEFAULT_AUTO_ID_PREFIX.to_owned()),
                 ..crate::config::SecurityScope::default()
             },
+            versions: crate::codec::Versions::default(),
             max_connections: None,
             open: 0,
             places: crate::net::Places::new(MAX_UNAUTHENTICATED),

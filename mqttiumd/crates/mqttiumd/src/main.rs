@@ -78,6 +78,7 @@ fn command_line_listeners(
                 config::ListenerTransport::Plain,
                 config::ListenerTransport::Pinned,
             ),
+            versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
         }]);
     };

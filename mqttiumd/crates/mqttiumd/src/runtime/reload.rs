@@ -1417,6 +1417,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         "mqttiumd_delivery_shards",
     );
     check(
+        any(&|a, b| a.versions != b.versions),
+        "accept_protocol_versions",
+    );
+    check(
         any(&|a, b| a.security.allow_zero_length_clientid != b.security.allow_zero_length_clientid),
         "allow_zero_length_clientid",
     );
