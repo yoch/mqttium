@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. The outputs of its connections are now modelled beside it (`owner/tests/wire.rs`); the model acts on live QoS 0 messages and on the wait for an output only, and this test has neither: what goes in and comes out passes through it as it is. The rule that an answer goes only to the connection that carried the packet does not change it either: it has one connection."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. An exchange now keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message. It does not weaken the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. The tests that this file has gained or changed beside it are not reached by it."
       },
       "reviewed": {
-        "by": "independent review, close of line B",
-        "at": "251b93721",
-        "witness": "b0c9815cb326d0a9ac3c764c1563fc121af53e656fc2108485d1c419a07fdd24",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
+        "witness": "abf2b32a64019676500a311742c47d4d9b632b40022576a04c37d4ee2692b7ff",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -578,13 +578,14 @@
       "mutant_does": "An UNSUBSCRIBE that removes a filter abandons the deliveries that its session has started: their acknowledgements are ignored",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Re-read at the stated commit: the planted defect is the one read before; the names beside two of its lines have changed. Several subscription changes can now be with the store together, and an UNSUBSCRIBE from filters that the session does not have goes to it no more. The one of the test removes a filter that its session has: it goes to the store, and its answer passes where the defect notes the deliveries that were started. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "8f887bab531b1eb5258793291b72634484e05c7d47e752f183750ce0fb9901c8",
-        "mutant": "d6fe715e60bdb541a75fe65ff4585267f43daff9cbd375a359278598f628ec29"
+        "mutant": "a5d35e0d48f17c944ead6b8de20fc9ff475c432f5462bbe0c0f62be4f1c4d41b"
       },
       "excludes": "Excludes abandoning a started QoS 2 delivery when its filter is removed: the broker must send same-ID PUBREL, replay it on resume before PUBCOMP, and retire the delivery after PUBCOMP."
     },
@@ -606,13 +607,14 @@
       "mutant_does": "An UNSUBSCRIBE that removes a filter abandons the deliveries that its session has started: their acknowledgements are ignored",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Re-read at the stated commit: the planted defect is the one read before; the names beside two of its lines have changed. Several subscription changes can now be with the store together, and an UNSUBSCRIBE from filters that the session does not have goes to it no more. The one of the test removes a filter that its session has: it goes to the store, and its answer passes where the defect notes the deliveries that were started. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "92b7250c741cab8c0db82f54e17eed6c86df6029f1ccae03355a3e24a9fa5d4b",
-        "mutant": "37bc87b07c46769bc413853d2dfe614d15377c4d218bcfa71377cf24cadc608a"
+        "mutant": "1aa7413e7d4c808c79c05148db8af1cac4cdf5284c8539ac29e2b5d34abb5b9f"
       },
       "excludes": "Excludes ignoring PUBACK after unsubscribe or discarding the delivery on disconnect without PUBACK: the acknowledged claim retires while connected, and the unacknowledged control replays with DUP and its original identifier."
     },
@@ -718,13 +720,14 @@
       "mutant_does": "An UNSUBSCRIBE that removes a filter abandons the deliveries that its session has started: their acknowledgements are ignored",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Re-read at the stated commit: the planted defect is the one read before; the names beside two of its lines have changed. Several subscription changes can now be with the store together, and an UNSUBSCRIBE from filters that the session does not have goes to it no more. The one of the test removes a filter that its session has: it goes to the store, and its answer passes where the defect notes the deliveries that were started. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "f194c0916336b9d92c5ad6b945635e2ba4ddb20302a9a1d7c660261d06a12ac5",
-        "mutant": "e6b87418fa121821b8ea32aa82c1c77ce13eec07b4b37b1552cceace9fb9b0fb"
+        "mutant": "de897380ca12344fd0dbd552b44aafd9f742cf568cb9709d21414efd0943b1bf"
       },
       "excludes": "Excludes losing the started QoS 2 exchange at unsubscribe or before PUBCOMP on disconnect: the resumed session must replay same-ID PUBREL and retire the delivery after PUBCOMP."
     },
@@ -746,13 +749,14 @@
       "mutant_does": "An UNSUBSCRIBE that removes a filter abandons the deliveries that its session has started: their acknowledgements are ignored",
       "review": {
         "verdict": "sound",
-        "source": "audit:L15-CLAIMS"
+        "source": "audit:L15-CLAIMS",
+        "note": "Re-read at the stated commit: the planted defect is the one read before; the names beside two of its lines have changed. Several subscription changes can now be with the store together, and an UNSUBSCRIBE from filters that the session does not have goes to it no more. The one of the test removes a filter that its session has: it goes to the store, and its answer passes where the defect notes the deliveries that were started. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "fd89cb159f8f559906b9692c18d05984861108e3600d589b1228b5ec12045493",
-        "mutant": "b48467b3e8ed7b96578bf70550692dc080fff567d7c7f91db49d5904609d74d0"
+        "mutant": "ffe6033ad560d9d1084eca33c9dc12f89771120f7095e88650cfd007a26e8276"
       },
       "excludes": "Excludes leaving the acknowledged delivery outstanding until disconnect or losing the unacknowledged delivery that must replay with DUP and its original identifier."
     },
@@ -1475,13 +1479,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the planted defect takes the interval where the topic is taken, and the rest is as before: PUBCOMP is left out only once the interval of that exchange has passed, and the unexpired one still gets its own. The test is unchanged."
+        "note": "Re-read at the stated commit: an exchange has two fields more, the digest of its message and whether another message took its identifier, and the planted defect adds its own beside them. The rest is as before: PUBCOMP is left out only once the interval of that exchange has passed, and the unexpired one still gets its own. The publisher of the test keeps its connection, so nothing takes its identifiers. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, line A",
-        "at": "22afdac16",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "6e1f78a729bb0759b1c46f33c1b970b4bf52ceb91f0d730b11c865d9392347db",
-        "mutant": "a337c3ba0e83a123cd921c686cb14ea4becf2cae2a1cec09f0d81b3431c397ac"
+        "mutant": "3fd94d67573d1e4407cf79672abfe7ea4c9552e01dea2eb6d7ae7c8839087009"
       },
       "excludes": "Excludes suppressing the successful same-identifier PUBCOMP after the message has demonstrably expired, or withholding it until the publisher sends another packet."
     },
@@ -1531,13 +1535,14 @@
       "mutant_does": "An inbound QoS 1 or QoS 2 PUBLISH is not processed while the connection's send quota is zero",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave10 (217423fa)"
+        "source": "audit:certify-wave10 (217423fa)",
+        "note": "Re-read at the stated commit: the planted defect is the one read before. The check that stood before it, on an identifier already used by a SUBSCRIBE, is gone from the code, and the defect now follows the lookup of the session. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, the count of the send window",
-        "at": "637f9a565",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "23e10bafc3744189d2158dc66fc61246a15512b424188de46513de95ab925e61",
-        "mutant": "7037a4eb32cae1f14620a1743350a800a0c0694c0cef75e281156e7dd17e3436"
+        "mutant": "7328a946c977ed31a21b00684f7b139aff7af85f04eee0122c44f59320fa5415"
       },
       "excludes": "Excludes withholding PUBACK or failing to deliver the incoming QoS 1 publication at zero send quota, and withholding PINGRESP while that quota remains zero."
     },
@@ -2490,13 +2495,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave9 (7ee6d294)",
-        "note": "Re-read at the stated commit: RETAIN of a copy claimed with its commit is decided in `InlineClaimPlan::new`; the planted defect now keeps the bit there, in the mask of the stored rows and in that of a retained message at QoS 0. The test is unchanged and reads both messages of each topic at QoS 1."
+        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, line A",
-        "at": "22afdac16",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "33cbc341cb9e7c2117575312fbda619362c4e19425dd0b173520a137ca09ef9b",
-        "mutant": "22d3ad0cd3941fb02126eafa31ce4fc6d376717c5967f674214440268021f699"
+        "mutant": "74633144642533fe5836131199b45350e8fd5e553350b3e157902812a09c07cb"
       },
       "excludes": "Excludes forwarding with RETAIN set to a RAP=0 subscription at QoS 1 for either incoming RETAIN value, with a RAP=1 subscription providing the comparison. A subscription at QoS 0 is not read here."
     },
@@ -2519,14 +2524,14 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: RETAIN of a copy claimed with its commit is decided in `InlineClaimPlan::new`; the planted defect now clears the bit there, in the mask of the stored rows and in that of a retained message at QoS 0. The test is unchanged and reads both messages of each topic at QoS 1."
+        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect clears the bit in these two places. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test is unchanged."
       },
       "excludes": "A broker that always clears or always sets RETAIN on the RAP=1 route at QoS 1 would fail the observed sequence of retained and non-retained publications. A subscription at QoS 0 is not read here.",
       "reviewed": {
-        "by": "independent review, line A",
-        "at": "22afdac16",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "5399eba4e5d4704410c7fec2a4e84123d314d100c3080c16a7a05bd3bef9574a",
-        "mutant": "3babad66bcbc3c9549335d6eb41289aa835bfd6eb4ce76a0816da6dc7d752c3c"
+        "mutant": "74bd7d5c7852a35009d44c59460b14afadd50fd5f561436ad85a15030cd0ba3b"
       }
     },
     {
@@ -5252,13 +5257,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the planted defect keeps RETAIN in the claim plan, in the mask and in the 3.1.1 writer together; without the first place the copy claimed with its commit would still have RETAIN 0. The test is unchanged."
+        "note": "Re-read at the stated commit: RETAIN of a copy is decided in `InlineClaimPlan::new` for the one claimed with its commit and in `receivers::flags` for the stored rows, which the live messages, the retained ones at QoS 0 and the Wills now share; the planted defect keeps the bit in these two places and in the 3.1.1 writer, together. It leaves the others alone: a message for many receivers, a copy at QoS 0 sent at once, and a copy that memory keeps for a client that still has stored messages to read. The test reaches none of them: its receiver is alone, at QoS 1, and has nothing in the store when the first message is published. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, line A",
-        "at": "22afdac16",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "d6f193f1e2f0685001d4d57bb0cdcc477ee1b9818c73cbc8a1efd9dadf21f892",
-        "mutant": "332672802ab76699b45139d33c4b58252c238ef6208f72e59625d00759d17d86"
+        "mutant": "103d86481aea57f543ff36e8d002c7bede5934fb05d2df2746cf4a7711ad84ab"
       },
       "excludes": "Excludes setting outgoing RETAIN on a live delivery at QoS 1 through an established subscription for either incoming RETAIN value. A subscription at QoS 0 is not read here."
     },
@@ -5896,14 +5901,15 @@
       "mutant_does": "The PUBACK of a QoS 1 PUBLISH leaves when its admission is planned, before the store owns the message",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The helpers that this test calls are unchanged. Its file has gained a helper split in two and new tests, which it does not call."
       },
       "excludes": "Excludes sending PUBACK before the held QoS 1 admission commits or failing to return an accepting PUBACK with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, close of line B",
-        "at": "251b93721",
-        "witness": "c38fe2aeed1716a1196b0c737a0e34826a9a890c9a0ec0d75afe989708d63776",
-        "mutant": "1f9f8b472503f455b5bc0fec7afc9839520a53ca70de2bc7504d49854574a3c2"
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
+        "witness": "eeb2c5038c8766b2ba040a1ec75f00d55e9cb91dfb24d935a38ec77d573b0d23",
+        "mutant": "0b0a798fd9dfaf55a9ac06b19ac6446e39be64886ae3ebb25ee9efd285692d61"
       }
     },
     {
@@ -5927,14 +5933,15 @@
       "mutant_does": "The PUBREC of a QoS 2 PUBLISH leaves when its admission is planned, before the store owns the message",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The helpers that this test calls are unchanged. Its file has gained a helper split in two and new tests, which it does not call."
       },
       "excludes": "Excludes sending PUBREC before the held QoS 2 admission commits or failing to return a successful PUBREC with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, close of line B",
-        "at": "251b93721",
-        "witness": "7cf42b4077bd6a41afa77353a4cc0e60e4757920299455d8e98b20e24e0feba7",
-        "mutant": "0817830efd90eaeec671bfc73fea088864cf22be032293dcba4a24933df28661"
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
+        "witness": "b9fd28ccc767c33ca5065d3d16bd17932b83fb0e8625d81538906f06fbe3b297",
+        "mutant": "e2b0553fea3d141f7435858606408e6488ff786be1bb4b058df251d3cbfcc722"
       }
     },
     {
@@ -6042,14 +6049,15 @@
       "mutant_does": "The PUBREC of a QoS 2 PUBLISH leaves when its admission is planned, before the store owns the message",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the planted defect is the one read before, a few lines lower: the answer is given where the admission is planned, before the choice between the forms of the command, so it leaves whatever the form. The helpers that this test calls are unchanged. Its file has gained a helper split in two and new tests, which it does not call. The PUBLISH that it sends again before its PUBREL comes on the same connection, and is still a copy there whatever its content."
       },
       "excludes": "Excludes premature PUBREC, missing same-identifier PUBREC or duplicate onward delivery on a repeated PUBLISH before PUBREL, wrong PUBCOMP, and suppressing the new payload when the completed identifier is reused.",
       "reviewed": {
-        "by": "independent review, close of line B",
-        "at": "251b93721",
-        "witness": "19e7c4c7bfbb77a5895d2a26c03f7a5371af4b49aca0933ceb5dd8e95d31583e",
-        "mutant": "ac901e9dfdebfc9792f7a86b68514bddf49f68042a955af6f87748fbbb0800fc"
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
+        "witness": "4f0f04c570565289803e06a5968d5e216da491ad98301c9c47d811525fe4607e",
+        "mutant": "c6457de8afb4cc52f5b2aeefaeaa16bb78ec79b9971ea3f775125d452b4dd62f"
       }
     },
     {
@@ -8349,13 +8357,14 @@
       "mutant_does": "A send quota at zero still sends one PUBLISH",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave20 (af27be70)"
+        "source": "audit:certify-wave20 (af27be70)",
+        "note": "Re-read at the stated commit: the window and the SUBACK that a client is owed are now asked for together (`takes_message`). The planted defect writes the two apart: it keeps the wait for the SUBACK and lets one PUBLISH more into the window, as before. Messages can now be claimed beyond the window; they are held at this same place until it has room, so the second message of the test is sent too early there. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
         "witness": "918489a82c727f695d4333b99cc0ce84959e48553a53700f603bfb9c327993f7",
-        "mutant": "bb4464ef0402669d4a3b5856574f1dcb12c621f97b146fc37c6398a5d04b62a5"
+        "mutant": "32493dc5bb155a83d2c8900ebba6865738ad84e5dfc8b8ee15c50675ae4b111d"
       },
       "excludes": "Excludes sending another QoS 1 or QoS 2 PUBLISH while the sole slot is occupied, including a second QoS 2 PUBLISH queued directly behind an unanswered QoS 2 delivery."
     },
@@ -8408,13 +8417,14 @@
       "mutant_does": "A 3.1.1 QoS 1 PUBLISH reusing the previous identifier is dropped as a duplicate",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave6 (69af8828)"
+        "source": "audit:certify-wave6 (69af8828)",
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the file of the test has gained a helper split in two and new tests, which it does not call. What tells a copy from a new message on another connection does not apply here: the test has one connection, and its first message was acknowledged before the second is sent."
       },
       "excludes": "Excludes PUBACK before the held ownership commit and excludes dropping the new publication or failing to acknowledge its reused identifier with either DUP setting.",
       "reviewed": {
-        "by": "independent review, close of line B",
-        "at": "251b93721",
-        "witness": "a1c23417aa652217a94a1a573e4766553e31ac1ef11454f3cbfab1f3a1c0fa80",
+        "by": "independent review, messages to many receivers",
+        "at": "86e512c8e",
+        "witness": "a52784e413f1a7fb5ef8d02a633330aced8607b8ba387a849fabc73fda81bf1a",
         "mutant": "99a2e07bb59f28803b1c05033dcf632379af6a3f6cb052ad33408f39cb356dbb"
       }
     },
