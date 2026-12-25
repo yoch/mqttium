@@ -925,8 +925,8 @@ impl Owner {
         outcome
     }
 
-    /// Gives this `DeliveryShard` owner a message published at QoS 0, for
-    /// its receivers `batch.targets`: each takes its place in the
+    /// Gives this owner, of a delivery shard or without any, a message published
+    /// at QoS 0, for its receivers `batch.targets`: each takes its place in the
     /// `VolatileQueue`, with the windowing and drop semantics of ADR 0063.
     pub fn step_shard_qos0(
         &mut self,

@@ -54,6 +54,7 @@ impl LiveMessage {
         let turn = match self.origin {
             LiveOrigin::Volatile { publication } => publication.ingress_order,
             LiveOrigin::Will { will } => of(will),
+            LiveOrigin::Broker { .. } => 0,
         };
         usize::try_from(turn % count as u64).unwrap_or(0)
     }

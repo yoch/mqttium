@@ -256,6 +256,8 @@ pub(super) struct RouteIndex {
     key: FilterKey,
     wildcard: FilterTree,
     wildcard_count: usize,
+    /// The routes to the topics of the broker (`broker_topics::reads`).
+    broker_count: usize,
     /// Where each route of the table stands among the routes of its filter:
     /// a removal finds its own entry, however many share the filter.
     places: Vec<usize>,
@@ -284,6 +286,7 @@ impl RouteIndex {
             key,
             wildcard: FilterTree::default(),
             wildcard_count: 0,
+            broker_count: 0,
             places: Vec::new(),
             access: Access::default(),
             uncovered: 0,
@@ -302,6 +305,10 @@ impl RouteIndex {
 
     pub(super) fn wildcard_count(&self) -> usize {
         self.wildcard_count
+    }
+
+    pub(super) fn broker_count(&self) -> usize {
+        self.broker_count
     }
 
     /// Lets `edit` change the routes of `filter`, none if the index does not
@@ -328,6 +335,7 @@ impl RouteIndex {
     fn push(&mut self, route: &Route) -> Option<usize> {
         self.uncovered += usize::from(!route.fully_covered);
         self.wildcard_count += usize::from(has_wildcard(route.topic.as_slice()));
+        self.broker_count += usize::from(super::broker_topics::reads(&route.topic));
         let index = self.places.len();
         let (place, other) = self.edit(&route.topic, |bucket| {
             let other = bucket.first().copied();
@@ -344,6 +352,7 @@ impl RouteIndex {
         let filter = &routes[index].topic;
         self.uncovered -= usize::from(!routes[index].fully_covered);
         self.wildcard_count -= usize::from(has_wildcard(filter.as_slice()));
+        self.broker_count -= usize::from(super::broker_topics::reads(filter));
         let place = self.places[index];
         let moved = self.edit(filter, |bucket| {
             bucket.swap_remove(place);
@@ -1055,7 +1064,7 @@ mod tests {
         /// Everything indexed: the routes of each filter and of each node of
         /// the tree, in the order of the table, and the counts. Each route
         /// stands where `places` says.
-        pub(in crate::owner) fn listed(&self) -> (BTreeMap<Vec<u8>, Vec<usize>>, [usize; 3]) {
+        pub(in crate::owner) fn listed(&self) -> (BTreeMap<Vec<u8>, Vec<usize>>, [usize; 4]) {
             let mut all = Vec::new();
             for (filter, routes) in self.wildcard.listed() {
                 all.push(([b"tree:", &filter[..]].concat(), routes));
@@ -1077,7 +1086,12 @@ mod tests {
                 }
                 routes.sort_unstable();
             }
-            let counts = [self.wildcard_count, self.uncovered, self.places.len()];
+            let counts = [
+                self.wildcard_count,
+                self.broker_count,
+                self.uncovered,
+                self.places.len(),
+            ];
             (all.into_iter().collect(), counts)
         }
     }

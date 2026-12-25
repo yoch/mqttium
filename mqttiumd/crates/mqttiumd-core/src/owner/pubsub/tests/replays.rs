@@ -66,7 +66,7 @@ fn a_page_shows_nothing_beyond_its_frontier() {
 }
 
 /// The target subscribes to `filters` at QoS 1, each with its Retain Handling.
-fn subscribe(filters: &[(&[u8], u8)]) -> InboundPacket {
+pub(super) fn subscribe(filters: &[(&[u8], u8)]) -> InboundPacket {
     let filters: Vec<_> = filters
         .iter()
         .map(|&(filter, handling)| SubscriptionFilter {
@@ -82,7 +82,7 @@ fn subscribe(filters: &[(&[u8], u8)]) -> InboundPacket {
     }
 }
 
-fn unsubscribe(filter: &[u8]) -> InboundPacket {
+pub(super) fn unsubscribe(filter: &[u8]) -> InboundPacket {
     InboundPacket::Unsubscribe {
         packet_id: InboundPacketId::new(1).unwrap(),
         filters: FilterList::copy_from(&[bytes(filter)]).unwrap(),
@@ -91,7 +91,7 @@ fn unsubscribe(filter: &[u8]) -> InboundPacket {
 
 /// `packet` of the target, which the store commits. The retained messages it
 /// asks for come in pages from `cutoff`, or are all in the commit.
-fn change(owner: &mut Owner, packet: InboundPacket, cutoff: Option<u64>) {
+pub(super) fn change(owner: &mut Owner, packet: InboundPacket, cutoff: Option<u64>) {
     let revision = owner.route_revision.unwrap().checked_next().unwrap();
     let effects = apply(
         owner,
