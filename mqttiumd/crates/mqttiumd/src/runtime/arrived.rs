@@ -1,5 +1,6 @@
 //! The packets that have arrived and that the core has not admitted: their
-//! bytes stay in the room of `net` until it has, or drops them. Those of a long
+//! bytes stay in the room of `net` until it has, or drops them, with the places
+//! of those that wait behind a publication. Those of a long
 //! answer to a SUBSCRIBE or an UNSUBSCRIBE stay until it has left.
 
 use super::*;
@@ -18,6 +19,9 @@ pub(super) struct Arrived {
     connect: u32,
     /// The room that its long answers keep.
     unread: u32,
+    /// That of the places behind a publication that waits: the shortest packets,
+    /// which count nowhere, take most of theirs there.
+    places: u32,
 }
 
 impl Arrived {
@@ -149,14 +153,18 @@ impl Runtime<'_> {
         if !peer.io.counts_input() {
             return;
         }
-        let admitted = std::mem::take(&mut peer.arrived.admitted);
+        let places = (peer.cold.as_deref()).map_or(0, |cold| cold.behind.places());
+        let told = std::mem::replace(&mut peer.arrived.places, places);
+        let admitted = std::mem::take(&mut peer.arrived.admitted) + told;
+        let given_back = admitted as i32 - places as i32;
         let owed = if peer.cold.is_some() {
             self.owed_by_its_client(generation)
         } else {
             Owes::Nothing
         };
         if let Some(peer) = self.peers.get(&generation) {
-            peer.io.settle_answers(admitted, peer.arrived.unread, owed);
+            peer.io
+                .settle_answers(given_back, peer.arrived.unread, owed);
         }
     }
 

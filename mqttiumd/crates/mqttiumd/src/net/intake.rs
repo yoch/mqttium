@@ -12,7 +12,8 @@
 //!   (`tls::held`), and the buffer of a record that has begun (`tls::Machine`).
 //! - `Held::whole`, the packets that the core has not admitted. `Allowance::ends`
 //!   adds each packet that the parser gives, and `ConnCore::settle_input` takes
-//!   it away;
+//!   it away. The core adds the places of those that wait behind a publication,
+//!   until they leave them;
 //! - `Held::unread`, the long answers in the output. The core counts each of
 //!   them when it takes its request out of `whole`, until it has left.
 //!
@@ -607,13 +608,14 @@ impl ConnCore {
     /// connection, whose client owes that.
     pub(super) fn settle_input(self: &Arc<Self>, bytes: u32, owed: Owes) {
         let unread = self.intake.unread.load(Ordering::Relaxed);
-        self.settle_answers(bytes, unread, owed);
+        self.settle_answers(bytes as i32, unread, owed);
     }
 
     /// `settle_input`, the long answers that have not left having `unread`
-    /// bytes.
+    /// bytes. `bytes` is less than 0 when the packets that wait have taken more
+    /// for their places than what was admitted gives back.
     #[inline]
-    pub(super) fn settle_answers(self: &Arc<Self>, bytes: u32, unread: u32, owed: Owes) {
+    pub(super) fn settle_answers(self: &Arc<Self>, bytes: i32, unread: u32, owed: Owes) {
         let intake = &self.intake;
         if bytes == 0 && intake.owes(owed) && intake.unread.load(Ordering::Relaxed) == unread {
             return;
@@ -621,8 +623,11 @@ impl ConnCore {
         if let Some(room) = &intake.room {
             room.settle(self, Instant::now, |core| {
                 core.intake.unread.store(unread, Ordering::Relaxed);
-                let before = core.intake.whole.fetch_sub(bytes, Ordering::Relaxed);
-                debug_assert!(before >= bytes, "more than what has arrived");
+                let before = (core.intake.whole).fetch_sub(bytes as u32, Ordering::Relaxed);
+                debug_assert!(
+                    i64::from(before) >= i64::from(bytes),
+                    "more than what has arrived"
+                );
                 if !core.intake.owes(owed) {
                     let owes = match owed {
                         Owes::Nothing => 0,

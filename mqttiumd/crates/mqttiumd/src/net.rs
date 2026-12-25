@@ -5270,7 +5270,7 @@ impl Connection {
 
     /// `ConnCore::settle_answers`.
     #[inline]
-    pub(crate) fn settle_answers(&self, bytes: u32, unread: u32, owed: Owes) {
+    pub(crate) fn settle_answers(&self, bytes: i32, unread: u32, owed: Owes) {
         self.core.settle_answers(bytes, unread, owed);
     }
 

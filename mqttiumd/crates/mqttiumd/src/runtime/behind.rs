@@ -5,6 +5,9 @@ use std::collections::{VecDeque, vec_deque};
 
 pub(super) type Packet = (u8, net::FrameBytes, net::FrameObservation);
 
+/// What a packet takes beside its bytes.
+const PLACE: usize = size_of::<Packet>() + size_of::<u16>();
+
 /// They are kept in their order, up to `BEHIND_PACKETS` of them and
 /// `BEHIND_BYTES`. A PUBREL that arrives passes them all: what it has to know
 /// of them is kept beside them, so that it reads none again.
@@ -23,6 +26,11 @@ pub(super) struct Behind {
 impl Behind {
     pub(super) fn is_empty(&self) -> bool {
         self.packets.is_empty()
+    }
+
+    /// The memory of their places.
+    pub(super) fn places(&self) -> u32 {
+        (self.packets.len() * PLACE) as u32
     }
 
     pub(super) fn has_room(&self, bytes: usize) -> bool {

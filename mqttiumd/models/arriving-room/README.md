@@ -9,8 +9,10 @@ It proves nothing of the Rust code and replaces none of its tests.
 
 1. **One account.** A packet counts from its first byte until the core has
    admitted it, or drops it. The answer to a long SUBSCRIBE or UNSUBSCRIBE then
-   counts in its place, for its own length, until it has left. Each connection
-   has a little of its own, outside the account.
+   counts in its place, for its own length, until it has left. A packet that
+   waits behind a publication counts the memory of its place there too
+   (`Behind::places`), which the model leaves out: the shortest packets count
+   nowhere else. Each connection has a little of its own, outside the account.
 2. **The room is asked for once.** A packet that does not fit in what is left of
    that asks for its whole length, and is not read further without it: whoever
    has room can end. A packet of a few bytes takes no room and never waits: an

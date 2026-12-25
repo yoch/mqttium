@@ -213,7 +213,9 @@ shards, each has an equal share of the two first parts.
 The packets that arrive count from their first byte until the broker has taken
 them: stored, answered or refused. The answer to a long SUBSCRIBE or UNSUBSCRIBE,
 if it has more than 30 bytes, then counts in the place of its request until it
-has left. Each connection has 2 KiB of its own, which does not count in the part. A packet that is longer than what is left of them
+has left. A packet kept behind a publication that waits for a place in the window
+counts 58 bytes more, whatever its length. Each connection has 2 KiB of its own,
+which does not count in the part. A packet that is longer than what is left of them
 takes the room of its whole length, once, and is then read to its end. When the
 part is full, it waits, and the rest of it stays in the socket of its client,
 which TCP slows down. Those that wait are served in their order.
