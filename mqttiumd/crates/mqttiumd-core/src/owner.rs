@@ -1182,7 +1182,6 @@ enum Change {
         publish_origin: (ConnectionGeneration, u64),
         unmatched: bool,
         retain: bool,
-        digest: Option<MessageDigest>,
         cost: Credits,
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
@@ -4615,8 +4614,6 @@ impl Owner {
             },
             targets: list,
         };
-        let digest = (qos == Qos::ExactlyOnce)
-            .then(|| self.digest(topic, payload, *retain, properties.as_deref()));
         let bytes = || pubsub::carried_bytes(topic, payload, properties.as_deref());
         let (inline_claims, dirty_targets) = self.plan_claims(
             &selected,
@@ -4676,7 +4673,6 @@ impl Owner {
             publish_origin,
             unmatched: matched == 0,
             retain: *retain,
-            digest,
             cost,
             in_flight,
             inline_claims,
@@ -6296,7 +6292,6 @@ impl Owner {
                 publish_origin,
                 unmatched,
                 retain,
-                digest,
                 cost,
                 in_flight,
                 inline_claims,
@@ -6312,12 +6307,20 @@ impl Owner {
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;
                 let Some(Input::Packet {
-                    packet: InboundPacket::Publish { topic, .. },
+                    packet:
+                        InboundPacket::Publish {
+                            topic,
+                            payload,
+                            properties,
+                            ..
+                        },
                     ..
                 }) = input
                 else {
                     return Err(STALE);
                 };
+                let digest = (qos == Qos::ExactlyOnce)
+                    .then(|| self.digest(topic, payload, retain, properties.as_deref()));
                 let topic = topic.clone();
                 // Committed, it ends the older ones of its topic.
                 if retain {
