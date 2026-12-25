@@ -7344,7 +7344,7 @@ impl Task {
         }
         self.core.record_read(heard_packet, held, &allowed);
         #[cfg(test)]
-        if reading {
+        if reading && heard_packet {
             let hook = self.core.after_read_turn.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
