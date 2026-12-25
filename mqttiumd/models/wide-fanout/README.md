@@ -4,7 +4,8 @@
 of its copies (records 0065, 0066 and 0079). An ordinary command lists its
 receivers one by one, 1,024 at most; a message to more, up to
 `mqttiumd_max_receivers`, is one wide command. `MWideTurns` says who waits for
-these commands when their clients publish without a pause.
+these commands when their clients publish without a pause, and `MWidePasses` who
+has the core after one with the store in memory.
 
 ## Questions
 
@@ -37,6 +38,13 @@ no stored message goes, small or wide: a wide message whose turn has come waits
 for its end as the others do, and keeps its turn. A Will to that many receivers
 is not there: it has a place of its own, one at a time, and its commit may come
 on top.
+
+Of `MWidePasses`:
+
+- However much the others send, does the next wide message go once they have had
+  the core for as long as the last one held it? (`WideWaitsForItsTimeOnly`)
+- While what they send can be read in that time, does each wait for one wide
+  message at most? (`OthersWaitForOneWide`)
 
 ## Configurations
 
@@ -71,6 +79,8 @@ on top.
 | `MWideTurns-mut-passes-the-line.cfg` | One that has just come goes at once, though others wait in the line | `AMessageWaitsForOneWide` violated |
 | `MWideTurns-mut-loses-its-turn.cfg` | Its turn ends when it is tried, though it is refused for a change with the store | `EveryWideGoes` violated |
 | `MWideTurns-reach-*.cfg` | A client that waits for a wide commit, two CONNECTs that go first, two publishers aside, a whole group beside one aside | each is reached |
+| `MWidePasses-repaired-in-memory.cfg` | Four clients that never pause, one read in a pass, a wide message that holds the core for three | all invariants hold |
+| `MWidePasses-mut-no-limit.cfg` | The next wide message waits for a pass without work, however long | `WideWaitsForItsTimeOnly` violated |
 
 ## Running
 
@@ -114,4 +124,11 @@ clients that connect without a pause
 | `HeadIsRefused` | `Runtime::defer`, which leaves the turn as it is | `a_wide_message_keeps_its_turn_while_the_subscriptions_change` |
 | `OpensGo` | `Runtime::lifecycle_plan`, which counts them (`Runtime::opens_went`); before a change, `Runtime::before_change` | `the_others_wait_for_one_wide_message` |
 | `Release` | `Runtime::look_at_wide_line` | `a_new_wide_message_does_not_pass_a_connect_that_waits`, `clients_that_connect_without_a_pause_do_not_hold_a_wide_message`, `a_connect_that_replaces_the_publisher_is_not_waited_for` |
-| `StoreTakes`, `StoreAnswers` | The groups of the writer and their answers; the store in memory answers in the drain of the command, and nothing is read meanwhile: the count of the owner (`Owner::wide_commands`) tells the end of a wide one, and a whole drain comes before the next | all of them; in memory, `a_flow_of_wide_messages_holds_nobody_for_more_than_one` |
+| `StoreTakes`, `StoreAnswers` | The groups of the writer and their answers; the store in memory answers in the pass of the command, and nothing is read meanwhile: the count of the owner (`Owner::wide_commands`) tells the end of a wide one, and the others then have the core until a pass finds nothing to do for them, for as long as that one held it at most (`Runtime::the_others_go_on`). What came and is not read yet is in `MWidePasses` | all of them; in memory, `a_flow_of_wide_messages_holds_nobody_for_more_than_one` |
+
+`MWidePasses`:
+
+| Model action | Code | Replay |
+| - | - | - |
+| `Sends` | What comes while the store commits on the thread of the core | `a_flow_of_wide_messages_holds_nobody_for_more_than_one`, in memory |
+| `Pass` | A pass of the loop, which reads the network first; `Runtime::wide_line_turn` and `Runtime::the_others_go_on` decide once in each whether the next one goes | `clients_that_connect_without_a_pause_do_not_hold_a_wide_message` |
