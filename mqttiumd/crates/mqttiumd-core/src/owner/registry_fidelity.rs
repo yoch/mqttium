@@ -1,6 +1,6 @@
 //! Owner behaviour at three points of the transition contract (record 0074,
-//! as amended) where one guard point of a row held two owner behaviours: a
-//! PUBLISH whose identifier is that of a pending SUBSCRIBE, a fenced refusal
+//! as amended): an identifier that a SUBSCRIBE shares with an exchange or
+//! with what comes behind it, a fenced refusal
 //! repeated before the reissue of its release, and an answer held for the
 //! reception order of its connection (record 0050). Fixtures from
 //! `release_requested.rs` and `release_wake.rs`.
@@ -12,7 +12,7 @@ use super::release_wake::{admit, subscribe};
 use super::*;
 use alloc::vec::Vec;
 
-// An identifier collision precedes the guard every PUBLISH meets.
+// One identifier, several packets: each has its own answer.
 
 /// An owner with no exchange whose connection has its settings and a
 /// SUBSCRIBE of identifier 40 waiting for its result.
@@ -32,50 +32,34 @@ fn subscribed() -> Owner {
 }
 
 /// While SUBSCRIBE(40) waits for its result, a valid QoS 2 PUBLISH of
-/// another identifier on the same connection is handed back intact (the
-/// guard every PUBLISH meets), and one of identifier 40, whose slot is
-/// Absent, closes the connection with room for the close: the collision is
-/// judged before that guard. No other inbound state of identifier 40 can
-/// meet the collision: a SUBSCRIBE reusing the identifier of an exchange
-/// closes the connection, and while it is pending no PUBLISH of its
-/// identifier creates one.
+/// another identifier, or of 40, on the same connection is handed back intact
+/// (the guard every PUBLISH meets), and so is a second request. The box full
+/// or not changes nothing to it: nothing is drawn or emitted.
 #[test]
-fn a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate() {
-    // The unrelated identifier: held back.
-    let mut owner = subscribed();
-    let counters = owner.counters;
-    let outcome = owner.step_checked(publish(41, 2), WHOLE);
-    let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
-        panic!("held back: {outcome:?}");
-    };
-    assert_eq!(input, publish(41, 2), "handed back intact");
-    assert_eq!(need.resource, Resource::ResultSlots);
-    assert_eq!(need.wake, WakeCondition::ResultDelivered);
-    assert_eq!(owner.counters, counters, "nothing drawn");
-    assert_eq!(owner.outbox().len(), 0, "nothing emitted");
-    assert_eq!(phase(&owner, 41), None);
+fn every_publish_and_request_waits_behind_a_pending_subscribe() {
+    for behind in [publish(41, 2), publish(40, 2), subscribe(40, 2)] {
+        let mut owner = subscribed();
+        let counters = owner.counters;
+        let outcome = owner.step_checked(behind.clone(), WHOLE);
+        let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
+            panic!("held back: {outcome:?}");
+        };
+        assert_eq!(input, behind, "handed back intact");
+        assert_eq!(need.resource, Resource::ResultSlots);
+        assert_eq!(need.wake, WakeCondition::ResultDelivered);
+        assert_eq!(owner.counters, counters, "nothing drawn");
+        assert_eq!(owner.outbox().len(), 0, "nothing emitted");
+        assert_eq!(phase(&owner, 40), None);
+    }
+}
 
-    // The colliding identifier: closed, with the box empty.
-    let mut owner = subscribed();
-    assert_eq!(owner.outbox().len(), 0, "room for the close");
-    assert_eq!(phase(&owner, 40), None, "the inbound slot is Absent");
-    let counters = owner.counters;
-    let outcome = owner.step_checked(publish(40, 2), WHOLE);
-    assert!(
-        matches!(outcome, StepOutcome::Applied { .. }),
-        "the collision is judged before the gate: {outcome:?}"
-    );
-    assert_eq!(kinds(&taken(&mut owner)), ["CloseConnection"]);
-    let drawn = owner.counters;
-    assert_eq!(drawn.operation, counters.operation, "no admission drawn");
-    assert_eq!(drawn.publication, counters.publication);
-    assert_eq!(drawn.deadline, counters.deadline);
-    assert_eq!(phase(&owner, 40), None, "no exchange");
-
-    // A SUBSCRIBE reusing the identifier of an exchange closes: the
-    // collision has no other inbound state.
+/// A SUBSCRIBE that carries the identifier of an exchange that awaits its
+/// PUBREL is sent to the store like any other, and the exchange still awaits
+/// it: a PUBLISH of the identifier is held back meanwhile, and a PUBREL is
+/// served.
+#[test]
+fn a_subscribe_with_the_identifier_of_an_exchange_leaves_it_as_it_is() {
     let mut owner = resumed_with(64, 1);
-    assert_eq!(phase(&owner, 1), Some(ExchangePhase::AwaitPubrel));
     applied(
         &mut owner,
         Input::ConnectionSettings {
@@ -84,49 +68,22 @@ fn a_publish_of_the_identifier_of_a_pending_subscribe_closes_before_the_gate() {
             maximum_packet_size: 65536,
         },
     );
-    assert_eq!(
-        kinds(&applied(&mut owner, subscribe(1, 1))),
-        ["CloseConnection"]
+    let effects = applied(&mut owner, subscribe(1, 1));
+    assert!(kinds(&effects).contains(&"Persist"), "{effects:?}");
+    assert_eq!(phase(&owner, 1), Some(ExchangePhase::AwaitPubrel));
+    let outcome = owner.step_checked(publish(1, 2), WHOLE);
+    assert!(
+        matches!(outcome, StepOutcome::NeedCapacity { .. }),
+        "{outcome:?}"
     );
+    let effects = applied(&mut owner, pubrel(1, 3));
+    assert!(kinds(&effects).contains(&"Persist"), "{effects:?}");
+    assert_eq!(phase(&owner, 1), Some(ExchangePhase::ReleasePending));
 }
 
 /// The places of the box that receipt maintenance keeps in `owner`.
 fn kept(owner: &Owner) -> usize {
     if owner.receipts.enabled { 2 } else { 0 }
-}
-
-/// While SUBSCRIBE(40) waits for its result, a PUBLISH(40) whose close
-/// finds no usable place of the box (all are held but those receipt
-/// maintenance keeps) is handed back intact: nothing is drawn, emitted or
-/// changed. With one usable place returned, its retry closes the
-/// connection, with exactly one close and nothing else.
-#[test]
-fn a_collision_without_room_for_its_close_is_handed_back_and_closes_once_on_retry() {
-    let mut owner = subscribed();
-    let kept = kept(&owner);
-    let key = squeeze(&mut owner, kept);
-    let counters = owner.counters;
-    let queued = owner.outbox().len();
-    let outcome = owner.step_checked(publish(40, 2), WHOLE);
-    let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
-        panic!("no place for the close: {outcome:?}");
-    };
-    assert_eq!(input, publish(40, 2), "handed back intact");
-    assert_eq!(need.resource, Resource::EffectSlots);
-    assert_eq!(owner.counters, counters, "nothing drawn");
-    assert_eq!(owner.outbox().len(), queued, "nothing emitted");
-    assert_eq!(phase(&owner, 40), None, "no exchange");
-    assert!(owner.outbox.release(key).is_ok());
-
-    let key = squeeze(&mut owner, kept + 1);
-    let outcome = owner.step_checked(publish(40, 2), WHOLE);
-    assert!(
-        matches!(outcome, StepOutcome::Applied { .. }),
-        "one usable place: the retry closes: {outcome:?}"
-    );
-    assert!(owner.outbox.release(key).is_ok());
-    assert_eq!(kinds(&taken(&mut owner)), ["CloseConnection"], "one close");
-    assert_eq!(phase(&owner, 40), None, "no exchange");
 }
 
 // A fenced refusal is answered once; the release then retains it until

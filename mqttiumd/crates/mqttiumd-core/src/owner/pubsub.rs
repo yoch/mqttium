@@ -3024,27 +3024,6 @@ impl Owner {
         Ok(changed(Change::Settings { index, value }))
     }
 
-    pub(super) fn control_collision(
-        &self,
-        connection: ConnectionGeneration,
-        packet: &InboundPacket,
-    ) -> bool {
-        let Some(control) = &self.pubsub.control else {
-            return false;
-        };
-        if control.connection.generation != connection {
-            return false;
-        }
-        match packet {
-            InboundPacket::Publish {
-                packet_id: Some(id),
-                ..
-            }
-            | InboundPacket::Pubrel { packet_id: id } => *id == control.packet_id,
-            _ => false,
-        }
-    }
-
     /// Correlates an ACK to the current occurrence eligible on this exact
     /// generation. Local write callbacks are not prerequisites for MQTT ACKs.
     #[must_use]
@@ -3377,23 +3356,9 @@ impl Owner {
             InboundPacket::Unsubscribe { packet_id, .. } => (*packet_id, false),
             _ => return Err(IMPOSSIBLE),
         };
-        if self.slot_of(session.id, packet_id).is_some() {
-            return Self::plan_close(
-                connection,
-                Some(session_index),
-                CloseReason::ProtocolError,
-                draft,
-            );
-        }
-        if let Some(control) = &self.pubsub.control {
-            if control.connection == key && control.packet_id == packet_id {
-                return Self::plan_close(
-                    connection,
-                    Some(session_index),
-                    CloseReason::ProtocolError,
-                    draft,
-                );
-            }
+        // An exchange or another request may carry the same identifier: each
+        // has its own answer, and a request waits for the one before it.
+        if self.pubsub.control.is_some() {
             return Err(blocked());
         }
         if self.pubsub.connection(connection).is_none() {

@@ -4070,9 +4070,6 @@ impl Owner {
             session: session.id,
             generation: connection,
         };
-        if self.control_collision(connection, packet) {
-            return protocol_error(draft);
-        }
         // At QoS 0 without RETAIN the store is told nothing of it: it waits
         // for less (`plan_qos0_packet`).
         if let InboundPacket::Publish { qos, retain, .. } = packet
