@@ -25,11 +25,12 @@
 //! room for its answer). It keeps its turn then: were it lost, changes that come
 //! without a pause would send it aside again each time.
 //!
-//! Three waits are longer. A Will to that many receivers has a place of its
-//! own, so its commit may come on top. A SUBSCRIBE of many filters is given to
-//! the core in several requests, and each may find one commit in front of it.
-//! A CONNECT that waits for the end of the former connection of its client is
-//! not waited for: that end may itself wait for messages that wait here.
+//! Three waits are longer. The Wills to that many receivers have a place of
+//! their own, for as many receivers together as one message may have, so their
+//! commit may come on top. A SUBSCRIBE of many filters is given to the core in
+//! several requests, and each may find one commit in front of it. A CONNECT that
+//! waits for the end of the former connection of its client is not waited for:
+//! that end may itself wait for messages that wait here.
 
 use super::{Input, Runtime, deferral_connection};
 use mqttiumd_contract::ids::ConnectionGeneration;

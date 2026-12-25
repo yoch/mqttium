@@ -56,7 +56,7 @@ fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
 /// An owner whose sessions 1 to `LIMIT + 1` each subscribe to
 /// `atelier/#`, session 1 connected on `CONN`, with `extra` (a topic
 /// after `atelier/#`) also subscribed by session 1.
-fn subscribed(extra: &[u8]) -> Owner {
+pub(super) fn subscribed(extra: &[u8]) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -175,7 +175,7 @@ fn presence() -> WillIntent {
 /// Reads the inventory once: `items` on the first page, then nothing.
 fn read(owner: &mut Owner, items: &[WillIntent]) -> Vec<(EffectId, Effect)> {
     let load = applied(owner, Input::DiscoverWills);
-    let [(effect, Effect::LoadWills { limit: 1, .. })] = load.as_slice() else {
+    let [(effect, Effect::LoadWills { .. })] = load.as_slice() else {
         panic!("no read of the inventory: {load:?}");
     };
     applied(

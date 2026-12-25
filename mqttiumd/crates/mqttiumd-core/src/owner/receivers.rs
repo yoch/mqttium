@@ -74,8 +74,8 @@ pub enum WidePlace {
 
 impl Owner {
     /// Whether a message to `MIN_WIDE_TARGETS` receivers or more waits for the
-    /// answer to one before it. A Will is not counted: one at a time waits for
-    /// its first answer.
+    /// answer to one before it. A Will is not counted: those that wait for an
+    /// answer have together as many as one message may have (`will`).
     #[must_use]
     pub fn wide_commands_full(&self) -> bool {
         self.wide_admissions + self.pubsub.retained.wide() >= MAX_WIDE_COMMANDS

@@ -180,11 +180,11 @@ pub(super) fn page(
     let mut meter = reader::Meter::new(budget);
     let mut more = false;
     while let Some(row) = rows.next()? {
-        if items.len() == limit {
+        let (_, _, _, _, bytes) = metadata(conn, row, meta)?;
+        if items.len() == limit || meter.ends_before(bytes) {
             more = true;
             break;
         }
-        let (_, _, _, _, bytes) = metadata(conn, row, meta)?;
         meter.charge(bytes)?;
         items
             .try_push(build(conn, row, meta, budget)?)

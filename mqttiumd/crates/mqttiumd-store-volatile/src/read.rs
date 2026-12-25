@@ -175,6 +175,11 @@ impl ReadMeter {
         }
     }
 
+    /// Whether a page that has rows ends before one of `bytes`.
+    pub(crate) fn ends_before(&self, bytes: usize) -> bool {
+        self.rows != 0 && bytes > self.budget.max_bytes.saturating_sub(self.bytes)
+    }
+
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), ReadError> {
         self.rows = self.rows.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         self.bytes = self
@@ -647,15 +652,15 @@ pub(crate) fn will_page(
     let mut meter = ReadMeter::new(budget);
     let mut more = false;
     for intent in store.wills.pending_after(after) {
-        if items.len() == limit {
-            more = true;
-            break;
-        }
         let bytes = 128usize
             .checked_add(intent.client_id.len())
             .and_then(|n| n.checked_add(intent.spec.topic.len()))
             .and_then(|n| n.checked_add(intent.spec.payload.len()))
             .ok_or(ReadError::LimitExceeded)?;
+        if items.len() == limit || meter.ends_before(bytes) {
+            more = true;
+            break;
+        }
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
             budget.check_field(field.len())?;
         }

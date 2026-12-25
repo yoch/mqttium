@@ -262,6 +262,8 @@ pub enum Input {
         publish: bool,
     },
     DiscoverWills,
+    /// The Wills that a read gives, in the order of their identities. Each is
+    /// planned by a step of its own (`Progress::ContinuationScheduled`).
     WillPage {
         effect: EffectId,
         items: BoundedVec<crate::will::WillIntent>,

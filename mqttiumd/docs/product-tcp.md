@@ -1161,7 +1161,8 @@ subscribes or publishes to fewer receivers waits for one of these commits at
 most, however many such messages come. Four waits may be longer:
 
 - A Will to more than 1,024 receivers is not counted among these messages: its
-  commit may come on top.
+  commit may come on top, or that of several, with no more receivers together
+  than one message may have.
 - A SUBSCRIBE or an UNSUBSCRIBE of more than 8 filters is given to the store in
   several requests, and each may wait for one of these commits.
 - A client that connects again while its former connection has such messages

@@ -1797,7 +1797,8 @@ fn capacity_of(bound: usize) -> u64 {
 ///
 /// Unlike [`StepOutcome`], it does not embed the 160-byte [`Input`] by value:
 /// on `NeedCapacity` or `Exhausted`, the caller's `&mut Option<Input>` keeps
-/// the original input intact without stack copies.
+/// the original input intact without stack copies. So it does when it is
+/// applied in part (`Progress::ContinuationScheduled`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StepResult {
     Applied {
@@ -1821,10 +1822,13 @@ impl StepResult {
             Self::Applied {
                 work_used,
                 progress,
-            } => StepOutcome::Applied {
-                work_used,
-                progress,
-            },
+            } => {
+                debug_assert!(input.is_none(), "applied in part: step it in place");
+                StepOutcome::Applied {
+                    work_used,
+                    progress,
+                }
+            }
             Self::NeedCapacity { need, work_used } => StepOutcome::NeedCapacity {
                 input: input.take().expect("input retained on NeedCapacity"),
                 need,
@@ -3398,7 +3402,9 @@ impl Owner {
             Ok(progress) => progress,
             Err(fault) => return (StepResult::Fatal(fault), 0),
         };
-        *input_slot = None;
+        if progress != Progress::ContinuationScheduled {
+            *input_slot = None;
+        }
         let mut accepted = 0;
         let effect_count = draft.effects.count;
         if effect_count > 0 {

@@ -10,14 +10,14 @@ use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOption
 use crate::contract::will::WillIntent;
 use alloc::vec::Vec;
 
-type Effects = Vec<(EffectId, Effect)>;
+pub(super) type Effects = Vec<(EffectId, Effect)>;
 
-const PUMP: &[u8] = b"atelier/pump";
+pub(super) const PUMP: &[u8] = b"atelier/pump";
 const VALVE: &[u8] = b"atelier/valve";
-const FENCED: StoreOutcome = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+pub(super) const FENCED: StoreOutcome = StoreOutcome::RejectedCertain(RejectReason::Fenced);
 
 /// The Will `sequence` of a client of its own, retained on `topic`.
-fn of(sequence: u64, client: &[u8], topic: &[u8]) -> WillIntent {
+pub(super) fn of(sequence: u64, client: &[u8], topic: &[u8]) -> WillIntent {
     let mut value = will(sequence);
     value.client_id = bytes(client);
     value.spec.topic = bytes(topic);
@@ -25,7 +25,7 @@ fn of(sequence: u64, client: &[u8], topic: &[u8]) -> WillIntent {
 }
 
 /// Three clients that died together, each with a topic of its own.
-fn three() -> Vec<WillIntent> {
+pub(super) fn three() -> Vec<WillIntent> {
     alloc::vec![
         of(9, b"pump", PUMP),
         of(10, b"valve", VALVE),
@@ -37,7 +37,7 @@ fn three() -> Vec<WillIntent> {
 /// it asks of the store for it.
 fn read_on(owner: &mut Owner, stored: &[WillIntent]) -> Effects {
     let load = applied(owner, Input::DiscoverWills);
-    let [(effect, Effect::LoadWills { after, limit: 1 })] = load.as_slice() else {
+    let [(effect, Effect::LoadWills { after, .. })] = load.as_slice() else {
         panic!("no read of the inventory: {load:?}");
     };
     let mut due = (stored.iter()).filter(|item| after.is_none_or(|after| item.id > after));
@@ -54,19 +54,23 @@ fn read_on(owner: &mut Owner, stored: &[WillIntent]) -> Effects {
 }
 
 /// A Will with the store.
-struct Sent {
+pub(super) struct Sent {
     effect: EffectId,
     operation: OperationId,
-    facts: CommitFacts,
+    pub(super) facts: CommitFacts,
     /// When its receipt is asked for.
     deadline: DeadlineToken,
 }
 
 impl Sent {
     /// The next Will of `stored` goes.
-    fn next(owner: &mut Owner, stored: &[WillIntent]) -> Self {
-        let effects = read_on(owner, stored);
-        let (effect, operation, facts) = admission(&effects);
+    pub(super) fn next(owner: &mut Owner, stored: &[WillIntent]) -> Self {
+        Self::of(&read_on(owner, stored))
+    }
+
+    /// The Will that `effects` give to the store.
+    pub(super) fn of(effects: &Effects) -> Self {
+        let (effect, operation, facts) = admission(effects);
         Self {
             effect,
             operation,
@@ -75,15 +79,22 @@ impl Sent {
         }
     }
 
-    fn answered(&self, owner: &mut Owner, outcome: StoreOutcome) -> Effects {
+    pub(super) fn will(&self) -> OperationId {
+        let CommitFacts::WillPublished { will, .. } = self.facts else {
+            panic!("not a Will: {:?}", self.facts);
+        };
+        will
+    }
+
+    pub(super) fn answered(&self, owner: &mut Owner, outcome: StoreOutcome) -> Effects {
         answered(owner, self.effect, self.operation, outcome)
     }
 
-    fn stored(&self, owner: &mut Owner) {
+    pub(super) fn stored(&self, owner: &mut Owner) {
         self.answered(owner, StoreOutcome::Committed(self.facts));
     }
 
-    fn unknown(self, owner: &mut Owner) -> Self {
+    pub(super) fn unknown(self, owner: &mut Owner) -> Self {
         assert!(
             self.answered(owner, StoreOutcome::PendingOrUnknown)
                 .is_empty()
@@ -92,7 +103,7 @@ impl Sent {
     }
 
     /// Its delay is over: its receipt is asked for, and says `outcome`.
-    fn receipt(&self, owner: &mut Owner, outcome: StoreOutcome) -> Effects {
+    pub(super) fn receipt(&self, owner: &mut Owner, outcome: StoreOutcome) -> Effects {
         let effects = ends(owner, self.deadline);
         let Some((question, Effect::ResolveAndFence { operation })) = effects.first() else {
             panic!("no question: {effects:?}");
@@ -120,7 +131,7 @@ fn answered(
 }
 
 /// The delay that `effects` start, alone.
-fn delay(effects: &[(EffectId, Effect)]) -> DeadlineToken {
+pub(super) fn delay(effects: &[(EffectId, Effect)]) -> DeadlineToken {
     let [(_, Effect::ArmDeadline { token, .. })] = effects else {
         panic!("no delay: {effects:?}");
     };
@@ -133,7 +144,7 @@ fn ends(owner: &mut Owner, token: DeadlineToken) -> Effects {
 }
 
 /// The messages that the connections get from `effects` and what follows them.
-fn given(owner: &mut Owner, effects: &Effects) -> usize {
+pub(super) fn given(owner: &mut Owner, effects: &Effects) -> usize {
     (effects.iter())
         .map(|(_, effect)| match effect {
             Effect::EmitFrame { .. } | Effect::EmitQos0 { .. } => 1,
@@ -387,10 +398,9 @@ fn the_receivers_of_the_unanswered_wills_are_bounded_together() {
     }
 }
 
-/// A connected receiver gets a Will at QoS 0 by its connection, once the Will
-/// is stored: not when it is sent, nor when the store refuses it.
-#[test]
-fn a_will_that_is_not_stored_is_given_once() {
+/// The world, where the connected client receives at QoS 0 what is sent to
+/// [`PUMP`].
+pub(super) fn receiver() -> Owner {
     let mut owner = world();
     let asked = applied(
         &mut owner,
@@ -416,6 +426,14 @@ fn a_will_that_is_not_stored_is_given_once() {
         replayed_qos0: 0,
         cutoff_rev: None,
     });
+    owner
+}
+
+/// A connected receiver gets a Will at QoS 0 by its connection, once the Will
+/// is stored: not when it is sent, nor when the store refuses it.
+#[test]
+fn a_will_that_is_not_stored_is_given_once() {
+    let mut owner = receiver();
     let mut value = of(9, b"pump", PUMP);
     value.spec.qos = Qos::AtMostOnce;
     let stored = [value];

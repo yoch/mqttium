@@ -36,8 +36,8 @@ A change of the subscriptions waits as a small message does: both wait in the
 common line for the session commands in flight. While a change is with the store
 no stored message goes, small or wide: a wide message whose turn has come waits
 for its end as the others do, and keeps its turn. A Will to that many receivers
-is not there: it has a place of its own, one at a time, and its commit may come
-on top.
+is not there: the Wills have a place of their own, for as many receivers together
+as one message may have, and their commit may come on top.
 
 Of `MWidePasses`:
 
@@ -122,7 +122,7 @@ clients that connect without a pause
 | `ConnComes` | A CONNECT, whose first step is the read of its client's Will | `a_connect_is_counted_from_its_first_step` |
 | `HeadIsTried` | `Runtime::line_packet_taken`, `Runtime::line_packet_went` | `a_wide_message_goes_behind_what_waits_in_the_line`, `a_turn_that_takes_no_place_goes_on_to_the_next` |
 | `HeadIsRefused` | `Runtime::defer`, which leaves the turn as it is | `a_wide_message_keeps_its_turn_while_the_subscriptions_change` |
-| `OpensGo` | `Runtime::lifecycle_plan`, which counts them (`Runtime::opens_went`); before a change, `Runtime::before_change` | `the_others_wait_for_one_wide_message` |
+| `OpensGo` | `Runtime::lifecycle_plan`, which counts them (`Runtime::opens_went`); before a change, `Runtime::before_head` | `the_others_wait_for_one_wide_message` |
 | `Release` | `Runtime::look_at_wide_line` | `a_new_wide_message_does_not_pass_a_connect_that_waits`, `clients_that_connect_without_a_pause_do_not_hold_a_wide_message`, `a_connect_that_replaces_the_publisher_is_not_waited_for` |
 | `StoreTakes`, `StoreAnswers` | The groups of the writer and their answers; the store in memory answers in the pass of the command, and nothing is read meanwhile: the count of the owner (`Owner::wide_commands`) tells the end of a wide one, and the others then have the core until a pass finds nothing to do for them, for as long as that one held it at most (`Runtime::the_others_go_on`). What came and is not read yet is in `MWidePasses` | all of them; in memory, `a_flow_of_wide_messages_holds_nobody_for_more_than_one` |
 

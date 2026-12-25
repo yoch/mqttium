@@ -190,7 +190,7 @@ pub(super) fn will(sequence: u64) -> WillIntent {
 /// Reads the inventory once: `items` on the page, then nothing.
 pub(super) fn read(owner: &mut Owner, items: &[WillIntent]) -> Vec<(EffectId, Effect)> {
     let load = applied(owner, Input::DiscoverWills);
-    let [(effect, Effect::LoadWills { limit: 1, .. })] = load.as_slice() else {
+    let [(effect, Effect::LoadWills { .. })] = load.as_slice() else {
         panic!("no read of the inventory: {load:?}");
     };
     applied(
@@ -234,7 +234,7 @@ fn settle(owner: &mut Owner) {
 }
 
 /// The store refuses `operation` for `reason`.
-fn refuse(
+pub(super) fn refuse(
     owner: &mut Owner,
     effect: EffectId,
     operation: OperationId,
@@ -266,12 +266,12 @@ pub(super) fn refused(owner: &mut Owner, reason: RejectReason) -> DeadlineToken 
 }
 
 /// The receipt window registered with the store.
-fn register(owner: &mut Owner) {
+pub(super) fn register(owner: &mut Owner) {
     collect(owner);
 }
 
 /// One collection of receipts, confirmed by the store.
-fn collect(owner: &mut Owner) {
+pub(super) fn collect(owner: &mut Owner) {
     owner.receipts.test_request_sweep();
     let effects = applied(owner, Input::MaintainReceipts);
     let Some((effect, collection)) = effects.iter().find_map(|(effect, value)| match value {
@@ -298,7 +298,7 @@ fn collect(owner: &mut Owner) {
 /// The receipt window registered and full, the first `consumed` receipts
 /// consumed: will 9 is deferred for it, and nothing is read until its retry
 /// deadline, returned.
-fn deferred_for_receipts(owner: &mut Owner, consumed: usize) -> DeadlineToken {
+pub(super) fn deferred_for_receipts(owner: &mut Owner, consumed: usize) -> DeadlineToken {
     register(owner);
     // One Will published first leaves a consumed receipt in the window.
     let (effect, operation, facts) = admission(&read(owner, &[will(8)]));
