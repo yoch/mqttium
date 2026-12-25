@@ -5878,6 +5878,11 @@ impl Owner {
             && let Some(oracle) = oracle.as_deref_mut()
         {
             for (session, stored, awaits) in self.pubsub.qos0_holds_told.drain(..) {
+                // From this step on, the session is read from the store before
+                // anything of it is claimed.
+                if stored {
+                    oracle.mark_ineligible(session);
+                }
                 oracle.hold_qos0(session, stored, awaits);
             }
         }
