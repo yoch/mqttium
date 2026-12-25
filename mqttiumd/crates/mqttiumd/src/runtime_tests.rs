@@ -583,10 +583,6 @@ fn with_runtime_at(
         #[cfg(test)]
         held_results: Vec::new(),
         #[cfg(test)]
-        immediate_reply_off: false,
-        #[cfg(test)]
-        immediate_replies: 0,
-        #[cfg(test)]
         selection_trace: None,
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
@@ -4267,9 +4263,6 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
         seven_qos2(runtime, generation, &mut client);
         runtime.packet(generation, 0x32, publish_body(8)).unwrap();
         until(runtime, |r| r.deferred_ack.is_some());
-        // With test hooks the inline dispatch, and with it the immediate
-        // store result, is compiled off: a held barrier sees the queued path.
-        assert_eq!(runtime.immediate_replies, 0);
         assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
         let mut bytes = vec![0x32, 7];
         bytes.extend_from_slice(&publish_body(9));
@@ -12435,10 +12428,6 @@ fn direct_runtime<'a>(
         #[cfg(test)]
         held_results: Vec::new(),
         #[cfg(test)]
-        immediate_reply_off: false,
-        #[cfg(test)]
-        immediate_replies: 0,
-        #[cfg(test)]
         selection_trace: None,
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
@@ -12889,8 +12878,6 @@ mod idle_shrink_grid;
 mod idle_shrink_retry;
 #[path = "runtime_tests/idle_shrink_wake.rs"]
 mod idle_shrink_wake;
-#[path = "runtime_tests/immediate_reply.rs"]
-mod immediate_reply;
 #[path = "runtime_tests/incomplete_stop.rs"]
 mod incomplete_stop;
 #[path = "runtime_tests/inflight_release.rs"]
@@ -13171,6 +13158,8 @@ mod closed_collection;
 
 #[path = "runtime_tests/page_behind_an_end.rs"]
 mod page_behind_an_end;
+#[path = "runtime_tests/scripted_answers.rs"]
+mod scripted_answers;
 
 #[path = "runtime_tests/will_behind_subscription.rs"]
 mod will_behind_subscription;

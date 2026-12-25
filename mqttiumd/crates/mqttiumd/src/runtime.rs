@@ -2399,13 +2399,7 @@ struct Runtime<'a> {
     held_barrier: Option<ControlResponse>,
     #[cfg(test)]
     held_results: Vec<Input>,
-    /// Test-only switch: the queued variant of the differential harness.
-    #[cfg(test)]
-    immediate_reply_off: bool,
-    /// Selections of a synchronously answered store result (runtime tests).
-    #[cfg(test)]
-    immediate_replies: u64,
-    /// Each selection of `drain_inputs` and the state after it (runtime tests).
+    /// Each selection of `drain_inputs` (runtime tests).
     #[cfg(test)]
     selection_trace: Option<Vec<String>>,
     /// `model-trace`: the session and the two generations of a `takeover`
@@ -9469,8 +9463,6 @@ impl Runtime<'_> {
                         .saturating_add(self.inputs.len() - inputs_before_dispatch)
                         .min(self.limits.drain_steps);
                 }
-                #[cfg(test)]
-                self.trace_state_after_selection();
             }
             if self.timers_dirty {
                 self.drop_ended_timers();

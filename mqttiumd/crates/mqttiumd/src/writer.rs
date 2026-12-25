@@ -2969,10 +2969,6 @@ pub(crate) enum ScriptedReply {
 
 #[cfg(test)]
 thread_local! {
-    /// The incarnation an in-memory volatile store of this thread takes,
-    /// so two stores of one differential test number identically.
-    pub(crate) static TEST_INCARNATION: std::cell::Cell<Option<u64>> =
-        const { std::cell::Cell::new(None) };
     /// The fixed session clock a direct store of this thread boots with.
     pub(crate) static TEST_CLOCK_READING: std::cell::Cell<Option<SessionClockReading>> =
         const { std::cell::Cell::new(None) };
@@ -6402,10 +6398,6 @@ fn open_store_and_epoch(
             // database file on disk.
             let mut random = [0u8; 8];
             getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
-            #[cfg(test)]
-            if let Some(pinned) = TEST_INCARNATION.with(std::cell::Cell::get) {
-                random = pinned.to_be_bytes();
-            }
             let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
             let handle = mqttiumd_store_volatile::VolatileHandle::in_memory(
                 incarnation,

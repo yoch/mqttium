@@ -119,21 +119,17 @@ fn a_planned_set_is_stepped_whole_then_dispatched_once() {
         let members = last_admitted(runtime);
         assert_eq!(expiries(&members), 12, "{members:?}");
         assert_eq!(runtime.owner.lifecycle_count(), 12);
-        let steps: Vec<&String> = trace
-            .iter()
-            .filter(|line| !line.starts_with("state"))
-            .collect();
-        let first = steps
+        let first = trace
             .iter()
             .position(|line| line.contains("ExpireSession"))
             .expect("an expiry was stepped");
         assert!(
-            steps[first..first + 12]
+            trace[first..first + 12]
                 .iter()
                 .all(|line| line.contains("ExpireSession") && line.contains("Applied")),
-            "the set's steps are not consecutive: {steps:#?}"
+            "the set's steps are not consecutive: {trace:#?}"
         );
-        let dispatches: Vec<usize> = steps
+        let dispatches: Vec<usize> = trace
             .iter()
             .enumerate()
             .filter(|(_, line)| line.starts_with("dispatch"))
@@ -141,7 +137,7 @@ fn a_planned_set_is_stepped_whole_then_dispatched_once() {
             .collect();
         assert!(
             dispatches.iter().all(|at| *at < first || *at >= first + 12),
-            "a dispatch between two members: {steps:#?}"
+            "a dispatch between two members: {trace:#?}"
         );
         group(runtime);
         until(runtime, |r| {

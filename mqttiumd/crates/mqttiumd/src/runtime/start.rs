@@ -3461,10 +3461,6 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(test)]
         held_results: Vec::new(),
         #[cfg(test)]
-        immediate_reply_off: false,
-        #[cfg(test)]
-        immediate_replies: 0,
-        #[cfg(test)]
         selection_trace: None,
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
