@@ -117,8 +117,16 @@ fn reload_diff_native_listener() {
     let native = [ListenerAuth::native()];
     assert!(native[0].admits(None, true));
     assert!(!native[0].admits(A, true));
-    let out = run(&native, &native, &[(1, 0, None)], &[None]);
-    assert!(out.is_empty(), "{out:?}");
+    // Its clients enter by their certificate, whatever `allow_anonymous`
+    // says: a reload that changes nothing keeps them and their sessions.
+    let certificates = [ListenerAuth {
+        allow_anonymous: false,
+        ..ListenerAuth::native()
+    }];
+    for scopes in [&native, &certificates] {
+        let out = run(scopes, scopes, &[(1, 0, None)], &[None]);
+        assert!(out.is_empty(), "{out:?}");
+    }
 }
 
 /// Narrowed access rules leave the principal connected and name it for

@@ -77,7 +77,7 @@ impl ListenerAuth {
     #[must_use]
     pub fn admits(&self, principal: Option<&[u8]>, claimed: bool) -> bool {
         let Some(name) = principal else {
-            return self.allow_anonymous;
+            return !self.offered || self.allow_anonymous;
         };
         if !self.offered {
             return false;
