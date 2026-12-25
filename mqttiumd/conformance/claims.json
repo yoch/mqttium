@@ -125,8 +125,8 @@
       },
       "reviewed": {
         "by": "independent review, line A",
-        "at": "9637bfdd4",
-        "witness": "a0692b1f2a94b2ff2e290e0aaf55874793a2c25c105b8d415e3201ec0568ebf2",
+        "at": "8044113f8",
+        "witness": "af5ce8bb882ea63376ec22cead37bc8940525770ed72bc2112ce234d19ae5feb",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -1474,13 +1474,14 @@
       "mutant_does": "When an inbound QoS 2 publication's Message Expiry Interval has actually passed, releasing it suppresses PUBCOMP while unexpired exchanges still receive PUBCOMP",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: the planted defect takes the interval where the topic is taken, and the rest is as before: PUBCOMP is left out only once the interval of that exchange has passed, and the unexpired one still gets its own. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, line A",
+        "at": "22afdac16",
         "witness": "6e1f78a729bb0759b1c46f33c1b970b4bf52ceb91f0d730b11c865d9392347db",
-        "mutant": "e39a70456cf038bfe65daa09e08c25f3babfcf24f692d4035084628a44448592"
+        "mutant": "a337c3ba0e83a123cd921c686cb14ea4becf2cae2a1cec09f0d81b3431c397ac"
       },
       "excludes": "Excludes suppressing the successful same-identifier PUBCOMP after the message has demonstrably expired, or withholding it until the publisher sends another packet."
     },
@@ -2488,15 +2489,16 @@
       "mutant_does": "A live delivery keeps RETAIN 1 for a Retain As Published 0 subscription",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave9 (7ee6d294)"
+        "source": "audit:certify-wave9 (7ee6d294)",
+        "note": "Re-read at the stated commit: RETAIN of a copy claimed with its commit is decided in `InlineClaimPlan::new`; the planted defect now keeps the bit there, in the mask of the stored rows and in that of a retained message at QoS 0. The test is unchanged and reads both messages of each topic at QoS 1."
       },
       "reviewed": {
-        "by": "independent review, wave9",
-        "at": "7ee6d294",
+        "by": "independent review, line A",
+        "at": "22afdac16",
         "witness": "33cbc341cb9e7c2117575312fbda619362c4e19425dd0b173520a137ca09ef9b",
-        "mutant": "a7b04db43f4b4b239e01e0d88c67367077475646ed80b277cf9079443563936a"
+        "mutant": "22d3ad0cd3941fb02126eafa31ce4fc6d376717c5967f674214440268021f699"
       },
-      "excludes": "Excludes forwarding with RETAIN set to a RAP=0 subscriber for either incoming RETAIN value, with a RAP=1 subscription providing the comparison."
+      "excludes": "Excludes forwarding with RETAIN set to a RAP=0 subscription at QoS 1 for either incoming RETAIN value, with a RAP=1 subscription providing the comparison. A subscription at QoS 0 is not read here."
     },
     {
       "version": "5.0",
@@ -2516,14 +2518,15 @@
       "mutant_does": "A live delivery clears RETAIN even for a Retain As Published 1 subscription",
       "review": {
         "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "source": "audit:certify-wave22-drift (cb04a51e)",
+        "note": "Re-read at the stated commit: RETAIN of a copy claimed with its commit is decided in `InlineClaimPlan::new`; the planted defect now clears the bit there, in the mask of the stored rows and in that of a retained message at QoS 0. The test is unchanged and reads both messages of each topic at QoS 1."
       },
-      "excludes": "A broker that always clears or always sets RETAIN on the RAP=1 route would fail the observed sequence of retained and non-retained publications.",
+      "excludes": "A broker that always clears or always sets RETAIN on the RAP=1 route at QoS 1 would fail the observed sequence of retained and non-retained publications. A subscription at QoS 0 is not read here.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, line A",
+        "at": "22afdac16",
         "witness": "5399eba4e5d4704410c7fec2a4e84123d314d100c3080c16a7a05bd3bef9574a",
-        "mutant": "0685abdfb54275c7336ce41c76ee36cdb756d0e754b14cd1e6bffadf28f1c815"
+        "mutant": "3babad66bcbc3c9549335d6eb41289aa835bfd6eb4ce76a0816da6dc7d752c3c"
       }
     },
     {
@@ -5249,15 +5252,15 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the test file has a new helper, which this test does not call."
+        "note": "Re-read at the stated commit: the planted defect keeps RETAIN in the claim plan, in the mask and in the 3.1.1 writer together; without the first place the copy claimed with its commit would still have RETAIN 0. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, share of the memory",
-        "at": "3f8aea755",
+        "by": "independent review, line A",
+        "at": "22afdac16",
         "witness": "d6f193f1e2f0685001d4d57bb0cdcc477ee1b9818c73cbc8a1efd9dadf21f892",
-        "mutant": "af0b16f88e8e4e45b280d8ee917c39dc26e51a6e02f09f3d54a860f451140298"
+        "mutant": "332672802ab76699b45139d33c4b58252c238ef6208f72e59625d00759d17d86"
       },
-      "excludes": "Excludes setting outgoing RETAIN on a live delivery through an established subscription for either incoming RETAIN value."
+      "excludes": "Excludes setting outgoing RETAIN on a live delivery at QoS 1 through an established subscription for either incoming RETAIN value. A subscription at QoS 0 is not read here."
     },
     {
       "version": "5.0",
