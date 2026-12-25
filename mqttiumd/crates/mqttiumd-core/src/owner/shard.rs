@@ -2365,6 +2365,27 @@ mod tests {
         coord: &mut Owner,
         oracle: &mut TestOracle,
     ) -> (EffectId, OperationId, usize, CommitFacts) {
+        let page = will_page(coord, oracle);
+        let sent = stepped(coord, oracle, page);
+        let (effect, recipe) = sent
+            .iter()
+            .find_map(|e| match e.effect() {
+                Effect::Persist { command } => Some((e.id(), command.recipe.get())),
+                _ => None,
+            })
+            .unwrap();
+        let Recipe::WillPublication(will) = recipe.inner_publication() else {
+            panic!("a Will: {recipe:?}");
+        };
+        let facts = CommitFacts::WillPublished {
+            will: will.will,
+            publication: will.publication,
+        };
+        (effect, will.operation, recipe.claims().len(), facts)
+    }
+
+    /// The page with the Will of `t/a`, asked for and not given yet.
+    fn will_page(coord: &mut Owner, oracle: &mut TestOracle) -> Input {
         use crate::contract::will::{WillIntent, WillSpec, WillState};
         let read = stepped(coord, oracle, Input::DiscoverWills);
         let will = WillIntent {
@@ -2385,27 +2406,11 @@ mod tests {
             },
             state: WillState::Pending,
         };
-        let page = Input::WillPage {
+        Input::WillPage {
             effect: read[0].id(),
             items: crate::contract::capacity::BoundedVec::from_slice(&[will], 1).unwrap(),
             next: None,
-        };
-        let sent = stepped(coord, oracle, page);
-        let (effect, recipe) = sent
-            .iter()
-            .find_map(|e| match e.effect() {
-                Effect::Persist { command } => Some((e.id(), command.recipe.get())),
-                _ => None,
-            })
-            .unwrap();
-        let Recipe::WillPublication(will) = recipe.inner_publication() else {
-            panic!("a Will: {recipe:?}");
-        };
-        let facts = CommitFacts::WillPublished {
-            will: will.will,
-            publication: will.publication,
-        };
-        (effect, will.operation, recipe.claims().len(), facts)
+        }
     }
 
     fn stepped(coord: &mut Owner, oracle: &mut TestOracle, input: Input) -> Vec<OwnedEffect> {
@@ -2471,6 +2476,41 @@ mod tests {
                 assert!(!coord.delegated_inline_unknown(SessionId::new(2)));
                 assert_eq!(coord.pending_delegated_inline_count(SessionId::new(2)), 1);
             }
+        }
+    }
+
+    /// A message whose effects find no room gives back the identifiers that its
+    /// claims reserved, whether a PUBLISH or a Will. It is taken again later.
+    #[test]
+    fn a_message_without_room_gives_its_claims_back() {
+        for will in [false, true] {
+            let (mut coord, mut oracle) = leased_cluster();
+            let input = if will {
+                will_page(&mut coord, &mut oracle)
+            } else {
+                publication(1)
+            };
+            let free = NonZeroUsize::new(coord.outbox.free_slots()).unwrap();
+            let taken = coord.outbox.reserve(free).unwrap();
+            let mut sink = Taking(Vec::new());
+            let (refused, _) =
+                coord.step_and_dispatch_with_oracle(input, TURN, &mut sink, &mut oracle);
+            let StepOutcome::NeedCapacity { input, need, .. } = refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(need.resource, Resource::EffectSlots);
+            assert_eq!(oracle.rollbacks, 2, "a Will: {will}");
+            let held = |oracle: &TestOracle| -> Vec<usize> {
+                oracle
+                    .leases
+                    .values()
+                    .map(|lease| lease.in_flight)
+                    .collect()
+            };
+            assert_eq!(held(&oracle), [0, 0]);
+            coord.outbox.release(taken).unwrap();
+            let _ = stepped(&mut coord, &mut oracle, input);
+            assert_eq!(held(&oracle), [1, 1]);
         }
     }
 
