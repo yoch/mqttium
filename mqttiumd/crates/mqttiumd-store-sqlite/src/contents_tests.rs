@@ -1,7 +1,12 @@
 //! A content under its number: what names it, what counts it, and a number
 //! that is given again.
 
-use mqttiumd_lab::store::conformance::{accounts_match_what_is_held, admission_in, publication_id};
+use mqttiumd_contract::ids::{PayloadSeq, PublicationSeq};
+use mqttiumd_contract::outcome::StoreReply;
+use mqttiumd_contract::receipts::MAX_COLLECTION_ROWS;
+use mqttiumd_lab::store::conformance::{
+    accounts_match_what_is_held, admission_in, altered, operation_id, publication_id,
+};
 
 use super::retained_cache_tests::{
     Dir, Ids, claim, create, finish, on_file, release, retained_admission, roomy, route, subscribe,
@@ -205,6 +210,77 @@ fn a_start_refuses_a_content_that_is_not_the_one_it_names() {
             "{damage}: {refused:?}"
         );
     }
+}
+
+/// A payload names one message. That of a message at QoS 2 without receivers has
+/// no content, and no key of a table says that its identity was used. It is refused
+/// to another message all the same: in the group that uses it, from its receipt,
+/// once this one is collected, and after a restart in both cases.
+#[test]
+fn the_identity_of_a_payload_is_used_once() {
+    fn sent(store: &mut SqliteStore, ids: Ids, sequence: u64, names: u64) -> StoreReply {
+        store
+            .apply(&named(ids, route(store), sequence, names))
+            .reply()
+    }
+    fn named(ids: Ids, route: Revision, sequence: u64, names: u64) -> Command {
+        let packet = sequence as u16 + 1;
+        let (source, bytes) = (ids.producer, b"alone");
+        let own = admission_in(ids.epoch, route, source, sequence, packet, bytes, &[]);
+        altered(&own, |admit| {
+            let id = admit.payload.id;
+            admit.payload.id = PayloadId::new(
+                id.incarnation(),
+                id.epoch(),
+                id.owner(),
+                PayloadSeq::new(names),
+            );
+        })
+    }
+    let refused = StoreReply::Outcome(StoreOutcome::RejectedCertain(
+        RejectReason::PreconditionFailed,
+    ));
+    let dir = Dir::new("used-once");
+    let path = dir.db("store");
+    let (mut store, ids) = create(&path, roomy());
+    let rev = route(&store);
+    let group = [named(ids, rev, 1, 1), named(ids, rev, 2, 1)];
+    let both = store.apply_group(&[&group[0], &group[1]]).expect("bounded");
+    assert!(both[0].committed_now());
+    assert_eq!(both[1].reply(), refused, "in its group");
+    assert_eq!(store.snapshot().expect("snapshot").payloads.len(), 0);
+
+    assert_eq!(sent(&mut store, ids, 3, 1), refused, "with its receipt");
+    drop(store);
+    let mut store = SqliteStore::open(&path).expect("opened");
+    assert_eq!(sent(&mut store, ids, 4, 1), refused, "after a restart");
+    assert!(matches!(
+        sent(&mut store, ids, 5, 5),
+        StoreReply::Outcome(StoreOutcome::Committed(_))
+    ));
+
+    let origin = ReceiptOrigin::of(operation_id(ids.epoch, 1));
+    let mut closure = ReceiptClosure::empty(origin);
+    let mut collect = |closure| {
+        let limit = MAX_COLLECTION_ROWS;
+        store.collect_receipts(ReceiptCollection { closure, limit })
+    };
+    collect(closure).expect("begun");
+    closure.through = OperationSeq::new(5);
+    closure.publication_through = PublicationSeq::new(5);
+    closure.payload_through = PayloadSeq::new(5);
+    collect(closure).expect("collected");
+    let state = store.snapshot().expect("snapshot");
+    assert_eq!((state.operations.len(), state.publications.len()), (0, 2));
+
+    assert_eq!(sent(&mut store, ids, 6, 1), refused, "once collected");
+    drop(store);
+    let mut store = SqliteStore::open(&path).expect("opened");
+    assert_eq!(sent(&mut store, ids, 7, 1), refused, "collected, restarted");
+    assert!(matches!(
+        sent(&mut store, ids, 8, 8),
+        StoreReply::Outcome(StoreOutcome::Committed(_))
+    ));
 }
 
 /// The opening has read the whole file, and the recovery trusts it. After a

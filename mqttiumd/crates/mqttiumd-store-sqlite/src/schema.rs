@@ -202,7 +202,6 @@ CREATE INDEX wills_by_client ON wills (client_id);
 CREATE INDEX wills_by_session ON wills (session);
 CREATE INDEX wills_pending ON wills (id) WHERE state = 2;
 CREATE INDEX routes_by_session ON routes (session);
-CREATE INDEX publications_by_payload ON publications (payload);
 CREATE INDEX obligations_by_target_order ON obligations (target, order_rev, publication, idx);
 CREATE INDEX replay_streams_by_cutoff ON replay_streams (session, cutoff_rev);
 ";

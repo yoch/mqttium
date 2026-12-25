@@ -180,16 +180,7 @@ pub(super) fn subscribe(
     let first = command.first_publication;
     let identity = identities(first, MAX_REPLAYS as u64).ok_or(Abort::Fault)?;
     let last = identity(MAX_REPLAYS as u64 - 1);
-    if retained::identity_was_used(
-        conn,
-        meta,
-        caches,
-        delta,
-        update.operation,
-        first,
-        last,
-        None,
-    )? {
+    if retained::identity_was_used(conn, meta, caches, delta, update.operation, first, last)? {
         return refused(RejectReason::PreconditionFailed);
     }
     retained::ensure_loaded(conn, caches)?;
@@ -297,16 +288,7 @@ pub(super) fn page(
     let first = command.first_publication;
     let identity = identities(first, count).ok_or(Abort::Fault)?;
     let last = identity(count - 1);
-    if retained::identity_was_used(
-        conn,
-        meta,
-        caches,
-        delta,
-        command.operation,
-        first,
-        last,
-        None,
-    )? {
+    if retained::identity_was_used(conn, meta, caches, delta, command.operation, first, last)? {
         return refused(failed);
     }
     let cutoff = command.expected_cutoff_rev;

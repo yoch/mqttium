@@ -2321,20 +2321,25 @@ fn recognise_with_meta(
                         .flatten()
                         .is_some_and(|b| b.payload.is_some()) =>
                 {
-                    let payload_id = retained::bounds(recipe)
+                    let publication = retained::bounds(recipe)
                         .ok()
                         .flatten()
-                        .and_then(|b| b.payload)
+                        .map(|b| b.first)
                         .expect("guarded publication payload");
+                    // Other bytes are seen while its own publication has its
+                    // content. Once that has ended they are not, even if a
+                    // replay still holds the content under another name: the
+                    // core sends an operation again as it was, and no key
+                    // leads from a payload to the publications that share it.
                     let stored: Result<Option<Vec<u8>>, _> = conn
                         .prepare_cached(
                             "SELECT y.bytes FROM publications p \
                              JOIN payloads y ON y.number=p.content AND y.id=p.payload \
-                             WHERE p.payload = ?1 LIMIT 1",
+                             WHERE p.id = ?1",
                         )
                         .and_then(|mut statement| {
                             statement
-                                .query_row([payload_id.to_be_bytes().as_slice()], |row| row.get(0))
+                                .query_row([publication.to_be_bytes().as_slice()], |row| row.get(0))
                                 .optional()
                         });
                     match stored {

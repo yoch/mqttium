@@ -330,7 +330,8 @@ pub(super) fn receipt_bounds(
     Ok(Some(bounds))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Whether an operation of the same origin had one of the publications `first` to
+/// `last`, which a replay reserves.
 pub(super) fn identity_was_used(
     conn: &Connection,
     meta: &Meta,
@@ -339,14 +340,11 @@ pub(super) fn identity_was_used(
     operation: OperationId,
     first: PublicationId,
     last: PublicationId,
-    payload: Option<PayloadId>,
 ) -> Result<bool, Fault> {
     let origin = ReceiptOrigin::of(operation);
     if let Some(closure) = receipts::frontier_cached(conn, meta, caches, origin)?
-        && ((!receipts::MUTANT_ALLOW_OLD_PUBLICATION
-            && first.sequence() <= closure.publication_through)
-            || (!receipts::MUTANT_ALLOW_OLD_PAYLOAD
-                && payload.is_some_and(|p| p.sequence() <= closure.payload_through)))
+        && !receipts::MUTANT_ALLOW_OLD_PUBLICATION
+        && first.sequence() <= closure.publication_through
     {
         return Ok(true);
     }
@@ -364,37 +362,29 @@ pub(super) fn identity_was_used(
     if live {
         return Ok(true);
     }
-    if let Some(payload) = payload
-        && exists(
-            conn,
-            "SELECT 1 FROM publications WHERE payload=?1",
-            &payload.to_be_bytes(),
-        )?
-    {
-        return Ok(true);
-    }
     let witness_hit = if let Some(existing) = caches.witnesses.get(&origin) {
-        existing.matches(origin, first, last, payload)
+        existing.matches(origin, first, last, None)
     } else {
         let loaded = OriginWitness::load(conn, origin)?;
         caches
             .insert_witness(origin, loaded)
-            .matches(origin, first, last, payload)
+            .matches(origin, first, last, None)
     };
     if witness_hit {
         return Ok(true);
     }
     for &(staged_origin, stored) in &delta.witnesses {
-        if staged_origin == origin
-            && (first <= stored.last && stored.first <= last
-                || payload.is_some() && payload == stored.payload)
-        {
+        if staged_origin == origin && first <= stored.last && stored.first <= last {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// Whether an operation of the same origin had this publication or this payload,
+/// which have the origin of `operation`. No key is the identity of a payload: a
+/// receipt says that it was used, and the frontier of its origin says so once the
+/// receipt is collected.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn single_identity_was_used(
     conn: &Connection,
@@ -423,15 +413,6 @@ pub(super) fn single_identity_was_used(
             &publication.to_be_bytes(),
         )?
     {
-        return Ok(true);
-    }
-    // `publications_by_payload` is non-unique, and no key of a table is the
-    // identity of a payload; this read enforces it.
-    if exists(
-        conn,
-        "SELECT 1 FROM publications WHERE payload = ?1",
-        &payload.to_be_bytes(),
-    )? {
         return Ok(true);
     }
     let witness_hit = if let Some(existing) = caches.witnesses.get(&origin) {
