@@ -3,7 +3,7 @@
 @@ -1025,10 +1025,12 @@
              }
              Change::Wait { will, retry } => {
-                 // The one whose turn it is keeps it, and the pass its place.
+                 // For the one whose turn it is, the pass keeps its place.
                  if self.wills.read.take().is_none_or(|read| !read.turn) {
 -                    self.wills.after = Some(just_before(will));
 +                    // MUTANT receipt-to-the-next-will: the pass goes on with

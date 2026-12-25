@@ -192,7 +192,7 @@ impl State {
     }
     /// Whether none may go for now, whatever its receivers.
     fn held(&self) -> bool {
-        self.gated || self.flights.len() >= MAX_UNANSWERED
+        self.gated || self.waits || self.flights.len() >= MAX_UNANSWERED
     }
     /// Whether `will` waits for its turn, or for the read that this gives it.
     fn in_line(&self, will: OperationId) -> bool {
@@ -1024,7 +1024,7 @@ impl Owner {
                 self.receipts.will_waits = false;
             }
             Change::Wait { will, retry } => {
-                // The one whose turn it is keeps it, and the pass its place.
+                // For the one whose turn it is, the pass keeps its place.
                 if self.wills.read.take().is_none_or(|read| !read.turn) {
                     self.wills.after = Some(just_before(will));
                 }

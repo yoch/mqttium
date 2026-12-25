@@ -536,24 +536,27 @@ fn a_wide_will_refused_again_and_again_holds_no_other() {
     assert!(!owner.wide_will_waits(), "one is there twice");
 }
 
-/// A policy reload holds the Wills in their turn: it ends, and the one whose
-/// turn it was keeps its place.
+/// A policy reload holds the Wills in their turn, or one waits for a receipt:
+/// the turn ends, and the one whose turn it was keeps its place.
 #[test]
 fn wills_that_are_held_keep_no_turn() {
-    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
-    owner.set_wide_place(WidePlace::Nobody);
-    let stored = to_many(2);
-    assert!(passes(&mut owner, &stored[..2]).is_none());
-    owner.set_wide_place(THEIR_TURN);
-    owner.set_will_gated(true);
-    assert!(!owner.is_turn_of_wills());
-    owner.set_wide_place(WidePlace::Nobody);
-    assert!(!owner.wide_will_waits(), "none may go");
-    owner.set_will_gated(false);
-    for next in 0..2 {
-        assert!(owner.wide_will_waits());
+    let receipt: fn(&mut Owner, bool) = |owner, waits| owner.wills.waits = waits;
+    for hold in [receipt, Owner::set_will_gated] {
+        let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+        owner.set_wide_place(WidePlace::Nobody);
+        let stored = to_many(2);
+        assert!(passes(&mut owner, &stored[..2]).is_none());
         owner.set_wide_place(THEIR_TURN);
-        stored_next(&mut owner, &stored[next..2], &stored[next]);
+        hold(&mut owner, true);
+        assert!(!owner.is_turn_of_wills());
+        owner.set_wide_place(WidePlace::Nobody);
+        assert!(!owner.wide_will_waits(), "none may go");
+        hold(&mut owner, false);
+        for next in 0..2 {
+            assert!(owner.wide_will_waits());
+            owner.set_wide_place(THEIR_TURN);
+            stored_next(&mut owner, &stored[next..2], &stored[next]);
+        }
     }
 }
 
