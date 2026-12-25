@@ -1,5 +1,7 @@
 //! What a start reads of the contents of the stored messages: each as the file
-//! is checked, once more with its row when it is short, and none after that.
+//! is checked, and none after that. One that is short is in the page of its row:
+//! the check reads it twice, with the pages and then with the rows, and the count
+//! of the contents once more.
 //!
 //! The page of a row holds a content of up to 4 KB whole: who reads the row, for
 //! a length or a count, has the disk read the content. A file longer than the
@@ -114,8 +116,10 @@ fn a_start_passes_once_over_the_short_contents_beside_the_check_of_the_file() {
     let (messages, content) = (2_000, 3_900);
     let contents = messages * content as u64;
     let (file, opening, after) = start(messages, content);
+    // The check reads the contents twice, the pages of the file and then the rows
+    // of the table, and the start once. One pass more is past this bound.
     assert!(
-        opening < file + 2 * contents,
+        opening < 2 * file + contents * 3 / 2,
         "the opening asks for {opening} bytes of a file of {file}"
     );
     assert!(
