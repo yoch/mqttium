@@ -1445,15 +1445,12 @@ fn pubrel(version: Version, body: &[u8]) -> Result<Packet, Error> {
     if !matches!(reason, 0 | 0x92) {
         return Err(protocol("InvalidPubrelReason"));
     }
-    let props = if input.is_empty() {
-        Properties::default()
-    } else {
-        properties(&mut input, Context::Acknowledge)?
-    };
-    input.end()?;
-    if reason != 0 || props.unsupported {
-        return Err(unsupported("PubrelOutsideProfile"));
+    if !input.is_empty() {
+        properties(&mut input, Context::Acknowledge)?;
     }
+    input.end()?;
+    // With either reason the client ends the exchange, and a PUBREL is
+    // always answered by a PUBCOMP (MQTT-4.3.3-11).
     Ok(Packet::Core(InboundPacket::Pubrel { packet_id }))
 }
 
@@ -4370,6 +4367,43 @@ mod tests {
                     packet_id: InboundPacketId::new(7).unwrap()
                 })
             );
+        }
+    }
+
+    /// Every Reason Code a client may give, packet by packet (MQTT 5 tables
+    /// 3-4 to 3-7, and 3-10 where a client is the sender), is taken; the
+    /// others are a Protocol Error. No code of an AUTH is served, since no
+    /// authentication method is ever agreed.
+    #[test]
+    fn every_reason_code_a_client_may_send_is_taken_and_no_other() {
+        const PUBLISH_ANSWER: &[u8] = &[0, 0x10, 0x80, 0x83, 0x87, 0x90, 0x91, 0x97, 0x99];
+        const RELEASE: &[u8] = &[0, 0x92];
+        const DISCONNECT: &[u8] = &[
+            0, 4, 0x80, 0x81, 0x82, 0x83, 0x90, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+        ];
+        for (name, first, before, legal) in [
+            ("PUBACK", 0x40, &[0, 7][..], PUBLISH_ANSWER),
+            ("PUBREC", 0x50, &[0, 7], PUBLISH_ANSWER),
+            ("PUBREL", 0x62, &[0, 7], RELEASE),
+            ("PUBCOMP", 0x70, &[0, 7], RELEASE),
+            ("DISCONNECT", 0xe0, &[], DISCONNECT),
+            ("AUTH", 0xf0, &[], &[]),
+        ] {
+            for reason in 0..=u8::MAX {
+                // Without a property length, then with an empty one.
+                for after in [&[][..], &[0]] {
+                    let decoded = decode(first, &[before, &[reason], after].concat(), BOUNDS);
+                    if legal.contains(&reason) {
+                        assert!(decoded.is_ok(), "{name} {reason:#04x}: {decoded:?}");
+                    } else {
+                        assert_eq!(
+                            decoded.unwrap_err().kind(),
+                            ErrorKind::Protocol,
+                            "{name} {reason:#04x}"
+                        );
+                    }
+                }
+            }
         }
     }
 
