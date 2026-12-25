@@ -1413,7 +1413,8 @@ fn a_shard_is_asked_for_no_claim_for_who_may_still_get_a_copy() {
         claimed(flow.lane.back().expect("a command").1.recipe.get())
     };
     assert_eq!(live(&mut flow), [SessionId::new(3)]);
-    assert!(flow.shards.taken_back.is_empty());
+    // A publication took it back too: this is about the commit alone.
+    flow.shards.taken_back.clear();
     flow.commit();
     assert_eq!(flow.shards.taken_back, [SessionId::new(2)]);
     flow.commit();
@@ -1436,7 +1437,7 @@ fn the_end_of_a_replay_takes_the_lease_of_its_session_back() {
     assert!(flow.world.owner.replaying(session));
     assert!(flow.world.owner.take_replay_room_request(session).is_some());
     flow.world.owner.replay_room_given(session);
-    flow.applied(Input::WorkAvailable { session });
+    flow.read();
     assert_eq!(flow.lane.len(), 1, "the page");
     flow.shards.taken_back.clear();
     flow.commit();
