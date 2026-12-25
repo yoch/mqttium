@@ -407,16 +407,42 @@ fn a_will_to_many_receivers_waits_for_the_turn_of_the_wills() {
     assert!(!owner.is_turn_of_wills());
 }
 
-/// Their turn comes while a pass is under way, which has put a Will off
-/// already: the turn lasts until the next pass has read it.
+/// Their turn comes in the middle of a pass, which has put a Will off already:
+/// that one goes before the rest of the pass. The place is kept no longer than
+/// it takes to find it.
+#[test]
+fn the_turn_of_the_wills_begins_with_the_oldest() {
+    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+    owner.set_wide_place(WidePlace::Nobody);
+    let stored = to_many(1);
+    assert!(read_on(&mut owner, &stored).is_empty());
+    assert!(owner.wide_will_waits());
+    owner.set_wide_place(THEIR_TURN);
+    stored_next(&mut owner, &stored, &stored[0]);
+    assert!(!owner.is_turn_of_wills());
+    stored_next(&mut owner, &stored[1..], &stored[1]);
+}
+
+/// Their turn comes while a page is read: the end of that pass is not the end
+/// of the turn, for the Will that waited may be before the page.
 #[test]
 fn the_turn_of_the_wills_lasts_until_a_whole_pass() {
     let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
     owner.set_wide_place(WidePlace::Nobody);
     let stored = to_many(1);
     assert!(read_on(&mut owner, &stored).is_empty());
+    let load = applied(&mut owner, Input::DiscoverWills);
     owner.set_wide_place(THEIR_TURN);
-    stored_next(&mut owner, &stored, &stored[1]);
+    let page = Input::WillPage {
+        effect: load[0].0,
+        items: BoundedVec::from_slice(&stored[1..], 1).expect("one"),
+        next: None,
+    };
+    let effects = applied(&mut owner, page);
+    assert!(owner.holds_will_of(&stored[1].client_id));
+    let (effect, operation, facts) = admission(&effects);
+    let outcome = StoreOutcome::Committed(facts);
+    answered(&mut owner, effect, operation, outcome);
     assert!(owner.is_turn_of_wills());
     stored_next(&mut owner, &stored[..1], &stored[0]);
     assert!(!owner.is_turn_of_wills());

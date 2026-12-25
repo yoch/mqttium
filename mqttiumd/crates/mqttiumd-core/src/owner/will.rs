@@ -133,8 +133,10 @@ pub(super) struct State {
     /// A Will was put off since the last turn of the Wills: it waits for the
     /// next one, which owes that read (`Owner::set_wide_place`).
     wide: bool,
-    /// The pass under way began in their turn, and ends it.
-    in_turn: bool,
+    /// Their turn has come: the pass under way ends with its page, and the
+    /// next one, from the inventory's start, is the first that the turn waits
+    /// for. It finds the Will that waited the longest before the others.
+    turn_begins: bool,
     /// The pass waits where it is, before a Will that found no receipt
     /// (`Change::Wait`), for a collection of receipts.
     waits: bool,
@@ -174,7 +176,7 @@ impl State {
             retry: None,
             fanout: false,
             wide: false,
-            in_turn: false,
+            turn_begins: false,
             waits: false,
             receipts: false,
             stored: false,
@@ -198,7 +200,9 @@ impl State {
             }
             GoesOn::Read(next) => {
                 self.read = None;
-                self.after = next.filter(|&next| self.newer.is_none_or(|newer| next < newer));
+                self.after = next.filter(|&next| {
+                    !self.turn_begins && self.newer.is_none_or(|newer| next < newer)
+                });
                 self.rescan |= self.after != next;
             }
         }
@@ -483,20 +487,18 @@ impl Owner {
     /// Their turn begins: those that waited for it are read again.
     pub(super) fn wills_have_their_turn(&mut self) {
         self.wills.wide = false;
-        // The pass under way may have put one of them off already.
-        self.wills.in_turn = false;
+        self.wills.turn_begins = true;
+        self.wills.after = None;
         self.wills.rescan = true;
         self.wills.due = true;
     }
-    /// The pass goes on with `to`. Its end is that of the turn it began in:
-    /// none of the Wills needed the place.
+    /// The pass goes on with `to`. If it began in their turn, its end is that of
+    /// the turn: none of them needed the place.
     fn will_pass_goes_on(&mut self, to: GoesOn) -> Result<(), CoreFault> {
         self.wills.go_on(to)?;
-        if self.wills.in_turn && self.wills.read.is_none() && self.wills.after.is_none() {
-            self.wills.in_turn = false;
-            if self.is_turn_of_wills() {
-                self.wide_place = WidePlace::Nobody;
-            }
+        let ended = self.wills.read.is_none() && self.wills.after.is_none();
+        if ended && !self.wills.turn_begins && self.is_turn_of_wills() {
+            self.wide_place = WidePlace::Nobody;
         }
         Ok(())
     }
@@ -963,7 +965,7 @@ impl Owner {
                     self.wills.fanout = false;
                     self.wills.receipts = false;
                     self.wills.stored = false;
-                    self.wills.in_turn = self.is_turn_of_wills();
+                    self.wills.turn_begins = false;
                     let (incarnation, epoch) = (self.incarnation, self.epoch);
                     let next = self.counters.operation;
                     self.wills.newer =

@@ -1265,7 +1265,9 @@ be longer:
 - A SUBSCRIBE or an UNSUBSCRIBE of more than 8 filters is given to the store in
   several requests, and each may wait for one of these commits.
 - A client that connects again while its former connection has such messages
-  waiting waits until they are stored.
+  waiting, or a Will to that many receivers, waits until they are stored. With
+  many before them that may take longer than its CONNECT may wait
+  (`mqttiumd_connect_timeout`), and it has to connect again.
 - In the mode `volatile` the broker does nothing else during such a commit. The
   others then come first, for as long as it took at most: if what they sent
   takes longer to serve, some of them wait for one more.
