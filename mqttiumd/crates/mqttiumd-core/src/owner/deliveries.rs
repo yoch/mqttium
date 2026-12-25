@@ -1233,6 +1233,18 @@ impl Deliveries {
         Ok(())
     }
 
+    /// Takes every row out, in no order.
+    pub(super) fn take_all(&mut self) -> alloc::vec::Vec<Delivery> {
+        let taken: alloc::vec::Vec<_> = self.rows.iter().map(|(i, d)| (i, d.clone())).collect();
+        taken
+            .into_iter()
+            .map(|(index, delivery)| {
+                self.remove(index);
+                delivery
+            })
+            .collect()
+    }
+
     pub(super) fn remove(&mut self, index: usize) {
         self.released += 1;
         let row = &self.rows[index];

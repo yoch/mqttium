@@ -1557,6 +1557,7 @@ impl World {
             handles,
             shard_limits,
             (runtime.access.clone(), runtime.owner.access_revision()),
+            runtime.owner.hand_over_claims(),
             self.limits,
             runtime.events.clone(),
             runtime.clock.clone(),

@@ -83,6 +83,7 @@ fn build(name: &str) -> Built {
             max_payload_bytes: PayloadBytes::new(1024),
         },
         (Arc::new(mqttiumd_contract::access::AllowAll), 0),
+        Default::default(),
         Limits::BOUNDED,
         events,
         boot.clock,

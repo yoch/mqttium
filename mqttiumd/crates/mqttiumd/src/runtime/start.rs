@@ -2790,6 +2790,7 @@ pub(super) fn run_inner_with(
                 store_handles,
                 shard_limits,
                 (runtime.access.clone(), runtime.owner.access_revision()),
+                runtime.owner.hand_over_claims(),
                 limits,
                 events.clone(),
                 runtime.clock.clone(),

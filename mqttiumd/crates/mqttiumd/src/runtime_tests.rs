@@ -781,6 +781,7 @@ fn with_runtime_at(
                 runtime.writer.threaded_mut().take_shard_handles(),
                 runtime.owner.shard_limits().unwrap(),
                 (runtime.access.clone(), runtime.owner.access_revision()),
+                runtime.owner.hand_over_claims(),
                 Limits::BOUNDED,
                 runtime.events.clone(),
                 runtime.clock.clone(),

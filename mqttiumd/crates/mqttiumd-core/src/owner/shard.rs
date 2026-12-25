@@ -17,7 +17,7 @@ use core::num::{NonZeroU32, NonZeroUsize};
 use super::connections::Connection;
 use super::deliveries::{Delivery, Phase};
 use super::pubsub::{Emission, LiveMessage, carried_bytes};
-use super::{Draft, Owner, OwnerConfig, OwnerRefused, Stop};
+use super::{Draft, Owner, OwnerConfig, OwnerRefusal, OwnerRefused, Stop};
 use crate::contract::access::SharedAccess;
 use crate::contract::capacity::{CapacityNeed, PayloadBytes, Resource, WakeCondition};
 use crate::contract::effects::{Effect, EffectReservation, EffectSink, Input, Outbox};
@@ -40,6 +40,20 @@ pub struct ShardLimits {
     pub max_targets: u32,
     pub max_topic_bytes: u32,
     pub max_payload_bytes: PayloadBytes,
+}
+
+/// The stored messages that a start found with a claim, without their content.
+/// The shard that serves their session holds them from its first turn: it gives
+/// none of their Packet Identifiers to another message (ADR 0028).
+#[derive(Debug, Default)]
+pub struct RecoveredClaims(Vec<Delivery>);
+
+impl RecoveredClaims {
+    /// Takes out those of the sessions that `served` says.
+    #[must_use]
+    pub fn take(&mut self, served: impl Fn(SessionId) -> bool) -> Self {
+        Self(self.0.extract_if(.., |d| served(d.target)).collect())
+    }
 }
 
 /// Progress required for this generation's already observed delivery ACKs.
@@ -208,6 +222,8 @@ impl Owner {
     /// `access` is the policy in force and its revision
     /// (`Owner::access_revision`). A shard has no policy of its own: one
     /// that was told none would allow everything.
+    ///
+    /// `claims` are those of the sessions that this shard is to serve.
     #[expect(
         clippy::result_large_err,
         reason = "a refusal hands the box back by value, matching Owner::new"
@@ -217,8 +233,16 @@ impl Owner {
         outbox: Outbox,
         limits: ShardLimits,
         access: (SharedAccess, u64),
+        claims: RecoveredClaims,
     ) -> Result<Self, OwnerRefused> {
         let mut owner = Self::with_exchanges(config, NonZeroU32::MIN, outbox)?;
+        for claimed in claims.0 {
+            if owner.pubsub.deliveries.push(claimed).is_err() {
+                let reason = OwnerRefusal::TooManyClaims;
+                let outbox = owner.outbox;
+                return Err(OwnerRefused { outbox, reason });
+            }
+        }
         owner.shard_set_access(access.0, access.1);
         owner.recovery = None;
         owner.epoch_recovered = true;
@@ -240,6 +264,13 @@ impl Owner {
     /// `DeliveryShard` owners.
     pub fn enable_delegated_deliveries(&mut self) {
         self.delegated_deliveries = true;
+    }
+
+    /// Gives away the claims that the recovery found, once it is complete and
+    /// before a client connects. The shards serve them from here on.
+    #[must_use]
+    pub fn hand_over_claims(&mut self) -> RecoveredClaims {
+        RecoveredClaims(self.pubsub.deliveries.take_all())
     }
 
     /// The next message to the delivery shard of `connection` attaches it. A
@@ -1057,8 +1088,8 @@ mod tests {
         EffectSink, OwnedEffect, OwnerAuthority, RecoveredFact, SubmitResult,
     };
     use crate::contract::ids::{
-        AccountId, EffectId, InboundPacketId, LogicalDuration, LogicalOwnerId, RunEpoch,
-        StoreIncarnation,
+        AccountId, EffectId, InboundPacketId, LogicalDuration, LogicalOwnerId, OperationSeq,
+        PublicationId, PublicationSeq, RunEpoch, StoreIncarnation,
     };
     use crate::contract::message_expiry::MessageTime;
     use crate::contract::outcome::{
@@ -1223,8 +1254,8 @@ mod tests {
         build_cluster_under((Arc::new(crate::contract::access::AllowAll), 0))
     }
 
-    /// `build_cluster`, whose shards are built under `access`.
-    fn build_cluster_under(access: (SharedAccess, u64)) -> (Owner, Owner, Owner) {
+    /// The boxes of a coordinator and of two shards.
+    fn boxes() -> [Outbox; 3] {
         let inc = StoreIncarnation::new(1);
         let epoch = RunEpoch::new(2);
         let mut opening = EpochOpening::new(inc, StartupNonce::new([9; 16]));
@@ -1250,18 +1281,23 @@ mod tests {
         let box2 = authority
             .create_outbox(LogicalOwnerId::new(2), slots, nz(8))
             .unwrap();
+        [box0, box1, box2]
+    }
 
-        let mut coord = Owner::new(test_config(), box0).unwrap();
+    /// The coordinator of a start that finds `stored`, the messages of the
+    /// session 2, with its shards if `sharded`.
+    fn recovered(outbox: Outbox, sharded: bool, stored: &[WorkItem]) -> Owner {
+        let (incarnation, epoch) = (StoreIncarnation::new(1), RunEpoch::new(2));
+        let mut coord = Owner::new(test_config(), outbox).unwrap();
         coord.enable_session_lifecycle();
         coord.enable_inline_claims();
-        coord.enable_delegated_deliveries();
+        if sharded {
+            coord.enable_delegated_deliveries();
+        }
 
-        let mut facts = crate::contract::capacity::BoundedVec::with_capacity(16).unwrap();
+        let mut facts = crate::contract::capacity::BoundedVec::with_capacity(32).unwrap();
         facts
-            .try_push(RecoveredFact::Epoch {
-                incarnation: inc,
-                epoch,
-            })
+            .try_push(RecoveredFact::Epoch { incarnation, epoch })
             .unwrap();
         facts
             .try_push(RecoveredFact::Limits {
@@ -1299,10 +1335,30 @@ mod tests {
                 })
                 .unwrap();
         }
+        for item in stored {
+            let fact = RecoveredFact::OutboundDelivery {
+                delivery: item.delivery,
+                target: item.target,
+                target_revision: item.target_revision,
+                qos: item.qos,
+                claim: item.claim,
+                expiry: None,
+                cause: item.cause,
+                order_rev: item.order_rev,
+            };
+            facts.try_push(fact).unwrap();
+        }
         assert!(matches!(
             coord.step(Input::Recovery { facts, last: true }, TURN),
             StepOutcome::Applied { .. }
         ));
+        coord
+    }
+
+    /// `build_cluster`, whose shards are built under `access`.
+    fn build_cluster_under(access: (SharedAccess, u64)) -> (Owner, Owner, Owner) {
+        let [box0, box1, box2] = boxes();
+        let mut coord = recovered(box0, true, &[]);
         let mut sink = Taking(Vec::new());
         // Bind producer S1 on gen 10, subscribers S2 on gen 20, S3 on gen 30.
         for (cid, g) in [(b"pub1" as &[u8], 10u64), (b"sub2", 20), (b"sub3", 30)] {
@@ -1342,9 +1398,17 @@ mod tests {
             coord.shard_attached(connection);
         }
         let limits = coord.shard_limits().unwrap();
-        let mut shard1 =
-            Owner::new_delivery_shard(test_config(), box1, limits, access.clone()).unwrap();
-        let mut shard2 = Owner::new_delivery_shard(test_config(), box2, limits, access).unwrap();
+        let mut shard1 = Owner::new_delivery_shard(
+            test_config(),
+            box1,
+            limits,
+            access.clone(),
+            Default::default(),
+        )
+        .unwrap();
+        let mut shard2 =
+            Owner::new_delivery_shard(test_config(), box2, limits, access, Default::default())
+                .unwrap();
         shard1
             .shard_attach_session(
                 SessionId::new(2),
@@ -2709,5 +2773,319 @@ mod tests {
             "the stored row goes first"
         );
         shard.pubsub.assert_indices_kept();
+    }
+
+    /// The messages stored for session 2, the owner that serves it, and what
+    /// this one asked: the store does it in this order, one at a time.
+    struct Shelf {
+        rows: Vec<WorkItem>,
+        owner: Owner,
+        sharded: bool,
+        asked: alloc::collections::VecDeque<OwnedEffect>,
+        /// The messages given to the client, by their numbers.
+        sent: Vec<u8>,
+    }
+
+    impl Shelf {
+        const TARGET: SessionId = SessionId::new(2);
+        const CONNECTION: ConnectionKey = ConnectionKey {
+            session: Self::TARGET,
+            generation: ConnectionGeneration::new(21),
+        };
+
+        /// The broker starts and finds `rows`, whose claims are those of the
+        /// run before. The client comes and takes `window` messages at a time,
+        /// from a shard if `sharded`.
+        fn starts(mut rows: Vec<WorkItem>, sharded: bool, window: u16) -> Self {
+            for claim in rows.iter_mut().filter_map(|row| row.claim.as_mut()) {
+                claim.operation = OperationId::new(
+                    StoreIncarnation::new(1),
+                    RunEpoch::new(1),
+                    LogicalOwnerId::new(1),
+                    claim.operation.sequence(),
+                );
+            }
+            let [box0, box1, _] = boxes();
+            let mut owner = recovered(box0, sharded, &rows);
+            let connection = Self::CONNECTION.generation;
+            if sharded {
+                let access = (Arc::new(crate::contract::access::AllowAll) as _, 0);
+                let limits = owner.shard_limits().unwrap();
+                let claims = owner.hand_over_claims();
+                owner =
+                    Owner::new_delivery_shard(test_config(), box1, limits, access, claims).unwrap();
+                let reader = Reader::anonymous(b"sub2");
+                let revision = Revision::new(1);
+                owner
+                    .shard_attach_session(Self::TARGET, reader, revision, connection, window, 4096)
+                    .unwrap();
+            }
+            let mut run = Self {
+                rows,
+                owner,
+                sharded,
+                asked: Default::default(),
+                sent: Vec::new(),
+            };
+            if !sharded {
+                run.step(Input::Packet {
+                    connection,
+                    ingress_order: 1,
+                    packet: InboundPacket::ConnectResume {
+                        client_id: bytes(b"sub2"),
+                    },
+                });
+                run.step(Input::ConnectionSettings {
+                    connection,
+                    receive_maximum: window,
+                    maximum_packet_size: 4096,
+                });
+            }
+            run
+        }
+
+        /// The message `number`, at its place, with the claim that gives it
+        /// `identifier`.
+        fn message(number: u8, identifier: Option<u16>) -> WorkItem {
+            let (store, run) = (StoreIncarnation::new(1), RunEpoch::new(1));
+            let sequence = u64::from(number);
+            WorkItem {
+                delivery: DeliveryId {
+                    publication: PublicationId::new(
+                        store,
+                        run,
+                        LogicalOwnerId::new(0),
+                        PublicationSeq::new(sequence),
+                    ),
+                    index: 0,
+                },
+                target: Self::TARGET,
+                target_revision: Revision::new(1),
+                qos: Qos::AtLeastOnce,
+                cause: crate::contract::command::DeliveryCause::LiveExact,
+                retain: false,
+                expiry: None,
+                properties: None,
+                topic: bytes(b"t/a"),
+                payload: bytes(&[number]),
+                claim: identifier.map(|identifier| DeliveryClaim {
+                    operation: OperationId::new(
+                        store,
+                        run,
+                        LogicalOwnerId::new(1),
+                        OperationSeq::new(sequence),
+                    ),
+                    packet_id: OutboundPacketId::new(identifier).unwrap(),
+                    await_pubcomp: false,
+                }),
+                order_rev: Revision::new(sequence),
+            }
+        }
+
+        /// The message `number` is stored, and the owner is told to read.
+        fn stored(&mut self, number: u8) {
+            self.rows.push(Self::message(number, None));
+            if self.sharded {
+                self.owner.shard_notify_dirty(Self::TARGET, false);
+            } else {
+                self.owner.mark_session_dirty(Self::TARGET, true);
+            }
+        }
+
+        fn step(&mut self, input: Input) {
+            let mut sink = Taking(Vec::new());
+            let (outcome, _) = self.owner.step_and_dispatch(input, TURN, &mut sink);
+            assert!(
+                matches!(outcome, StepOutcome::Applied { .. }),
+                "{outcome:?}, once sent {:?}",
+                self.sent
+            );
+            for effect in sink.0 {
+                match effect.effect() {
+                    Effect::Persist { .. } | Effect::LoadWork { .. } => {
+                        self.asked.push_back(effect)
+                    }
+                    Effect::EmitPublish { payload, .. } => self.sent.push(payload.as_slice()[0]),
+                    _ => {}
+                }
+            }
+        }
+
+        fn work(&mut self) {
+            self.step(Input::WorkAvailable {
+                session: Self::TARGET,
+            });
+        }
+
+        /// The turns that the adapter gives to the session.
+        fn works(&mut self) {
+            for _ in 0..50 {
+                if !self.owner.has_ready_work(Self::TARGET) {
+                    return;
+                }
+                self.work();
+            }
+            panic!("no end: {:?}, sent {:?}", self.asked, self.sent);
+        }
+
+        /// The store does all that is asked, and the owner goes on each time.
+        fn does_all(&mut self) {
+            for _ in 0..60 {
+                if self.asked.is_empty() {
+                    return;
+                }
+                self.does(true);
+            }
+            panic!("no end: {:?}, sent {:?}", self.asked, self.sent);
+        }
+
+        /// The store does what was asked first, and the owner goes on.
+        /// `written`: its commit succeeds.
+        fn does(&mut self, written: bool) {
+            self.answers(written);
+            self.works();
+        }
+
+        /// The store does what was asked first.
+        fn answers(&mut self, written: bool) {
+            let effect = self.asked.pop_front().expect("something is asked");
+            let id = effect.id();
+            let (operation, outcome) = match effect.effect() {
+                Effect::LoadWork { limit, after, .. } => {
+                    let rest = self.rows.iter();
+                    let rest = rest.filter(|row| after.is_none_or(|after| row.cursor() > after));
+                    let rest: Vec<_> = rest.cloned().collect();
+                    let page = &rest[..rest.len().min(*limit as usize)];
+                    let next = page.last().filter(|_| page.len() < rest.len());
+                    let next = next.map(WorkItem::cursor);
+                    let items = crate::contract::capacity::BoundedVec::from_slice(page, page.len());
+                    self.step(Input::WorkPage {
+                        effect: id,
+                        session: Self::TARGET,
+                        items: items.unwrap(),
+                        next,
+                        left_out: 0,
+                        frontier: None,
+                        read_rev: Revision::new(99),
+                    });
+                    return;
+                }
+                Effect::Persist { command } => match command.recipe.get() {
+                    _ if !written => {
+                        let operation = command.recipe.operation();
+                        (operation, StoreOutcome::PendingOrUnknown)
+                    }
+                    Recipe::ClaimDelivery(claim) => {
+                        let (operation, packet_id) = (claim.operation, claim.packet_id);
+                        let given = |row: &WorkItem| row.claim.map(|claim| claim.packet_id);
+                        let taken = self.rows.iter().any(|row| given(row) == Some(packet_id));
+                        let mut rows = self.rows.iter_mut();
+                        let row = rows.find(|row| row.delivery == claim.delivery).unwrap();
+                        let outcome = if taken || row.claim.is_some() {
+                            StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
+                        } else {
+                            row.claim = Some(DeliveryClaim {
+                                operation,
+                                packet_id,
+                                await_pubcomp: false,
+                            });
+                            StoreOutcome::Committed(CommitFacts::DeliveryClaimed {
+                                delivery: claim.delivery,
+                                target: claim.target,
+                                packet_id,
+                                claim: operation,
+                            })
+                        };
+                        (operation, outcome)
+                    }
+                    Recipe::FinishDelivery(finish) => {
+                        self.rows.retain(|row| row.delivery != finish.delivery);
+                        let facts = CommitFacts::DeliveryFinished {
+                            delivery: finish.delivery,
+                            target: finish.target,
+                            packet_id: finish.packet_id,
+                            claim: finish.claim,
+                        };
+                        (finish.operation, StoreOutcome::Committed(facts))
+                    }
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            };
+            self.step(answer(id, operation, outcome));
+        }
+
+        fn acknowledges(&mut self, packet_id: OutboundPacketId) {
+            let target = self.owner.puback_target(Self::CONNECTION, packet_id);
+            self.step(Input::ObservedPuback {
+                connection: Self::CONNECTION,
+                packet_id,
+                reason: 0,
+                target,
+            });
+        }
+    }
+
+    /// After a start, the messages of a session are read in pages. No Packet
+    /// Identifier is given that a message of a page not read yet holds: the
+    /// store would refuse it, and the message would wait for the next
+    /// connection.
+    #[test]
+    fn no_identifier_is_given_that_a_message_not_read_yet_holds() {
+        for sharded in [false, true] {
+            // The client takes nine messages at a time: 1 to 8, with their own
+            // numbers, then 9. Message 10 waits for a place.
+            let mut run = Shelf::starts(Vec::new(), sharded, 9);
+            (1..=10).for_each(|number| run.stored(number));
+            run.works();
+            run.does(true);
+            (0..8).for_each(|_| run.does(true));
+            assert_eq!(run.sent.len(), 8);
+            run.acknowledges(OutboundPacketId::new(1).unwrap());
+            // The page of 9 and 10, then the end of message 1.
+            run.does(true);
+            run.does(true);
+            // The commit with the claim of 9 fails. That of 10, whose
+            // identifier is the one of message 1, succeeds.
+            run.does(false);
+            run.does(true);
+            let claims = (run.rows.iter()).map(|row| row.claim.map_or(0, |c| c.packet_id.get()));
+            assert_eq!(claims.collect::<Vec<_>>(), [2, 3, 4, 5, 6, 7, 8, 0, 1]);
+
+            // The broker starts again, and the client comes back.
+            let mut run = Shelf::starts(run.rows, sharded, 9);
+            run.works();
+            run.does_all();
+            let all: Vec<u8> = (2..=10).collect();
+            assert_eq!(run.sent, all, "with shards: {sharded}");
+        }
+    }
+
+    /// The same messages after the same start. The client acknowledges one while
+    /// the second page is asked for: message 9 gets its identifier before the
+    /// page comes.
+    #[test]
+    fn a_page_shows_no_identifier_given_since_it_was_asked() {
+        for sharded in [false, true] {
+            let rows = (2..=10).map(|number| {
+                let identifier = match number {
+                    9 => None,
+                    10 => Some(1),
+                    _ => Some(number.into()),
+                };
+                Shelf::message(number, identifier)
+            });
+            let mut run = Shelf::starts(rows.collect(), sharded, 7);
+            run.works();
+            run.answers(true);
+            while run.sent.len() < 7 {
+                run.work();
+            }
+            run.acknowledges(OutboundPacketId::new(2).unwrap());
+            run.works();
+            run.does_all();
+            let all: Vec<u8> = (2..=9).collect();
+            assert_eq!(run.sent, all, "with shards: {sharded}");
+        }
     }
 }

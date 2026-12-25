@@ -91,7 +91,7 @@ pub use sessions::{
 };
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, Reader, ShardAckProgress, ShardLimits, ShardStepOutcome,
+    InlineClaimOracle, Reader, RecoveredClaims, ShardAckProgress, ShardLimits, ShardStepOutcome,
 };
 pub use will::{WillDeferredReason, WillStatus};
 
@@ -202,6 +202,8 @@ pub enum OwnerRefusal {
         places: u32,
         bytes: u64,
     },
+    /// More claims came to a shard than its table of deliveries holds.
+    TooManyClaims,
 }
 
 /// An owner that was not constructed, and the box it was given back.

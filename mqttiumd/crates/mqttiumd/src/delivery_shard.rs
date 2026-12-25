@@ -49,7 +49,8 @@ use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
 use mqttiumd_core::owner::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, Owner, OwnerConfig, Reader, ShardAckProgress, ShardLimits, ShardStepOutcome,
+    InlineClaimOracle, Owner, OwnerConfig, Reader, RecoveredClaims, ShardAckProgress, ShardLimits,
+    ShardStepOutcome,
 };
 use mqttiumd_store_api::ReadPhase;
 use serde_json::json;
@@ -966,13 +967,21 @@ struct HeldClaim {
     properties: Option<Arc<PublishProperties>>,
 }
 
+/// Which of `shards` shards serves `session`.
+#[inline]
+fn shard_of(session: SessionId, shards: usize) -> usize {
+    (session.get() as usize) % shards
+}
+
 impl ShardPool {
+    /// `claims` are those that the recovery found, for all the shards.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         outboxes: Vec<Outbox>,
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
         access: (SharedAccess, u64),
+        claims: RecoveredClaims,
         limits: Limits,
         events: Events,
         clock: Arc<BrokerClock>,
@@ -984,6 +993,7 @@ impl ShardPool {
             store_handles,
             shard_limits,
             access,
+            claims,
             limits,
             events,
             clock,
@@ -1009,6 +1019,7 @@ impl ShardPool {
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
         access: (SharedAccess, u64),
+        claims: RecoveredClaims,
         limits: Limits,
         events: Events,
         clock: Arc<BrokerClock>,
@@ -1021,6 +1032,7 @@ impl ShardPool {
             store_handles,
             shard_limits,
             access,
+            claims,
             limits,
             events,
             clock,
@@ -1046,6 +1058,7 @@ impl ShardPool {
         store_handles: Vec<ShardStoreHandle>,
         shard_limits: ShardLimits,
         access: (SharedAccess, u64),
+        mut claims: RecoveredClaims,
         limits: Limits,
         events: Events,
         clock: Arc<BrokerClock>,
@@ -1073,7 +1086,8 @@ impl ShardPool {
         let current_access = SyncArc::new(CurrentAccess::new(access.0.clone(), access.1));
         #[cfg(feature = "model-trace")]
         let lease_trace = Arc::<lease_trace::LeaseTrace>::default();
-        let mut shards = Vec::with_capacity(outboxes.len());
+        let count = outboxes.len();
+        let mut shards = Vec::with_capacity(count);
         let mut ready_rxs = Vec::with_capacity(outboxes.len());
 
         let capacities = *limits.capacities();
@@ -1082,6 +1096,8 @@ impl ShardPool {
             max_sessions: NonZeroU32::new(capacities.sessions).expect("nonzero"),
             max_routes: NonZeroU32::new(1).expect("nonzero"),
             max_exchanges: NonZeroU32::new(capacities.exchange_slots()).expect("nonzero"),
+            // As the coordinator's: the claims of a start may all come to one
+            // shard.
             max_deliveries: NonZeroU32::new(capacities.delivery_table()).expect("nonzero"),
             session_qos2_exchanges: NonZeroU32::new(1).expect("nonzero"),
             account: AccountId::new(1),
@@ -1134,6 +1150,7 @@ impl ShardPool {
                     outbox,
                     shard_limits,
                     access.clone(),
+                    claims.take(|session| shard_of(session, count) == idx),
                 ) {
                     Ok(owner) => owner,
                     Err(refused) => {
@@ -1246,7 +1263,7 @@ impl ShardPool {
 
     #[inline]
     pub(crate) fn shard_index(&self, session: SessionId) -> usize {
-        (session.get() as usize) % self.shards.len()
+        shard_of(session, self.shards.len())
     }
 
     pub(crate) fn route_for(&self, connection: ConnectionKey) -> ShardIoRoute {

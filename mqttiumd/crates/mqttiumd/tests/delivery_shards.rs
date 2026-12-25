@@ -1240,6 +1240,61 @@ fn sharded_sigkill_crash_and_cross_mode_recovery_log_and_durable() {
     run_sigkill_crash_recovery("durable");
 }
 
+/// A start finds eleven messages of one session, read eight at a time: all have
+/// their Packet Identifier but the eighth, and the last one holds the lowest that
+/// the first eight leave. The client gets all of them, in their order.
+///
+/// So stands a store that failed to commit the claim of the eighth and committed
+/// that of the last. Here the test moves one claim from the one to the other.
+#[test]
+fn a_start_gives_no_identifier_that_a_later_message_holds() {
+    for shards in [0, 2] {
+        let broker = Broker::start("later-identifier", "log", shards);
+        let address = broker.address;
+        let mut subscriber = connect_v5_opts(address, "absent", true, 300, Some(10), None).0;
+        subscribe_v5(&mut subscriber, 1, "later", 1);
+        let mut publisher = connect_v5(address, "publisher");
+        for number in 1..=11u8 {
+            let publish = publish_packet(1, false, Some(number.into()), "later", &[number]);
+            publisher.write_all(&publish).unwrap();
+            assert_eq!(read_packet(&mut publisher).unwrap().0, 0x40);
+        }
+        for number in 1..=10u8 {
+            let (first, body) = read_packet(&mut subscriber).unwrap();
+            let (_, _, _, identifier, payload) = decode_v5_publish(first, &body);
+            assert_eq!((identifier, payload), (Some(number.into()), vec![number]));
+        }
+        let directory = broker.kill_hard();
+
+        let stored = rusqlite::Connection::open(directory.join("store.sqlite")).unwrap();
+        let moved = stored.execute(
+            "UPDATE outbound SET (publication, idx) = (
+                 SELECT publication, idx FROM obligations
+                 WHERE publication NOT IN (SELECT publication FROM outbound)
+             ) WHERE packet_id = 8",
+            [],
+        );
+        assert_eq!(moved.unwrap(), 1);
+        stored.close().unwrap();
+
+        let broker = Broker::spawn_in(directory, "log", shards, true, false, 1);
+        let (mut subscriber, present) =
+            connect_v5_opts(broker.address, "absent", false, 300, None, None);
+        assert!(present);
+        let mut got = Vec::new();
+        while got.len() < 11 {
+            let Ok((first, body)) = read_packet(&mut subscriber) else {
+                break;
+            };
+            let (_, _, _, identifier, payload) = decode_v5_publish(first, &body);
+            got.extend(payload);
+            send_ack(&mut subscriber, 0x40, identifier.unwrap());
+        }
+        let all: Vec<u8> = (1..=11).collect();
+        assert_eq!(got, all, "{shards} shards");
+    }
+}
+
 #[test]
 fn sharded_receipt_collection_under_sustained_fanout() {
     // Sustained 1:8 fan-out of 1,200 QoS 1 publications across 3 delivery
