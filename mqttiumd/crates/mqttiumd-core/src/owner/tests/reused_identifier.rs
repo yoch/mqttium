@@ -153,9 +153,7 @@ fn the_same_content_at_qos_2_is_a_copy_whatever_dup_says() {
         } = &mut copy
         {
             *expiry = interval.map(|interval| MessageExpiry {
-                observed: MessageTime {
-                    logical: LogicalTime::new(1),
-                },
+                observed: MessageTime { logical: 1 },
                 interval,
             });
         }
