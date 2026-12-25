@@ -370,7 +370,7 @@ fn reconnect_waiting_behind_live_expiries(
 /// A retained Will that comes due while a retained QoS 0 message is with the
 /// store goes behind it, by the same lane (record 0071). It is not read again
 /// meanwhile, though a CONNECT waits for it: over 50 passes on a frozen clock,
-/// at most one read is asked. The store takes both, and the client is served.
+/// no read is asked. The store takes both, and the client is served.
 #[test]
 fn a_retained_will_goes_behind_the_retained_message_before_it() {
     let clock = Arc::new(FakeClock::new(sample(0)));
@@ -432,7 +432,8 @@ fn a_retained_will_goes_behind_the_retained_message_before_it() {
             thread::sleep(Duration::from_millis(1));
         }
         // The holder's transport is lost: its retained Will is stored
-        // pending (its end goes to the control lane, not held).
+        // pending (its end goes to the control lane, not held), then read, and
+        // its command stays held behind the first.
         runtime.close(holder, "test_lost").unwrap();
         drop(first);
         let deadline = Instant::now() + PATIENCE;
@@ -440,10 +441,14 @@ fn a_retained_will_goes_behind_the_retained_message_before_it() {
             .sessions
             .get(b"again-holder".as_slice())
             .is_some_and(|session| runtime.owner.connection_of(session.id).is_none())
-            && runtime.owner.will_discovery_owed()
-            && runtime.owner.lifecycle_count() == 0)
+            && runtime.owner.will_status().admission_pending)
         {
-            assert!(Instant::now() < deadline, "{}", runtime.rest_report());
+            let status = runtime.owner.will_status();
+            assert!(
+                Instant::now() < deadline,
+                "{status:?}; {}",
+                runtime.rest_report()
+            );
             pass(runtime, &mut reads);
             thread::sleep(Duration::from_millis(1));
         }
@@ -475,9 +480,9 @@ fn a_retained_will_goes_behind_the_retained_message_before_it() {
         assert!(runtime.owner.will_status().admission_pending, "{state}");
         assert!(awaits_its_will(runtime, reconnect), "{state}");
         assert_eq!(held_persists.len(), 2, "{state}");
-        assert!(
-            reads <= 1,
-            "{reads} reads of the Will inventory were asked over 50 passes while the Will was with the store"
+        assert_eq!(
+            reads, 0,
+            "the Will inventory was read while the Will was with the store"
         );
         // The store takes the message, then the Will.
         for request in held_persists.drain(..) {
