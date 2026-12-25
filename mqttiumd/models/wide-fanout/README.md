@@ -31,9 +31,12 @@ Of `MWideTurns`:
 - Does each of them go, the wide ones too, when no client ever pauses?
   (`EveryWideGoes`, `EveryMessageGoes`, `EveryConnectGoes`)
 
-A SUBSCRIBE waits as a small message does: both wait in the common line for the
-session commands in flight. A Will to that many receivers is not there: it has a
-place of its own, one at a time, and its commit may come on top.
+A change of the subscriptions waits as a small message does: both wait in the
+common line for the session commands in flight. While a change is with the store
+no stored message goes, small or wide: a wide message whose turn has come waits
+for its end as the others do, and keeps its turn. A Will to that many receivers
+is not there: it has a place of its own, one at a time, and its commit may come
+on top.
 
 ## Configurations
 
@@ -51,6 +54,8 @@ place of its own, one at a time, and its commit may come on top.
 | `MWideTurns-repaired-two-that-publish.cfg` | Two clients of wide messages | all invariants hold |
 | `MWideTurns-repaired-a-long-window.cfg` | Three messages without an answer | all invariants hold |
 | `MWideTurns-repaired-every-wide.cfg`, `-every-message.cfg`, `-every-connect.cfg` | The same clients, without end | `EveryWideGoes`, `EveryMessageGoes`, `EveryConnectGoes` hold |
+| `MWideTurns-repaired-beside-changes.cfg` | Two clients that change their subscriptions, one that connects | all invariants hold |
+| `MWideTurns-repaired-every-wide-beside-changes.cfg`, `-every-message-`, `-every-connect-` | The same, without end | `EveryWideGoes`, `EveryMessageGoes`, `EveryConnectGoes` hold |
 | `MWideTurns-repaired-one-that-replaces.cfg` | One of the clients that connect takes the place of the publisher | `EveryConnectGoes` holds |
 | `MWideTurns-mut-waits-in-the-line-message.cfg`, `-connect.cfg` | A wide message without a place waits at the head of the common line | a small message, a CONNECT waits for two wide commits |
 | `MWideTurns-mut-leaves-its-connection.cfg` | It waits aside, and what its client sent after it does not | `InOrder` violated |
@@ -63,6 +68,8 @@ place of its own, one at a time, and its commit may come on top.
 | `MWideTurns-mut-all-go-first.cfg` | Those that come later go first too | `EveryWideGoes` violated |
 | `MWideTurns-mut-counts-who-is-not-ready.cfg` | A CONNECT that waits for the end of the publisher is waited for | `EveryConnectGoes` violated |
 | `MWideTurns-mut-kept-for-one-that-went.cfg` | The place is kept for a client whose message went without it, its receivers gone | `EveryWideGoes` violated |
+| `MWideTurns-mut-passes-the-line.cfg` | One that has just come goes at once, though others wait in the line | `AMessageWaitsForOneWide` violated |
+| `MWideTurns-mut-loses-its-turn.cfg` | Its turn ends when it is tried, though it is refused for a change with the store | `EveryWideGoes` violated |
 | `MWideTurns-reach-*.cfg` | A client that waits for a wide commit, two CONNECTs that go first, two publishers aside, a whole group beside one aside | each is reached |
 
 ## Running
@@ -101,9 +108,10 @@ clients that connect without a pause
 
 | Model action | Code | Replay |
 | - | - | - |
-| `WideComes`, `SmallComes` | `Owner::room_for_receivers`, whose turn is set by `Owner::set_wide_place`; `Runtime::step_aside` for one without a place, `Runtime::wait_aside` for those behind it | `the_others_wait_for_one_wide_message`, `a_client_that_leaves_waits_for_its_own_wide_messages` |
+| `WideComes`, `SmallComes` | `Owner::room_for_receivers`, whose turn is set by `Owner::set_wide_place`; `Runtime::offer_wide_place` says when nobody waits; `Runtime::step_aside` for one without a place, `Runtime::wait_aside` for those behind it | `the_others_wait_for_one_wide_message`, `a_new_wide_message_does_not_pass_the_line`, `a_client_that_leaves_waits_for_its_own_wide_messages` |
 | `ConnComes` | A CONNECT, whose first step is the read of its client's Will | `a_connect_is_counted_from_its_first_step` |
 | `HeadIsTried` | `Runtime::line_packet_taken`, `Runtime::line_packet_went` | `a_wide_message_goes_behind_what_waits_in_the_line`, `a_turn_that_takes_no_place_goes_on_to_the_next` |
-| `OpensGo` | `Runtime::lifecycle_plan`, which counts them (`Runtime::opens_went`) | `the_others_wait_for_one_wide_message` |
+| `HeadIsRefused` | `Runtime::defer`, which leaves the turn as it is | `a_wide_message_keeps_its_turn_while_the_subscriptions_change` |
+| `OpensGo` | `Runtime::lifecycle_plan`, which counts them (`Runtime::opens_went`); before a change, `Runtime::before_change` | `the_others_wait_for_one_wide_message` |
 | `Release` | `Runtime::look_at_wide_line` | `a_new_wide_message_does_not_pass_a_connect_that_waits`, `clients_that_connect_without_a_pause_do_not_hold_a_wide_message`, `a_connect_that_replaces_the_publisher_is_not_waited_for` |
-| `StoreTakes`, `StoreAnswers` | The groups of the writer and their answers | all of them |
+| `StoreTakes`, `StoreAnswers` | The groups of the writer and their answers; the store in memory answers in the drain of the command, and nothing is read meanwhile: the count of the owner (`Owner::wide_commands`) tells the end of a wide one, and a whole drain comes before the next | all of them; in memory, `a_flow_of_wide_messages_holds_nobody_for_more_than_one` |

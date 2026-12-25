@@ -107,6 +107,49 @@
       "disabled_actions": {}
     },
     {
+      "config": "MWideTurns-repaired-beside-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneWideInFlight",
+        "InOrder",
+        "AMessageWaitsForOneWide",
+        "AConnectWaitsForOneWide"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-wide-beside-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryWideGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-message-beside-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryMessageGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-connect-beside-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryConnectGoes",
+      "disabled_actions": {}
+    },
+    {
       "config": "MWideTurns-repaired-one-that-replaces.cfg",
       "kind": "repaired",
       "expect": "pass",
@@ -174,6 +217,18 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
           "test": "a_wide_message_goes_behind_what_waits_in_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-passes-the-line.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AMessageWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_new_wide_message_does_not_pass_the_line"
         }
       ]
     },
@@ -261,6 +316,19 @@
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
           "test": "a_turn_that_takes_no_place_goes_on_to_the_next"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-loses-its-turn.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWideGoes",
+      "allow_deadlock": "the temporal violation is the verdict",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_wide_message_keeps_its_turn_while_the_subscriptions_change"
         }
       ]
     },

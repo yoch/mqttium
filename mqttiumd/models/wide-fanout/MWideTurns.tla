@@ -12,13 +12,18 @@
 (* So it waits aside, with the packets of its connection, and holds        *)
 (* nobody else. When the commit in flight is answered, the CONNECTs that   *)
 (* waited then go first, and the next wide message goes behind the line:   *)
-(* everybody waits for one wide commit at most.                            *)
+(* everybody waits for one wide commit at most. One that has just come    *)
+(* does not pass the line either. Once it is there, it is not sent aside   *)
+(* again: what holds it then, a change of the subscriptions or a session   *)
+(* command with the store, holds every stored message.                     *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
     Wides,     \* the clients that publish wide messages, and small ones between them
     Smalls,    \* the clients that publish small messages, one after the other
+    Changes,   \* those of Smalls that change their subscriptions instead: nothing
+               \* of the line goes beside such a change, nor does a CONNECT
     Conns,     \* the clients that connect, again and again
     Behind,    \* those of Conns that take the place of a client of Wides: they
                \* are ready once it has nothing left, and it sends no more
@@ -30,8 +35,9 @@ ASSUME Places \in Nat \ {0} /\ Window \in Nat \ {0}
 ASSUME Mutation \in {"none", "WaitsInTheLine", "LeavesItsConnection", "GoesToTheHead",
                      "OneGroupGoesFirst", "AllGoFirst", "ANewOneTakesThePlace",
                      "CountsWhoIsNotReady", "KeptForOneThatWent", "CountsIfOneIsAside",
-                     "GoesBeforeTheOthers", "ForgetsThoseThatRead"}
-ASSUME Behind \subseteq Conns
+                     "GoesBeforeTheOthers", "ForgetsThoseThatRead", "LosesItsTurn",
+                     "PassesTheLine"}
+ASSUME Behind \subseteq Conns /\ Changes \subseteq Smalls
 
 VARIABLES
     line,      \* the messages that wait, the oldest first
@@ -43,10 +49,11 @@ VARIABLES
     taken,     \* how many of them, the first ones, are in the commit under way
     turn,      \* the session commands that still go before the next wide message
     released,  \* the client whose wide message came back to the line, or "none"
+    gaveWay,   \* the change at the head of the line has let CONNECTs go before it
     waited,    \* the wide commits that ended since each client asked
     inOrder    \* no message has passed an older one of its client
 
-vars == <<line, aside, asks, known, lane, taken, turn, released, waited, inOrder>>
+vars == <<line, aside, asks, known, lane, taken, turn, released, gaveWay, waited, inOrder>>
 
 \* A message: its client, whether it is wide, and its rank among those of its
 \* client that have not gone.
@@ -60,6 +67,8 @@ Waiting(p) == Len(Of(line, p)) + Len(Of(aside, p))
 InLane(p) == Cardinality({k \in 1..Len(lane) : lane[k].of = p})
 Opens == {k \in 1..Len(lane) : lane[k].n = 0}
 Full == \E k \in 1..Len(lane) : lane[k].wide
+\* What is with the store may move the routes, which each message names.
+RoutesMayMove == Opens # {} \/ \E k \in 1..Len(lane) : lane[k].of \in Changes
 Ready(c) == c \in Behind => \A p \in Wides : Waiting(p) + InLane(p) = 0
 \* The place is kept for those that wait for it already, and until those that
 \* go before the next wide message have gone.
@@ -73,8 +82,12 @@ NoPlace(m) == m.wide /\ (Full \/ Kept(m.of))
 \* The others of its client are one older.
 Older(s, p) == [k \in 1..Len(s) |-> IF s[k].of = p THEN [s[k] EXCEPT !.n = @ - 1] ELSE s[k]]
 
+\* A change lets the CONNECTs that can go do so before it, once.
+CanGo == SelectSeq(asks, LAMBDA c : Ready(c) /\ c \in known)
+GivesWay(m) == m.of \in Changes /\ ~gaveWay /\ CanGo # <<>>
+
 Init == /\ line = <<>> /\ aside = <<>> /\ asks = <<>> /\ known = {} /\ lane = <<>> /\ taken = 0 /\ turn = 0
-        /\ released = "none" /\ waited = [c \in Smalls \cup Conns |-> 0] /\ inOrder = TRUE
+        /\ released = "none" /\ gaveWay = FALSE /\ waited = [c \in Smalls \cup Conns |-> 0] /\ inOrder = TRUE
 
 ---------------------------------------------------------------------------
 \* A message goes to the store.
@@ -89,19 +102,24 @@ StepsAside(m, rest) ==
        ELSE aside' = Append(aside, m) \o Of(rest, m.of) /\ line' = NotOf(rest, m.of)
     /\ released' = Tried(m)
 
-\* The head of the line waits for the session commands in flight.
-HeadStops == \/ Opens # {}
+\* The head of the line waits for what is with the store, or for the CONNECTs
+\* that go before it.
+HeadStops == \/ RoutesMayMove
+             \/ GivesWay(Head(line))
              \/ NoPlace(Head(line)) /\ Mutation = "WaitsInTheLine"
+\* A wide message that comes while others wait in the line goes behind them.
+PassesTheLine(m) == /\ Mutation \notin {"WaitsInTheLine", "PassesTheLine"}
+                    /\ m.wide /\ line # <<>>
 \* A message comes. The line is served first. Then the message waits behind
 \* those of its client, or it is tried.
 Comes(m) ==
     /\ line # <<>> => HeadStops
-    /\ UNCHANGED <<asks, known, taken, turn>>
+    /\ UNCHANGED <<asks, known, taken, turn, gaveWay>>
     /\ IF Of(aside, m.of) # <<>> /\ Mutation # "LeavesItsConnection"
        THEN aside' = Append(aside, m) /\ UNCHANGED <<line, lane, released, inOrder>>
-       ELSE IF Opens # {} \/ Of(line, m.of) # <<>> \/ (NoPlace(m) /\ Mutation = "WaitsInTheLine")
+       ELSE IF RoutesMayMove \/ GivesWay(m) \/ Of(line, m.of) # <<>> \/ (NoPlace(m) /\ Mutation = "WaitsInTheLine")
        THEN line' = Append(line, m) /\ UNCHANGED <<aside, lane, released, inOrder>>
-       ELSE IF NoPlace(m) THEN StepsAside(m, line) /\ UNCHANGED <<lane, inOrder>>
+       ELSE IF NoPlace(m) \/ PassesTheLine(m) THEN StepsAside(m, line) /\ UNCHANGED <<lane, inOrder>>
        ELSE Goes(m) /\ UNCHANGED <<line, aside>>
 WideComes(p, w) == /\ Behind \cap Range(asks) = {}
                    /\ Waiting(p) + InLane(p) < Window
@@ -111,7 +129,7 @@ SmallComes(p) == /\ Waiting(p) + InLane(p) = 0 /\ Comes(Msg(p, FALSE, 1))
 ConnComes(c) == /\ c \notin Range(asks) /\ \A k \in Opens : lane[k].of # c
                 /\ asks' = Append(asks, c) /\ lane' = Append(lane, Read(c))
                 /\ waited' = [waited EXCEPT ![c] = 0]
-                /\ UNCHANGED <<line, aside, known, taken, turn, released, inOrder>>
+                /\ UNCHANGED <<line, aside, known, taken, turn, released, gaveWay, inOrder>>
 
 ---------------------------------------------------------------------------
 \* A message that waited in the line for another reason is found to be wide at
@@ -129,13 +147,23 @@ HeadIsTried ==
                THEN /\ line' = NotOf(Tail(line), m.of)
                     /\ aside' = Older(aside \o Of(Tail(line), m.of), m.of)
                ELSE line' = Older(Tail(line), m.of) /\ aside' = Older(aside, m.of)
+    /\ gaveWay' = FALSE
     /\ UNCHANGED <<asks, known, taken, turn, waited>>
+\* It is tried and refused, for another reason than the wide place: it stays at
+\* the head, and the place is still kept for it.
+HeadIsRefused ==
+    /\ line # <<>> /\ HeadStops
+    /\ released' = IF Mutation = "LosesItsTurn" THEN Tried(Head(line)) ELSE released
+    /\ UNCHANGED <<line, aside, asks, known, lane, taken, turn, gaveWay, waited, inOrder>>
 \* What waits in the line holds the session commands: none joins those in
-\* flight, and they go one at a time while its head goes neither.
+\* flight, and they go before a change only, or one at a time while its head
+\* goes neither.
 OpensGo ==
     /\ line # <<>> => (HeadStops /\ Opens = {})
-    /\ LET ready == SelectSeq(asks, LAMBDA c : Ready(c) /\ c \in known)
-           room == IF line # <<>> THEN 1 ELSE Places - Cardinality(Opens)
+    /\ RoutesMayMove => Opens # {}
+    /\ LET ready == CanGo
+           before == line # <<>> /\ GivesWay(Head(line))
+           room == IF line # <<>> /\ ~before THEN 1 ELSE Places - Cardinality(Opens)
            k == IF Len(ready) < room THEN Len(ready) ELSE room
            go == SubSeq(ready, 1, k)
            left == SelectSeq(asks, LAMBDA c : c \notin Range(go)) IN
@@ -144,6 +172,7 @@ OpensGo ==
        /\ known' = known \ Range(go)
        /\ turn' = IF Mutation = "OneGroupGoesFirst" \/ turn <= k THEN 0
                   ELSE IF turn - k > Len(left) THEN Len(left) ELSE turn - k
+       /\ gaveWay' = before
     /\ UNCHANGED <<line, aside, taken, released, waited, inOrder>>
 \* Nothing goes before the next wide message any more: those that waited have
 \* gone, or none of them is ready.
@@ -158,7 +187,7 @@ Release ==
     /\ LET p == Head(aside).of IN
        /\ released' = p /\ aside' = NotOf(aside, p)
        /\ line' = IF Mutation = "GoesToTheHead" THEN Of(aside, p) \o line ELSE line \o Of(aside, p)
-    /\ UNCHANGED <<asks, known, lane, taken, turn, waited, inOrder>>
+    /\ UNCHANGED <<asks, known, lane, taken, turn, gaveWay, waited, inOrder>>
 
 ---------------------------------------------------------------------------
 \* The store: a wide message alone, or all that comes before the next one.
@@ -167,7 +196,7 @@ Found == IF Head(lane).wide THEN 1
                   /\ \A i \in 1..k : ~lane[i].wide
                   /\ k < Len(lane) => lane[k + 1].wide
 StoreTakes == /\ lane # <<>> /\ taken = 0 /\ taken' = Found
-              /\ UNCHANGED <<line, aside, asks, known, lane, turn, released, waited, inOrder>>
+              /\ UNCHANGED <<line, aside, asks, known, lane, turn, released, gaveWay, waited, inOrder>>
 Asked(c) == \/ c \in Range(asks) \/ \E k \in 1..Len(lane) : lane[k].of = c
             \/ c \in Smalls /\ Waiting(c) + InLane(c) > 0
 StoreAnswers ==
@@ -176,9 +205,9 @@ StoreAnswers ==
     /\ LET wide == Head(lane).wide IN
        /\ waited' = [c \in DOMAIN waited |-> IF wide /\ Asked(c) /\ waited[c] < 3 THEN waited[c] + 1 ELSE waited[c]]
        /\ turn' = IF wide /\ (Mutation = "CountsIfOneIsAside" => aside # <<>>) THEN Len(asks) ELSE turn
-    /\ UNCHANGED <<line, aside, asks, released, inOrder>>
+    /\ UNCHANGED <<line, aside, asks, released, gaveWay, inOrder>>
 
-Next == \/ HeadIsTried \/ OpensGo \/ Release \/ StoreTakes \/ StoreAnswers
+Next == \/ HeadIsTried \/ HeadIsRefused \/ OpensGo \/ Release \/ StoreTakes \/ StoreAnswers
         \/ \E p \in Wides, w \in BOOLEAN : WideComes(p, w)
         \/ \E p \in Smalls : SmallComes(p)
         \/ \E c \in Conns : ConnComes(c)
@@ -188,7 +217,7 @@ Spec == Init /\ [][Next]_vars
 
 ---------------------------------------------------------------------------
 TypeOK == /\ known \subseteq Range(asks) /\ taken <= Len(lane) /\ turn <= Len(asks) /\ Cardinality(Opens) <= Places
-          /\ released \in Wides \cup {"none"} /\ waited \in [Smalls \cup Conns -> 0..3]
+          /\ released \in Wides \cup {"none"} /\ gaveWay \in BOOLEAN /\ waited \in [Smalls \cup Conns -> 0..3]
           /\ \A p \in Wides : Waiting(p) + InLane(p) <= Window
           /\ \A p \in Smalls : Waiting(p) + InLane(p) <= 1
 OneWideInFlight == Cardinality({k \in 1..Len(lane) : lane[k].wide}) <= 1
