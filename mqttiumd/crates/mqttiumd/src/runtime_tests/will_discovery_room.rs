@@ -1,8 +1,6 @@
-//! The read of the Will inventory that a committed Will asks for, when the
-//! control lane has no room for it: deadlines due in the pass that reads
-//! the answer take every place. The read stays owed and is asked for once
-//! the lane and the session lifecycle leave it a turn; the next Will is
-//! published once.
+//! The read of the Will inventory when deadlines take the places of the
+//! control lane: with no place left it stays owed, and is asked for once
+//! there is one. The next Will is published, once.
 use super::fenced_end::{fence_pending_end, step};
 use super::fenced_will::published;
 use super::open_resolution::withheld_will_answer;
@@ -42,14 +40,42 @@ fn reached(runtime: &mut Runtime<'_>, what: &str, condition: impl Fn(&Runtime<'_
     }
 }
 
+/// With every place of the lane taken, the read that a step asks for is
+/// neither queued, which would end the run, nor forgotten.
+#[test]
+fn a_full_control_lane_leaves_the_read_of_the_wills_owed() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, _client) = opened(runtime, will_connect(b"lost", SessionExpiry::Never));
+        let will = runtime.sessions[b"lost".as_slice()].opened_by.unwrap();
+        until(runtime, |r| {
+            !r.owner.will_discovery_owed() && !r.owner.will_status().reading
+        });
+        runtime.owner.set_will_gated(true);
+        runtime.close(generation, "test_close").unwrap();
+        until(runtime, |r| {
+            r.owner.will_discovery_owed() && r.lifecycle_inflight.is_empty()
+        });
+        runtime.owner.set_will_gated(false);
+        while runtime.control_room() != 0 {
+            runtime.control_inputs.push_back(Input::MaintainReceipts);
+        }
+        runtime
+            .continue_will_discovery()
+            .expect("a full lane does not end the run");
+        assert!(!runtime.will_read_asked(), "the read goes past the lane");
+        assert!(runtime.owner.will_discovery_owed(), "the read is forgotten");
+        until(runtime, |_| published(directory, will) == 1);
+    });
+}
+
 /// Fifteen fenced ends and sixteen opens wait for their deadlines, and so
 /// does a Will whose first answer was undecided. All thirty-two are due in
-/// the pass that reads the Will's resolution, which commits it with another
-/// Will behind it in the inventory: the lane is full when that answer is
-/// applied. The run goes on, and once the operations are over the second
-/// Will, which a reload held back until then, is published, once.
+/// the pass that reads the Will's resolution, which commits it while another
+/// Will waits in the inventory. The run goes on, and once the operations are
+/// over the second Will, which a reload held back until then, is published,
+/// once.
 #[test]
-fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed() {
+fn a_will_committed_in_a_pass_with_thirty_two_deadlines_due_leaves_the_next_one_its_read() {
     let gate = Arc::new(TurnGate::default());
     let writer = TestWriter::DurableGated(Arc::clone(&gate));
     with_runtime_layout(128, writer, Hooks::default(), |runtime, directory| {
@@ -180,9 +206,12 @@ fn a_committed_will_whose_next_read_finds_the_control_lane_full_leaves_it_owed()
         runtime.owner.set_will_gated(false);
         runtime
             .turn_at(now)
-            .expect("the read that finds no room is not asked for in this pass");
+            .expect("thirty-two deadlines do not end the run");
         assert!(!runtime.owner.will_operation_is_live(first));
-        assert!(runtime.owner.will_discovery_owed(), "the read is forgotten");
+        assert!(
+            runtime.owner.will_discovery_owed() || runtime.owner.will_status().reading,
+            "the read is forgotten"
+        );
         assert_eq!(published(directory, lost[1].2), 0);
         // The writer answers: the operations end, and the read is made.
         gate.free();
