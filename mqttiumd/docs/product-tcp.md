@@ -615,7 +615,12 @@ CONNACK success waits for a correlated known commit applied by the owner. Open,
 replace and close retain one OperationId through unknown outcomes and resolution;
 a lost answer cannot cause a second replacement. The durable attachment token
 and transport generation guard later closes independently of reusable ClientID.
-A takeover closes the old transport first: a client that comes back while its
+A takeover first looks at the old connection. If some of what the client sent on
+it may still be unread, the takeover is decided once nothing is left to read, or
+after 20 ms. A DISCONNECT found there counts as if it had been read in time, so
+with reason 0x00 no Will is published, unless a packet sent before it still waits
+to be taken. Then the takeover closes the old transport, before it opens the
+session: a client that comes back while its
 old connection takes nothing waits up to 2 s for its CONNACK. An old zero-retention session ends
 before Clean Start handling, so Clean Start 0 then creates a new session/SP0.
 The successor's CONNECT deadline (`mqttiumd_connect_timeout`, 3 s by default)
@@ -2450,6 +2455,6 @@ or more bytes than the value it replaces), a Will for more receivers than
 `mqttiumd_max_receivers`, and a Will whose answer was lost, for the ten seconds
 until its receipt is asked for. The event `will_connect_deferred`
 identifies a waiting transport. A reconnect timeout can require another attempt.
-Existing and unrelated connections keep progressing. SQLite schemas 16 and
-17 reject older formats before modification. The [decision](decisions/0037-retained-will.md)
+Existing and unrelated connections keep progressing. SQLite schemas 22 and
+23 refuse older formats before modification. The [decision](decisions/0037-retained-will.md)
 describes the ordering and the bounded deferral.
