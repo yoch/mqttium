@@ -54,6 +54,11 @@ EXTENDS Integers, FiniteSets
  *                          (LIFECYCLE_OPEN_RESERVE);
  * - ExpiryPerPass        : expiries offered per pass
  *                          (SESSION_EXPIRY_PER_TURN).
+ * - WholeGroup           : a group formed with no flight live takes all that
+ *                          fits, the barrier raised or not
+ *                          (LifecycleQueue::decide);
+ * StoreFull: messages wait for a place in the store, not for the lifecycle:
+ * when one goes, another waits at once. The barrier never falls.
  * Not shipped, kept as a named alternative: BarrierOnOpen (a waiting open
  * raises the barrier).
  *)
@@ -74,7 +79,9 @@ CONSTANTS
     PubBound,
     BarrierOnRoute,
     BarrierOnOpen,
-    OpenReserve
+    OpenReserve,
+    WholeGroup,
+    StoreFull
 
 VARIABLES
     sstat, sod, srev,       \* the store: each client's session, expiry on disconnect, route revision
@@ -211,8 +218,9 @@ Removes(f) == f.kind \in {"Close", "Expire", "EndWill"}
 \* Runtime::route_admission_deferred).
 BarrierRaised == BarrierOnRoute /\ pub_state = "waiting"
 
-\* Whether an operation of client c joins the live flights fl.
-CanJoin(fl, c, kind, creates, od) ==
+\* Whether an operation of client c joins the flights fl, the barrier
+\* raised or not.
+Joins(fl, c, kind, creates, od, barrier) ==
     LET pending_fresh == Cardinality({ f \in fl : f.creates })
         pending_ends == Cardinality({ f \in fl : MayFence(f.kind, f.od) })
         pending_removals == Cardinality({ f \in fl : Removes(f) })
@@ -246,12 +254,14 @@ CanJoin(fl, c, kind, creates, od) ==
              \* The drain barrier (BarrierRaised), and with BarrierOnOpen
              \* while an open waits: nothing but that open joins a live
              \* lifecycle: it empties.
-             /\ ~BarrierRaised
+             /\ ~barrier
              /\ (kind = "Open" \/ ~(BarrierOnOpen /\ open_waiting))
              \* The places reserved for opens: operations other than opens
              \* take at most MaxConcurrent - OpenReserve of them.
              /\ (kind = "Open"
                  \/ Cardinality({ f \in fl : f.kind # "Open" }) < MaxConcurrent - OpenReserve)
+
+CanJoin(fl, c, kind, creates, od) == Joins(fl, c, kind, creates, od, BarrierRaised)
 
 NewFlight(c, kind, creates, at_cap, od, followup, op) == [
     op |-> op, client |-> c, kind |-> kind, creates |-> creates,
@@ -556,21 +566,23 @@ Spec == Init /\ [][Next]_vars
 \* the owner admits it, then the waiting open of the last client. The
 \* runtime's selection is now the plan over its lifecycle queue: this order
 \* is kept as an adversarial one.
-RECURSIVE Offer(_, _, _, _)
-Offer(k, q, fl, op) ==
+RECURSIVE Offer(_, _, _, _, _)
+Offer(k, q, fl, op, barrier) ==
     IF k = 0 \/ q = {} THEN << q, fl, op >>
     ELSE
         LET c == CHOOSE x \in q : \A y \in q : x <= y IN
-        IF CanJoin(fl, c, "Expire", FALSE, FALSE)
+        IF Joins(fl, c, "Expire", FALSE, FALSE, barrier)
         THEN Offer(k - 1, q \ {c},
-                   fl \cup {NewFlight(c, "Expire", FALSE, FALSE, FALSE, FALSE, op)}, op + 1)
+                   fl \cup {NewFlight(c, "Expire", FALSE, FALSE, FALSE, FALSE, op)},
+                   op + 1, barrier)
         ELSE << q, fl, op >>
 
 Pass ==
-    LET r == Offer(ExpiryPerPass, queue, flights, next_op)
+    LET barrier == BarrierRaised /\ ~(WholeGroup /\ flights = {})
+        r == Offer(ExpiryPerPass, queue, flights, next_op, barrier)
         o == MaxClients
         offered == open_state = "waiting"
-        admit == offered /\ CanJoin(r[2], o, "Open", TRUE, FALSE)
+        admit == offered /\ Joins(r[2], o, "Open", TRUE, FALSE, barrier)
     IN
     /\ (r[1] # queue \/ offered)
     /\ queue' = r[1]
@@ -587,8 +599,10 @@ Pass ==
 \* answer the owner applies (the deferred packets are retried first after a
 \* result, Runtime::retry_deferred): it is admitted only with no lifecycle
 \* flight live and no subscription change pending.
+\* With StoreFull the next one waits as soon as it goes.
+PublicationGoes(fl) == fl = {} /\ ~sub_pending
 TryPublication(fl) ==
-    pub_state' = IF fl = {} /\ ~sub_pending THEN "served" ELSE "waiting"
+    pub_state' = IF PublicationGoes(fl) /\ ~StoreFull THEN "served" ELSE "waiting"
 
 PublicationArrives ==
     /\ pub_state = "absent"
@@ -602,10 +616,13 @@ ProgressApply ==
         /\ ApplyCore(f)
         /\ IF pub_state = "waiting" THEN TryPublication(flights')
            ELSE UNCHANGED pub_state
-        /\ UNCHANGED << queue, open_state, waits, pub_waits, open_waiting >>
+        /\ pub_waits' = IF StoreFull /\ pub_state = "waiting" /\ PublicationGoes(flights')
+                        THEN 0 ELSE pub_waits
+        /\ UNCHANGED << queue, open_state, waits, open_waiting >>
 
 ProgressDone ==
-    /\ queue = {} /\ open_state = "served" /\ flights = {} /\ pub_state # "waiting"
+    /\ queue = {} /\ open_state = "served" /\ flights = {}
+    /\ (StoreFull \/ pub_state # "waiting")
     /\ UNCHANGED vars
 
 ProgressNext ==

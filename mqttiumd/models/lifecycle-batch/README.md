@@ -43,6 +43,9 @@ and, the rule chosen for progress (below):
   given to the store: not one at QoS 0 without RETAIN, or a Will) waits for
   the lifecycle (`BarrierOnRoute`), nothing joins a live lifecycle: it
   drains (the drain barrier);
+- a group formed with no flight live takes all that fits, the barrier raised
+  or not (`WholeGroup`): what waits is tried before it, and again as soon as
+  it has ended;
 - operations other than opens take at most `MaxConcurrent - OpenReserve`
   places (`OpenReserve`, the places reserved for opens).
 
@@ -51,6 +54,7 @@ and, the rule chosen for progress (below):
 | Constant | Code | Shipped |
 | - | - | - |
 | `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step | yes |
+| `WholeGroup` | `LifecycleQueue::decide`, whose set ends at an exclusive operation, not at the barrier; the owner's barrier is raised only for an operation that joins without a plan, a fenced end issued again | yes |
 | `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins`, and in the set the runtime's lifecycle choice forms (`LifecycleQueue::decide`) | yes |
 | `ExpiryPerPass` | none since the lifecycle choice: no budget of expiries is offered per pass. `SESSION_EXPIRY_PER_TURN` (16) now bounds only how many due expiries `Runtime::expire_sessions` queues per pass; they are admitted by the choice (below) | no |
 | `BarrierOnOpen` | none: a waiting open raising the barrier, explored and not kept | no |
@@ -122,7 +126,14 @@ no flight live.
 | `progress-batched-publication-starved` | batched, no rule, PUBLISH | `PublicationServedWithin` violated | the lifecycle is refilled after each answer before it empties: the PUBLISH waits for the whole expiry | `a_publication_held_during_a_mass_expiry_is_admitted_once_the_lifecycle_drains` (runtime) |
 | `progress-batched-barrier-without-reserve` | barrier only, both | `OpenServedWithin` violated | as `full-budget`: the barrier does not stop expiries taking every place | `lifecycle_batch_leaves_places_to_opens` |
 | `progress-batched-reserve-without-barrier` | reserve only, both | `PublicationServedWithin` violated | the reserve leaves the lifecycle refilled: the PUBLISH starves | `lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle` |
-| `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, reserve 1), open and PUBLISH, `Bound = 1` | pass, with every safety invariant | | the tests above |
+| `progress-batched-rule` | the shipped rule (`BarrierOnRoute`, `WholeGroup`, reserve 1), open and PUBLISH, `Bound = 1` | pass, with every safety invariant | | the tests above |
+| `progress-store-full-one-by-one` | `StoreFull`, groups of one operation under the barrier | `OpenServedWithin` violated | messages wait for a place and another waits as soon as one goes: the barrier never falls, and the open waits for one group commit per expiry | `clients_go_in_together_while_a_message_waits_for_a_place` (runtime) |
+| `progress-store-full` | `StoreFull`, `WholeGroup` | pass, with every safety invariant | | `a_message_goes_after_one_group_of_clients_at_most` (runtime) |
+
+`StoreFull` stands for a store whose places are all taken by messages while
+others wait for one. Such a message raises the barrier as one that waits for
+the lifecycle does: it is that one as soon as its place is free and a flight
+is live. `PubBound` then counts from the last message that went.
 
 Explored and not kept: a barrier raised by a waiting open instead of the
 reserve admits the open only after a drain and one more group (3 group
@@ -136,8 +147,9 @@ configuration covers them. In the product: `OPEN_RESERVE = 4` of the 16
 places; expiries, detachments, closes and Will ends take at most 12 per
 group, so 4 095 simultaneous expiries need 342 group commits instead of
 256 (one per expiry in the released design). The barrier costs one drain
-per wave of held route admissions: while one waits the lifecycle forms no
-group beside a live one, which is the released behaviour, never worse.
+per wave of held route admissions: while one waits nothing joins a live
+group. A held route admission waits for one group commit, whatever the size
+of the group.
 
 The sidecar lists the same tests under `counterexample_tests` and `replays`;
 the core tests are in `crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`,
@@ -149,9 +161,9 @@ the runtime tests in `crates/mqttiumd/src/runtime_tests/lifecycle_batch.rs`.
   of one client, a connection reused by another client, and the
   transportless expiry's placeholder connection are not modelled. The code
   must compare connections of transport-bearing flights only.
-- One held PUBLISH (progress) and one subscription change (safety) stand
+- One held PUBLISH at a time (progress) and one subscription change (safety) stand
   for the route admissions that wait while a lifecycle flight is live, the
-  Wills among them; the PUBLISH is assumed to wait for the lifecycle only.
+  Wills among them; the PUBLISH waits for the lifecycle only, or, with `StoreFull`, for a place that is never free long enough for all.
 - The resolution room, the prompt resolutions of opens (ADR 0071) and the
   persist room are not modelled; a resolution is always admitted.
 - A route-mutating operation always advances the revision (the store does
