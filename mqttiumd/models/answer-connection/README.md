@@ -71,18 +71,19 @@ largest has 421 distinct states.
 
 | Model action | In the broker | Replay |
 | - | - | - |
-| `Send`, `SendCopy`, `SkipCopy`, `ReadAnswer` | None: the client. | TEST-PENDING |
-| `Leave`, `Return` | The end of a connection, and a CONNECT that resumes the session. What was on its way is lost. | TEST-PENDING |
-| `ReadPacket` | `Owner::plan_packet` for a PUBLISH and for a PUBREL: a new exchange, a copy that joins its command, the PUBREC of a copy that comes late. | TEST-PENDING |
-| `Stored` | The answer of the store to an admission: `Owner::plan_answer_frame`. | TEST-PENDING |
-| `Released` | The answer of the store to a release: the PUBCOMP. | TEST-PENDING |
-| `Unknown` | The store cannot tell what became of a command. | TEST-PENDING |
+| `Send`, `SendCopy`, `SkipCopy`, `ReadAnswer` | None: the client. | `a_message_sent_after_a_copy_is_not_taken_for_it` |
+| `Leave`, `Return` | The end of a connection, and a CONNECT that resumes the session. What was on its way is lost. | `a_message_sent_after_a_copy_is_not_taken_for_it`, `the_copy_of_a_stored_message_gets_the_only_pubrec` |
+| `ReadPacket` | `Owner::plan_packet` for a PUBLISH and for a PUBREL: a new exchange, a copy that joins its command, the PUBREC of a copy that comes late. | `the_copy_of_a_publish_takes_the_answer_with_it`, `a_pubrec_goes_only_to_the_connection_of_its_publish` |
+| `Stored` | The answer of the store to an admission: `Owner::plan_answer_frame`. | `a_puback_goes_only_to_the_connection_of_its_publish`, `a_pubrec_goes_only_to_the_connection_of_its_publish` |
+| `Released` | The answer of the store to a release: the PUBCOMP. | `a_pubcomp_goes_only_to_the_connection_of_the_last_pubrel` |
+| `Unknown` | The store cannot tell what became of a command. | None. The outcome takes the way of the others once it is known. |
 | `Over` | None: the end of the run. | none |
 
 ## What the model leaves out
 
 - **One identifier.** The order of the answers of several exchanges, and an
-  answer held for that order, are not here. A held answer follows the same rule.
+  answer held for that order, are not here. A held answer follows the same rule
+  (`a_held_answer_goes_only_to_the_connection_of_its_publish`).
 - **An answer that refuses.** It takes the same way as one that accepts.
 - **A restart of the broker.** The exchange of a message at QoS 2 then has no
   connection until a copy comes.

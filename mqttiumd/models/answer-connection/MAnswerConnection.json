@@ -1,13 +1,42 @@
 {
   "module": "MAnswerConnection.tla",
-  "status": "specification",
+  "status": "refinement",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "The connection that gets the answer to a message of a client that leaves and comes back while the store works. An answer goes only to the connection that carried the packet it answers, and a copy takes the answer with it. Sent to the connection of the moment, the answer frees the identifier while a copy is on its way; the next message is then taken for a copy, acknowledged and never stored.",
   "issues": [
     648
   ],
-  "tests": [],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+    "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_puback_goes_only_to_the_connection_of_its_publish"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_pubrec_goes_only_to_the_connection_of_its_publish"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "a_pubcomp_goes_only_to_the_connection_of_the_last_pubrel"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+      "test": "the_copy_of_a_publish_takes_the_answer_with_it"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
+      "test": "a_message_sent_after_a_copy_is_not_taken_for_it"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
+      "test": "the_copy_of_a_stored_message_gets_the_only_pubrec"
+    }
+  ],
   "witnesses": {},
   "configs": [
     {
@@ -100,42 +129,50 @@
       "kind": "released",
       "expect": "violation",
       "invariant": "NothingIsLost",
-      "fixed_by": null,
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the tests come with the correction"
-      }
+      "fixed_by": "5844af1dd974c00ce809268e9757a9b03301266d",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
+          "test": "a_message_sent_after_a_copy_is_not_taken_for_it"
+        }
+      ]
     },
     {
       "config": "MAnswerConnection-released-qos2.cfg",
       "kind": "released",
       "expect": "violation",
       "invariant": "AnswerMeetsItsMessage",
-      "fixed_by": null,
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the tests come with the correction"
-      }
+      "fixed_by": "5844af1dd974c00ce809268e9757a9b03301266d",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
+          "test": "the_copy_of_a_stored_message_gets_the_only_pubrec"
+        }
+      ]
     },
     {
       "config": "MAnswerConnection-mut-the-pubrec-goes-to-the-current-connection.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AnswerMeetsItsMessage",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the tests come with the correction"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_pubrec_goes_only_to_the_connection_of_its_publish"
+        }
+      ]
     },
     {
       "config": "MAnswerConnection-mut-the-pubcomp-goes-to-the-current-connection.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "DoneIsStored",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the tests come with the correction"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_pubcomp_goes_only_to_the_connection_of_the_last_pubrel"
+        }
+      ]
     },
     {
       "config": "MAnswerConnection-mut-a-copy-does-not-take-the-answer.cfg",
@@ -143,10 +180,12 @@
       "expect": "liveness",
       "property": "EachMessageIsDone",
       "allow_deadlock": "a liveness mutant: its counterexample is a client that waits for ever",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the tests come with the correction"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "the_copy_of_a_publish_takes_the_answer_with_it"
+        }
+      ]
     },
     {
       "config": "MAnswerConnection-mut-a-copy-of-the-pubrel-does-not-take-the-answer.cfg",
@@ -154,10 +193,12 @@
       "expect": "liveness",
       "property": "EachMessageIsDone",
       "allow_deadlock": "a liveness mutant: its counterexample is a client that waits for ever",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the tests come with the correction"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_pubcomp_goes_only_to_the_connection_of_the_last_pubrel"
+        }
+      ]
     },
     {
       "config": "MAnswerConnection-mut-a-late-copy-gets-no-pubrec.cfg",
@@ -165,10 +206,12 @@
       "expect": "liveness",
       "property": "EachMessageIsDone",
       "allow_deadlock": "a liveness mutant: its counterexample is a client that waits for ever",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the tests come with the correction"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_pubrec_goes_only_to_the_connection_of_its_publish"
+        }
+      ]
     },
     {
       "config": "MAnswerConnection-mut-the-return-waits-for-the-first-answer.cfg",
