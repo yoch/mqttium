@@ -235,11 +235,16 @@ impl Flow {
             }
             other => panic!("{other:?}"),
         }
-        let mut about = about;
+        self.take(about);
+        true
+    }
+
+    /// Takes what the core sent, and what follows from it.
+    fn take(&mut self, mut about: Option<OperationId>) {
         loop {
             let effects = self.world.drain();
             if effects.is_empty() {
-                return true;
+                return;
             }
             for (id, effect) in effects {
                 match effect {
@@ -703,8 +708,11 @@ impl Flow {
     fn writes_again(&mut self) {
         self.stuck = false;
         for (id, connection) in std::mem::take(&mut self.unwritten) {
-            self.offer(frame_written(id, connection), None);
+            if let Some(written) = self.world.ends(frame_written(id, connection)) {
+                self.offer(written, None);
+            }
         }
+        self.take(None);
     }
 
     /// How many messages were lost for want of room, that `session` may miss.
@@ -1910,6 +1918,40 @@ fn a_reader_at_qos1_has_a_message_before_the_next_one_at_qos0() {
         }
         let last = retained.then_some(&b"off"[..]);
         assert_eq!(flow.stored.get(ASKED).map(Vec::as_slice), last);
+    }
+}
+
+/// The same with outputs that are full: the message at QoS 0 waits for room there,
+/// and the outputs have room again before the message at QoS 1, which the step of
+/// its commit had no room to send to the second reader, has left.
+#[test]
+fn a_message_that_waits_for_an_output_leaves_after_the_stored_one() {
+    let mut flow = Flow::new();
+    flow.world.owner.enable_inline_claims();
+    for reader in [11, 12] {
+        asks_at(&mut flow, reader, Qos::AtLeastOnce, 0);
+        flow.commit();
+    }
+    flow.run();
+    flow.stuck = true;
+    for _ in 0..pubsub::QOS0_WINDOW {
+        assert!(flow.send(Qos::AtMostOnce, false, TOPIC, b"before"));
+    }
+    assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"on"));
+    assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"off"));
+    flow.commit();
+    let had = |flow: &Flow, to| -> Vec<_> {
+        let had = flow.frames.iter().filter(|frame| frame.0 == to);
+        had.map(|(_, value, _)| value.clone())
+            .filter(|value| value != b"before")
+            .collect()
+    };
+    let on = b"on".to_vec();
+    assert_eq!([11, 12].map(|to| had(&flow, to)), [vec![on], vec![]]);
+    flow.writes_again();
+    flow.run();
+    for to in [11, 12] {
+        assert_eq!(had(&flow, to), [&b"on"[..], b"off"], "to {to}");
     }
 }
 
