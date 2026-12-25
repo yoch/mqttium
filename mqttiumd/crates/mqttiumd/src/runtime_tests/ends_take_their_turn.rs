@@ -355,11 +355,15 @@ fn a_qos2_message_over_the_window_is_taken_when_a_pubrel_was_received() {
 #[test]
 fn a_qos2_message_over_the_window_holds_nothing_when_no_more_can_be_read() {
     const ALL: usize = BEHIND_PACKETS + 8;
-    for before in [20, BEHIND_PACKETS + 1] {
+    for before in [BEHIND_PACKETS - 12, BEHIND_PACKETS + 1] {
         with_runtimes(|runtime, directory| {
             let mut reader = reads_all(runtime);
             let (generation, mut sender) = waits_over_the_window(runtime);
-            let some = |count| wire(Qos::AtMostOnce, 0, b'z').repeat(count);
+            // Few of them are messages: the reader is not served meanwhile.
+            let some = |count| {
+                let pings = [0xc0, 0].repeat(count - 5);
+                [pings, wire(Qos::AtMostOnce, 0, b'z').repeat(5)].concat()
+            };
             sender.write_all(&some(before)).unwrap();
             until(runtime, |r| {
                 let peer = &r.peers[&generation];
@@ -376,7 +380,7 @@ fn a_qos2_message_over_the_window_holds_nothing_when_no_more_can_be_read() {
             let read = up_to_the_will(runtime, &mut reader);
             assert_eq!(
                 sorted(&read),
-                [&*"a".repeat(LAST.into()), "w", &"z".repeat(ALL)].concat()
+                [&*"a".repeat(LAST.into()), "w", &"z".repeat(10)].concat()
             );
         });
     }

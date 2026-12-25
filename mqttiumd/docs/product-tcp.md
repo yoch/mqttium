@@ -570,7 +570,7 @@ none is taken after an earlier one was given up. An MQTT 3.1.1 publication that
 waits for the answers to the ones before it has more time: until these answers
 have left, while the client goes on reading. A DISCONNECT behind the packets
 given up is read all the same, with its own expiry and Will decision. The
-broker reads at most 32 packets behind one that waits, though: a
+broker reads at most 1,024 packets behind one that waits, though: a
 DISCONNECT behind more than that is still in the socket when the connection
 closes, is not read, and the Will is published. At QoS 2 the broker takes at
 most twenty publications without a PUBREL, whether the client stays or not:
@@ -1286,8 +1286,8 @@ Paho for Python have under way by default. MQTT 3.1.1 announces no window: one
 more exchange is pressure, and its PUBLISH waits for a slot, as long as the answers before it take to leave. The broker goes on reading behind it
 ([ADR 0060](decisions/0060-reading-behind-a-waiting-publication.md)): the
 PUBREL of another exchange goes ahead and frees a slot, every other packet
-waits behind in order, up to 32 packets and the bytes of one largest packet.
-A 3.1.1 client can have 53 QoS 2 exchanges in flight, as long as the messages
+waits behind in order, up to 1,024 packets and the bytes of one largest packet.
+A 3.1.1 client can have 1,045 QoS 2 exchanges in flight, as long as the messages
 that wait have no more than 1,115,136 bytes together. Beyond that, once only its
 own PUBRELs could free a place, its connection is closed
 (`receive_lookahead_capacity`), and its session kept.

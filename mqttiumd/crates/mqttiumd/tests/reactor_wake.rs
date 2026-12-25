@@ -1045,8 +1045,8 @@ fn a_3_1_1_client_with_more_qos2_exchanges_than_the_window_completes_them_all() 
     // The twenty a common client library keeps in flight; a few more; and all
     // that another library has to send, up to the most the broker reads past
     // the publication that waits: its window of twenty, that publication, and
-    // thirty-two packets behind.
-    for exchanges in [20, 30, 53] {
+    // 1,024 packets behind.
+    for exchanges in [20, 30, 1_045] {
         qos2_pipeline_completes(exchanges);
     }
 }
@@ -1061,7 +1061,7 @@ fn mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix() {
     let (mut publisher, present) = resume_311(broker.address, name);
     assert!(!present);
     let mut burst = Vec::new();
-    for id in 1..=54_u16 {
+    for id in 1..=1_046_u16 {
         let mut body = Vec::new();
         text("pipeline/t", &mut body);
         body.extend_from_slice(&id.to_be_bytes());

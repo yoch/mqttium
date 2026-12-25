@@ -784,10 +784,8 @@ struct PeerCold {
     /// retirement begins once the transport's watermark reaches it.
     flush_target: Option<u64>,
     deferred_publish: Option<DeferredPublish>,
-    /// The packets read past `deferred_publish`, in their order, with their
-    /// bytes counted.
-    behind: VecDeque<(u8, net::FrameBytes, net::FrameObservation)>,
-    behind_bytes: usize,
+    /// The packets read past `deferred_publish`.
+    behind: Behind,
     /// A failure of the transport a receipt reported while a publication
     /// was weighed against the receive window (`Runtime::packet_at`): the
     /// visit closes on it once the packets read with it are applied.
@@ -876,10 +874,6 @@ struct ConnackValues {
 }
 
 impl PeerCold {
-    fn room_behind(&self, bytes: usize) -> bool {
-        self.behind.len() < BEHIND_PACKETS && bytes <= BEHIND_BYTES - self.behind_bytes
-    }
-
     /// Nothing of the cold part is owed: the end's reserved facts
     /// (`input_end`) included, which a collection during the end's drain
     /// (the last credit wait cleared there) would otherwise free before
@@ -989,16 +983,13 @@ impl PeerCold {
     fn give_up_waiting(&mut self) {
         self.give_up_deferred();
         self.requests = None;
-        let mut kept = VecDeque::new();
-        for packet in std::mem::take(&mut self.behind) {
+        for packet in std::mem::take(&mut self.behind).into_packets() {
             if business_header(packet.0) {
                 self.note_not_taken(packet.0);
             } else {
-                kept.push_back(packet);
+                self.behind.keep(packet).expect("it had room before");
             }
         }
-        self.behind_bytes = kept.iter().map(|(_, body, _)| body.len()).sum();
-        self.behind = kept;
         if let Some((first, ..)) = self.held_packet
             && business_header(first)
         {
@@ -1100,9 +1091,11 @@ fn span_ns(span: Duration) -> u64 {
     u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The packets kept behind a waiting publication: one more lane of them,
-/// and no more bytes than one packet of the largest size.
-const BEHIND_PACKETS: usize = net::INPUT_SLOTS;
+/// The packets kept behind a waiting publication, and their bytes: those of
+/// one packet of the largest size. Some libraries of MQTT 3.1.1 send all that
+/// they are given without waiting, so the bytes are the bound that counts;
+/// that of the packets is for the small ones, which take 58 bytes beside them.
+const BEHIND_PACKETS: usize = 1_024;
 const BEHIND_BYTES: usize = net::MAX_PACKET_BYTES;
 
 /// What `Runtime::take_up_decoded_prefix` did with a connection's decoded
@@ -1155,19 +1148,18 @@ impl PrefixDecision {
 /// occurrence whose terminal answer may be written
 /// (`Runtime::window_releases`), that occurrence leaving: what
 /// `Runtime::packet_at` does when it defers such a publication until that
-/// answer frees its slot, then admits it. With none left, MQTT 5 counts a
-/// Receive Maximum violation; MQTT 3.1.1 announces no maximum, a burst
+/// answer frees its slot, then admits it. With none left, it is a Receive
+/// Maximum violation. Of MQTT 5 only: MQTT 3.1.1 announces no maximum, a burst
 /// beyond the window is pressure.
 struct ShadowWindow {
     window: crate::receiving::Window,
     releases: Vec<(u16, Option<u64>, crate::receiving::Terminal)>,
-    legacy: bool,
 }
 
 impl ShadowWindow {
     /// Reads a publication of `id` at `qos`: whether it is admissible.
     fn admit(&mut self, id: u16, qos: Qos) -> bool {
-        if self.window.publish_qos(id, 0, qos).is_ok() || self.legacy {
+        if self.window.publish_qos(id, 0, qos).is_ok() {
             return true;
         }
         while let Some((left, serial, terminal)) = self.releases.pop() {
@@ -1592,10 +1584,8 @@ impl Peer {
                 _ => None,
             });
         waiting != Some(id)
-            && cold
-                .behind
-                .iter()
-                .all(|(first, body, _)| raw_publish_id(*first, body) != Some(id))
+            // A PUBREL of identifier 0 is refused at once.
+            && (id == 0 || !cold.behind.publishes(id))
     }
 
     /// The retained head cannot be examined again until a receive credit
@@ -1605,7 +1595,7 @@ impl Peer {
             && self.cold.as_deref().is_some_and(|cold| {
                 cold.deferred_publish.is_some()
                     && cold.held_packet.as_ref().is_some_and(|(first, body, _)| {
-                        !cold.room_behind(body.len()) && !self.overtakes_deferred(*first, body)
+                        !cold.behind.has_room(body.len()) && !self.overtakes_deferred(*first, body)
                     })
             })
     }
@@ -1613,18 +1603,8 @@ impl Peer {
     /// Keeps a packet behind the waiting publication, or hands it back
     /// when the bound is reached: it then stays the held packet and the
     /// rest stays with the transport.
-    fn keep_behind(
-        &mut self,
-        packet: (u8, net::FrameBytes, net::FrameObservation),
-    ) -> Result<(), (u8, net::FrameBytes, net::FrameObservation)> {
-        let bytes = packet.1.len();
-        let cold = self.cold_mut();
-        if !cold.room_behind(bytes) {
-            return Err(packet);
-        }
-        cold.behind_bytes += bytes;
-        cold.behind.push_back(packet);
-        Ok(())
+    fn keep_behind(&mut self, packet: behind::Packet) -> Result<(), behind::Packet> {
+        self.cold_mut().behind.keep(packet)
     }
 
     #[inline]
@@ -6906,7 +6886,7 @@ impl Runtime<'_> {
         }
         // Before its CONNECT is read a connection has no prefix to read.
         peer.version?;
-        let mut prefix: Vec<(u8, net::FrameBytes, net::FrameObservation)> = Vec::new();
+        let mut prefix: Vec<behind::Packet> = Vec::new();
         if let Some(cold) = peer.cold.as_deref() {
             prefix.extend(cold.behind.iter().cloned());
             if let Some(packet) = &cold.held_packet {
@@ -6932,10 +6912,7 @@ impl Runtime<'_> {
         if prefix.is_empty() {
             return None;
         }
-        let decided = self.judge_prefix(
-            generation,
-            prefix.iter().map(|(first, body, _)| (*first, &body[..])),
-        );
+        let decided = self.judge_prefix(generation, 0, prefix.iter());
         // What the lane had before that packet is read once and goes with it.
         let end = decided.map_or(prefix.len(), |(at, _)| at);
         for &(first, ..) in prefix.get(kept..end).unwrap_or_default() {
@@ -6995,28 +6972,31 @@ impl Runtime<'_> {
     /// the checks that need no owner or store state: a second CONNECT, the
     /// MQTT 5 maximum packet size, and the receive window as reading each
     /// publication would leave it (`ShadowWindow`, the releases those of
-    /// `Runtime::packet_at`), once the session is open.
+    /// `Runtime::packet_at`), once the session is open. The first `judged` of
+    /// them were judged before and end nothing: they only take their places in
+    /// the window.
     fn judge_prefix<'b>(
         &self,
         generation: ConnectionGeneration,
-        packets: impl IntoIterator<Item = (u8, &'b [u8])>,
+        judged: usize,
+        packets: impl Iterator<Item = &'b behind::Packet>,
     ) -> Option<(usize, PrefixDecision)> {
         let peer = self.peers.get(&generation)?;
         let version = peer.version?;
-        let mut window = ShadowWindow {
+        let mut window = (version == codec::Version::V5 && peer.connected).then(|| ShadowWindow {
             window: peer.receiving.as_deref().cloned().unwrap_or_default(),
             releases: self.window_releases(generation).collect(),
-            legacy: version == codec::Version::V311,
-        };
-        if let Some(InboundPacket::Publish {
-            packet_id: Some(id),
-            qos,
-            ..
-        }) = peer
-            .cold
-            .as_deref()
-            .and_then(|cold| cold.deferred_publish.as_ref())
-            .map(|deferred| &deferred.packet)
+        });
+        if let Some(window) = &mut window
+            && let Some(InboundPacket::Publish {
+                packet_id: Some(id),
+                qos,
+                ..
+            }) = peer
+                .cold
+                .as_deref()
+                .and_then(|cold| cold.deferred_publish.as_ref())
+                .map(|deferred| &deferred.packet)
         {
             // Pressure, judged when it was read: it takes the place it
             // waits for.
@@ -7030,8 +7010,8 @@ impl Runtime<'_> {
             .as_ref()
             .map(|security| (&security.policy, peer.io.principal()));
         let bounds = self.bounds();
-        for (index, (first, body)) in packets.into_iter().enumerate() {
-            let refused = |code| Some((index, PrefixDecision::Refused(code)));
+        let refused = |code| Some(PrefixDecision::Refused(code));
+        let judge = |first: u8, body: &[u8]| -> Option<PrefixDecision> {
             if first >> 4 == 1 {
                 return refused("second_connect");
             }
@@ -7056,14 +7036,11 @@ impl Runtime<'_> {
                         expiry,
                         publish_will,
                     }) => {
-                        return Some((
-                            index,
-                            if disconnect_expiry_forbidden(peer.connect_expiry, expiry) {
-                                PrefixDecision::Refused("packet_refused")
-                            } else {
-                                PrefixDecision::Disconnect(expiry, publish_will)
-                            },
-                        ));
+                        return if disconnect_expiry_forbidden(peer.connect_expiry, expiry) {
+                            refused("packet_refused")
+                        } else {
+                            Some(PrefixDecision::Disconnect(expiry, publish_will))
+                        };
                     }
                     Ok(packet) => Some(packet),
                 }
@@ -7092,13 +7069,23 @@ impl Runtime<'_> {
                     return refused("not_authorized");
                 }
             }
-            if first >> 4 == 3
-                && peer.connected
-                && let Some(id) = raw_publish_id(first, body)
+            None
+        };
+        // Without a window to fill, those judged before are not read again.
+        let from = if window.is_some() { 0 } else { judged };
+        for (index, (first, body, _)) in packets.enumerate().skip(from) {
+            if index >= judged
+                && let Some(decision) = judge(*first, body)
+            {
+                return Some((index, decision));
+            }
+            if let Some(window) = &mut window
+                && first >> 4 == 3
+                && let Some(id) = raw_publish_id(*first, body)
                 && let Some(qos) = Qos::from_wire((first >> 1) & 3)
                 && !window.admit(id, qos)
             {
-                return refused("receive_maximum");
+                return Some((index, PrefixDecision::Refused("receive_maximum")));
             }
         }
         None
@@ -7109,19 +7096,19 @@ impl Runtime<'_> {
     /// that ends the connection, received first: what the packets kept
     /// behind decide, if anything (`Runtime::judge_prefix`).
     fn blocking_decision(
-        &self,
+        &mut self,
         generation: ConnectionGeneration,
     ) -> Option<(usize, PrefixDecision)> {
-        let cold = self.peers.get(&generation)?.cold.as_deref()?;
-        if cold.behind.is_empty() {
+        let behind = &self.peers.get(&generation)?.cold.as_deref()?.behind;
+        if behind.is_empty() {
             return None;
         }
-        self.judge_prefix(
-            generation,
-            cold.behind
-                .iter()
-                .map(|(first, body, _)| (*first, &body[..])),
-        )
+        let decided = self.judge_prefix(generation, behind.judged(), behind.iter());
+        if decided.is_none() {
+            let peer = self.peers.get_mut(&generation)?;
+            peer.cold.as_deref_mut()?.behind.note_judged();
+        }
+        decided
     }
 
     /// Latches what a prefix decided as the decision to close.
@@ -7157,11 +7144,7 @@ impl Runtime<'_> {
             .peers
             .get_mut(&generation)
             .and_then(|peer| peer.cold.as_deref_mut())
-            .and_then(|cold| {
-                let packet = cold.behind.remove(at)?;
-                cold.behind_bytes -= packet.1.len();
-                Some(packet)
-            })
+            .and_then(|cold| cold.behind.remove(at))
         else {
             return Ok(());
         };
@@ -14662,7 +14645,6 @@ impl Runtime<'_> {
                                     }
                                     let (first, body, observed) =
                                         cold.behind.pop_front().expect("checked packet behind");
-                                    cold.behind_bytes -= body.len();
                                     p.gc_cold();
                                     from_behind = true;
                                     Ok(net::Incoming::Packet {
@@ -14832,8 +14814,7 @@ impl Runtime<'_> {
                                     {
                                         let cold = peer.cold_mut();
                                         if from_behind {
-                                            cold.behind_bytes += body.len();
-                                            cold.behind.push_front((first, body, observed));
+                                            cold.behind.put_back((first, body, observed));
                                         } else {
                                             cold.held_packet = Some((first, body, observed));
                                         }
@@ -14848,8 +14829,7 @@ impl Runtime<'_> {
                                     {
                                         let cold = peer.cold_mut();
                                         if from_behind {
-                                            cold.behind_bytes += body.len();
-                                            cold.behind.push_front((first, body, observed));
+                                            cold.behind.put_back((first, body, observed));
                                         } else {
                                             cold.held_packet = Some((first, body, observed));
                                         }
@@ -16526,6 +16506,7 @@ fn nz(v: u32) -> NonZeroU32 {
     NonZeroU32::new(v).expect("fixed nonzero budget")
 }
 
+mod behind;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
 // check of every test build recomputes each decision with them, and the
@@ -16548,6 +16529,7 @@ pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 pub(crate) mod waiting_frames;
+use behind::Behind;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;

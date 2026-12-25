@@ -12591,26 +12591,85 @@ fn only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication() {
         assert_eq!(raw_publish_id(0x34, b"\0\x01t\0"), None);
         assert_eq!(raw_publish_id(0x62, &[0, 5]), None);
 
-        // The bound: one lane of packets, and the bytes of one largest packet.
+        // The bound: a number of packets, and the bytes of one largest packet.
         for _ in 1..BEHIND_PACKETS {
             peer.keep_behind(raw(0xc0, &[])).unwrap();
         }
         assert!(
             peer.keep_behind(raw(0xc0, &[])).is_err(),
-            "one lane of packets"
+            "a number of packets"
         );
-        peer.cold_mut().behind.clear();
-        peer.cold_mut().behind_bytes = 0;
+        peer.cold_mut().behind = Behind::default();
         let large = vec![0u8; BEHIND_BYTES];
         peer.keep_behind(raw(0x30, &large)).unwrap();
         assert!(
             peer.keep_behind(raw(0x30, &[0])).is_err(),
             "bytes of one packet"
         );
-        assert_eq!(
-            peer.cold.as_deref().map_or(0, |c| c.behind_bytes),
-            BEHIND_BYTES
-        );
+        // What leaves gives its room back; what is put back takes it again, and
+        // its identifier with it.
+        let behind = &mut peer.cold_mut().behind;
+        let packet = behind.pop_front().unwrap();
+        assert!(behind.is_empty() && behind.has_room(BEHIND_BYTES));
+        behind.put_back(packet);
+        assert!(!behind.has_room(1));
+        behind.pop_front();
+        behind.keep(raw(0x34, b"\0\x01t\0\x05payload")).unwrap();
+        let packet = behind.pop_front().unwrap();
+        assert!(!behind.publishes(5));
+        behind.put_back(packet);
+        assert!(behind.publishes(5) && !behind.publishes(6));
+        assert_eq!(size_of::<behind::Packet>(), 56);
+    });
+}
+
+/// A PUBREL judges each packet kept behind once: the connection ends on the
+/// one that came since, whatever came before it, and at its place.
+#[test]
+fn a_pubrel_judges_what_came_behind_since_the_last_one() {
+    with_runtime(16, |runtime, _| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(
+                generation,
+                codec::Connect {
+                    version: codec::Version::V311,
+                    ..connect_packet(b"judged-once")
+                },
+            )
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
+        for id in 1..=crate::receiving::MAXIMUM as u8 + 1 {
+            runtime
+                .packet(generation, 0x34, vec![0, 1, b't', 0, id, b'v'])
+                .unwrap();
+        }
+        let observed = Ok(MessageTime { logical: 0 });
+        let keep = |runtime: &mut Runtime<'_>, first: u8, body: &[u8]| {
+            let peer = runtime.peers.get_mut(&generation).unwrap();
+            assert!(peer.deferred_publish().is_some());
+            let body = net::FrameBytes::from_slice(body);
+            peer.keep_behind((first, body, observed)).unwrap();
+        };
+        let judged = |runtime: &Runtime<'_>| {
+            let cold = runtime.peers[&generation].cold.as_deref().unwrap();
+            cold.behind.judged()
+        };
+        for kept in 1..=3 {
+            keep(runtime, 0xc0, &[]);
+            assert!(runtime.blocking_decision(generation).is_none());
+            assert_eq!(judged(runtime), kept);
+        }
+        let cold = runtime.peers.get_mut(&generation).unwrap().cold_mut();
+        assert!(cold.behind.pop_front().is_some());
+        assert_eq!(judged(runtime), 2);
+        keep(runtime, 0xc0, &[]);
+        keep(runtime, 0xc0, &[0]);
+        for _ in 0..2 {
+            let (at, decision) = runtime.blocking_decision(generation).unwrap();
+            assert_eq!((at, decision.code()), (3, "packet_refused"));
+            assert_eq!(judged(runtime), 2, "what decides is judged again");
+        }
     });
 }
 
