@@ -375,6 +375,11 @@ are listed in `docs/reception/open-conditions.md`.
 The distributed executable is built with
 `cargo build -p mqttiumd --profile dist --locked`.
 
+Start a build in `mqttiumd/` or below: `.cargo/config.toml` there has SQLite
+call `fdatasync`. A build started elsewhere, or with a `LIBSQLITE3_FLAGS` of
+your own, is as safe, but in the `durable` mode a commit then costs one more
+flush of the disk; add `-DHAVE_FDATASYNC=1` to that variable to avoid it.
+
 Database and event paths in these examples must be fresh. The database may be
 absent, with an existing parent directory. A failed open never falls back to
 creating an empty replacement. Event files are created exclusively so earlier
