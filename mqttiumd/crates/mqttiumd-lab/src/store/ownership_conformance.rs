@@ -575,6 +575,63 @@ pub fn policy_revoked_erases_detached_without_will<S: DurableStore>(
     );
 }
 
+/// A page of the Wills that are due ends at the count asked for, or before the
+/// Will that would pass the bytes of the budget: the next one begins there.
+pub fn a_page_of_wills_ends_at_its_limits<S: DurableStore>(
+    make: &dyn Fn(StoreIncarnation, Limits) -> S,
+) {
+    let mut w = World::with_limits(make, limits());
+    let mut wills = Vec::new();
+    for (sequence, client) in [(100, b"c1"), (102, b"c2"), (104, b"c3")] {
+        let guard = opened(
+            open_as(
+                &mut w.store,
+                w.epoch,
+                sequence,
+                client,
+                None,
+                None,
+                false,
+                Some(will(b"will/x", Qos::AtLeastOnce, false)),
+            ),
+            w.epoch,
+            sequence,
+        );
+        let end = SessionAction::EndWill {
+            guard,
+            expiry: SessionExpiry::Never,
+            observed_at: 0,
+            publish: true,
+        };
+        let end = lifecycle(operation_id(w.epoch, sequence + 1), end);
+        assert!(w.store.apply(&end).committed_now());
+        wills.push(operation_id(w.epoch, sequence));
+    }
+    type Read = Result<(Vec<OperationId>, Option<OperationId>), ReadError>;
+    let read = |after, limit, max_bytes| -> Read {
+        let budget = ReadBudget {
+            max_bytes,
+            ..ReadBudget::WILLS
+        };
+        let page = w.store.read_wills(after, limit, budget)?;
+        let ids: Vec<_> = page.items.as_slice().iter().map(|will| will.id).collect();
+        Ok((ids, page.next))
+    };
+    let of = |ids: &[OperationId], more: bool| -> Read {
+        Ok((ids.to_vec(), ids.last().copied().filter(|_| more)))
+    };
+    let item = w.store.read_will_of(b"c1").expect("read").expect("a Will");
+    let one = 128 + item.client_id.len() + item.spec.topic.len() + item.spec.payload.len();
+    let most = ReadBudget::WILLS.max_bytes;
+    assert_eq!(read(None, 3, most), of(&wills, false));
+    assert_eq!(read(None, 2, most), of(&wills[..2], true));
+    assert_eq!(read(None, 3, 3 * one), of(&wills, false));
+    assert_eq!(read(None, 3, 3 * one - 1), of(&wills[..2], true));
+    assert_eq!(read(Some(wills[1]), 3, 3 * one - 1), of(&wills[2..], false));
+    assert_eq!(read(None, 3, one), of(&wills[..1], true));
+    assert_eq!(read(None, 3, one - 1), Err(ReadError::LimitExceeded));
+}
+
 /// The claim of `delivery` for `target` (revision 1) as `sequence`.
 #[must_use]
 pub fn claim_of(
@@ -1100,6 +1157,7 @@ pub fn all<S: DurableStore>(make: &dyn Fn(StoreIncarnation, Limits) -> S) {
     expired_unswept_session_keeps_its_owner(make);
     anonymous_is_one_principal(make);
     policy_revoked_erases_detached_without_will(make);
+    a_page_of_wills_ends_at_its_limits(make);
     reconcile_purge_skips_started_and_is_idempotent(make);
     purge_fences_claims_until_its_last_page(make);
     super::retained_conformance::retained_records_producer_owner(make);

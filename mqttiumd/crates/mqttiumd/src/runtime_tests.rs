@@ -13178,6 +13178,9 @@ mod will_beside_session_ends;
 #[path = "runtime_tests/will_beside_sessions.rs"]
 mod will_beside_sessions;
 
+#[path = "runtime_tests/will_pages.rs"]
+mod will_pages;
+
 #[cfg(feature = "test-hooks")]
 #[path = "runtime_tests/will_unknown_outcome.rs"]
 mod will_unknown_outcome;

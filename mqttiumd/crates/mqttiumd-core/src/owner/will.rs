@@ -6,9 +6,10 @@
 use super::pubsub::LiveMessage;
 use super::*;
 use crate::contract::pubsub::LiveOrigin;
-use crate::contract::will::{WillIntent, WillPublication, WillState};
+use crate::contract::will::{MAX_WILLS_READ, WillIntent, WillPublication, WillState};
 
-/// The work a Will's page is charged besides the selection of its receivers.
+/// The work of planning one Will of a page, besides the selection of its
+/// receivers.
 pub(super) const PAGE_WORK: u64 = 256;
 /// The most Wills without a last answer at once. No Will is read beyond: one
 /// whose outcome is unknown keeps its place until its receipt is known.
@@ -26,10 +27,24 @@ pub struct WillStatus {
     pub admission_pending: bool,
     pub deferred: Option<(OperationId, WillDeferredReason)>,
 }
+/// A read of the inventory, until the last Will of its page is planned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Read {
     effect: EffectId,
+    /// Where it began, then the last Will planned.
     after: Option<OperationId>,
+    /// How many Wills it may give.
+    limit: u32,
+    /// How many of them are planned.
+    planned: usize,
+}
+/// Where the pass goes on once a Will is planned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum GoesOn {
+    /// With the next Will of the page, behind this one.
+    Page(OperationId),
+    /// The page ends: with a read behind this place, or nothing more is due.
+    Read(Option<OperationId>),
 }
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Flight {
@@ -76,7 +91,7 @@ impl Flight {
 #[derive(Debug)]
 pub(super) struct State {
     /// Where the pass under way goes on: a pass reads the inventory from
-    /// its start, one Will at a time.
+    /// its start, page after page.
     after: Option<OperationId>,
     /// The first operation of the Wills newer than the pass, none if there
     /// can be none. The pass ends there and the next one is owed: clients
@@ -160,10 +175,21 @@ impl State {
     fn owed(&self) -> bool {
         self.rescan || self.after.is_some()
     }
-    /// The pass goes on after `next`, or ends there.
-    fn go_on(&mut self, next: Option<OperationId>) {
-        self.after = next.filter(|&next| self.newer.is_none_or(|newer| next < newer));
-        self.rescan |= self.after != next;
+    /// The pass goes on, or ends there.
+    fn go_on(&mut self, to: GoesOn) -> Result<(), CoreFault> {
+        match to {
+            GoesOn::Page(after) => {
+                let read = self.read.as_mut().ok_or(CoreFault::StalePlan)?;
+                read.after = Some(after);
+                read.planned += 1;
+            }
+            GoesOn::Read(next) => {
+                self.read = None;
+                self.after = next.filter(|&next| self.newer.is_none_or(|newer| next < newer));
+                self.rescan |= self.after != next;
+            }
+        }
+        Ok(())
     }
     pub(super) fn has_flight(&self) -> bool {
         !self.flights.is_empty()
@@ -208,13 +234,14 @@ impl State {
 pub(super) enum Change {
     Scan(Read),
     Page {
-        next: Option<OperationId>,
+        to: GoesOn,
         deferred: Option<(OperationId, WillDeferredReason)>,
         /// The Will is read again from the same place.
         again: bool,
         retry: Option<DeadlineToken>,
     },
-    /// The Will finds no receipt: the pass waits there, and goes on with it.
+    /// The Will finds no receipt: its page ends there, and the pass goes on
+    /// with it once there is one.
     /// No Will behind it would find one now, and one of them would take the
     /// next: with clients that leave without pause, this one would wait
     /// without end.
@@ -227,7 +254,7 @@ pub(super) enum Change {
         /// The claims that its commit makes, and what they hold.
         claims: InlineClaimPlans,
         payload: SharedBytes,
-        next: Option<OperationId>,
+        to: GoesOn,
     },
     Await {
         operation: OperationId,
@@ -323,9 +350,9 @@ impl Owner {
         self.wills.owed()
     }
     /// Whether a read of the Will inventory is owed and the owner would
-    /// start it now (`plan_will_discover`): no read in flight, a first answer
-    /// to every Will, a place for one more, and no Will that waits for a
-    /// receipt. A Will of unknown outcome holds no other. A subscription
+    /// start it now (`plan_will_discover`): no read in flight nor page of one
+    /// under way, a first answer to every Will, a place for one more, and no
+    /// Will that waits for a receipt. A Will of unknown outcome holds no other. A subscription
     /// change and the session lifecycle operations do not hold it: the page
     /// that it brings waits for them. A request for one meanwhile changes
     /// nothing.
@@ -437,15 +464,19 @@ impl Owner {
         if !self.reply_admitted(draft) {
             return Err(super::sessions::no_reply_room());
         }
-        let effect = draft.emit(|| Effect::LoadWills {
-            after: self.wills.after,
-            limit: 1,
-        })?;
+        let after = self.wills.after;
+        let places = u32::try_from(MAX_UNANSWERED - self.wills.flights.len());
+        let limit = places.unwrap_or(1).min(MAX_WILLS_READ);
+        let effect = draft.emit(|| Effect::LoadWills { after, limit })?;
         Ok(changed(Change::Scan(Read {
             effect,
-            after: self.wills.after,
+            after,
+            limit,
+            planned: 0,
         })))
     }
+    /// Plans the next Will of a page. The input stays with the caller while
+    /// more of them are behind it.
     pub(super) fn plan_will_page<'o>(
         &self,
         effect: EffectId,
@@ -457,16 +488,50 @@ impl Owner {
         let Some(read) = self.wills.read.filter(|read| read.effect == effect) else {
             return Ok(super::Change::Nothing);
         };
-        if items.len() > 1 || (items.is_empty() && next.is_some()) {
+        if items.len() > read.limit as usize
+            || next.is_some_and(|next| items.last().is_none_or(|last| last.id != next))
+        {
             return Err(IMPOSSIBLE);
         }
-        let Some(intent) = items.first() else {
+        let Some((intent, behind)) = items
+            .get(read.planned..)
+            .and_then(<[WillIntent]>::split_first)
+        else {
             return Ok(changed(Change::Page {
-                next: None,
+                to: GoesOn::Read(None),
                 deferred: None,
                 again: false,
                 retry: None,
             }));
+        };
+        let to = if behind.is_empty() {
+            GoesOn::Read(next)
+        } else {
+            GoesOn::Page(intent.id)
+        };
+        let change = self.plan_will(read, intent, to, draft, oracle)?;
+        if let Change::Page { to, .. } | Change::Submit { to, .. } = &change
+            && matches!(to, GoesOn::Page(_))
+        {
+            draft.progress = Progress::ContinuationScheduled;
+        }
+        Ok(changed(change))
+    }
+    /// Plans one Will. The pass goes on with `to`, unless the page ends here.
+    fn plan_will<'o>(
+        &self,
+        read: Read,
+        intent: &WillIntent,
+        to: GoesOn,
+        draft: &mut Draft,
+        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
+    ) -> Result<Change, Stop> {
+        // The page ends, and the next read begins with this Will.
+        let again = |deferred| Change::Page {
+            to: GoesOn::Read(read.after),
+            deferred,
+            again: true,
+            retry: None,
         };
         if intent.state != WillState::Pending
             || intent.id.incarnation() != self.incarnation
@@ -475,7 +540,6 @@ impl Owner {
             || intent.id.sequence().get() == 0
             || intent.session.get() == 0
             || read.after.is_some_and(|after| intent.id <= after)
-            || next.is_some_and(|next| next != intent.id)
             || intent.client_id.is_empty()
             || intent.client_id.len() > crate::contract::session::MAX_SESSION_CLIENT_BYTES
             || intent.client_id.as_slice().contains(&0)
@@ -487,12 +551,7 @@ impl Owner {
         // A policy reload is under way: the Will is read again once it is
         // done, and judged then under the policy in force.
         if self.wills.gated {
-            return Ok(changed(Change::Page {
-                next: read.after,
-                deferred: None,
-                again: true,
-                retry: None,
-            }));
+            return Ok(again(None));
         }
         // Its last command may have published it, or may still: the pass goes
         // on after it.
@@ -502,12 +561,12 @@ impl Owner {
             .iter()
             .any(|flight| flight.will == intent.id)
         {
-            return Ok(changed(Change::Page {
-                next,
+            return Ok(Change::Page {
+                to,
                 deferred: self.wills.deferred,
                 again: false,
                 retry: None,
-            }));
+            });
         }
         // Its command names its receivers and the revision of the routes, as
         // that of a publication does: it waits for the subscription change
@@ -518,20 +577,20 @@ impl Owner {
             return Err(super::pubsub::blocked());
         }
         if !self.receipts.will_available() {
-            return Ok(changed(Change::Wait {
+            return Ok(Change::Wait {
                 will: intent.id,
                 retry: self.retry_deadline(draft)?,
-            }));
+            });
         }
         // A deferred Will is read again at the retry deadline.
-        let mut defer = |reason| -> Result<super::Change, Stop> {
+        let mut defer = |reason| -> Result<Change, Stop> {
             let retry = self.retry_deadline(draft)?;
-            Ok(changed(Change::Page {
-                next,
+            Ok(Change::Page {
+                to,
                 deferred: Some((intent.id, reason)),
                 again: false,
                 retry,
-            }))
+            })
         };
         // A Will its owner may not write now is consumed and published to
         // nobody, its retained copy included, as Mosquitto drops it when it
@@ -573,6 +632,13 @@ impl Owner {
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let connected = self.take_connected(&mut selected, retain);
         let received = selected.len() > 0 || !connected.is_empty();
+        // While Wills are behind this one, the page keeps the room of its own
+        // answer.
+        if matches!(to, GoesOn::Page(_))
+            && self.outbox.business_replies() + 1 >= self.reply_room.free
+        {
+            return Err(super::sessions::no_reply_room());
+        }
         let operation = self.operation(draft)?;
         let publication = PublicationId::new(
             self.incarnation,
@@ -682,12 +748,12 @@ impl Owner {
             queue,
             released: self.wills.released,
         };
-        Ok(changed(Change::Submit {
+        Ok(Change::Submit {
             flight,
             claims,
             payload: payload.clone(),
-            next,
-        }))
+            to,
+        })
     }
     pub(super) fn plan_will_result(
         &self,
@@ -836,19 +902,18 @@ impl Owner {
                 self.wills.read = Some(read);
             }
             Change::Page {
-                next,
+                to,
                 deferred,
                 again,
                 retry,
             } => {
-                self.wills.read = None;
-                self.wills.go_on(next);
+                self.wills.go_on(to)?;
                 self.wills.deferred = deferred;
                 self.wills.fanout |= matches!(deferred, Some((_, WillDeferredReason::Fanout)));
                 // The one that waited for a receipt is no longer there, or
                 // not for this.
                 self.receipts.will_waits &= again;
-                self.wills.rescan |= again && next.is_none();
+                self.wills.rescan |= again && to == GoesOn::Read(None);
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
@@ -867,10 +932,9 @@ impl Owner {
                 mut flight,
                 claims,
                 payload,
-                next,
+                to,
             } => {
-                self.wills.read = None;
-                self.wills.go_on(next);
+                self.wills.go_on(to)?;
                 self.receipts.will_waits = false;
                 // It takes its place among the retained commands: one kept
                 // since before it does not come back over it. One that is not
@@ -983,6 +1047,8 @@ mod beside_publications;
 mod capacity_wake;
 #[cfg(test)]
 mod ends;
+#[cfg(test)]
+mod pages;
 #[cfg(test)]
 mod passes;
 #[cfg(test)]
@@ -1135,10 +1201,7 @@ mod tests {
     }
     fn page(owner: &mut Owner, value: &WillIntent) -> Vec<(EffectId, Effect)> {
         let read = apply(owner, Input::DiscoverWills);
-        assert!(matches!(
-            read.as_slice(),
-            [(_, Effect::LoadWills { limit: 1, .. })]
-        ));
+        assert!(matches!(read.as_slice(), [(_, Effect::LoadWills { .. })]));
         apply(
             owner,
             Input::WillPage {
@@ -1635,7 +1698,7 @@ mod tests {
             "will_fanout_was_truncated_or_dropped"
         );
         assert!(
-            matches!(apply(&mut owner, Input::DiscoverWills).as_slice(), [(_, Effect::LoadWills { after: Some(after), limit: 1 })] if *after == value.id)
+            matches!(apply(&mut owner, Input::DiscoverWills).as_slice(), [(_, Effect::LoadWills { after: Some(after), .. })] if *after == value.id)
         );
     }
     #[test]

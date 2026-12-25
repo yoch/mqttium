@@ -11,6 +11,10 @@ use core::fmt;
 pub const MAX_WILL_TOPIC_BYTES: usize = crate::topic::MAX_TOPIC_BYTES;
 /// Bound of a Will payload: a CONNECT carries no more.
 pub const MAX_WILL_PAYLOAD_BYTES: usize = 65_535;
+/// The most Wills that one read gives: half of what one commit takes, or less.
+/// The next read waits for the first answer to each, so the publications have
+/// at least half of each commit when they are there to fill it.
+pub const MAX_WILLS_READ: u32 = 32;
 
 /// The supported profile has delay=0 and no other properties. `qos` is the
 /// Will QoS the client asked for; the action5/7 Open forms carry QoS 1 only.

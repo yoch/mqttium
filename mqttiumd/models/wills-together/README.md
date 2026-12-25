@@ -1,14 +1,14 @@
 # Several Wills at once
 
-Three models of the Wills that the broker publishes several at a time: when many
+Four models of the Wills that the broker publishes several at a time: when many
 clients die together, or when the broker starts again with their Wills in the
-store. They are written before the last part of their code: the owner still reads
-one Will at a time, a page of one. They are TLA+ models of two or three Wills.
-They prove nothing of the Rust code and replace none of its tests.
+store. They are TLA+ models of two to four Wills. They prove nothing of the Rust
+code and replace none of its tests.
 
 | Model | Question |
 | - | - |
 | `MWillsTogether` | In what order do receivers and the store see the Wills and the retained messages, whatever fails? |
+| `MWillsInPasses` | When more Wills are due than one page holds, does each have its turn, whatever the others do? |
 | `MWillsBesidePublications` | Do the Wills and the publications share one lane without holding each other for long? |
 | `MWillsBesideChanges` | The same for subscription changes and session commands, which may move the routes that a Will was planned on. |
 
@@ -35,9 +35,10 @@ They prove nothing of the Rust code and replace none of its tests.
    page waits for three subscription changes at most, however many wait. If the
    first of the line lacks an exchange, the read goes past the line: a client
    may keep one as long as it likes, and a Will takes none.
-6. **The order of a page.** The next Will of the pass, then those of the clients
-   that wait for theirs, in the order of their CONNECTs, then more of the pass.
-   A CONNECT brings its Will forward once.
+6. **The passes.** A pass goes through the Wills that were due when it began,
+   the oldest first, page after page. A Will that comes due meanwhile owes the
+   next pass. A pass that can find only Wills put off starts after a short
+   delay, which holds nothing else.
 7. **A client gets in once its Will has its last answer.** The store has it no
    more, and the owner holds no command of it.
 8. **A Will that cannot go.** If the cause is its own, it is put off alone, and
@@ -124,23 +125,29 @@ while the outcome was unknown, and the store removed the Will. It frees the
 client as any other does (`repaired-its-user-loses-its-access`). Else the client
 would wait for nothing until its deadline (`mut-refusal-wakes-nobody`).
 
-## The pass goes first
+## The passes
 
-A page keeps one place for the pass, or clients that die and come back for ever
-would hold the Wills of those that never do (`mut-own-wills-take-all`). That
-place is the first of the page, not the last. A page that finds one receipt
-sends one Will. If it were that of a client that waits, the pass would never go
-on (`mut-the-pass-goes-last`):
+If a pass took the Wills that come due meanwhile, clients that die and come back
+for ever would keep it going, and a Will behind it would never be read again
+(`mut-the-pass-never-ends`).
 
-1. one receipt is left, and is kept for the Wills;
-2. the page takes the Will of a client that waits, then finds no receipt;
-3. that client gets in, dies, and comes back. It is first again.
+A page that finds no receipt ends there. The rest keeps its place: if the next
+Wills went on, one of them would take the next receipt before the one that waits
+(`mut-goes-on-without-a-receipt`, `mut-rest-loses-its-place`). A Will that is
+refused is another matter: it leaves the page, and the others go on
+(`mut-refusal-ends-the-page`).
 
 A Will put off is found again by each pass. A pass that can find only such Wills
 waits for a short delay after the start of the last one. The delay holds the
 start of a pass and nothing else. If it held each page, the Wills behind one
 that is put off would take one delay for each page
 (`mut-delay-inside-a-pass`). A Will that comes due is read at once.
+
+A page does not take the Will of a client that waits before the older ones. By
+calculation, with 100,000 clients that come back within a minute, the last one
+would be back after 350 s instead of 351 s. The model of that order showed what
+it costs: the pass must keep the first place of each page, or a crowd that comes
+back for ever holds the Wills of the others.
 
 ## Beside the publications
 
@@ -193,8 +200,8 @@ the read.
 | `TheOthersCome` | The same while the outcome of one stays unknown for ever, for those that are not retained. |
 | `NobodyWaitsForNothing` | A client waits only for a Will that the store has, or that the owner holds. |
 | `TheClientGetsIn`, `WhoTriesGetsIn` | A client that is refused and tries again gets in. |
-| `OwnWillInItsTurn` | With n others before it, the Will of a client that waits is in the page n / (page - 1) + 1 at the latest, while receipts last. |
-| `ThePassKeepsItsOrder` | The Wills of a pass go from the oldest to the newest, but those brought forward and those put off. |
+| `ThePassKeepsItsOrder` | The Wills of a pass go from the oldest to the newest, but those put off. |
+| `EveryPassEnds` | Nothing holds a pass that has begun, the delay between two passes neither. |
 | `APublicationWaitsForOnePage` | One page at most goes before a publication that has no subscription change before it. |
 | `APageWaitsForABoundedPart` | The line, and the lane twice, at most go before a page. |
 | `EveryPublicationGoes`, `ThePagesGoOn` | Neither the publications nor the pages stop for the others. |
@@ -232,6 +239,21 @@ The last column names the tests, and the mutant that each catches.
 | `ClientPublishes` | 7 | the first PUBLISH of the new session | `a_connect_waits_for_the_answer_of_its_will` |
 | `Done` | nothing is left | none | none |
 
+`MWillsInPasses`:
+
+| Model action | Rule | In the code | Replay |
+| - | - | - | - |
+| `Dies` | 6 | the end of a connection leaves its Will in the store, and owes a pass | `a_will_behind_the_cursor_does_not_wait_for_the_end_of_newer_ones` (`mut-the-pass-never-ends`) |
+| `ComesBack` | 7 | the CONNECT goes on once the Will of its client has gone | none |
+| `Read` | 5, 6 | `Owner::plan_will_discover`: a page of the pass under way, or the first of the next one | `the_wills_of_a_page_go_together`, `a_page_has_no_more_wills_than_the_table_has_places` |
+| `DelayEnds` | 6 | the delay between two passes is over (`Runtime::discover_work_at`, `Owner::will_read_at_once`) | `a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause` (`mut-delay-inside-a-pass`) |
+| `PlanWill` | 8 | `Owner::plan_will_page` finds a receipt or not, or the Will cannot go | `the_rest_of_a_page_without_receipt_keeps_its_place` (`mut-rest-loses-its-place`, `mut-goes-on-without-a-receipt`); `one_refused_will_does_not_end_its_page` (`mut-refusal-ends-the-page`) |
+| `Answer` | 5 | the Wills of the page have their first answers | `the_next_page_waits_for_the_first_answers_only` |
+| `Settles` | 4 | the receipt of a Will of unknown outcome is known | `the_others_go_beside_a_will_of_unknown_outcome` |
+| `Retry` | 8 | the deadline of the Wills put off is over | `one_refused_will_does_not_end_its_page` |
+| `AnotherTakes` | 8 | another command takes a receipt | `a_will_put_off_for_a_receipt_gets_the_next_one` (`mut-no-receipt-kept`) |
+| `ReceiptComes` | 8 | the store frees a receipt (`Owner::will_receipts_released`) | `a_will_put_off_for_a_receipt_gets_the_next_one` |
+
 `MWillsBesidePublications`:
 
 | Model action | Rule | In the code | Replay |
@@ -260,9 +282,8 @@ The last column names the tests, and the mutant that each catches.
 - Durations. A receipt is asked for after some time, a CONNECT is refused after
   some time, and the Wills put off are read again after some time. Nothing here
   says that a crowd is served within a minute.
-- The order of the Wills in a page (rule 6), and a page that finds no receipt
-  (rule 8). Their model comes with their code.
 - Numbers. A page is of two or three Wills, not 32, and has no limit in bytes.
+- The topics of the Wills of a pass: two of one topic are in `MWillsTogether`.
 - The end of the broker. A Will that is in the store is read again after it.
 - Receivers that come or go. `ReaderEndsOnTheValue` says nothing of one that was
   away. A reader at QoS 2 is as one at QoS 1.

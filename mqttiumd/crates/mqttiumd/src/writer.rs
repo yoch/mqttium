@@ -5271,7 +5271,7 @@ fn effect_response(
         }
         Effect::LoadWills { after, limit } => Response::Wills {
             effect,
-            result: store.read_wills(after, limit as usize, ReadBudget::PAGE),
+            result: store.read_wills(after, limit as usize, ReadBudget::WILLS),
         },
         Effect::LoadWork {
             session,

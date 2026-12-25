@@ -1,0 +1,246 @@
+{
+  "acceptance": 2,
+  "module": "MWillsInPasses.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "The passes over the Wills that are due, when they are more than one page holds: a pass has those that were due when it began, the oldest first, and gives each its turn. With clients that die and come back for ever, Wills that the store refuses or of unknown outcome, a lack of receipts, and a delay between two passes.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/pages.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/passes.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/will/unanswered.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryWillGoes": [
+      "MWillsInPasses-reach-page-cut.cfg"
+    ],
+    "EveryPassEnds": [
+      "MWillsInPasses-reach-pass-beside-the-delay.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MWillsInPasses-repaired-every-will.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ThePassKeepsItsOrder"
+      ],
+      "property": "EveryWillGoes",
+      "disabled_actions": {
+        "AnotherTakes": "receipts always last; tested in repaired-no-receipt",
+        "ReceiptComes": "receipts always last; tested in repaired-no-receipt",
+        "Retry": "no Will is put off; tested in repaired-a-refused-will",
+        "Settles": "every outcome is known; tested in repaired-unknown-outcomes",
+        "DelayEnds": "no delay between two passes; tested in repaired-a-delay"
+      }
+    },
+    {
+      "config": "MWillsInPasses-repaired-pages-of-three.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ThePassKeepsItsOrder"
+      ],
+      "disabled_actions": {
+        "AnotherTakes": "receipts always last; tested in repaired-no-receipt",
+        "ReceiptComes": "receipts always last; tested in repaired-no-receipt",
+        "Retry": "no Will is put off; tested in repaired-a-refused-will",
+        "Settles": "every outcome is known; tested in repaired-unknown-outcomes",
+        "DelayEnds": "no delay between two passes; tested in repaired-a-delay"
+      }
+    },
+    {
+      "config": "MWillsInPasses-repaired-a-refused-will.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ThePassKeepsItsOrder"
+      ],
+      "property": "EveryWillGoes",
+      "disabled_actions": {
+        "AnotherTakes": "receipts always last; tested in repaired-no-receipt",
+        "ReceiptComes": "receipts always last; tested in repaired-no-receipt",
+        "Settles": "every outcome is known; tested in repaired-unknown-outcomes",
+        "DelayEnds": "no delay between two passes; tested in repaired-a-delay"
+      }
+    },
+    {
+      "config": "MWillsInPasses-repaired-unknown-outcomes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ThePassKeepsItsOrder"
+      ],
+      "property": "EveryWillGoes",
+      "disabled_actions": {
+        "AnotherTakes": "receipts always last; tested in repaired-no-receipt",
+        "ReceiptComes": "receipts always last; tested in repaired-no-receipt",
+        "DelayEnds": "no delay between two passes; tested in repaired-a-delay"
+      }
+    },
+    {
+      "config": "MWillsInPasses-repaired-a-delay.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ThePassKeepsItsOrder"
+      ],
+      "property": "EveryWillGoes",
+      "disabled_actions": {
+        "AnotherTakes": "receipts always last; tested in repaired-no-receipt",
+        "ReceiptComes": "receipts always last; tested in repaired-no-receipt",
+        "Settles": "every outcome is known; tested in repaired-unknown-outcomes"
+      }
+    },
+    {
+      "config": "MWillsInPasses-repaired-every-pass.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ThePassKeepsItsOrder"
+      ],
+      "property": "EveryPassEnds",
+      "disabled_actions": {
+        "AnotherTakes": "receipts always last; tested in repaired-no-receipt",
+        "ReceiptComes": "receipts always last; tested in repaired-no-receipt",
+        "Settles": "every outcome is known; tested in repaired-unknown-outcomes"
+      }
+    },
+    {
+      "config": "MWillsInPasses-repaired-no-receipt.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ThePassKeepsItsOrder"
+      ],
+      "property": "EveryWillGoes",
+      "disabled_actions": {
+        "Retry": "no Will is put off; tested in repaired-a-refused-will",
+        "Settles": "every outcome is known; tested in repaired-unknown-outcomes",
+        "DelayEnds": "no delay between two passes; tested in repaired-a-delay"
+      }
+    },
+    {
+      "config": "MWillsInPasses-repaired-one-receipt.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "ThePassKeepsItsOrder"
+      ],
+      "property": "EveryWillGoes",
+      "disabled_actions": {
+        "Retry": "no Will is put off; tested in repaired-a-refused-will",
+        "Settles": "every outcome is known; tested in repaired-unknown-outcomes",
+        "DelayEnds": "no delay between two passes; tested in repaired-a-delay"
+      }
+    },
+    {
+      "config": "MWillsInPasses-mut-refusal-ends-the-page.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWillGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/pages.rs",
+          "test": "one_refused_will_does_not_end_its_page"
+        }
+      ]
+    },
+    {
+      "config": "MWillsInPasses-mut-goes-on-without-a-receipt.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ThePassKeepsItsOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/pages.rs",
+          "test": "the_rest_of_a_page_without_receipt_keeps_its_place"
+        }
+      ]
+    },
+    {
+      "config": "MWillsInPasses-mut-rest-loses-its-place.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ThePassKeepsItsOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/pages.rs",
+          "test": "the_rest_of_a_page_without_receipt_keeps_its_place"
+        }
+      ]
+    },
+    {
+      "config": "MWillsInPasses-mut-no-receipt-kept.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWillGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/capacity_wake.rs",
+          "test": "a_will_put_off_for_a_receipt_gets_the_next_one"
+        }
+      ]
+    },
+    {
+      "config": "MWillsInPasses-mut-the-pass-never-ends.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWillGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/will/passes.rs",
+          "test": "a_will_behind_the_cursor_does_not_wait_for_the_end_of_newer_ones"
+        }
+      ]
+    },
+    {
+      "config": "MWillsInPasses-mut-delay-inside-a-pass.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryPassEnds",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/will_behind_subscription.rs",
+          "test": "a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause"
+        }
+      ]
+    },
+    {
+      "config": "MWillsInPasses-reach-page-cut.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageCutWitness"
+    },
+    {
+      "config": "MWillsInPasses-reach-will-beside-an-unknown.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWillBesideAnUnknownWitness"
+    },
+    {
+      "config": "MWillsInPasses-reach-pass-beside-the-delay.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPassBesideTheDelayWitness"
+    }
+  ]
+}

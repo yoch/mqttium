@@ -236,6 +236,11 @@ struct ReadMeter {
     bytes: usize,
 }
 impl ReadMeter {
+    /// Whether a page that has rows ends before one of `bytes`.
+    fn ends_before(&self, bytes: usize) -> bool {
+        self.rows != 0 && bytes > self.budget.max_bytes.saturating_sub(self.bytes)
+    }
+
     fn new(budget: ReadBudget) -> Self {
         Self {
             budget,

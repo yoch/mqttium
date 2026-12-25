@@ -181,6 +181,11 @@ impl Meter {
         }
     }
 
+    /// Whether a page that has rows ends before one of `bytes`.
+    pub(crate) fn ends_before(&self, bytes: usize) -> bool {
+        self.rows != 0 && bytes > self.budget.max_bytes.saturating_sub(self.bytes)
+    }
+
     pub(crate) fn charge(&mut self, bytes: usize) -> Result<(), ReadError> {
         self.rows = self.rows.checked_add(1).ok_or(ReadError::LimitExceeded)?;
         self.bytes = self

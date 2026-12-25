@@ -55,8 +55,9 @@ pub enum Progress {
     Complete,
     /// The transition published effects and waits for their results.
     WaitingForEffects,
-    /// A counted continuation holds the remaining work. A transition that
-    /// keeps a cursor or a partial manifest is applied, never `NeedCapacity`.
+    /// A part of the input is handled, and its owner keeps the place reached:
+    /// the input stays with the caller, who presents it again for the rest
+    /// (`Input::WillPage`).
     ContinuationScheduled,
 }
 

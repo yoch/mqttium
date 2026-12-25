@@ -58,15 +58,15 @@ pub(super) fn page(
         if intent.state != WillState::Pending || after.is_some_and(|a| *id <= a) {
             continue;
         }
-        if items.len() == limit {
-            more = true;
-            break;
-        }
         let bytes = 128usize
             .checked_add(intent.client_id.len())
             .and_then(|n| n.checked_add(intent.spec.topic.len()))
             .and_then(|n| n.checked_add(intent.spec.payload.len()))
             .ok_or(ReadError::LimitExceeded)?;
+        if items.len() == limit || meter.ends_before(bytes) {
+            more = true;
+            break;
+        }
         for field in [&intent.client_id, &intent.spec.topic, &intent.spec.payload] {
             budget.check_field(field.len())?;
         }

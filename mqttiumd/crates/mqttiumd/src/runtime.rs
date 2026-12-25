@@ -6321,15 +6321,35 @@ impl Runtime<'_> {
         (self.deferred_inputs).retain(|input| !matches!(input, Input::DiscoverWills));
         self.control_inputs.push_back(Input::DiscoverWills);
     }
-    /// The page of a Will that waits for a subscription change, for a
+    /// The page of Wills that waits for a subscription change, for a
     /// lifecycle operation which may move the routes, or for room, waits as
-    /// a PUBLISH does, at the head: one Will at a time is read, so at most
-    /// one passes each packet.
+    /// a PUBLISH does, at the head: the next page is read only once this one
+    /// is answered, so at most one passes each packet.
     fn defer_will_page(&mut self, page: Input) {
         self.deferred_retries = 0;
         self.deferred_refusal = None;
         self.push_deferred_front(page);
     }
+
+    /// A Will of `page` is planned, and more are behind it: they go on now,
+    /// ahead of the line. One put off is told here, since the next one takes
+    /// its place in the owner.
+    #[cold]
+    #[inline(never)]
+    fn will_page_goes_on(&mut self, page: Input) -> Result<(), Failure> {
+        self.defer_will_page(page);
+        self.deferred_retries = self.deferred_inputs.len();
+        self.tell_will_deferred()
+    }
+
+    fn tell_will_deferred(&mut self) -> Result<(), Failure> {
+        let deferred = self.owner.will_status().deferred;
+        if deferred != self.last_will_deferred {
+            self.will_deferred_changed(deferred)?;
+        }
+        Ok(())
+    }
+
     /// Whether a test keeps every effect in the box (`hold_effects`).
     #[inline(always)]
     fn effects_held(&self) -> bool {
@@ -9280,6 +9300,12 @@ impl Runtime<'_> {
                             // routing mutation remains unresolved.
                             self.retry_deferred();
                         }
+                        // Applied in part: a page of Wills.
+                        if facts.other
+                            && let Some(page) = input_slot.take()
+                        {
+                            self.will_page_goes_on(page)?;
+                        }
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
@@ -9515,10 +9541,7 @@ impl Runtime<'_> {
             self.deferred_inputs.clear();
         }
         self.schedule_maintenance();
-        let deferred = self.owner.will_status().deferred;
-        if deferred != self.last_will_deferred {
-            self.will_deferred_changed(deferred)?;
-        }
+        self.tell_will_deferred()?;
         self.emit_session_cardinality()?;
         Ok(())
     }
@@ -10023,8 +10046,11 @@ impl Runtime<'_> {
                 facts.ready_work = Some((connection.session, false));
             }
             Input::LiveRefused { .. } | Input::OutputGone { .. } => {}
-            Input::WillPage { next, .. } => {
+            Input::WillPage { items, next, .. } => {
                 facts.will_progress = next.is_some();
+                // The Wills of a page go to the writer together: one commit
+                // may take them.
+                facts.fast_batch_step = items.len() > 1;
             }
             Input::MaintainReceipts => {
                 facts.may_change_timers = has_timers;

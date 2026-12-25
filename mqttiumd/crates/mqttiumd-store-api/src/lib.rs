@@ -296,6 +296,14 @@ impl ReadBudget {
         max_field_bytes: 2 * 1024 * 1024,
     };
 
+    /// A read of the Wills that are due. The page ends before the one that
+    /// would pass its bytes, and any Will fits alone.
+    pub const WILLS: Self = Self {
+        max_rows: mqttiumd_contract::will::MAX_WILLS_READ as usize,
+        max_bytes: 256 * 1024,
+        max_field_bytes: 64 * 1024,
+    };
+
     /// A closure reads the receipts of one run, which its owner keeps within
     /// `RECEIPT_WINDOW_MOST`: a page is never above it. Keep a separate
     /// finite budget rather than widening every page reader.
@@ -340,7 +348,13 @@ impl ReadBudget {
     }
 }
 
-// Each row of a page counts 128 bytes beside its recipe.
+// Each row of a page counts 128 bytes beside what it holds.
+const _: () = assert!(
+    128 + mqttiumd_contract::session::MAX_SESSION_CLIENT_BYTES
+        + mqttiumd_contract::will::MAX_WILL_TOPIC_BYTES
+        + mqttiumd_contract::will::MAX_WILL_PAYLOAD_BYTES
+        <= ReadBudget::WILLS.max_bytes
+);
 const _: () = assert!(
     mqttiumd_contract::receipts::RECEIPT_WINDOW_MOST + 128 * ReadBudget::COLLECTION.max_rows
         <= ReadBudget::COLLECTION.max_bytes
@@ -1287,6 +1301,9 @@ pub struct WorkPage {
     pub read_rev: Revision,
 }
 
+/// The Wills that are due, from the oldest. The page ends at the limit asked
+/// for, or before the Will that would pass the bytes of the budget: `next`,
+/// the last one of the page, then says that more are due.
 #[derive(PartialEq, Eq, Debug)]
 pub struct WillPage {
     pub items: BoundedVec<WillIntent>,
