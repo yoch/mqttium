@@ -200,6 +200,18 @@ is free, or taken by the store already), `limit_bytes`, the whole,
 `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
 
+The journal says when the store begins to refuse messages for want of room, and
+when it has room again, not each refusal. The first message or Will that a limit
+refuses writes `stored_messages_refused` with `state: refusing`. Once the store
+holds nine tenths of that limit or less, and the limit has refused nothing for
+30 seconds, the same record comes with `state: resumed`; the store is looked at
+every 30 seconds until then. Both name the `limit`: a share above
+(`message_bytes`, `retained_bytes`, `will_bytes`) or a number (`references`,
+that of the stored messages, `max_retained_topics`, `max_wills`). They give the
+`setting` to raise, what the store holds of it (`held`) and what is `allowed`.
+The second also tells how many were `refused`, a Will that is tried again
+counting each time, and the milliseconds since the first (`since_ms`).
+
 `mqttiumd_transit_messages_limit` is the limit of the messages in transit, in
 three equal parts: the messages at QoS 0 that wait for the turn of their
 client, those at QoS 1 and 2 loaded from the store to be sent, and the packets

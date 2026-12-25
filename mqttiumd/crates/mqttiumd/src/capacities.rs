@@ -275,7 +275,7 @@ impl Written {
 }
 
 /// The directive that sizes `limit`, a limit of a store as its refusal names it
-/// (`OverLimit`), or a bound of an owner (`OwnerRefusal`); none for those no
+/// (`OverLimit`, `stored_messages_refused`), or a bound of an owner (`OwnerRefusal`); none for those no
 /// directive sizes, as the receipts.
 #[must_use]
 pub fn directive(limit: &str) -> Option<&'static str> {
@@ -288,7 +288,9 @@ pub fn directive(limit: &str) -> Option<&'static str> {
         "max_retained_topics" => "mqttiumd_max_retained_messages",
         "max_wills" => "mqttiumd_max_wills",
         "references" | "max_deliveries" => "mqttiumd_max_stored_messages",
-        "stored_bytes" | "retained_bytes" | "will_bytes" => "mqttiumd_stored_messages_limit",
+        "stored_bytes" | "message_bytes" | "retained_bytes" | "will_bytes" => {
+            "mqttiumd_stored_messages_limit"
+        }
         _ => return None,
     })
 }

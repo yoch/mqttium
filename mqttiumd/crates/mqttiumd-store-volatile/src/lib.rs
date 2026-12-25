@@ -520,6 +520,12 @@ impl VolatileStore {
         self.note_scope_seqs(scope, id.sequence().get(), payload_seq);
     }
 
+    /// What the store holds of what its limits bound, and these limits.
+    #[must_use]
+    pub const fn usage(&self) -> (Accounts, Limits) {
+        (self.accounts, self.limits)
+    }
+
     /// Whether any publication in memory carries a message expiry interval or
     /// the store still requires full validation scans.
     #[inline]
