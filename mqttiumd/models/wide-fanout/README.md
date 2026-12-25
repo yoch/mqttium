@@ -3,7 +3,8 @@
 `MWideFanout` follows the command of such a message from its plan to the last
 of its copies (records 0065, 0066 and 0079). An ordinary command lists its
 receivers one by one, 1,024 at most; a message to more, up to
-`mqttiumd_max_receivers`, is one wide command.
+`mqttiumd_max_receivers`, is one wide command. `MWideTurns` says who waits for
+these commands when their clients publish without a pause.
 
 ## Questions
 
@@ -21,6 +22,19 @@ receivers one by one, 1,024 at most; a message to more, up to
 - In the end, is every committed copy delivered or expired, and every count
   zero? (`TerminalDelivered`)
 
+Of `MWideTurns`:
+
+- Does a small message, a SUBSCRIBE or a CONNECT wait for one wide commit at
+  most, however many wide messages wait too? (`AMessageWaitsForOneWide`,
+  `AConnectWaitsForOneWide`)
+- Do the messages of one client keep their order? (`InOrder`)
+- Does each of them go, the wide ones too, when no client ever pauses?
+  (`EveryWideGoes`, `EveryMessageGoes`, `EveryConnectGoes`)
+
+A SUBSCRIBE waits as a small message does: both wait in the common line for the
+session commands in flight. A Will to that many receivers is not there: it has a
+place of its own, one at a time, and its commit may come on top.
+
 ## Configurations
 
 | Configuration | Scenario | Expected |
@@ -32,6 +46,24 @@ receivers one by one, 1,024 at most; a message to more, up to
 | `MWideFanout-mut-unwind-barrier-on-unknown.cfg` | An unknown outcome gives the places back and ends the wait of the claims | `NoUnwindWhileUnknown` violated |
 | `MWideFanout-mut-skip-target-digest-check.cfg` | A repeated command is answered without a look at its receivers | `DigestMismatchDetected` violated |
 | `MWideFanout-mut-double-release-queue.cfg` | A copy that expires gives its place back twice | `QueueCountExact` violated |
+| `MWideTurns-repaired-groups-of-two.cfg` | A client of wide messages, one of small ones, three that connect, two in a group | all invariants hold |
+| `MWideTurns-repaired-more-than-a-group.cfg` | The same, one in a group | all invariants hold |
+| `MWideTurns-repaired-two-that-publish.cfg` | Two clients of wide messages | all invariants hold |
+| `MWideTurns-repaired-a-long-window.cfg` | Three messages without an answer | all invariants hold |
+| `MWideTurns-repaired-every-wide.cfg`, `-every-message.cfg`, `-every-connect.cfg` | The same clients, without end | `EveryWideGoes`, `EveryMessageGoes`, `EveryConnectGoes` hold |
+| `MWideTurns-repaired-one-that-replaces.cfg` | One of the clients that connect takes the place of the publisher | `EveryConnectGoes` holds |
+| `MWideTurns-mut-waits-in-the-line-message.cfg`, `-connect.cfg` | A wide message without a place waits at the head of the common line | a small message, a CONNECT waits for two wide commits |
+| `MWideTurns-mut-leaves-its-connection.cfg` | It waits aside, and what its client sent after it does not | `InOrder` violated |
+| `MWideTurns-mut-goes-to-the-head.cfg` | It comes back at the head of the line | `AMessageWaitsForOneWide` violated |
+| `MWideTurns-mut-goes-before-the-others.cfg` | A message found to be wide at its turn in the line goes before those behind it | `AMessageWaitsForOneWide` violated |
+| `MWideTurns-mut-one-group-goes-first.cfg` | One group of CONNECTs goes before it, not all that waited | `AConnectWaitsForOneWide` violated |
+| `MWideTurns-mut-counts-if-one-is-aside.cfg` | They go first only if a wide message waits already when the place is free | `AConnectWaitsForOneWide` violated |
+| `MWideTurns-mut-forgets-those-that-read.cfg` | A CONNECT whose first step is under way is not among them | `AConnectWaitsForOneWide` violated |
+| `MWideTurns-mut-a-new-one-takes-the-place.cfg` | A wide message that has just come takes the free place | `AConnectWaitsForOneWide` violated |
+| `MWideTurns-mut-all-go-first.cfg` | Those that come later go first too | `EveryWideGoes` violated |
+| `MWideTurns-mut-counts-who-is-not-ready.cfg` | A CONNECT that waits for the end of the publisher is waited for | `EveryConnectGoes` violated |
+| `MWideTurns-mut-kept-for-one-that-went.cfg` | The place is kept for a client whose message went without it, its receivers gone | `EveryWideGoes` violated |
+| `MWideTurns-reach-*.cfg` | A client that waits for a wide commit, two CONNECTs that go first, two publishers aside, a whole group beside one aside | each is reached |
 
 ## Running
 
@@ -61,3 +93,17 @@ in `writer/stepped_tests.rs`.
 | `ShardFinish` | The end of a delivery | `every_subscriber_of_one_filter_gets_the_message`, on the executable |
 | `ShardPublishLease` | `DeliveryShardWorker::try_publish_lease` | none of its own: the models of `inline-lease` |
 | `Done` | Nothing is left to do | none |
+
+`MWideTurns`: the unit tests are in `runtime_tests/wide_turns.rs`. The limit of
+one group is also seen on the executable, with 4,000 receivers and twenty
+clients that connect without a pause
+(`a_flow_of_wide_messages_holds_nobody_for_more_than_one`).
+
+| Model action | Code | Replay |
+| - | - | - |
+| `WideComes`, `SmallComes` | `Owner::room_for_receivers`, whose turn is set by `Owner::set_wide_place`; `Runtime::step_aside` for one without a place, `Runtime::wait_aside` for those behind it | `the_others_wait_for_one_wide_message`, `a_client_that_leaves_waits_for_its_own_wide_messages` |
+| `ConnComes` | A CONNECT, whose first step is the read of its client's Will | `a_connect_is_counted_from_its_first_step` |
+| `HeadIsTried` | `Runtime::line_packet_taken`, `Runtime::line_packet_went` | `a_wide_message_goes_behind_what_waits_in_the_line`, `a_turn_that_takes_no_place_goes_on_to_the_next` |
+| `OpensGo` | `Runtime::lifecycle_plan`, which counts them (`Runtime::opens_went`) | `the_others_wait_for_one_wide_message` |
+| `Release` | `Runtime::look_at_wide_line` | `a_new_wide_message_does_not_pass_a_connect_that_waits`, `clients_that_connect_without_a_pause_do_not_hold_a_wide_message`, `a_connect_that_replaces_the_publisher_is_not_waited_for` |
+| `StoreTakes`, `StoreAnswers` | The groups of the writer and their answers | all of them |
