@@ -2320,6 +2320,7 @@ mod tests {
         }
 
         pub(in crate::owner) fn rebuild_indices(&mut self) {
+            type Kept = (SessionId, Revision, (bool, bool), (u64, u64, u64));
             self.by_id.clear();
             self.by_op.clear();
             self.by_deadline.clear();
@@ -2328,13 +2329,13 @@ mod tests {
             self.by_consumed_op.clear();
             self.by_target_pi.clear();
             // A row that left may have raised it: kept, not found again.
-            let kept: alloc::vec::Vec<(SessionId, Revision, bool, (u64, u64, u64))> = self
+            let kept: alloc::vec::Vec<Kept> = self
                 .by_session
                 .iter()
                 .map(|(&session, sd)| {
                     let reports = (sd.untold, sd.asked, sd.covers);
                     let cut = sd.behind.as_ref().is_some_and(|behind| behind.cut);
-                    (session, sd.max_order_rev, cut, reports)
+                    (session, sd.max_order_rev, (cut, sd.ended), reports)
                 })
                 .collect();
             self.by_session.clear();
@@ -2349,7 +2350,7 @@ mod tests {
             for index in live {
                 self.index(index);
             }
-            for (session, order_rev, cut, reports) in kept {
+            for (session, order_rev, (cut, ended), reports) in kept {
                 if cut {
                     self.cut(session);
                     assert!(self.is_cut(session), "no row is kept behind the gap");
@@ -2361,6 +2362,7 @@ mod tests {
                 );
                 sd.max_order_rev = order_rev;
                 (sd.untold, sd.asked, sd.covers) = reports;
+                sd.ended = ended;
             }
         }
     }
