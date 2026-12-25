@@ -410,11 +410,9 @@ in MQTT 5; in MQTT 3.1.1 its connection is closed without an acknowledgement.
 In the `log` mode, what an image of the store takes while it is written is not
 in the limit: until then the messages that end keep their memory, and the rows
 that change are copied. That is at most as much again as the state took when
-it began, and about 60 bytes a message for the thread that writes it.
-With 400,000 messages of 100 bytes, which took 1,119 bytes each, 623 bytes a
-message were added once three of four had ended during the image. On a machine
-of 512 MiB, write `mqttiumd_stored_messages_limit 20%` in this mode, 15% with a
-TLS listener, so that an image leaves the system enough.
+it began, and about 60 bytes a message for the thread that writes it. On a
+machine of 512 MiB, write `mqttiumd_stored_messages_limit 20%` in this mode, 15%
+with a TLS listener, so that an image leaves the system enough.
 
 **A store under other limits.** The limits belong to the run, not to the store.
 The same or higher ones never refuse a start. An amount lower than at the last
@@ -1775,7 +1773,7 @@ payload identities after the business rows and original receipt have vanished.
 Live business rows keep their own identities/guards and are not deleted by GC.
 
 There are at most 64 compact origin rows. On startup, after complete validated
-recovery, 32 retained origins, 4096 receipts, or receipts of more than 7.9 MiB
+recovery, 32 retained origins, 4096 receipts, or receipts of more than 7.8 MiB
 in all, trigger bounded sweeping of closed epochs before readiness and before the
 first command. A start that finds less sweeps nothing and writes nothing. This does not rotate an active owner's epoch. Initial
 opt-in compatibility uses the existing snapshot read budget; normal product
