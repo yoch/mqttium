@@ -1571,7 +1571,7 @@
         "applies_to_server": false,
         "status": "not-applicable",
         "evidence": [],
-        "note": "Binds the client only. The broker announces Topic Alias Maximum 0."
+        "note": "Binds the client only. A PUBLISH with a Topic Alias above the maximum announced is answered with DISCONNECT 0x94."
       },
       {
         "id": "MQTT-3.2.2-18",
@@ -1579,7 +1579,7 @@
         "applies_to_server": false,
         "status": "not-applicable",
         "evidence": [],
-        "note": "Binds the client only. A PUBLISH with a Topic Alias is answered with DISCONNECT 0x94."
+        "note": "Binds the client only. With `max_topic_alias 0` a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94."
       },
       {
         "id": "MQTT-3.2.2-19",
@@ -2091,12 +2091,18 @@
         "id": "MQTT-3.3.2-7",
         "feature": "topic-alias",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:properties"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/topic_alias_wire.rs",
+            "test": "an_alias_ends_with_its_connection"
+          }
         ],
-        "note": "Not offered: Topic Alias Maximum is 0 and a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94, so no mapping exists to carry over."
+        "code": [
+          "mqttiumd/crates/mqttiumd-wire/src/topic_aliases.rs:TopicAliases"
+        ],
+        "note": "The table is a field of the connection and ends with it. An alias in use on a connection names nothing on the next one of the same session, after a DISCONNECT and after a take-over, nor on that of another client: DISCONNECT 0x82, and nothing is delivered (`alias-not-carried-forward`). Runtime mutant `topic-aliases-survive`. The claim waits for an independent reading.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.3.2-8",
@@ -2156,12 +2162,18 @@
         "id": "MQTT-3.3.2-12",
         "feature": "topic-alias",
         "applies_to_server": true,
-        "status": "profile-refused",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:properties"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/topic_alias_wire.rs",
+            "test": "every_alias_up_to_the_maximum_announced_is_accepted"
+          }
         ],
-        "note": "Not offered: the CONNACK announces Topic Alias Maximum 0, so there is no value to accept; a PUBLISH with a Topic Alias is answered with DISCONNECT 0x94."
+        "code": [
+          "mqttiumd/crates/mqttiumd-wire/src/codec.rs:valid_publish"
+        ],
+        "note": "Every alias from 1 to the maximum of the CONNACK (10 without `max_topic_alias`, and 300) is given a topic and then used without one, at each QoS: each publication is answered as accepted and delivered on that topic (`alias-accepted`). Runtime mutant `topic-alias-maximum-refused`. The claim waits for an independent reading.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-3.3.2-13",

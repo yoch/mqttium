@@ -1131,13 +1131,8 @@ fn directive_without_setting(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             };
             acc.record(path, line_no, directive, status, reason);
         }
-        "max_topic_alias" | "max_topic_alias_broker" => {
-            let why = match directive {
-                "max_topic_alias" => {
-                    "a client may use no topic alias: the maximum announced to it is 0"
-                }
-                _ => "the broker sends every topic whole, without an alias",
-            };
+        "max_topic_alias_broker" => {
+            let why = "the broker sends every topic whole, without an alias";
             match rest.parse::<u16>() {
                 Ok(0) => {
                     acc.record(path, line_no, directive, Equivalent, why);
@@ -2827,6 +2822,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
                     .any(|&(option, ..)| option == IdentityOption::Subject),
             ),
             ("max_connections", default.max_connections.is_some()),
+            ("max_topic_alias", default.max_topic_alias.is_some()),
             ("protocol websockets", default.websocket),
             ("websockets_origin", !default.origins.is_empty()),
             ("socket_domain", default.family.is_some()),
@@ -4070,8 +4066,8 @@ log_dest file ./events.jsonl
             ("max_inflight_bytes many", Blocking, "number of bytes"),
             ("memory_limit 0", Equivalent, "no such bound"),
             ("memory_limit 1000000", Blocking, "whole memory"),
-            ("max_topic_alias 0", Equivalent, "announced to it is 0"),
-            ("max_topic_alias 10", Translated, "announced to it is 0"),
+            ("max_topic_alias 0", Equivalent, "Topic Alias Maximum 0"),
+            ("max_topic_alias 10", Equivalent, "Topic Alias Maximum 10"),
             ("max_topic_alias 65536", Blocking, "0..=65535"),
             ("max_topic_alias_broker 0", Equivalent, "without an alias"),
             ("max_topic_alias_broker 10", Translated, "without an alias"),
@@ -5351,6 +5347,8 @@ log_dest file ./events.jsonl
             (format!("{own}{a}{inc}"), false),
             (format!("max_connections 5\n{a}"), false),
             (format!("max_connections -1\n{a}"), true),
+            (format!("max_topic_alias 5\n{a}"), false),
+            (format!("{default}max_topic_alias 5\n{a}"), true),
             (format!("{default}{a}{inc}"), true),
             (format!("{default}max_connections 5\n{a}"), true),
         ] {

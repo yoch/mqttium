@@ -10,8 +10,8 @@
   {
     "id": "connect/connack-capabilities-v5",
     "class": "profile-refused",
-    "difference": "Both announce Receive Maximum 20. Mosquitto announces Topic Alias Maximum 10 and Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Maximum Packet Size 1 048 584, Topic Alias Maximum 0, and shared subscriptions and Subscription Identifiers not available.",
-    "lot": "The capabilities of the v0.1 profile: Topic Alias from client to server (Topic Alias Maximum above 0); Shared subscriptions (CMP-002); Subscription Identifiers; Maximum Packet Size of the runtime profile",
+    "difference": "Both announce Receive Maximum 20 and Topic Alias Maximum 10. Mosquitto announces Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Maximum Packet Size 1 048 584, and shared subscriptions and Subscription Identifiers not available.",
+    "lot": "The capabilities of the v0.1 profile: Shared subscriptions (CMP-002); Subscription Identifiers; Maximum Packet Size of the runtime profile",
     "fingerprint": "79d5a57c9deeedb0"
   },
   {
@@ -54,14 +54,6 @@
     "statement": "MQTT-4.13.1-1: both close; the DISCONNECT before the close is recommended, not required",
     "decision": "0049",
     "fingerprint": "e65f6932e92f4b99"
-  },
-  {
-    "id": "properties/topic-alias-v5",
-    "class": "profile-refused",
-    "difference": "Mosquitto (Topic Alias Maximum 10) resolves the alias and delivers both messages; mqttiumd (Topic Alias Maximum 0) answers the first PUBLISH with DISCONNECT 0x94 (Topic Alias invalid) and closes.",
-    "statement": "MQTT-3.2.2-18: with Topic Alias Maximum 0 the client is the one at fault",
-    "lot": "Topic Alias from client to server (Topic Alias Maximum above 0)",
-    "fingerprint": "36e59be75d5309a5"
   },
   {
     "id": "publish/empty-topic-name-v5",

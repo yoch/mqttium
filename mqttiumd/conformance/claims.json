@@ -9327,6 +9327,42 @@
         "witness": "26023ee5d2b10f996b8b8b15c1520a546f914909b6cb0f435396da5d13592b31",
         "mutant": "cdf828a33d16b9b93e36c3117909871fff8e3dc214b00dbd8cc77de9673babf5"
       }
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/topic_alias_wire.rs",
+        "test": "an_alias_ends_with_its_connection",
+        "package": "mqttiumd",
+        "target": "topic_alias_wire",
+        "path": "an_alias_ends_with_its_connection"
+      },
+      "assertion": "alias-not-carried-forward",
+      "mutant": {
+        "runtime": "topic-aliases-survive"
+      },
+      "mutant_does": "A connection starts with the Topic Aliases that the last client to give one had given",
+      "excludes": "Excludes resolving, on the next connection of the same session or on that of another client, an alias given on an earlier connection."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-12",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/topic_alias_wire.rs",
+        "test": "every_alias_up_to_the_maximum_announced_is_accepted",
+        "package": "mqttiumd",
+        "target": "topic_alias_wire",
+        "path": "every_alias_up_to_the_maximum_announced_is_accepted"
+      },
+      "assertion": "alias-accepted",
+      "mutant": {
+        "runtime": "topic-alias-maximum-refused"
+      },
+      "mutant_does": "A Topic Alias equal to the announced maximum is refused as if it were above it",
+      "excludes": "Excludes refusing, or resolving to another topic, any alias from 1 to the maximum announced, 10 and 300, at QoS 0, 1 and 2."
     }
   ]
 }

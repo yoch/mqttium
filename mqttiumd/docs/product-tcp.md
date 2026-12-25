@@ -142,6 +142,7 @@ in its `restart_required` record.
 | `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 8.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
 | `global_max_connections` | Connections of all the listeners; the next one is closed at once, as at `max_connections`, the limit of one listener. Mosquitto's directive; `-1`, no limit there, is the default here. `--max-connections` on the command line wins | As many as `global_max_clients`, if the open files and an eighth of the memory allow it | 1 to 1,000,000; no more than `global_max_clients` are served | Lowering keeps memory and open files for the rest. A value that is written is not lowered by the memory, only by the sessions and the open files, with a start-up warning |
 | `max_inflight_messages` | Messages at QoS 1 and 2 that a client may have sent before their end, announced to an MQTT 5 client as the Receive Maximum; also those an MQTT 3.1.1 client is sent before it acknowledges them. Mosquitto's directive | 20 | 1 to 256; 0 and a larger value are 256 | Raising serves clients that send more at once without waiting, and reserves about 420 bytes of address space for each more of each client of `global_max_clients`. Lowering bounds what one client may hold; a client that sends more than it is told is closed. [Some libraries](#the-window-of-a-client) have more under way by default |
+| `max_topic_alias` | Topic Aliases that an MQTT 5 client may give on a connection to the listener that it follows, announced as the Topic Alias Maximum; a larger one closes the connection (DISCONNECT 0x94). Mosquitto's directive | 10, or as many as the memory has room for | 0 to 65,535 | Raising lets clients leave out more topic names. The topics that all the clients could give, up to `mqttiumd_max_topic_bytes` each and twice for each connection, have an eighth of the memory: a written value that needs more refuses to start |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
 | `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2, if its session outlives its connection, or that is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a message at QoS 1 or 2 is refused (0x97, or the connection is closed in MQTT 3.1.1: see below the table) | 10 for each client of `global_max_clients`, 180,000 at least; in the `durable` mode, no more than the memory has room for (below the table) | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
@@ -796,8 +797,8 @@ User Name and Password are checked against the `password_file` of a
 configuration file's listener (see the [migration guide](migration-from-mosquitto.md)); the command line's listener and
 the pinned-certificate listener do not offer them, and refuse a CONNECT that
 sets either (0x83 / return code 4). Enhanced Authentication, shared
-subscriptions, subscription identifiers and topic aliases are outside this
-profile. No Local,
+subscriptions and subscription identifiers are outside this
+profile, and the broker sends no topic alias. No Local,
 Retain As Published and valid Retain
 Handling values are accepted and durably preserved per subscription. No Local
 removes only its own matching contribution before aggregation. RAP is combined across eligible live contributions; retained replay always sets
@@ -826,8 +827,9 @@ every output. Peer Receive Maximum constrains QoS 1 and QoS 2 output in addition
 local limit; QoS 0 neither consumes nor returns receive-window credit in either
 direction. Topic Alias Maximum and Request Problem Information are checked;
 no alias or diagnostic string is emitted. CONNACK advertises Receive Maximum 20 (or `max_inflight_messages`),
-Maximum Packet Size 1,048,584 (or `max_packet_size`), wildcard and retained availability, and no subscription-identifier, shared
-or topic-alias support. The announced size follows the payload limit: no
+Maximum Packet Size 1,048,584 (or `max_packet_size`), Topic Alias Maximum 10 (or
+`max_topic_alias`), wildcard and retained availability, and no subscription-identifier or shared-subscription
+support. The announced size follows the payload limit: no
 PUBLISH within it carries more than 1,048,576 bytes of payload, so none is refused
 for its size. The announcement is also a limit: an MQTT 5 packet larger than
 it, of any kind, is answered DISCONNECT 0x95 and the connection is closed.
@@ -896,6 +898,7 @@ with it, at sixteen connections.
 | ClientID (`mqttiumd_max_client_id_bytes`), bytes | 1,024 | 1,024 by default |
 | Topic and filter (`mqttiumd_max_topic_bytes`), bytes | 1,024 | 1,024 by default |
 | `/` of a topic and of a filter | | 200, as Mosquitto |
+| Topic Aliases of a client (`max_topic_alias`) | 0 | 10 by default |
 | Payload, bytes | 32,768 | 1,048,576 |
 | Payload of a Will, bytes | 32,768 | 65,535, the most a CONNECT carries |
 | Input queue of a connection, items | 4 | 32 |
