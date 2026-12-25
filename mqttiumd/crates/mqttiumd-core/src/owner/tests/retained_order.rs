@@ -43,6 +43,7 @@ impl InlineClaimOracle for Shards {
         session: SessionId,
         _: Qos,
         _: u64,
+        _: bool,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         let to = self.known.iter().find(|known| known.session == session)?;
         Some((to.generation, OutboundPacketId::new(1)?))
@@ -1972,6 +1973,43 @@ fn a_copy_claimed_with_the_commit_has_its_retain_bit_and_its_lifetime() {
             let both = [(&b"on"[..], retain), (b"off", retain)];
             assert_eq!(had, both[usize::from(over)..], "to {to}, over {over}");
         }
+    }
+}
+
+/// A message that expires is claimed with its commit only for the readers whose
+/// window has a place for it. A restart takes a claimed message for one that was
+/// sent, and sends it whatever its age. Unclaimed, it ends at its time. One gap
+/// stays: a broker that stops between the commit of a claim and the write sends that
+/// message too, though it had its place and was never sent.
+#[test]
+fn a_message_that_expires_is_claimed_with_its_commit_only_with_its_place() {
+    let now = MessageTime {
+        logical: 10 * NANOS_PER_SECOND,
+    };
+    for expires in [false, true] {
+        let mut flow = Flow::new();
+        flow.world.owner.enable_inline_claims();
+        flow.applied(Input::MessageClock { now });
+        asks_at(&mut flow, 12, Qos::AtLeastOnce, 0);
+        flow.commit();
+        flow.run();
+        for _ in 0..8 {
+            assert!(flow.publish(Qos::AtLeastOnce, ASKED, b"before"));
+            flow.commit();
+        }
+        assert_eq!(flow.frames.len(), 8, "its window is full");
+        asks_at(&mut flow, 11, Qos::AtLeastOnce, 0);
+        flow.commit();
+        flow.run();
+        flow.expiry = expires.then_some(MessageExpiry {
+            observed: now,
+            interval: 2,
+        });
+        assert!(flow.publish(Qos::AtLeastOnce, ASKED, b"last"));
+        let mut to = claimed(flow.lane[0].1.recipe.get());
+        to.sort_unstable();
+        let both = [SessionId::new(2), SessionId::new(3)];
+        assert_eq!(to, both[..2 - usize::from(expires)], "expires: {expires}");
     }
 }
 

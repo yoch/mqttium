@@ -67,7 +67,7 @@ fn loom_inline_lease_stale_publish_rejected() {
 
         let seq2 = lease.mark_dirty();
         assert_eq!(seq2, 2);
-        let reserved = lease.try_reserve();
+        let reserved = lease.try_reserve(false);
         assert_eq!(
             reserved, None,
             "stale publish_eligible(acked_seq=1) must never permit reservation after mark_dirty(seq=2)"
@@ -100,7 +100,7 @@ fn loom_inline_lease_missing_recheck_mutant_fails() {
 
         let seq2 = lease.mark_dirty();
         assert_eq!(seq2, 2);
-        let reserved = lease.try_reserve_inner(ReserveMutant::SkipAckedSeqRecheck);
+        let reserved = lease.try_reserve_inner(false, ReserveMutant::SkipAckedSeqRecheck);
         assert_eq!(reserved, None, "stale reservation admitted by mutant");
 
         shard.join().unwrap();
@@ -134,7 +134,7 @@ fn loom_inline_lease_concurrent_release_and_reuse() {
             shard_lease.release_pi(pi1);
         });
 
-        let reserved = lease.try_reserve();
+        let reserved = lease.try_reserve(false);
         shard.join().unwrap();
 
         let in_flight = lease.in_flight.load(SyncOrdering::Acquire);
@@ -169,8 +169,8 @@ fn loom_inline_lease_concurrent_release_and_reuse() {
             shard_lease.release_pi(pi1);
         });
 
-        let r1 = lease.try_reserve();
-        let r2 = lease.try_reserve();
+        let r1 = lease.try_reserve(false);
+        let r2 = lease.try_reserve(false);
         shard.join().unwrap();
 
         let (g1, id1) = r1.expect("cap=2 with 1 initial in_flight must allow first claim");
@@ -220,7 +220,7 @@ fn loom_inline_lease_release_reuse_cap_mutant_fails() {
             shard_lease.release_pi(pi1);
         });
 
-        let reserved = lease.try_reserve_inner(ReserveMutant::SkipInFlightCapCheck);
+        let reserved = lease.try_reserve_inner(false, ReserveMutant::SkipInFlightCapCheck);
         shard.join().unwrap();
 
         if let Some((_, pi)) = reserved {

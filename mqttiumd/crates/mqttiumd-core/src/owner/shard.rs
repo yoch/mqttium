@@ -69,12 +69,14 @@ impl ShardAckProgress {
 pub trait InlineClaimOracle {
     /// Attempts to reserve an inline claim slot and a free outbound Packet
     /// Identifier (`1..=512`) for `session` to receive a live QoS 1/2
-    /// publication of `payload_bytes`.
+    /// publication of `payload_bytes`. With `at_once`, only if the message has
+    /// its place in the window of the client then.
     fn try_reserve(
         &mut self,
         session: SessionId,
         qos: Qos,
         payload_bytes: u64,
+        at_once: bool,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)>;
 
     /// Marks `session` ineligible for further inline claims until the owning
@@ -1057,6 +1059,7 @@ mod tests {
         AccountId, EffectId, InboundPacketId, LogicalDuration, LogicalOwnerId, RunEpoch,
         StoreIncarnation,
     };
+    use crate::contract::message_expiry::MessageTime;
     use crate::contract::outcome::{
         CommitFacts, EpochOpened, EpochOpening, OpeningOutcome, OpeningReply, RejectReason,
         StoreOutcome, StoreReply,
@@ -1147,13 +1150,15 @@ mod tests {
             session: SessionId,
             qos: Qos,
             _payload_bytes: u64,
+            at_once: bool,
         ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
             if qos == Qos::AtMostOnce {
                 return None;
             }
             let lease = self.leases.get_mut(&session)?;
             let generation = lease.eligible_gen?;
-            if lease.in_flight >= lease.preclaim_cap {
+            let cap = lease.preclaim_cap;
+            if lease.in_flight >= if at_once { cap / 2 } else { cap } {
                 return None;
             }
             for (word_idx, word) in lease.used_pi.iter_mut().enumerate() {
@@ -1392,6 +1397,47 @@ mod tests {
             ));
         }
         (coord, shard1, shard2)
+    }
+
+    /// A message that expires is claimed on the lease of a shard only within the
+    /// window of its client; the other receivers have their claims.
+    #[test]
+    fn a_lease_has_no_claim_beyond_the_window_for_a_message_that_expires() {
+        for expires in [false, true] {
+            let mut coord = build_cluster().0;
+            let mut oracle = TestOracle::new();
+            for (session, connection, given) in [(2, 20, 2), (3, 30, 0)] {
+                let used = [(1 << given) - 1, 0, 0, 0, 0, 0, 0, 0];
+                let connection = ConnectionGeneration::new(connection);
+                oracle.set_eligible(SessionId::new(session), connection, 4, given, used);
+            }
+            let mut sink = Taking(Vec::new());
+            let (out, _) = coord.step_and_dispatch_with_oracle(
+                Input::Packet {
+                    connection: ConnectionGeneration::new(10),
+                    ingress_order: 2,
+                    packet: InboundPacket::Publish {
+                        qos: Qos::AtLeastOnce,
+                        dup: false,
+                        retain: false,
+                        packet_id: InboundPacketId::new(1),
+                        topic: bytes(b"t/a"),
+                        payload: bytes(b"last"),
+                        expiry: expires.then_some(MessageExpiry {
+                            observed: MessageTime { logical: 1 },
+                            interval: 2,
+                        }),
+                        properties: None,
+                    },
+                },
+                TURN,
+                &mut sink,
+                &mut oracle,
+            );
+            assert!(matches!(out, StepOutcome::Applied { .. }), "{out:?}");
+            let claimed = [2, 3].map(|s| coord.pending_delegated_inline_count(SessionId::new(s)));
+            assert_eq!(claimed, [usize::from(!expires), 1], "expires: {expires}");
+        }
     }
 
     #[test]

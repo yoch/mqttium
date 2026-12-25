@@ -92,6 +92,8 @@ pub(crate) struct InlineClaimLease {
     acked_dirty_seq: SyncAtomicU64,
     eligible_gen: SyncAtomicU64,
     in_flight: SyncAtomicU32,
+    /// Twice the window of the client: as many again are claimed before they
+    /// have their place.
     preclaim_cap: SyncAtomicU32,
     used_pi: [SyncAtomicU64; 8],
     /// Deliveries of the session its shard finished or expired that the
@@ -131,8 +133,9 @@ impl InlineClaimLease {
     }
 
     #[inline]
-    fn try_reserve(&self) -> Option<(ConnectionGeneration, OutboundPacketId)> {
+    fn try_reserve(&self, at_once: bool) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         self.try_reserve_inner(
+            at_once,
             #[cfg(all(loom, test))]
             ReserveMutant::None,
         )
@@ -141,6 +144,7 @@ impl InlineClaimLease {
     #[inline]
     fn try_reserve_inner(
         &self,
+        at_once: bool,
         #[cfg(all(loom, test))] mutant: ReserveMutant,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         let dirty = self.dirty_seq.load(SyncOrdering::Relaxed);
@@ -164,6 +168,7 @@ impl InlineClaimLease {
             return None;
         }
         let cap = self.preclaim_cap.load(SyncOrdering::Relaxed);
+        let cap = if at_once { cap / 2 } else { cap };
         #[cfg(all(loom, test))]
         let check_cap = !matches!(mutant, ReserveMutant::SkipInFlightCapCheck);
         // The planted defect of the `inline-lease` trace check
@@ -1987,11 +1992,12 @@ impl InlineClaimOracle for ShardPool {
         session: SessionId,
         qos: mqttiumd_contract::packet::Qos,
         _payload_bytes: u64,
+        at_once: bool,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         if qos == mqttiumd_contract::packet::Qos::AtMostOnce {
             return None;
         }
-        let reserved = self.leases.get(&session)?.try_reserve();
+        let reserved = self.leases.get(&session)?.try_reserve(at_once);
         #[cfg(feature = "model-trace")]
         if self.lease_trace.traced(session).is_some() {
             let [dirty, acked, cap, in_flight] = lease_trace::take_reserve_read();

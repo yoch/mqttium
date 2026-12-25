@@ -4453,13 +4453,13 @@ impl Owner {
                 && self.inline_claims_globally_allowed()
                 && let Some(oracle_ref) = oracle.as_deref_mut()
             {
-                self.delegated_claims(&selected, *retain, length, oracle_ref)
+                self.delegated_claims(&selected, (*retain, expiry.is_some()), length, oracle_ref)
             } else {
                 (InlineClaimPlans::None, Self::unclaimed_of(&selected))
             }
         } else {
             let bytes = pubsub::carried_bytes(topic, payload, properties.as_deref());
-            self.local_claims(&selected, *retain, bytes)
+            self.local_claims(&selected, (*retain, expiry.is_some()), bytes)
         };
         // The command's payload is the PUBLISH's own, moved in once the step
         // is committed (`Owner::lend_admitted_payload`).
@@ -4579,7 +4579,7 @@ impl Owner {
     fn delegated_claims(
         &self,
         selected: &routing::Selection,
-        retain: bool,
+        (retain, expires): (bool, bool),
         length: u64,
         oracle: &mut dyn InlineClaimOracle,
     ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
@@ -4589,7 +4589,7 @@ impl Owner {
             if target.qos != Qos::AtMostOnce
                 && self.session_claimable(target.session)
                 && let Ok(target_index) = u16::try_from(idx)
-                && let Some(place) = oracle.try_reserve(target.session, target.qos, length)
+                && let Some(place) = oracle.try_reserve(target.session, target.qos, length, expires)
             {
                 plans.push(InlineClaimPlan::new(target_index, target, retain, place));
             } else {
@@ -4610,12 +4610,12 @@ impl Owner {
     fn local_claims(
         &self,
         selected: &routing::Selection,
-        retain: bool,
+        (retain, expires): (bool, bool),
         bytes: u64,
     ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
         if selected.len() == 1
             && let Some(only) = selected.iter().next().copied()
-            && let Some(place) = self.plan_inline_claim(only, bytes)
+            && let Some(place) = self.plan_inline_claim(only, bytes, expires)
         {
             let plan = InlineClaimPlan::new(0, &only, retain, place);
             return (InlineClaimPlans::One(plan), None);
@@ -4631,7 +4631,8 @@ impl Owner {
             if let Ok(target_index) = u16::try_from(idx)
                 && remaining_slots > 0
                 && self.pubsub.has_room(running_bytes, bytes)
-                && let Some(place) = self.plan_inline_claim_target(*target, running_bytes, bytes)
+                && let Some(place) =
+                    self.plan_inline_claim_target(*target, (running_bytes, bytes), expires)
             {
                 remaining_slots -= 1;
                 running_bytes = running_bytes.saturating_add(bytes);

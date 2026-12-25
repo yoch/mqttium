@@ -5664,10 +5664,16 @@ impl Owner {
             && !self.delegated_inline_unknown(session)
     }
 
+    /// The place of a claim on the message for `selected` with its admission, if
+    /// it may be claimed then. The message counts `bytes`. With `at_once`, only
+    /// if it has its place in the window too: a claimed message that is read again
+    /// counts as sent, whatever its age. So one that expires waits unclaimed (MQTT
+    /// 5.0, [MQTT-3.3.2-5]).
     pub(super) fn plan_inline_claim(
         &self,
         selected: routing::Selected,
         bytes: u64,
+        at_once: bool,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         if !self.inline_claims_globally_allowed()
             || self.pubsub.free_rows() == 0
@@ -5675,7 +5681,7 @@ impl Owner {
         {
             return None;
         }
-        self.plan_inline_claim_target(selected, self.pubsub.taken_bytes(), bytes)
+        self.plan_inline_claim_target(selected, (self.pubsub.taken_bytes(), bytes), at_once)
     }
 
     /// `plan_inline_claim` for one of several targets: the message counts
@@ -5683,8 +5689,8 @@ impl Owner {
     pub(super) fn plan_inline_claim_target(
         &self,
         selected: routing::Selected,
-        taken: u64,
-        bytes: u64,
+        (taken, bytes): (u64, u64),
+        at_once: bool,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         if selected.qos == Qos::AtMostOnce || !self.session_claimable(selected.session) {
             return None;
@@ -5704,6 +5710,7 @@ impl Owner {
             || self.pubsub.connections.has_after(generation)
             || settings.rescan_needed
             || session_deliveries >= preclaim_cap
+            || at_once && !self.takes_window(selected.session, generation)
             || !(self.pubsub).takes_more(
                 self.pubsub.deliveries.session_bytes(selected.session),
                 taken,
@@ -5818,6 +5825,23 @@ impl Owner {
         }
     }
 
+    /// Whether a message claimed for `session` now has its place in the window of
+    /// `generation` at once: there is one, and no earlier message waits for it.
+    fn takes_window(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
+        let room = self.pubsub.connection(generation).is_some_and(|i| {
+            let settings = self.pubsub.connections.as_slice()[i];
+            self.pubsub.active(generation) < usize::from(settings.receive_maximum)
+        });
+        let waits = |sd: &deliveries::SessionDeliveries| {
+            sd.waiting_candidates(generation).iter().any(|index| {
+                let earlier = self.pubsub.deliveries.row(index);
+                earlier.window != Some(generation)
+                    && earlier.waiting_to_send(generation, self.message_now)
+            })
+        };
+        room && !self.pubsub.deliveries.session(session).is_some_and(waits)
+    }
+
     /// The stored message in `slot` is given to its connection.
     fn apply_emit(&mut self, slot: usize, sent: Sent) -> Result<(), CoreFault> {
         if self.pubsub.deliveries.get(slot).is_none() {
@@ -5858,21 +5882,8 @@ impl Owner {
             of.qos,
             Some(claim),
         );
-        let has_room = self.pubsub.connection(of.generation).is_some_and(|i| {
-            let rm = usize::from(self.pubsub.connections.as_slice()[i].receive_maximum);
-            self.pubsub.active(of.generation) < rm
-        });
-        let has_unwindowed_unsent = self.pubsub.deliveries.session(of.target).is_some_and(|sd| {
-            sd.waiting_candidates(of.generation).iter().any(|idx| {
-                let existing = self.pubsub.deliveries.row(idx);
-                existing.window != Some(of.generation)
-                    && existing.waiting_to_send(of.generation, self.message_now)
-            })
-        });
         d.phase = Phase::InlineClaimPending(of.claim_operation);
-        if has_room && !has_unwindowed_unsent {
-            d.window = Some(of.generation);
-        }
+        d.window = (self.takes_window(of.target, of.generation)).then_some(of.generation);
         d.may_have_started = false;
         d.certain_never_started = true;
         d.retain = of.retain;

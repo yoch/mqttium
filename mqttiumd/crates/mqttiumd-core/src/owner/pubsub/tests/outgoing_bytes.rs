@@ -1117,7 +1117,7 @@ fn a_client_that_holds_enough_is_given_no_claimed_content() {
             rap: false,
         };
         let taken = owner.pubsub.taken_bytes();
-        (owner.plan_inline_claim_target(target, taken, weight(1))).is_some()
+        (owner.plan_inline_claim_target(target, (taken, weight(1)), false)).is_some()
     };
     let first = given(&mut owner, TARGET, 0, 40).unwrap();
     assert!(claimed(&owner));
@@ -1165,7 +1165,7 @@ fn no_message_is_claimed_while_a_read_waits() {
             qos: Qos::AtLeastOnce,
             rap: false,
         };
-        assert_eq!(owner.plan_inline_claim(target, 1).is_none(), waits);
+        assert_eq!(owner.plan_inline_claim(target, 1, false).is_none(), waits);
     }
 }
 

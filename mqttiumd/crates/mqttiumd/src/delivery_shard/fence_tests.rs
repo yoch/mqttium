@@ -513,6 +513,24 @@ fn a_lease_never_counts_fewer_than_no_claim_in_flight() {
     assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), 0);
 }
 
+/// A lease grants as many claims as the window has places, and as many again for
+/// what may wait claimed.
+#[test]
+fn a_lease_grants_half_of_its_claims_to_what_leaves_at_once() {
+    let lease = InlineClaimLease::new();
+    let seq = lease.mark_dirty();
+    lease.publish_eligible(
+        ConnectionGeneration::new(10),
+        4,
+        1,
+        [1, 0, 0, 0, 0, 0, 0, 0],
+        seq,
+    );
+    let granted = [true, true, false, false, false].map(|at_once| lease.try_reserve(at_once));
+    let granted = granted.map(|place| place.map(|(_, id)| id.get()));
+    assert_eq!(granted, [Some(2), None, Some(3), Some(4), None]);
+}
+
 /// Releasing a counted identifier above the 512-bit bitmap (`id > 512`) lowers
 /// `in_flight` by one without disturbing any live in-bitmap claim bit, letting
 /// the freed slot be reused only for a distinct unused identifier.
@@ -524,7 +542,7 @@ fn release_above_bitmap_preserves_other_live_claim_when_counted() {
     let mut used = [0u64; 8];
     used[0] = 1u64; // PI 1 live inside the bitmap; PI 600 live above it.
     lease.publish_eligible(generation, 2, 2, used, seq);
-    assert_eq!(lease.try_reserve(), None, "at preclaim_cap=2");
+    assert_eq!(lease.try_reserve(false), None, "at preclaim_cap=2");
 
     lease.release_pi(OutboundPacketId::new(600).unwrap());
     assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), 1);
@@ -535,7 +553,7 @@ fn release_above_bitmap_preserves_other_live_claim_when_counted() {
     );
 
     let reserved = lease
-        .try_reserve()
+        .try_reserve(false)
         .expect("releasing counted PI 600 frees one cap slot");
     assert_eq!(
         reserved,
@@ -635,7 +653,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
         .unwrap();
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
-    let reserved = lease.try_reserve().map(|(_, id)| id);
+    let reserved = lease.try_reserve(false).map(|(_, id)| id);
     assert_ne!(
         reserved,
         Some(pi),
@@ -647,7 +665,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
 
     // Once the claim is a row, the lease is published with its identifier.
     worker.drain_waiting().unwrap();
-    let reserved = lease.try_reserve().map(|(_, id)| id);
+    let reserved = lease.try_reserve(false).map(|(_, id)| id);
     assert!(reserved.is_some(), "the lease was not published");
     assert_ne!(reserved, Some(pi));
     socket.close();
@@ -749,7 +767,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
     // The coordinator reserves an identifier for an inline claim; its
     // admission is pending when a dirty event marks the lease. The shard
     // does not read the session.
-    let (claim_generation, reserved) = lease.try_reserve().expect("the lease was published");
+    let (claim_generation, reserved) = lease.try_reserve(false).expect("the lease was published");
     let barrier = lease.mark_dirty();
     commands
         .send(CoordToShard::NotifyDirty {
@@ -902,7 +920,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
         .unwrap();
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
-    let (claim_generation, reserved) = lease.try_reserve().expect("the lease was published");
+    let (claim_generation, reserved) = lease.try_reserve(false).expect("the lease was published");
 
     // The claim commits and the coordinator sends it, then the barrier of a
     // mark made while it was pending. The shard reads both and has not
@@ -1024,7 +1042,10 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
         .unwrap();
     worker.drain_store_replies().unwrap();
     worker.drain_inputs().unwrap();
-    assert!(lease.try_reserve().is_some(), "the lease was not published");
+    assert!(
+        lease.try_reserve(false).is_some(),
+        "the lease was not published"
+    );
 
     // A dirty message while the claim is pending: the session waits for its
     // barrier, and nothing of it is ready work meanwhile.
