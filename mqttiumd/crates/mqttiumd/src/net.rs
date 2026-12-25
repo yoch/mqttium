@@ -2586,6 +2586,10 @@ impl ConnCore {
     }
 
     #[cfg(test)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
     fn send_outgoing(&self, frame: Write) -> Result<(), SendError<Write>> {
         let mut state = match self.outgoing.lock() {
             Ok(guard) => guard,
@@ -4094,6 +4098,10 @@ impl Outbound {
         }
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
     pub fn send(&self, frame: Write) -> Result<(), SendError<Write>> {
         match &self.sender {
             OutboundTx::Shared(core) => core.send_outgoing(frame),

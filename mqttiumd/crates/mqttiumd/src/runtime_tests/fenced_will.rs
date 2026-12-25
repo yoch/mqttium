@@ -122,6 +122,7 @@ pub(super) struct Fenced {
 impl Fenced {
     /// The command goes to the store, which refuses it, and the answer is lost
     /// on its way. The command, whose outcome the broker does not know.
+    #[cfg(feature = "test-hooks")]
     pub(super) fn without_its_answer(self, runtime: &mut Runtime<'_>) -> OperationId {
         let deadline = Instant::now() + PATIENCE;
         let answers = |input: &Input| match input {
