@@ -41,7 +41,8 @@ use mqttiumd_store_volatile::{LogStore, VolatileHandle};
 
 /// The limits of the first stores of this broker, written out: they are part
 /// of the store and compared when it is opened, so a build that lowered one
-/// could refuse the stores made before it. The exchange slots are more now.
+/// could refuse the stores made before it. The exchange slots and the receivers
+/// of a message are more now.
 const STORED: Limits = Limits {
     // Messages may take seven eighths of it: what `EVERY_PAYLOAD_BYTE` holds.
     budget: Budget::of(256 * (1_048_576 + TOPIC.len() as u64 + MESSAGE_BYTES) / 7 * 8 + 8),
@@ -505,16 +506,62 @@ fn a_log_with_every_payload_byte_starts_again() {
     starts_again("log", "payload", &EVERY_PAYLOAD_BYTE);
 }
 
+/// Every limit, by its name. What each message takes of the budget is none: a
+/// store whose messages count for more than when they came opens above its
+/// limit. Nor is what the receipts keep for the work that the store has.
+fn each_limit(limits: Limits) -> [(&'static str, u64); 16] {
+    let Limits {
+        budget:
+            Budget {
+                stored,
+                retained,
+                wills,
+                message: _,
+                recipient: _,
+            },
+        references,
+        exchange_slots,
+        receipt_slots: ReceiptLimit { slots, control: _ },
+        max_targets_per_admission,
+        max_topic_bytes,
+        max_payload_bytes,
+        max_sessions,
+        max_subscriptions,
+        max_subscriptions_per_session,
+        max_route_targets,
+        max_retained_topics,
+        max_wills,
+    } = limits;
+    [
+        ("budget", stored),
+        ("budget of the retained messages", retained),
+        ("budget of the Wills", wills),
+        ("references", references.whole),
+        ("references of the Wills", references.wills),
+        ("exchange_slots", exchange_slots.get()),
+        ("receipt_slots", slots),
+        (
+            "max_targets_per_admission",
+            max_targets_per_admission as u64,
+        ),
+        ("max_topic_bytes", max_topic_bytes as u64),
+        ("max_payload_bytes", max_payload_bytes as u64),
+        ("max_sessions", max_sessions as u64),
+        ("max_subscriptions", max_subscriptions as u64),
+        (
+            "max_subscriptions_per_session",
+            max_subscriptions_per_session as u64,
+        ),
+        ("max_route_targets", max_route_targets as u64),
+        ("max_retained_topics", max_retained_topics as u64),
+        ("max_wills", max_wills as u64),
+    ]
+}
+
 #[test]
 fn no_limit_written_in_a_store_is_lower_now() {
-    let now = mqttiumd::writer::limits(STORED.budget.stored);
-    let exchange_slots = STORED.exchange_slots;
-    assert!(now.exchange_slots.get() >= exchange_slots.get());
-    assert_eq!(
-        Limits {
-            exchange_slots,
-            ..now
-        },
-        STORED
-    );
+    let now = each_limit(mqttiumd::writer::limits(STORED.budget.stored));
+    for ((limit, now), (_, stored)) in now.into_iter().zip(each_limit(STORED)) {
+        assert!(now >= stored, "{limit}: {now} now, {stored} in a store");
+    }
 }
