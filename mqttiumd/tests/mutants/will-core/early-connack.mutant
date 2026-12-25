@@ -1,6 +1,6 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
-@@ -1184,7 +1184,7 @@
+@@ -1201,7 +1201,7 @@
          owner: Option<&SharedBytes>,
          draft: &mut Draft,
      ) -> Result<super::Change, Stop> {
@@ -9,7 +9,7 @@
              connection,
              client_id,
              clean_start,
-@@ -1193,7 +1193,14 @@
+@@ -1210,7 +1210,14 @@
              Some(will),
              owner,
              draft,

@@ -1,6 +1,6 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
-@@ -497,7 +497,7 @@
+@@ -435,7 +435,7 @@
                      refusal = Some(Refusal::Revision);
                      return;
                  };

@@ -375,17 +375,33 @@ fn stored_next(owner: &mut Owner, stored: &[WillIntent], sent: &WillIntent) {
     answered(owner, effect, operation, StoreOutcome::Committed(facts));
 }
 
+/// The next Will goes to the store, which refuses it for want of room: the
+/// delay after which it is read again, if that starts one.
+fn refused_next(owner: &mut Owner, stored: &[WillIntent], sent: &WillIntent) -> Effects {
+    let effects = passes(owner, stored).expect("a Will goes");
+    assert!(owner.holds_will_of(&sent.client_id), "another one");
+    let (effect, operation, _) = admission(&effects);
+    let full = RejectReason::CapacityExceeded(Resource::References);
+    answered(
+        owner,
+        effect,
+        operation,
+        StoreOutcome::RejectedCertain(full),
+    )
+}
+
 /// One Will to that many receivers is with the store at a time, and the next
-/// one waits for the turn of the Wills. It holds none of the others, and is read
-/// again at that turn only.
+/// ones wait for their turn. They hold none of the others, and each is read
+/// again at its turn only.
 #[test]
-fn a_will_to_many_receivers_waits_for_the_turn_of_the_wills() {
+fn a_will_to_many_receivers_waits_for_its_turn() {
     let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
     let mut stored = to_many(3);
     let first = Sent::next(&mut owner, &stored).unknown(&mut owner);
     assert!(owner.wide_commands_full());
-    let few = stored.pop().expect("the last");
-    stored_next(&mut owner, &[&stored[..], &[few.clone()]].concat(), &few);
+    let few = stored[3].clone();
+    stored_next(&mut owner, &stored, &few);
+    stored.pop();
     assert!(passes(&mut owner, &stored).is_none());
     assert_eq!(owner.will_status().deferred, None, "nothing is short");
     first.receipt(&mut owner, StoreOutcome::Committed(first.facts));
@@ -397,69 +413,148 @@ fn a_will_to_many_receivers_waits_for_the_turn_of_the_wills() {
         assert!(owner.will_read_at_once());
         stored_next(&mut owner, &stored[next..], &stored[next]);
         assert!(!owner.is_turn_of_wills(), "one goes in a turn");
-        assert!(passes(&mut owner, &stored[next + 1..]).is_none());
+        assert!(
+            !owner.will_discovery_owed(),
+            "the others are read for nothing"
+        );
     }
     assert!(!owner.wide_will_waits());
-    // The Will that waited may be gone: their turn ends all the same.
     owner.set_wide_place(THEIR_TURN);
-    assert!(passes(&mut owner, &[]).is_none());
-    assert!(!owner.is_turn_of_wills());
+    assert!(!owner.is_turn_of_wills(), "nobody waits for it");
 }
 
-/// Their turn comes in the middle of a pass, which has put a Will off already:
-/// that one goes before the rest of the pass. The place is kept no longer than
-/// it takes to find it.
+/// The Will whose turn it is may be gone, or go without the place: the turn
+/// ends all the same.
 #[test]
-fn the_turn_of_the_wills_begins_with_the_oldest() {
-    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
-    owner.set_wide_place(WidePlace::Nobody);
-    let stored = to_many(1);
-    assert!(read_on(&mut owner, &stored).is_empty());
-    assert!(owner.wide_will_waits());
-    owner.set_wide_place(THEIR_TURN);
-    stored_next(&mut owner, &stored, &stored[0]);
-    assert!(!owner.is_turn_of_wills());
-    stored_next(&mut owner, &stored[1..], &stored[1]);
+fn a_turn_that_sends_nothing_ends() {
+    for gone in [true, false] {
+        let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+        owner.set_wide_place(WidePlace::Nobody);
+        let mut stored = to_many(1);
+        assert!(passes(&mut owner, &stored[..1]).is_none());
+        owner.set_wide_place(THEIR_TURN);
+        if gone {
+            assert!(passes(&mut owner, &stored[1..]).is_none(), "not its turn");
+        } else {
+            stored[0].spec.topic = bytes(b"b");
+            stored_next(&mut owner, &stored[..1], &stored[0]);
+        }
+        assert!(!owner.is_turn_of_wills());
+        assert!(!owner.wide_will_waits());
+    }
 }
 
-/// Their turn comes while a page is read: the end of that pass is not the end
-/// of the turn, for the Will that waited may be before the page.
+/// A turn that comes in the middle of a pass reads one Will, and the pass goes
+/// on from where it was: neither the place nor the Wills to few receivers wait
+/// for the other.
 #[test]
-fn the_turn_of_the_wills_lasts_until_a_whole_pass() {
+fn a_turn_leaves_the_pass_where_it_is() {
     let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
     owner.set_wide_place(WidePlace::Nobody);
-    let stored = to_many(1);
+    let mut stored = to_many(1);
+    for n in 0..3 {
+        stored.push(of(101 + n, alloc::format!("few-{n}").as_bytes(), b"b"));
+    }
     assert!(read_on(&mut owner, &stored).is_empty());
-    let load = applied(&mut owner, Input::DiscoverWills);
-    owner.set_wide_place(THEIR_TURN);
-    let page = Input::WillPage {
-        effect: load[0].0,
-        items: BoundedVec::from_slice(&stored[1..], 1).expect("one"),
-        next: None,
+    let wide = stored.remove(0);
+    let first = stored.remove(0);
+    stored_next(&mut owner, core::slice::from_ref(&first), &first);
+    // It has ended there, and the next one has read one of them.
+    owner.wills.rescan = true;
+    let all = stored.clone();
+    let next_goes = |owner: &mut Owner, next: &WillIntent| {
+        let effects = read_on(owner, &all);
+        assert!(owner.holds_will_of(&next.client_id), "it began again");
+        let (effect, operation, facts) = admission(&effects);
+        answered(owner, effect, operation, StoreOutcome::Committed(facts));
     };
-    let effects = applied(&mut owner, page);
-    assert!(owner.holds_will_of(&stored[1].client_id));
-    let (effect, operation, facts) = admission(&effects);
-    let outcome = StoreOutcome::Committed(facts);
-    answered(&mut owner, effect, operation, outcome);
-    assert!(owner.is_turn_of_wills());
-    stored_next(&mut owner, &stored[..1], &stored[0]);
+    next_goes(&mut owner, &all[0]);
+    owner.set_wide_place(THEIR_TURN);
+    stored_next(&mut owner, core::slice::from_ref(&wide), &wide);
     assert!(!owner.is_turn_of_wills());
+    for next in &all[1..] {
+        assert!(owner.will_read_at_once(), "the pass goes on");
+        next_goes(&mut owner, next);
+    }
 }
 
-/// A policy reload holds the Wills in their turn: it ends, and they are read
-/// again afterwards.
+/// The store has no room for the first Will to many receivers. The second has
+/// the next turn, and those to few receivers behind them all go. Refused too, it
+/// brings no turn before the delay, and they take their turns again after it.
+#[test]
+fn a_refused_will_goes_behind_those_that_wait() {
+    for both in [false, true] {
+        let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+        let mut stored = to_many(2);
+        for n in 0..40 {
+            stored.push(of(101 + n, alloc::format!("few-{n}").as_bytes(), b"b"));
+        }
+        let again = delay(&refused_next(&mut owner, &stored, &stored[0]));
+        while stored.len() > 2 {
+            stored_next(&mut owner, &stored, &stored[2]);
+            stored.remove(2);
+        }
+        assert!(passes(&mut owner, &stored).is_none());
+        assert!(owner.wide_will_waits());
+        owner.set_wide_place(THEIR_TURN);
+        if both {
+            let effects = refused_next(&mut owner, &stored, &stored[1]);
+            assert!(effects.is_empty(), "one delay for both: {effects:?}");
+        } else {
+            stored_next(&mut owner, &stored, &stored[1]);
+            stored.pop();
+        }
+        assert!(passes(&mut owner, &stored).is_none());
+        assert!(!owner.wide_will_waits(), "before the delay");
+        ends(&mut owner, again);
+        assert!(passes(&mut owner, &stored).is_none());
+        for next in &stored {
+            owner.set_wide_place(THEIR_TURN);
+            stored_next(&mut owner, &stored, next);
+        }
+        assert!(!owner.wide_will_waits());
+    }
+}
+
+/// Clients die without a pause, so passes follow each other, and the store
+/// refuses the oldest Will to many receivers each time: it goes behind the
+/// others in the line, where each is once.
+#[test]
+fn a_wide_will_refused_again_and_again_holds_no_other() {
+    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+    let stored = &to_many(3)[..3];
+    refused_next(&mut owner, stored, &stored[0]);
+    for _ in 0..2 {
+        assert!(passes(&mut owner, stored).is_none());
+        owner.wills.rescan = true;
+    }
+    for next in [&stored[1], &stored[2], &stored[0]] {
+        assert!(passes(&mut owner, stored).is_none());
+        owner.set_wide_place(THEIR_TURN);
+        refused_next(&mut owner, stored, next);
+    }
+    assert!(!owner.wide_will_waits(), "one is there twice");
+}
+
+/// A policy reload holds the Wills in their turn: it ends, and the one whose
+/// turn it was keeps its place.
 #[test]
 fn wills_that_are_held_keep_no_turn() {
     let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
-    let stored = to_many(1);
+    owner.set_wide_place(WidePlace::Nobody);
+    let stored = to_many(2);
+    assert!(passes(&mut owner, &stored[..2]).is_none());
     owner.set_wide_place(THEIR_TURN);
     owner.set_will_gated(true);
     assert!(!owner.is_turn_of_wills());
     owner.set_wide_place(WidePlace::Nobody);
+    assert!(!owner.wide_will_waits(), "none may go");
     owner.set_will_gated(false);
-    assert!(passes(&mut owner, &stored[..1]).is_none());
-    assert!(owner.wide_will_waits());
+    for next in 0..2 {
+        assert!(owner.wide_will_waits());
+        owner.set_wide_place(THEIR_TURN);
+        stored_next(&mut owner, &stored[next..2], &stored[next]);
+    }
 }
 
 /// The world, where the connected client receives at QoS 0 what is sent to

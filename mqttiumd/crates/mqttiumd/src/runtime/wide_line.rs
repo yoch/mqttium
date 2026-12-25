@@ -27,7 +27,7 @@
 //!
 //! The Wills to that many receivers count among these messages, all together
 //! as those of one client: they wait in the store, and at their turn the core
-//! reads them again until one has gone (`Owner::set_wide_place`).
+//! reads the one that has waited the longest (`Owner::set_wide_place`).
 //!
 //! Two waits are longer. A SUBSCRIBE of many filters is given to the core in
 //! several requests, and each may find one commit in front of it. A CONNECT that

@@ -107,13 +107,18 @@ impl Owner {
 
     /// Says whose turn it is for the next wide command. The caller keeps the
     /// messages that wait for it: it alone knows what waits besides. The Wills
-    /// wait in the store, and the owner ends their turn itself: at the first of
-    /// them that goes, or once it has read them all.
+    /// wait in the store, and the owner knows them: it reads the first one at
+    /// their turn, and ends this once that one went or did not.
     pub fn set_wide_place(&mut self, place: WidePlace) {
-        if place == WILLS_TURN && self.wide_place != WILLS_TURN {
-            self.wills_have_their_turn();
+        if place == self.wide_place {
+            return;
         }
-        self.wide_place = place;
+        self.turn_of_a_will_ends();
+        self.wide_place = if place == WILLS_TURN && !self.turn_of_a_will() {
+            WidePlace::Nobody
+        } else {
+            place
+        };
     }
 
     /// Whether a message of `sender` to that many receivers may go now.

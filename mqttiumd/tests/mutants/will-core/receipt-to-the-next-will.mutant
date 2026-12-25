@@ -1,14 +1,16 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/will.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/will.rs
-@@ -790,8 +790,10 @@
+@@ -1025,10 +1025,12 @@
              }
              Change::Wait { will, retry } => {
-                 self.wills.read = None;
--                self.wills.after = Some(just_before(will));
+                 // The one whose turn it is keeps it, and the pass its place.
+                 if self.wills.read.take().is_none_or(|read| !read.turn) {
+-                    self.wills.after = Some(just_before(will));
++                    // MUTANT receipt-to-the-next-will: the pass goes on with
++                    // the Wills behind the one that finds no receipt.
++                    self.wills.after = Some(will);
+                 }
 -                self.wills.waits = true;
-+                // MUTANT receipt-to-the-next-will: the pass goes on with the
-+                // Wills behind the one that finds no receipt.
-+                self.wills.after = Some(will);
 +                self.wills.waits = false;
                  self.receipts.will_waits = true;
                  self.wills.deferred = Some((will, WillDeferredReason::ReceiptCapacity));

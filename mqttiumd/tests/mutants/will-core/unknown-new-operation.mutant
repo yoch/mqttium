@@ -1,6 +1,6 @@
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/will.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/will.rs
-@@ -767,8 +767,9 @@ impl Owner {
+@@ -962,8 +962,9 @@ impl Owner {
          if !self.reply_admitted(draft) {
              return Err(super::sessions::no_reply_room());
          }

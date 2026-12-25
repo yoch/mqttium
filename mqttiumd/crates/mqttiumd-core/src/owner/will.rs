@@ -8,6 +8,7 @@ use super::*;
 use crate::contract::pubsub::LiveOrigin;
 use crate::contract::wide::WideWill;
 use crate::contract::will::{MAX_WILLS_READ, WillIntent, WillPublication, WillState};
+use alloc::collections::VecDeque;
 
 /// The work of planning one Will of a page, besides the selection of its
 /// receivers.
@@ -40,6 +41,8 @@ pub(super) struct Read {
     limit: u32,
     /// How many of them are planned.
     planned: usize,
+    /// It gives the Will whose turn has come, beside the pass.
+    turn: bool,
 }
 /// Where the pass goes on once a Will is planned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,13 +130,13 @@ pub(super) struct State {
     /// inventory's start: a subscription change that removes or replaces
     /// a route may bring it within the limit, and owes that read.
     fanout: bool,
-    /// A Will was put off since the last turn of the Wills: it waits for the
-    /// next one, which owes that read (`Owner::set_wide_place`).
-    wide: bool,
-    /// Their turn has come: the pass under way ends with its page, and the
-    /// next one, from the inventory's start, is the first that the turn waits
-    /// for. It finds the Will that waited the longest before the others.
-    turn_begins: bool,
+    /// The Wills that wait for their turn (`WideSender::Wills`), in the order in
+    /// which they get it: each has more receivers than an ordinary command
+    /// lists.
+    wide: VecDeque<OperationId>,
+    /// The one whose turn has come: it is read alone, and then the pass goes on
+    /// from where it is.
+    turn: Option<OperationId>,
     /// The pass waits where it is, before a Will that found no receipt
     /// (`Change::Wait`), for a collection of receipts.
     waits: bool,
@@ -172,8 +175,8 @@ impl State {
             due: false,
             retry: None,
             fanout: false,
-            wide: false,
-            turn_begins: false,
+            wide: VecDeque::new(),
+            turn: None,
             waits: false,
             receipts: false,
             stored: false,
@@ -185,10 +188,19 @@ impl State {
         }
     }
     fn owed(&self) -> bool {
-        self.rescan || self.after.is_some()
+        self.rescan || self.after.is_some() || self.turn.is_some()
     }
-    /// The pass goes on, or ends there.
-    fn go_on(&mut self, to: GoesOn) -> Result<(), CoreFault> {
+    /// Whether none may go for now, whatever its receivers.
+    fn held(&self) -> bool {
+        self.gated || self.flights.len() >= MAX_UNANSWERED
+    }
+    /// Whether `will` waits for its turn, or for the read that this gives it.
+    fn in_line(&self, will: OperationId) -> bool {
+        self.turn == Some(will) || self.wide.contains(&will)
+    }
+    /// The pass goes on, or ends there. It stays where it is if what was read is
+    /// the Will whose turn it is, which is said.
+    fn go_on(&mut self, to: GoesOn) -> Result<bool, CoreFault> {
         match to {
             GoesOn::Page(after) => {
                 let read = self.read.as_mut().ok_or(CoreFault::StalePlan)?;
@@ -196,14 +208,14 @@ impl State {
                 read.planned += 1;
             }
             GoesOn::Read(next) => {
-                self.read = None;
-                self.after = next.filter(|&next| {
-                    !self.turn_begins && self.newer.is_none_or(|newer| next < newer)
-                });
+                if self.read.take().is_some_and(|read| read.turn) {
+                    return Ok(true);
+                }
+                self.after = next.filter(|&next| self.newer.is_none_or(|newer| next < newer));
                 self.rescan |= self.after != next;
             }
         }
-        Ok(())
+        Ok(false)
     }
     pub(super) fn has_flight(&self) -> bool {
         !self.flights.is_empty()
@@ -255,9 +267,10 @@ pub(super) enum Change {
         retry: Option<DeadlineToken>,
     },
     /// The Will has more receivers than an ordinary command lists, and waits for
-    /// the turn of the Wills, which owes the next read of it. That is the
-    /// ordinary course: nothing is said of it.
+    /// its turn, which reads it again. That is the ordinary course: nothing is
+    /// said of it.
     WaitsForTurn {
+        will: OperationId,
         to: GoesOn,
     },
     /// The Will finds no receipt: its page ends there, and the pass goes on
@@ -390,7 +403,7 @@ impl Owner {
     /// goes on. Otherwise it may find only Wills already put off.
     #[must_use]
     pub fn will_read_at_once(&self) -> bool {
-        self.wills.due || self.wills.after.is_some()
+        self.wills.due || self.wills.after.is_some() || self.wills.turn.is_some()
     }
     /// Holds (`true`) or releases the planning of Will publications while
     /// a policy reload is under way: a Will is judged under the policy in
@@ -476,32 +489,36 @@ impl Owner {
     pub(super) fn will_waits_for_stored(&self) -> bool {
         self.wills.stored || self.wills.has_flight()
     }
-    /// Whether a Will waits for the turn of the Wills.
+    /// Whether a Will waits for a turn, and could go.
     #[must_use]
     pub fn wide_will_waits(&self) -> bool {
-        self.wills.wide
+        !self.wills.wide.is_empty() && !self.wills.held()
     }
-    /// Whether their turn goes on. It ends when they are held: no other message
-    /// waits for that.
+    /// Whether the turn of a Will goes on. It ends when they are held: no other
+    /// message waits for that.
     #[must_use]
     pub fn is_turn_of_wills(&self) -> bool {
-        self.wide_place == receivers::WILLS_TURN && !self.wills.gated
+        self.wide_place == receivers::WILLS_TURN && !self.wills.held()
     }
-    /// Their turn begins: those that waited for it are read again.
-    pub(super) fn wills_have_their_turn(&mut self) {
-        self.wills.wide = false;
-        self.wills.turn_begins = true;
-        self.wills.after = None;
-        self.wills.rescan = true;
-        self.wills.due = true;
+    /// The first of those that wait has its turn, if there is one.
+    pub(super) fn turn_of_a_will(&mut self) -> bool {
+        self.wills.turn = self.wills.wide.pop_front();
+        self.wills.turn.is_some()
     }
-    /// The pass goes on with `to`. If it began in their turn, its end is that of
-    /// the turn: none of them needed the place.
+    /// The turn ends. A Will that was not read in it keeps its place.
+    pub(super) fn turn_of_a_will_ends(&mut self) {
+        if let Some(will) = self.wills.turn.take() {
+            self.wills.wide.push_front(will);
+        }
+    }
+    /// The pass goes on with `to`. The Will whose turn it was had it, whether it
+    /// goes or not: refused, it waits as any other does, then behind the others.
     fn will_pass_goes_on(&mut self, to: GoesOn) -> Result<(), CoreFault> {
-        self.wills.go_on(to)?;
-        let ended = self.wills.read.is_none() && self.wills.after.is_none();
-        if ended && !self.wills.turn_begins && self.is_turn_of_wills() {
-            self.wide_place = WidePlace::Nobody;
+        if self.wills.go_on(to)? {
+            self.wills.turn = None;
+            if self.wide_place == receivers::WILLS_TURN {
+                self.wide_place = WidePlace::Nobody;
+            }
         }
         Ok(())
     }
@@ -513,15 +530,18 @@ impl Owner {
         if !self.reply_admitted(draft) {
             return Err(super::sessions::no_reply_room());
         }
-        let after = self.wills.after;
+        let turn = self.wills.turn;
+        let after = turn.map_or(self.wills.after, |will| Some(just_before(will)));
         let places = u32::try_from(MAX_UNANSWERED - self.wills.flights.len());
-        let limit = places.unwrap_or(1).min(MAX_WILLS_READ);
+        let most = if turn.is_some() { 1 } else { MAX_WILLS_READ };
+        let limit = places.unwrap_or(1).min(most);
         let effect = draft.emit(|| Effect::LoadWills { after, limit })?;
         Ok(changed(Change::Scan(Read {
             effect,
             after,
             limit,
             planned: 0,
+            turn: turn.is_some(),
         })))
     }
     /// Plans the next Will of a page. The input stays with the caller while
@@ -545,6 +565,7 @@ impl Owner {
         let Some((intent, behind)) = items
             .get(read.planned..)
             .and_then(<[WillIntent]>::split_first)
+            .filter(|(intent, _)| !read.turn || self.wills.turn == Some(intent.id))
         else {
             return Ok(changed(Change::Page {
                 to: GoesOn::Read(None),
@@ -559,7 +580,7 @@ impl Owner {
             GoesOn::Page(intent.id)
         };
         let change = self.plan_will(read, intent, to, draft, oracle)?;
-        if let Change::Page { to, .. } | Change::WaitsForTurn { to } | Change::Submit { to, .. } =
+        if let Change::Page { to, .. } | Change::WaitsForTurn { to, .. } | Change::Submit { to, .. } =
             &change
             && matches!(to, GoesOn::Page(_))
         {
@@ -603,13 +624,14 @@ impl Owner {
         if self.wills.gated {
             return Ok(again(None));
         }
-        // Its last command may have published it, or may still: the pass goes
-        // on after it.
+        // Its last command may have published it, or may still; or it waits for
+        // its turn. The pass goes on after it.
         if self
             .wills
             .flights
             .iter()
             .any(|flight| flight.will == intent.id)
+            || (!read.turn && self.wills.in_line(intent.id))
         {
             return Ok(Change::Page {
                 to,
@@ -657,10 +679,12 @@ impl Owner {
                 intent.spec.topic.as_slice(),
             );
         let retain = intent.spec.retain && !refused;
-        // The selection of one that waits for a turn stops at the first receiver
-        // too many: it is made again at each pass until then.
+        // The place is that of the one whose turn it is. For another, the
+        // selection stops at the first receiver too many.
         let max_targets = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
-        let most = if self.has_wide_place(WideSender::Wills) {
+        let most = if self.has_wide_place(WideSender::Wills)
+            && (read.turn || self.wide_place != receivers::WILLS_TURN)
+        {
             max_targets
         } else {
             max_targets.min(MOST_WITHOUT_A_TURN)
@@ -680,7 +704,10 @@ impl Owner {
             ) {
                 Ok(selected) => selected,
                 Err(super::routing::Refusal::Capacity) if most < max_targets => {
-                    return Ok(Change::WaitsForTurn { to });
+                    return Ok(Change::WaitsForTurn {
+                        will: intent.id,
+                        to,
+                    });
                 }
                 Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
                 Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
@@ -963,7 +990,6 @@ impl Owner {
                     self.wills.fanout = false;
                     self.wills.receipts = false;
                     self.wills.stored = false;
-                    self.wills.turn_begins = false;
                     let (incarnation, epoch) = (self.incarnation, self.epoch);
                     let next = self.counters.operation;
                     self.wills.newer =
@@ -977,26 +1003,31 @@ impl Owner {
                 again,
                 retry,
             } => {
-                self.will_pass_goes_on(to)?;
+                if !again {
+                    self.will_pass_goes_on(to)?;
+                } else if !self.wills.go_on(to)? {
+                    self.wills.rescan |= to == GoesOn::Read(None);
+                }
                 self.wills.deferred = deferred;
                 let reason = deferred.map(|(_, reason)| reason);
                 self.wills.fanout |= reason == Some(WillDeferredReason::Fanout);
                 // The one that waited for a receipt is no longer there, or
                 // not for this.
                 self.receipts.will_waits &= again;
-                self.wills.rescan |= again && to == GoesOn::Read(None);
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
             }
-            Change::WaitsForTurn { to } => {
+            Change::WaitsForTurn { will, to } => {
                 self.will_pass_goes_on(to)?;
-                self.wills.wide = true;
+                self.wills.wide.push_back(will);
                 self.receipts.will_waits = false;
             }
             Change::Wait { will, retry } => {
-                self.wills.read = None;
-                self.wills.after = Some(just_before(will));
+                // The one whose turn it is keeps it, and the pass its place.
+                if self.wills.read.take().is_none_or(|read| !read.turn) {
+                    self.wills.after = Some(just_before(will));
+                }
                 self.wills.waits = true;
                 self.receipts.will_waits = true;
                 self.wills.deferred = Some((will, WillDeferredReason::ReceiptCapacity));
