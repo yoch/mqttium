@@ -146,6 +146,7 @@ fn lifecycle_prefix<S: DurableStore>(world: &mut World<S>) {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     };
     assert!(world.store.apply(&claim).committed_now());
 }
@@ -175,6 +176,7 @@ fn lifecycle_command<S>(world: &World<S>, scenario: &str) -> StoreCommand {
         }))
         .unwrap(),
         payload: None,
+        digest: None,
     }
 }
 

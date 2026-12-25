@@ -319,6 +319,7 @@ fn admission(
     StoreCommand {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: Some(SharedBytes::copy_from(payload, STORED.max_payload_bytes).unwrap()),
+        digest: None,
     }
 }
 
