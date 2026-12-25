@@ -11,6 +11,9 @@ const UNANSWERED: usize = 8;
 /// The places of the box that a packet leaves to the maintenance: with no more
 /// than these, those of the line wait for an answer of the store.
 const MARGIN: usize = 2;
+/// The topic of the messages. A publisher subscribes to its own name, and none
+/// has this one.
+const TOPIC: u8 = b'0';
 
 struct Publisher {
     generation: ConnectionGeneration,
@@ -51,7 +54,7 @@ fn a_client_comes_back_to_the_direct_way_while_a_line_waits() {
         Hooks::default(),
         |runtime, directory| {
             let never = SessionExpiry::Never;
-            let (_, mut client) = subscriber(runtime, b"client", WINDOW, never, b's');
+            let (_, mut client) = subscriber(runtime, b"client", WINDOW, never, TOPIC);
             let mut publishers: Vec<_> = (0..PUBLISHERS)
                 .map(|index| {
                     let name = b'A' + index;
@@ -98,7 +101,7 @@ fn a_client_comes_back_to_the_direct_way_while_a_line_waits() {
                             publisher.unanswered += 1;
                             publisher.next += 1;
                             let [high, low] = publisher.next.to_be_bytes();
-                            let body = vec![0, 1, b's', high, low, 0, index, high, low];
+                            let body = vec![0, 1, TOPIC, high, low, 0, index, high, low];
                             runtime.packet(publisher.generation, 0x32, body).unwrap();
                         }
                         pump(runtime);
