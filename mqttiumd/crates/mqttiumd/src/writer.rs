@@ -2950,7 +2950,7 @@ impl WriterLoop {
                 writer_step(WriterStep::StopTaken);
             }
             if !members.is_empty() || wide.is_some() {
-                let commit_start = Instant::now();
+                let commit_start = crate::mono::now();
                 if let Some((effect, work)) = wide {
                     let resp = effect_response(store, effect, work, events, hooks, cancel, state);
                     lanes[0].pending.push_back(resp);
@@ -2968,13 +2968,13 @@ impl WriterLoop {
                     #[cfg(feature = "bench-stats")]
                     bench_stats.record_group(
                         bench_len,
-                        commit_start.elapsed(),
+                        crate::mono::since(commit_start),
                         bench_wal_before,
                         store.log_wal_len(),
                     );
                     members.clear();
                 }
-                let took = commit_start.elapsed();
+                let took = crate::mono::since(commit_start);
                 #[cfg(test)]
                 let took = COMMIT_TAKES.with(std::cell::Cell::get).unwrap_or(took);
                 *pages_time = took.min(PAGES_MOST);
@@ -2984,11 +2984,11 @@ impl WriterLoop {
             // took: the commands that came meanwhile wait no longer. A request
             // that no group takes comes after the pages asked for before it.
             if !deferred_reads.is_empty() {
-                let pages_start = Instant::now();
+                let pages_start = crate::mono::now();
                 while let Some((owner_idx, effect, work)) = deferred_reads.pop_front() {
                     let resp = effect_response(store, effect, work, events, hooks, cancel, state);
                     lanes[owner_idx].pending.push_back(resp);
-                    if other.is_none() && pages_start.elapsed() >= *pages_time {
+                    if other.is_none() && crate::mono::since(pages_start) >= *pages_time {
                         break;
                     }
                 }
