@@ -403,6 +403,15 @@ fn beside_endless_subscriptions<T>(
     between
 }
 
+/// Whether `client` has `count` packets to read, all as long as the first.
+fn received(client: &TcpStream, count: usize) -> bool {
+    let mut bytes = [0; 4096];
+    client.set_nonblocking(true).unwrap();
+    let read = client.peek(&mut bytes).unwrap_or(0);
+    client.set_nonblocking(false).unwrap();
+    read != 0 && read == count * (2 + usize::from(bytes[1]))
+}
+
 /// Whether `client` has something to read.
 fn answered(client: &TcpStream) -> bool {
     client.set_nonblocking(true).unwrap();
@@ -450,16 +459,21 @@ fn clients_that_subscribe_without_pause_hold_no_will() {
 }
 
 /// A Will with too many receivers is put off, and read again by each pass.
-/// The Wills behind it go one after the other, not one every 100 ms: each
-/// after the subscription behind the last one, the one in the line before its
-/// read, and those that go while its page comes.
+/// Behind it are more Wills than a page holds: the next page is read as soon
+/// as this one is answered, not after the delay between two passes, which here
+/// is longer than the test. Their receiver has them all meanwhile.
 #[test]
 fn a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause() {
-    const WILLS: u16 = 8;
+    const WILLS: usize = mqttiumd_contract::will::MAX_WILLS_READ as usize + 8;
     ADMISSION_TARGETS.with(|targets| targets.set(Some(will_fanout_reconnect::LIMIT)));
-    let between = beside_endless_subscriptions(
+    beside_endless_subscriptions(
         |runtime| {
             let destinations = will_fanout_reconnect::deferred_will(runtime);
+            let (watcher, mut watching) = qos0_order::client(runtime, b"watcher", 8);
+            let mut at_qos0 = subscribe(1);
+            *at_qos0.last_mut().unwrap() = 0;
+            runtime.packet(watcher, 0x82, at_qos0).unwrap();
+            assert_eq!(served_frame(runtime, &mut watching).0, 0x90);
             runtime.owner.set_will_gated(true);
             for n in 0..WILLS {
                 lost(runtime, format!("sensor-{n}").as_bytes());
@@ -467,23 +481,19 @@ fn a_will_put_off_does_not_slow_the_others_among_subscriptions_without_pause() {
             until(runtime, |r| {
                 r.closing_facts() == 0 && r.lifecycle_inflight.is_empty()
             });
-            destinations
+            (watching, destinations)
         },
         |runtime, _| {
             assert!(runtime.owner.will_retry().is_some(), "no Will is put off");
+            let asked = crate::mono::now();
             runtime.last_will_scan = runtime.started;
             runtime.owner.set_will_gated(false);
+            until(runtime, |r| r.last_will_scan >= asked);
+            runtime.last_will_scan = crate::mono::now() + Duration::from_secs(3600);
         },
-        |runtime, _| {
-            let status = runtime.owner.will_status();
-            !runtime.owner.will_discovery_owed() && !status.reading && !status.admission_pending
-        },
+        |_, (watching, _)| received(watching, WILLS),
     );
     ADMISSION_TARGETS.with(|targets| targets.set(None));
-    assert!(
-        between <= 5 * WILLS,
-        "{between} subscriptions went before {WILLS} Wills"
-    );
 }
 
 /// A client returns behind its own Will, which is put off. The next pass
