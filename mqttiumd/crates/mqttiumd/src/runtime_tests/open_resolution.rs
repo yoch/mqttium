@@ -1618,6 +1618,11 @@ fn work_wakes(runtime: &Runtime<'_>) -> usize {
 #[test]
 fn a_stale_answer_of_a_live_flight_moves_no_work() {
     with_runtime(1, |runtime, directory| {
+        // The broker reads the stored Wills once, 100 ms after its start. The
+        // page is an answer of the store: it would count as credit progress.
+        until(runtime, |r| {
+            !r.owner.will_discovery_owed() && r.owner.will_read().is_none()
+        });
         // A real waiter: the second QoS 1 publication needs the only
         // exchange credit, which returns with the first PUBACK's write
         // receipt, held here.
