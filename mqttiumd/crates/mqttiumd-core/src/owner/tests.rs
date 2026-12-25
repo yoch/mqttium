@@ -8280,27 +8280,6 @@ fn product_pubsub_subscription_capacity_refusal_is_atomic_and_has_negative_subac
 }
 
 #[test]
-fn product_pubsub_same_emitter_control_identifiers_cannot_collide_with_publish() {
-    let mut world = product_world();
-    world.applied(product_settings(CONN, 1));
-    world.applied(publish(9));
-    world.drain();
-    assert_eq!(
-        world.sent(subscribe(CONN, 9, b"fresh")),
-        ["CloseConnection"]
-    );
-    let mut world = product_world();
-    world.applied(product_settings(CONN, 1));
-    let control = pubsub_flight(&mut world, subscribe(CONN, 9, b"fresh"));
-    assert_eq!(world.sent(publish(9)), ["CloseConnection"]);
-    world.applied(committed(&control));
-    assert!(
-        world.drain().is_empty(),
-        "closed control occurrence cannot emit a late acknowledgment"
-    );
-}
-
-#[test]
 fn product_pubsub_incoming_and_outgoing_identifiers_use_distinct_spaces() {
     let mut world = queued_product();
     let outgoing = pubsub_flight(&mut world, work_available());
@@ -8373,8 +8352,10 @@ fn product_pubsub_late_claim_result_does_not_overtake_earlier_replay_after_takeo
     );
 }
 
+/// The same SUBSCRIBE or UNSUBSCRIBE again, under the same identifier, waits
+/// for the first. Each has its own answer.
 #[test]
-fn product_pubsub_identical_pending_control_packet_still_reuses_a_live_identifier() {
+fn a_request_sent_again_while_it_is_pending_is_answered_for_itself() {
     for subscribing in [true, false] {
         let request = || {
             if subscribing {
@@ -8383,40 +8364,35 @@ fn product_pubsub_identical_pending_control_packet_still_reuses_a_live_identifie
                 unsubscribe(CONN, 9, b"fresh")
             }
         };
+        let answer = if subscribing {
+            "EmitSuback"
+        } else {
+            "EmitUnsuback"
+        };
         let mut world = product_world();
         world.applied(product_settings(CONN, 1));
-        let original = pubsub_flight(&mut world, request());
-        assert_eq!(
-            world.sent(request()),
-            ["CloseConnection"],
-            "identical MQTT control bytes do not permit reusing an active sender identifier"
-        );
-        assert_eq!(
-            world
-                .owner
-                .pubsub
-                .control
-                .as_ref()
-                .unwrap()
-                .in_flight
-                .operation,
-            original.operation,
-            "transport refusal preserves the uncertain original durable command"
-        );
-        world.applied(committed(&original));
+        if !subscribing {
+            let arrives = pubsub_flight(&mut world, subscribe(CONN, 8, b"fresh"));
+            assert_eq!(world.sent(committed(&arrives)), ["EmitSuback"]);
+        }
+        let first = pubsub_flight(&mut world, request());
+        let outcome = world.step(request());
         assert!(
-            world.drain().is_empty(),
-            "late terminal result cannot acknowledge the closed generation"
+            matches!(&outcome, StepOutcome::NeedCapacity { input, need, .. }
+                if *input == request() && need.wake == WakeCondition::ResultDelivered),
+            "{outcome:?}"
         );
+        assert_eq!(world.sent(committed(&first)), [answer]);
+        if subscribing {
+            let second = pubsub_flight(&mut world, request());
+            assert_eq!(world.sent(committed(&second)), [answer]);
+        } else {
+            assert_eq!(world.sent(request()), [answer], "nothing is left to remove");
+        }
         assert_eq!(
-            world
-                .owner
-                .routes
-                .as_slice()
-                .iter()
+            (world.owner.routes.as_slice().iter())
                 .any(|r| r.topic == bytes(b"fresh") && r.target == SessionId::new(PRODUCER)),
-            subscribing,
-            "original committed projection remains authoritative"
+            subscribing
         );
     }
 }

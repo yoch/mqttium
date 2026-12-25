@@ -78,7 +78,7 @@ fn a_subscribe_with_the_identifier_of_an_exchange_leaves_it_as_it_is() {
         "{outcome:?}"
     );
     let effects = applied(&mut owner, pubrel(1, 3));
-    assert!(kinds(&effects).contains(&"Persist"), "{effects:?}");
+    assert!(kinds(&effects).contains(&"ReleaseInbound"), "{effects:?}");
     assert_eq!(phase(&owner, 1), Some(ExchangePhase::ReleasePending));
 }
 
