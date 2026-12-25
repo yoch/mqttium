@@ -10,7 +10,7 @@ const SOON: Duration = Duration::from_secs(2);
 
 struct Waiting<'a, 'r> {
     runtime: &'a mut Runtime<'r>,
-    publisher: TcpStream,
+    publisher: (ConnectionGeneration, TcpStream),
     /// The store has kept the first message of the publisher: its answer.
     stored: Input,
     reader: (ConnectionGeneration, TcpStream),
@@ -74,7 +74,7 @@ fn while_an_end_waits(test: impl FnOnce(Waiting<'_, '_>)) {
         }
         test(Waiting {
             runtime,
-            publisher,
+            publisher: (sender, publisher),
             stored,
             reader: (reader, reading),
         });
@@ -96,7 +96,7 @@ fn answers_leave_while_the_end_of_a_session_waits() {
     while_an_end_waits(|waiting| {
         let Waiting {
             runtime,
-            mut publisher,
+            publisher: (_, mut publisher),
             stored,
             reader: (reader, mut reading),
         } = waiting;
@@ -112,6 +112,40 @@ fn answers_leave_while_the_end_of_a_session_waits() {
 
         assert_eq!(served_frame(runtime, &mut publisher), (0x40, vec![0, 3]));
         until(runtime, |r| r.owner.outbox_is_empty());
+    });
+}
+
+/// The publisher sends a message at QoS 0, which waits until the store has the
+/// one before it: it is not in the box, and does not leave with the answers.
+#[test]
+fn a_message_that_waits_for_a_command_does_not_leave_with_the_answers() {
+    while_an_end_waits(|held| {
+        let Waiting {
+            runtime,
+            publisher: (sender, _publisher),
+            stored,
+            reader: (reader, mut reading),
+        } = held;
+        runtime.queue(stored).unwrap();
+        let last = vec![0, 1, b't', 0, b'w'];
+        runtime.packet(sender, 0x30, last).unwrap();
+        pass(runtime);
+        runtime.packet(reader, 0xc0, vec![]).unwrap();
+        pass(runtime);
+        reading.set_read_timeout(Some(SOON)).unwrap();
+        let mut had = Vec::new();
+        loop {
+            match read_frame(&mut reading).0 {
+                0xd0 => break,
+                publish => had.push(publish),
+            }
+        }
+        assert!(!had.contains(&0x30), "it left before the one it waits for");
+        assert!(close_in_box(runtime), "the end waits for the last message");
+        while had.last() != Some(&0x30) {
+            had.push(served_frame(runtime, &mut reading).0);
+        }
+        assert_eq!(had, [0x32, 0x32, 0x30]);
     });
 }
 
