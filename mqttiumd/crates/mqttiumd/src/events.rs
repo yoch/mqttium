@@ -183,6 +183,7 @@ const OPS_KINDS: &[&str] = &[
     "store_file_mode_tightened",
     "store_result_undecided",
     "stored_messages_limit",
+    "stored_messages_refused",
     "tls_authenticated",
     "tls_profile",
     "transit_messages_limit",

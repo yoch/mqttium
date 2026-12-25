@@ -78,6 +78,14 @@ class OperationalEventDetailsTests(unittest.TestCase):
             ("events_dropped", {"cause": "EMFILE", "dropped": "18446744073709551615",
                                 "since_ms": 4294967295, "since_seq": "18446744073709551615",
                                 "sink": "file", "state": "resumed", "step": "rotation"}, "PASS"),
+            # A limit that refuses messages, and has room again.
+            ("stored_messages_refused",
+             {"state": "refusing", "limit": "message_bytes", "held": "58720000",
+              "allowed": "58720256", "setting": "mqttiumd_stored_messages_limit"}, "PASS"),
+            ("stored_messages_refused",
+             {"state": "resumed", "limit": "message_bytes", "held": "41000000",
+              "allowed": "58720256", "setting": "mqttiumd_stored_messages_limit",
+              "refused": "120", "since_ms": 4294967295}, "PASS"),
             ("stopped", {"accepted_commands_certainly_rejected": False, "events_lost": "52",
                          "writer_released": True}, "PASS"),
         )

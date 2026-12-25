@@ -14,6 +14,9 @@ from dataclasses import dataclass, field
 
 import mqttwire as wire
 
+# The Receive Maximum that both brokers announce.
+WINDOW = 20
+
 AREAS = ("connect", "session", "subscribe", "publish", "retained", "properties", "will", "errors")
 VERSIONS = {"v4": "3.1.1", "v5": "5.0"}
 

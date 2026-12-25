@@ -21,7 +21,7 @@
 //! otherwise fired: the connection is visited with its checks
 //! (`Peer::deadline_due`). A fired kind is armed again only when the
 //! connection still owes it after the visit (`arm`), which the one-shot
-//! kinds (TLS grace, wire progress) record as fired.
+//! kind (TLS grace) records as fired.
 //!
 //! The strict checks (`now - base > span`) fire at `base + span + 1 ns`
 //! (`fire_instant`): on the nanosecond clock of `Instant` the two are the
@@ -30,7 +30,6 @@ use super::{
     CLOSE_FLUSH_FALLBACK, ConnectionGeneration, Peer, PeerTable, note_end_visited, ns_since,
 };
 use crate::settings::Bounds;
-use mqttiumd_contract::packet::InboundPacket;
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::time::{Duration, Instant};
@@ -38,9 +37,6 @@ use std::time::{Duration, Instant};
 /// How long a TLS connection whose input ended waits for the frame facts
 /// of its exchange before it is closed anyway.
 pub(super) const TLS_TERMINAL_GRACE: Duration = Duration::from_millis(300);
-/// How long a publication past the window that MQTT 5 announces waits for
-/// the report of an answer that its client says it has.
-pub(super) const WIRE_PROGRESS: Duration = Duration::from_millis(500);
 /// How long a connection stays idle before its queues are shrunk.
 pub(super) const IDLE_SHRINK: Duration = Duration::from_millis(200);
 
@@ -114,13 +110,13 @@ pub(super) enum PeerDeadline {
     /// A connection not yet established (`CONNECT_DEADLINE` from its
     /// acceptance, then from the take of its CONNECT, strict).
     Connect,
-    /// A publication waiting for a window held by an unreported write
-    /// (`WIRE_PROGRESS`, strict).
-    DeferredWire,
     /// A packet waiting for a credit while the broker returns none, or the
     /// end of a connection waiting for what its client sent before it while
     /// none of it is taken (`EndWait`) (`CAPACITY_WAIT`, strict).
     CapacityWait,
+    /// A take-over that waits for what the client sent on this connection to
+    /// be read (`PeerCold::takeover_look`, not strict).
+    Takeover,
     /// One and a half Keep Alive of silence (strict).
     KeepAlive,
     /// Queues idle long enough to be shrunk (`IDLE_SHRINK`, not strict).
@@ -132,8 +128,8 @@ impl PeerDeadline {
         Self::CloseFlush,
         Self::TlsGrace,
         Self::Connect,
-        Self::DeferredWire,
         Self::CapacityWait,
+        Self::Takeover,
         Self::KeepAlive,
         Self::IdleShrink,
     ];
@@ -152,8 +148,8 @@ type Entry = (u64, ConnectionGeneration, PeerDeadline);
 /// `None` when it does not owe it. A retiring connection owes the wait of its
 /// end for the packets the core has put aside, if any (`EndWait`), and nothing
 /// else: its task and its terminal facts signal. Closing suspends the CONNECT
-/// deadline, the credit wait, the wire progress, Keep Alive and shrinking, as
-/// in `Runtime::peer_deadline_check`.
+/// deadline, the credit wait, Keep Alive and shrinking, as in
+/// `Runtime::peer_deadline_check`.
 pub(super) fn deadline_of(
     peer: &Peer,
     kind: PeerDeadline,
@@ -177,16 +173,6 @@ pub(super) fn deadline_of(
         PeerDeadline::TlsGrace => closing
             .filter(|_| cold.is_some_and(|c| c.tls_grace))
             .and_then(|(_, since)| fire_instant(since, TLS_TERMINAL_GRACE, false)),
-        // Once the close is decided, the waiting publication is not taken
-        // (`Runtime::retry_deferred_publish`), and the flush has its limit.
-        PeerDeadline::DeferredWire => cold
-            .filter(|_| closing.is_none())
-            .and_then(|c| {
-                c.deferred_publish
-                    .as_ref()
-                    .filter(|d| d.wire && c.wire_fired != Some(d.ingress_order))
-            })
-            .and_then(|d| fire_instant(d.since, WIRE_PROGRESS, true)),
         // Once the close is decided, its flush has the limit.
         _ if closing.is_some() => None,
         PeerDeadline::CapacityWait => {
@@ -195,6 +181,7 @@ pub(super) fn deadline_of(
                 .and_then(|since| fire_instant(since.max(progress.credit), bounds.credit, true));
             [credit, end()].into_iter().flatten().min()
         }
+        PeerDeadline::Takeover => cold.and_then(|c| c.takeover_look),
         PeerDeadline::Connect => (peer.pending || !peer.connected)
             .then(|| peer.connect_at(started, bounds.connect))
             .flatten(),
@@ -224,43 +211,14 @@ fn may_owe(peer: &Peer) -> u8 {
         if cold.closing.is_some() {
             kinds |= PeerDeadline::CloseFlush.bit() | PeerDeadline::TlsGrace.bit();
         }
-        if cold.deferred_publish.is_some() {
-            kinds |= PeerDeadline::DeferredWire.bit();
-        }
         if cold.capacity_wait.is_some() || cold.end_wait.is_some() {
             kinds |= PeerDeadline::CapacityWait.bit();
         }
+        if cold.takeover_look.is_some() {
+            kinds |= PeerDeadline::Takeover.bit();
+        }
     }
     kinds
-}
-
-/// Whether the publication `peer` keeps waiting for its window is past
-/// its wire progress deadline at `now` while its window still refuses it,
-/// the connection not closing: the condition on which
-/// `Runtime::retry_deferred_publish` closes the connection, decided without
-/// the room that retry needs to queue it.
-pub(super) fn wire_progress_overdue(peer: &Peer, now: Instant) -> bool {
-    let Some(deferred) = peer.deferred_publish().filter(|d| d.wire) else {
-        return false;
-    };
-    if peer.closing().is_some() {
-        return false;
-    }
-    if fire_instant(deferred.since, WIRE_PROGRESS, true).is_none_or(|at| now < at) {
-        return false;
-    }
-    let InboundPacket::Publish {
-        packet_id: Some(id),
-        qos,
-        ..
-    } = &deferred.packet
-    else {
-        return false;
-    };
-    !peer
-        .receiving
-        .as_ref()
-        .is_none_or(|window| window.can_publish_qos(id.get(), *qos))
 }
 
 /// The earliest entry a `settle` left, when, and where to read what its
@@ -747,18 +705,10 @@ impl PeerDeadlines {
                     self.remove(generation, kind, peer, started);
                     peer.deadline_due = true;
                     keys.push(generation);
-                    if let Some(cold) = peer.cold.as_deref_mut() {
-                        match kind {
-                            PeerDeadline::TlsGrace => cold.tls_grace = false,
-                            #[cfg(test)]
-                            PeerDeadline::DeferredWire
-                                if PLANTED.with(std::cell::Cell::get) == Planted::WireRefires => {}
-                            PeerDeadline::DeferredWire => {
-                                cold.wire_fired =
-                                    cold.deferred_publish.as_ref().map(|d| d.ingress_order);
-                            }
-                            _ => {}
-                        }
+                    if kind == PeerDeadline::TlsGrace
+                        && let Some(cold) = peer.cold.as_deref_mut()
+                    {
+                        cold.tls_grace = false;
                     }
                 }
             }
@@ -786,12 +736,9 @@ pub(super) enum Planted {
     /// Keep Alive is never armed: missing once past, or behind an earlier
     /// entry of another kind.
     NoKeepAlive,
-    /// A one-shot deadline (TLS grace, wire progress) is recorded as fired
-    /// when armed, and never held.
+    /// A one-shot deadline (TLS grace) is recorded as fired when armed, and
+    /// never held.
     OneShotForgotten,
-    /// A fired wire progress deadline is not recorded as fired: the same
-    /// entry fires again at every pass.
-    WireRefires,
 }
 
 /// Whether the defect planted leaves `kind` unarmed for `peer`, which it
@@ -803,11 +750,6 @@ fn planted_unarmed(peer: &mut Peer, kind: PeerDeadline) -> bool {
         | (Planted::NoKeepAlive, PeerDeadline::KeepAlive) => true,
         (Planted::OneShotForgotten, PeerDeadline::TlsGrace) => {
             peer.cold_mut().tls_grace = false;
-            true
-        }
-        (Planted::OneShotForgotten, PeerDeadline::DeferredWire) => {
-            let cold = peer.cold_mut();
-            cold.wire_fired = cold.deferred_publish.as_ref().map(|d| d.ingress_order);
             true
         }
         _ => false,

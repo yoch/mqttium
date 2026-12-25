@@ -78,7 +78,7 @@ python ../tools/formal/run_tlc.py --models-dir models/connection-end
 | `Read` | The DISCONNECT is read in its turn (`Runtime::packet_at`), also after the limit. | `a_disconnect_waits_for_what_the_core_put_aside`, `a_disconnect_behind_what_is_given_up_is_read` |
 | `Leave` | The end has its turn (`Runtime::take_input_end`, `Runtime::finish_close`). | `everything_sent_before_the_end_of_the_input_is_taken` |
 | `GiveUp` | The limit is reached (`EndWait::limit`, `Runtime::end_waits`), which asks for the next visit; what the core has put aside goes with the end (`Runtime::seal_inputs`). | `an_end_that_waits_goes_at_its_limit`, `the_limit_of_an_end_asks_for_the_next_visit` |
-| `GiveUpWindow` | The publication that waits for a PUBREL is given up, once all that was received is read (`Runtime::input_end_turn`). | `a_ninth_qos2_message_does_not_hold_the_end`, `a_ninth_qos2_message_is_taken_when_a_pubrel_was_received` |
+| `GiveUpWindow` | The publication that waits for a PUBREL is given up, once all that was received is read (`Runtime::input_end_turn`). | `a_qos2_message_over_the_window_does_not_hold_the_end`, `a_ninth_qos2_message_is_taken_when_a_pubrel_was_received` |
 | `CloseStuck` | An open connection waited too long for a credit (`PeerCold::capacity_wait`). | `the_line_goes_on_past_the_end_of_a_connection_that_never_gets_its_exchange` |
 | `Return` | The client comes back; its open waits for the old connection to be gone (`Runtime::takeover_blocked_by`). | `a_takeover_waits_for_what_the_core_put_aside` |
 | `Tick` | Time goes on. | every configuration |

@@ -9,7 +9,7 @@ use super::*;
 const TOPIC: &[u8] = b"atelier/presence/status";
 /// The topics of a full retained inventory.
 const TOPICS: usize = mqttiumd_contract::retained::MAX_RETAINED_TOPICS;
-/// The connections that fill it, each with its window of eight.
+/// The connections that fill it, eight publications each at a time.
 const FILLERS: usize = 8;
 
 /// The first frame `client` reads within `budget` while the runtime is

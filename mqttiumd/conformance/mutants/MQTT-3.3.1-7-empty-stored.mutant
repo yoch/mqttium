@@ -2,7 +2,7 @@ diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs b/mqttiumd/crates/
 index 28cb7a2f9..95ab43e2e 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
-@@ -1647,8 +1647,12 @@ fn stage_publication(
+@@ -1676,8 +1676,12 @@ fn stage_publication(
          )?;
      }
  
@@ -21,27 +21,28 @@ diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs b/mqtti
 index 1edc65b37..7b4748b6e 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
-@@ -371,7 +371,6 @@ fn check_payload(conn: &Connection, message: &Message, copies: usize) -> Result<
-     if refs < holders
-         || length > STORED_PAYLOAD_BYTES as u64
-         || u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)? != length
--        || (message.retained && length == 0)
-     {
+@@ -284,7 +284,7 @@ fn check_payload(conn: &Connection, message: &Message, copies: usize) -> Result<
+     }
+     let held = contents::held(conn, message.content, &message.payload.to_be_bytes())?;
+     let (refs, length) = held.ok_or(Fault::Corrupt)?;
+-    if refs < holders || length > STORED_PAYLOAD_BYTES as u64 || (message.retained && length == 0) {
++    if refs < holders || length > STORED_PAYLOAD_BYTES as u64 {
          return Err(Fault::Corrupt);
      }
+     Ok(())
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 index 381c7fdf1..6fecb57cc 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -588,8 +588,9 @@ impl RetainedCache {
-             let qos = code_qos(row.get(4)?)?;
-             let expiry = message_expiry::decode(row, 10)?;
-             let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
+@@ -578,8 +578,9 @@ pub(super) fn each<E: From<Fault>>(
+             let content: Option<i64> = row.get(7)?;
+             let content = content.ok_or(Fault::Corrupt)?;
+             let length = u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)?;
 -            if length == 0
 -                || length > STORED_PAYLOAD_BYTES as u64
 +            // MUTANT MQTT-3.3.1-7: permit zero-byte retained rows in the
 +            // inventory so the stored empty row is observable and replayed.
 +            if length > STORED_PAYLOAD_BYTES as u64
                  || blob_u64(reader::borrow_blob(row, 8, 8)?)? == 0
-                 || u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)? != length
              {
+                 return Err(Fault::Corrupt);

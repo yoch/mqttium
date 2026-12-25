@@ -8,6 +8,10 @@ use mqttiumd_store_api::InventoryRows;
 pub struct Capacities {
     /// Sessions, connected or stored.
     pub sessions: u32,
+    /// Exchanges at QoS 1 and 2 that a client has begun and not ended: the
+    /// window of its connection, which the CONNACK announces, and at QoS 2
+    /// what its session keeps.
+    pub exchanges: u16,
     /// Subscriptions of all the clients.
     pub subscriptions: u32,
     /// Subscriptions of one client.
@@ -41,6 +45,7 @@ impl Capacities {
 
     pub const DEFAULT: Self = Self {
         sessions: 4_096,
+        exchanges: crate::settings::DEFAULT_INFLIGHT,
         subscriptions: SUBSCRIPTIONS_PER_SESSION * 4_096,
         subscriptions_per_client: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32,
         stored_messages: 65_536,
@@ -60,7 +65,7 @@ impl Capacities {
     /// which only its client ends (record 0061), whatever the connections.
     #[must_use]
     pub const fn exchange_slots(&self) -> u32 {
-        self.sessions * crate::receiving::MAXIMUM as u32
+        self.sessions * self.exchanges as u32
     }
 
     /// The exchange slots of the store: those of the owner, and one for each
@@ -119,6 +124,8 @@ const _: () = assert!(
 pub struct Written {
     /// `global_max_clients`.
     pub sessions: Option<u32>,
+    /// `max_inflight_messages`, 0 for no limit.
+    pub exchanges: Option<u16>,
     /// `mqttiumd_max_subscriptions`.
     pub subscriptions: Option<u32>,
     /// `mqttiumd_max_subscriptions_per_client`.
@@ -166,8 +173,13 @@ impl Written {
         let or = |written: Option<u32>, default: u32, room: u32| {
             written.unwrap_or_else(|| default.min(room))
         };
+        let most = crate::settings::MAX_WINDOW;
         Capacities {
             sessions,
+            exchanges: match self.exchanges.unwrap_or(default.exchanges) {
+                0 => most,
+                written => written.min(most),
+            },
             subscriptions,
             subscriptions_per_client: or(
                 self.subscriptions_per_client,
@@ -203,6 +215,12 @@ impl Written {
         };
         [
             of("global_max_clients", self.sessions, run.sessions, 0),
+            of(
+                "max_inflight_messages",
+                self.exchanges.map(u32::from),
+                run.exchanges.into(),
+                0,
+            ),
             of(
                 "mqttiumd_max_subscriptions",
                 self.subscriptions,
@@ -276,20 +294,25 @@ impl Written {
 }
 
 /// The directive that sizes `limit`, a limit of a store as its refusal names it
-/// (`OverLimit`), or a bound of an owner (`OwnerRefusal`); none for those no
+/// (`OverLimit`, `stored_messages_refused`), or a bound of an owner (`OwnerRefusal`); none for those no
 /// directive sizes, as the receipts.
 #[must_use]
 pub fn directive(limit: &str) -> Option<&'static str> {
     Some(match limit {
-        // Every session has its window of exchanges.
-        "max_sessions" | "exchange_slots" | "max_exchanges" => "global_max_clients",
+        "max_sessions" => "global_max_clients",
+        // Every session has its window of exchanges. A store holds more of
+        // them than its sessions may have only once the window was lowered.
+        "exchange_slots" => "max_inflight_messages",
+        "max_exchanges" => "global_max_clients or max_inflight_messages",
         "max_subscriptions" | "max_routes" => "mqttiumd_max_subscriptions",
         "max_subscriptions_per_session" => "mqttiumd_max_subscriptions_per_client",
         "max_route_targets" => "mqttiumd_max_receivers",
         "max_retained_topics" => "mqttiumd_max_retained_messages",
         "max_wills" => "mqttiumd_max_wills",
         "references" | "max_deliveries" => "mqttiumd_max_stored_messages",
-        "stored_bytes" | "retained_bytes" | "will_bytes" => "mqttiumd_stored_messages_limit",
+        "stored_bytes" | "message_bytes" | "retained_bytes" | "will_bytes" => {
+            "mqttiumd_stored_messages_limit"
+        }
         _ => return None,
     })
 }
@@ -306,6 +329,7 @@ mod tests {
     fn every_table_follows_the_capacities_of_the_run() {
         let small = Capacities {
             sessions: 3,
+            exchanges: 6,
             subscriptions: 5,
             subscriptions_per_client: 2,
             stored_messages: 16,
@@ -322,7 +346,7 @@ mod tests {
         let store = crate::writer::run_limits(1 << 20, &small);
         assert_eq!(
             (store.max_sessions, store.exchange_slots.get()),
-            (3, 3 * crate::receiving::MAXIMUM as u64 + 16)
+            (3, 3 * 6 + 16)
         );
         assert_eq!(
             (store.max_subscriptions, store.max_subscriptions_per_session),
@@ -415,6 +439,7 @@ mod tests {
         assert_eq!(
             many.line(),
             "global_max_clients 100000 (written), \
+             max_inflight_messages 20, \
              mqttiumd_max_subscriptions 500000 (5 per client), \
              mqttiumd_max_subscriptions_per_client 16384, \
              mqttiumd_max_stored_messages 1000000 (10 per client), \
@@ -442,7 +467,8 @@ mod tests {
             }
         );
         assert!(Written::default().line().starts_with(
-            "global_max_clients 4096, mqttiumd_max_subscriptions 20480 (5 per client), "
+            "global_max_clients 4096, max_inflight_messages 20, \
+             mqttiumd_max_subscriptions 20480 (5 per client), "
         ));
         // The largest number of stored messages has room for the most Wills.
         let largest = Written {

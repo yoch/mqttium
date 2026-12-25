@@ -121,12 +121,16 @@ fn a_packet_completed_by_the_last_read_of_a_tls_turn_is_heard_in_that_turn() {
             .recv_timeout(PATIENCE)
             .expect("the transport ended a turn that read the records");
         let reads = runtime.peers[&generation].io.socket_reads() - before;
+        // The turn has not said yet that it no longer reads: the record alone
+        // tells what it heard.
+        let heard = runtime.peers[&generation].io.last_heard();
         runtime
             .peer_deadline_check(generation, crate::mono::now(), false, false)
             .unwrap();
         let closed = closed(runtime, generation);
         release.send(()).unwrap();
         assert_eq!(reads, net::BURST, "one read per record, in one turn");
+        assert!(heard.is_some(), "the turn did not record the PUBLISH");
         assert!(
             !closed,
             "Keep Alive closed a peer whose PUBLISH its TLS turn had read"
@@ -245,5 +249,42 @@ fn records_without_application_bytes_defer_keep_alive_for_a_bounded_grace() {
             after >= READ_DEFER_GRACE,
             "closed {after:?} after the first deferral, before the grace"
         );
+    });
+}
+
+/// The transport has stopped reading, its lane full, and holds the plaintext
+/// of the record that it read last: the socket is empty and the peer has
+/// spoken. It is not judged, and is served once the lane has room.
+#[test]
+fn keep_alive_does_not_judge_a_tls_client_whose_plaintext_the_transport_holds() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = quiet_tls_peer(runtime, directory, None, b"tls-held");
+        let packets = net::INPUT_SLOTS + 10;
+        client.write_all(&[0xc0, 0].repeat(packets)).unwrap();
+        client.flush().unwrap();
+        let unheard = |runtime: &Runtime<'_>| {
+            let io = &runtime.peers[&generation].io;
+            io.leaves_unread() && io.may_have_heard_since(io.heard_mark())
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while !unheard(runtime) {
+            assert!(Instant::now() < deadline, "the transport did not stop");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let due = runtime.peers[&generation].last_heard_or_packet(runtime.started)
+            + Duration::from_millis(keep_alive_ms(1))
+            + READ_DEFER_GRACE * 3;
+        runtime
+            .peer_deadline_check(generation, due, false, false)
+            .unwrap();
+        assert!(!closed(runtime, generation), "closed as silent");
+        for _ in 0..packets {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!unheard(runtime));
+        for _ in 0..packets {
+            assert_eq!(read_frame(&mut client), (0xd0, Vec::new()), "PINGRESP");
+        }
     });
 }

@@ -7,7 +7,7 @@
 (*   Peer::overtakes_deferred    Independent: a PUBREL whose identifier    *)
 (*                               is neither the waiting PUBLISH's nor      *)
 (*                               that of a PUBLISH kept behind             *)
-(*   PeerCold::room_behind       CanKeep: packets and bytes                *)
+(*   Behind::has_room            CanKeep: packets and bytes                *)
 (*   Peer::keep_behind           the packet joins `behind`                 *)
 (*   Peer::lookahead_blocked     the head neither passes nor fits          *)
 (*   Window::all_wait_for_remote_pubrel   AllOwed                          *)

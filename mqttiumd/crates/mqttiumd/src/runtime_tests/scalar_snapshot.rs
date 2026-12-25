@@ -1,6 +1,6 @@
 //! The periodic snapshot of a volatile store run by the coordinator (the
 //! direct writer) is waited for at its instant while the store is dirty,
-//! and not at all while it is clean.
+//! and not at all while it is clean; so is the look at a limit that refused.
 use super::scalar_waits::*;
 use super::*;
 
@@ -93,6 +93,33 @@ fn a_dirty_direct_store_ends_the_wait_at_its_snapshot_and_a_clean_one_never() {
         clock.advance(Duration::from_nanos(1));
         runtime.turn_at(clock.now()).unwrap();
         assert!(!dirty(runtime), "no snapshot at its instant");
+        rest(runtime, &clock);
+    });
+}
+
+/// A limit of the store that refused bounds the wait until the store is
+/// looked at, though nothing is dirty; a limit with room bounds it no more.
+#[test]
+fn a_limit_that_refused_ends_the_wait_of_a_clean_direct_store() {
+    with_snapshotting_runtime(|runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        rest(runtime, &clock);
+        runtime.writer.direct_mut().refuse_a_message();
+        let due = runtime.writer.refusals_due().expect("a limit refuses");
+        let until = wait_after(runtime, clock.now());
+        assert!(
+            matches!(until, Some(Some(until)) if until <= due),
+            "the wait ends at {until:?}, not at the look"
+        );
+        clock.advance(due - clock.now());
+        runtime.turn_at(clock.now()).unwrap();
+        assert_eq!(
+            runtime.writer.refusals_due(),
+            None,
+            "no look at its instant"
+        );
         rest(runtime, &clock);
     });
 }

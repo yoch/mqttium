@@ -1,11 +1,11 @@
 """Persistent sessions: offline queueing and redelivery on reconnection."""
 import mqttwire as wire
-from dsl import (ack, close, connect, disconnect, drain, mark, persistent, publish, publish_ack, publish_qos2, publish_sync, quiet,
+from dsl import (WINDOW, ack, close, connect, disconnect, drain, mark, persistent, publish, publish_ack, publish_qos2, publish_sync, quiet,
                  recv, restart, scenario, send, sleep, subscribe, until_close)
 from expectations import Contains, at, expectation
 
 def delivered(index):
-    return at("deliveries", {"got": Contains({"type": "PUBLISH", "topic": "ninth/t", "qos": 1,
+    return at("deliveries", {"got": Contains({"type": "PUBLISH", "topic": "window/t", "qos": 1,
                                               "payload": f"m{index}"})})
 
 
@@ -78,52 +78,53 @@ for level in (4, 5):
         ],
     )
 
-    ninth_expectations = [
+    over_expectations = [
         expectation("resumed-exchanges", statement=("MQTT-4.3.3-2, MQTT-4.5.0-1" if level == 4 else
                                                    "MQTT-4.3.3-8, MQTT-4.5.0-1"),
-                    requires="The session resumes and the QoS 1 subscriber receives all eight accepted messages.",
+                    requires="The session resumes and the QoS 1 subscriber receives all the accepted messages.",
                     then=[at("resume", {"got": [{"type": "CONNACK", "session_present": True, "reason": 0}]}),
                           at("subscription", {"got": [{"type": "SUBACK", "codes": [1]}]}),
-                          at("deliveries", {"end": "idle"}), *[delivered(i) for i in range(1, 9)]])]
+                          at("deliveries", {"end": "idle"}), *[delivered(i) for i in range(1, WINDOW + 1)]])]
     if level == 4:
-        ninth_expectations.append(expectation(
-            "accepted-ninth", statement="MQTT-4.3.3-2, MQTT-4.5.0-1",
-            requires="An affirmative PUBREC for the ninth PUBLISH transfers ownership, including onward delivery.",
-            when=[at("ninth", {"got": [{"type": "PUBREC", "packet_id": 9}]})],
-            then=[delivered(9)]))
+        over_expectations.append(expectation(
+            "accepted-one-more", statement="MQTT-4.3.3-2, MQTT-4.5.0-1",
+            requires="An affirmative PUBREC for the PUBLISH over the window transfers ownership, including onward delivery.",
+            when=[at("one-more", {"got": [{"type": "PUBREC", "packet_id": WINDOW + 1}]})],
+            then=[delivered(WINDOW + 1)]))
     else:
-        ninth_expectations.append(expectation(
+        over_expectations.append(expectation(
             "fresh-window", statement="MQTT-3.3.4-7, MQTT-4.9.0-1, MQTT-4.9.0-2",
-            requires="The first QoS 2 PUBLISH on the new connection cannot exceed its Receive Maximum of eight.",
-            when=[at("new-connection", {"got": [{"type": "CONNACK", "properties": {"receive_maximum": 8}}]})],
-            then=[at("ninth", {"got": Contains({"type": "DISCONNECT", "reason": 0x93}, present=False)})]))
+            requires="The first QoS 2 PUBLISH on the new connection cannot exceed its Receive Maximum.",
+            when=[at("new-connection", {"got": [{"type": "CONNACK", "properties": {"receive_maximum": WINDOW}}]})],
+            then=[at("one-more", {"got": Contains({"type": "DISCONNECT", "reason": 0x93}, present=False)})]))
 
     scenario(
-        f"session/ninth-exchange-after-reconnection-{v}",
-        doc="""Upstream ticket 3809. A session leaves eight QoS 2 exchanges at PUBREC,
+        f"session/one-more-exchange-after-reconnection-{v}",
+        doc="""Upstream ticket 3809. A session leaves all the QoS 2 exchanges that it
+        may have, twenty on both brokers, at PUBREC,
         reconnects, and sends one new PUBLISH before completing them. After another
-        reconnection the client completes the first eight exchanges. In MQTT 3.1.1
-        it also sends PUBREL for identifier nine to observe delivery after an affirmative
+        reconnection the client completes the first twenty exchanges. In MQTT 3.1.1
+        it also sends PUBREL for identifier 21 to observe delivery after an affirmative
         PUBREC. The subscriber acknowledges each QoS 1 delivery until idle.""",
-        reference_config=["max_inflight_messages 8"],
         steps=[
-            connect("sub", "o-ninth-sub", level=level), subscribe("sub", 1, [("ninth/t", 1)], level=level),
+            connect("sub", "o-window-sub", level=level), subscribe("sub", 1, [("window/t", 1)], level=level),
             mark("subscription"),
-            connect("a", "o-ninth", level=level, **persistent(level)),
-            [[publish("a", "ninth/t", f"m{index}", qos=2, packet_id=index, level=level), recv("a")]
-             for index in range(1, 9)],
+            connect("a", "o-window", level=level, **persistent(level)),
+            [[publish("a", "window/t", f"m{index}", qos=2, packet_id=index, level=level), recv("a")]
+             for index in range(1, WINDOW + 1)],
             close("a"),
-            connect("a", "o-ninth", level=level, **persistent(level)),
+            connect("a", "o-window", level=level, **persistent(level)),
             mark("new-connection"),
-            publish("a", "ninth/t", "m9", qos=2, packet_id=9, level=level),
-            until_close("a"), mark("ninth"),
+            publish("a", "window/t", f"m{WINDOW + 1}", qos=2, packet_id=WINDOW + 1, level=level),
+            until_close("a"), mark("one-more"),
             close("a"),
-            connect("a", "o-ninth", level=level, **persistent(level)),
+            connect("a", "o-window", level=level, **persistent(level)),
             mark("resume"),
-            [[send("a", wire.pubrel(index, level=level)), recv("a")] for index in range(1, 10 if level == 4 else 9)],
+            [[send("a", wire.pubrel(index, level=level)), recv("a")]
+             for index in range(1, WINDOW + (2 if level == 4 else 1))],
             drain("sub"), mark("deliveries"),
         ],
-        expectations=ninth_expectations,
+        expectations=over_expectations,
     )
 
 scenario(

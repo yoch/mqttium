@@ -1,0 +1,160 @@
+{
+  "module": "MStoppedReading.tla",
+  "status": "refinement",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "Keep Alive of one client while its transport may have stopped reading for want of room towards the core (ConnCore::note_input, ConnCore::record_read, Connection::leaves_unread, Peer::read_grace). Safety: a client whose bytes wait while the broker does not read is not closed; its clock starts again when they are taken; with the broker on time, a client that sends no more is closed one and a half Keep Alive after its last byte was taken, and the grace, at most. Not covered: the memory orderings, an interrupted peek and the index of the deadlines (MReadDeferral).",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+      "test": "keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+      "test": "keep_alive_does_not_judge_a_client_whose_bytes_the_transport_holds"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+      "test": "a_silent_client_is_closed_although_its_lane_is_full"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+      "test": "a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+      "test": "keep_alive_does_not_judge_a_tls_client_whose_plaintext_the_transport_holds"
+    }
+  ],
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MStoppedReading-repaired.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NotJudgedUnheard",
+        "AWholeSpanFromTheReading"
+      ]
+    },
+    {
+      "config": "MStoppedReading-repaired-on-time.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NotJudgedUnheard",
+        "AWholeSpanFromTheReading",
+        "ADeadClientIsFound"
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-judged-unheard.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NotJudgedUnheard",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-hand-forgotten.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NotJudgedUnheard",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "keep_alive_does_not_judge_a_client_whose_bytes_the_transport_holds"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+          "test": "keep_alive_does_not_judge_a_tls_client_whose_plaintext_the_transport_holds"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-part-not-recorded.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AWholeSpanFromTheReading",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-never-restarts.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AWholeSpanFromTheReading",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-any-stop.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ADeadClientIsFound",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_silent_client_is_closed_although_its_lane_is_full"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-mut-stop-kept.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ADeadClientIsFound",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read"
+        }
+      ]
+    },
+    {
+      "config": "MStoppedReading-reach-spared.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSparedWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-closed-after-it-was-spared.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCloseAfterItWasSparedWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-started-by-a-part.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoClockStartedByAPartWitness"
+    },
+    {
+      "config": "MStoppedReading-reach-silent-behind-a-full-lane.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoSilentClientBehindAFullLaneWitness"
+    }
+  ]
+}

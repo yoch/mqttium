@@ -53,6 +53,7 @@ fn arrived(stream: &TcpStream, bytes: usize) {
 fn read_in_turns(count: usize, size: usize) -> usize {
     let (server, mut peer) = pair();
     let (_, connection) = open(server, Wake::new(), None, false).unwrap();
+    connection.open_input(0);
     let mut task = Task {
         core: Arc::clone(&connection.core),
         clock: system(),

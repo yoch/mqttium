@@ -20,7 +20,7 @@ import time
 from pubsub_probe import PubsubWire, Publication, durable, session_key
 from pubsub_reception import (Client as PreviousClient, accounts_consistent,
                               delivery_keys, drained, obligations, until)
-from tcp_probe import (ReceiptFailure, not_exercised, operation_hex, publish_packet, pubrel_packet, require,
+from tcp_probe import (ReceiptFailure, WINDOW, not_exercised, operation_hex, publish_packet, pubrel_packet, require,
                        write_json)
 from tcp_reception import Broker, writer_available
 
@@ -684,34 +684,34 @@ def credits(binary: Path, case: Path) -> dict:
             subscriber.connect("credits-sub", session_present=False)
             subscriber.subscribe(1, [(topic, 0)], expected=(0,))
             source.connect("credits-source", session_present=False)
-            for identifier in range(1, 9):
+            for identifier in range(1, WINDOW + 1):
                 source.send(publish_packet(topic, str(identifier).encode(), identifier, qos=2))
                 require(source.wait(0x50, identifier).ack() == (identifier, 0), "held_qos2_not_admitted")
                 message_is(subscriber.next_publication(), topic, str(identifier).encode(), 0)
             before = durable(broker.db)
-            require(before["counts"]["inbound"] == 8 and not before["tables"]["outbound"], "eight_exchange_precondition")
+            require(before["counts"]["inbound"] == WINDOW and not before["tables"]["outbound"], "full_window_precondition")
             mark = sequence(broker)
-            source.publish_qos0(topic, b"no-ninth-mqtt-exchange")
+            source.publish_qos0(topic, b"no-mqtt-exchange-more")
             response = source.poll(.15)
             require(response is None or response.kind != 0xE0 or response.body[0] != 0x93,
                     "qos0_entered_qos1_accounting", "QoS 0 was rejected against a full Receive Maximum window")
             require(response is None, "qos0_received_mqtt_ack")
             observed = subscriber.next_publication()
-            message_is(observed, topic, b"no-ninth-mqtt-exchange", 0, "qos0_entered_qos1_accounting")
+            message_is(observed, topic, b"no-mqtt-exchange-more", 0, "qos0_entered_qos1_accounting")
             events = new_events(broker, mark)
             require(not any(e["kind"] == "qos0_receive_credit" for e in events), "qos0_entered_qos1_accounting")
             after = durable(broker.db)
             require(after["tables"] == before["tables"], "qos0_entered_qos1_accounting", "pure QoS 0 changed durable exchange facts")
             ping(source)
             ping(subscriber)
-            for identifier in range(1, 9):
+            for identifier in range(1, WINDOW + 1):
                 source.send(pubrel_packet(identifier))
                 require(source.wait(0x70, identifier).ack() == (identifier, 0), "qos0_released_another_exchange_credit")
             source.publish(1, topic, b"identifier-can-now-be-reused", qos=1)
             message_is(subscriber.next_publication(), topic, b"identifier-can-now-be-reused", 0)
-        drained(broker, case, admissions=9)
+        drained(broker, case, admissions=WINDOW + 1)
         broker.stop()
-        return {"criterion": "H", "status": "PASS", "held_qos2": 8,
+        return {"criterion": "H", "status": "PASS", "held_qos2": WINDOW,
                 "pure_qos0_used_no_receive_credit": True, "no_fake_packet_identifier": True,
                 "old_exchanges_completed_and_reused": True}
     finally:

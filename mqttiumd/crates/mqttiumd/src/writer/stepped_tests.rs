@@ -2003,3 +2003,37 @@ fn a_refusal_of_the_store_is_a_step_of_a_stop() {
     drop(writer_loop);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A limit that refused bounds the wait of the writer's thread, which then
+/// looks at the store and says that there is room.
+#[test]
+fn a_limit_that_refused_ends_the_wait_of_the_writer() {
+    let dir = directory("refusals");
+    let clock = crate::mono::Frozen::at(Instant::now());
+    let (_writer, mut writer_loop, _boot) = booted(&dir, 0);
+    writer_loop.state.refusals.refused(
+        Adds::Will,
+        None,
+        &writer_loop.store,
+        &writer_loop.events,
+        &writer_loop.cancel,
+        clock.now(),
+    );
+    let half = refusals::QUIET / 2;
+    for left in [refusals::QUIET, half] {
+        assert!(matches!(
+            writer_loop.turn(),
+            WriterTurn::Wait { timeout: Some(timeout), stalled: false } if timeout == left
+        ));
+        clock.advance(half);
+    }
+    assert!(matches!(
+        writer_loop.turn(),
+        WriterTurn::Wait { timeout: None, .. }
+    ));
+    let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let said = |state: &str| journal.contains(&format!("\"state\":\"{state}\""));
+    assert!(said("refusing") && said("resumed"), "{journal}");
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}

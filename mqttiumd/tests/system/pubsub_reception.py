@@ -22,7 +22,7 @@ from pubsub_probe import (
     PubsubWire, Publication, decode_filter_ack, durable, puback_packet,
     session_key, subscribe_packet, unsubscribe_packet,
 )
-from tcp_probe import ReceiptFailure, operation_hex, publish_packet, pubrel_packet, require, write_json
+from tcp_probe import ReceiptFailure, WINDOW, operation_hex, publish_packet, pubrel_packet, require, write_json
 from tcp_reception import Broker, writer_available
 
 
@@ -576,23 +576,23 @@ def identities_and_windows(binary: Path, case: Path) -> dict:
         # reusing only the same PI would miss the confirmed window defect.
         with PubsubWire(broker.address, broker.observations, "receive-credit") as credit:
             credit.connect("receive-credit", session_present=False)
-            for identifier in range(1, 8):
+            for identifier in range(1, WINDOW):
                 credit.send(publish_packet("reception/no-route", b"held-qos2", identifier, qos=2))
                 require(credit.wait(0x50, identifier).ack() == (identifier, 0), "held_exchange_refused")
-            for identifier in range(8, 40):
+            for identifier in range(WINDOW, WINDOW + 32):
                 credit.publish(identifier, "reception/no-route", b"fresh-after-puback", qos=1)
-            for identifier in range(1, 8):
+            for identifier in range(1, WINDOW):
                 credit.send(pubrel_packet(identifier))
                 require(credit.wait(0x70, identifier).ack() == (identifier, 0), "held_exchange_not_completed")
-        # A genuine ninth in-flight exchange is still over the declared limit.
-        with PubsubWire(broker.address, broker.observations, "true-ninth") as ninth:
-            ninth.connect("true-ninth", session_present=False)
-            for identifier in range(1, 9):
-                ninth.send(publish_packet("reception/no-route", b"held-qos2", identifier, qos=2))
-                require(ninth.wait(0x50, identifier).ack() == (identifier, 0), "held_exchange_refused")
-            ninth.send(publish_packet("reception/no-route", b"actual-ninth", 9, qos=1))
-            refusal = ninth.wait(0xE0)
-            require(refusal.body and refusal.body[0] == 0x93, "true_ninth_not_refused")
+        # One in-flight exchange more than the window is still over the declared limit.
+        with PubsubWire(broker.address, broker.observations, "one-more") as over:
+            over.connect("one-more", session_present=False)
+            for identifier in range(1, WINDOW + 1):
+                over.send(publish_packet("reception/no-route", b"held-qos2", identifier, qos=2))
+                require(over.wait(0x50, identifier).ack() == (identifier, 0), "held_exchange_refused")
+            over.send(publish_packet("reception/no-route", b"one-more", WINDOW + 1, qos=1))
+            refusal = over.wait(0xE0)
+            require(refusal.body and refusal.body[0] == 0x93, "one_more_not_refused")
         with PubsubWire(broker.address, broker.observations, "collision") as collision:
             collision.connect("collision", session_present=False)
             collision.send(publish_packet("reception/no-route", b"held-qos2", 7, qos=2))
@@ -618,8 +618,8 @@ def identities_and_windows(binary: Path, case: Path) -> dict:
                 "same_integer_both_directions": initial.packet_id,
                 "receive_maximum": 1, "no_live_periodic_retransmission": True,
                 "negative_puback_terminal": True, "same_sender_collision_refused": True,
-                "receive_window_seven_held_qos2": 7, "fresh_sequential_qos1_after_puback": 32,
-                "genuine_ninth_refused": "0x93"}
+                "receive_window_held_qos2": WINDOW - 1, "fresh_sequential_qos1_after_puback": 32,
+                "one_more_refused": "0x93"}
     finally:
         broker.cleanup()
 
