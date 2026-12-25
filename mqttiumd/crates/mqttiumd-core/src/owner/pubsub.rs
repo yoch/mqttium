@@ -5762,9 +5762,10 @@ impl Owner {
     /// Whether a message claimed for `session` now has its place in the window of
     /// `generation` at once: there is one, and no earlier message waits for it.
     fn takes_window(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
-        let room = self.pubsub.connection(generation).is_some_and(|i| {
-            (self.pubsub).takes_message(&self.pubsub.connections.as_slice()[i])
-        });
+        let room = self
+            .pubsub
+            .connection(generation)
+            .is_some_and(|i| (self.pubsub).takes_message(&self.pubsub.connections.as_slice()[i]));
         let waits = |sd: &deliveries::SessionDeliveries| {
             sd.waiting_candidates(generation).iter().any(|index| {
                 let earlier = self.pubsub.deliveries.row(index);

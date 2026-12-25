@@ -8206,6 +8206,60 @@ fn product_pubsub_filter_replacement_and_removal_preserve_preexisting_work() {
     );
 }
 
+/// An UNSUBSCRIBE from filters that the session does not have is answered at
+/// once and costs no command. While a SUBSCRIBE of the same client is under way
+/// it waits: the session has the filter afterwards. Of several filters, the
+/// store is given those that the session has.
+#[test]
+fn an_unsubscribe_from_nothing_is_answered_without_the_store() {
+    let unsuback = |effects: &[(EffectId, Effect)]| match effects {
+        [
+            (
+                _,
+                Effect::EmitFrame {
+                    frame: OutboundFrame::Unsuback { results, .. },
+                    ..
+                },
+            ),
+        ] => results.as_slice().map(<[u8]>::to_vec),
+        _ => panic!("one UNSUBACK: {:?}", kinds(effects)),
+    };
+    let mut world = product_world();
+    world.applied(product_settings(CONN, 1));
+    world.drain();
+    let operations = world.owner.counters.operation;
+    world.applied(unsubscribe(CONN, 9, b"fresh"));
+    assert_eq!(unsuback(&world.drain()), Some(vec![0x11]));
+    assert_eq!(world.owner.counters.operation, operations, "no command");
+
+    let arrives = pubsub_flight(&mut world, subscribe(CONN, 9, b"fresh"));
+    let mut both = unsubscribe(CONN, 10, b"fresh");
+    if let Input::Packet {
+        packet: InboundPacket::Unsubscribe { filters, .. },
+        ..
+    } = &mut both
+    {
+        let named = [bytes(b"fresh"), bytes(b"other"), bytes(b"fresh")];
+        *filters = crate::contract::pubsub::FilterList::copy_from(&named).unwrap();
+    }
+    let outcome = world.step(both.clone());
+    assert!(
+        matches!(&outcome, StepOutcome::NeedCapacity { input, need, .. }
+            if *input == both && need.wake == WakeCondition::ResultDelivered),
+        "{outcome:?}"
+    );
+    assert_eq!(world.sent(committed(&arrives)), ["EmitSuback"]);
+    world.applied(both);
+    let effects = world.drain();
+    let removal = flight_of(&effects);
+    let Effect::Persist { command } = &effects[0].1 else {
+        panic!("command")
+    };
+    assert!(matches!(command.recipe.get(), Recipe::UpdateSubscriptions(c) if c.changes.len() == 1));
+    world.applied(committed(&removal));
+    assert_eq!(unsuback(&world.drain()), Some(vec![0, 0x11, 0x11]));
+}
+
 #[test]
 fn product_pubsub_subscription_capacity_refusal_is_atomic_and_has_negative_suback() {
     let mut world = World::connected();

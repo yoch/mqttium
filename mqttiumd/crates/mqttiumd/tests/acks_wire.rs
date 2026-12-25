@@ -322,6 +322,29 @@ fn unsuback_reason_codes_follow_the_order_of_the_filters() {
     );
 }
 
+/// The answer to an UNSUBSCRIBE says what the session had when it left, a
+/// SUBSCRIBE that is still in the store included.
+#[test]
+fn an_unsubscribe_sent_right_behind_its_subscribe_finds_the_filter() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"behind", None);
+    let away = |id| packet(0xa2, &list_body(V5, id, &[(b"o/5", None), (b"o/6", None)]));
+    client.send(
+        &[
+            packet(0x82, &list_body(V5, 1, &[(b"o/5", Some(1))])),
+            away(2),
+            away(3),
+        ]
+        .concat(),
+    );
+    assert_eq!(client.read(), Read1::Packet(0x90, vec![0, 1, 0, 1]));
+    assert_eq!(client.read(), Read1::Packet(0xb0, vec![0, 2, 0, 0, 0x11]));
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0xb0, vec![0, 3, 0, 0x11, 0x11])
+    );
+}
+
 /// Decodes an MQTT Variable Byte Integer (1..=4 bytes) from the start of
 /// `bytes`, returning `(value, bytes_consumed)`.
 fn read_varint(bytes: &[u8]) -> Option<(usize, usize)> {
