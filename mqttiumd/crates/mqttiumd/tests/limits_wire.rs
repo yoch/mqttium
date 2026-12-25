@@ -2467,10 +2467,11 @@ fn every_subscriber_of_one_filter_gets_the_message() {
 }
 
 /// A client publishes messages to 4,000 receivers without a pause, eight at a
-/// time or the next one at each answer. Clients that connect, more than one
-/// commit of the store takes, and others that publish to one receiver,
-/// subscribe or unsubscribe meanwhile, each without a pause too, wait for one of
-/// these messages at most. The test reads the answers of all on its own
+/// time or the next one at each answer; or as many clients die together, each
+/// with a Will to these receivers. Clients that connect, more than one commit of
+/// the store takes, and others that publish to one receiver, subscribe or
+/// unsubscribe meanwhile, each without a pause too, wait for one of these
+/// messages at most. The test reads the answers of all on its own
 /// threads: it may see one more before the answer it waits for.
 #[test]
 fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
@@ -2494,7 +2495,22 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
         matching_sessions(&broker, "flow", RECEIVERS - 1, "flow/#", "flow/+");
         matching_sessions(&broker, "few", 1, "few/#", "few/+");
         elapsed(start, "4,000 receivers");
-        for window in [8, 1] {
+        // How many messages without an answer; `None` for the Wills.
+        for window in [Some(8), Some(1), None] {
+            let wills = if window.is_none() { MESSAGES } else { 0 };
+            let will = Will {
+                topic: "flow/x".into(),
+                payload: b"to all".to_vec(),
+                retain: false,
+            };
+            let mut dying = Vec::new();
+            for index in 0..wills {
+                let name = format!("dying-{index}");
+                let mut client = Client::open(broker.addr, &name);
+                let connack = client.connect(&connect(&name, true, 0, Some(&will)));
+                assert_eq!(connack, (false, 0));
+                dying.push(client);
+            }
             let done = std::sync::atomic::AtomicBool::new(false);
             let waits = std::sync::Mutex::new(Vec::new());
             let without_pause = |what: &'static str, mut once: Box<dyn FnMut() + '_>| {
@@ -2515,7 +2531,11 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
                     let id = u16::try_from(n + 1).unwrap();
                     publish("flow/x", 1, false, id, None, b"to all")
                 };
-                for n in 0..window {
+                if window.is_none() {
+                    assert_eq!(source.subscribe(1, &[("flow/x", 0)]), vec![0]);
+                    dying.into_iter().for_each(drop_transport);
+                }
+                for n in 0..window.unwrap_or(0) {
                     source.send(&message(n));
                 }
                 scope.spawn(move || {
@@ -2553,6 +2573,10 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
                 }
                 let stored: Vec<Instant> = (0..MESSAGES)
                     .map(|n| {
+                        let Some(window) = window else {
+                            assert_eq!(source.next_message().payload, b"to all");
+                            return Instant::now();
+                        };
                         assert_eq!(accepted(ack_reason(&source.expect(0x40))), 0);
                         let stored = Instant::now();
                         if n + window < MESSAGES {
@@ -2564,7 +2588,7 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
                 drop(ends);
                 stored
             });
-            elapsed(start, &format!("{mode}: a flow of {window}"));
+            elapsed(start, &format!("{mode}: a flow of {window:?}"));
             let mut seen = std::collections::BTreeMap::new();
             for (what, asked, answered) in waits.into_inner().unwrap() {
                 let during = |at: &&Instant| **at > asked && **at <= answered;
@@ -2575,7 +2599,7 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
             eprintln!("wide messages before an answer: {seen:?}");
             assert!(
                 seen.keys().all(|&(_, wide)| wide <= 2),
-                "{mode}, {window} at a time: {seen:?}"
+                "{mode}, {window:?} at a time: {seen:?}"
             );
         }
         // With nobody else, nothing but the loop itself brings the next one.
