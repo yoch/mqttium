@@ -3895,8 +3895,9 @@ impl Owner {
     /// acknowledged and lost.
     ///
     /// - At QoS 2 the same content is a copy: a message must not be delivered
-    ///   twice. The store keeps what tells it, for the runs that follow. Once
-    ///   its exchange ends, there is no copy any more (MQTT-4.3.3-6).
+    ///   twice. The store keeps what tells it, for the runs that follow. An
+    ///   exchange that does not know what its message says takes any other for a
+    ///   copy. Once it ends, there is no copy any more (MQTT-4.3.3-6).
     /// - At QoS 1 nothing is a copy: a message delivered twice is allowed.
     fn belongs_to(held: &Slot, connection: ConnectionGeneration, packet: &InboundPacket) -> bool {
         let InboundPacket::Publish {
@@ -3912,8 +3913,9 @@ impl Owner {
         };
         held.carried_by(connection)
             || (*qos == Qos::ExactlyOnce
+                && held.qos == *qos
                 && !held.ends()
-                && held.digest.is_some_and(|digest| {
+                && held.digest.is_none_or(|digest| {
                     let (topic, payload) = (topic.as_slice(), payload.as_slice());
                     digest == MessageDigest::new(topic, payload, *retain, properties.as_deref())
                 }))

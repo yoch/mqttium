@@ -272,6 +272,35 @@ fn a_message_under_the_identifier_of_a_recovered_exchange_is_stored_too() {
     }
 }
 
+/// An exchange at QoS 2 always knows what its message says. If it did not, a
+/// PUBLISH at QoS 2 would be a copy, whatever it says: stored as another message,
+/// a copy would be delivered twice.
+#[test]
+fn an_exchange_that_does_not_know_its_message_takes_any_other_for_a_copy() {
+    for state in ["being stored", "stored"] {
+        let mut world = if state == "stored" {
+            World::await_pubrel()
+        } else {
+            World::admission_pending()
+        };
+        let session = SessionId::new(PRODUCER);
+        let slot = world.owner.slot_of(session, packet_id(7)).expect("open");
+        assert!(world.owner.slots[slot].digest.take().is_some());
+        comes_back(&mut world);
+        // At QoS 1 it is another message still.
+        let end = waits(&mut world, &|| sends(Qos::AtLeastOnce, b"other", false));
+        assert_eq!(end.is_some(), state == "stored", "{state}");
+        world.applied(sends(Qos::ExactlyOnce, b"other", false));
+        assert_eq!(world.flights.len(), 1, "{state}: stored once");
+        if state != "stored" {
+            let first = world.flights[0];
+            world.applied(committed(&first));
+        }
+        assert_eq!(frames(&mut world), [("EmitPubrec", BACK)], "{state}");
+        assert_eq!(world.phase(7), AWAIT, "{state}");
+    }
+}
+
 /// A message that its client may not send is refused at once, and the exchange
 /// that has its identifier stays as it is.
 #[test]
