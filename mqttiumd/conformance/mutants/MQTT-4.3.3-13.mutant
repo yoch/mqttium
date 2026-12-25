@@ -1,5 +1,5 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 852177c8f..f4461ff67 100644
+index 9cd03b278..2d98ceb28 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
 @@ -949,6 +949,8 @@ struct Slot {
@@ -11,7 +11,7 @@ index 852177c8f..f4461ff67 100644
  }
  
  impl Slot {
-@@ -5525,7 +5527,19 @@ impl Owner {
+@@ -5521,7 +5523,19 @@ impl Owner {
                          }
                      }
                  } else {
@@ -32,23 +32,24 @@ index 852177c8f..f4461ff67 100644
                      Change::End {
                          slot: index,
                          finished,
-@@ -6312,13 +6326,13 @@ impl Owner {
-                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
-                 let op = in_flight.operation;
-                 let Some(Input::Packet {
--                    packet: InboundPacket::Publish { topic, .. },
-+                    packet: InboundPacket::Publish { topic, expiry, .. },
+@@ -6312,6 +6326,7 @@ impl Owner {
+                             topic,
+                             payload,
+                             properties,
++                            expiry,
+                             ..
+                         },
                      ..
-                 }) = input
-                 else {
-                     return Err(STALE);
+@@ -6321,7 +6336,7 @@ impl Owner {
                  };
+                 let digest = (qos == Qos::ExactlyOnce)
+                     .then(|| self.digest(topic, payload, retain, properties.as_deref()));
 -                let topic = topic.clone();
 +                let (topic, expiry) = (topic.clone(), *expiry);
                  // Committed, it ends the older ones of its topic.
                  if retain {
                      self.pubsub.retained.admitted_behind(&in_flight, &topic);
-@@ -6342,6 +6356,7 @@ impl Owner {
+@@ -6345,6 +6360,7 @@ impl Owner {
                      retired: false,
                      digest,
                      replaced: false,
@@ -56,7 +57,7 @@ index 852177c8f..f4461ff67 100644
                  })?;
                  if !inline_claims.is_empty() {
                      let Some(Input::Packet {
-@@ -6878,6 +6893,7 @@ impl Owner {
+@@ -6881,6 +6897,7 @@ impl Owner {
                      retired: false,
                      digest: None,
                      replaced: false,
