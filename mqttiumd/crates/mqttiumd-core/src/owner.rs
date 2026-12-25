@@ -1256,8 +1256,6 @@ enum Change {
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
         unclaimed: Option<alloc::boxed::Box<Unclaimed>>,
-        /// Of the slot and of the command, made once the step is committed.
-        digest: Option<MessageDigest>,
     },
     /// The admission of the exchange is known committed.
     Committed {
@@ -4795,7 +4793,6 @@ impl Owner {
             in_flight,
             inline_claims,
             unclaimed,
-            digest: None,
         })
     }
 
@@ -6199,25 +6196,24 @@ impl Owner {
         };
         // An inline claim takes the PUBLISH's bytes when it is applied, and so
         // does a message that memory keeps: the command then shares them.
-        let admitted = match &mut *change {
+        let admitted = match &*change {
             Change::Admit {
                 in_flight,
                 inline_claims,
                 unclaimed,
-                qos,
-                digest,
                 ..
             } => {
-                if *qos == Qos::ExactlyOnce {
-                    *digest = Self::digest_of(input);
-                }
                 let kept = unclaimed.as_ref().is_some_and(|u| !u.kept.is_empty());
-                let last = inline_claims.is_empty() && !kept;
-                Some((in_flight.answers.persist, *digest, last))
+                Some((in_flight.answers.persist, inline_claims.is_empty() && !kept))
             }
             _ => None,
         };
-        if let Some((persist, digest, false)) = admitted {
+        // Of the command and of the slot.
+        let digest = match &*change {
+            Change::Admit { qos, .. } if *qos == Qos::ExactlyOnce => Self::digest_of(input),
+            _ => None,
+        };
+        if let Some((persist, false)) = admitted {
             Self::lend_admitted_payload(draft, persist, input, digest, false)?;
         }
         // That one knows its connection, on the usual path.
@@ -6234,7 +6230,7 @@ impl Owner {
         };
         // The answer of a Will frees more than the places of its copies.
         let of_will = matches!(&*change, Change::Will(_));
-        self.apply_change(change, input, oracle)?;
+        self.apply_change(change, digest, input, oracle)?;
         if let Some((connection, effect)) = passed {
             self.frames_passed(connection, effect);
         }
@@ -6244,7 +6240,7 @@ impl Owner {
         if let Some((effect, connection, frame)) = lent {
             Self::emit_lent_qos0(draft, effect, connection, frame, input)?;
         }
-        if let Some((persist, digest, true)) = admitted {
+        if let Some((persist, true)) = admitted {
             Self::lend_admitted_payload(draft, persist, input, digest, true)?;
         }
         // `Change::Nothing` absorbed the input only if the plan recorded
@@ -6389,10 +6385,11 @@ impl Owner {
     }
 
     /// Applies the planned change, taken out of the place where the plan
-    /// left it.
+    /// left it. `digest`: what the message of an admission at QoS 2 says.
     fn apply_change<'o>(
         &mut self,
         change: &mut Change,
+        digest: Option<MessageDigest>,
         input: &mut Option<Input>,
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<(), CoreFault> {
@@ -6467,7 +6464,6 @@ impl Owner {
                 in_flight,
                 inline_claims,
                 unclaimed,
-                digest,
             } => {
                 // The one that its client has forgotten, at QoS 1
                 // (`belongs_to`). Its command goes on, for its receivers.

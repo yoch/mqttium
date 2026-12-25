@@ -183,7 +183,7 @@ pub(super) fn recovered_with(slots: usize, recovered: u16) -> Owner {
             PublicationSeq::new(u64::from(raw)),
         ),
         phase: InboundPhase::AwaitPubrel,
-        digest: crate::contract::message_digest::MessageDigest::from_be_bytes([0; 8]),
+        digest: digest(),
     }));
     let page = Input::Recovery {
         facts: BoundedVec::from_slice(&facts, facts.len()).expect("fits"),
@@ -233,6 +233,11 @@ pub(super) fn publish(raw: u16, order: u64) -> Input {
             payload: bytes(b"payload"),
         },
     }
+}
+
+/// What the message of `publish` says.
+pub(super) fn digest() -> MessageDigest {
+    MessageDigest::new(b"p1/example", b"payload", false, None)
 }
 
 pub(super) fn pingreq(order: u64) -> Input {
