@@ -35,9 +35,9 @@ Of `MWideTurns`:
 A change of the subscriptions waits as a small message does: both wait in the
 common line for the session commands in flight. While a change is with the store
 no stored message goes, small or wide: a wide message whose turn has come waits
-for its end as the others do, and keeps its turn. A Will to that many receivers
-is not there: the Wills have a place of their own, for as many receivers together
-as one message may have, and their commit may come on top.
+for its end as the others do, and keeps its turn. The Wills to that many
+receivers are one more client of wide messages, whose messages wait in the store
+with nothing behind them.
 
 Of `MWidePasses`:
 

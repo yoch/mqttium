@@ -1258,11 +1258,10 @@ A message that the store keeps for more than 1,024 receivers is one long commit,
 and the store is given one such message at a time. The next ones wait, with the
 later packets of their own client, and hold nobody else. A client that connects,
 subscribes or publishes to fewer receivers waits for one of these commits at
-most, however many such messages come. Four waits may be longer:
+most, however many such messages come. The Wills to that many receivers count
+among them, and take their turn all together as one client does. Three waits may
+be longer:
 
-- A Will to more than 1,024 receivers is not counted among these messages: its
-  commit may come on top, or that of several, with no more receivers together
-  than one message may have.
 - A SUBSCRIBE or an UNSUBSCRIBE of more than 8 filters is given to the store in
   several requests, and each may wait for one of these commits.
 - A client that connects again while its former connection has such messages

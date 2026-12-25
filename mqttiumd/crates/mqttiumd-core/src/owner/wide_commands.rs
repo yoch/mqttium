@@ -430,7 +430,11 @@ fn the_second_wide_command_waits_for_the_answer() {
 fn a_wide_command_goes_in_its_turn() {
     let mut owner = world(MIN_WIDE_TARGETS);
     let other = ConnectionGeneration::new(CONN + 2);
-    for place in [WidePlace::Nobody, WidePlace::Only(other)] {
+    for place in [
+        WidePlace::Nobody,
+        WidePlace::Only(WideSource::Client(other)),
+        WidePlace::Only(WideSource::Wills),
+    ] {
         owner.set_wide_place(place);
         for (qos, retain) in [(Qos::AtLeastOnce, false), (Qos::AtMostOnce, true)] {
             let outcome = owner.step_checked(publish(9, qos, retain, None), UNBOUNDED);
@@ -444,7 +448,7 @@ fn a_wide_command_goes_in_its_turn() {
     // again.
     for (place, qos, retain) in [
         (
-            WidePlace::Only(ConnectionGeneration::new(CONN + 1)),
+            WidePlace::Only(WideSource::Client(ConnectionGeneration::new(CONN + 1))),
             Qos::AtLeastOnce,
             false,
         ),

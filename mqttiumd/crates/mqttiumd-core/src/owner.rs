@@ -84,7 +84,7 @@ pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidat
 pub use pubsub::{
     Freed, LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
 };
-pub use receivers::WidePlace;
+pub use receivers::{WidePlace, WideSource};
 pub use sessions::{
     LIFECYCLE_OPEN_RESERVE, LifecycleProfile, LifecycleRoom, MAX_CONCURRENT_SESSION_OPENS,
     PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom, SessionStatus,

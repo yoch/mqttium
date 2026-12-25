@@ -60,29 +60,38 @@ pub(super) fn packed<'a>(
 /// (`Owner::set_wide_place`).
 const MAX_WIDE_COMMANDS: usize = 1;
 
-/// Whose message to `MIN_WIDE_TARGETS` receivers or more may go while none is
-/// in flight. Once it went, the place is nobody's until it is given again.
+pub(super) const WILLS_TURN: WidePlace = WidePlace::Only(WideSource::Wills);
+
+/// Who sends messages to `MIN_WIDE_TARGETS` receivers or more.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WideSource {
+    Client(ConnectionGeneration),
+    /// The Wills that are due, all together.
+    Wills,
+}
+
+/// Whose message to that many receivers may go while none is in flight. Once it
+/// went, the place is nobody's until it is given again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum WidePlace {
     #[default]
     Anyone,
-    /// The connection whose messages waited the longest.
-    Only(ConnectionGeneration),
+    /// The one that waited the longest.
+    Only(WideSource),
     /// Others go before the next one.
     Nobody,
 }
 
 impl Owner {
-    /// Whether a message to `MIN_WIDE_TARGETS` receivers or more waits for the
-    /// answer to one before it. A Will is not counted: those that wait for an
-    /// answer have together as many as one message may have (`will`).
+    /// Whether a message to `MIN_WIDE_TARGETS` receivers or more, a Will or
+    /// another, waits for the answer to one before it.
     #[must_use]
     pub fn wide_commands_full(&self) -> bool {
         self.wide_admissions + self.pubsub.retained.wide() >= MAX_WIDE_COMMANDS
     }
 
-    /// How many messages to `MIN_WIDE_TARGETS` receivers or more have gone to
-    /// the store: when it has changed and none is in flight, one was answered.
+    /// How many of these messages have gone to the store: when it has changed
+    /// and none is in flight, one was answered.
     #[must_use]
     pub fn wide_commands(&self) -> u64 {
         self.wide_commands
@@ -97,9 +106,24 @@ impl Owner {
     }
 
     /// Says whose turn it is for the next wide command. The caller keeps the
-    /// messages that wait for it: it alone knows what waits besides.
+    /// messages that wait for it: it alone knows what waits besides. The Wills
+    /// wait in the store, and the owner ends their turn itself: at the first of
+    /// them that goes, or once it has read them all.
     pub fn set_wide_place(&mut self, place: WidePlace) {
+        if place == WILLS_TURN && self.wide_place != WILLS_TURN {
+            self.wills_have_their_turn();
+        }
         self.wide_place = place;
+    }
+
+    /// Whether a message of `source` to that many receivers may go now.
+    pub(super) fn has_wide_place(&self, source: WideSource) -> bool {
+        let its_turn = match self.wide_place {
+            WidePlace::Anyone => true,
+            WidePlace::Only(one) => one == source,
+            WidePlace::Nobody => false,
+        };
+        its_turn && !self.wide_commands_full()
     }
 
     /// Refuses a message of `connection` to `count` receivers that has to wait
@@ -109,12 +133,7 @@ impl Owner {
         connection: ConnectionGeneration,
         count: usize,
     ) -> Result<(), Stop> {
-        let its_turn = match self.wide_place {
-            WidePlace::Anyone => true,
-            WidePlace::Only(one) => one == connection,
-            WidePlace::Nobody => false,
-        };
-        if count < MIN_WIDE_TARGETS || (its_turn && !self.wide_commands_full()) {
+        if count < MIN_WIDE_TARGETS || self.has_wide_place(WideSource::Client(connection)) {
             return Ok(());
         }
         Err(Stop::Need(CapacityNeed {

@@ -633,6 +633,49 @@ fn a_session_command_waits_for_a_wide_will_before_it() {
     });
 }
 
+/// Three clients die together, each with a Will to as many receivers, beside one
+/// that publishes as wide messages without a pause. The Wills take their turns
+/// as those of one client: they and the publisher go one after the other, and a
+/// client that connects waits for one commit at most.
+#[test]
+fn the_wills_take_their_turns_as_one_client() {
+    with_receivers(|mut world| {
+        let (publisher, _told) = world.client("publisher");
+        let dying: Vec<_> = (0..3)
+            .map(|n| with_a_will(world.runtime, &format!("dying-{n}")))
+            .collect();
+        world.runtime.hold_will_page = true;
+        for (generation, _) in &dying {
+            world.runtime.close(*generation, "test_close").unwrap();
+        }
+        until(world.runtime, |r| {
+            !r.held_results.is_empty() && r.peers.len() == 1 && r.lifecycle_inflight.is_empty()
+        });
+        world.gate.close();
+        world.publishes(publisher, WIDE, 1);
+        world.serve();
+        assert!(world.runtime.owner.wide_commands_full());
+        world.runtime.hold_will_page = false;
+        let page = world.runtime.held_results.pop().expect("a page held");
+        world.runtime.inputs.push_back(page);
+        world.serve();
+        for id in 2..=4 {
+            world.publishes(publisher, WIDE, id);
+        }
+        let (arriving, _socket) = world.arrives("arriving");
+        let before = world.stored_before(&[
+            &|world| connected(world, arriving),
+            &|world| world.stored(publisher, 2),
+            &|world| world.stored(publisher, 3),
+            &|world| world.stored(publisher, 4),
+        ]);
+        assert!(before[0] <= 1, "{before:?}");
+        assert_eq!(before[1..], [3, 5, 7], "a Will before each");
+        assert!(!world.runtime.owner.will_status().admission_pending);
+        assert!(!world.runtime.owner.wide_will_waits());
+    });
+}
+
 /// A CONNECT takes the place of a client whose messages wait aside: it waits
 /// for them, so they do not wait for it.
 #[test]

@@ -4,7 +4,7 @@
 
 use super::super::*;
 use super::capacity_wake::{CONN, admission, applied, bytes, will, world};
-use super::{MAX_UNANSWERED, MAX_UNANSWERED_RECEIVERS, WillDeferredReason};
+use super::{MAX_UNANSWERED, WillDeferredReason};
 use crate::contract::ids::LogicalTime;
 use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
 use crate::contract::will::WillIntent;
@@ -352,50 +352,89 @@ fn passes(owner: &mut Owner, stored: &[WillIntent]) -> Option<Effects> {
     None
 }
 
-/// The Wills of unknown outcome have as many receivers together as one message
-/// may have, or as an ordinary one lists. One more to as many is passed over, one
-/// to a few is not, and it goes after the next last answer. One alone goes
-/// whatever its receivers.
-#[test]
-fn the_receivers_of_the_unanswered_wills_are_bounded_together() {
-    let half = MAX_UNANSWERED_RECEIVERS / 2 - 1;
-    for (receivers, most, together) in [(half, 512, 2), (2_000, 4_096, 2), (3_000, 3_000, 1)] {
-        let mut owner = wide_commands::world(receivers);
-        owner.limits.as_mut().expect("recovered").max_targets = most;
-        let mut stored: Vec<_> = (0..=together)
-            .map(|n| of(9 + n, alloc::format!("client-{n}").as_bytes(), b"a"))
-            .collect();
-        stored.push(of(100, b"client-to-one", b"b"));
-        for value in &mut stored {
-            value.spec.retain = false;
-        }
-        let mut sent: Vec<_> = (0..together)
-            .map(|_| Sent::next(&mut owner, &stored).unknown(&mut owner))
-            .collect();
-        let mut last = &stored[together as usize + 1];
-        let one_goes = passes(&mut owner, &stored);
-        assert_eq!(one_goes.is_some(), together == 2, "{receivers}");
-        if let Some(effects) = one_goes {
-            let (effect, operation, facts) = admission(&effects);
-            assert!(owner.holds_will_of(&bytes(b"client-to-one")));
-            answered(
-                &mut owner,
-                effect,
-                operation,
-                StoreOutcome::Committed(facts),
-            );
-            assert!(passes(&mut owner, &stored[..=together as usize]).is_none());
-            last = &stored[together as usize];
-        }
-        let reason = WillDeferredReason::Unanswered;
-        assert_eq!(owner.will_status().deferred, Some((last.id, reason)));
-        assert!(!owner.will_discovery_owed(), "it is read for nothing");
-        let first = sent.remove(0);
-        first.receipt(&mut owner, StoreOutcome::Committed(first.facts));
-        assert!(owner.will_read_at_once());
-        assert!(passes(&mut owner, &stored[1..]).is_some(), "{receivers}");
-        assert!(owner.holds_will_of(&stored[together as usize].client_id));
+/// `count` Wills to one receiver more than an ordinary command lists, and one
+/// to fewer behind them.
+fn to_many(count: u64) -> Vec<WillIntent> {
+    let mut stored: Vec<_> = (0..count)
+        .map(|n| of(9 + n, alloc::format!("client-{n}").as_bytes(), b"a"))
+        .collect();
+    stored.push(of(100, b"client-to-few", b"b"));
+    for value in &mut stored {
+        value.spec.retain = false;
     }
+    stored
+}
+
+const THEIR_TURN: WidePlace = WidePlace::Only(WideSource::Wills);
+
+/// The passes go on until a Will is sent, which is `sent`, and it is stored.
+fn stored_next(owner: &mut Owner, stored: &[WillIntent], sent: &WillIntent) {
+    let effects = passes(owner, stored).expect("a Will goes");
+    assert!(owner.holds_will_of(&sent.client_id), "another one");
+    let (effect, operation, facts) = admission(&effects);
+    answered(owner, effect, operation, StoreOutcome::Committed(facts));
+}
+
+/// One Will to that many receivers is with the store at a time, and the next
+/// one waits for the turn of the Wills. It holds none of the others, and is read
+/// again at that turn only.
+#[test]
+fn a_will_to_many_receivers_waits_for_the_turn_of_the_wills() {
+    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+    let mut stored = to_many(3);
+    let first = Sent::next(&mut owner, &stored).unknown(&mut owner);
+    assert!(owner.wide_commands_full());
+    let few = stored.pop().expect("the last");
+    stored_next(&mut owner, &[&stored[..], &[few.clone()]].concat(), &few);
+    assert!(passes(&mut owner, &stored).is_none());
+    let waits = Some((stored[2].id, WillDeferredReason::WidePlace));
+    assert_eq!(owner.will_status().deferred, waits);
+    first.receipt(&mut owner, StoreOutcome::Committed(first.facts));
+    assert!(!owner.wide_commands_full());
+    for next in 1..=2 {
+        assert!(owner.wide_will_waits());
+        assert!(!owner.will_discovery_owed(), "it is read for nothing");
+        owner.set_wide_place(THEIR_TURN);
+        assert!(owner.will_read_at_once());
+        stored_next(&mut owner, &stored[next..], &stored[next]);
+        assert!(!owner.is_turn_of_wills(), "one goes in a turn");
+        assert!(passes(&mut owner, &stored[next + 1..]).is_none());
+    }
+    assert!(!owner.wide_will_waits());
+    // The Will that waited may be gone: their turn ends all the same.
+    owner.set_wide_place(THEIR_TURN);
+    assert!(passes(&mut owner, &[]).is_none());
+    assert!(!owner.is_turn_of_wills());
+}
+
+/// Their turn comes while a pass is under way, which has put a Will off
+/// already: the turn lasts until the next pass has read it.
+#[test]
+fn the_turn_of_the_wills_lasts_until_a_whole_pass() {
+    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+    owner.set_wide_place(WidePlace::Nobody);
+    let stored = to_many(1);
+    assert!(read_on(&mut owner, &stored).is_empty());
+    owner.set_wide_place(THEIR_TURN);
+    stored_next(&mut owner, &stored, &stored[1]);
+    assert!(owner.is_turn_of_wills());
+    stored_next(&mut owner, &stored[..1], &stored[0]);
+    assert!(!owner.is_turn_of_wills());
+}
+
+/// A policy reload holds the Wills in their turn: it ends, and they are read
+/// again afterwards.
+#[test]
+fn wills_that_are_held_keep_no_turn() {
+    let mut owner = wide_commands::world(MIN_WIDE_TARGETS);
+    let stored = to_many(1);
+    owner.set_wide_place(THEIR_TURN);
+    owner.set_will_gated(true);
+    assert!(!owner.is_turn_of_wills());
+    owner.set_wide_place(WidePlace::Nobody);
+    owner.set_will_gated(false);
+    assert!(passes(&mut owner, &stored[..1]).is_none());
+    assert!(owner.wide_will_waits());
 }
 
 /// The world, where the connected client receives at QoS 0 what is sent to
