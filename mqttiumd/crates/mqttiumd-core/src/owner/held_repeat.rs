@@ -96,7 +96,7 @@ fn resumed() -> Owner {
     let mut facts = alloc::vec![
         RecoveredFact::Epoch { incarnation, epoch },
         RecoveredFact::Limits {
-            max_targets_per_admission: routing::MAX_TARGETS as u32,
+            max_targets_per_admission: routing::DEFAULT_TARGETS as u32,
             max_topic_bytes: 64,
             max_payload_bytes: PayloadBytes::new(32_768),
         },

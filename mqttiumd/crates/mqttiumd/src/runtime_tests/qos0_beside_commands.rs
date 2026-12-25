@@ -41,7 +41,7 @@ pub(super) fn passes(
 }
 
 /// Lets the store go on when a test ends, a failed one too.
-struct Held(Arc<TurnGate>);
+pub(super) struct Held(pub(super) Arc<TurnGate>);
 
 impl Drop for Held {
     fn drop(&mut self) {

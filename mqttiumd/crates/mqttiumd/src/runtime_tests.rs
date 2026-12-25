@@ -113,6 +113,8 @@ enum TestWriter {
 struct TurnGate {
     gated: AtomicBool,
     open: AtomicBool,
+    /// It is open for one turn (`grant_turn`).
+    once: AtomicBool,
     parks: AtomicU64,
     /// How often the gate was closed, and the last closing that the writer,
     /// parked, has seen.
@@ -153,6 +155,13 @@ impl TurnGate {
         if !self.gated.load(Ordering::Acquire) || self.open.load(Ordering::Acquire) {
             return;
         }
+        self.wait_open();
+        if self.once.swap(false, Ordering::AcqRel) {
+            self.open.store(false, Ordering::Release);
+        }
+    }
+
+    fn wait_open(&self) {
         self.parks.fetch_add(1, Ordering::AcqRel);
         let deadline = Instant::now() + PATIENCE;
         while self.gated.load(Ordering::Acquire)
@@ -182,6 +191,12 @@ impl TurnGate {
         self.gated.store(true, Ordering::Release);
         let closing = self.closings.fetch_add(1, Ordering::AcqRel) + 1;
         Self::wait_writer(|| self.seen.load(Ordering::Acquire) == closing);
+    }
+
+    /// Lets the writer take one turn, and waits until it is parked again.
+    fn grant_turn(&self) {
+        self.once.store(true, Ordering::Release);
+        self.grant();
     }
 
     /// Lets the writer take turns until it finds nothing to do, and waits
@@ -592,6 +607,7 @@ fn with_runtime_at(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_refusal: None,
+        wide: Default::default(),
         others_went: false,
         will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
@@ -12442,6 +12458,7 @@ fn direct_runtime<'a>(
         effects_awaited: false,
         deferred_retries: 0,
         deferred_refusal: None,
+        wide: Default::default(),
         others_went: false,
         will_read_waits: false,
         progress_at: super::peer_deadlines::Progress {
@@ -13071,6 +13088,8 @@ mod startup_stop;
 mod stop_progress;
 #[path = "runtime_tests/stop_wake.rs"]
 mod stop_wake;
+#[path = "runtime_tests/stored_receivers.rs"]
+mod stored_receivers;
 #[path = "runtime_tests/takeover_framed.rs"]
 mod takeover_framed;
 #[path = "runtime_tests/takeover_lane.rs"]
@@ -13092,6 +13111,8 @@ mod wait_bound_oracle;
 mod wait_bound_registry;
 #[path = "runtime_tests/wide_expiry.rs"]
 mod wide_expiry;
+#[path = "runtime_tests/wide_turns.rs"]
+mod wide_turns;
 #[path = "runtime_tests/will_barrier_once.rs"]
 mod will_barrier_once;
 #[path = "runtime_tests/will_barrier_quiet.rs"]

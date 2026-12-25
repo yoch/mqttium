@@ -208,17 +208,14 @@ pub(super) fn admission(effects: &[(EffectId, Effect)]) -> (EffectId, OperationI
     let Some((effect, Effect::Persist { command })) = effects.first() else {
         panic!("the Will is not admitted: {effects:?}");
     };
-    let Recipe::WillPublication(value) = command.recipe.get().inner_publication() else {
-        panic!("wrong recipe");
+    let recipe = command.recipe.get();
+    let (will, publication) = match recipe.inner_publication() {
+        Recipe::WillPublication(value) => (value.will, value.publication),
+        Recipe::WideWill(value) => (value.will, value.publication),
+        _ => panic!("wrong recipe"),
     };
-    (
-        *effect,
-        value.operation,
-        CommitFacts::WillPublished {
-            will: value.will,
-            publication: value.publication,
-        },
-    )
+    let facts = CommitFacts::WillPublished { will, publication };
+    (*effect, recipe.operation(), facts)
 }
 
 /// The deadline the effects arm, if any.

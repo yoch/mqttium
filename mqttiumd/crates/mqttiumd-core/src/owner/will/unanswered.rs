@@ -3,8 +3,8 @@
 //! client, and on its topic only the copies at QoS 0: the other Wills go on.
 
 use super::super::*;
-use super::MAX_UNANSWERED;
 use super::capacity_wake::{CONN, admission, applied, bytes, will, world};
+use super::{MAX_UNANSWERED, MAX_UNANSWERED_RECEIVERS, WillDeferredReason};
 use crate::contract::ids::LogicalTime;
 use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
 use crate::contract::will::WillIntent;
@@ -328,6 +328,63 @@ fn no_will_is_read_while_the_table_is_full() {
     assert!(!owner.will_discovery_startable());
     first.receipt(&mut owner, StoreOutcome::Committed(first.facts));
     Sent::next(&mut owner, &stored);
+}
+
+/// The passes go on until a Will is sent, which they say, or until none is owed.
+fn passes(owner: &mut Owner, stored: &[WillIntent]) -> Option<Effects> {
+    while owner.will_discovery_startable() {
+        let effects = read_on(owner, stored);
+        if !effects.is_empty() {
+            return Some(effects);
+        }
+    }
+    None
+}
+
+/// The Wills of unknown outcome have as many receivers together as one message
+/// may have, or as an ordinary one lists. One more to as many is passed over, one
+/// to a few is not, and it goes after the next last answer. One alone goes
+/// whatever its receivers.
+#[test]
+fn the_receivers_of_the_unanswered_wills_are_bounded_together() {
+    let half = MAX_UNANSWERED_RECEIVERS / 2 - 1;
+    for (receivers, most, together) in [(half, 512, 2), (2_000, 4_096, 2), (3_000, 3_000, 1)] {
+        let mut owner = wide_commands::world(receivers);
+        owner.limits.as_mut().expect("recovered").max_targets = most;
+        let mut stored: Vec<_> = (0..=together)
+            .map(|n| of(9 + n, alloc::format!("client-{n}").as_bytes(), b"a"))
+            .collect();
+        stored.push(of(100, b"client-to-one", b"b"));
+        for value in &mut stored {
+            value.spec.retain = false;
+        }
+        let mut sent: Vec<_> = (0..together)
+            .map(|_| Sent::next(&mut owner, &stored).unknown(&mut owner))
+            .collect();
+        let mut last = &stored[together as usize + 1];
+        let one_goes = passes(&mut owner, &stored);
+        assert_eq!(one_goes.is_some(), together == 2, "{receivers}");
+        if let Some(effects) = one_goes {
+            let (effect, operation, facts) = admission(&effects);
+            assert!(owner.holds_will_of(&bytes(b"client-to-one")));
+            answered(
+                &mut owner,
+                effect,
+                operation,
+                StoreOutcome::Committed(facts),
+            );
+            assert!(passes(&mut owner, &stored[..=together as usize]).is_none());
+            last = &stored[together as usize];
+        }
+        let reason = WillDeferredReason::Unanswered;
+        assert_eq!(owner.will_status().deferred, Some((last.id, reason)));
+        assert!(!owner.will_discovery_owed(), "it is read for nothing");
+        let first = sent.remove(0);
+        first.receipt(&mut owner, StoreOutcome::Committed(first.facts));
+        assert!(owner.will_read_at_once());
+        assert!(passes(&mut owner, &stored[1..]).is_some(), "{receivers}");
+        assert!(owner.holds_will_of(&stored[together as usize].client_id));
+    }
 }
 
 /// A connected receiver gets a Will at QoS 0 by its connection, once the Will

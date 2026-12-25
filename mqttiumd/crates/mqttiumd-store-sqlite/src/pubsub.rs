@@ -107,20 +107,13 @@ fn route_updates<'a>(
                     i64::from(options.bits())
                 ])?;
             } else {
-                let count: i64 = conn
-                    .prepare_cached(
-                        "SELECT count(*) FROM (SELECT 1 FROM routes WHERE topic=?1 LIMIT ?2)",
-                    )?
-                    .query_row(
-                        params![
-                            topic,
-                            i64::try_from(meta.limits.max_route_targets.saturating_add(1))
-                                .map_err(|_| Abort::Fault)?
-                        ],
-                        |row| row.get(0),
-                    )?;
-                let count = usize::try_from(count).map_err(|_| Abort::Fault)?;
-                if count >= meta.limits.max_route_targets {
+                // A session subscribes to a filter once: as many places as
+                // sessions are never all taken, and the count of the others,
+                // as long as they are many, is left out.
+                if meta.limits.max_route_targets < meta.limits.max_sessions
+                    && subscribers(conn, topic, meta.limits.max_route_targets)?
+                        >= meta.limits.max_route_targets
+                {
                     return refused(RejectReason::CapacityExceeded(Resource::References));
                 }
                 let previous: Option<Vec<u8>> = conn
@@ -176,6 +169,18 @@ fn route_updates<'a>(
         replayed_qos0: 0,
         cutoff_rev: None,
     })
+}
+
+pub(super) const SUBSCRIBERS: &str =
+    "SELECT count(*) FROM (SELECT 1 FROM routes WHERE topic=?1 LIMIT ?2)";
+
+/// The subscribers of the filter `topic`, `most` at most.
+fn subscribers(conn: &Connection, topic: &[u8], most: usize) -> Guard<usize> {
+    let most = i64::try_from(most).map_err(|_| Abort::Fault)?;
+    let count: i64 = conn
+        .prepare_cached(SUBSCRIBERS)?
+        .query_row(params![topic, most], |row| row.get(0))?;
+    usize::try_from(count).map_err(|_| Abort::Fault)
 }
 
 /// Whether the target of the obligation `(publication, index)` may read

@@ -1,0 +1,360 @@
+{
+  "acceptance": 2,
+  "module": "MWideTurns.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "Who waits for the wide messages of clients that never pause: one is in flight at a time, the next waits aside with the packets of its connection and holds nobody else, and once the one in flight is answered the session commands that waited then go first, and the wide message goes behind the line.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+    "mqttiumd/crates/mqttiumd/tests/limits_wire.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryWideGoes": [
+      "MWideTurns-reach-two-aside.cfg"
+    ],
+    "EveryMessageGoes": [
+      "MWideTurns-reach-one-waits-for-a-wide.cfg"
+    ],
+    "EveryConnectGoes": [
+      "MWideTurns-reach-opens-beside-one-aside.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MWideTurns-repaired-groups-of-two.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneWideInFlight",
+        "InOrder",
+        "AMessageWaitsForOneWide",
+        "AConnectWaitsForOneWide"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-more-than-a-group.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneWideInFlight",
+        "InOrder",
+        "AMessageWaitsForOneWide",
+        "AConnectWaitsForOneWide"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-two-that-publish.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneWideInFlight",
+        "InOrder",
+        "AMessageWaitsForOneWide",
+        "AConnectWaitsForOneWide"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-a-long-window.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneWideInFlight",
+        "InOrder",
+        "AMessageWaitsForOneWide",
+        "AConnectWaitsForOneWide"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-wide.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryWideGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-message.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryMessageGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-connect.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryConnectGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-beside-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneWideInFlight",
+        "InOrder",
+        "AMessageWaitsForOneWide",
+        "AConnectWaitsForOneWide"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-wide-beside-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryWideGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-message-beside-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryMessageGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-every-connect-beside-changes.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK"
+      ],
+      "property": "EveryConnectGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWideTurns-repaired-one-that-replaces.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "AConnectWaitsForOneWide"
+      ],
+      "disabled_actions": {},
+      "property": "EveryConnectGoes"
+    },
+    {
+      "config": "MWideTurns-mut-waits-in-the-line-message.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AMessageWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "the_others_wait_for_one_wide_message"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-waits-in-the-line-connect.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AConnectWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "the_others_wait_for_one_wide_message"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-leaves-its-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_client_that_leaves_waits_for_its_own_wide_messages"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-goes-to-the-head.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AMessageWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_new_wide_message_does_not_pass_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-goes-before-the-others.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AMessageWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_wide_message_keeps_its_turn_while_the_subscriptions_change"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-passes-the-line.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AMessageWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_new_wide_message_does_not_pass_the_line"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-one-group-goes-first.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AConnectWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "the_others_wait_for_one_wide_message"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-counts-if-one-is-aside.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AConnectWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_new_wide_message_does_not_pass_a_connect_that_waits"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-all-go-first.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWideGoes",
+      "allow_deadlock": "the temporal violation is the verdict",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "clients_that_connect_without_a_pause_do_not_hold_a_wide_message"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-counts-who-is-not-ready.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "allow_deadlock": "the temporal violation is the verdict",
+      "property": "EveryConnectGoes",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_connect_that_replaces_the_publisher_is_not_waited_for"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-forgets-those-that-read.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AConnectWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_connect_is_counted_from_its_first_step"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-a-new-one-takes-the-place.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AConnectWaitsForOneWide",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_new_wide_message_does_not_pass_a_connect_that_waits"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-kept-for-one-that-went.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWideGoes",
+      "allow_deadlock": "the temporal violation is the verdict",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_turn_that_takes_no_place_goes_on_to_the_next"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-mut-loses-its-turn.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryWideGoes",
+      "allow_deadlock": "the temporal violation is the verdict",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_wide_message_keeps_its_turn_while_the_subscriptions_change"
+        }
+      ]
+    },
+    {
+      "config": "MWideTurns-reach-one-waits-for-a-wide.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NobodyWaitsForAWideWitness"
+    },
+    {
+      "config": "MWideTurns-reach-two-go-first.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoGoFirstWitness"
+    },
+    {
+      "config": "MWideTurns-reach-two-aside.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTwoAsideWitness"
+    },
+    {
+      "config": "MWideTurns-reach-opens-beside-one-aside.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoOpenBesideAsideWitness"
+    }
+  ]
+}

@@ -33,6 +33,8 @@ const SESSIONS: usize = 4_096;
 const REFERENCES: usize = 65_536;
 const RECEIPT_SLOTS: usize = 65_536;
 const RETAINED_TOPICS: usize = 4_096;
+/// The limit of receivers that the tests of it write; left out, it is the
+/// number of sessions.
 const TARGETS: usize = 1_024;
 const OUTPUT_SLOTS: usize = 256;
 const TLS_HANDSHAKES: usize = 64;
@@ -95,6 +97,14 @@ impl Broker {
         let mut all = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
         all.extend(extra.iter().map(|s| (*s).to_owned()));
         Self::run(dir, all, 0)
+    }
+
+    /// A broker whose messages have `TARGETS` receivers at most.
+    fn with_few_receivers() -> Self {
+        Self::configured(
+            &format!("mqttiumd_max_receivers {TARGETS}\n"),
+            &["--max-connections", &CONNECTIONS.to_string()],
+        )
     }
 
     /// Its configuration file holds `lines` from its next start.
@@ -886,7 +896,7 @@ fn the_announced_limits_are_the_production_constants() {
     expect("max_sessions", SESSIONS);
     expect("receipt_slots", RECEIPT_SLOTS);
     expect("retained_topics", RETAINED_TOPICS);
-    expect("max_targets", TARGETS);
+    expect("max_targets", SESSIONS);
     expect("output_slots", OUTPUT_SLOTS);
     expect("max_connections", CONNECTIONS);
 }
@@ -2226,7 +2236,7 @@ fn drain_one_each(
 /// each of them receives it once.
 #[test]
 fn a_will_at_the_destination_limit() {
-    let broker = Broker::start(&[]);
+    let broker = Broker::with_few_receivers();
     let addr = broker.addr;
     let start = Instant::now();
     matching_sessions(&broker, "wt", TARGETS, "will/p/#", "will/p/+");
@@ -2316,7 +2326,7 @@ fn refused_publication(client: &mut Client, qos: u8, id: u16) -> u8 {
 /// which receives it once.
 #[test]
 fn wildcard_fanout_at_the_destination_limit() {
-    let broker = Broker::start(&[]);
+    let broker = Broker::with_few_receivers();
     let addr = broker.addr;
     let start = Instant::now();
     matching_sessions(&broker, "ft", TARGETS, "fan/#", "fan/+/value");
@@ -2370,6 +2380,291 @@ fn wildcard_fanout_at_the_destination_limit() {
     elapsed(start, "wildcard fanout");
 }
 
+// -- 7. More receivers than an ordinary command names ---------------------------
+
+/// The subscribers of the filter `many/#`: a command names at most 1,024
+/// receivers one by one, and a message to more takes a command of its own.
+const MANY: usize = 1_500;
+
+/// The next message, whose exchange is completed at any QoS.
+fn completed(client: &mut Client) -> Message {
+    let received = client.next_message();
+    if received.qos == 2 {
+        client.send(&packet(0x50, &received.id.to_be_bytes()));
+        client.expect(0x60);
+        client.send(&packet(0x70, &received.id.to_be_bytes()));
+    }
+    received
+}
+
+/// Each of the subscribers of one filter gets each message once, at any QoS,
+/// a retained one and a Will too, and no other: in both stores that keep
+/// messages on disk, and with delivery shards.
+#[test]
+fn every_subscriber_of_one_filter_gets_the_message() {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+    setrlimit(Resource::RLIMIT_NOFILE, hard, hard).unwrap();
+    for extra in [
+        &["--storage-mode", "durable"][..],
+        &["--storage-mode", "log"],
+        &["--storage-mode", "durable", "--delivery-shards", "2"],
+    ] {
+        let start = Instant::now();
+        let broker = Broker::start(extra);
+        let setup = Setup::begin(&broker);
+        let mut readers: Vec<Client> = (0..MANY)
+            .map(|index| {
+                let (mut reader, _) = setup.session(&format!("many-{index}"), true, KEEP);
+                assert_eq!(reader.subscribe(1, &[("many/#", 2)]), vec![2]);
+                reader
+            })
+            .collect();
+        setup.end();
+        elapsed(start, "1,500 subscribers");
+        let mut everyone_reads = |payload: &[u8], qos: u8| {
+            for reader in &mut readers {
+                let received = completed(reader);
+                assert_eq!(
+                    (&*received.payload, received.qos),
+                    (payload, qos),
+                    "{extra:?} {}",
+                    reader.name
+                );
+            }
+        };
+        let (mut source, _) = Client::session(broker.addr, "many-source", true, 0);
+        source.send(&publish("many/x", 0, false, 0, None, b"at QoS 0"));
+        everyone_reads(b"at QoS 0", 0);
+        assert_eq!(source.publish1("many/x", false, 1, None, b"at QoS 1"), 0);
+        everyone_reads(b"at QoS 1", 1);
+        source.send(&publish("many/x", 2, false, 2, None, b"at QoS 2"));
+        assert_eq!(accepted(ack_reason(&source.expect(0x50))), 0);
+        source.send(&packet(0x62, &2u16.to_be_bytes()));
+        source.expect(0x70);
+        everyone_reads(b"at QoS 2", 2);
+        assert_eq!(source.publish1("many/kept", true, 3, None, b"kept"), 0);
+        everyone_reads(b"kept", 1);
+        let will = Will {
+            topic: "many/will".into(),
+            payload: b"a Will".to_vec(),
+            retain: false,
+        };
+        let mut leaving = Client::open(broker.addr, "many-leaving");
+        let connack = leaving.connect(&connect("many-leaving", true, 0, Some(&will)));
+        assert_eq!(connack, (false, 0));
+        drop_transport(leaving);
+        everyone_reads(b"a Will", 1);
+        let (mut late, _) = Client::session(broker.addr, "many-late", true, 0);
+        assert_eq!(late.subscribe(1, &[("many/#", 1)]), vec![1]);
+        let retained = late.next_message();
+        assert!(retained.retain && retained.payload == b"kept");
+        // One more is behind nothing: nobody has a second copy.
+        source.send(&publish("many/x", 0, false, 0, None, b"the last"));
+        everyone_reads(b"the last", 0);
+        elapsed(start, "seven messages to 1,500 subscribers");
+    }
+}
+
+/// A client publishes messages to 4,000 receivers without a pause, eight at a
+/// time or the next one at each answer; or as many clients die together, each
+/// with a Will to these receivers. Clients that connect, more than one commit of
+/// the store takes, and others that publish to one receiver, subscribe or
+/// unsubscribe meanwhile, each without a pause too, wait for one of these
+/// messages at most. The test reads the answers of all on its own
+/// threads: it may see one more before the answer it waits for.
+#[test]
+fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
+    // The default limit of the clients leaves a place for the others.
+    const RECEIVERS: usize = 4_000;
+    const MESSAGES: usize = 24;
+    const ARRIVING: usize = 20;
+    /// The others end when the messages do, a failure included.
+    struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    for mode in ["durable", "log", "volatile"] {
+        let start = Instant::now();
+        // Nobody reads the messages: the limit lets all of them wait.
+        let room = 4 * RECEIVERS * MESSAGES;
+        let lines = format!("mqttiumd_max_stored_messages {room}\n");
+        let broker = Broker::configured(&lines, &["--storage-mode", mode]);
+        matching_sessions(&broker, "flow", RECEIVERS - 1, "flow/#", "flow/+");
+        matching_sessions(&broker, "few", 1, "few/#", "few/+");
+        elapsed(start, "4,000 receivers");
+        // How many messages without an answer; `None` for the Wills.
+        for window in [Some(8), Some(1), None] {
+            let wills = if window.is_none() { MESSAGES } else { 0 };
+            let will = Will {
+                topic: "flow/x".into(),
+                payload: b"to all".to_vec(),
+                retain: false,
+            };
+            let mut dying = Vec::new();
+            for index in 0..wills {
+                let name = format!("dying-{index}");
+                let mut client = Client::open(broker.addr, &name);
+                let connack = client.connect(&connect(&name, true, 0, Some(&will)));
+                assert_eq!(connack, (false, 0));
+                dying.push(client);
+            }
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let waits = std::sync::Mutex::new(Vec::new());
+            let without_pause = |what: &'static str, mut once: Box<dyn FnMut() + '_>| {
+                while !done.load(Ordering::Acquire) {
+                    let asked = Instant::now();
+                    once();
+                    let answered = Instant::now();
+                    waits.lock().unwrap().push((what, asked, answered));
+                }
+            };
+            let stored = std::thread::scope(|scope| {
+                let ends = Ends(&done);
+                let (without_pause, addr) = (&without_pause, broker.addr);
+                let (mut source, _) = Client::session(addr, "source", true, 0);
+                let (mut small, _) = Client::session(addr, "small", true, 0);
+                let (mut changing, _) = Client::session(addr, "changing", true, 0);
+                let message = |n: usize| {
+                    let id = u16::try_from(n + 1).unwrap();
+                    publish("flow/x", 1, false, id, None, b"to all")
+                };
+                if window.is_none() {
+                    assert_eq!(source.subscribe(1, &[("flow/x", 0)]), vec![0]);
+                    dying.into_iter().for_each(drop_transport);
+                }
+                for n in 0..window.unwrap_or(0) {
+                    source.send(&message(n));
+                }
+                scope.spawn(move || {
+                    without_pause(
+                        "a small message",
+                        Box::new(move || {
+                            assert_eq!(small.publish1("few/x", false, 1, None, b"to two"), 0);
+                        }),
+                    );
+                });
+                scope.spawn(move || {
+                    let mut subscribed = false;
+                    without_pause(
+                        "a change",
+                        Box::new(move || {
+                            if subscribed {
+                                changing.unsubscribe(1, &["changing/x"]);
+                            } else {
+                                changing.subscribe(1, &[("changing/x", 1)]);
+                            }
+                            subscribed = !subscribed;
+                        }),
+                    );
+                });
+                for index in 0..ARRIVING {
+                    scope.spawn(move || {
+                        without_pause(
+                            "a CONNECT",
+                            Box::new(move || {
+                                let name = format!("arriving-{index}");
+                                drop(Client::session(addr, &name, true, 0));
+                            }),
+                        );
+                    });
+                }
+                let stored: Vec<Instant> = (0..MESSAGES)
+                    .map(|n| {
+                        let Some(window) = window else {
+                            assert_eq!(source.next_message().payload, b"to all");
+                            return Instant::now();
+                        };
+                        assert_eq!(accepted(ack_reason(&source.expect(0x40))), 0);
+                        let stored = Instant::now();
+                        if n + window < MESSAGES {
+                            source.send(&message(n + window));
+                        }
+                        stored
+                    })
+                    .collect();
+                drop(ends);
+                stored
+            });
+            elapsed(start, &format!("{mode}: a flow of {window:?}"));
+            let mut seen = std::collections::BTreeMap::new();
+            for (what, asked, answered) in waits.into_inner().unwrap() {
+                let during = |at: &&Instant| **at > asked && **at <= answered;
+                *seen
+                    .entry((what, stored.iter().filter(during).count()))
+                    .or_insert(0) += 1;
+            }
+            eprintln!("wide messages before an answer: {seen:?}");
+            assert!(
+                seen.keys().all(|&(_, wide)| wide <= 2),
+                "{mode}, {window:?} at a time: {seen:?}"
+            );
+        }
+        // With nobody else, nothing but the loop itself brings the next one.
+        let (mut source, _) = Client::session(broker.addr, "alone", true, 0);
+        for id in 1..=3 {
+            source.send(&publish("flow/x", 1, false, id, None, b"to all"));
+        }
+        for _ in 1..=3 {
+            assert_eq!(accepted(ack_reason(&source.expect(0x40))), 0);
+        }
+    }
+}
+
+/// The broker is killed at several moments of a message to more receivers
+/// than an ordinary command names: after the restart each of them has it or
+/// none has, and each has it if the publisher was told.
+#[test]
+fn a_wide_message_is_whole_or_absent_after_a_kill() {
+    for mode in ["durable", "log"] {
+        let start = Instant::now();
+        let mut broker = Broker::start(&["--storage-mode", mode]);
+        matching_sessions(&broker, "many", MANY - 1, "many/#", "many/+");
+        elapsed(start, "1,500 subscribers");
+        let mut told = Vec::new();
+        for (number, before) in [0, 1, 2, 4, 8, 16, 32, 200].into_iter().enumerate() {
+            let payload = format!("message {number}").into_bytes();
+            let (mut source, _) = Client::session(broker.addr, "many-source", true, 0);
+            source.send(&publish("many/x", 1, false, 1, None, &payload));
+            std::thread::sleep(Duration::from_millis(before));
+            broker = broker.restart();
+            // What the broker had written before it was killed.
+            if let Read1::Packet(first, body) = source.read_within(Duration::from_secs(5)) {
+                assert_eq!((first, accepted(ack_reason(&body))), (0x40, 0));
+                told.push(payload);
+            }
+        }
+        let (mut source, _) = Client::session(broker.addr, "many-source", true, 0);
+        assert_eq!(source.publish1("many/x", false, 1, None, b"the last"), 0);
+        let received = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        let setup = Setup::begin(&broker);
+        parallel(0..MANY, MAKERS, |index| {
+            let (mut client, present) = setup.session(&format!("many-{index:04}"), false, KEEP);
+            assert!(present);
+            let mut messages = Vec::new();
+            while messages.last().is_none_or(|last| last != b"the last") {
+                messages.push(client.next_message().payload);
+            }
+            *received.lock().unwrap().entry(messages).or_insert(0usize) += 1;
+        });
+        setup.end();
+        let received = received.into_inner().unwrap();
+        assert_eq!(
+            received.len(),
+            1,
+            "{mode}: messages, receivers {received:?}"
+        );
+        let (messages, _) = received.first_key_value().unwrap();
+        for payload in &told {
+            assert!(messages.contains(payload), "{mode}: the publisher was told");
+        }
+        eprintln!("{mode}: {} told, {} stored", told.len(), messages.len() - 1);
+        elapsed(start, "eight kills");
+    }
+}
+
 // -- 8. Retained Will at the retained and destination limits ---------------------
 
 const PRESENCE: &str = "atelier/presence/status";
@@ -2398,7 +2693,7 @@ fn a_reconnect_waits_for_a_retained_will_at_the_retained_and_destination_limits(
 }
 
 fn retained_will_at_the_limits(reconnect: bool) {
-    let broker = Broker::start(&[]);
+    let broker = Broker::with_few_receivers();
     let addr = broker.addr;
     let start = Instant::now();
     let (mut sensor, _) = Client::session(addr, "sensor", true, 0);

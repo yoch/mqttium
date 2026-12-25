@@ -32,7 +32,7 @@ use crate::contract::capacity::{
 use crate::contract::command::{
     AdmitPublication, AnnotatedPublication, ClaimedPublication, Command, Costs, DeliveryCause,
     ExpiringAdmission, ExpiringPublication, FrozenRecipe, InlineClaim, MultiClaimedPublication,
-    PayloadRef, Recipe, RecipeError, ReleaseInbound, Source, Target, WithClaims,
+    PayloadRef, Recipe, RecipeError, ReleaseInbound, Source, TargetVec, WithClaims,
 };
 use crate::contract::effects::{
     CloseReason, CreateRefused, DispatchReport, Effect, EffectReservation, EffectSink, FactRank,
@@ -56,6 +56,7 @@ use crate::contract::packet::{
 };
 use crate::contract::retained::{RetainMask, RetainedPublication};
 use crate::contract::step::{CoreFault, Exhaustion, Progress, StepOutcome, TurnGrant};
+use crate::contract::wide::{MIN_WIDE_TARGETS, WideAdmit, WideMessage};
 use crate::credits::{Credits, ReleaseOutcome};
 use crate::filter_hash::FilterKey;
 use crate::leases::{LeaseRefused, LeaseTable};
@@ -71,6 +72,7 @@ mod pubsub;
 mod qos0_queue;
 mod queue_bound;
 mod receipts;
+mod receivers;
 mod recovery_index;
 mod replays;
 mod routing;
@@ -82,6 +84,7 @@ pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidat
 pub use pubsub::{
     Freed, LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
 };
+pub use receivers::WidePlace;
 pub use sessions::{
     LIFECYCLE_OPEN_RESERVE, LifecycleProfile, LifecycleRoom, MAX_CONCURRENT_SESSION_OPENS,
     PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom, SessionStatus,
@@ -102,18 +105,22 @@ pub const MAX_TRANSITION_SLOTS: usize = 2;
 const MAX_TRANSITION_EFFECTS: usize = 3;
 
 /// The work a turn grants an ordinary input of an owner that holds `sessions`
-/// and `routes` at most: the most any input is charged there, a recovery page
-/// and a sweep of expired messages aside, which are granted without bound. An
-/// input charged more would be refused for ever, since no turn grants more.
+/// and `routes` at most, for messages to `receivers` at most: the most any input
+/// is charged there, a recovery page and a sweep of expired messages aside,
+/// which are granted without bound. An input charged more would be refused for
+/// ever, since no turn grants more.
 /// The most is charged to the page of a Will: itself, the pub/sub tables,
 /// the sessions, the selection of its receivers and the page's own work
 /// (`Owner::cost`). A PUBLISH that closes its connection adds less to the
 /// same selection. What an input carries is charged whatever the bounds of
-/// the owner: the receivers of one message, in the selection, cover it.
+/// the owner: 1,024 receivers, in every grant, cover it.
 #[must_use]
-pub const fn turn_work(sessions: u32, routes: u32) -> WorkUnits {
+pub const fn turn_work(sessions: u32, routes: u32, receivers: u32) -> WorkUnits {
     WorkUnits::new(
-        1 + (16 + 32) + 32 + routing::max_selection_work(sessions, routes) + will::PAGE_WORK,
+        1 + (16 + 32)
+            + 32
+            + routing::max_selection_work(sessions, routes, receivers)
+            + will::PAGE_WORK,
     )
 }
 
@@ -1692,6 +1699,14 @@ pub struct Owner {
     last_finished_delivery: Option<(SessionId, Option<OutboundPacketId>)>,
     non_inline_targets_by_op:
         ScopedSeqMap<OperationId, (PublicationId, alloc::vec::Vec<Unclaimed>)>,
+    /// How many of them have too many targets for the listed kinds
+    /// (`Self::wide_commands_full`).
+    wide_admissions: usize,
+    /// How many wide commands of messages have gone to the store
+    /// (`Self::wide_commands`).
+    wide_commands: u64,
+    /// Whose turn it is for the next of them.
+    wide_place: WidePlace,
     /// The per-session bound on queued messages (`queue_bound.rs`).
     queue: queue_bound::QueueBound,
     /// The order of what a client publishes on a topic (`qos0_queue.rs`).
@@ -1993,6 +2008,9 @@ impl Owner {
             last_delegated_qos0: None,
             last_finished_delivery: None,
             non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
+            wide_admissions: 0,
+            wide_commands: 0,
+            wide_place: WidePlace::Anyone,
             queue: queue_bound::QueueBound::new(max_sessions, max_exchanges),
             qos0_queues: qos0_queue::Qos0Queues::new(max_exchanges),
             message_now: None,
@@ -2816,7 +2834,10 @@ impl Owner {
     /// PUBREL recorded and its termination not yet submitted, submitted
     /// and its answer not yet applied, or fenced and owed again. The
     /// logical close of the session's connection, its end and the open of
-    /// a session taking it over wait for none to be left.
+    /// a session taking it over wait for none to be left. The revocation of
+    /// a session (`Input::RevokeSession`) is the one end that does not: a
+    /// removed user is out at once. The deadline of a fenced release then
+    /// gives back its place (`ended_release_kept_until`).
     #[must_use]
     pub fn releases_unresolved(&self, session: SessionId) -> bool {
         self.slots_by_session.get(&session).is_some_and(|indices| {
@@ -2828,6 +2849,20 @@ impl Owner {
                         | SlotState::ReleaseRetry(_)
                 )
             })
+        })
+    }
+
+    /// Whether `token` is the deadline of a fenced release whose session
+    /// ended meanwhile (`plan_fenced_release_reissue`): its step gives back
+    /// the place of the exchange, and no answer of the store says so.
+    #[must_use]
+    pub fn ended_release_kept_until(&self, token: DeadlineToken) -> bool {
+        self.slot_by_deadline.get(&token).is_some_and(|&index| {
+            let slot = &self.slots[index];
+            slot.retired
+                && slot.in_flight().is_some_and(|held| {
+                    held.phase == CommandPhase::RejectedCertain && held.deadline() == Some(token)
+                })
         })
     }
 
@@ -4389,8 +4424,7 @@ impl Owner {
             .unwrap_or(u64::MAX)
             .checked_add(u64::from(*retain && !payload.is_empty()))
             .ok_or(IMPOSSIBLE)?;
-        let mut list =
-            crate::contract::command::TargetVec::with_capacity(targets).map_err(Stop::from)?;
+        self.room_for_receivers(publish_origin.0, targets)?;
 
         let generation = draw(&mut draft.counters.generation, next_generation)?;
         let exchange = ExchangeId {
@@ -4423,56 +4457,75 @@ impl Owner {
             owner,
             draw(&mut draft.counters.payload, PayloadSeq::checked_next)?,
         );
-        for (index, selected) in selected.iter().enumerate() {
-            let target = Target {
-                session: selected.session,
-                session_revision: selected.revision,
-                delivery: DeliveryId {
-                    publication,
-                    index: u32::try_from(index).map_err(|_| IMPOSSIBLE)?,
-                },
-                effective_qos: selected.qos,
-                cause: DeliveryCause::LiveExact,
-            };
-            list.try_push(target).map_err(|_| IMPOSSIBLE)?;
-        }
-        let admission = AdmitPublication {
-            operation,
-            request,
-            publication,
-            source: Source {
-                session: source.id,
-                session_revision: source.revision,
-                packet_id,
-                exchange,
-            },
-            route_revision,
-            qos,
-            retain: *retain,
-            topic: topic.clone(),
-            payload: PayloadRef {
-                id: payload_id,
-                length: PayloadBytes::new(length),
-            },
-            costs: Costs {
-                payload_bytes: PayloadBytes::new(length),
-                references: References::new(references),
-                exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
-                receipt_slots: ReceiptSlots::new(1),
-            },
-            targets: list,
+        let source_of = Source {
+            session: source.id,
+            session_revision: source.revision,
+            packet_id,
+            exchange,
         };
-        let bytes = || pubsub::carried_bytes(topic, payload, properties.as_deref());
-        let (inline_claims, dirty_targets) = self.plan_claims(
-            &selected,
-            (*retain, expiry.is_some()),
-            length,
-            bytes,
-            oracle,
-        );
+        let payload_ref = PayloadRef {
+            id: payload_id,
+            length: PayloadBytes::new(length),
+        };
+        let costs = Costs {
+            payload_bytes: PayloadBytes::new(length),
+            references: References::new(references),
+            exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
+            receipt_slots: ReceiptSlots::new(1),
+        };
+        let packed = receivers::packed(targets, selected.iter(), *retain)?;
+        let (inline_claims, dirty_targets) = if packed.is_some() {
+            // No copy is claimed with the message: every receiver reads its
+            // own from the store.
+            (InlineClaimPlans::None, Self::unclaimed_of(&selected))
+        } else {
+            let bytes = || pubsub::carried_bytes(topic, payload, properties.as_deref());
+            let kept = (*retain, expiry.is_some());
+            self.plan_claims(&selected, kept, length, bytes, oracle)
+        };
         // The command's payload is the PUBLISH's own, moved in once the step
         // is committed (`Owner::lend_admitted_payload`).
-        let recipe = Self::admission_recipe(admission, &selected, *expiry, &inline_claims);
+        let recipe = if let Some(targets) = packed {
+            let admission = WideAdmit {
+                operation,
+                request,
+                publication,
+                source: source_of,
+                route_revision,
+                qos,
+                retain: *retain,
+                message: WideMessage {
+                    topic: topic.clone(),
+                    payload: payload_ref,
+                    costs,
+                    targets,
+                },
+            };
+            Ok(match *expiry {
+                Some(expiry) => Recipe::ExpiringPublication(ExpiringPublication {
+                    admission: ExpiringAdmission::WideQos12(admission),
+                    expiry,
+                }),
+                None => Recipe::WideAdmit(admission),
+            })
+        } else {
+            Self::listed_targets(publication, &selected).and_then(|targets| {
+                let admission = AdmitPublication {
+                    operation,
+                    request,
+                    publication,
+                    source: source_of,
+                    route_revision,
+                    qos,
+                    retain: *retain,
+                    topic: topic.clone(),
+                    payload: payload_ref,
+                    costs,
+                    targets,
+                };
+                Self::admission_recipe(admission, &selected, *expiry, &inline_claims)
+            })
+        };
         let submitted = recipe.and_then(|recipe| {
             let recipe = match properties {
                 Some(props) => Recipe::AnnotatedPublication(AnnotatedPublication {
@@ -4528,6 +4581,18 @@ impl Owner {
         })
     }
 
+    /// The copies of `publication` for those `selected`, one by one.
+    fn listed_targets(
+        publication: PublicationId,
+        selected: &routing::Selection,
+    ) -> Result<TargetVec, Stop> {
+        let mut targets = TargetVec::with_capacity(selected.len()).map_err(Stop::from)?;
+        for target in receivers::listed(publication, selected.iter()) {
+            targets.try_push(target).map_err(|_| IMPOSSIBLE)?;
+        }
+        Ok(targets)
+    }
+
     /// The recipe of `admission`, whose targets are those `selected`, with the
     /// claims its commit makes.
     fn admission_recipe(
@@ -4552,11 +4617,7 @@ impl Owner {
             });
         }
         let retain_targets = if admission.retain {
-            let mut iter = selected.iter();
-            RetainMask::from_predicate(selected.len(), |_| {
-                iter.next().is_some_and(|target| target.rap)
-            })
-            .map_err(|_| IMPOSSIBLE)?
+            receivers::flags(selected.len(), selected.iter())?
         } else {
             RetainMask::EMPTY
         };
@@ -5982,6 +6043,7 @@ impl Owner {
         if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
+            self.wide_admissions -= usize::from(targets.len() >= MIN_WIDE_TARGETS);
             self.pubsub
                 .close_stored(publication, targets.iter().map(|to| to.session));
             for Unclaimed {
@@ -6216,6 +6278,9 @@ impl Owner {
                     }
                     self.pubsub
                         .open_stored(publication, dirty_targets.iter().map(|to| to.session));
+                    let wide = dirty_targets.len() >= MIN_WIDE_TARGETS;
+                    self.wide_admissions += usize::from(wide);
+                    self.message_went(wide);
                     self.non_inline_targets_by_op
                         .insert(op, (publication, dirty_targets));
                 }
@@ -6738,3 +6803,5 @@ mod release_wake;
 mod route_work;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wide_commands;

@@ -55,11 +55,14 @@ fn recipe_touches_routes(recipe: &Recipe) -> bool {
         | Recipe::MultiClaimedPublication(_)
         | Recipe::RetainedPublication(_)
         | Recipe::RetainedQos0(_)
+        | Recipe::WideAdmit(_)
+        | Recipe::WideRetainedQos0(_)
         | Recipe::ExpiringPublication(_)
         | Recipe::UpdateSubscriptions(_)
         | Recipe::ReplaySubscriptions(_)
         | Recipe::TimedReplaySubscriptions(_)
-        | Recipe::WillPublication(_) => true,
+        | Recipe::WillPublication(_)
+        | Recipe::WideWill(_) => true,
         _ => false,
     }
 }
