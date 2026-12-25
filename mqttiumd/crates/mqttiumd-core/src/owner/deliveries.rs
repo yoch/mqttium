@@ -2613,19 +2613,20 @@ mod tests {
         assert_eq!(looked_at(&deliveries), 1);
     }
 
-    /// A session ends with a message in memory, and one whose claim has no
-    /// answer yet: with the last of them, nothing is left of the session. Its
+    /// A session ends with a message in memory, and perhaps one whose claim has
+    /// no answer yet: with the last of them, nothing is left of the session. Its
     /// rows leave before the table knows that it has ended, or after.
     #[test]
     fn a_session_that_ends_with_messages_in_memory_leaves_nothing() {
-        for rows_first in [false, true] {
+        for (rows_first, waits) in [(false, true), (true, true), (false, false), (true, false)] {
             let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap(), 8).unwrap();
+            deliveries.push(claimed(0, 1)).unwrap();
             let mut under_way = claimed(1, 2);
             let operation = under_way.claim.expect("claimed").operation;
             under_way.phase = Phase::InlineClaimPending(operation);
             let id = under_way.id;
-            for row in [claimed(0, 1), under_way] {
-                deliveries.push(row).unwrap();
+            if waits {
+                deliveries.push(under_way).unwrap();
             }
             if rows_first {
                 let _ = deliveries.retire_session(TARGET);
@@ -2634,9 +2635,11 @@ mod tests {
                 deliveries.drop_session_cache(TARGET);
                 let _ = deliveries.retire_session(TARGET);
             }
-            assert_eq!(deliveries.retired_flights(), 1);
-            let left = deliveries.slot_of(id).expect("without an answer");
-            deliveries.remove(left);
+            if waits {
+                assert_eq!(deliveries.retired_flights(), 1);
+                let left = deliveries.slot_of(id).expect("without an answer");
+                deliveries.remove(left);
+            }
             assert!(deliveries.by_session.is_empty(), "its entry stays for ever");
         }
     }

@@ -2467,7 +2467,6 @@ impl Owner {
             self.sessions.as_mut_slice().swap(index, last);
         }
         let removed = self.sessions.pop().ok_or(CoreFault::StalePlan)?;
-        self.forget_empty_set(removed.id);
         self.pubsub.drop_session_cache(removed.id);
         self.pubsub.discovery_owed.remove(&removed.id);
         self.replays.forget(removed.id);
