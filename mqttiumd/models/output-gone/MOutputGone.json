@@ -1,0 +1,356 @@
+{
+  "module": "MOutputGone.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "Nobody reports a message at QoS 0 that has left. The I/O thread writes how many have gone, with their bytes, in one variable. If a message has to wait, the core writes the point at which it wants to be told, then reads how far the output has gone; the I/O thread writes how far it has gone, then reads the point, and answers only the one that it has read. If many wait, the core asks again, for a nearer point. The bytes of a content are given back by the thread that frees it. So the core never sleeps beside a client that it could serve, a message is lost only if the memory or the window of its client has no room for it, and each message lost in an output has its record before its connection is forgotten.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-contract/src/live.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+    "mqttiumd/crates/mqttiumd/src/net/live_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/net/live_loom_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "WhoWaitsIsServed": [
+      "MOutputGone-reach-a-point-passed-at-once.cfg"
+    ],
+    "WhoEndsIsRemoved": [
+      "MOutputGone-reach-a-report-to-come.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MOutputGone-repaired-a-client.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLaneIsKnown",
+        "WhatIsCountedIsKept",
+        "NobodyWaitsBesideRoom",
+        "WhoIsToldHasAsked",
+        "NobodyIsLostBesideRoom",
+        "EachLossHasItsRecord"
+      ],
+      "disabled_actions": {
+        "Reported": "no connection ends in this one",
+        "Stops": "no connection ends in this one",
+        "LastReports": "no connection ends in this one",
+        "Finishes": "no connection ends in this one",
+        "Collects": "no connection ends in this one",
+        "Closes": "no connection ends in this one",
+        "CollectsAll": "no connection ends in this one",
+        "Checks": "no connection ends in this one",
+        "Removes": "no connection ends in this one"
+      }
+    },
+    {
+      "config": "MOutputGone-repaired-a-client-is-served.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLaneIsKnown",
+        "WhatIsCountedIsKept",
+        "NobodyWaitsBesideRoom",
+        "WhoIsToldHasAsked",
+        "NobodyIsLostBesideRoom",
+        "EachLossHasItsRecord"
+      ],
+      "property": "WhoWaitsIsServed",
+      "disabled_actions": {
+        "Reported": "no connection ends in this one",
+        "Stops": "no connection ends in this one",
+        "LastReports": "no connection ends in this one",
+        "Finishes": "no connection ends in this one",
+        "Collects": "no connection ends in this one",
+        "Closes": "no connection ends in this one",
+        "CollectsAll": "no connection ends in this one",
+        "Checks": "no connection ends in this one",
+        "Removes": "no connection ends in this one"
+      }
+    },
+    {
+      "config": "MOutputGone-repaired-the-memory.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLaneIsKnown",
+        "WhatIsCountedIsKept",
+        "NobodyWaitsBesideRoom",
+        "WhoIsToldHasAsked",
+        "NobodyIsLostBesideRoom",
+        "EachLossHasItsRecord"
+      ],
+      "disabled_actions": {
+        "Another": "no frame of another kind in this one",
+        "Reported": "no connection ends in this one",
+        "Stops": "no connection ends in this one",
+        "LastReports": "no connection ends in this one",
+        "Finishes": "no connection ends in this one",
+        "Collects": "no connection ends in this one",
+        "Closes": "no connection ends in this one",
+        "CollectsAll": "no connection ends in this one",
+        "Checks": "no connection ends in this one",
+        "Removes": "no connection ends in this one"
+      }
+    },
+    {
+      "config": "MOutputGone-repaired-many-wait.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLaneIsKnown",
+        "WhatIsCountedIsKept",
+        "NobodyWaitsBesideRoom",
+        "WhoIsToldHasAsked",
+        "NobodyIsLostBesideRoom",
+        "EachLossHasItsRecord"
+      ],
+      "disabled_actions": {
+        "Another": "no frame of another kind in this one",
+        "Reported": "no connection ends in this one",
+        "Stops": "no connection ends in this one",
+        "LastReports": "no connection ends in this one",
+        "Finishes": "no connection ends in this one",
+        "Collects": "no connection ends in this one",
+        "Closes": "no connection ends in this one",
+        "CollectsAll": "no connection ends in this one",
+        "Checks": "no connection ends in this one",
+        "Removes": "no connection ends in this one"
+      }
+    },
+    {
+      "config": "MOutputGone-repaired-a-connection-ends.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLaneIsKnown",
+        "WhatIsCountedIsKept",
+        "NobodyWaitsBesideRoom",
+        "WhoIsToldHasAsked",
+        "NobodyIsLostBesideRoom",
+        "EachLossHasItsRecord"
+      ]
+    },
+    {
+      "config": "MOutputGone-repaired-a-connection-is-removed.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheLaneIsKnown",
+        "WhatIsCountedIsKept",
+        "NobodyWaitsBesideRoom",
+        "WhoIsToldHasAsked",
+        "NobodyIsLostBesideRoom",
+        "EachLossHasItsRecord"
+      ],
+      "property": "WhoEndsIsRemoved",
+      "disabled_actions": {
+        "Presses": "three messages: a window of two leaves one that waits"
+      }
+    },
+    {
+      "config": "MOutputGone-mut-the-output-is-not-read-again.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsBesideRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/live_loom_tests.rs",
+          "test": "loom_an_output_not_read_again_mutant_fails"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-the-point-is-read-too-early.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsBesideRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/live_loom_tests.rs",
+          "test": "loom_a_point_read_too_early_mutant_fails"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-a-newer-point-is-answered.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhoIsToldHasAsked",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/live_loom_tests.rs",
+          "test": "loom_a_newer_point_erased_mutant_fails"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-a-point-beyond-the-last-message.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyWaitsBesideRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_few_long_messages_wake_the_core_when_half_have_left"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-contract/src/live.rs",
+          "test": "half_way_is_never_beyond_what_was_given"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-many-that-wait-ask-for-half.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLostBesideRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_client_that_keeps_up_near_its_limit_loses_no_qos0_message"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-nobody-asks-for-a-nearer-point.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NobodyIsLostBesideRoom",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+          "test": "a_client_that_keeps_up_near_its_limit_loses_no_qos0_message"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-another-frame-is-counted.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheLaneIsKnown",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/live_tests.rs",
+          "test": "an_acknowledgement_takes_no_place_of_the_lane"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-an-expired-frame-is-not-counted.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheLaneIsKnown",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/live_tests.rs",
+          "test": "the_messages_left_in_an_output_that_ends_give_their_memory_back"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/live_tests.rs",
+          "test": "a_message_that_expired_in_the_output_gives_its_place_back"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-counted-until-the-core-looks.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhatIsCountedIsKept",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/outgoing_bytes.rs",
+          "test": "a_message_written_leaves_memory_before_the_core_looks"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-each-copy-gives-room-back.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WhatIsCountedIsKept",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-contract/src/live.rs",
+          "test": "a_content_for_two_is_freed_by_the_second"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-contract/src/live.rs",
+          "test": "a_content_that_still_waits_stays_in_memory"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-mut-a-close-trusts-what-has-gone.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EachLossHasItsRecord",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+          "test": "a_close_waits_for_the_report_of_a_live_message_that_its_transport_lost"
+        }
+      ]
+    },
+    {
+      "config": "MOutputGone-reach-a-point-passed-at-once.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPointPassedAtOnceWitness"
+    },
+    {
+      "config": "MOutputGone-reach-an-answer-of-the-other.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoAnswerOfTheOtherWitness"
+    },
+    {
+      "config": "MOutputGone-reach-a-newer-point.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoNewerPointWitness"
+    },
+    {
+      "config": "MOutputGone-reach-a-nearer-point-once-told.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoNearerPointOnceToldWitness"
+    },
+    {
+      "config": "MOutputGone-reach-a-content-for-two.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoContentForTwoWitness"
+    },
+    {
+      "config": "MOutputGone-reach-a-full-memory.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullMemoryWitness"
+    },
+    {
+      "config": "MOutputGone-reach-a-report-to-come.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReportToComeWitness"
+    },
+    {
+      "config": "MOutputGone-reach-a-report-held-back.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoReportHeldBackWitness"
+    }
+  ]
+}
