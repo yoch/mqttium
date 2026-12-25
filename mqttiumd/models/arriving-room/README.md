@@ -339,13 +339,15 @@ The tests are in `net/room_tests.rs`, `net/intake_tests.rs` and
   configurations a turn has no time (`Late`).
 - The packets that fit in what a connection has of its own. They take no room,
   and pass whoever waits for some.
-- Eight places, which are one here, and a lane that is full.
+- The places of a client, which are one here, and a lane that is full.
 - That no more connections are closed than the first in the line needs is only
   said by the shortage, which is judged again after each one. That a message
   which was acknowledged is kept belongs to the store.
 - What a read takes past the end of a packet, and the bytes of a packet that
   come before its length is known. Those of a packet that waits for room do not
-  move, whatever the store does.
+  move, whatever the store does. Until the transport takes them, neither the
+  store nor the client gives them back, so a shortage may be seen a little early:
+  a turn then begins too soon, within its bound.
 - The reads under way at the moment when the room lacks. Each thread that reads
   may pass the limit by one read.
 - What is read ahead while nobody waits. What a connection has in the reserve

@@ -650,18 +650,27 @@ impl<H: Holder> State<H> {
     /// Changes the entry of `connection`, and what is counted of it.
     fn change(&mut self, connection: &Arc<H>, now: Instant, change: impl FnOnce(&mut Entry<H>)) {
         let key = key(connection);
-        let entry = self.holders.entry(key).or_insert_with(|| Entry {
-            connection: Arc::clone(connection),
-            held: connection.held(),
-            in_room: 0,
-            reserved: false,
-            left: false,
-            asks: None,
-            in_short_line: false,
-            ending: false,
-            time: Time::default(),
+        let wait = self.wait;
+        let entry = self.holders.entry(key).or_insert_with(|| {
+            let held = connection.held();
+            Entry {
+                connection: Arc::clone(connection),
+                held,
+                in_room: 0,
+                reserved: false,
+                left: false,
+                asks: None,
+                in_short_line: false,
+                ending: false,
+                // It had nothing of the room before now.
+                time: Time {
+                    wait: wait.map_or(0, |wait| wait.number),
+                    came: held.came,
+                    ..Time::default()
+                },
+            }
         });
-        if let Some(wait) = self.wait.filter(|wait| wait.number != entry.time.wait) {
+        if let Some(wait) = wait.filter(|wait| wait.number != entry.time.wait) {
             entry.begin_time(wait, wait.since);
         }
         let parts = [&mut self.main, &mut self.reserve];

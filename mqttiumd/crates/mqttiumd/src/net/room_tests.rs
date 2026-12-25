@@ -223,6 +223,28 @@ fn the_line_goes_on_when_its_first_leaves() {
     assert_eq!(bench.told(1), [HasRoom]);
 }
 
+/// The time of a client begins when it takes some of the room, not with the
+/// wait of the others.
+#[test]
+fn the_time_of_a_client_begins_with_what_it_takes() {
+    let mut bench = Bench::new(100 * KIB, 4);
+    bench.sends(0, 102 * KIB);
+    assert!(!bench.ask(1, 50 * KIB) && !bench.ask(3, 50 * KIB));
+    // The store is slow. Meanwhile short packets behind a publication that
+    // waits for a PUBREL come past what is a client's own.
+    bench.pass(10);
+    bench.change(2, |held| (held.whole, held.stuck) = (OWN + 58, true));
+    // Then the store gives nothing back: a shortage.
+    bench.stuck(0, true);
+    assert_eq!(bench.told(1), [First, HasRoom]);
+    bench.pass(4);
+    bench.look_at(3);
+    assert_eq!((bench.told(0), bench.told(2)), (vec![], vec![]));
+    bench.pass(1);
+    bench.look_at(3);
+    assert_eq!((bench.told(0), bench.told(2)), (vec![Over], vec![]));
+}
+
 /// A packet that fits in what is left to its connection waits no more,
 /// wherever it is in the line.
 #[test]
