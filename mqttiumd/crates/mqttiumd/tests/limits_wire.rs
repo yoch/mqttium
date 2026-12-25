@@ -2795,7 +2795,7 @@ fn every_subscriber_of_one_filter_gets_the_message() {
     }
 }
 
-/// A client publishes messages to 1,500 receivers without a pause, eight at a
+/// A client publishes messages to many receivers without a pause, eight at a
 /// time or the next one at each answer; or as many clients die together, each
 /// with a Will to these receivers. Clients that connect, more than one commit of
 /// the store takes, and others that publish to one receiver, subscribe or
@@ -2805,6 +2805,10 @@ fn every_subscriber_of_one_filter_gets_the_message() {
 #[test]
 fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
     const MESSAGES: usize = 12;
+    // The faster the store, the more receivers: a message has to take longer than
+    // the threads of this test are late, and nothing but the count of them says
+    // how long an answer took.
+    const STORES: [(&str, usize); 3] = [("durable", 1_500), ("log", 2_500), ("volatile", 4_000)];
     const ARRIVING: usize = 20;
     /// The others end when the messages do, a failure included.
     struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
@@ -2813,15 +2817,15 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
             self.0.store(true, Ordering::Release);
         }
     }
-    for mode in ["durable", "log", "volatile"] {
+    for (mode, receivers) in STORES {
         let start = Instant::now();
         // Nobody reads the messages: the limit lets all of them wait.
-        let room = 4 * MANY * MESSAGES;
+        let room = 4 * receivers * MESSAGES;
         let lines = format!("mqttiumd_max_stored_messages {room}\n");
         let broker = Broker::configured(&lines, &["--storage-mode", mode]);
-        matching_sessions(&broker, "flow", MANY - 1, "flow/#", "flow/+");
+        matching_sessions(&broker, "flow", receivers - 1, "flow/#", "flow/+");
         matching_sessions(&broker, "few", 1, "few/#", "few/+");
-        elapsed(start, "1,500 receivers");
+        elapsed(start, &format!("{receivers} receivers"));
         // How many messages without an answer; `None` for the Wills.
         for window in [Some(8), Some(1), None] {
             let wills = if window.is_none() { MESSAGES } else { 0 };
