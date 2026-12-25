@@ -1,0 +1,205 @@
+{
+  "module": "MAnswerConnection.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "proposed",
+  "summary": "The connection that gets the answer to a message of a client that leaves and comes back while the store works. An answer goes only to the connection that carried the packet it answers, and a copy takes the answer with it. Sent to the connection of the moment, the answer frees the identifier while a copy is on its way; the next message is then taken for a copy, acknowledged and never stored.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MAnswerConnection-repaired-qos1.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DoneIsStored",
+        "NothingIsLost",
+        "AnswerMeetsItsMessage",
+        "StoredOnce",
+        "NothingIsRefused",
+        "NothingIsLeft"
+      ],
+      "disabled_actions": {
+        "SkipCopy": "this client sends every copy",
+        "Released": "QoS 1 has no release"
+      }
+    },
+    {
+      "config": "MAnswerConnection-repaired-qos2.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DoneIsStored",
+        "NothingIsLost",
+        "AnswerMeetsItsMessage",
+        "StoredOnce",
+        "NothingIsRefused",
+        "NothingIsLeft"
+      ],
+      "disabled_actions": {
+        "SkipCopy": "this client sends every copy"
+      }
+    },
+    {
+      "config": "MAnswerConnection-repaired-qos1-no-copy.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DoneIsStored",
+        "NothingIsLost",
+        "AnswerMeetsItsMessage",
+        "StoredOnce",
+        "NothingIsRefused",
+        "NothingIsLeft"
+      ],
+      "disabled_actions": {
+        "Released": "QoS 1 has no release"
+      }
+    },
+    {
+      "config": "MAnswerConnection-repaired-qos2-no-copy.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DoneIsStored",
+        "NothingIsLost",
+        "AnswerMeetsItsMessage",
+        "StoredOnce",
+        "NothingIsRefused",
+        "NothingIsLeft"
+      ]
+    },
+    {
+      "config": "MAnswerConnection-repaired-qos1-liveness.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "EachMessageIsDone",
+      "disabled_actions": {
+        "SkipCopy": "this client sends every copy",
+        "Released": "QoS 1 has no release"
+      }
+    },
+    {
+      "config": "MAnswerConnection-repaired-qos2-liveness.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "property": "EachMessageIsDone",
+      "disabled_actions": {
+        "SkipCopy": "this client sends every copy"
+      }
+    },
+    {
+      "config": "MAnswerConnection-released-qos1.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "NothingIsLost",
+      "fixed_by": null,
+      "pending": {
+        "date": "2026-12-25",
+        "reason": "the tests come with the correction"
+      }
+    },
+    {
+      "config": "MAnswerConnection-released-qos2.cfg",
+      "kind": "released",
+      "expect": "violation",
+      "invariant": "AnswerMeetsItsMessage",
+      "fixed_by": null,
+      "pending": {
+        "date": "2026-12-25",
+        "reason": "the tests come with the correction"
+      }
+    },
+    {
+      "config": "MAnswerConnection-mut-the-pubrec-goes-to-the-current-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "AnswerMeetsItsMessage",
+      "pending": {
+        "date": "2026-12-25",
+        "reason": "the tests come with the correction"
+      }
+    },
+    {
+      "config": "MAnswerConnection-mut-the-pubcomp-goes-to-the-current-connection.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "DoneIsStored",
+      "pending": {
+        "date": "2026-12-25",
+        "reason": "the tests come with the correction"
+      }
+    },
+    {
+      "config": "MAnswerConnection-mut-a-copy-does-not-take-the-answer.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EachMessageIsDone",
+      "allow_deadlock": "a liveness mutant: its counterexample is a client that waits for ever",
+      "pending": {
+        "date": "2026-12-25",
+        "reason": "the tests come with the correction"
+      }
+    },
+    {
+      "config": "MAnswerConnection-mut-a-copy-of-the-pubrel-does-not-take-the-answer.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EachMessageIsDone",
+      "allow_deadlock": "a liveness mutant: its counterexample is a client that waits for ever",
+      "pending": {
+        "date": "2026-12-25",
+        "reason": "the tests come with the correction"
+      }
+    },
+    {
+      "config": "MAnswerConnection-mut-a-late-copy-gets-no-pubrec.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EachMessageIsDone",
+      "allow_deadlock": "a liveness mutant: its counterexample is a client that waits for ever",
+      "pending": {
+        "date": "2026-12-25",
+        "reason": "the tests come with the correction"
+      }
+    },
+    {
+      "config": "MAnswerConnection-mut-the-return-waits-for-the-first-answer.cfg",
+      "kind": "comparison",
+      "expect": "violation",
+      "invariant": "DoneIsStored",
+      "non_product": "another form of the correction, not built: the client is let in once the store has said something, and every answer still goes to the current connection"
+    },
+    {
+      "config": "MAnswerConnection-reach-a-copy-joins-its-command.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyJoinsWitness"
+    },
+    {
+      "config": "MAnswerConnection-reach-a-message-is-stored-twice-at-qos1.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoMessageIsStoredTwiceWitness"
+    },
+    {
+      "config": "MAnswerConnection-reach-a-client-that-comes-back-twice.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoThirdConnectionWitness"
+    },
+    {
+      "config": "MAnswerConnection-reach-an-identifier-stays-taken-without-its-copy.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoIdentifierStaysTakenWitness"
+    }
+  ]
+}
