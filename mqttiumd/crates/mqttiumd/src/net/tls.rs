@@ -1402,8 +1402,8 @@ impl Task {
         };
         progressed |= !scratch.incoming_batch.is_empty();
         let limit = scratch.incoming_batch.len() + parse;
-        // Bytes this turn takes from the socket are not yet recorded heard
-        // (`Connection::may_have_heard_since`).
+        // Bytes this turn takes from the socket are not yet recorded heard,
+        // nor their packets in the lane (`Connection::may_have_heard_since`).
         let reading = self.machine.read_owed;
         if reading {
             self.core.reading.store(true, Ordering::SeqCst);
