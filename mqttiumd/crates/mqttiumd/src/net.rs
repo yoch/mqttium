@@ -32,6 +32,8 @@ use crate::wake::Wake;
 #[cfg(all(loom, test))]
 mod activity_loom_tests;
 mod arrival;
+#[cfg(target_os = "linux")]
+mod diag;
 #[cfg(test)]
 mod half_close_tests;
 mod intake;
@@ -2433,6 +2435,9 @@ impl ConnCore {
         if let Some(look) = *self.scripted_look.lock().unwrap() {
             return Some(look);
         }
+        #[cfg(target_os = "linux")]
+        return diag::look(&self.stream);
+        #[cfg(not(target_os = "linux"))]
         None
     }
 
