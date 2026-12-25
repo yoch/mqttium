@@ -123,6 +123,7 @@ in its `restart_required` record.
 | `mqttiumd_max_topic_bytes` | Length of the topic of a message, of the topic of a Will, and of a filter of a SUBSCRIBE. A PUBLISH with a longer topic closes the connection (DISCONNECT 0x90 in MQTT 5), a CONNECT with a longer Will topic is refused (0x90, or return code 3 in MQTT 3.1.1), a longer filter is refused for itself (0x97, or 0x80 in MQTT 3.1.1) | 1,024 bytes | 1 to 65,535 bytes | Raising serves longer topics. The topics of the stored messages count in `mqttiumd_stored_messages_limit`, but no limit counts the filters: the broker keeps, in memory and in the store, up to this many bytes for each subscription `mqttiumd_max_subscriptions` allows, 21 MB by default and 33 GB for 500,000 subscriptions at 65,535 bytes. The messages on their way to a slow client, 1,248 at most at QoS 0, are counted by their payload, not by their topic. Lowering keeps what is stored with a longer topic or filter: the messages are delivered, the subscriptions served, and an UNSUBSCRIBE removes them |
 | `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 8.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
 | `global_max_connections` | Connections of all the listeners; the next one is closed at once, as at `max_connections`, the limit of one listener. Mosquitto's directive; `-1`, no limit there, is the default here. `--max-connections` on the command line wins | As many as `global_max_clients`, if the open files and an eighth of the memory allow it | 1 to 1,000,000; no more than `global_max_clients` are served | Lowering keeps memory and open files for the rest. A value that is written is not lowered by the memory, only by the sessions and the open files, with a start-up warning |
+| `max_inflight_messages` | Messages at QoS 1 and 2 that a client may have sent before their end, announced to an MQTT 5 client as the Receive Maximum; also those an MQTT 3.1.1 client is sent before it acknowledges them. Mosquitto's directive | 20 | 1 to 256; 0 and a larger value are 256 | Raising serves clients that send more at once without waiting, and reserves about 420 bytes of address space for each more of each client of `global_max_clients`. Lowering bounds what one client may hold; a client that sends more than it is told is closed. [Some libraries](#the-window-of-a-client) have more under way by default |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
 | `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2 or is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a publication is refused (0x97) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
@@ -130,7 +131,7 @@ in its `restart_required` record.
 | `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x80, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none and its publisher is told (0x97); a SUBSCRIBE of one more client to the same filter is refused | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
 
-These eight say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
+These nine say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
 shard (`--delivery-shards`) reserves half as much again.
 `global_max_clients 100000` alone is enough to serve so many clients: the
 subscriptions, the stored messages and the Wills left out follow it. A
@@ -144,7 +145,7 @@ the machine or of its container: 4 GiB hold 32,768 of them with TLS and 87,381
 without. It is one number for all the listeners, so with one TLS listener the
 connections of the others are counted for 16 KiB too: where most clients come
 without TLS, write `global_max_connections`. The start
-says the eight on standard error, which are written, which follow the clients,
+says the nine on standard error, which are written, which follow the clients,
 what bounds the connections (`written`, `global_max_clients`, `open files` or
 `memory`, also in `max_connections_bound` of the `ready` event), and when
 `mqttiumd_stored_messages_limit` has no room for so many messages or Wills,
@@ -688,7 +689,7 @@ Necessary CONNECT properties are validated. Peer Maximum Packet Size constrains
 every output. Peer Receive Maximum constrains QoS 1 and QoS 2 output in addition to the
 local limit; QoS 0 neither consumes nor returns receive-window credit in either
 direction. Topic Alias Maximum and Request Problem Information are checked;
-no alias or diagnostic string is emitted. CONNACK advertises Receive Maximum 20,
+no alias or diagnostic string is emitted. CONNACK advertises Receive Maximum 20 (or `max_inflight_messages`),
 Maximum Packet Size 1,048,584 (or `max_packet_size`), wildcard and retained availability, and no subscription-identifier, shared
 or topic-alias support. The announced size follows the payload limit: no
 PUBLISH within it carries more than 1,048,576 bytes of payload, so none is refused
@@ -1281,21 +1282,34 @@ remain. The write-to-progress publication gap can retain one decoded PUBLISH
 for at most 500 ms while a matching accepted terminal ACK is pending. Submission
 alone returns no credit. One more unfinished exchange than the window remains refused.
 
+### The window of a client
+
 The window has twenty places, as many as the messages that libmosquitto and
-Paho for Python have under way by default. MQTT 3.1.1 announces no window: one
+Paho for Python have under way by default. `max_inflight_messages`, 20 by
+default, gives another number, 256 at most (0 is as many); it is also the
+window of what an MQTT 3.1.1 client is sent, as in Mosquitto. Each place more
+takes memory only for a client that uses it. MQTT 3.1.1 announces no window: one
 more exchange is pressure, and its PUBLISH waits for a slot, as long as the answers before it take to leave. The broker goes on reading behind it
 ([ADR 0060](decisions/0060-reading-behind-a-waiting-publication.md)): the
 PUBREL of another exchange goes ahead and frees a slot, every other packet
 waits behind in order, up to 1,024 packets and the bytes of one largest packet.
-A 3.1.1 client can have 1,045 QoS 2 exchanges in flight, as long as the messages
+With twenty places, a 3.1.1 client can have 1,045 QoS 2 exchanges in flight, as long as the messages
 that wait have no more than 1,115,136 bytes together. Beyond that, once only its
 own PUBRELs could free a place, its connection is closed
 (`receive_lookahead_capacity`), and its session kept.
 
+Some libraries have more than twenty messages under way by default in MQTT
+3.1.1: rumqttc 100, MQTT.js, Paho Go and the asynchronous client of Paho C as
+many as there are identifiers. A burst of large messages at QoS 2 from one of
+them is closed so, and the first messages come again while the rest is late, or
+never arrives with a clean session: write `max_inflight_messages 100` for
+rumqttc, and give the others a limit of their own, or let the application wait
+for the end of its first messages.
+
 The window is also the bound of a session
 ([ADR 0061](decisions/0061-session-exchange-bound.md)): a session holds at
-most twenty inbound QoS 2 exchanges across its connections. A session that
-owes twenty PUBREL and publishes a new QoS 2 message is not acknowledged
+most as many inbound QoS 2 exchanges, twenty by default, across its connections. A session that
+owes as many PUBREL and publishes a new QoS 2 message is not acknowledged
 and its connection is closed with `capacity_exceeded`; an MQTT 5 client is
 sent DISCONNECT 0x97 first. Sending the owed PUBREL again, as a client
 must when it reconnects, makes room. An exchange that awaits its PUBREL holds an entry and

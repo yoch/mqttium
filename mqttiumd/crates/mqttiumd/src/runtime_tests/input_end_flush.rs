@@ -842,10 +842,10 @@ fn a_header_refused_during_a_takeover_latches_the_session_clock_of_the_decision(
 #[test]
 fn a_closing_flush_from_a_dispatch_drains_with_the_outer_sink_vectors_empty() {
     with_runtime(128, |runtime, _| {
-        // Fill cap-g0's session QoS 2 cap (receiving::MAXIMUM), then reconnect so g0's
+        // Fill cap-g0's session QoS 2 cap (`max_inflight_messages`), then reconnect so g0's
         // fresh receiving window admits one more QoS 2 PUBLISH to the core (CapacityExceeded).
         let (first, mut first_client) = connected(runtime, b"cap-g0");
-        for id in 1..=crate::receiving::MAXIMUM as u16 {
+        for id in 1..=crate::settings::DEFAULT_INFLIGHT {
             runtime.packet(first, 0x34, publish_body(id)).unwrap();
             assert_eq!(served_frame(runtime, &mut first_client).0, 0x50);
         }

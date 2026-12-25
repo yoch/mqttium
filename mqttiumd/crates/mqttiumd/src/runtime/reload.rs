@@ -1335,7 +1335,10 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     let (s, t) = (&old.settings, &new.settings);
     // `log_dest none` is a setting named with `log_dest` above.
     let mut named = log_dest_none;
-    named |= check(s.inflight_311 != t.inflight_311, "max_inflight_messages");
+    named |= check(
+        s.applied().window() != t.applied().window(),
+        "max_inflight_messages",
+    );
     named |= check(
         s.max_queued_messages != t.max_queued_messages,
         "max_queued_messages",

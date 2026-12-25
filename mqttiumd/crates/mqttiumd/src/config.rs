@@ -1366,18 +1366,16 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         "persistent_client_expiration" | "max_keepalive" => directive_session(acc, line),
         "max_inflight_messages" => match rest.parse::<u16>() {
             Ok(n) => {
-                acc.settings.inflight_311 = n;
-                let window = acc.settings.applied().outgoing_window(None);
+                acc.settings.capacities.exchanges = Some(n);
+                let window = acc.settings.applied().window();
                 acc.record(
                     path,
                     line_no,
                     directive,
                     DirectiveStatus::Translated,
                     format!(
-                        "outgoing window of MQTT 3.1.1 clients = {window} (as Mosquitto; at most {}); an MQTT 5 client's own Receive Maximum is its outgoing window, at most {}; the Receive Maximum the broker announces stays {} (a fixed limit of this version)",
-                        crate::settings::MAX_OUTGOING_WINDOW,
-                        crate::settings::MAX_OUTGOING_WINDOW,
-                        crate::receiving::MAXIMUM
+                        "window of the messages at QoS 1 and 2 = {window} (as Mosquitto; at most {MAX_WINDOW}): those a client may send before their end, announced to MQTT 5 clients as the Receive Maximum, and those an MQTT 3.1.1 client is sent; an MQTT 5 client's own Receive Maximum is its outgoing window, at most {MAX_WINDOW}",
+                        MAX_WINDOW = crate::settings::MAX_WINDOW,
                     ),
                 );
             }
@@ -3192,7 +3190,7 @@ log_dest file ./events.jsonl
         assert!(!settings.connection_messages);
         assert_eq!(settings.max_queued_messages, 3);
         assert!(!settings.check_retain_source);
-        assert_eq!(settings.inflight_311, 20);
+        assert_eq!(settings.capacities.exchanges, Some(20));
         assert_eq!(settings.message_size_limit, Some(65_536));
         assert_eq!(settings.max_packet_size, Some(65_536));
         // No store and no file named: the journal goes to the sinks.

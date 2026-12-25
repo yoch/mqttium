@@ -919,6 +919,38 @@ fn once_free<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// `max_inflight_messages`, under and over its default: the CONNACK announces
+/// it, a client opens as many exchanges at QoS 2, and one more is refused; the
+/// session keeps those it opened, and ends them on its next connection.
+#[test]
+fn the_window_of_a_client_follows_max_inflight_messages() {
+    for window in [3_u16, 40] {
+        small(&format!("max_inflight_messages {window}\n"), |broker| {
+            let mut client = Client::open(broker.addr, "sender");
+            client.send(&connect("sender", true, KEEP, None));
+            let [high, low] = window.to_be_bytes();
+            let connack = client.expect(0x20);
+            assert_eq!(connack[1], 0, "{connack:02x?}");
+            assert_eq!(connack[3..6], [0x21, high, low], "{connack:02x?}");
+            for id in 1..=window {
+                client.send(&publish("to/nobody", 2, false, id, None, b"held"));
+                assert_eq!(client.expect(0x50)[..2], id.to_be_bytes());
+            }
+            client.send(&publish("to/nobody", 2, false, window + 1, None, b"over"));
+            assert_eq!(client.expect(0xe0)[0], 0x93);
+
+            let (mut client, present) = Client::session(broker.addr, "sender", false, KEEP);
+            assert!(present);
+            for id in 1..=window {
+                let [high, low] = id.to_be_bytes();
+                client.send(&[0x62, 2, high, low]);
+                assert_eq!(client.expect(0x70)[..2], id.to_be_bytes());
+            }
+            client.disconnect();
+        });
+    }
+}
+
 /// `global_max_clients` 4: two stored sessions and two connected ones; the
 /// next ClientID is refused, the four known ones are served, and a session
 /// that ends leaves its place. As many connections as sessions are served.

@@ -10,25 +10,21 @@ use crate::stored_memory::SizeSetting;
 
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
-/// Mosquitto's default `max_inflight_messages`: the outgoing window of an
-/// MQTT 3.1.1 client.
-pub const DEFAULT_INFLIGHT_311: u16 = 20;
+/// Mosquitto's default `max_inflight_messages`, and what the usual libraries of
+/// MQTT 3.1.1, which announces no maximum, have under way by default.
+pub const DEFAULT_INFLIGHT: u16 = 20;
 /// The longest ClientID without `mqttiumd_max_client_id_bytes`.
 pub const DEFAULT_CLIENT_ID_BYTES: u16 = 1_024;
 /// The longest topic name and filter without `mqttiumd_max_topic_bytes`.
 pub const DEFAULT_TOPIC_BYTES: u16 = 1_024;
-/// The outgoing window the broker allows any connection (a v5 client's
-/// Receive Maximum above it is reduced to it).
-pub const MAX_OUTGOING_WINDOW: u16 = mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
+/// The longest window of a connection, both ways (a v5 client's Receive Maximum
+/// above it is reduced to it).
+pub const MAX_WINDOW: u16 = mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// What the run holds at most, as far as the configuration writes it.
     pub capacities: Written,
-    /// `max_inflight_messages`: the outgoing window of an MQTT 3.1.1
-    /// client (`0` in the file: the broker's own maximum). A v5 client's
-    /// own Receive Maximum is its outgoing window, as in Mosquitto.
-    pub inflight_311: u16,
     /// `max_queued_messages`: the admission threshold of the per-session
     /// queue bound, `max_queued_messages + 2 x W` QoS 1/2 messages, W the
     /// outgoing window (0 while offline); not a hard maximum (a retained
@@ -118,7 +114,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             capacities: Written::default(),
-            inflight_311: DEFAULT_INFLIGHT_311,
             max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
             message_size_limit: None,
             connection_messages: true,
@@ -513,7 +508,6 @@ impl Settings {
     pub fn applied(&self) -> Applied {
         Applied {
             capacities: self.capacities.capacities(),
-            inflight_311: self.inflight_311,
             max_queued_messages: self.max_queued_messages,
             message_size_limit: self.message_size_limit,
             outgoing_bytes: Applied::DEFAULT.outgoing_bytes,
@@ -658,7 +652,6 @@ pub enum KeepAlive {
 pub struct Applied {
     /// What the run holds at most.
     pub capacities: Capacities,
-    pub inflight_311: u16,
     pub max_queued_messages: u32,
     pub message_size_limit: Option<u32>,
     /// What the QoS 0 messages on their way to the clients, and apart those
@@ -688,7 +681,6 @@ impl Applied {
     /// Mosquitto's defaults.
     pub const DEFAULT: Self = Self {
         capacities: Capacities::DEFAULT,
-        inflight_311: DEFAULT_INFLIGHT_311,
         max_queued_messages: DEFAULT_MAX_QUEUED_MESSAGES,
         message_size_limit: None,
         outgoing_bytes: crate::stored_memory::Transit::NOT_TOLD / 3,
@@ -751,16 +743,21 @@ impl Applied {
         }
     }
 
+    /// The window of what a client sends, `max_inflight_messages`: the Receive
+    /// Maximum announced to an MQTT 5 client.
+    #[must_use]
+    pub const fn window(&self) -> u16 {
+        self.capacities.exchanges
+    }
+
     /// The outgoing window of a connection whose CONNECT gave
-    /// `receive_maximum` (MQTT 5) or none (`None`, MQTT 3.1.1).
+    /// `receive_maximum` (MQTT 5) or none (`None`, MQTT 3.1.1), which has that
+    /// of the other way.
     #[must_use]
     pub fn outgoing_window(&self, receive_maximum: Option<u16>) -> u16 {
-        let window = match receive_maximum {
-            Some(maximum) => maximum,
-            None if self.inflight_311 == 0 => MAX_OUTGOING_WINDOW,
-            None => self.inflight_311,
-        };
-        window.clamp(1, MAX_OUTGOING_WINDOW)
+        receive_maximum
+            .unwrap_or(self.window())
+            .clamp(1, MAX_WINDOW)
     }
 }
 
@@ -1009,27 +1006,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `max_inflight_messages` is the window of MQTT 3.1.1 clients only; a
-    /// v5 client's Receive Maximum is its own, bounded by the broker's.
+    /// `max_inflight_messages` is the window of what every client sends, and of
+    /// what an MQTT 3.1.1 client is sent; a v5 client's Receive Maximum is its
+    /// own, bounded by the broker's.
     #[test]
-    fn max_inflight_messages_sets_the_outgoing_window_of_311_clients() {
-        let default = Settings::default().applied();
-        assert_eq!(default.outgoing_window(None), 20);
-        assert_eq!(default.outgoing_window(Some(65_535)), MAX_OUTGOING_WINDOW);
-        assert_eq!(default.outgoing_window(Some(2)), 2);
-        let five = Settings {
-            inflight_311: 5,
-            ..Settings::default()
+    fn max_inflight_messages_sets_the_window_both_ways() {
+        let written = |exchanges| {
+            let capacities = Written {
+                exchanges,
+                ..Written::default()
+            };
+            Settings {
+                capacities,
+                ..Settings::default()
+            }
+            .applied()
+        };
+        for (value, window) in [
+            (None, 20),
+            (Some(5), 5),
+            (Some(0), MAX_WINDOW),
+            (Some(65_535), MAX_WINDOW),
+        ] {
+            let applied = written(value);
+            assert_eq!(applied.window(), window);
+            assert_eq!(applied.outgoing_window(None), window);
+            assert_eq!(applied.outgoing_window(Some(2)), 2);
+            assert_eq!(applied.outgoing_window(Some(65_535)), MAX_WINDOW);
+            assert_eq!(
+                applied.capacities.exchange_slots(),
+                applied.capacities.sessions * u32::from(window)
+            );
         }
-        .applied();
-        assert_eq!(five.outgoing_window(None), 5);
-        assert_eq!(five.outgoing_window(Some(50)), 50);
-        let unbounded = Settings {
-            inflight_311: 0,
-            ..Settings::default()
-        }
-        .applied();
-        assert_eq!(unbounded.outgoing_window(None), MAX_OUTGOING_WINDOW);
     }
 
     /// `persistent_client_expiration` reads the manual's formats with

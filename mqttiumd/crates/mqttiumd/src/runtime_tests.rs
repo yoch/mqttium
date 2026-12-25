@@ -408,7 +408,7 @@ fn with_runtime_at(
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),
-            session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
+            session_qos2_exchanges: nz(crate::settings::DEFAULT_INFLIGHT.into()),
             account: AccountId::new(1),
             outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
             payload_bytes: PayloadBytes::new(PAYLOAD_BYTES.with(std::cell::Cell::get)),
@@ -865,7 +865,8 @@ fn peer_with_budget(
             cold: None,
             connect_expiry: SessionExpiry::OnDisconnect,
             max_packet: 268_435_455,
-            receive_maximum: crate::receiving::MAXIMUM as u16,
+            receive_maximum: crate::settings::DEFAULT_INFLIGHT,
+            window: runtime.limits.settings.window(),
             keep_alive: 0,
             version: None,
             connected: false,
@@ -1062,7 +1063,7 @@ fn read_frame(client: &mut impl Read) -> (u8, Vec<u8>) {
 
 /// The identifiers of the last publication that has a place in the window of its
 /// connection, and of the one that finds none.
-const LAST: u16 = crate::receiving::MAXIMUM as u16;
+const LAST: u16 = crate::settings::DEFAULT_INFLIGHT;
 const OVER: u16 = LAST + 1;
 
 fn publish_body(packet_id: u16) -> Vec<u8> {
@@ -2692,7 +2693,7 @@ fn mqtt311_lookahead(case: LookaheadCase) {
         runtime.connect(source, persistent()).unwrap();
         assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
         let session = runtime.peers[&source].session.unwrap();
-        let window = crate::receiving::MAXIMUM as u16;
+        let window = crate::settings::DEFAULT_INFLIGHT;
         let publish = |runtime: &mut Runtime<'_>, source, id: u16| {
             let [high, low] = id.to_be_bytes();
             runtime
@@ -3013,7 +3014,7 @@ fn the_last_places_of_the_lane_are_kept_for_packets_that_release_capacity() {
 /// connection is still read.
 #[test]
 fn a_connection_keeps_at_most_its_window_of_business_packets_waiting() {
-    const WINDOW: usize = crate::receiving::MAXIMUM;
+    const WINDOW: usize = crate::settings::DEFAULT_INFLIGHT as usize;
     with_runtime(128, |runtime, _| {
         let (waiting, mut first) = connected(runtime, b"deferred-waiting");
         let (other, mut second) = connected(runtime, b"deferred-other");
@@ -12181,7 +12182,7 @@ fn direct_runtime<'a>(
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),
-            session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
+            session_qos2_exchanges: nz(crate::settings::DEFAULT_INFLIGHT.into()),
             account: AccountId::new(1),
             outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
             payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
@@ -12639,7 +12640,7 @@ fn a_pubrel_judges_what_came_behind_since_the_last_one() {
             )
             .unwrap();
         assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
-        for id in 1..=crate::receiving::MAXIMUM as u8 + 1 {
+        for id in 1..=crate::settings::DEFAULT_INFLIGHT as u8 + 1 {
             runtime
                 .packet(generation, 0x34, vec![0, 1, b't', 0, id, b'v'])
                 .unwrap();

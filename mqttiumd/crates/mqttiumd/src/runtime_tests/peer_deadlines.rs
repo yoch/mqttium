@@ -101,7 +101,7 @@ fn defer_on_the_wire(
     let peer = runtime.peers.get_mut(&generation).unwrap();
     if full {
         let window = peer.receiving_mut();
-        for id in 1..=crate::receiving::MAXIMUM as u16 {
+        for id in 1..=crate::settings::DEFAULT_INFLIGHT {
             window
                 .publish_qos(id, u64::from(id), Qos::AtLeastOnce)
                 .unwrap();

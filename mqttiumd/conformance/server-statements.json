@@ -2442,7 +2442,7 @@
         "applies_to_server": false,
         "status": "not-applicable",
         "evidence": [],
-        "note": "Binds the client. Receive Maximum 20 applies to the current network connection. The broker signals 0x93 for one more open exchange there. ADR 0061 separately defines the session resource limit across reconnects."
+        "note": "Binds the client. Receive Maximum (`max_inflight_messages`, 20 by default) applies to the current network connection. The broker signals 0x93 for one more open exchange there. ADR 0061 separately defines the session resource limit across reconnects."
       },
       {
         "id": "MQTT-3.3.4-8",

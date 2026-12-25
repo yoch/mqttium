@@ -579,9 +579,7 @@ impl Limits {
             connections
         };
         let frames = connections * (net::OUTPUT_SLOTS + 9);
-        // The first profile sized these for sixteen connections; they grow
-        // with every further sixteen.
-        let scale = connections.div_ceil(Self::BOUNDED_CONNECTIONS);
+        let scale = Self::scale(connections);
         let effect_box = if 128 * scale > 4_096 {
             4_096
         } else {
@@ -609,11 +607,7 @@ impl Limits {
             closing_inputs: 2 * connections,
             frames,
             terminal_inputs: frames + effect_box,
-            // Every connection may have its announced window of
-            // publications waiting for a credit at once; the lane holds
-            // them all beside its ordinary share, so its control reserve
-            // is never what keeps a window-respecting client waiting.
-            ordinary_inputs: ORDINARY_INPUTS * scale + connections * crate::receiving::MAXIMUM,
+            ordinary_inputs: Self::lane(connections, &crate::settings::Applied::DEFAULT),
             effect_box,
             outgoing_bindings: Capacities::DEFAULT.delivery_rows(),
             timers: TIMERS * scale,
@@ -625,9 +619,24 @@ impl Limits {
         }
     }
 
+    /// The first profile sized the lanes for sixteen connections; they grow
+    /// with every further sixteen.
+    const fn scale(connections: usize) -> usize {
+        connections.div_ceil(Self::BOUNDED_CONNECTIONS)
+    }
+
+    /// The places of the ordinary lane. Every connection may have its announced
+    /// window of publications waiting for a credit at once; the lane holds
+    /// them all beside its ordinary share, so its control reserve is never
+    /// what keeps a window-respecting client waiting.
+    const fn lane(connections: usize, settings: &crate::settings::Applied) -> usize {
+        ORDINARY_INPUTS * Self::scale(connections) + connections * settings.window() as usize
+    }
+
     /// These limits, applying the operator `settings`.
     #[must_use]
     pub const fn with_settings(mut self, settings: crate::settings::Applied) -> Self {
+        self.ordinary_inputs = Self::lane(self.connections, &settings);
         self.outgoing_bindings = settings.capacities.delivery_rows();
         self.turn_work = settings.capacities.turn_work();
         self.settings = settings;
@@ -1020,6 +1029,8 @@ struct Peer {
     connect_expiry: SessionExpiry,
     max_packet: u32,
     receive_maximum: u16,
+    /// The exchanges that the client may have open (`Applied::window`).
+    window: u16,
     keep_alive: u16,
     version: Option<Version>,
     connected: bool,
@@ -1534,7 +1545,9 @@ impl Peer {
 
     #[inline]
     fn receiving_mut(&mut self) -> &mut crate::receiving::Window {
-        self.receiving.get_or_insert_with(Default::default)
+        let window = self.window;
+        self.receiving
+            .get_or_insert_with(|| Box::new(crate::receiving::Window::new(window)))
     }
 
     #[inline]
@@ -5685,7 +5698,8 @@ impl Runtime<'_> {
                 cold: None,
                 connect_expiry: SessionExpiry::OnDisconnect,
                 max_packet: 268_435_455,
-                receive_maximum: crate::receiving::MAXIMUM as u16,
+                receive_maximum: self.limits.settings.window(),
+                window: self.limits.settings.window(),
                 keep_alive: 0,
                 version: None,
                 connected: false,
@@ -5857,7 +5871,7 @@ impl Runtime<'_> {
         self.ordinary_room() < self.business_reserve
             || (!self.deferred_by_conn.is_empty()
                 && self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
-                    >= crate::receiving::MAXIMUM)
+                    >= usize::from(self.limits.settings.window()))
     }
 
     /// Whether a packet of this connection that its broker answers with a
@@ -6984,7 +6998,10 @@ impl Runtime<'_> {
         let peer = self.peers.get(&generation)?;
         let version = peer.version?;
         let mut window = (version == codec::Version::V5 && peer.connected).then(|| ShadowWindow {
-            window: peer.receiving.as_deref().cloned().unwrap_or_default(),
+            window: match peer.receiving.as_deref() {
+                Some(window) => window.clone(),
+                None => crate::receiving::Window::new(peer.window),
+            },
             releases: self.window_releases(generation).collect(),
         });
         if let Some(window) = &mut window
@@ -7514,7 +7531,7 @@ impl Runtime<'_> {
                     && self
                         .deferred_by_conn
                         .get(&generation)
-                        .is_some_and(|&packets| packets >= crate::receiving::MAXIMUM)
+                        .is_some_and(|&packets| packets >= usize::from(peer.window))
             }
             None => !peer.io.has_pending_incoming(),
         }

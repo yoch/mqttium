@@ -1229,7 +1229,7 @@ fn a_full_lookahead_ends_on_the_first_protocol_error_it_holds() {
             )
             .unwrap();
         assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
-        let window = crate::receiving::MAXIMUM as u16;
+        let window = crate::settings::DEFAULT_INFLIGHT;
         for id in 1..=window + 1 {
             runtime
                 .packet(source, 0x34, vec![0, 1, b't', 0, id as u8, b'v'])
@@ -1283,7 +1283,7 @@ fn full_lookahead_holding(held: (u8, Vec<u8>)) -> (Option<String>, Option<(u8, V
             )
             .unwrap();
         assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
-        let window = crate::receiving::MAXIMUM as u16;
+        let window = crate::settings::DEFAULT_INFLIGHT;
         for id in 1..=window + 1 {
             runtime
                 .packet(source, 0x34, vec![0, 1, b't', 0, id as u8, b'v'])
