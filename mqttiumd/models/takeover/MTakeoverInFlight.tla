@@ -68,7 +68,7 @@ CONSTANTS
 
 Mutations == {"none", "NoGenerationCheck", "LeaveFramesAtClose",
               "OpenWithoutWaiting", "CancelWithoutShutdown", "RecordBeforeShutdown",
-              "DeferredWithoutWaiting"}
+              "DeferredWithoutWaiting", "LookWithoutEnd"}
 
 ASSUME /\ NumOld \in Nat /\ NumNew \in Nat
        /\ OutSlots \in Nat \ {0} /\ WrittenCap \in Nat \ {0}
@@ -197,14 +197,27 @@ CoreCollect(g) ==
                    stopVars, ctlVars, out, taskVars, histVars>>
 
 \* The second connection of the client arrives. `connect` finds the
-\* generation its session is bound to and `start_takeover` marks it.
+\* generation its session is bound to. `start_takeover` marks it at once,
+\* or later (TakeoverDecided) if what the client sent on it is not read yet
+\* (`ensure_takeover_closing`).
 NewConnect ==
     /\ Idle /\ opening = "none"
     /\ peers' = peers \cup {New}
     /\ opening' = "waiting"
-    /\ closing' = [closing EXCEPT ![Old] = @ \/ Old \in peers]
+    /\ \/ closing' = [closing EXCEPT ![Old] = @ \/ Old \in peers]
+       \/ UNCHANGED closing
     /\ UNCHANGED <<retire, submitted, pendingF, seen, ownerVars, stopVars, ctlVars, out,
                    written, taskVars, histVars>>
+
+\* Nothing is left to read on the old connection, or its 20 ms are over: a
+\* visit of it decides the takeover, whatever became of the new one.
+\* LookWithoutEnd waits for what never comes.
+TakeoverDecided ==
+    /\ Mutation # "LookWithoutEnd"
+    /\ Idle /\ opening = "waiting" /\ Old \in peers /\ ~closing[Old]
+    /\ closing' = [closing EXCEPT ![Old] = TRUE]
+    /\ UNCHANGED <<peers, retire, opening, submitted, pendingF, seen, ownerVars, stopVars,
+                   ctlVars, out, written, taskVars, histVars>>
 
 \* Runtime::close begins: the retire code is set and Connection::close
 \* enters ConnCore::stop.
@@ -441,6 +454,7 @@ Next ==
     \/ \E f \in Frames : CoreSubmit(f)
     \/ \E g \in Gens : CoreCollect(g)
     \/ NewConnect
+    \/ TakeoverDecided
     \/ \E g \in Gens : CoreCloseDue(g)
     \/ \E g \in Gens : CoreCloseOther(g)
     \/ CoreStopCancel
@@ -473,7 +487,7 @@ Spec == Init /\ [][Next]_vars
 FairSpec ==
     /\ Spec
     /\ WF_vars(CoreStopCancel) /\ WF_vars(CoreStopShut) /\ WF_vars(CoreStopRecord)
-    /\ WF_vars(CoreOpenNew) /\ WF_vars(OwnerOpen)
+    /\ WF_vars(TakeoverDecided) /\ WF_vars(CoreOpenNew) /\ WF_vars(OwnerOpen)
     /\ \A i \in Inputs : WF_vars(OwnerFrameResult(i)) /\ WF_vars(OwnerClosed(i))
     /\ \A g \in Gens :
           /\ WF_vars(CoreCollect(g)) /\ WF_vars(CoreCloseDue(g))

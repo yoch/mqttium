@@ -1,8 +1,8 @@
 //! The gap at the end of an input turn: the transport has recorded the
-//! packet it framed heard and cleared `reading`, and has not yet offered
-//! the packet to the coordinator's input lane. The socket is empty, no
-//! turn is reading, and the coordinator holds no packet: what the peer
-//! sent is known only by the record. A deadline charged to the peer and
+//! packet it framed heard, and has not yet offered the packet to the
+//! coordinator's input lane. The socket is empty and the coordinator holds
+//! no packet: what the peer sent is known by the record, and by `reading`,
+//! which is cleared after the lane has it. A deadline charged to the peer and
 //! judged in that gap past its instant does not close the peer: the
 //! record moved the instant Keep Alive runs from, and the mark a CONNECT
 //! deadline is deferred by.
@@ -15,7 +15,7 @@ use crate::net::reactor::Reactors;
 
 /// Replaces the transport of `generation` by one on `pool` over a new
 /// connection the test made: the client's end.
-fn on_pool(
+pub(super) fn on_pool(
     runtime: &mut Runtime<'_>,
     generation: ConnectionGeneration,
     pool: &Reactors,
@@ -64,10 +64,10 @@ fn quiet_peer(
 }
 
 /// Stops the transport of `generation` at the end of its next input turn
-/// that reads and frames a packet, after the record and the clear of
-/// `reading`, before the batch is offered to the lane: the receiver says
-/// it got there; dropping the guard lets it go on.
-fn stop_in_gap(
+/// that reads and frames a packet, after the record, before the batch is
+/// offered to the lane: the receiver says it got there; dropping the guard
+/// lets it go on.
+pub(super) fn stop_in_gap(
     runtime: &Runtime<'_>,
     generation: ConnectionGeneration,
 ) -> (std::sync::mpsc::Receiver<()>, Release) {
@@ -81,7 +81,7 @@ fn stop_in_gap(
 }
 
 /// Lets a stopped transport go on when dropped, on return or on unwind.
-struct Release(std::sync::mpsc::Sender<()>);
+pub(super) struct Release(std::sync::mpsc::Sender<()>);
 
 impl Drop for Release {
     fn drop(&mut self) {
@@ -156,7 +156,7 @@ fn answered(
     }
 }
 
-/// A plain turn: the PINGREQ is recorded and `reading` cleared, the lane
+/// A plain turn: the PINGREQ is recorded, the lane
 /// not offered it. Keep Alive, judged past the instant it had before the
 /// record, now runs from the record: the deadline is not due, and the peer
 /// is served.
@@ -189,7 +189,7 @@ fn keep_alive_judged_after_the_record_of_a_plain_turn_runs_from_it() {
 }
 
 /// The same gap with the input lane full: the turn reads one packet with
-/// no room for it, records it and clears `reading`, and the lane will
+/// no room for it and records it, and the lane will
 /// refuse it (the transport holds it until the coordinator takes the
 /// lane's packets). Judged in the gap, Keep Alive runs from the record.
 #[test]

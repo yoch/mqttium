@@ -44,9 +44,9 @@ python ../tools/formal/run_tlc.py --models-dir models/takeover --list
 python ../tools/formal/run_tlc.py --models-dir models/takeover
 ```
 
-The directory contains 20 configurations of `MTakeoverInFlight` and four
-of `MDisconnectQueue`; the whole directory runs in about a minute and the
-largest configuration explores 227,656 states. To check only the ordering
+The directory contains 21 configurations of `MTakeoverInFlight` and four
+of `MDisconnectQueue`; the whole directory runs in a few minutes and the
+largest configuration explores 559,605 states. To check only the ordering
 of outgoing MQTT packets, run
 `python ../tools/formal/run_tlc.py --models-dir models/takeover MDisconnectQueue`.
 
@@ -61,8 +61,11 @@ generation it was submitted on; its receipt and its result carry that
   which the session is bound (`Sink::try_submit`), and only while the
   output queue of that peer accepts frames: `ConnCore::finish_task` seals
   it when the task ends.
-- `NewConnect` is `connect` and `start_takeover`: the new peer enters the
-  table and the old one is marked `closing`.
+- `NewConnect` is `connect`: the new peer enters the table. The old one is
+  marked `closing` in the same step (`start_takeover`), or by
+  `TakeoverDecided` if what the client sent on it was not read yet. In
+  between it is a connection like any other: it takes frames, and may end by
+  itself.
 - A close is `ConnCore::stop` on the core thread, in its three steps:
   `cancelled` is set, the socket is shut down, and only then the terminal
   reason is recorded. The task may run between any two of them.
@@ -115,6 +118,8 @@ generation it was submitted on; its receipt and its result carry that
 - The flag `Link::finished` is set in the step that publishes the
   terminal receipts; `mut-finished-first` of `MTransportCredit` is the
   order of the two.
+- What is read on the old connection before the takeover is decided, and the
+  20 ms: `models/read-deferral` has the order between a read and its record.
 - More than one takeover, more than one session, and the reuse of a
   packet identifier across generations (`models/pi-reuse`).
 
@@ -163,6 +168,7 @@ no code, only whether one is recorded.
 | `mut-open-without-waiting`, `mut-open-without-waiting-write` | The open of the new generation does not wait for the old peer to leave the table. | `OldClosedBeforeNewBound`; `OldSilentOnceNewBound` |
 | `mut-cancel-without-shutdown` | A close sets `cancelled` and leaves the socket open. | `OldSilentOnceNewBound`: the task had checked the flag before it was set |
 | `mut-record-before-shutdown` | `ConnCore::stop` records the reason, then sets the flag, then shuts the socket. | `NoWriteAfterRecord`: a write that passed its check leaves after the reason |
+| `mut-look-without-end` | What the client sent on the old connection is waited for without a limit. | `TakeoverCompletes`: the old connection stays, and the new one is never served |
 | `mut-deferred-without-waiting`, `mut-deferred-without-waiting-write` | With `Deferred`, `finish_close` removes the peer without waiting for its task. | `OldClosedBeforeNewBound`; `OldSilentOnceNewBound`: the socket is still open when the new generation is bound |
 
 The `reach-` configurations of `MTakeoverInFlight` show a Failed result of
@@ -177,6 +183,7 @@ while another failed.
 | `CoreSubmit` | `Sink::try_submit`: `peer.closing().is_none()` and `bindings.get(&connection.session) == Some(&generation)`, then `Connection::try_send_outgoing` (`runtime/sink.rs`) | `a_real_puback_write_receipt_returns_its_receive_credit` (`runtime_tests.rs`) for a frame accepted on the bound generation; `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once` (`net.rs`) for the refusal once the task has ended |
 | `CoreCollect` | `collect_written` | `a_real_puback_write_receipt_returns_its_receive_credit` (`runtime_tests.rs`) |
 | `NewConnect` | `connect`, `start_takeover` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections` (`runtime_tests.rs`): the old peer is `closing` and the new one is not bound |
+| `TakeoverDecided` | `ensure_takeover_closing` sets `takeover_look`; `peer_deadline_check` ends it in `take_over` | `a_disconnect_not_read_yet_cancels_the_will_before_a_takeover`, `a_takeover_does_not_wait_for_a_thread_that_stays_busy` (`runtime_tests/takeover_framed.rs`; `mut-look-without-end`) |
 | `CoreCloseDue`, `CoreCloseOther` | `Runtime::close`, up to the call of `Connection::close` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections` for the close a takeover makes due; `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`) for another reason |
 | `CoreStopCancel`, `CoreStopShut`, `CoreStopRecord` | `cancelled.store(true)`, `stream.shutdown` and `ConnCore::record` in `ConnCore::stop` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more` (`net.rs`), the three steps with no task step between them; no test places a write between two of them |
 | `CoreSeeFinished` | `Runtime::step_retiring` or `Runtime::close`: its load of `is_finished` returned true | `takeover_records_a_trace_of_the_takeover_family` (`runtime_tests/takeover_trace.rs`, trace check) |
