@@ -33,12 +33,13 @@
 //!   projection of the session clock onto the coordinator's, which a
 //!   suspend moves), the tick and the boot-time timer's fallback
 //!   (`tick_bound`, relative to `now`; the timer's task ends on its own
-//!   thread), the Will discovery (the owner's Will inventory, changed
-//!   inside its steps), the direct store's snapshot (its dirty flag,
-//!   changed by every mutation of the store) and whether an empty sweep
-//!   is skipped (the owner's and the store's expiring messages; the
-//!   threaded writer's flag changes under the coordinator). Each costs a
-//!   few loads when it owes nothing.
+//!   thread), the topics of the broker (whether a client subscribes to
+//!   them) and the Will discovery (the owner's Will inventory), both
+//!   changed inside the owner's steps, the direct store's snapshot (its
+//!   dirty flag, changed by every mutation of the store) and whether an
+//!   empty sweep is skipped (the owner's and the store's expiring
+//!   messages; the threaded writer's flag changes under the coordinator).
+//!   Each costs a few loads when it owes nothing.
 //!
 //! A test build and the `test-hooks` feature compute the whole bound
 //! again at every wait, from every source (the core timers by a scan of
@@ -107,6 +108,9 @@ deadline_sources! {
     /// The next look for the room that a read of stored work waits for
     /// (`RoomWatch::due`).
     PageRoom => "page-room",
+    /// The next reading of the broker's own topics, while a client subscribes
+    /// to them (`Runtime::sys_topics_due`).
+    SysTopics => "sys-topics",
     /// Receipt maintenance (`Runtime::maintenance_due`).
     Maintenance => "maintenance",
     /// The Will discovery (`Runtime::will_discovery_due`).
@@ -134,7 +138,8 @@ impl DeadlineSource {
             | Self::QueueDropped
             | Self::SessionExpiry
             | Self::Tick
-            | Self::PageRoom => false,
+            | Self::PageRoom
+            | Self::SysTopics => false,
             Self::Maintenance
             | Self::WillDiscovery
             | Self::WillBarrier
@@ -288,6 +293,7 @@ pub(super) struct HotBound {
     session_expiry: Option<Instant>,
     tick: Option<Instant>,
     page_room: Option<Instant>,
+    sys_topics: Option<Instant>,
     scalars: HotScalars,
 }
 
@@ -334,6 +340,7 @@ impl HotBound {
             session_expiry,
             tick,
             page_room,
+            sys_topics,
             scalars,
         } = self;
         earliest(
@@ -344,7 +351,7 @@ impl HotBound {
                 ),
                 earliest(session_expiry, scalars.earliest()),
             ),
-            earliest(tick, page_room),
+            earliest(earliest(tick, page_room), sys_topics),
         )
     }
 
@@ -361,6 +368,7 @@ impl HotBound {
             DeadlineSource::SessionExpiry => self.session_expiry,
             DeadlineSource::Tick => self.tick,
             DeadlineSource::PageRoom => self.page_room,
+            DeadlineSource::SysTopics => self.sys_topics,
             DeadlineSource::Maintenance => scalars.maintenance,
             DeadlineSource::WillDiscovery => scalars.will_discovery,
             DeadlineSource::WillBarrier => scalars.kept,
@@ -430,6 +438,7 @@ impl Runtime<'_> {
             session_expiry: read_source(DeadlineSource::SessionExpiry, sessions),
             tick: read_source(DeadlineSource::Tick, tick),
             page_room: read_source(DeadlineSource::PageRoom, self.room.due(&self.read_line)),
+            sys_topics: read_source(DeadlineSource::SysTopics, self.sys_topics_due()),
             scalars,
         };
         let bound = hot.earliest();
@@ -461,6 +470,7 @@ impl Runtime<'_> {
             DeadlineSource::SessionExpiry => self.session_wait_until(now),
             DeadlineSource::Tick => self.tick_bound(now),
             DeadlineSource::PageRoom => self.room.due(&self.read_line),
+            DeadlineSource::SysTopics => self.sys_topics_due(),
             DeadlineSource::Maintenance => self.maintenance_due(now),
             DeadlineSource::WillDiscovery => self.will_discovery_due(),
             DeadlineSource::WillBarrier => self.will_barrier_due(now),

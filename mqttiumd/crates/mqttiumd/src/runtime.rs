@@ -2188,6 +2188,8 @@ struct Runtime<'a> {
     /// first pass that found a count unwritten (`counters_at`); none while
     /// every count is written.
     counters_due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::CountersSummary as u8 }>,
+    /// The topics of the broker (`$SYS`).
+    sys: sys_tree::SysTree,
     /// The fast counts this coordinator makes on its own thread, added into
     /// the journal's shared counters when the summary takes them.
     local_tallies: crate::events::LocalTallies,
@@ -3056,6 +3058,7 @@ impl Runtime<'_> {
         self.connections_at(now)?;
         self.discover_work_at(now);
         self.drain_pending_work();
+        self.sys_topics_at(now)?;
         self.expire_messages_at(now)?;
         self.expire_sessions()?;
         self.due_deadlines_at(now)?;
@@ -5670,6 +5673,7 @@ impl Runtime<'_> {
         listener: ListenerId,
         stream: std::net::TcpStream,
     ) -> Result<bool, Failure> {
+        self.sys.counts.sockets += 1;
         if matches!(self.room(listener), Room::Late(_) | Room::Later) {
             self.newcomers.push(Newcomer {
                 listener,
@@ -8516,7 +8520,15 @@ impl Runtime<'_> {
                 .map_err(event_failure)?;
                 self.rearm_ready_work(session, true);
             }
-            SessionChange::Closed { session, .. } => self.retire_session(session, &client_id)?,
+            SessionChange::Closed { session, .. } => {
+                let timer = self.expiry_timers.get(&session);
+                if let Some(deadline) = timer.and_then(|timer| timer.detached.deadline)
+                    && self.session_now()? >= deadline
+                {
+                    self.sys.counts.expired += 1;
+                }
+                self.retire_session(session, &client_id)?;
+            }
             SessionChange::Detached {
                 session,
                 expiry,
@@ -14180,6 +14192,7 @@ impl Runtime<'_> {
             }
             other => other,
         };
+        self.sys.counts.received(&decoded);
         let started = self.started;
         let shards_active = self.shards.is_some();
         let p = self
@@ -16920,6 +16933,7 @@ mod sessions;
 mod sink;
 mod start;
 mod stop;
+pub(crate) mod sys_tree;
 pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;

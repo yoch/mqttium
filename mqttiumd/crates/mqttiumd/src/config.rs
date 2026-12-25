@@ -1565,7 +1565,7 @@ fn directive_session(acc: &mut Accumulator, line: &Line<'_>) {
         ..
     } = *line;
     if directive == "max_keepalive" {
-        let Some((max, unplain)) = crate::settings::parse_max_keepalive(rest) else {
+        let Some((max, unplain)) = crate::settings::parse_seconds(rest) else {
             return acc.record(
                 path,
                 line_no,
@@ -1767,27 +1767,31 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "connection_messages expects `true` or `false`",
             ),
         },
-        "sys_interval" => match rest.parse::<u32>() {
-            Ok(0) => acc.record(
-                path,
-                line_no,
-                directive,
-                DirectiveStatus::Equivalent,
-                "no $SYS tree",
-            ),
-            Ok(_) => acc.record(
-                path,
-                line_no,
-                directive,
-                DirectiveStatus::Translated,
-                "no $SYS tree in this version: the journal's `counters` records carry the broker's statistics",
-            ),
-            Err(_) => acc.record(
+        "sys_interval" => match crate::settings::parse_seconds(rest) {
+            Some((seconds, unplain)) => {
+                if unplain {
+                    acc.warnings
+                        .push(format!("sys_interval {rest} is read as {seconds}"));
+                }
+                acc.settings.sys_interval = seconds;
+                let (status, reason) = if seconds == 0 {
+                    (DirectiveStatus::Equivalent, "no $SYS topics".to_owned())
+                } else {
+                    (
+                        DirectiveStatus::Translated,
+                        format!(
+                            "the $SYS topics are read every {seconds} s and sent at QoS 0, from memory; those under heap, packet/out and shared_subscriptions are not published"
+                        ),
+                    )
+                };
+                acc.record(path, line_no, directive, status, reason);
+            }
+            None => acc.record(
                 path,
                 line_no,
                 directive,
                 DirectiveStatus::Blocking,
-                "sys_interval expects a number of seconds",
+                format!("sys_interval `{rest}` expects 0..=65535 seconds"),
             ),
         },
         "pid_file" => {

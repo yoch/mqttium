@@ -215,7 +215,7 @@ impl Client {
 
 fn observer(addr: SocketAddr, name: &str) -> Client {
     let mut observer = Client::connect(addr, V5, name);
-    observer.subscribe(1, "$SYS/#");
+    observer.subscribe(1, "$SYS/+");
     observer.subscribe(2, "marker");
     observer
 }

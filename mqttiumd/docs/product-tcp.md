@@ -55,7 +55,7 @@ artifact's BUILD.json and extraction receipt identify its actual platform.
 
 `atelier/+/temperature` selects one level; `atelier/#` includes the parent and
 all descendants. Empty levels are significant. Leading wildcards exclude `$`
-topics; explicit `$SYS/#` is allowed but creates no metrics service. Matching
+topics; `$SYS/#` reads [those of the broker](#the-topics-of-the-broker-sys). Matching
 preserves UTF-8 bytes and case. A session with several eligible matching
 filters gets one delivery at their maximum granted QoS, capped by the published
 QoS. No Local is applied separately to each contribution.
@@ -1379,6 +1379,43 @@ retained value or read an older one after it:
   stored value first, with RETAIN 1, then the messages that waited, in their
   order: it reads the newest value, older ones, and the newest again. It ends on
   the stored value, unless a message for it was dropped for want of room.
+
+### The topics of the broker (`$SYS`)
+
+The broker publishes what it counts about itself under `$SYS/broker/`, with the
+names and the forms of Mosquitto's topics, so that the tools that read those
+read these. The setting is Mosquitto's `sys_interval`: the seconds between two
+readings, 10 by default, 0 for no such topic.
+
+| Topic, after `$SYS/broker/` | Value |
+| - | - |
+| `version` | `mqttiumd version` and the version |
+| `uptime` | Time since the start: `<n> seconds` |
+| `clients/total`, `clients/maximum` | The sessions, connected or not, and the most a reading found |
+| `clients/connected`, `clients/active` | The sessions a client is connected to |
+| `clients/disconnected`, `clients/inactive` | The others |
+| `clients/expired` | The sessions that ended by their Session Expiry Interval |
+| `subscriptions/count` | The subscriptions |
+| `retained messages/count` | The topics with a retained message |
+| `messages/stored`, `store/messages/count`, `store/messages/bytes` | The messages stored, each once however many receivers it has, and the bytes of their payloads |
+| `messages/received`, `messages/sent` | The MQTT packets of every kind |
+| `bytes/received`, `bytes/sent` | Their bytes, without those of TLS |
+| `publish/messages/received`, `publish/messages/sent` | The PUBLISH packets |
+| `publish/bytes/received`, `publish/bytes/sent` | The bytes of their payloads |
+| `publish/messages/dropped` | The copies that found no room: beyond `max_queued_messages`, or at QoS 0 in the output of their receiver |
+| `connections/socket/count` | The connections accepted at a listener |
+| `load/<what>/1min`, `5min`, `15min` | How much a count grows in a minute, as an average over that time, with two decimals. `<what>`: `messages/received`, `messages/sent`, `publish/received`, `publish/sent`, `publish/dropped`, `bytes/received`, `bytes/sent`, `sockets` (the connections accepted), `connections` (the CONNECT packets) |
+
+They are live messages at QoS 0, made from memory: nothing is stored. A new
+subscription is given every value as it was last read, with RETAIN 1, if its
+Retain Handling asks for retained messages. Each reading then sends the values
+that changed. While no client subscribes to them, the broker does not wake up
+to read them.
+
+A subscription to `#` does not match them (MQTT-4.7.2-1), and no client may
+publish on them. The access rules say who reads them, as for any topic; a rule
+for `#` does not include them, one for `$SYS/#` does. Without an access file,
+every client may read them.
 
 ## Durable obligations delivered at QoS 0
 
