@@ -2822,7 +2822,9 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
         // Nobody reads the messages: the limit lets all of them wait.
         let room = 4 * receivers * MESSAGES;
         let lines = format!("mqttiumd_max_stored_messages {room}\n");
-        let broker = Broker::configured(&lines, &["--storage-mode", mode]);
+        let connections = CONNECTIONS.to_string();
+        let options = ["--storage-mode", mode, "--max-connections", &connections];
+        let broker = Broker::configured(&lines, &options);
         matching_sessions(&broker, "flow", receivers - 1, "flow/#", "flow/+");
         matching_sessions(&broker, "few", 1, "few/#", "few/+");
         elapsed(start, &format!("{receivers} receivers"));
