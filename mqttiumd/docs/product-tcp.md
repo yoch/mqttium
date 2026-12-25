@@ -153,7 +153,7 @@ what bounds the connections (`written`, `global_max_clients`, `open files` or
 how many it has room for:
 
 ```text
-mqttiumd: limits: global_max_clients 100000 (written), mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 100000 (1 per client), connections 8192 (memory); the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 163111 messages of one receiver and 23301 Wills
+mqttiumd: limits: global_max_clients 100000 (written), max_inflight_messages 20, mqttiumd_max_subscriptions 500000 (5 per client), mqttiumd_max_subscriptions_per_client 16384, mqttiumd_max_stored_messages 1000000 (10 per client), mqttiumd_max_retained_messages 4096, mqttiumd_max_wills 100000 (1 per client), mqttiumd_max_receivers 100000 (1 per client), connections 8192 (memory); the 268435456 bytes of mqttiumd_stored_messages_limit 25% hold at most 163111 messages of one receiver and 23301 Wills
 ```
 
 `mqttiumd_stored_messages_limit` (`--stored-messages-limit` on the command
