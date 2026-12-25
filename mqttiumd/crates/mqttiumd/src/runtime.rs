@@ -10762,9 +10762,8 @@ impl Runtime<'_> {
         Ok(())
     }
     /// Queues the receipt maintenance owed once it is due
-    /// (`maintenance_due`): under high-throughput traffic, receipts
-    /// accumulate up to one full `MAX_COLLECTION_ROWS` sweep or one tick
-    /// after the last flush; urgent maintenance goes at once.
+    /// (`maintenance_due`): at once if it is urgent, as when it would start
+    /// a collection, else one tick after the last one.
     fn schedule_maintenance(&mut self) {
         let now = self.clock_now();
         if self.maintenance_due(now).is_some_and(|due| due <= now) {

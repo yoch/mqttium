@@ -145,6 +145,11 @@ impl State {
         })
     }
 
+    /// Whether a maintenance would start a collection.
+    fn collects(&self) -> bool {
+        self.enabled && self.pending.is_none() && self.next_collection().is_some()
+    }
+
     pub(super) fn apply_issued(&mut self, entry: Option<Entry>) -> Result<(), CoreFault> {
         if let Some(entry) = entry {
             if self.entries.len() >= RECEIPT_WINDOW {
@@ -300,6 +305,12 @@ impl Owner {
     #[must_use]
     pub fn collection_ready(&self) -> bool {
         self.receipts.enabled && self.receipts.registered
+    }
+
+    /// Whether a receipt maintenance asked for now would start a collection.
+    #[must_use]
+    pub fn collection_due(&self) -> bool {
+        self.receipts.collects()
     }
 
     /// Bounded transport correlation for the current collector attempt and
@@ -790,6 +801,40 @@ mod tests {
         }
         let closure = state.next_collection().unwrap().closure;
         assert_eq!(closure.through.get(), u64::from(MAX_COLLECTION_ROWS));
+    }
+
+    /// Commands that wait for their answer make no collection due, however many
+    /// they are, nor do the receipts that a collection under way does not take.
+    #[test]
+    fn a_collection_is_due_when_it_would_start() {
+        let mut state = state();
+        for sequence in 1..=u64::from(MAX_COLLECTION_ROWS) {
+            let entry = entry(&state, sequence, sequence != 1);
+            state.apply_issued(Some(entry)).unwrap();
+        }
+        assert!(!state.collects(), "the first command has no answer");
+        let ReceiptOrigin {
+            incarnation,
+            epoch,
+            owner,
+        } = state.acknowledged.origin;
+        let first = OperationId::new(incarnation, epoch, owner, OperationSeq::new(1));
+        state.consume(Some(first)).unwrap();
+        assert!(state.collects());
+        let effect = EffectId {
+            epoch,
+            owner,
+            sequence: EffectSeq::new(1),
+        };
+        let flight = Flight {
+            collection: state.next_collection().unwrap(),
+            answers: Answers::new(effect),
+            effect,
+            deadline: DeadlineToken::new(1),
+        };
+        let activate = false;
+        state.apply(Change::Submit { flight, activate }).unwrap();
+        assert!(!state.collects(), "one is under way");
     }
 
     /// Whichever kind the receipts that wait for a collection are of, each kind

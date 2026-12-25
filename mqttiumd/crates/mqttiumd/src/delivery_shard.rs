@@ -4591,9 +4591,7 @@ impl DeliveryShardWorker {
         }
         let urgent = self.receipt_pressure_blocked
             || crate::mono::since(self.last_maintenance_flush) >= IDLE_TICK
-            || self.owner.receipt_status().is_some_and(|(_, span, _)| {
-                span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS)
-            });
+            || self.owner.collection_due();
         if !urgent {
             return;
         }
