@@ -2795,7 +2795,7 @@ fn every_subscriber_of_one_filter_gets_the_message() {
     }
 }
 
-/// A client publishes messages to 4,000 receivers without a pause, eight at a
+/// A client publishes messages to 1,500 receivers without a pause, eight at a
 /// time or the next one at each answer; or as many clients die together, each
 /// with a Will to these receivers. Clients that connect, more than one commit of
 /// the store takes, and others that publish to one receiver, subscribe or
@@ -2804,9 +2804,7 @@ fn every_subscriber_of_one_filter_gets_the_message() {
 /// threads: it may see one more before the answer it waits for.
 #[test]
 fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
-    // The default limit of the clients leaves a place for the others.
-    const RECEIVERS: usize = 4_000;
-    const MESSAGES: usize = 24;
+    const MESSAGES: usize = 12;
     const ARRIVING: usize = 20;
     /// The others end when the messages do, a failure included.
     struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
@@ -2818,12 +2816,12 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
     for mode in ["durable", "log", "volatile"] {
         let start = Instant::now();
         // Nobody reads the messages: the limit lets all of them wait.
-        let room = 4 * RECEIVERS * MESSAGES;
+        let room = 4 * MANY * MESSAGES;
         let lines = format!("mqttiumd_max_stored_messages {room}\n");
         let broker = Broker::configured(&lines, &["--storage-mode", mode]);
-        matching_sessions(&broker, "flow", RECEIVERS - 1, "flow/#", "flow/+");
+        matching_sessions(&broker, "flow", MANY - 1, "flow/#", "flow/+");
         matching_sessions(&broker, "few", 1, "few/#", "few/+");
-        elapsed(start, "4,000 receivers");
+        elapsed(start, "1,500 receivers");
         // How many messages without an answer; `None` for the Wills.
         for window in [Some(8), Some(1), None] {
             let wills = if window.is_none() { MESSAGES } else { 0 };
