@@ -575,7 +575,7 @@ impl ComesBack {
         other.until_pong();
         before.send(&publish(level, qos, b"back/t", 7, b"first"));
         assert_eq!(before.until_pong(), [], "conformance-guard: message-waits");
-        let mut back = Client::resuming(&broker, level, b"back");
+        let back = Client::resuming(&broker, level, b"back");
         let mut comes = Self {
             broker,
             level,
