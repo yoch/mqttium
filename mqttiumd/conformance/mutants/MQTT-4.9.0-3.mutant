@@ -1,11 +1,11 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index ced239a..204cce6 100644
+index 852177c8f..18b0fe3a3 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3746,6 +3746,20 @@ impl Owner {
-         if self.control_collision(connection, packet) {
-             return protocol_error(draft);
-         }
+@@ -4070,6 +4070,20 @@ impl Owner {
+             session: session.id,
+             generation: connection,
+         };
 +        // MUTANT MQTT-4.9.0-3: an inbound QoS 1 or QoS 2 PUBLISH is not
 +        // processed while the connection's send quota is zero.
 +        if matches!(packet, InboundPacket::Publish { qos, .. } if *qos != Qos::AtMostOnce)

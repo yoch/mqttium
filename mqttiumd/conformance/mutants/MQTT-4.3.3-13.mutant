@@ -1,17 +1,17 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 97c626349..bbd33a856 100644
+index 852177c8f..f4461ff67 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -937,6 +937,8 @@ struct Slot {
-     /// A known durable lifecycle cut cancelled this session's own exchange.
-     /// Unknown command knowledge remains here until its receipt is consumed.
-     retired: bool,
+@@ -949,6 +949,8 @@ struct Slot {
+     /// is in `slot_by_key` no more, and only waits for the answer of the store,
+     /// which it tells nobody.
+     replaced: bool,
 +    /// MUTANT MQTT-4.3.3-13: original message expiry recorded for this exchange.
 +    expiry: Option<MessageExpiry>,
  }
  
  impl Slot {
-@@ -5213,7 +5215,19 @@ impl Owner {
+@@ -5525,7 +5527,19 @@ impl Owner {
                          }
                      }
                  } else {
@@ -32,7 +32,7 @@ index 97c626349..bbd33a856 100644
                      Change::End {
                          slot: index,
                          finished,
-@@ -5991,13 +6005,13 @@ impl Owner {
+@@ -6312,13 +6326,13 @@ impl Owner {
                  let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                  let op = in_flight.operation;
                  let Some(Input::Packet {
@@ -48,18 +48,18 @@ index 97c626349..bbd33a856 100644
                  // Committed, it ends the older ones of its topic.
                  if retain {
                      self.pubsub.retained.admitted_behind(&in_flight, &topic);
-@@ -6019,6 +6033,7 @@ impl Owner {
-                     release_preparations: 0,
-                     state: SlotState::AdmissionPending(in_flight, topic),
+@@ -6342,6 +6356,7 @@ impl Owner {
                      retired: false,
+                     digest,
+                     replaced: false,
 +                    expiry,
                  })?;
                  if !inline_claims.is_empty() {
                      let Some(Input::Packet {
-@@ -6585,6 +6600,7 @@ impl Owner {
-                     release_preparations: 0,
-                     state: SlotState::AwaitPubrel,
+@@ -6878,6 +6893,7 @@ impl Owner {
                      retired: false,
+                     digest: None,
+                     replaced: false,
 +                    expiry: None,
                  })?;
              }
