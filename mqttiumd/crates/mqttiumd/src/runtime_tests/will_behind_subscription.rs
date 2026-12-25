@@ -619,7 +619,7 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
             assert!(Instant::now() < deadline, "the transport ends");
             thread::sleep(Duration::from_millis(1));
         }
-        // The first change is answered, which wakes the line.
+        // The first change is answered: the step of that answer wakes the line.
         gate.grant();
         runtime.writer_results().unwrap();
         let lost =
@@ -632,13 +632,14 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         );
         assert!(runtime.owner.outbox().free_slots() <= 64 - 17, "{state}");
         assert!(!lost(runtime) && !runtime.lifecycle.is_empty(), "{state}");
+        assert_eq!(runtime.deferred_retries, 0, "{state}");
         DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
         runtime.drain_inputs().unwrap();
         assert!(lost(runtime), "the box was not handed on: {state}");
-        // The close used the first wake. A step of this pass granted another.
+        // The close used that wake.
         assert_eq!(
             DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get),
-            2,
+            1,
             "the change that waits was tried twice for one wake"
         );
         gate.free();
