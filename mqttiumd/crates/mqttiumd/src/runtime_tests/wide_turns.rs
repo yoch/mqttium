@@ -2,7 +2,7 @@
 //! (`runtime/wide_line.rs`, model `MWideTurns`). The store takes its turns when
 //! the test lets it: one such message is alone in its commit.
 use super::qos0_beside_commands::{AT_LEAST_ONCE, DISCONNECT, Held, passing};
-use super::qos0_order::{KEPT, client, payloads, publish, settle, subscribe};
+use super::qos0_order::{KEPT, PLAIN, client, payloads, publish, settle, subscribe};
 use super::*;
 use mqttiumd_contract::wide::MIN_WIDE_TARGETS;
 
@@ -22,6 +22,10 @@ struct World<'r, 'w> {
     gate: Arc<TurnGate>,
     /// The wide messages whose commit the runtime knows.
     stored: usize,
+    /// The CONNECTs that waited when a wide message was given to the store. The
+    /// store may still take them first here, for it takes nothing until its
+    /// next turn.
+    passed: usize,
 }
 
 /// As many sessions as a wide command needs subscribe to `WIDE`, and leave.
@@ -70,6 +74,7 @@ fn with_receivers_in(gate: Arc<TurnGate>, writer: TestWriter, test: impl Fn(Worl
             runtime,
             gate,
             stored: 0,
+            passed: 0,
         });
     });
 }
@@ -97,8 +102,13 @@ impl World<'_, '_> {
         while still < 20 {
             let before = self.runtime.progress;
             let in_flight = self.runtime.owner.wide_commands_full();
+            let gone = self.runtime.owner.wide_commands();
+            let waiting = self.runtime.lifecycle.opens_waiting() + self.runtime.will_connects.len();
             pump(self.runtime);
             self.stored += usize::from(in_flight && !self.runtime.owner.wide_commands_full());
+            if self.runtime.owner.wide_commands() != gone {
+                self.passed += waiting;
+            }
             still = if self.runtime.progress == before {
                 still + 1
             } else {
@@ -220,6 +230,7 @@ fn the_others_wait_for_one_wide_message() {
         let done: Vec<&dyn Fn(&World<'_, '_>) -> bool> = done.iter().map(|d| &**d).collect();
         let before = world.stored_before(&done);
         assert!(before.iter().all(|&stored| stored <= 1), "{before:?}");
+        assert_eq!(world.passed, 0, "the second went before some CONNECTs");
         let last = world.stored_before(&[&|world| world.stored(publisher, 8)]);
         assert_eq!(last, [8], "nothing is lost, one at a time");
     });
@@ -343,8 +354,8 @@ fn a_connect_is_counted_from_its_first_step() {
     });
 }
 
-/// Others connect all the time: only those that waited when the place was free
-/// go before the next wide message.
+/// Others connect all the time, each before the one before it has gone: only
+/// those that waited when the place was free go before the next wide message.
 #[test]
 fn clients_that_connect_without_a_pause_do_not_hold_a_wide_message() {
     with_receivers(|mut world| {
@@ -352,22 +363,43 @@ fn clients_that_connect_without_a_pause_do_not_hold_a_wide_message() {
         world.gate.close();
         world.publishes(publisher, WIDE, 1);
         world.publishes(publisher, WIDE, 2);
-        world.serve();
-        let mut arrived = Vec::new();
-        for n in 0..12 {
-            arrived.push(world.arrives(&format!("arriving-{n}")));
+        let mut arrived = vec![world.arrives("arriving")];
+        while !world.stored(publisher, 2) {
+            assert!(arrived.len() <= 8, "behind {} CONNECTs", arrived.len());
             world.serve();
-            if world.stored(publisher, 2) {
-                break;
-            }
-            world.turn();
+            world.gate.grant_turn();
+            // The answers of that turn are not applied yet.
+            arrived.push(world.arrives(&format!("arriving-{}", arrived.len())));
+            world.serve();
         }
-        assert!(
-            world.stored(publisher, 2),
-            "behind {} CONNECTs",
-            arrived.len()
-        );
-        assert!(arrived.len() <= 8, "behind {} CONNECTs", arrived.len());
+    });
+}
+
+/// The others leave no pass without work: the next wide message goes once they
+/// have had the core for as long as the last one held it.
+#[test]
+fn a_wide_message_goes_though_no_pass_is_empty() {
+    with_receivers(|mut world| {
+        let (publisher, _told) = world.client("publisher");
+        let (small, _small) = world.client("small");
+        world.gate.close();
+        world.publishes(publisher, WIDE, 1);
+        world.publishes(publisher, WIDE, 2);
+        world.serve();
+        assert!(world.runtime.owner.wide_commands_full());
+        assert_eq!(world.runtime.wide.len(), 1, "aside");
+        let gone = world.runtime.owner.wide_commands();
+        world.gate.free();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while world.runtime.owner.wide_commands() == gone {
+            assert!(Instant::now() < deadline, "it waits for an empty pass");
+            // As a socket is read: only with room. The turns of the receivers
+            // fill the queue at first.
+            if world.runtime.ordinary_room() >= 2 {
+                publish(world.runtime, small, PLAIN, FEW, b'x');
+            }
+            pump(world.runtime);
+        }
     });
 }
 
@@ -385,6 +417,13 @@ fn a_client_that_leaves_waits_for_its_own_wide_messages() {
         (world.runtime)
             .packet(publisher, DISCONNECT, Vec::new())
             .unwrap();
+        // The third could go beside the first. It goes behind the second.
+        let session = world.runtime.peers[&publisher].session.unwrap();
+        let third = InboundPacketId::new(3).unwrap();
+        world.turns_until("the third goes", |world| {
+            world.runtime.owner.exchange(session, third).is_some()
+        });
+        assert!(world.stored(publisher, 2), "in this order");
         world.gate.free();
         until(world.runtime, |r| !r.peers.contains_key(&publisher));
         // The turns of the receivers fill the lane, where a CONNECT needs room.

@@ -14,7 +14,11 @@
 //! The store in memory commits on the thread of the core, which reads nothing
 //! meanwhile, and a pass reads a bounded part of what came. So after each of
 //! these messages the others have the core first: until a pass finds nothing to
-//! do for them, and for as long as that message held it at most.
+//! do for them, and for as long as that message held it at most. The two other
+//! stores have the same rule and do not need it: the core served the others
+//! during the commit. There the next message waits for the turns of the
+//! receivers of the last one, by calculation 77 ms for 100,000 of them, beside
+//! a commit of 450 ms.
 //!
 //! In that line one of them waits as any packet does for what holds every
 //! stored message (a subscription change or a session command with the store, no

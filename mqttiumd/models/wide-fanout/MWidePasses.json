@@ -32,7 +32,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
-          "test": "clients_that_connect_without_a_pause_do_not_hold_a_wide_message"
+          "test": "a_wide_message_goes_though_no_pass_is_empty"
         }
       ]
     }

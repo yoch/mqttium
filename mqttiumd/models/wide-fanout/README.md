@@ -131,4 +131,4 @@ clients that connect without a pause
 | Model action | Code | Replay |
 | - | - | - |
 | `Sends` | What comes while the store commits on the thread of the core | `a_flow_of_wide_messages_holds_nobody_for_more_than_one`, in memory |
-| `Pass` | A pass of the loop, which reads the network first; `Runtime::wide_line_turn` and `Runtime::the_others_go_on` decide once in each whether the next one goes | `clients_that_connect_without_a_pause_do_not_hold_a_wide_message` |
+| `Pass` | A pass of the loop, which reads the network first; `Runtime::wide_line_turn` and `Runtime::the_others_go_on` decide once in each whether the next one goes | `a_wide_message_goes_though_no_pass_is_empty` |
