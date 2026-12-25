@@ -2539,12 +2539,12 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
-            "test": "message_size_limit_answers_quota_exceeded_not_routed_not_closed"
+            "test": "a_payload_over_message_size_limit_is_answered_not_routed_not_closed"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Since Lot 17 a PUBACK also refuses a PUBLISH its client may not make with 0x87 (`refused_publish_codec.rs::mqtt5_refusal_carries_not_authorized`, on the wire `refused_publish_wire.rs::mqtt5_publish_on_broker_topics_refused_with_0x87_connection_kept`, nothing routed) and one whose payload is above `message_size_limit` with 0x97 (core level, `owner/routing.rs::message_size_limit_answers_quota_exceeded_not_routed_not_closed`), both PUBACK reasons; complementary citations, no claim. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_puback_carries_a_puback_reason`): a QoS 1 PUBLISH to a topic without subscribers gets a PUBACK of its identifier whose reason is a PUBACK reason (0x10 here) (`puback-reason-code`). Runtime mutant `puback-reason-not-puback`. Error PUBACK reasons are certified under MQTT-3.4.2-2/3 and the reason witnesses of `codec::reason_witnesses`. Previous note: PUBACK is written with 0x00, 0x10 (accepted without a matching subscription, record 0049), 0x97 or 0x83 only; the type cannot hold another reason."
+        "note": "Since Lot 17 a PUBACK also refuses a PUBLISH its client may not make with 0x87 (`refused_publish_codec.rs::mqtt5_refusal_carries_not_authorized`, on the wire `refused_publish_wire.rs::mqtt5_publish_on_broker_topics_refused_with_0x87_connection_kept`, nothing routed) and one whose payload is above `message_size_limit` with 0x97 (core level, `owner/routing.rs::a_payload_over_message_size_limit_is_answered_not_routed_not_closed`), both PUBACK reasons; complementary citations, no claim. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_puback_carries_a_puback_reason`): a QoS 1 PUBLISH to a topic without subscribers gets a PUBACK of its identifier whose reason is a PUBACK reason (0x10 here) (`puback-reason-code`). Runtime mutant `puback-reason-not-puback`. Error PUBACK reasons are certified under MQTT-3.4.2-2/3 and the reason witnesses of `codec::reason_witnesses`. Previous note: PUBACK is written with 0x00, 0x10 (accepted without a matching subscription, record 0049), 0x97 or 0x83 only; the type cannot hold another reason."
       },
       {
         "id": "MQTT-3.4.2-2",
@@ -2603,12 +2603,12 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
-            "test": "message_size_limit_answers_quota_exceeded_not_routed_not_closed"
+            "test": "a_payload_over_message_size_limit_is_answered_not_routed_not_closed"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Not claimed: the reason added in Lot 17, Not authorized, is written [0x50,3,id,0x87] (`refused_publish_codec.rs::mqtt5_refusal_carries_not_authorized`, complementary), outside the certified witness; and a payload above `message_size_limit` is refused with 0x97 at QoS 2 (core level, `owner/routing.rs::message_size_limit_answers_quota_exceeded_not_routed_not_closed`). Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::every_pubrec_reason_is_a_pubrec_reason_code`, native): the PUBREC the runtime writes for each reason representable before Lot 17 is exactly [0x50,2,id] (success), [0x50,3,id,0x97] and [0x50,3,id,0x83] (`pubrec-reasons`), and Packet Identifier not found (0x92, a PUBCOMP code) is refused. Runtime mutant `pubrec-quota-code`: 0x93 for quota. Previous note: The encoder refuses a PUBREC with 0x92; 0x00, 0x97 and 0x83 are the only others it can write. A PUBREC that accepts is always 0x00, also for a publication without a matching subscription (record 0049)."
+        "note": "Not claimed: the reason added in Lot 17, Not authorized, is written [0x50,3,id,0x87] (`refused_publish_codec.rs::mqtt5_refusal_carries_not_authorized`, complementary), outside the certified witness; and a payload above `message_size_limit` is refused with 0x97 at QoS 2 (core level, `owner/routing.rs::a_payload_over_message_size_limit_is_answered_not_routed_not_closed`). Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::every_pubrec_reason_is_a_pubrec_reason_code`, native): the PUBREC the runtime writes for each reason representable before Lot 17 is exactly [0x50,2,id] (success), [0x50,3,id,0x97] and [0x50,3,id,0x83] (`pubrec-reasons`), and Packet Identifier not found (0x92, a PUBCOMP code) is refused. Runtime mutant `pubrec-quota-code`: 0x93 for quota. Previous note: The encoder refuses a PUBREC with 0x92; 0x00, 0x97 and 0x83 are the only others it can write. A PUBREC that accepts is always 0x00, also for a publication without a matching subscription (record 0049)."
       },
       {
         "id": "MQTT-3.5.2-2",
