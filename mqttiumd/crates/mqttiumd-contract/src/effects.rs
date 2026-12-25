@@ -2939,6 +2939,34 @@ mod tests {
         }
     }
 
+    /// An effect that waits for the store leaves by itself between two scans.
+    /// The next scan no longer counts it, and offers what was behind it.
+    #[test]
+    fn an_effect_that_leaves_by_itself_hides_nothing_from_the_next_scan() {
+        let sink = |commands, shared| Mixed {
+            commands,
+            wire_full: 0,
+            shared,
+            offers: Vec::new(),
+        };
+        for first in [Kind::Command, Kind::Deadline] {
+            let kinds = [first, Kind::Close];
+            let mut outbox = outbox_of(0, 2);
+            publish(&mut outbox, &kinds, 0);
+            one_scan(&mut outbox, &kinds, sink(0, 0));
+            let (mut store, token) = (sink(1, 1), DeadlineToken::new(1));
+            let report = match first.effect() {
+                Effect::ResolveAndFence { operation } => {
+                    outbox.dispatch_session_controls(&mut store, Some((operation, token)))
+                }
+                _ => outbox.dispatch_receipt_controls(&mut store, effect(9).id(), token),
+            };
+            assert_eq!((report.accepted, sequences(&outbox)), (1, vec![1]));
+            let report = outbox.dispatch_past_the_store(&mut sink(0, 1));
+            assert_eq!(report.accepted, 1, "{first:?}: the close is not offered");
+        }
+    }
+
     /// Puts the effects of `kinds` in the box, from the place `first`.
     fn publish(outbox: &mut Outbox, kinds: &[Kind], first: usize) {
         let key = outbox.reserve(slots(kinds.len() - first)).expect("room");
