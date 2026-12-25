@@ -53,6 +53,8 @@ mod room_tests;
 mod tls;
 #[cfg(test)]
 mod turn_tests;
+#[cfg_attr(not(test), expect(dead_code, reason = "no listener offers it yet"))]
+mod ws;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
