@@ -326,6 +326,8 @@ pub(crate) struct Tallies {
     /// Loom: the planted omission (`loom_tests`).
     #[cfg(all(loom, test))]
     planted: std::sync::atomic::AtomicU8,
+    /// The copies that had no room, since the start (`Events::copies_dropped`).
+    dropped: AtomicU64,
 }
 
 /// The fast counters. Loom models the first two: the protocol is the same
@@ -364,6 +366,7 @@ impl Tallies {
             wake: std::sync::OnceLock::new(),
             #[cfg(all(loom, test))]
             planted: std::sync::atomic::AtomicU8::new(0),
+            dropped: AtomicU64::new(0),
         }
     }
 
@@ -1291,6 +1294,19 @@ impl Events {
         }
         self.write(kind, fields())
     }
+    /// `copies` of messages find no room for their receivers.
+    #[inline]
+    pub(crate) fn count_dropped(&self, copies: u64) {
+        self.tallies.dropped.fetch_add(copies, Ordering::Relaxed);
+    }
+
+    /// The copies that found no room since the start: at QoS 0, that of a
+    /// connection or of the messages in transit; at QoS 1 and 2, that of
+    /// `max_queued_messages`.
+    pub(crate) fn copies_dropped(&self) -> u64 {
+        self.tallies.dropped.load(Ordering::Relaxed)
+    }
+
     /// `receivers` lose a message published at QoS 0, `target` if it is
     /// told alone. Counted and not written, it counts once for each.
     pub(crate) fn qos0_dropped(
@@ -1301,6 +1317,12 @@ impl Events {
         reason: Qos0DropReason,
     ) -> io::Result<()> {
         const KIND: &str = "qos0_dropped";
+        if matches!(
+            reason,
+            Qos0DropReason::CapacityExceeded | Qos0DropReason::OutputSaturated
+        ) {
+            self.count_dropped(u64::from(receivers.max(1)));
+        }
         if self.level == Level::Ops
             && let Some(index) = fast_tally_index(KIND)
         {

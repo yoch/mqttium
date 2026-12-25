@@ -80,7 +80,7 @@ impl Connection {
     /// connection, is written. Returns the record of it that was asked for.
     pub(crate) fn live_is_written(&self, frame: Write) -> Option<LiveEnd> {
         let (mut reports, mut left) = (Vec::new(), live::Left::default());
-        Kept::from(frame).written(&mut reports, &mut left);
+        Kept::from(frame).written(&mut reports, &mut left, &mut Traffic::default());
         self.core.say_left(&mut left);
         reports.pop().map(|report| match report {
             Report::Written(Written::Live(end)) => *end,

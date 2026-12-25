@@ -4262,6 +4262,7 @@ impl Runtime<'_> {
         for (session, count) in journal.taken.drain(..) {
             let held = journal.pending.get_or_insert_default(session);
             held.1 = held.1.saturating_add(count);
+            self.events.count_dropped(count);
         }
         if journal.pending.is_empty() {
             return Ok(());

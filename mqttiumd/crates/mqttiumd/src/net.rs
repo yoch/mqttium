@@ -51,6 +51,7 @@ mod room_loom_tests;
 #[cfg(all(test, not(loom)))]
 mod room_tests;
 mod tls;
+mod traffic;
 #[cfg(test)]
 mod turn_tests;
 
@@ -59,6 +60,7 @@ pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
 
 use intake::Reads;
 use reactor::{Driven, Link, Reactors, Turn};
+pub(crate) use traffic::Traffic;
 
 pub const INPUT_SLOTS: usize = 32;
 pub const OUTPUT_SLOTS: usize = 256;
@@ -497,6 +499,8 @@ pub(crate) struct Kept {
     correlation: Option<(EffectId, ConnectionKey)>,
     report: WriteReport,
     bytes: usize,
+    /// Of a PUBLISH: the bytes of its payload.
+    payload: Option<usize>,
     live: Option<LiveFrame>,
 }
 
@@ -505,6 +509,7 @@ impl From<Write> for Kept {
     fn from(frame: Write) -> Self {
         Self {
             bytes: frame.total_len(),
+            payload: frame.published(),
             correlation: frame.correlation,
             report: frame.report,
             live: frame.live,
@@ -515,8 +520,9 @@ impl From<Write> for Kept {
 impl Kept {
     /// Every byte of the frame left.
     #[inline]
-    fn written(self, reports: &mut Vec<Report>, left: &mut Left) {
+    fn written(self, reports: &mut Vec<Report>, left: &mut Left, traffic: &mut Traffic) {
         let (correlation, bytes) = (self.correlation, self.bytes);
+        traffic.sent(bytes, self.payload);
         if let Some(live) = self.live {
             let recorded = self.report != WriteReport::None;
             let origin = live.origin();
@@ -576,6 +582,13 @@ impl Write {
     #[must_use]
     pub fn total_len(&self) -> usize {
         self.bytes.len() + self.payload.as_ref().map_or(0, SharedBytes::len)
+    }
+
+    /// Of a PUBLISH, the length of its payload, which is never in `bytes`.
+    #[inline]
+    fn published(&self) -> Option<usize> {
+        let publish = self.bytes.first().is_some_and(|first| first >> 4 == 3);
+        publish.then(|| self.payload.as_ref().map_or(0, SharedBytes::len))
     }
 
     #[inline]
@@ -673,6 +686,8 @@ pub(crate) struct ReactorScratch {
     pub(crate) reports_batch: Vec<Report>,
     /// What this turn has done of the live messages (`ConnCore::say_left`).
     pub(crate) left: Left,
+    /// What the thread has carried (`traffic`).
+    pub(crate) traffic: Traffic,
     /// The record a TLS transport sealed, before its first write: at most
     /// one record (`tls::Next::Sealed`).
     pub(crate) ciphertext: Vec<u8>,
@@ -687,6 +702,7 @@ impl ReactorScratch {
             coalesce_bytes: Vec::with_capacity(COALESCE_BYTES),
             reports_batch: Vec::with_capacity(BURST),
             left: Left::default(),
+            traffic: Traffic::default(),
             ciphertext: Vec::new(),
         }
     }
@@ -4534,6 +4550,13 @@ pub(crate) use reactor::{
     pause, read_bytes,
 };
 
+/// What the connections of the process have carried.
+pub(crate) fn carried() -> Traffic {
+    Reactors::shared()
+        .map(Reactors::traffic)
+        .unwrap_or_default()
+}
+
 /// Defers the wake-ups of the reactor threads until the guard is dropped.
 /// A caller that serves many lanes in one pass pays one wake-up per thread
 /// instead of one per lane. A deferred wake-up is late, never lost.
@@ -6625,7 +6648,8 @@ impl Active {
         });
         let whole = whole.count();
         for kept in kept.drain(..whole) {
-            kept.written(reports, left);
+            // The connection has ended: the sums of the thread are not here.
+            kept.written(reports, left, &mut Traffic::default());
         }
         kept
     }
@@ -6981,8 +7005,11 @@ impl Task {
                                         serde_json::json!({ "frames": [frame_id(frame.correlation)] }),
                                     )
                                 });
-                                Kept::from(frame)
-                                    .written(&mut scratch.reports_batch, &mut scratch.left);
+                                Kept::from(frame).written(
+                                    &mut scratch.reports_batch,
+                                    &mut scratch.left,
+                                    &mut scratch.traffic,
+                                );
                                 if scratch.reports_batch.len() >= BURST {
                                     self.core.flush_reports(
                                         &mut scratch.reports_batch,
@@ -7086,8 +7113,11 @@ impl Task {
                             progressed = true;
                             written += total;
                             for frame in scratch.write_batch.drain(..) {
-                                Kept::from(frame)
-                                    .written(&mut scratch.reports_batch, &mut scratch.left);
+                                Kept::from(frame).written(
+                                    &mut scratch.reports_batch,
+                                    &mut scratch.left,
+                                    &mut scratch.traffic,
+                                );
                             }
                             if scratch.reports_batch.len() >= BURST {
                                 self.core
@@ -7232,7 +7262,11 @@ impl Task {
                     credit_record("Complete", serde_json::json!({ "frames": frames }))
                 });
                 let active = self.active.take().expect("frame written above");
-                Kept::from(active.frame).written(&mut scratch.reports_batch, &mut scratch.left);
+                Kept::from(active.frame).written(
+                    &mut scratch.reports_batch,
+                    &mut scratch.left,
+                    &mut scratch.traffic,
+                );
             } else {
                 #[cfg(feature = "model-trace")]
                 self.core.trace("task", || {
@@ -7240,7 +7274,11 @@ impl Task {
                 });
                 let completed = self.active.take().expect("active batch");
                 for kept in completed.batch {
-                    kept.written(&mut scratch.reports_batch, &mut scratch.left);
+                    kept.written(
+                        &mut scratch.reports_batch,
+                        &mut scratch.left,
+                        &mut scratch.traffic,
+                    );
                 }
             }
             progressed = true;
@@ -7350,6 +7388,7 @@ impl Task {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
                         heard_packet = true;
+                        scratch.traffic.packets_received += 1;
                     }
                     let to_core = credit.is_none() || !is_shard_ack(&packet);
                     source.allowed.ends(&packet, to_core);
@@ -7500,7 +7539,10 @@ impl Driven for Task {
         #[cfg(not(test))]
         let input_held = false;
         if !input_held {
-            progress |= self.input_turn(scratch)?;
+            let before = self.parser.consumed;
+            let turned = self.input_turn(scratch);
+            scratch.traffic.read(before, self.parser.consumed);
+            progress |= turned?;
         }
         let settled = !input_held
             && !self.read_owed
@@ -8235,6 +8277,7 @@ mod tests {
             correlation: Some((effect, connection)),
             report: WriteReport::Complete,
             bytes,
+            payload: None,
             live: None,
         }
     }

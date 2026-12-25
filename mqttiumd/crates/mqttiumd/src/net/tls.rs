@@ -1158,7 +1158,11 @@ impl Task {
         let (count, progress) = match self.core.send_bytes(&scratch.ciphertext, &[]) {
             Ok(count) if count == scratch.ciphertext.len() => {
                 for frame in scratch.write_batch.drain(..) {
-                    Kept::from(frame).written(&mut scratch.reports_batch, &mut scratch.left);
+                    Kept::from(frame).written(
+                        &mut scratch.reports_batch,
+                        &mut scratch.left,
+                        &mut scratch.traffic,
+                    );
                 }
                 return Ok(true);
             }
@@ -1341,10 +1345,18 @@ impl Task {
         }
         let completed = output.take().expect("the frame written");
         if completed.batch.is_empty() {
-            Kept::from(completed.frame).written(&mut scratch.reports_batch, &mut scratch.left);
+            Kept::from(completed.frame).written(
+                &mut scratch.reports_batch,
+                &mut scratch.left,
+                &mut scratch.traffic,
+            );
         }
         for kept in completed.batch {
-            kept.written(&mut scratch.reports_batch, &mut scratch.left);
+            kept.written(
+                &mut scratch.reports_batch,
+                &mut scratch.left,
+                &mut scratch.traffic,
+            );
         }
         Ok(true)
     }
@@ -1436,6 +1448,7 @@ impl Task {
                 Ok(Some(packet)) => {
                     if matches!(packet, Incoming::Packet { .. }) {
                         heard_packet = true;
+                        scratch.traffic.packets_received += 1;
                     }
                     let to_core = credit.is_none() || !is_shard_ack(&packet);
                     allowed.ends(&packet, to_core);
@@ -1631,7 +1644,10 @@ impl Task {
         if waits && !held {
             self.core.give_room()?;
         }
-        progress |= self.input_turn(scratch)?;
+        let before = self.machine.parser.consumed;
+        let turned = self.input_turn(scratch);
+        (scratch.traffic).read(before, self.machine.parser.consumed);
+        progress |= turned?;
         // Nothing a follow-up turn could act on without an event: the read
         // debt is paid (EAGAIN or a short rest), the TLS state holds no
         // plaintext (`wants_read`, checked whatever ended the turn), no frame or control record is pending, no lane is
