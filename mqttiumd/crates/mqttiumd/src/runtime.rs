@@ -1434,7 +1434,11 @@ impl Peer {
         }
         let span = Duration::from_millis(keep_alive_ms(self.keep_alive));
         let (after, asks) = match self.io.judge_unread(span, asked) {
-            None => return self.io.heard_mark() != mark,
+            None => {
+                // Read meanwhile: its clock starts again with these bytes.
+                self.read_deferred = ReadDeferral::NONE;
+                return self.io.heard_mark() != mark;
+            }
             Some(net::JudgedAgain::After(after)) => (after, false),
             Some(net::JudgedAgain::Asked(after)) => (after, true),
         };

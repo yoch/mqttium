@@ -88,6 +88,12 @@ enum Judged {
 }
 
 impl Look {
+    /// How long its system may still be silent before it is asked: its last answer
+    /// came some time ago.
+    fn may_be_silent_for(self, span: Duration) -> Duration {
+        span.saturating_sub(self.answer).max(LATER)
+    }
+
     /// For a client that may be silent for `span`, and whose system may have been
     /// `asked`, for the time that it has.
     fn judged(self, span: Duration, asked: bool) -> Judged {
@@ -137,7 +143,7 @@ impl Connection {
                 span - look.bytes + Duration::from_millis(1),
             )),
             Judged::Silent => None,
-            Judged::Blocked => Some(JudgedAgain::After(span)),
+            Judged::Blocked => Some(JudgedAgain::After(look.may_be_silent_for(span))),
             Judged::Ask => {
                 let questions = TcpKeepalive::new()
                     .with_time(question(span))
@@ -234,6 +240,11 @@ mod tests {
             assert_eq!(look.judged(span, true), asked, "{what}, asked");
             let in_time = Duration::from_secs(90);
             assert_eq!(look.judged(in_time, true), speaks, "{what}, in time");
+            if first == blocked {
+                let again = look.may_be_silent_for(span);
+                assert_eq!(look.answer + again, span, "{what}, from its answer");
+            }
+            assert_eq!(look.may_be_silent_for(look.answer), LATER);
         }
     }
 

@@ -1114,7 +1114,7 @@ socket:
   is there, for a little more than half a Keep Alive, 6 seconds at least. A link that is
   cut for less than half a Keep Alive ends no client. Without an answer it is closed,
   at 2.1 Keep Alive, or a little later if some output waited for it. With one it is
-  not, and is judged again after another one and a half Keep Alive.
+  not, and is judged again one and a half Keep Alive after it.
 
 A client that only waits for a PINGRESP, and sends nothing meanwhile, is silent too: the
 answer to its PINGREQ may wait behind packets that the broker does not read yet.
