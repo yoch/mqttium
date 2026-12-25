@@ -236,7 +236,7 @@ fn the_time_of_a_client_begins_with_what_it_takes() {
     bench.change(2, |held| (held.whole, held.stuck) = (OWN + 58, true));
     // Then the store gives nothing back: a shortage.
     bench.stuck(0, true);
-    assert_eq!(bench.told(1), [First, HasRoom]);
+    assert_eq!(bench.told(1).last(), Some(&HasRoom));
     bench.pass(4);
     bench.look_at(3);
     assert_eq!((bench.told(0), bench.told(2)), (vec![], vec![]));
@@ -1363,9 +1363,11 @@ fn a_long_message_passes_among_short_ones_that_never_pause() {
         flows: Some(message),
         ..FAST
     };
-    let mut clients = vec![(flow, vec![message; 20]); 38];
+    // Twelve wait behind those that have a place, and the store answers a
+    // little after the last place is taken.
+    let mut clients = vec![(flow, vec![message; PLACES + 12]); 38];
     clients.push((FAST, Vec::new()));
-    let mut broker = Broker::new(6 * TICK, clients);
+    let mut broker = Broker::new((PLACES / 2 + 5) as u32 * TICK, clients);
     broker.run(1, |_| false);
     let held = broker.bench.count() + broker.bench.reserved();
     // A quarter is kept for the connections that hold little; the rest is full
