@@ -37,7 +37,8 @@ common line for the session commands in flight. While a change is with the store
 no stored message goes, small or wide: a wide message whose turn has come waits
 for its end as the others do, and keeps its turn. The Wills to that many
 receivers are one more client of wide messages, whose messages wait in the store
-with nothing behind them.
+with nothing behind them. Their turn ends without a message when all have been
+read and none needs the place, as that of a client whose receivers have gone.
 
 Of `MWidePasses`:
 

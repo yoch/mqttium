@@ -21,9 +21,6 @@ const MOST_WITHOUT_A_TURN: u32 = super::routing::DEFAULT_TARGETS as u32;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WillDeferredReason {
     Fanout,
-    /// It has more receivers than an ordinary command lists, and waits for the
-    /// turn of the Wills.
-    WidePlace,
     ReceiptCapacity,
     StoreRefusal,
 }
@@ -256,6 +253,12 @@ pub(super) enum Change {
         /// The Will is read again from the same place.
         again: bool,
         retry: Option<DeadlineToken>,
+    },
+    /// The Will has more receivers than an ordinary command lists, and waits for
+    /// the turn of the Wills, which owes the next read of it. That is the
+    /// ordinary course: nothing is said of it.
+    WaitsForTurn {
+        to: GoesOn,
     },
     /// The Will finds no receipt: its page ends there, and the pass goes on
     /// with it once there is one.
@@ -556,7 +559,8 @@ impl Owner {
             GoesOn::Page(intent.id)
         };
         let change = self.plan_will(read, intent, to, draft, oracle)?;
-        if let Change::Page { to, .. } | Change::Submit { to, .. } = &change
+        if let Change::Page { to, .. } | Change::WaitsForTurn { to } | Change::Submit { to, .. } =
+            &change
             && matches!(to, GoesOn::Page(_))
         {
             draft.progress = Progress::ContinuationScheduled;
@@ -676,13 +680,7 @@ impl Owner {
             ) {
                 Ok(selected) => selected,
                 Err(super::routing::Refusal::Capacity) if most < max_targets => {
-                    // Without a delay: their turn owes the read.
-                    return Ok(Change::Page {
-                        to,
-                        deferred: Some((intent.id, WillDeferredReason::WidePlace)),
-                        again: false,
-                        retry: None,
-                    });
+                    return Ok(Change::WaitsForTurn { to });
                 }
                 Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
                 Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
@@ -983,7 +981,6 @@ impl Owner {
                 self.wills.deferred = deferred;
                 let reason = deferred.map(|(_, reason)| reason);
                 self.wills.fanout |= reason == Some(WillDeferredReason::Fanout);
-                self.wills.wide |= reason == Some(WillDeferredReason::WidePlace);
                 // The one that waited for a receipt is no longer there, or
                 // not for this.
                 self.receipts.will_waits &= again;
@@ -991,6 +988,11 @@ impl Owner {
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
+            }
+            Change::WaitsForTurn { to } => {
+                self.will_pass_goes_on(to)?;
+                self.wills.wide = true;
+                self.receipts.will_waits = false;
             }
             Change::Wait { will, retry } => {
                 self.wills.read = None;

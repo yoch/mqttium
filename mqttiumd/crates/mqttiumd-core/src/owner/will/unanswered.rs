@@ -3,8 +3,8 @@
 //! client, and on its topic only the copies at QoS 0: the other Wills go on.
 
 use super::super::*;
+use super::MAX_UNANSWERED;
 use super::capacity_wake::{CONN, admission, applied, bytes, will, world};
-use super::{MAX_UNANSWERED, WillDeferredReason};
 use crate::contract::ids::LogicalTime;
 use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions};
 use crate::contract::will::WillIntent;
@@ -387,8 +387,7 @@ fn a_will_to_many_receivers_waits_for_the_turn_of_the_wills() {
     let few = stored.pop().expect("the last");
     stored_next(&mut owner, &[&stored[..], &[few.clone()]].concat(), &few);
     assert!(passes(&mut owner, &stored).is_none());
-    let waits = Some((stored[2].id, WillDeferredReason::WidePlace));
-    assert_eq!(owner.will_status().deferred, waits);
+    assert_eq!(owner.will_status().deferred, None, "nothing is short");
     first.receipt(&mut owner, StoreOutcome::Committed(first.facts));
     assert!(!owner.wide_commands_full());
     for next in 1..=2 {
