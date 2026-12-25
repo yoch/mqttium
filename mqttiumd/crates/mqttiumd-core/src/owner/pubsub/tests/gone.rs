@@ -2,6 +2,7 @@
 //! wrong: it stays, and the message leaves the memory.
 use super::fenced_delivery::{closes, key, persisted, qos2_ack, sent};
 use super::*;
+use crate::contract::live::Qos0Frame;
 use crate::contract::message_expiry::ExpiredDelivery;
 
 const NONE: StoreOutcome = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
@@ -29,7 +30,7 @@ fn sends(effects: &[(EffectId, Effect)], index: u32) -> bool {
     effects.iter().any(|(_, effect)| match effect {
         Effect::EmitPublish { delivery: sent, .. }
         | Effect::EmitQos0 {
-            origin: Qos0Origin::Consumed { delivery: sent, .. },
+            frame: Qos0Frame::Stored { delivery: sent, .. },
             ..
         } => *sent == delivery(index),
         _ => false,

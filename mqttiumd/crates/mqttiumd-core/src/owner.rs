@@ -47,6 +47,7 @@ use crate::contract::ids::{
     OutboundPacketId, PayloadId, PayloadSeq, PublicationId, PublicationSeq, RequestId, RequestSeq,
     Revision, RunEpoch, SessionId, StoreIncarnation,
 };
+use crate::contract::live::{LiveFrame, Qos0Frame};
 use crate::contract::outcome::{
     CommitFacts, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
@@ -77,7 +78,7 @@ mod shard;
 mod will;
 pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
 pub use pubsub::{
-    LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
+    Freed, LiveMessage, MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW, RECEIVER_BYTES,
 };
 pub use sessions::{
     LIFECYCLE_OPEN_RESERVE, LifecycleProfile, LifecycleRoom, MAX_CONCURRENT_SESSION_OPENS,
@@ -3355,7 +3356,7 @@ impl Owner {
         draft: &mut Draft,
         effect: EffectId,
         connection: ConnectionKey,
-        origin: crate::contract::pubsub::Qos0Origin,
+        frame: LiveFrame,
         input: &mut Option<Input>,
     ) -> Result<(), CoreFault> {
         let Some(Input::Packet {
@@ -3380,7 +3381,7 @@ impl Owner {
             effect,
             Effect::EmitQos0 {
                 connection,
-                origin,
+                frame: Qos0Frame::Live(frame),
                 cause: DeliveryCause::LiveExact,
                 retain: false,
                 topic,
@@ -3627,6 +3628,17 @@ impl Owner {
                 connection,
                 reason,
             } => self.plan_qos0_refusal(*effect, *connection, *reason, draft),
+            Input::LiveRefused {
+                connection,
+                origin,
+                bytes,
+                reason,
+            } => self.plan_live_refused(*connection, *origin, *bytes, *reason, draft),
+            Input::OutputGone {
+                connection,
+                gone,
+                waited,
+            } => self.plan_output_gone(*connection, *gone, *waited, draft),
             Input::ConnectionSettings {
                 connection,
                 receive_maximum,
@@ -5696,8 +5708,15 @@ impl Owner {
         }
         let lent = match &*change {
             Change::Pubsub(pubsub::Change::Qos0Direct {
-                effect, inflight, ..
-            }) => Some((*effect, inflight.connection, inflight.origin)),
+                effect,
+                publication,
+                to,
+                bytes,
+                ..
+            }) => {
+                let (publication, bytes) = (*publication, *bytes);
+                Some((*effect, *to, LiveFrame::Whole { publication, bytes }))
+            }
             _ => None,
         };
         // An inline claim takes the PUBLISH's bytes when it is applied: the
@@ -5713,11 +5732,8 @@ impl Owner {
         if let Some((persist, false)) = admitted {
             Self::lend_admitted_payload(draft, persist, input, false)?;
         }
-        // Those two know their connection, on the usual path.
-        let known = matches!(
-            change,
-            Change::Pubsub(pubsub::Change::Written { .. } | pubsub::Change::Qos0Done { .. })
-        );
+        // That one knows its connection, on the usual path.
+        let known = matches!(change, Change::Pubsub(pubsub::Change::Written { .. }));
         let passed = match input.as_ref() {
             Some(&Input::FrameResult {
                 effect,
@@ -5735,8 +5751,8 @@ impl Owner {
         if let Some((operation, queue)) = draft.queue_planned.take() {
             self.apply_queue(operation, *queue, oracle);
         }
-        if let Some((effect, connection, origin)) = lent {
-            Self::emit_lent_qos0(draft, effect, connection, origin, input)?;
+        if let Some((effect, connection, frame)) = lent {
+            Self::emit_lent_qos0(draft, effect, connection, frame, input)?;
         }
         if let Some((persist, true)) = admitted {
             Self::lend_admitted_payload(draft, persist, input, true)?;

@@ -214,6 +214,9 @@ impl Flow {
     }
 
     fn applied(&mut self, input: Input) {
+        let Some(input) = self.world.ends(input) else {
+            return;
+        };
         let outcome = self.step(input);
         assert!(
             matches!(outcome, StepOutcome::Applied { .. }),

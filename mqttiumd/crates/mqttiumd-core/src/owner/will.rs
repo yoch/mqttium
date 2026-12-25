@@ -5,7 +5,7 @@
 //! consumes the exact Pending intent in the same transaction as publication.
 use super::pubsub::LiveMessage;
 use super::*;
-use crate::contract::pubsub::Qos0Origin;
+use crate::contract::pubsub::LiveOrigin;
 use crate::contract::will::{WillIntent, WillPublication, WillState};
 
 /// The work a Will's page is charged besides the selection of its receivers.
@@ -633,7 +633,7 @@ impl Owner {
         if retain || !connected.is_empty() {
             let message = LiveMessage {
                 access_revision: self.access_revision(),
-                origin: Qos0Origin::Will { will: intent.id },
+                origin: LiveOrigin::Will { will: intent.id },
                 topic: intent.spec.topic.clone(),
                 payload: intent.spec.payload.clone(),
                 expiry: None,

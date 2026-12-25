@@ -43,7 +43,7 @@ use alloc::vec::Vec;
 
 use super::pubsub::{LiveMessage, Lost};
 use super::*;
-use crate::contract::pubsub::{Qos0DropReason, Qos0Origin, VolatilePublicationId};
+use crate::contract::pubsub::{LiveOrigin, Qos0DropReason, VolatilePublicationId};
 
 /// Whose messages a queue keeps in order.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -380,7 +380,7 @@ impl Qos0Queues {
     /// (`VolatileQueue::give_way`), up to a sixteenth of the room goes with
     /// them, so that the next message does not ask again. Returns the origin of
     /// the first, and how many receivers lose one.
-    fn give_way(&mut self, room: u64) -> Option<(Qos0Origin, u32)> {
+    fn give_way(&mut self, room: u64) -> Option<(LiveOrigin, u32)> {
         if self.taken <= room {
             return None;
         }
@@ -400,7 +400,7 @@ impl Qos0Queues {
         let mut most: BinaryHeap<_> = (queues.iter().enumerate())
             .map(|(index, giving)| (giving.queue.waiting, index))
             .collect();
-        let mut lost: Option<(Qos0Origin, u32)> = None;
+        let mut lost: Option<(LiveOrigin, u32)> = None;
         let mut closed = Vec::new();
         while let Some((_, index)) = most.pop() {
             let giving = &mut queues[index];
@@ -703,7 +703,7 @@ impl Owner {
         }
     }
 
-    fn lose_behind(&mut self, origin: Qos0Origin, receivers: u32) {
+    fn lose_behind(&mut self, origin: LiveOrigin, receivers: u32) {
         self.pubsub.volatile.lose(Lost {
             origin,
             target: None,
@@ -828,8 +828,8 @@ impl Owner {
 }
 
 /// The origin of a message that `connection` published.
-pub(super) fn origin(connection: ConnectionKey, ingress_order: u64) -> Qos0Origin {
-    Qos0Origin::Volatile {
+pub(super) fn origin(connection: ConnectionKey, ingress_order: u64) -> LiveOrigin {
+    LiveOrigin::Volatile {
         publication: VolatilePublicationId {
             source: connection,
             ingress_order,

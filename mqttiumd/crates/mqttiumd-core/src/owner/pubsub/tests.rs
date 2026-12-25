@@ -2,9 +2,9 @@
 #[test]
 fn a_live_message_reaches_its_clients_in_any_order() {
     let clients = [2, 5, 9].map(SessionId::new);
-    let shared = alloc::sync::Arc::new(super::QueuedMessage::from(super::LiveMessage {
+    let shared = alloc::sync::Arc::new(LiveContent::from(super::LiveMessage {
         access_revision: 0,
-        origin: Qos0Origin::Volatile {
+        origin: LiveOrigin::Volatile {
             publication: super::VolatilePublicationId {
                 source: ConnectionKey {
                     session: SessionId::new(1),
@@ -40,12 +40,13 @@ fn a_live_message_reaches_its_clients_in_any_order() {
 impl super::VolatileQueue {
     pub(in crate::owner) fn to_vec(
         &self,
-    ) -> (
-        alloc::vec::Vec<super::InFlightVolatile>,
-        alloc::vec::Vec<Volatile>,
-    ) {
-        let inflight: alloc::vec::Vec<super::InFlightVolatile> =
-            self.inflight.values().cloned().collect();
+    ) -> (alloc::vec::Vec<super::LaneMarks>, alloc::vec::Vec<Volatile>) {
+        let marks = self.sent.iter().map(|(generation, sent)| {
+            let lane = self.lanes.get(generation);
+            let asked = lane.is_some_and(|lane| lane.asked);
+            (*generation, sent.given, sent.gone, asked)
+        });
+        let marks = marks.collect();
         let mut queued = alloc::vec::Vec::with_capacity(self.parked_len + self.pending.len());
         queued.extend(
             self.lanes
@@ -53,7 +54,7 @@ impl super::VolatileQueue {
                 .flat_map(|lane| lane.parked.iter().cloned()),
         );
         queued.extend(self.pending.iter().cloned());
-        (inflight, queued)
+        (marks, queued)
     }
 
     /// What its messages count.
@@ -6685,7 +6686,6 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
     );
 
     // First QOS0_WINDOW publishes emit Effect::EmitQos0 directly without Effect::Continue.
-    let mut emitted_effects = alloc::vec::Vec::new();
     for seq in 1..=(QOS0_WINDOW as u64) {
         let effects = apply(
             &mut owner,
@@ -6705,11 +6705,10 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
             },
         );
         assert_eq!(effects.len(), 1);
-        let (eid, Effect::EmitQos0 { payload, .. }) = &effects[0] else {
+        let (_, Effect::EmitQos0 { payload, .. }) = &effects[0] else {
             panic!("expected direct EmitQos0 at seq {seq}, got {effects:?}");
         };
         assert_eq!(payload.as_slice(), &seq.to_be_bytes());
-        emitted_effects.push(*eid);
     }
 
     // Message QOS0_WINDOW + 1 must spill into VolatileQueue::pending -> park via Continue.
@@ -6735,6 +6734,17 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
     let (_, Effect::Continue { continuation }) = spill[0] else {
         panic!("expected Continue when window full, got {spill:?}");
     };
+    // It waits, and its lane is looked at.
+    let waits = apply(
+        &mut owner,
+        Input::Continue {
+            continuation,
+            budget: WorkUnits::new(64),
+        },
+    );
+    let [(_, Effect::Continue { continuation })] = waits[..] else {
+        panic!("expected a look at the lane, got {waits:?}");
+    };
     let parked = apply(
         &mut owner,
         Input::Continue {
@@ -6742,21 +6752,20 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
             budget: WorkUnits::new(64),
         },
     );
-    assert!(parked.is_empty());
+    let [(_, Effect::AwaitOutput { connection, point })] = parked[..] else {
+        panic!("expected the output to be asked, got {parked:?}");
+    };
+    // The topic and the payload are eight bytes each.
+    const HALF: u16 = QOS0_WINDOW as u16 / 2;
+    assert_eq!(point, OutputMark::new(HALF, u64::from(HALF) * 16));
 
-    // Completing the first emitted frame wakes the parked spillover message in order.
+    // Half of those emitted have left: the parked spillover message follows.
     let done = apply(
         &mut owner,
-        Input::FrameResult {
-            effect: emitted_effects[0],
-            connection: ConnectionKey {
-                session: sub_session,
-                generation: sub_conn,
-            },
-            progress: FrameProgress::Written {
-                confirmed: 20,
-                total: 20,
-            },
+        Input::OutputGone {
+            connection,
+            gone: point,
+            waited: true,
         },
     );
     assert_eq!(done.len(), 1);

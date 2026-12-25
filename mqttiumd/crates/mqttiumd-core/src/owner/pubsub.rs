@@ -11,15 +11,16 @@ use crate::contract::command::{
     ClaimDelivery, ConsumeDelivery, ExpireDelivery, FinishDelivery, UpdateSubscriptions,
 };
 use crate::contract::ids::{ContinuationId, OutboundPacketId};
+pub use crate::contract::live::{Freed, LiveMessage, RECEIVER_BYTES};
+use crate::contract::live::{LiveContent, LiveFrame, OutputMark, Qos0Frame, heading_bytes};
 use crate::contract::packet::Qos2Ack;
 use crate::contract::properties::PublishProperties;
 use crate::contract::pubsub::{
-    DeliveryClaim, DeliveryDiscardReason, FilterResults, GrantedSubscriptionChange, MAX_FILTERS,
-    PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT, WorkCursor,
-    WorkItem,
+    DeliveryClaim, DeliveryDiscardReason, FilterResults, GrantedSubscriptionChange, LiveOrigin,
+    MAX_FILTERS, PubackTarget, Qos0DropReason, Qos0Origin, VolatilePublicationId, WORK_PAGE_LIMIT,
+    WorkCursor, WorkItem,
 };
 use alloc::collections::{BTreeSet, BinaryHeap, VecDeque};
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 mod retained;
 use retained::RetainedList;
@@ -99,9 +100,9 @@ impl RetainedFlight {
             return Ok(());
         }
         draft.emit(|| Effect::Qos0Dropped {
-            origin: Qos0Origin::Volatile {
+            origin: Qos0Origin::Live(LiveOrigin::Volatile {
                 publication: self.origin,
-            },
+            }),
             target: None,
             receivers: number(receivers),
             reason,
@@ -118,16 +119,6 @@ impl RetainedFlight {
 /// `receivers` as an effect tells them.
 pub(super) fn number(receivers: usize) -> u32 {
     u32::try_from(receivers).unwrap_or(u32::MAX)
-}
-
-/// What each receiver of a QoS 0 message counts beside the topic and the
-/// properties its packet carries: the start of that packet, and its records
-/// in the queue of its owner and in that of its connection.
-pub const RECEIVER_BYTES: u64 = 320;
-
-/// What the packet of a message carries beside its payload.
-fn heading_bytes(topic: &SharedBytes, properties: Option<&PublishProperties>) -> u64 {
-    (topic.len() + properties.map_or(0, PublishProperties::wire_len)) as u64
 }
 
 /// What the packet of a message carries: what a QoS 1 or 2 message counts
@@ -147,118 +138,9 @@ fn has_room(limit: u64, taken: u64, bytes: u64) -> bool {
     bytes == 0 || taken <= limit / 2 || taken.saturating_add(bytes) <= limit
 }
 
-/// A message published at QoS 0, for its connected receivers.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct LiveMessage {
-    /// The revision of the access policy they were chosen under
-    /// (`Owner::access_revision`): once it is replaced, each is judged again
-    /// as the message leaves.
-    pub access_revision: u64,
-    pub origin: Qos0Origin,
-    pub topic: SharedBytes,
-    pub payload: SharedBytes,
-    pub expiry: Option<MessageExpiry>,
-    pub properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
-}
-
-impl LiveMessage {
-    /// What each of its receivers counts.
-    fn part(&self) -> u64 {
-        RECEIVER_BYTES + heading_bytes(&self.topic, self.properties.as_deref())
-    }
-
-    /// Which of its `count` receivers is served first when there is no room
-    /// for all. It changes from one message to the next, so that a queue that
-    /// stays full does not always leave out the same ones.
-    fn first(&self, count: usize) -> usize {
-        let turn = match self.origin {
-            Qos0Origin::Volatile { publication } => publication.ingress_order,
-            Qos0Origin::Will { will }
-            | Qos0Origin::Consumed {
-                operation: will, ..
-            } => will.sequence().get(),
-        };
-        usize::try_from(turn % count as u64).unwrap_or(0)
-    }
-
-    /// What it counts with `receivers`: its payload once.
-    pub fn bytes(&self, receivers: usize) -> u64 {
-        (receivers as u64)
-            .saturating_mul(self.part())
-            .saturating_add(self.payload.len() as u64)
-    }
-}
-
-/// A live message its receivers share in the queue of one owner. Its
-/// payload is there once, whatever their number, and is counted once: with
-/// the first of its places, until the last is gone. Each place counts its
-/// part beside it.
-#[derive(Debug)]
-pub(super) struct QueuedMessage {
-    message: LiveMessage,
-    /// What each place counts (`LiveMessage::part`).
-    part: u64,
-    /// Its places in the queue. Only the owner of the queue counts them.
-    places: AtomicU32,
-    /// Those of them that are being written.
-    writing: AtomicU32,
-}
-
-impl From<LiveMessage> for QueuedMessage {
-    fn from(message: LiveMessage) -> Self {
-        Self {
-            part: message.part(),
-            message,
-            places: AtomicU32::new(0),
-            writing: AtomicU32::new(0),
-        }
-    }
-}
-
-impl PartialEq for QueuedMessage {
-    fn eq(&self, other: &Self) -> bool {
-        self.message == other.message
-    }
-}
-impl Eq for QueuedMessage {}
-
-impl QueuedMessage {
-    /// What a place counts, the only one of the message or one beside others.
-    fn place(&self, alone: bool) -> u64 {
-        self.part
-            + if alone {
-                self.message.payload.len() as u64
-            } else {
-                0
-            }
-    }
-
-    /// What its connection holds of it.
-    fn carried(&self) -> u64 {
-        self.place(true) - RECEIVER_BYTES
-    }
-
-    /// What one more place that is written adds to what is being written.
-    fn adds(&self) -> u64 {
-        self.place(self.writing.load(Relaxed) == 0)
-    }
-
-    fn enter(&self, total: &mut u64) -> Result<(), CoreFault> {
-        let place = self.place(self.places.load(Relaxed) == 0);
-        *total = total.checked_add(place).ok_or(CoreFault::StalePlan)?;
-        self.places.fetch_add(1, Relaxed);
-        Ok(())
-    }
-
-    fn leave(&self, total: &mut u64) {
-        let alone = self.places.fetch_sub(1, Relaxed) == 1;
-        *total = total.saturating_sub(self.place(alone));
-    }
-}
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Volatile {
-    pub(super) shared: alloc::sync::Arc<QueuedMessage>,
+    pub(super) shared: alloc::sync::Arc<LiveContent>,
     pub(super) target: SessionId,
     pub(super) connection: Option<ConnectionKey>,
     /// The RETAIN bit of its frame.
@@ -301,7 +183,7 @@ impl Live {
 
 impl Volatile {
     fn message(&self) -> &LiveMessage {
-        &self.shared.message
+        self.shared.message()
     }
 
     fn expiry(&self) -> Option<MessageExpiry> {
@@ -309,78 +191,10 @@ impl Volatile {
     }
 }
 
-/// Compact accounting record for a volatile QoS 0 frame already handed to the
-/// transport (`Effect::EmitQos0`).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) struct InFlightVolatile {
-    pub(super) origin: Qos0Origin,
-    pub(super) target: SessionId,
-    pub(super) connection: ConnectionKey,
-    pub(super) expiry: Option<alloc::boxed::Box<MessageExpiry>>,
-    held: Held,
-}
-
-/// What a frame in flight counts.
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum Held {
-    /// The payload and the part of its one receiver: it went to it at once.
-    Alone(u64),
-    /// A place of a message that went through the queue.
-    Shared(alloc::sync::Arc<QueuedMessage>),
-}
-
-impl Held {
-    /// What its connection holds of it.
-    fn carried(&self) -> u64 {
-        match self {
-            Self::Alone(bytes) => *bytes - RECEIVER_BYTES,
-            Self::Shared(shared) => shared.carried(),
-        }
-    }
-
-    /// It is given to its connection: `total` is what is being written.
-    fn given(&self, total: &mut u64) {
-        let bytes = match self {
-            Self::Alone(bytes) => *bytes,
-            Self::Shared(shared) => {
-                let adds = shared.adds();
-                shared.writing.fetch_add(1, Relaxed);
-                adds
-            }
-        };
-        *total = total.saturating_add(bytes);
-    }
-
-    /// It is no longer being written.
-    fn ended(&self, total: &mut u64) {
-        let bytes = match self {
-            Self::Alone(bytes) => *bytes,
-            Self::Shared(shared) => {
-                shared.writing.fetch_sub(1, Relaxed);
-                shared.adds()
-            }
-        };
-        *total = total.saturating_sub(bytes);
-    }
-}
-
-impl InFlightVolatile {
-    fn from_volatile(item: Volatile) -> Result<Self, CoreFault> {
-        let connection = item.connection.ok_or(CoreFault::StalePlan)?;
-        Ok(Self {
-            origin: item.message().origin,
-            target: item.target,
-            connection,
-            expiry: item.expiry().map(alloc::boxed::Box::new),
-            held: Held::Shared(item.shared),
-        })
-    }
-}
-
 /// Volatile QoS 0 frames the owner lets one connection have emitted and
 /// not yet written, failed or refused (record 0063). The output queue of a
 /// connection is bounded and drops a QoS 0 frame it cannot hold: the owner
-/// emits a window and the next frames as their writes complete. The
+/// emits a window and the next frames as these leave (`Lane`). The
 /// product's queue has 256 places; the window leaves thirty-two of them to
 /// acknowledgements and to QoS 1 and 2 publications. It is several times
 /// what one publisher adds in a turn of the runtime, so a connection that
@@ -390,12 +204,11 @@ pub const QOS0_WINDOW: usize = 224;
 /// The bytes of these frames that end the window before their number does:
 /// messages of 1 KiB fill both. Below it one more message leaves, whatever its
 /// length. What is being written cannot give way to another message, so the
-/// limit of a connection grows only with what it takes. The written frames come
-/// back to the owner once in a turn of the runtime, so a connection gets in one
-/// what it may have in flight. One that was given as much as its limit, and has
-/// written it all while others waited for it, may have twice as much the next
-/// time, as far as `VolatileQueue::free` goes. It is back here once nothing is
-/// left for it.
+/// limit of a connection grows only with what it takes. The owner looks at it
+/// once in a turn of the runtime, so a connection gets in one what it may have
+/// in flight. One that was given as much as its limit, and has written it all
+/// while others waited for it, may have twice as much the next time, as far as
+/// `VolatileQueue::free` goes. It is back here once nothing is left for it.
 ///
 /// Written means that the system has taken it, not that the client has read it.
 /// So the limit of a client that reads nothing grows too, to these bytes and as
@@ -409,60 +222,87 @@ pub const MAX_OUTGOING_WINDOW: u16 = 256;
 /// Past it the oldest is dropped with `OutputSaturated`.
 pub(super) const QOS0_PARKED: usize = 1_024;
 
+/// From that number on, a lane asks its output for the first place and not for
+/// half of the window: what it does not know of does not cost it a message.
+const QOS0_PRESSED: usize = QOS0_PARKED - QOS0_WINDOW / 2;
+
 /// Consumed QoS 0 deliveries one connection may have being written. Each
 /// is consumed in the store before its frame is emitted, so its frame must
 /// find a place in the output queue.
 pub const QOS0_CONSUMED_WINDOW: usize = 16;
 
-/// The volatile deliveries of one connection generation: how many are in
-/// flight, and those that wait for the window, oldest first.
+/// The live messages of a connection: all that it was given since it began, and
+/// how far its output had got when it was last asked.
+///
+/// Nobody reports a message that has left, and the output is asked only when
+/// one has to wait (`Effect::AwaitOutput`). So what is said here to be written
+/// is that, or more.
+#[derive(Clone, Copy, Debug)]
+struct LiveSent {
+    session: SessionId,
+    given: OutputMark,
+    gone: OutputMark,
+}
+
+impl LiveSent {
+    /// Whether its window takes one more frame, with at most `bytes` in flight.
+    fn has_window(self, bytes: u64) -> bool {
+        let (frames, writing) = self.given.since(self.gone);
+        usize::from(frames) < QOS0_WINDOW && writing < bytes
+    }
+
+    /// The point of its output from which it does, at most `bytes` in flight.
+    fn first_place(self, bytes: u64) -> OutputMark {
+        const LAST: u16 = QOS0_WINDOW as u16 - 1;
+        let (frames, writing) = self.given.since(self.gone);
+        let over = writing.saturating_sub(bytes.saturating_sub(1));
+        (self.gone).plus(frames.saturating_sub(LAST), over)
+    }
+}
+
+/// The volatile deliveries that wait for the window of a connection, oldest
+/// first. There is a lane only while some do, or while it waits for something.
 #[derive(Debug, Default)]
 struct Lane {
-    window: usize,
-    /// The bytes in flight.
-    writing: u64,
-    /// How many it may have, if that is more than `QOS0_BYTES`.
+    /// How many bytes it may have in flight, if that is more than `QOS0_BYTES`.
     grown: u64,
-    /// Those written since it last had none in flight.
-    taken: u64,
     parked: VecDeque<Volatile>,
     /// The bytes that wait.
     waiting: u64,
     /// Whether the lane is in `VolatileQueue::ready`.
     ready: bool,
+    /// Whether it has asked for its output, and has no answer yet.
+    asked: bool,
     /// Whether it is closed: nothing leaves it (`Qos0Hold`).
     held: bool,
 }
 
 impl Lane {
-    /// Whether its window takes one more frame (`VolatileQueue::free`).
-    fn has_window(&self, free: u64) -> bool {
-        self.has_window_with(0, 0, free)
+    /// Whether the oldest that waits is to be looked at, with what it waits for
+    /// out of the way: the lane is not among those to serve already.
+    fn rests(&self) -> bool {
+        !self.parked.is_empty() && !self.ready
     }
 
-    /// Whether it does once `frames` more of `bytes` are in flight.
-    fn has_window_with(&self, frames: usize, bytes: u64, free: u64) -> bool {
-        self.window + frames < QOS0_WINDOW
-            && self.writing.saturating_add(bytes) < self.grown.min(free).max(QOS0_BYTES)
-    }
-
-    /// Whether a waiting delivery can be served once a frame of `bytes` ends:
-    /// there is one, and the lane is not already among those to serve.
-    fn wakes_without(&self, bytes: u64, free: u64) -> bool {
-        let writing = self.writing.saturating_sub(bytes);
-        !self.parked.is_empty()
-            && !self.ready
-            && !self.held
-            && self.window <= QOS0_WINDOW
-            && writing < self.grown.min(free).max(QOS0_BYTES)
+    /// If nothing waits any more, and nobody asks for the output to be empty
+    /// (`VolatileQueue::rests_at`), it is a client at rest again now.
+    fn shrinks(&mut self) {
+        if self.parked.is_empty() {
+            self.grown = 0;
+        }
     }
 }
+
+/// Tests: a connection, what it was given, how far its output had got, and
+/// whether its lane waits for it.
+#[cfg(test)]
+pub(super) type LaneMarks = (ConnectionGeneration, OutputMark, OutputMark, bool);
 
 /// Messages lost for want of room, not told yet (`Qos0Dropped`).
 #[derive(Debug)]
 pub(super) struct Lost {
     /// That of the first one.
-    pub(super) origin: Qos0Origin,
+    pub(super) origin: LiveOrigin,
     /// Its receiver, if it is alone.
     pub(super) target: Option<SessionId>,
     pub(super) receivers: u32,
@@ -498,23 +338,31 @@ pub(super) struct Qos0Hold {
 
 #[derive(Debug)]
 pub(super) struct VolatileQueue {
+    /// How many may wait.
     capacity: usize,
     pending: VecDeque<Volatile>,
-    inflight: ScopedSeqMap<EffectId, InFlightVolatile>,
+    /// For each connection that was given a message.
+    sent: SeqMap<ConnectionGeneration, LiveSent>,
     lanes: SeqMap<ConnectionGeneration, Lane>,
-    /// The lanes whose oldest waiting delivery can leave or be dropped, in
-    /// the order they became so: each is served one delivery in its turn.
+    /// The lanes whose oldest waiting delivery is to be looked at: it leaves, is
+    /// dropped, or waits for the output. Each is served one delivery in its
+    /// turn.
     ready: VecDeque<ConnectionGeneration>,
     parked_len: usize,
     /// What those that wait in a lane weigh, each as if no other shared its
     /// payload.
     parked_bytes: u64,
-    /// What the deliveries of the queue count (`QueuedMessage`).
+    /// What the live messages in memory count, waiting or being written.
     bytes: u64,
-    /// What those in flight count, a payload that they share once.
+    /// What those being written count, a payload that they share once.
     writing: u64,
+    /// All that has come back from those who write, as they last said it. It is
+    /// out of the two above.
+    freed: Freed,
     /// What the continuation has to tell before it serves.
     lost: VecDeque<Lost>,
+    /// Those that wait and have an expiry. That of a frame is judged by whoever
+    /// writes it.
     expiring_count: usize,
 }
 
@@ -523,20 +371,22 @@ impl VolatileQueue {
         Self {
             capacity,
             pending: VecDeque::new(),
-            inflight: ScopedSeqMap::with_limit(capacity),
+            sent: SeqMap::with_limit(max_sessions),
             lanes: SeqMap::with_limit(max_sessions),
             ready: VecDeque::new(),
             parked_len: 0,
             parked_bytes: 0,
             bytes: 0,
             writing: 0,
+            freed: Freed::default(),
             lost: VecDeque::new(),
             expiring_count: 0,
         }
     }
 
+    /// Those that wait.
     pub(super) fn len(&self) -> usize {
-        self.pending.len() + self.inflight.len() + self.parked_len
+        self.pending.len() + self.parked_len
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -545,24 +395,32 @@ impl VolatileQueue {
 
     /// Of the `count` receivers of one more message, how many the queue has
     /// room for within `limit` bytes: its `payload` once and a `part` each.
-    /// An empty queue takes one whatever it counts: nothing that leaves
-    /// would ever make room for a message longer than the limit.
+    /// With no message in memory, it takes one whatever it counts: nothing that
+    /// leaves would ever make room for a message longer than the limit.
     fn room(&self, count: usize, payload: u64, part: u64, limit: u64) -> usize {
         let left = limit.saturating_sub(self.taken_bytes().saturating_add(payload));
         count
             .min(self.capacity - self.len())
             .min(usize::try_from(left / part).unwrap_or(usize::MAX))
-            .max(usize::from(self.is_empty() && count > 0))
+            .max(usize::from(self.taken_bytes() == 0 && count > 0))
     }
 
     fn taken_bytes(&self) -> u64 {
         self.bytes
     }
 
+    /// All that has come back from those who write, `freed` since the start.
+    fn freed(&mut self, freed: Freed) {
+        let before = core::mem::replace(&mut self.freed, freed);
+        let left = |bytes: u64, now: u64, before| bytes.saturating_sub(now.wrapping_sub(before));
+        self.bytes = left(self.bytes, freed.memory, before.memory);
+        self.writing = left(self.writing, freed.writing, before.writing);
+    }
+
     /// What the connections may still have in flight beyond `QOS0_BYTES` each:
     /// half of `limit` for them all, so that the other half stays for what
     /// waits, which gives way. One gets no more than what it leaves: a quarter
-    /// if it is alone. Each may pass this by one message (`plan_qos0_continue`).
+    /// if it is alone.
     fn free(&self, limit: u64) -> u64 {
         (limit / 2).saturating_sub(self.writing)
     }
@@ -625,10 +483,10 @@ impl VolatileQueue {
                     break;
                 }
             }
-            let item = self.drop_oldest(generation)?;
+            let (origin, target) = self.drop_oldest(generation)?;
             self.lose(Lost {
-                origin: item.message().origin,
-                target: Some(item.target),
+                origin,
+                target: Some(target),
                 receivers: 1,
                 reason: Qos0DropReason::OutputSaturated,
             });
@@ -645,15 +503,15 @@ impl VolatileQueue {
     /// place, and the payloads that no other place keeps. O(deliveries that
     /// wait).
     fn loose(&self) -> u64 {
-        let mut waiting: BTreeMap<*const QueuedMessage, (u32, &QueuedMessage)> = BTreeMap::new();
+        let mut waiting: BTreeMap<_, (usize, &alloc::sync::Arc<LiveContent>)> = BTreeMap::new();
         for item in self.lanes.values().flat_map(|lane| &lane.parked) {
-            let shared = &*item.shared;
-            waiting.entry(shared).or_insert((0, shared)).0 += 1;
+            let content = alloc::sync::Arc::as_ptr(&item.shared);
+            waiting.entry(content).or_insert((0, &item.shared)).0 += 1;
         }
         (waiting.values())
             .map(|(parked, shared)| {
-                let whole = *parked == shared.places.load(Relaxed);
-                shared.place(whole) + shared.part * u64::from(parked - 1)
+                let whole = *parked == alloc::sync::Arc::strong_count(shared);
+                shared.place(whole) + shared.place(false) * (*parked as u64 - 1)
             })
             .sum()
     }
@@ -682,36 +540,54 @@ impl VolatileQueue {
         }
     }
 
-    /// The connections that have deliveries in flight, and all that they hold.
-    /// O(frames in flight).
-    fn holders(&self) -> alloc::vec::Vec<Holder> {
-        let writing: BTreeMap<_, _> = (self.inflight.iter())
-            .map(|(_, item)| (item.connection.generation, item.connection))
-            .collect();
-        (writing.into_iter())
-            .filter_map(|(generation, connection)| {
-                let lane = self.lanes.get(&generation)?;
-                Some(Holder {
-                    connection,
-                    room: Room {
-                        bytes: lane.writing.saturating_add(lane.waiting),
-                        places: lane.window + lane.parked.len(),
-                    },
-                })
-            })
-            .collect()
+    /// The connections that have deliveries in flight, and the room of all that
+    /// they hold. `gone`: how far their outputs are now, if they have one.
+    /// O(connections).
+    fn holders(
+        &self,
+        gone: impl Fn(ConnectionKey) -> Option<OutputMark>,
+    ) -> alloc::vec::Vec<Holder> {
+        let holder = |(generation, sent): (&ConnectionGeneration, &LiveSent)| {
+            let connection = ConnectionKey {
+                session: sent.session,
+                generation: *generation,
+            };
+            let gone = gone(connection).unwrap_or(sent.gone);
+            let writing = sent.given.since(gone).1;
+            let lane = self.lanes.get(generation);
+            let (waiting, places) = lane.map_or((0, 0), |lane| (lane.waiting, lane.parked.len()));
+            let bytes = writing.saturating_add(waiting);
+            let room = Room { bytes, places };
+            (sent.given != gone).then_some(Holder { connection, room })
+        };
+        self.sent.iter().filter_map(holder).collect()
     }
 
-    pub(super) fn push_pending(&mut self, item: Volatile) -> Result<(), CoreFault> {
-        if self.len() >= self.capacity {
+    /// The receivers of one message enter the queue. `room` said how many may.
+    pub(super) fn admit(
+        &mut self,
+        items: impl ExactSizeIterator<Item = Volatile>,
+    ) -> Result<(), CoreFault> {
+        if self.len().saturating_add(items.len()) > self.capacity {
             return Err(CoreFault::StalePlan);
         }
-        item.shared.enter(&mut self.bytes)?;
-        if item.expiry().is_some() {
-            self.expiring_count += 1;
+        let count = items.len();
+        for (n, item) in items.enumerate() {
+            if n == 0 {
+                self.bytes = (self.bytes)
+                    .checked_add(item.message().bytes(count))
+                    .ok_or(CoreFault::StalePlan)?;
+            }
+            self.expiring_count += usize::from(item.expiry().is_some());
+            self.pending.push_back(item);
         }
-        self.pending.push_back(item);
         Ok(())
+    }
+
+    /// Whether a delivery that comes to wait at `generation` is looked at there:
+    /// the lane waits for nothing yet.
+    fn looks(&self, generation: ConnectionGeneration) -> bool {
+        (self.lanes.get(&generation)).is_none_or(|lane| !lane.held && !lane.asked)
     }
 
     fn front_pending(&self) -> Option<&Volatile> {
@@ -731,54 +607,161 @@ impl VolatileQueue {
         self.lost.is_empty() && self.ready.is_empty() && !self.has_pending()
     }
 
-    /// Whether the window of `generation` takes one more frame once `item` is
-    /// in flight.
-    fn has_window_after(
-        &self,
-        generation: ConnectionGeneration,
-        item: &QueuedMessage,
-        limit: u64,
-    ) -> bool {
-        let free = self.free(limit).saturating_sub(item.adds());
-        self.lanes
-            .get(&generation)
-            .is_none_or(|lane| lane.has_window_with(1, item.carried(), free))
+    /// Whether a message of `generation` may leave without waiting. What it was
+    /// given since its output last answered may have left already: one that
+    /// nothing waits for has the window of a client at rest.
+    fn open(&self, generation: ConnectionGeneration) -> bool {
+        (self.lanes.get(&generation)).is_none_or(|lane| !lane.held && lane.parked.is_empty())
+            && (self.sent.get(&generation)).is_none_or(|sent| sent.has_window(QOS0_BYTES))
     }
 
-    /// Whether a message of `generation` may leave without waiting.
-    fn open(&self, generation: ConnectionGeneration, limit: u64) -> bool {
-        self.lanes.get(&generation).is_none_or(|lane| {
-            !lane.held && lane.parked.is_empty() && lane.has_window(self.free(limit))
+    /// The bytes that `lane` may have in flight now.
+    fn window(&self, lane: &Lane, limit: u64) -> u64 {
+        lane.grown.min(self.free(limit)).max(QOS0_BYTES)
+    }
+
+    /// The point of its output that the lane of `generation` waits for before
+    /// its oldest delivery leaves, or None if its window takes it now.
+    fn awaits(&self, generation: ConnectionGeneration, limit: u64) -> Option<OutputMark> {
+        let (lane, sent) = (self.lanes.get(&generation)?, self.sent.get(&generation)?);
+        let bytes = self.window(lane, limit);
+        (!sent.has_window(bytes)).then(|| {
+            if lane.parked.len() < QOS0_PRESSED {
+                sent.gone.half_way(sent.given)
+            } else {
+                sent.first_place(bytes)
+            }
         })
+    }
+
+    /// The nearer point that the lane of `generation` waits for with one more
+    /// delivery, if that makes `QOS0_PRESSED`.
+    fn presses(&self, generation: ConnectionGeneration, limit: u64) -> Option<OutputMark> {
+        let (lane, sent) = (self.lanes.get(&generation)?, self.sent.get(&generation)?);
+        (lane.asked && lane.parked.len() + 1 == QOS0_PRESSED)
+            .then(|| sent.first_place(self.window(lane, limit)))
+    }
+
+    /// What the lane of `generation` asks of its output once it has nothing that
+    /// waits, `bytes` given with that and the output at `gone`: to say when all
+    /// has left, if it may have more in flight than a client at rest. Else a
+    /// client that stops later would keep that much.
+    fn rests_at(
+        &self,
+        generation: ConnectionGeneration,
+        bytes: Option<u64>,
+        gone: Option<OutputMark>,
+    ) -> Option<OutputMark> {
+        let (lane, sent) = (self.lanes.get(&generation)?, self.sent.get(&generation)?);
+        let given = bytes.map_or(sent.given, |bytes| sent.given.plus(1, bytes));
+        (lane.grown > 0 && gone.unwrap_or(sent.gone) != given).then_some(given)
+    }
+
+    /// The lane of `generation`.
+    fn lane(&mut self, generation: ConnectionGeneration) -> Result<&mut Lane, CoreFault> {
+        if !self.lanes.contains_key(&generation) {
+            self.lanes.insert(generation, Lane::default());
+        }
+        (self.lanes.get_mut(&generation)).ok_or(CoreFault::StalePlan)
     }
 
     /// Closes the lane of `generation` (`Qos0Hold`).
     fn hold(&mut self, generation: ConnectionGeneration) {
-        let lane = self.lanes.get_or_insert_default(generation);
-        lane.held = true;
-        if core::mem::take(&mut lane.ready) {
-            self.ready.retain(|ready| *ready != generation);
+        if let Ok(lane) = self.lane(generation) {
+            lane.held = true;
+            if core::mem::take(&mut lane.ready) {
+                self.ready.retain(|ready| *ready != generation);
+            }
         }
     }
 
-    /// Whether the lane of `generation`, once open, has a message to serve.
-    pub(super) fn release_wakes(&self, generation: ConnectionGeneration, limit: u64) -> bool {
-        self.lanes.get(&generation).is_some_and(|lane| {
-            lane.held && !lane.parked.is_empty() && lane.has_window(self.free(limit))
-        })
+    /// Whether the lane of `generation` joins those to serve once what it waits
+    /// for is out of the way: its hold, its output, or both.
+    fn wakes(&self, generation: ConnectionGeneration, held: bool) -> bool {
+        (self.lanes.get(&generation)).is_some_and(|lane| lane.rests() && (held || !lane.held))
+    }
+
+    /// The oldest that waits at `generation` is to be looked at, unless it waits
+    /// for something. A lane where nothing waits, and that waits for nothing, is
+    /// over.
+    fn settle(&mut self, generation: ConnectionGeneration) {
+        let empty = (self.sent.get(&generation)).is_none_or(|sent| sent.gone == sent.given);
+        let Some(lane) = self.lanes.get_mut(&generation) else {
+            return;
+        };
+        if lane.asked || lane.held || lane.ready {
+            return;
+        }
+        if !lane.parked.is_empty() {
+            lane.ready = true;
+            self.ready.push_back(generation);
+        } else if lane.grown == 0 || empty {
+            self.lanes.remove(&generation);
+        }
     }
 
     /// Opens the lane of `generation`.
-    fn release(&mut self, generation: ConnectionGeneration, limit: u64) {
-        let wakes = self.release_wakes(generation, limit);
+    fn release(&mut self, generation: ConnectionGeneration) {
         if let Some(lane) = self.lanes.get_mut(&generation) {
             lane.held = false;
-            if wakes {
-                lane.ready = true;
-                self.ready.push_back(generation);
+        }
+        self.settle(generation);
+    }
+
+    /// The connection of `generation` has ended. Its output is over: what waits
+    /// is dropped, with no answer to wait for.
+    fn end(&mut self, generation: ConnectionGeneration) {
+        self.sent.remove(&generation);
+        if let Some(lane) = self.lanes.get_mut(&generation) {
+            (lane.held, lane.asked, lane.grown) = (false, false, 0);
+        }
+        self.settle(generation);
+    }
+
+    /// The lane served next has asked for its output (`awaits`).
+    fn ask(&mut self) -> Result<(), CoreFault> {
+        let generation = self.ready.pop_front().ok_or(CoreFault::StalePlan)?;
+        let lane = self.lanes.get_mut(&generation);
+        let lane = lane.ok_or(CoreFault::StalePlan)?;
+        (lane.ready, lane.asked) = (false, true);
+        Ok(())
+    }
+
+    /// The output of `generation` has got to `gone`. `waited`: it was not at
+    /// the point that the lane asked for yet when it did.
+    fn output_gone(&mut self, generation: ConnectionGeneration, gone: OutputMark, waited: bool) {
+        let Some(sent) = (self.sent.get_mut(&generation)).filter(|sent| gone.reaches(sent.gone))
+        else {
+            return;
+        };
+        let (_, taken) = sent.given.since(sent.gone);
+        sent.gone = gone;
+        let all = gone == sent.given;
+        if let Some(lane) = self.lanes.get_mut(&generation) {
+            let waited = core::mem::take(&mut lane.asked) && waited;
+            // It took all. Its limit held it back if it was given as much:
+            // short messages are held back by their number.
+            let limit = lane.grown.max(QOS0_BYTES);
+            if all && lane.parked.is_empty() {
+                lane.grown = 0;
+            } else if all && waited && taken >= limit {
+                lane.grown = limit.saturating_mul(2);
             }
         }
-        self.lane_done(generation);
+        self.settle(generation);
+    }
+
+    /// The output of `generation` did not take a message of `bytes`: the point
+    /// that the lane waits for may be beyond what is left.
+    fn refused(&mut self, generation: ConnectionGeneration, bytes: u64) {
+        if let Some(sent) = self.sent.get_mut(&generation) {
+            sent.given = sent.given.minus(1, bytes);
+        }
+        if let Some(lane) = self.lanes.get_mut(&generation) {
+            lane.asked = false;
+            lane.shrinks();
+        }
+        self.settle(generation);
     }
 
     /// Deliveries of `generation` that wait for its window.
@@ -799,82 +782,51 @@ impl VolatileQueue {
         self.ready.len() > 1
     }
 
-    fn generation_of(item: &Volatile) -> Result<ConnectionGeneration, CoreFault> {
-        item.connection
-            .map(|key| key.generation)
-            .ok_or(CoreFault::StalePlan)
+    /// `item` leaves the queue, dropped.
+    fn forget(&mut self, item: Volatile) {
+        self.expiring_count -= usize::from(item.expiry().is_some());
+        self.bytes = self.bytes.saturating_sub(item.shared.leave());
     }
 
-    fn forget(&mut self, item: &Volatile) {
-        item.shared.leave(&mut self.bytes);
-        if item.expiry().is_some() {
-            self.expiring_count = self.expiring_count.saturating_sub(1);
+    /// `connection` is given a message of `bytes`.
+    fn adds(&mut self, connection: ConnectionKey, bytes: u64) {
+        if let Some(sent) = self.sent.get_mut(&connection.generation) {
+            sent.given = sent.given.plus(1, bytes);
+        } else {
+            let sent = LiveSent {
+                session: connection.session,
+                given: OutputMark::new(1, bytes),
+                gone: OutputMark::default(),
+            };
+            self.sent.insert(connection.generation, sent);
         }
     }
 
-    fn forget_inflight(&mut self, item: &InFlightVolatile) {
-        item.held.ended(&mut self.writing);
-        match &item.held {
-            Held::Shared(shared) => shared.leave(&mut self.bytes),
-            Held::Alone(bytes) => self.bytes = self.bytes.saturating_sub(*bytes),
-        }
-        if item.expiry.is_some() {
-            self.expiring_count = self.expiring_count.saturating_sub(1);
-        }
+    /// `item` is given to its connection.
+    fn give(&mut self, item: &Volatile) -> Result<(), CoreFault> {
+        let connection = item.connection.ok_or(CoreFault::StalePlan)?;
+        self.expiring_count -= usize::from(item.expiry().is_some());
+        self.writing = self.writing.saturating_add(item.shared.given());
+        self.adds(connection, item.shared.carried());
+        Ok(())
     }
 
-    /// Nothing may be left for `generation`: what it had taken gives it
-    /// nothing any more.
-    fn lane_done(&mut self, generation: ConnectionGeneration) {
-        if let Some(lane) = self.lanes.get_mut(&generation)
-            && lane.window == 0
-            && lane.parked.is_empty()
-            && !lane.ready
-        {
-            lane.grown = 0;
-            if !lane.held {
-                self.lanes.remove(&generation);
-            }
-        }
-    }
-
-    /// `item` is given to its connection as the frame `effect`.
-    fn give(&mut self, effect: EffectId, item: InFlightVolatile) {
-        let lane = self.lanes.get_or_insert_default(item.connection.generation);
-        lane.window += 1;
-        lane.writing = lane.writing.saturating_add(item.held.carried());
-        item.held.given(&mut self.writing);
-        self.inflight.insert(effect, item);
-    }
-
-    fn push_inflight_direct(
-        &mut self,
-        effect: EffectId,
-        item: InFlightVolatile,
-    ) -> Result<(), CoreFault> {
-        if self.len() >= self.capacity {
-            return Err(CoreFault::StalePlan);
-        }
-        let Held::Alone(bytes) = item.held else {
-            return Err(CoreFault::StalePlan);
-        };
+    /// A message of `bytes` goes to `connection` at once, its one receiver.
+    fn give_whole(&mut self, connection: ConnectionKey, bytes: u64) -> Result<(), CoreFault> {
         self.bytes = self.bytes.checked_add(bytes).ok_or(CoreFault::StalePlan)?;
-        if item.expiry.is_some() {
-            self.expiring_count += 1;
-        }
-        self.give(effect, item);
+        self.writing = self.writing.saturating_add(bytes);
+        self.adds(connection, bytes - RECEIVER_BYTES);
         Ok(())
     }
 
-    fn promote_front_to_inflight(&mut self, effect: EffectId) -> Result<(), CoreFault> {
+    fn give_front_pending(&mut self) -> Result<(), CoreFault> {
         let item = self.pending.pop_front().ok_or(CoreFault::StalePlan)?;
-        self.give(effect, InFlightVolatile::from_volatile(item)?);
-        Ok(())
+        self.give(&item)
     }
 
     fn drop_front_pending(&mut self) -> Result<(), CoreFault> {
         let item = self.pending.pop_front().ok_or(CoreFault::StalePlan)?;
-        self.forget(&item);
+        self.forget(item);
         Ok(())
     }
 
@@ -882,13 +834,13 @@ impl VolatileQueue {
     /// connection.
     fn park_front_pending(&mut self) -> Result<(), CoreFault> {
         let item = self.pending.pop_front().ok_or(CoreFault::StalePlan)?;
-        let lane = self
-            .lanes
-            .get_or_insert_default(Self::generation_of(&item)?);
-        lane.waiting = lane.waiting.saturating_add(item.shared.carried());
+        let generation = item.connection.ok_or(CoreFault::StalePlan)?.generation;
         self.parked_bytes = (self.parked_bytes).saturating_add(item.shared.place(true));
-        lane.parked.push_back(item);
         self.parked_len += 1;
+        let lane = self.lane(generation)?;
+        lane.waiting = lane.waiting.saturating_add(item.shared.carried());
+        lane.parked.push_back(item);
+        self.settle(generation);
         Ok(())
     }
 
@@ -905,87 +857,40 @@ impl VolatileQueue {
         Ok(item)
     }
 
-    /// The oldest delivery that waits at `generation` is lost.
-    fn drop_oldest(&mut self, generation: ConnectionGeneration) -> Result<Volatile, CoreFault> {
+    /// The oldest delivery that waits at `generation` is lost. Returns the
+    /// origin of its message, and its receiver.
+    fn drop_oldest(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<(LiveOrigin, SessionId), CoreFault> {
         let item = self.pop_waiting(generation)?;
-        self.forget(&item);
-        if let Some(lane) = self.lanes.get_mut(&generation)
-            && lane.parked.is_empty()
-            && core::mem::take(&mut lane.ready)
-        {
-            self.ready.retain(|ready| *ready != generation);
+        let lost = (item.message().origin, item.target);
+        self.forget(item);
+        if let Some(lane) = self.lanes.get_mut(&generation) {
+            lane.shrinks();
+            if lane.parked.is_empty() && core::mem::take(&mut lane.ready) {
+                self.ready.retain(|ready| *ready != generation);
+            }
         }
-        self.lane_done(generation);
-        Ok(item)
+        self.settle(generation);
+        Ok(lost)
     }
 
-    /// The oldest waiting delivery of the lane served next leaves it: with
-    /// `effect` it is in flight, without it it was dropped. `stays` keeps
-    /// the lane among those to serve.
-    fn serve_ready(&mut self, effect: Option<EffectId>, stays: bool) -> Result<(), CoreFault> {
+    /// The oldest waiting delivery of the lane served next leaves it, `sent` to
+    /// its connection or dropped. The lane stays among those to serve while
+    /// others wait.
+    fn serve_ready(&mut self, sent: bool) -> Result<(), CoreFault> {
         let generation = self.ready.pop_front().ok_or(CoreFault::StalePlan)?;
         let item = self.pop_waiting(generation)?;
         if let Some(lane) = self.lanes.get_mut(&generation) {
-            lane.ready = stays;
+            lane.ready = false;
         }
-        if stays {
-            self.ready.push_back(generation);
+        if sent {
+            self.give(&item)?;
+        } else {
+            self.forget(item);
         }
-        match effect {
-            Some(effect) => self.give(effect, InFlightVolatile::from_volatile(item)?),
-            None => self.forget(&item),
-        }
-        self.lane_done(generation);
-        Ok(())
-    }
-
-    fn get_inflight(&self, effect: EffectId) -> Option<&InFlightVolatile> {
-        self.inflight.get(&effect)
-    }
-
-    /// Whether the end of the frame `effect` lets a waiting delivery of its
-    /// connection be served (`Lane::wakes_without`).
-    fn wakes(&self, effect: EffectId, limit: u64) -> bool {
-        self.inflight.get(&effect).is_some_and(|item| {
-            let lane = self.lanes.get(&item.connection.generation);
-            lane.is_some_and(|lane| lane.wakes_without(item.held.carried(), self.free(limit)))
-        })
-    }
-
-    /// The frame `effect` ends, all of it `written` or not. The free room is
-    /// that of `wakes`, the frame still counted.
-    fn remove_inflight(
-        &mut self,
-        effect: EffectId,
-        written: bool,
-        limit: u64,
-    ) -> Result<(), CoreFault> {
-        let item = self.inflight.remove(&effect).ok_or(CoreFault::StalePlan)?;
-        let free = self.free(limit);
-        self.forget_inflight(&item);
-        let generation = item.connection.generation;
-        let bytes = item.held.carried();
-        if let Some(lane) = self.lanes.get_mut(&generation) {
-            if lane.wakes_without(bytes, free) {
-                lane.ready = true;
-                self.ready.push_back(generation);
-            }
-            lane.window = lane.window.saturating_sub(1);
-            lane.writing = lane.writing.saturating_sub(bytes);
-            if written {
-                lane.taken = lane.taken.saturating_add(bytes);
-            }
-            if lane.window == 0 {
-                // It took all. Its limit held it back if it was given as much:
-                // short messages are held back by their number.
-                let limit = lane.grown.max(QOS0_BYTES);
-                if lane.taken >= limit && !lane.parked.is_empty() {
-                    lane.grown = limit.saturating_mul(2);
-                }
-                lane.taken = 0;
-            }
-        }
-        self.lane_done(generation);
+        self.settle(generation);
         Ok(())
     }
 }
@@ -1094,10 +999,12 @@ pub(super) enum Change {
         connection: usize,
         ingress_order: u64,
         effect: EffectId,
-        inflight: InFlightVolatile,
+        publication: VolatilePublicationId,
+        to: ConnectionKey,
+        /// What the message counts.
+        bytes: u64,
     },
     Qos0Send {
-        effect: EffectId,
         continuation: Option<ContinuationId>,
     },
     /// A stored message, before the live one that is served next.
@@ -1120,17 +1027,27 @@ pub(super) enum Change {
     Qos0Told {
         continuation: Option<ContinuationId>,
     },
-    /// The lane served next gives its oldest waiting delivery: emitted as
-    /// `effect`, or dropped.
+    /// The lane served next gives its oldest waiting delivery, `sent` to its
+    /// connection or dropped.
     Qos0Serve {
-        effect: Option<EffectId>,
-        stays: bool,
+        sent: bool,
         continuation: Option<ContinuationId>,
     },
-    /// The frame `effect` ends, all of it `written` or not.
-    Qos0Done {
-        effect: EffectId,
-        written: bool,
+    /// Its oldest waiting delivery waits for its output.
+    Qos0Await {
+        continuation: Option<ContinuationId>,
+    },
+    /// The output of `connection` has got to `gone` (`Input::OutputGone`).
+    OutputGone {
+        connection: ConnectionGeneration,
+        gone: OutputMark,
+        waited: bool,
+        continuation: Option<ContinuationId>,
+    },
+    /// It did not take a message of `bytes`.
+    LiveRefused {
+        connection: ConnectionGeneration,
+        bytes: u64,
         continuation: Option<ContinuationId>,
     },
     Qos0Idle,
@@ -1554,19 +1471,18 @@ impl State {
         work: &dyn crate::work::WorkObserver,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         self.connections.remove_generation(generation);
-        self.volatile.release(generation, self.outgoing_limit);
+        self.volatile.end(generation);
         self.deliveries.close_generation(generation, work)
     }
 
     /// Whether the lane of `generation`, once open, starts the continuation.
     pub(super) fn close_wakes(&self, generation: ConnectionGeneration) -> bool {
-        self.continuation.is_none()
-            && (self.volatile).release_wakes(generation, self.outgoing_limit)
+        self.continuation.is_none() && self.volatile.wakes(generation, true)
     }
 
-    /// Whether the end of the frame `effect` starts it.
-    fn frame_wakes(&self, effect: EffectId) -> bool {
-        self.continuation.is_none() && self.volatile.wakes(effect, self.outgoing_limit)
+    /// Whether it does once its output answers.
+    fn output_wakes(&self, generation: ConnectionGeneration) -> bool {
+        self.continuation.is_none() && self.volatile.wakes(generation, false)
     }
 
     /// The continuation a step emitted, if any, now runs.
@@ -2035,7 +1951,7 @@ impl Owner {
             );
         }
         let source = &self.sessions.as_slice()[session];
-        let live = Qos0Origin::Volatile {
+        let live = LiveOrigin::Volatile {
             publication: VolatilePublicationId {
                 source: ConnectionKey {
                     session: source.id,
@@ -2085,7 +2001,7 @@ impl Owner {
         &self,
         session: usize,
         packet: &InboundPacket,
-        origin: Qos0Origin,
+        origin: LiveOrigin,
         operation: OperationId,
         lanes: alloc::vec::Vec<super::DelegatedQos0Target>,
         draft: &mut Draft,
@@ -2405,7 +2321,7 @@ impl Owner {
             },
             ingress_order,
         };
-        let origin = Qos0Origin::Volatile { publication };
+        let origin = LiveOrigin::Volatile { publication };
         let admit = |live| {
             Ok(changed(Change::Qos0Admit {
                 connection,
@@ -2430,7 +2346,7 @@ impl Owner {
         }
         if selected.len() == 0 {
             draft.emit(|| Effect::Qos0Dropped {
-                origin,
+                origin: Qos0Origin::Live(origin),
                 target: None,
                 receivers: 0,
                 reason: Qos0DropReason::NoSubscribers,
@@ -2447,7 +2363,7 @@ impl Owner {
             && self.pubsub.volatile.ready.is_empty()
             && let Some(target) = selected.iter().next()
             && let Some(target_gen) = self.connection_of(target.session)
-            && (self.pubsub.volatile).open(target_gen, self.pubsub.outgoing_limit)
+            && self.pubsub.volatile.open(target_gen)
             && let part = RECEIVER_BYTES + heading_bytes(topic, properties.as_deref())
             && let length = payload.len() as u64
             && self
@@ -2474,13 +2390,9 @@ impl Owner {
                     connection,
                     ingress_order,
                     effect,
-                    inflight: InFlightVolatile {
-                        origin,
-                        target: target.session,
-                        connection: target_conn,
-                        expiry: expiry.map(alloc::boxed::Box::new),
-                        held: Held::Alone(length + part),
-                    },
+                    publication,
+                    to: target_conn,
+                    bytes: length + part,
                 }));
             }
         }
@@ -2522,7 +2434,7 @@ impl Owner {
         &self,
         source: &super::Session,
         topic: &SharedBytes,
-        origin: Qos0Origin,
+        origin: LiveOrigin,
         draft: &mut Draft,
     ) -> Result<Option<super::routing::Selection>, Stop> {
         let maximum = self.limits.ok_or(IMPOSSIBLE)?.max_targets;
@@ -2539,7 +2451,7 @@ impl Owner {
             Err(super::routing::Refusal::Revision) => Err(IMPOSSIBLE),
             Err(super::routing::Refusal::Capacity) => {
                 draft.emit(|| Effect::Qos0Dropped {
-                    origin,
+                    origin: Qos0Origin::Live(origin),
                     target: None,
                     receivers: maximum.saturating_add(1),
                     reason: Qos0DropReason::CapacityExceeded,
@@ -2576,7 +2488,7 @@ impl Owner {
             self.pubsub.outgoing_limit,
         ) < count;
         let first = if short { message.first(count) } else { 0 };
-        let shared = alloc::sync::Arc::new(QueuedMessage::from(message));
+        let shared = alloc::sync::Arc::new(LiveContent::from(message));
         let mut items = alloc::vec::Vec::with_capacity(count);
         items.extend(targets.cycle().skip(first).take(count).map(|to| Volatile {
             shared: shared.clone(),
@@ -2660,81 +2572,84 @@ impl Owner {
                 None
             };
             draft.emit(|| Effect::Qos0Dropped {
-                origin: lost.origin,
+                origin: Qos0Origin::Live(lost.origin),
                 target: lost.target,
                 receivers: lost.receivers,
                 reason: lost.reason,
             })?;
             return Ok(changed(Change::Qos0Told { continuation: next }));
         }
-        // A connection whose window has room is served first, one
-        // delivery in its turn: what waited leaves before what came after.
-        if let Some((generation, v)) = self.pubsub.volatile.front_ready() {
-            let closed = self.connection_of(v.target) != Some(generation);
-            let lane = volatile.lanes.get(&generation);
-            if !closed && lane.is_some_and(|lane| lane.window >= QOS0_WINDOW) {
-                return Err(IMPOSSIBLE);
-            }
-            if let Some(change) = self.plan_ready_first(v, draft)? {
+        // What waited leaves before what came after: the lanes that may give
+        // one go first, one delivery each in its turn.
+        if let Some((generation, v)) = volatile.front_ready() {
+            // The one place where a lane is judged: what waits leaves if the
+            // window takes it, and else asks the output to say when it does.
+            let point = volatile.awaits(generation, self.pubsub.outgoing_limit);
+            if point.is_none()
+                && let Some(change) = self.plan_ready_first(v, draft)?
+            {
                 return Ok(changed(change));
             }
-            let reason = self.qos0_drop_reason(v, true)?;
-            // It had room when it came among those to serve, and sends one
-            // message even if others have taken that room since. So each of
-            // those to serve may pass by one message the half that
-            // `VolatileQueue::free` leaves to all.
-            let stays = volatile.parked(generation) > 1
-                && (closed
-                    || reason.is_some()
-                    || volatile.has_window_after(
-                        generation,
-                        &v.shared,
-                        self.pubsub.outgoing_limit,
-                    ));
-            let next = if stays
-                || self.pubsub.volatile.other_ready()
-                || self.pubsub.volatile.has_pending()
+            let reason = self.qos0_drop_reason(v, point.is_none())?;
+            let asks = point.filter(|_| reason.is_none());
+            let next = if volatile.other_ready()
+                || volatile.has_pending()
                 || self.qos0_queues.is_ready()
+                || asks.is_none() && volatile.parked(generation) > 1
             {
                 Some(self.qos0_continuation(draft)?)
             } else {
                 None
             };
-            let effect = match reason {
+            if let Some(point) = asks {
+                let connection = v.connection.ok_or(IMPOSSIBLE)?;
+                draft.emit(|| Effect::AwaitOutput { connection, point })?;
+                return Ok(changed(Change::Qos0Await { continuation: next }));
+            }
+            match reason {
                 Some(reason) => {
                     draft.emit(|| Effect::Qos0Dropped {
-                        origin: v.message().origin,
+                        origin: Qos0Origin::Live(v.message().origin),
                         target: Some(v.target),
                         receivers: 1,
                         reason,
                     })?;
-                    None
                 }
-                None => Some(self.emit_volatile(v, draft)?),
-            };
+                None => self.emit_volatile(v, draft)?,
+            }
+            if volatile.parked(generation) == 1
+                && let Some(connection) = v.connection
+                && let bytes = reason.is_none().then(|| v.shared.carried())
+                && let Some(point) = volatile.rests_at(generation, bytes, None)
+            {
+                draft.emit(|| Effect::AwaitOutput { connection, point })?;
+            }
             return Ok(changed(Change::Qos0Serve {
-                effect,
-                stays,
+                sent: reason.is_none(),
                 continuation: next,
             }));
         }
         let Some(v) = self.pubsub.volatile.front_pending() else {
             return self.plan_queue_leave(draft).map(changed);
         };
-        let leaves = v
-            .connection
-            .is_some_and(|key| volatile.open(key.generation, self.pubsub.outgoing_limit));
+        let leaves = (v.connection).is_some_and(|key| volatile.open(key.generation));
         if leaves && let Some(change) = self.plan_ready_first(v, draft)? {
             return Ok(changed(change));
         }
-        let next = if self.pubsub.volatile.has_more_pending() || self.qos0_queues.is_ready() {
+        let reason = self.qos0_drop_reason(v, leaves)?;
+        // One that is to wait there is looked at next, unless its lane waits
+        // for something already.
+        let looks = !leaves
+            && reason.is_none()
+            && (v.connection).is_some_and(|key| volatile.looks(key.generation));
+        let next = if volatile.has_more_pending() || self.qos0_queues.is_ready() || looks {
             Some(self.qos0_continuation(draft)?)
         } else {
             None
         };
-        if let Some(reason) = self.qos0_drop_reason(v, leaves)? {
+        if let Some(reason) = reason {
             draft.emit(|| Effect::Qos0Dropped {
-                origin: v.message().origin,
+                origin: Qos0Origin::Live(v.message().origin),
                 target: Some(v.target),
                 receivers: 1,
                 reason,
@@ -2747,13 +2662,17 @@ impl Owner {
         // order. Past what a connection may keep waiting, the oldest is
         // dropped: the client gets the last values.
         if !leaves {
+            if let Some(point) = volatile.presses(generation, self.pubsub.outgoing_limit) {
+                let connection = v.connection.ok_or(IMPOSSIBLE)?;
+                draft.emit(|| Effect::AwaitOutput { connection, point })?;
+            }
             let full = self.pubsub.volatile.parked(generation) >= QOS0_PARKED;
             if full {
                 let oldest = (self.pubsub.volatile.lanes.get(&generation))
                     .and_then(|lane| lane.parked.front())
                     .ok_or(IMPOSSIBLE)?;
                 draft.emit(|| Effect::Qos0Dropped {
-                    origin: oldest.message().origin,
+                    origin: Qos0Origin::Live(oldest.message().origin),
                     target: Some(oldest.target),
                     receivers: 1,
                     reason: Qos0DropReason::OutputSaturated,
@@ -2765,11 +2684,8 @@ impl Owner {
                 continuation: next,
             }));
         }
-        let effect = self.emit_volatile(v, draft)?;
-        Ok(changed(Change::Qos0Send {
-            effect,
-            continuation: next,
-        }))
+        self.emit_volatile(v, draft)?;
+        Ok(changed(Change::Qos0Send { continuation: next }))
     }
 
     /// The stored message that goes to the client of `v` before it: one that
@@ -2846,19 +2762,79 @@ impl Owner {
         })
     }
 
-    fn emit_volatile(&self, v: &Volatile, draft: &mut Draft) -> Result<EffectId, Stop> {
+    fn emit_volatile(&self, v: &Volatile, draft: &mut Draft) -> Result<(), Stop> {
         let connection = v.connection.ok_or(IMPOSSIBLE)?;
         let message = v.message();
         draft.emit(|| Effect::EmitQos0 {
             connection,
-            origin: message.origin,
+            frame: Qos0Frame::Live(LiveFrame::Shared(v.shared.clone())),
             cause: DeliveryCause::LiveExact,
             retain: v.retain,
             topic: message.topic.clone(),
             payload: message.payload.clone(),
             expiry: message.expiry.map(alloc::boxed::Box::new),
             properties: message.properties.clone(),
-        })
+        })?;
+        Ok(())
+    }
+
+    /// The output of `connection` answers a lane that waits for it.
+    pub(super) fn plan_output_gone(
+        &self,
+        connection: ConnectionKey,
+        gone: OutputMark,
+        waited: bool,
+        draft: &mut Draft,
+    ) -> Result<super::Change, Stop> {
+        let volatile = &self.pubsub.volatile;
+        if volatile.parked(connection.generation) == 0
+            && let Some(point) = volatile.rests_at(connection.generation, None, Some(gone))
+        {
+            draft.emit(|| Effect::AwaitOutput { connection, point })?;
+        }
+        let connection = connection.generation;
+        Ok(changed(Change::OutputGone {
+            connection,
+            gone,
+            waited,
+            continuation: self.plan_output_wake(connection, draft)?,
+        }))
+    }
+
+    /// It did not take a live message: it is lost.
+    pub(super) fn plan_live_refused(
+        &self,
+        connection: ConnectionKey,
+        origin: LiveOrigin,
+        bytes: u64,
+        reason: Qos0DropReason,
+        draft: &mut Draft,
+    ) -> Result<super::Change, Stop> {
+        draft.emit(|| Effect::Qos0Dropped {
+            origin: Qos0Origin::Live(origin),
+            target: Some(connection.session),
+            receivers: 1,
+            reason,
+        })?;
+        let connection = connection.generation;
+        Ok(changed(Change::LiveRefused {
+            connection,
+            bytes,
+            continuation: self.plan_output_wake(connection, draft)?,
+        }))
+    }
+
+    /// The continuation that looks at the lane of `connection`, if something
+    /// waits there and none runs.
+    fn plan_output_wake(
+        &self,
+        connection: ConnectionGeneration,
+        draft: &mut Draft,
+    ) -> Result<Option<ContinuationId>, Stop> {
+        if self.pubsub.output_wakes(connection) {
+            return self.qos0_continuation(draft).map(Some);
+        }
+        Ok(None)
     }
 
     fn plan_qos0_terminal(
@@ -2868,34 +2844,6 @@ impl Owner {
         reason: Option<Qos0DropReason>,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
-        if !self.pubsub.volatile.is_empty()
-            && let Some(v) = self
-                .pubsub
-                .volatile
-                .get_inflight(effect)
-                .filter(|v| v.connection == connection)
-        {
-            if let Some(reason) = reason {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: v.origin,
-                    target: Some(v.target),
-                    receivers: 1,
-                    reason,
-                })?;
-            }
-            // A place of the window returns: a delivery that waited for it
-            // is served, by the continuation if one runs, else by a new one.
-            let continuation = if self.pubsub.frame_wakes(effect) {
-                Some(self.qos0_continuation(draft)?)
-            } else {
-                None
-            };
-            return Ok(Some(changed(Change::Qos0Done {
-                effect,
-                written: reason.is_none(),
-                continuation,
-            })));
-        }
         if let Some(slot) = self.pubsub.deliveries.slot_by_frame(effect) {
             let d = self.pubsub.deliveries.row(slot);
             if let Phase::Qos0Writing(finished) = &d.phase
@@ -2948,33 +2896,6 @@ impl Owner {
             }
             _ => None,
         };
-        if let Some(reason) = qos0_terminal
-            && !self.pubsub.volatile.is_empty()
-            && let Some(v) = self
-                .pubsub
-                .volatile
-                .get_inflight(effect)
-                .filter(|v| v.connection == connection)
-        {
-            if let Some(reason) = reason {
-                draft.emit(|| Effect::Qos0Dropped {
-                    origin: v.origin,
-                    target: Some(v.target),
-                    receivers: 1,
-                    reason,
-                })?;
-            }
-            let continuation = if self.pubsub.frame_wakes(effect) {
-                Some(self.qos0_continuation(draft)?)
-            } else {
-                None
-            };
-            return Ok(Some(changed(Change::Qos0Done {
-                effect,
-                written: reason.is_none(),
-                continuation,
-            })));
-        }
         let found = if MUTANT_STALE_OUTGOING_FRAME_RESULT {
             self.pubsub
                 .deliveries
@@ -4200,10 +4121,6 @@ impl Owner {
         let (Some(topic), Some(payload)) = (&d.topic, &d.payload) else {
             return Err(IMPOSSIBLE);
         };
-        let origin = Qos0Origin::Consumed {
-            delivery: d.id,
-            operation,
-        };
         let reason = if !d.expiry_allows_send(self.message_now) {
             Some(Qos0DropReason::MessageExpired)
         } else if self.connection_of(d.target) != Some(connection.generation) {
@@ -4221,7 +4138,10 @@ impl Owner {
         };
         if let Some(reason) = reason {
             draft.emit(|| Effect::Qos0Dropped {
-                origin,
+                origin: Qos0Origin::Consumed {
+                    delivery: d.id,
+                    operation,
+                },
                 target: Some(d.target),
                 receivers: 1,
                 reason,
@@ -4233,7 +4153,10 @@ impl Owner {
         }
         let effect = draft.emit(|| Effect::EmitQos0 {
             connection,
-            origin,
+            frame: Qos0Frame::Stored {
+                delivery: d.id,
+                operation,
+            },
             cause: d.cause,
             retain: d.retain,
             topic: topic.clone(),
@@ -4909,7 +4832,7 @@ impl Owner {
             stored.into(),
             draft,
         )?;
-        let origin = Qos0Origin::Volatile {
+        let origin = LiveOrigin::Volatile {
             publication: kept.origin,
         };
         // Behind what came since, which the queues keep by the operation.
@@ -5440,6 +5363,13 @@ impl Owner {
         Ok(self.pubsub.volatile.fits(0, bytes, limit))
     }
 
+    /// All that has come back from the frames of live messages since the start,
+    /// as those who write say it (`LiveFrame::end`). The core reads it before it
+    /// decides whether a message has room.
+    pub fn live_freed(&mut self, freed: Freed) {
+        self.pubsub.volatile.freed(freed);
+    }
+
     /// Room for `places` more deliveries of `bytes`, `one` for the first of
     /// them, from what waits (`VolatileQueue::give_way`). What is still lacking
     /// is being written (`Self::take_qos0_lack`), unless deliveries are
@@ -5522,10 +5452,14 @@ impl Owner {
     }
 
     /// The connections that hold room of the QoS 0 messages and have some to
-    /// write. O(frames in flight).
+    /// write. `gone` says how far their outputs have got, if they still have
+    /// one. O(connections).
     #[must_use]
-    pub fn qos0_holders(&self) -> alloc::vec::Vec<Holder> {
-        self.pubsub.volatile.holders()
+    pub fn qos0_holders(
+        &self,
+        gone: impl Fn(ConnectionKey) -> Option<OutputMark>,
+    ) -> alloc::vec::Vec<Holder> {
+        self.pubsub.volatile.holders(gone)
     }
 
     /// Whether `operation` is that of the SUBSCRIBE in flight: its commit
@@ -5554,18 +5488,17 @@ impl Owner {
             }) => {
                 let count = items.len();
                 if short && let Some(first) = items.first() {
-                    let shared = first.shared.clone();
-                    let message = &shared.message;
+                    let message = first.message();
                     let limit = self.pubsub.outgoing_limit;
-                    let payload = message.payload.len() as u64;
-                    let (places, bytes) =
-                        (self.pubsub.volatile).asked(count, payload, shared.part, limit);
+                    let (payload, part) = (message.payload.len() as u64, message.part());
+                    let (places, bytes) = (self.pubsub.volatile).asked(count, payload, part, limit);
+                    let origin = message.origin;
                     self.free_live(places, bytes, message.bytes(1))?;
                     let volatile = &mut self.pubsub.volatile;
-                    let served = volatile.room(count, payload, shared.part, limit);
+                    let served = volatile.room(count, payload, part, limit);
                     if served < count {
                         volatile.lose(Lost {
-                            origin: message.origin,
+                            origin,
                             target: None,
                             receivers: number(count - served),
                             reason: Qos0DropReason::CapacityExceeded,
@@ -5574,9 +5507,7 @@ impl Owner {
                     }
                 }
                 let none = items.is_empty();
-                for item in items {
-                    self.pubsub.volatile.push_pending(item)?;
-                }
+                self.pubsub.volatile.admit(items.into_iter())?;
                 self.pubsub.start_continuation(continuation);
                 return Ok(none);
             }
@@ -6098,23 +6029,20 @@ impl Owner {
             Change::Qos0Direct {
                 connection,
                 ingress_order,
-                effect,
-                inflight,
+                effect: _,
+                publication: _,
+                to,
+                bytes,
             } => {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, ingress_order)?;
                 self.passes_older(input, None);
-                self.pubsub
-                    .volatile
-                    .push_inflight_direct(effect, inflight)?;
+                self.pubsub.volatile.give_whole(to, bytes)?;
                 self.last_step_may_unblock_work = false;
             }
-            Change::Qos0Send {
-                effect,
-                continuation,
-            } => {
-                self.pubsub.volatile.promote_front_to_inflight(effect)?;
+            Change::Qos0Send { continuation } => {
+                self.pubsub.volatile.give_front_pending()?;
                 self.pubsub.continuation = continuation;
             }
             Change::Qos0Drop { continuation } => {
@@ -6136,21 +6064,29 @@ impl Owner {
                 self.pubsub.volatile.lost.pop_front();
                 self.pubsub.continuation = continuation;
             }
-            Change::Qos0Serve {
-                effect,
-                stays,
-                continuation,
-            } => {
-                self.pubsub.volatile.serve_ready(effect, stays)?;
+            Change::Qos0Serve { sent, continuation } => {
+                self.pubsub.volatile.serve_ready(sent)?;
                 self.pubsub.continuation = continuation;
             }
-            Change::Qos0Done {
-                effect,
-                written,
+            Change::Qos0Await { continuation } => {
+                self.pubsub.volatile.ask()?;
+                self.pubsub.continuation = continuation;
+            }
+            Change::OutputGone {
+                connection,
+                gone,
+                waited,
                 continuation,
             } => {
-                let limit = self.pubsub.outgoing_limit;
-                (self.pubsub.volatile).remove_inflight(effect, written, limit)?;
+                self.pubsub.volatile.output_gone(connection, gone, waited);
+                self.pubsub.start_continuation(continuation);
+            }
+            Change::LiveRefused {
+                connection,
+                bytes,
+                continuation,
+            } => {
+                self.pubsub.volatile.refused(connection, bytes);
                 self.pubsub.start_continuation(continuation);
             }
             Change::Qos0Idle => self.pubsub.continuation = None,
@@ -6165,8 +6101,7 @@ impl Owner {
                 continuation,
             } => {
                 self.pubsub.qos0_holds.remove(&session);
-                let limit = self.pubsub.outgoing_limit;
-                self.pubsub.volatile.release(generation, limit);
+                self.pubsub.volatile.release(generation);
                 self.pubsub.start_continuation(continuation);
             }
             Change::Consume {
