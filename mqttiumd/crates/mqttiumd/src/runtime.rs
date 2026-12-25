@@ -10368,11 +10368,7 @@ impl Runtime<'_> {
             bool,
         ),
     ) -> Result<(), Failure> {
-        if more
-            || self.owner.receipt_status().is_some_and(|(_, span, holes)| {
-                span >= mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER && span > holes
-            })
-        {
+        if more || self.owner.collection_due() {
             self.maintenance_needed = true;
         }
         self.events

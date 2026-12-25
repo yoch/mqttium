@@ -4389,12 +4389,7 @@ impl DeliveryShardWorker {
                         self.receipt_pressure_blocked = false;
                         ack_blocked = false;
                         inputs_blocked = false;
-                        if receipt_more
-                            || self.owner.receipt_status().is_some_and(|(_, span, holes)| {
-                                span >= mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER
-                                    && span > holes
-                            })
-                        {
+                        if receipt_more || self.owner.collection_due() {
                             self.maintenance_needed = true;
                         }
                     }
