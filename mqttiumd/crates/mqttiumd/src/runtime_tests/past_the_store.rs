@@ -29,6 +29,8 @@ fn pass(runtime: &mut Runtime<'_>) {
 /// message that it has not acknowledged.
 fn while_an_end_waits(test: impl FnOnce(Waiting<'_, '_>)) {
     with_runtime(128, |runtime, _| {
+        // As the broker does: a stored message is sent with its answer.
+        runtime.owner.enable_inline_claims();
         let (reader, mut reading) = connected(runtime, b"reader");
         let subscribe = vec![0, 1, 0, 0, 1, b't', 1];
         runtime.packet(reader, 0x82, subscribe).unwrap();
