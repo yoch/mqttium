@@ -32,6 +32,19 @@ use crate::writer::{Hooks, StorageMode};
 pub const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
 /// Maximum total directives/lines parsed across the main file and includes.
 pub const MAX_CONFIG_LINES: usize = 4_096;
+/// The directives that set a `SecurityScope`: that of the listener they
+/// follow with `per_listener_settings true`.
+const SECURITY_RULES: [&str; 8] = [
+    "allow_anonymous",
+    "password_file",
+    "plugin_opt_password_file",
+    "acl_file",
+    "plugin_opt_acl_file",
+    "allow_zero_length_clientid",
+    "auto_id_prefix",
+    "listener_auto_id_prefix",
+];
+
 /// Maximum number of files loaded via `include_dir`.
 pub const MAX_INCLUDED_FILES: usize = 64;
 
@@ -362,6 +375,11 @@ impl IdentityOption {
 struct Accumulator {
     /// The default listener, then one per `listener` line.
     listeners: Vec<ListenerAcc>,
+    /// The listener that the lines read now are about: the last one that
+    /// this file names, by `listener`, or by `port` or `bind_address` (the
+    /// default one). Each file begins without one, and an included file
+    /// leaves that of the file which includes it.
+    current: Option<usize>,
     /// `user`: the account root drops to.
     user: Option<String>,
     /// `per_listener_settings`: the security settings belong to the
@@ -410,12 +428,11 @@ impl Accumulator {
         &mut self.listeners[0]
     }
 
-    /// The listener the directives read now apply to: the last `listener`
-    /// line's, or the default listener before the first.
+    /// The listener the directives read now apply to: the current one, or
+    /// the default listener where the file has named none.
     fn listener(&mut self) -> &mut ListenerAcc {
         self.default_listener();
-        let last = self.listeners.len() - 1;
-        &mut self.listeners[last]
+        &mut self.listeners[self.current.unwrap_or(0)]
     }
 
     /// The security scope the directives read now apply to: the current
@@ -653,9 +670,11 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                 );
                 for entry_path in entries {
                     acc.included_files += 1;
+                    let current = acc.current.take();
                     if let Err(err) = parse_file(acc, &entry_path, depth + 1) {
                         acc.errors.push(err);
                     }
+                    acc.current = current;
                 }
             }
             _ => {
@@ -666,6 +685,19 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                     directive,
                     rest,
                 };
+                if acc.per_listener_settings
+                    && acc.current.is_none()
+                    && SECURITY_RULES.contains(&directive)
+                {
+                    acc.record(
+                        path,
+                        line_no,
+                        directive,
+                        DirectiveStatus::Blocking,
+                        "with `per_listener_settings true`, this line requires a `listener`, `port` or `bind_address` above it in the same file",
+                    );
+                    continue;
+                }
                 let known = directive_listener(acc, &line)
                     || directive_plugin(acc, &line)
                     || directive_auth(acc, &line)
@@ -719,6 +751,13 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 directive,
                 DirectiveStatus::Blocking,
                 "per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, allow_zero_length_clientid, auto_id_prefix)",
+            ),
+            Some(false) if acc.per_listener_settings => acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Blocking,
+                "per_listener_settings is `true` by an earlier line, and stays so in Mosquitto: keep one of the two lines",
             ),
             Some(value) => {
                 acc.per_listener_settings = value;
@@ -775,6 +814,7 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 },
             };
             acc.default_listener();
+            acc.current = Some(acc.listeners.len());
             acc.listeners.push(ListenerAcc {
                 origin: format!("{}:{line_no}", path.display()),
                 port: Some(port),
@@ -792,6 +832,7 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         "port" => match rest.parse::<u16>() {
             Ok(port) => {
                 acc.default_listener().port = Some(port);
+                acc.current = Some(0);
                 acc.record(
                     path,
                     line_no,
@@ -818,6 +859,7 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                     format!("default listener {}", bind.describe()),
                 );
                 acc.default_listener().bind = Some(bind);
+                acc.current = Some(0);
             }
             Err(reason) => acc.record(path, line_no, directive, DirectiveStatus::Blocking, reason),
         },
@@ -1022,7 +1064,7 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             Some(v) => {
                 acc.scope().allow_anonymous = Some(v);
                 if !v {
-                    let listener = acc.per_listener_settings.then(|| acc.listeners.len() - 1);
+                    let listener = acc.per_listener_settings.then(|| acc.current.unwrap_or(0));
                     acc.anonymous_off.push((acc.reports.len(), listener));
                 }
                 acc.record(
@@ -2140,15 +2182,12 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
                     .iter()
                     .any(|&(option, ..)| option == IdentityOption::Subject),
             ),
-            (
-                "security settings (per_listener_settings true)",
-                default.security != SecurityScope::default(),
-            ),
+            ("max_connections", default.max_connections.is_some()),
         ];
         for (name, set) in stray {
             if set {
                 acc.errors.push(format!(
-                    "`{name}` before the first `listener` line applies to no listener (no `port` starts the default listener)"
+                    "`{name}` before the first `listener` line of its file applies to no listener (no `port` starts the default listener)"
                 ));
             }
         }
@@ -3818,6 +3857,134 @@ log_dest file ./events.jsonl
         let (report, parsed) = parse(name, body);
         assert!(!report.ok && parsed.is_none(), "{name} was accepted");
         report
+    }
+
+    /// With `per_listener_settings true`, a rule belongs to the listener that
+    /// its own file names last, by `listener`, `port` or `bind_address`, as in
+    /// Mosquitto 2.1.4 on the same files. A rule of no listener is refused, as
+    /// there; so is `per_listener_settings false` after `true`, which Mosquitto
+    /// does not follow.
+    #[test]
+    fn a_rule_belongs_to_the_listener_that_its_file_names_last() {
+        let own = "per_listener_settings true\n";
+        let a = "listener 1884 127.0.0.1\n";
+        let b = "listener 1885 127.0.0.1\n";
+        let default = "port 1885\nbind_address 127.0.0.1\n";
+        let open = "allow_anonymous true\n";
+        let files: [&[&str]; 4] = [&[], &[open], &[a, open], &[b]];
+        // The main file, the included ones, and the ports that anonymous
+        // clients enter: none of them, where the start is refused.
+        for (main, included, expected) in [
+            (
+                format!("{own}{a}port 1885\n{open}"),
+                files[0],
+                Some(&[1885][..]),
+            ),
+            (
+                format!("{own}{a}bind_address 127.0.0.1\n{open}"),
+                files[0],
+                Some(&[1883]),
+            ),
+            (format!("{own}{default}{open}{a}"), files[0], Some(&[1885])),
+            (format!("{own}{a}{open}{default}"), files[0], Some(&[1884])),
+            (format!("{own}{a}include_dir inc\n"), files[1], None),
+            (
+                format!("{own}{default}{a}include_dir inc\n"),
+                files[1],
+                None,
+            ),
+            (
+                format!("{own}{b}include_dir inc\n"),
+                files[2],
+                Some(&[1884]),
+            ),
+            (
+                format!("{own}{a}include_dir inc\n{open}"),
+                files[3],
+                Some(&[1884]),
+            ),
+            (
+                format!("{own}per_listener_settings false\n{a}{open}{b}"),
+                files[0],
+                None,
+            ),
+            (
+                format!("per_listener_settings false\n{own}{a}{open}{b}"),
+                files[0],
+                Some(&[1884]),
+            ),
+            (format!("{own}{own}{a}{open}{b}"), files[0], Some(&[1884])),
+        ] {
+            let dir = temp_dir("rule-of-its-listener");
+            fs::create_dir(dir.join("inc")).unwrap();
+            fs::write(dir.join("inc").join("a.conf"), included.concat()).unwrap();
+            let (report, parsed) = check(&dir, "m.conf", &main);
+            let entered = parsed.map(|parsed| -> Vec<u16> {
+                let listeners = parsed.listeners.iter().zip(&parsed.auth);
+                listeners
+                    .filter(|(_, rules)| rules.allow_anonymous)
+                    .map(|(listener, _)| listener.port)
+                    .collect()
+            });
+            assert_eq!(
+                entered.as_deref(),
+                expected,
+                "{main}{included:?} {:?} {:?}",
+                report.errors,
+                report.reports
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// With `per_listener_settings true`, every rule whose file names no
+    /// listener above it is refused, in an included file as in the main one,
+    /// whether or not `port` starts the default listener, and so is the limit
+    /// of a listener that does not start.
+    #[test]
+    fn a_rule_whose_file_names_no_listener_is_refused() {
+        let own = "per_listener_settings true\n";
+        let a = "listener 1884 127.0.0.1\n";
+        let default = "port 1885\nbind_address 127.0.0.1\n";
+        let dir = temp_dir("rule-of-no-listener");
+        fs::create_dir(dir.join("inc")).unwrap();
+        fs::write(dir.join("p"), "").unwrap();
+        let inc = "include_dir inc\n";
+        for line in SECURITY_RULES {
+            let value = match line {
+                "allow_anonymous" | "allow_zero_length_clientid" => "true",
+                _ => "p",
+            };
+            let rule = format!("{line} {value}\n");
+            fs::write(dir.join("inc").join("a.conf"), &rule).unwrap();
+            for main in [
+                format!("{own}{a}{inc}"),
+                format!("{own}{default}{a}{inc}"),
+                format!("{own}{rule}{default}"),
+                format!("{own}{rule}{a}"),
+            ] {
+                let (report, parsed) = check(&dir, "m.conf", &main);
+                assert!(parsed.is_none(), "{main}{rule}");
+                let refusal = report.reports.iter().find(|r| r.directive == line);
+                assert!(
+                    refusal.is_some_and(|r| r.status == DirectiveStatus::Blocking
+                        && r.reason.contains("above it in the same file")),
+                    "{main}{rule}{refusal:?}"
+                );
+            }
+        }
+        fs::write(dir.join("inc").join("a.conf"), "max_connections 5\n").unwrap();
+        for (main, starts) in [
+            (format!("{own}{a}{inc}"), false),
+            (format!("max_connections 5\n{a}"), false),
+            (format!("max_connections -1\n{a}"), true),
+            (format!("{default}{a}{inc}"), true),
+            (format!("{default}max_connections 5\n{a}"), true),
+        ] {
+            let (report, parsed) = check(&dir, "m.conf", &main);
+            assert_eq!(parsed.is_some(), starts, "{main}{:?}", report.errors);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Several listeners, plain TCP on every interface and TLS without
