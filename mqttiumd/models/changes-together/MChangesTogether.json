@@ -2,13 +2,14 @@
   "module": "MChangesTogether.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "The subscription changes of several clients are with the store together and share a commit: a change is refused for its own cause only, by the store as by the owner, whose room counts what those in flight add; one change of a client at a time; the owner keeps the highest number; and a group closes as soon as something waits for its end.",
   "issues": [
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd-core/src/owner/route_work.rs"
+    "mqttiumd/crates/mqttiumd-store-volatile/tests/changes_together.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs"
   ],
   "mutant_actions": {},
   "configs": [
@@ -67,110 +68,136 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyPaysForAnother",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/changes_together.rs",
+          "test": "a_group_of_changes_stops_at_the_limit_of_the_subscriptions"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-names-the-number-to-come.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyPaysForAnother",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "the_changes_of_sixty_four_clients_go_together"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-judged-before-the-group.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WithinThePlaces",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/changes_together.rs",
+          "test": "a_group_of_changes_stops_at_the_limit_of_the_subscriptions"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-store-volatile/tests/changes_together.rs",
+          "test": "the_limit_of_one_client_holds_in_a_group"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-two-of-one-client.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheyAgree",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "a_client_has_one_change_with_the_store_at_a_time"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-lowers-the-number.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheyAgree",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "an_older_answer_moves_no_number_back"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-compares-with-the-number-held.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoContradiction",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "an_older_answer_moves_no_number_back"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-publication-goes-beside.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoPublicationIsLost",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "a_group_closes_for_what_waits_for_its_end"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-never-closes.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoChangePassesWhatWaits",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "a_group_closes_for_what_waits_for_its_end"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-forgets-those-in-flight.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheOwnerHasRoom",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "a_change_that_does_not_fit_beside_the_others_waits"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-counts-what-leaves.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "TheOwnerHasRoom",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "a_row_about_to_be_free_is_waited_for"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-mut-refused-beside-one-that-leaves.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NobodyPaysForAnother",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "a_row_about_to_be_free_is_waited_for"
+        }
+      ]
     },
     {
       "config": "MChangesTogether-reach-two-in-a-commit.cfg",

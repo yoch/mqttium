@@ -154,7 +154,7 @@ TakeAnswer ==
                      ELSE /\ known' = IF f.on THEN known \cup {f.who} ELSE known \ {f.who}
                           /\ held' = IF Mutation = "LowersTheNumber" THEN a.number
                                      ELSE Max(held, a.number)
-                          /\ odd' = (odd \/ a.number <= base)
+                          /\ odd' = (odd \/ a.number <= base \/ a.number > held + Cardinality(flights))
     /\ UNCHANGED <<left, toPublish, line, issued, passed, store, blamed, lane, faults>>
 
 ---------------------------------------------------------------------------

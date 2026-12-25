@@ -241,7 +241,7 @@ first (`reach-copy-before-suback`). MQTT permits a PUBLISH before the SUBACK,
 and the order of the deliveries holds.
 
 The code does less than the model lets it: while a SUBSCRIBE is open every
-publication waits (`Owner::routes_may_move`), where the model stores one without
+publication waits (`Owner::routes_at_rest`), where the model stores one without
 a claim.
 
 | Configuration | Workload | Expected |

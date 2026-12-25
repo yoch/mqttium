@@ -2,13 +2,14 @@
   "module": "MChangesWithoutPause.tla",
   "status": "specification",
   "acceptance": 2,
-  "applies_to": "proposed",
+  "applies_to": "head",
   "summary": "Clients that subscribe and clients that publish without pause: a group of changes closes as soon as something waits for its end and for nothing else, in the line or outside it, and what waits outside goes before the next group. No flow holds another for ever.",
   "issues": [
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd-core/src/owner/route_work.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs"
   ],
   "mutant_actions": {},
   "witnesses": {
@@ -59,10 +60,16 @@
       "expect": "liveness",
       "property": "EveryPublicationGoes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+          "test": "a_retained_message_sent_again_goes_among_changes_without_pause"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "a_group_closes_for_what_waits_for_its_end"
+        }
+      ]
     },
     {
       "config": "MChangesWithoutPause-mut-only-new-ones-stop.cfg",
@@ -70,10 +77,12 @@
       "expect": "liveness",
       "property": "EveryOutsiderGoes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/changes_together.rs",
+          "test": "a_group_closes_for_what_waits_for_its_end"
+        }
+      ]
     },
     {
       "config": "MChangesWithoutPause-mut-new-before-the-line.cfg",
@@ -81,10 +90,12 @@
       "expect": "liveness",
       "property": "EveryChangeGoes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+          "test": "a_new_change_does_not_take_the_place_of_one_that_waits"
+        }
+      ]
     },
     {
       "config": "MChangesWithoutPause-mut-only-the-line-counts.cfg",
@@ -92,10 +103,12 @@
       "expect": "liveness",
       "property": "EveryOutsiderGoes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+          "test": "a_connect_goes_among_changes_without_pause"
+        }
+      ]
     },
     {
       "config": "MChangesWithoutPause-mut-always-gives-way.cfg",
@@ -103,10 +116,12 @@
       "expect": "liveness",
       "property": "EveryChangeGoes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+          "test": "a_change_gives_way_once_to_clients_that_connect_without_pause"
+        }
+      ]
     },
     {
       "config": "MChangesWithoutPause-mut-waits-for-what-is-not-ready.cfg",
@@ -114,10 +129,12 @@
       "expect": "liveness",
       "property": "EveryChangeGoes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+          "test": "a_connect_that_waits_for_a_place_does_not_part_the_changes"
+        }
+      ]
     },
     {
       "config": "MChangesWithoutPause-mut-the-head-does-not-give-way.cfg",
@@ -125,10 +142,16 @@
       "expect": "liveness",
       "property": "EveryOutsiderGoes",
       "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
-      "pending": {
-        "date": "2026-12-24",
-        "reason": "the code is not written yet"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+          "test": "a_session_end_sent_again_goes_among_changes_without_pause"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/changes_together.rs",
+          "test": "a_connect_goes_among_changes_without_pause"
+        }
+      ]
     },
     {
       "config": "MChangesWithoutPause-reach-publication-behind-a-change.cfg",

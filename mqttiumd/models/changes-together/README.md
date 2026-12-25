@@ -5,8 +5,6 @@ commit takes several of them. `MChangesTogether` says what each command may name
 what the owner may conclude from an answer, and who waits for whom;
 `MChangesWithoutPause` says that nobody waits for ever. They are TLA+ models of a
 few clients. They prove nothing of the Rust code and replace none of its tests.
-While its `applies_to` is `proposed`, the tests that its rows name are to be
-written.
 
 ## The rule
 
@@ -20,7 +18,8 @@ written.
 3. **One change of a client at a time.** The next one waits for its answer.
 4. **The owner keeps the highest number.** The answers of one commit come in order,
    but one that was asked for again may be older than those already taken. It is
-   compared with the number held when the change was sent.
+   compared with the number held when the change was sent. It is above the present
+   number by no more than the changes in flight, itself included.
 5. **What names the present number, or would move it unseen, waits until no change is
    in flight:** a publication that is stored, the page of a Will, a session command.
 6. **A group closes as soon as something waits for its end.** From then on no change
@@ -143,16 +142,16 @@ python ../tools/formal/run_tlc.py --models-dir models/changes-together
 
 | Model action | Rule | In the code | Replay |
 | - | - | - | - |
-| `ChangeComes` | 3, 6, 9 | `Owner::plan_pubsub_packet`: a SUBSCRIBE or an UNSUBSCRIBE goes, or is handed back and waits in the line (`Runtime::defer`) | to be written with the code |
-| `PublicationComes` | 5 | `Owner::routes_may_move` | to be written with the code |
-| `HeadGoes`, `HeadIsTold` | 3, 5, 6 | the packets that wait are tried again at an answer, the oldest first (`Runtime::pop_selected_input`) | to be written with the code |
-| `TakeAnswer` | 4 | `Owner::plan_pubsub_result`, `Change::ControlEnd` | to be written with the code |
-| `Commit` | 1, 2 | the writer's group; `route_updates` (SQLite), `plan_routes` (memory and log) | to be written with the code |
-| `CommitOfUnknownOutcome` | none | `apply_group` answers `PendingOrUnknown` for each member | to be written with the code |
-| `Resolve` | none | `Owner::plan_pubsub_deadline` emits `ResolveAndFence` | to be written with the code |
+| `ChangeComes` | 3, 6, 9 | `Owner::plan_pubsub_packet`: a SUBSCRIBE or an UNSUBSCRIBE goes, or is handed back and waits in the line (`Runtime::defer`) | `the_changes_of_sixty_four_clients_go_together`, `a_client_has_one_change_with_the_store_at_a_time` (`mut-two-of-one-client`), `a_change_that_does_not_fit_beside_the_others_waits` (`mut-forgets-those-in-flight`), `a_row_about_to_be_free_is_waited_for` (`mut-counts-what-leaves`) |
+| `PublicationComes` | 5 | `Owner::routes_at_rest` | `a_group_closes_for_what_waits_for_its_end` (`mut-publication-goes-beside`), `a_message_at_qos0_passes_the_changes_of_others` |
+| `HeadGoes`, `HeadIsTold` | 3, 5, 6 | the packets that wait are tried again at an answer, the oldest first (`Runtime::pop_selected_input`) | `a_new_change_does_not_take_the_place_of_one_that_waits` (`mut-new-before-the-line`), `a_retained_message_sent_again_goes_among_changes_without_pause` (`mut-never-closes`) |
+| `TakeAnswer` | 4 | `Owner::plan_pubsub_result`, `Change::ControlEnd` | `an_older_answer_moves_no_number_back` (`mut-lowers-the-number`), `a_number_that_no_change_can_leave_is_a_contradiction` |
+| `Commit` | 1, 2 | the writer's group; `route_updates` (SQLite), `plan_routes` (memory and log) | `a_group_of_changes_stops_at_the_limit_of_the_subscriptions` (`mut-only-the-present-number`, `mut-judged-before-the-group`), `the_limit_of_one_client_holds_in_a_group`; `the_subscriptions_of_twelve_clients_share_one_commit` |
+| `CommitOfUnknownOutcome` | none | `apply_group` answers `PendingOrUnknown` for each member | `each_change_of_a_commit_without_answer_is_asked_for` |
+| `Resolve` | none | `Owner::plan_pubsub_deadline` emits `ResolveAndFence` | `each_change_of_a_commit_without_answer_is_asked_for` |
 | `Done` | none | nothing is left | none |
-| `ComesOutside`, `OutsiderIsTold`, `GoesOutside` | 6, 7, 8 | what is refused outside the line because a change is in flight: `Owner::will_discovery_startable`, the session commands (`plan_session_open` and the others that ask `control_pending`), `plan_fenced_reissue` | to be written with the code |
-| `HeadGivesWay` | 7, 8 | `Runtime::before_change`, once for each change (`others_went`) | to be written with the code |
-| `ReadinessTurns` | 8 | what the lifecycle choice reads beside the change: places, receipts, room (`Runtime::lifecycle_external`) | to be written with the code |
-| `Comes` | 3, 6 | as `ChangeComes` and `PublicationComes` | to be written with the code |
-| `Answered` | 4 | as `TakeAnswer`: the answer frees a place, then the line is tried first (`Runtime::retry_deferred`) | to be written with the code |
+| `ComesOutside`, `OutsiderIsTold`, `GoesOutside` | 6, 7, 8 | what is refused outside the line because a change is in flight: the session commands (`Owner::no_change_in_flight`), and those that the choice would admit (`Runtime::lifecycle_plan`); an end sent again | `a_connect_goes_among_changes_without_pause` (`mut-only-the-line-counts`), `a_connect_that_waits_for_a_place_does_not_part_the_changes` (`mut-waits-for-what-is-not-ready`) |
+| `HeadGivesWay` | 7, 8 | `Runtime::before_change`, once for each group (`others_went`); the last answer of the group lets an end that was refused be tried again (`StepFacts::changes_closed`) | `a_session_end_sent_again_goes_among_changes_without_pause` (`mut-the-head-does-not-give-way`), `a_change_gives_way_once_to_clients_that_connect_without_pause` (`mut-always-gives-way`), `a_client_that_waits_does_not_part_the_changes_of_the_line` |
+| `ReadinessTurns` | 8 | what the lifecycle choice reads beside the change: places, receipts, room (`Runtime::lifecycle_external`) | `a_connect_that_waits_for_a_place_does_not_part_the_changes` |
+| `Comes` | 3, 6 | as `ChangeComes` and `PublicationComes` | as `ChangeComes` and `PublicationComes` |
+| `Answered` | 4 | as `TakeAnswer`: the answer frees a place, then the line is tried first (`Runtime::retry_deferred`) | as `TakeAnswer` and `HeadGoes` |
