@@ -23,7 +23,7 @@
 
 use super::*;
 use crate::delivery_shard::loom_tests::model;
-use crate::sync::{Arc, AtomicBool, AtomicU32, AtomicU64, Mutex};
+use crate::sync::{Arc, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Mutex};
 
 use Ordering::{Acquire, Relaxed, Release, SeqCst};
 
@@ -68,7 +68,7 @@ const MINIMAL: Orderings = Orderings {
 struct Conn {
     /// The packets the socket holds.
     socket: Mutex<u32>,
-    reading: AtomicBool,
+    reading: AtomicU8,
     heard: AtomicU64,
     /// Touched by both threads (`Conn::step`).
     steps: AtomicU32,
@@ -78,7 +78,7 @@ impl Conn {
     fn new(packets: u32, heard: u64) -> Arc<Self> {
         Arc::new(Self {
             socket: Mutex::new(packets),
-            reading: AtomicBool::new(false),
+            reading: AtomicU8::new(NOT_READING),
             heard: AtomicU64::new(heard),
             steps: AtomicU32::new(0),
         })
@@ -106,13 +106,13 @@ impl Conn {
 
     fn set_reading(&self, o: Orderings) {
         if let Some(order) = o.set {
-            self.reading.store(true, order);
+            self.reading.store(READING, order);
         }
     }
 
     fn clear_reading(&self, o: Orderings) {
         self.step();
-        self.reading.store(false, o.clear);
+        self.reading.store(NOT_READING, o.clear);
     }
 
     /// Records the packet heard, as `heard` value `value`.
@@ -143,7 +143,9 @@ impl Conn {
         }
         let heard = match o.after_peek {
             None => reading_or_heard_since(&self.reading, &self.heard, mark),
-            Some((flag, heard)) => self.reading.load(flag) || self.heard.load(heard) != mark,
+            Some((flag, heard)) => {
+                self.reading.load(flag) != NOT_READING || self.heard.load(heard) != mark
+            }
         };
         (mark, heard)
     }
@@ -279,6 +281,48 @@ fn read_record(o: Orderings, turns: u32) {
     });
 }
 
+/// `Connection::judge_unread`, on another thread than the transport: the window was
+/// shut by the packet that waits, so a look that finds it open comes after the turn
+/// that took this packet. It sees the turn, or its record in the mark that is read
+/// next. `left`: what the turn before had left in the hands of the transport.
+/// `asks_the_mark_alone`: the turn is not asked for.
+fn window_opened_by_a_turn(left: u8, asks_the_mark_alone: bool) {
+    model(move || {
+        let conn = Conn::new(1, 1);
+        conn.reading.store(left, Relaxed);
+        let transport = {
+            let conn = Arc::clone(&conn);
+            loom::thread::spawn(move || {
+                conn.set_reading(PRODUCT);
+                assert!(conn.take());
+                conn.record(PRODUCT, 2);
+                conn.step();
+                conn.reading.store(left, PRODUCT.clear);
+            })
+        };
+        conn.step();
+        let opened = *conn.socket.lock().unwrap() == 0;
+        let turn = !asks_the_mark_alone && turn_under_way(&conn.reading);
+        let heard = conn.heard.load(PRODUCT.mark) != 1;
+        transport.join().unwrap();
+        assert!(!opened || turn || heard, "judged silent while it is read");
+        assert!(!turn_under_way(&conn.reading), "judged again for ever");
+    });
+}
+
+#[test]
+fn loom_a_look_sees_the_turn_that_opened_the_window() {
+    for left in [NOT_READING, HOLDING] {
+        window_opened_by_a_turn(left, false);
+    }
+}
+
+#[test]
+#[should_panic(expected = "judged silent while it is read")]
+fn loom_a_look_that_asks_the_mark_alone_misses_the_turn() {
+    window_opened_by_a_turn(HOLDING, true);
+}
+
 #[test]
 fn loom_read_record_window_always_defers() {
     read_record(PRODUCT, 1);
@@ -371,12 +415,12 @@ fn tls_handshake_carry(clear_when_carried: bool) {
                 conn.set_reading(PRODUCT);
                 assert!(conn.take());
                 if clear_when_carried {
-                    conn.reading.store(false, Release);
+                    conn.reading.store(NOT_READING, Release);
                 }
                 // The first input turn of the active phase (`read_owed`).
                 conn.set_reading(PRODUCT);
                 conn.record(PRODUCT, 1);
-                conn.reading.store(false, PRODUCT.clear);
+                conn.reading.store(NOT_READING, PRODUCT.clear);
             })
         };
         let (mark, heard) = conn.judge(PRODUCT);

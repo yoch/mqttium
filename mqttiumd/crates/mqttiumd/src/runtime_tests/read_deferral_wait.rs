@@ -239,7 +239,7 @@ fn keep_alive_peer(
 }
 
 /// Lets a held transport go on when dropped, on return or on unwind.
-struct Release(std::sync::mpsc::Sender<()>);
+pub(super) struct Release(std::sync::mpsc::Sender<()>);
 
 impl Drop for Release {
     fn drop(&mut self) {
@@ -256,17 +256,27 @@ fn held_after_read(
     client: &mut TcpStream,
     bytes: &[u8],
 ) -> Release {
+    let (at_record, release) = next_read_held(runtime, generation);
+    client.write_all(bytes).unwrap();
+    at_record
+        .recv_timeout(PATIENCE)
+        .expect("the transport framed the packet");
+    release
+}
+
+/// The next turn that reads a packet stops before it records it heard, and says so on
+/// what this gives first. Dropping the guard lets it go on.
+pub(super) fn next_read_held(
+    runtime: &Runtime<'_>,
+    generation: ConnectionGeneration,
+) -> (std::sync::mpsc::Receiver<()>, Release) {
     let (reached, at_record) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     runtime.peers[&generation].io.before_heard(move || {
         let _ = reached.send(());
         let _ = released.recv_timeout(PATIENCE);
     });
-    client.write_all(bytes).unwrap();
-    at_record
-        .recv_timeout(PATIENCE)
-        .expect("the transport framed the packet");
-    Release(release)
+    (at_record, Release(release))
 }
 
 /// The instant the Keep Alive of `generation` is first due.

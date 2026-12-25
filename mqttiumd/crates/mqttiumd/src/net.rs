@@ -1343,6 +1343,11 @@ impl OutgoingHandle {
     }
 }
 
+/// What `ConnCore::reading` says.
+const NOT_READING: u8 = 0;
+const READING: u8 = 1;
+const HOLDING: u8 = 2;
+
 /// Single shared allocation holding all cross-thread connection state: socket,
 /// reactor link, control flags, optional TLS principal, and both directional
 /// bounded queues (replacing 7 separate `Arc` allocations per connection).
@@ -1354,11 +1359,12 @@ pub(super) struct ConnCore {
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     pub(super) heard: crate::sync::AtomicU64,
-    /// The transport may have taken bytes from the socket whose packets are
-    /// not yet recorded in `heard`, or not yet in the lane: set before a turn
-    /// that may read, and at the end of every turn as long as it leaves such
-    /// bytes in its hands (`note_input`, `Connection::may_have_heard_since`).
-    pub(super) reading: crate::sync::AtomicBool,
+    /// Whether the transport may have taken bytes from the socket whose packets
+    /// are not yet recorded in `heard`, or not yet in the lane: `READING` from
+    /// before a turn that may read, then `HOLDING` as long as its end leaves such
+    /// bytes in its hands (`note_input`, `Connection::may_have_heard_since`), and
+    /// `NOT_READING`.
+    pub(super) reading: crate::sync::AtomicU8,
     /// The watermark: every frame admitted up to this sequence number
     /// (`OutgoingState::admitted`) finished on the wire, written or expired
     /// before its first byte, and the receipt it asked for is in its
@@ -1914,8 +1920,9 @@ impl ConnCore {
         if open != was_open {
             (self.input_changes).store(changes.wrapping_add(1), Ordering::Release);
         }
-        if self.reading.load(Ordering::Relaxed) != holding {
-            self.reading.store(holding, Ordering::Release);
+        let left = if holding { HOLDING } else { NOT_READING };
+        if self.reading.load(Ordering::Relaxed) != left {
+            self.reading.store(left, Ordering::Release);
         }
         open
     }
@@ -2065,7 +2072,7 @@ impl ConnCore {
             wake,
             ready,
             heard: crate::sync::AtomicU64::new(0),
-            reading: crate::sync::AtomicBool::new(false),
+            reading: crate::sync::AtomicU8::new(NOT_READING),
             published_seq: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             output: live::Output::new(),
@@ -5686,11 +5693,19 @@ fn store_heard(heard: &crate::sync::AtomicU64, since: u64) {
 /// at least Acquire), and with it the record.
 #[inline]
 fn reading_or_heard_since(
-    reading: &crate::sync::AtomicBool,
+    reading: &crate::sync::AtomicU8,
     heard: &crate::sync::AtomicU64,
     mark: u64,
 ) -> bool {
-    reading.load(Ordering::SeqCst) || heard.load(Ordering::Acquire) != mark
+    reading.load(Ordering::SeqCst) != NOT_READING || heard.load(Ordering::Acquire) != mark
+}
+
+/// Whether a turn may have taken bytes that `heard` does not say yet. For a look at the
+/// socket that finds its window open: if a turn has opened it, the load sees that turn,
+/// or its end, and with it the record.
+#[inline]
+fn turn_under_way(reading: &crate::sync::AtomicU8) -> bool {
+    reading.load(Ordering::SeqCst) == READING
 }
 
 /// The peeks of a socket `peeked_or_heard_since` makes while each is
@@ -5712,7 +5727,7 @@ const PEEK_ATTEMPTS: u32 = 4;
 fn peeked_or_heard_since(
     mut peek: impl FnMut() -> io::Result<usize>,
     notify: impl FnOnce(),
-    reading: &crate::sync::AtomicBool,
+    reading: &crate::sync::AtomicU8,
     heard: &crate::sync::AtomicU64,
     mark: u64,
 ) -> bool {
@@ -7358,7 +7373,7 @@ impl Task {
         // Bytes this turn takes from the socket are not yet recorded heard,
         // nor their packets in the lane (`Connection::may_have_heard_since`).
         if self.read_owed {
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
         }
         let mut heard_packet = false;
         // The packets of one read were received together.

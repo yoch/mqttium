@@ -142,7 +142,10 @@ impl Connection {
             Judged::Speaks => Some(JudgedAgain::After(
                 span - look.bytes + Duration::from_millis(1),
             )),
-            Judged::Silent => None,
+            // A turn under way may have opened the window, with bytes of its own.
+            Judged::Silent => {
+                super::turn_under_way(&core.reading).then_some(JudgedAgain::After(LATER))
+            }
             Judged::Blocked => Some(JudgedAgain::After(look.may_be_silent_for(span))),
             Judged::Ask => {
                 let questions = TcpKeepalive::new()
@@ -173,6 +176,21 @@ impl Connection {
             most: 1,
             refused: 0,
             unanswered: Unanswered::Questions(questions),
+        };
+        *self.core.scripted_look.lock().unwrap() = Some(look);
+    }
+
+    /// From now on, the system says that nothing came for an hour, and that more could.
+    #[cfg(test)]
+    pub fn script_silent(&self) {
+        let hour = Duration::from_secs(3_600);
+        let look = Look {
+            bytes: hour,
+            answer: hour,
+            taken: 0,
+            most: 1_024,
+            refused: 0,
+            unanswered: Unanswered::Questions(0),
         };
         *self.core.scripted_look.lock().unwrap() = Some(look);
     }

@@ -4,6 +4,7 @@
 //! starts again when these bytes are taken. With no byte waiting it is
 //! silent, and is closed at its deadline.
 use super::admitted_open_deadline::closed_codes;
+use super::read_deferral_wait::next_read_held;
 use super::*;
 use crate::mono::Frozen;
 
@@ -257,6 +258,34 @@ fn a_client_read_while_it_is_judged_again_has_its_time_from_there() {
         assert!(peer.keep_alive_waits(basis, mark, again, started));
         let basis = peer.last_heard_or_packet(started);
         assert!(peer.keep_alive_at(basis, started).unwrap() > again);
+    });
+}
+
+/// Its window opens as it is judged, because a turn has just taken the bytes that
+/// waited, and has not said yet that it heard them.
+#[test]
+fn a_client_whose_bytes_are_being_read_is_not_silent() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = connected(runtime, codec::Version::V5);
+        client.write_all(&[0xc0, 0].repeat(PAST_THE_LANE)).unwrap();
+        wait_unserved(|| runtime.peers[&generation].io.leaves_unread());
+        client.write_all(&[0xc0, 0]).unwrap();
+        wait_unserved(|| unheard(runtime, generation));
+        let (taken, release) = next_read_held(runtime, generation);
+        let held = std::cell::Cell::new(false);
+        until(runtime, |_| {
+            held.set(held.get() || taken.try_recv().is_ok());
+            held.get()
+        });
+        let started = runtime.started;
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        assert!(peer.io.leaves_unread());
+        let basis = peer.last_heard_or_packet(started);
+        let (mark, due) = (peer.io.heard_mark(), peer.keep_alive_at(basis, started));
+        peer.io.script_silent();
+        assert!(peer.keep_alive_waits(basis, mark, due.unwrap(), started));
+        drop(release);
+        wait_unserved(|| runtime.peers[&generation].io.heard_mark() != mark);
     });
 }
 

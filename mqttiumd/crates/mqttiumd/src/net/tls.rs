@@ -940,7 +940,7 @@ impl Task {
         let carried =
             turn.is_ok() && matches!(self.machine.phase, Phase::Active) && !self.state.wants_read();
         if !carried {
-            self.core.reading.store(false, Ordering::Release);
+            self.core.reading.store(NOT_READING, Ordering::Release);
         }
         #[cfg(test)]
         if turn.is_ok() && matches!(self.machine.phase, Phase::Active) {
@@ -977,7 +977,7 @@ impl Task {
                     });
                 }
             };
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
             let read = match self.read_ciphertext(HANDSHAKE_BYTES - received, true)? {
                 CipherRead::Bytes { count, .. } => count,
                 CipherRead::Drained => 0,
@@ -1419,7 +1419,7 @@ impl Task {
         // nor their packets in the lane (`Connection::may_have_heard_since`).
         let reading = self.machine.read_owed;
         if reading {
-            self.core.reading.store(true, Ordering::SeqCst);
+            self.core.reading.store(READING, Ordering::SeqCst);
         }
         let mut heard_packet = false;
         let in_hand = !self.state.wants_read();
