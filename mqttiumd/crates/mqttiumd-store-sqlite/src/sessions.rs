@@ -101,47 +101,28 @@ pub(super) fn clock(conn: &Connection) -> Result<Option<SessionClockAnchor>, Fau
     }))
 }
 
+/// Checks the row of `session`, and says whether there is one.
 pub(super) fn validate_metadata(
     conn: &Connection,
     meta: &Meta,
-    only: Option<SessionId>,
-) -> Result<(), Fault> {
-    // One session is read through its key, every session by a scan.
-    let bound = InventoryRows::FORMAT.sessions;
-    let ceiling = past(bound);
-    let mut statement;
-    let mut rows = match only {
-        Some(id) => {
-            statement = conn.prepare_cached(
-                "SELECT state,expiry,opened_by,detached_by,deadline \
-                 FROM sessions WHERE id=?1 LIMIT ?2",
-            )?;
-            statement.query(params![id.to_be_bytes().as_slice(), ceiling])?
-        }
-        None => {
-            statement = conn.prepare_cached(
-                "SELECT state,expiry,opened_by,detached_by,deadline \
-                 FROM sessions LIMIT ?1",
-            )?;
-            statement.query(params![ceiling])?
-        }
+    session: SessionId,
+) -> Result<bool, Fault> {
+    let mut statement = conn.prepare_cached(
+        "SELECT state,expiry,opened_by,detached_by,deadline FROM sessions WHERE id=?1",
+    )?;
+    let mut rows = statement.query([session.to_be_bytes().as_slice()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
     };
-    let mut count = 0usize;
-    while let Some(row) = rows.next()? {
-        count = count.checked_add(1).ok_or(ReadError::LimitExceeded)?;
-        if count > bound {
-            return Err(Fault::Read(ReadError::LimitExceeded));
-        }
-        code_session_state(row.get(0)?)?;
-        let expiry = decode_expiry(row.get(1)?)?;
-        if matches!(expiry, SessionExpiry::After(_)) && clock(conn)?.is_none() {
-            return Err(Fault::Corrupt);
-        }
-        let binding = reader::optional_blob(row, 2, 32)?;
-        let opened_by = attachment(binding.as_deref(), meta)?;
-        detachment(row, 3, 4, expiry, opened_by, meta)?;
+    code_session_state(row.get(0)?)?;
+    let expiry = decode_expiry(row.get(1)?)?;
+    if matches!(expiry, SessionExpiry::After(_)) && clock(conn)?.is_none() {
+        return Err(Fault::Corrupt);
     }
-    Ok(())
+    let binding = reader::optional_blob(row, 2, 32)?;
+    let opened_by = attachment(binding.as_deref(), meta)?;
+    detachment(row, 3, 4, expiry, opened_by, meta)?;
+    Ok(true)
 }
 
 fn active_for_client(
@@ -714,6 +695,15 @@ pub(super) fn stage_owned(
     }
     charge(meta, Accounts::RECEIPT)?;
     Ok(CommitFacts::SessionLifecycle(change))
+}
+
+/// The session that a committed command ended, if it ended one.
+pub(super) fn ended(facts: &CommitFacts) -> Option<SessionId> {
+    match facts {
+        CommitFacts::SessionLifecycle(SessionChange::Opened { retired, .. }) => *retired,
+        CommitFacts::SessionLifecycle(SessionChange::Closed { session, .. }) => Some(*session),
+        _ => None,
+    }
 }
 
 /// A command that decides by an instant leaves the broker's time there.

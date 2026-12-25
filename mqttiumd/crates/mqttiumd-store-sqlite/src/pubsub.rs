@@ -716,7 +716,7 @@ pub(super) fn work(
     caches.sync(&read)?;
     let meta = read_meta(&read)?;
     if !caches.work_verified.contains(&session) {
-        sessions::validate_metadata(&read, &meta, Some(session))?;
+        let stored = sessions::validate_metadata(&read, &meta, session)?;
         // A missing obligation must not turn an already claimed delivery into a
         // successful empty scan. Bound the target's claim set before checking it.
         let most = InventoryRows::FORMAT.claims;
@@ -744,7 +744,10 @@ pub(super) fn work(
         if broken {
             return Err(Fault::Corrupt);
         }
-        caches.work_verified.insert(session);
+        // A page may be asked for before its session ends, and read after.
+        if stored {
+            caches.work_verified.insert(session);
+        }
     }
     const SQL_FIRST: &str = "SELECT \
                              o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev,p.qos,p.retain,p.retained_version \

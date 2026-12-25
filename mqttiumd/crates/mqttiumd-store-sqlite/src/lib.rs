@@ -153,7 +153,8 @@ pub(crate) type ActiveSession = (Revision, Option<SessionIdentity>);
 #[derive(Default)]
 pub(crate) struct StoreCaches {
     data_version: Option<i64>,
-    /// The sessions whose row and claims were checked (`pubsub::work`).
+    /// The stored sessions whose row and claims were checked (`pubsub::work`):
+    /// each leaves with its session.
     pub(crate) work_verified: BTreeSet<SessionId>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, retained::OriginWitness>,
     pub(crate) open_receipts: Option<OpenReceipts>,
@@ -218,6 +219,7 @@ impl StoreCaches {
 
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
         self.clear_receipt_caches();
+        self.work_verified.clear();
         self.active_sessions.clear();
         self.retained = None;
     }
@@ -284,6 +286,7 @@ pub(crate) struct TxDelta {
     pub(crate) open_receipts: OpenReceipts,
     pub(crate) max_op: Vec<(ReceiptOrigin, u64)>,
     pub(crate) sessions_invalidated: bool,
+    pub(crate) ended_sessions: Vec<SessionId>,
     pub(crate) retained_changes: BTreeMap<Vec<u8>, retained::RetainedDelta>,
 }
 
@@ -310,6 +313,7 @@ impl TxDelta {
             self.record_op(origin, seq);
         }
         self.sessions_invalidated |= other.sessions_invalidated;
+        self.ended_sessions.extend(other.ended_sessions);
         for (topic, change) in other.retained_changes {
             self.retained_changes.insert(topic, change);
         }
@@ -331,6 +335,9 @@ impl TxDelta {
         }
         if self.sessions_invalidated {
             caches.active_sessions.clear();
+        }
+        for session in self.ended_sessions {
+            caches.work_verified.remove(&session);
         }
         if let Some(retained) = &mut caches.retained {
             for (topic, change) in self.retained_changes {
@@ -2455,6 +2462,7 @@ fn stage_command(
         Recipe::SessionLifecycle(command) => {
             let facts = sessions::stage(conn, meta, &mut caches.sessions, command)?;
             member_delta.sessions_invalidated = true;
+            member_delta.ended_sessions.extend(sessions::ended(&facts));
             facts
         }
         Recipe::ReplayPage(command) => replay::page(conn, meta, caches, group_delta, command)?,
@@ -4776,6 +4784,7 @@ impl DurableStore for SqliteStore {
                     caches.clear_receipt_caches();
                 }
                 if touches_sessions {
+                    caches.work_verified.clear();
                     caches.active_sessions.clear();
                 }
                 Ok(done)
