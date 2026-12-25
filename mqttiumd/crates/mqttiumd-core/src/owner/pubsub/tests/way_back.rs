@@ -291,6 +291,44 @@ fn the_end_of_a_gap_whose_time_is_over_leaves_it_to_the_next_one() {
     world.all_arrived();
 }
 
+/// A read of the gap comes to the message that it was to end at, and this one is
+/// over before the page comes: the core sees the time go by, or the store says
+/// it. It was the last one kept, and another is stored behind it, which the page
+/// says nothing of.
+#[test]
+fn a_message_that_is_over_when_its_page_comes_hides_nothing_behind_it() {
+    for told in [false, true] {
+        let mut world = World::new(Qos::AtLeastOnce, 8);
+        world.wait(10);
+        world.turns = false;
+        world.publish_unclaimed();
+        world.interval = Some(2);
+        assert!(!world.publish());
+        world.interval = None;
+        world.publish_unclaimed();
+        for _ in 0..3 {
+            world.store();
+            world.answer();
+        }
+        world.turns = true;
+        world.work();
+        assert_eq!((world.reads.len(), world.behind()), (1, 1));
+        world.now += 2;
+        world.read();
+        if told {
+            world.sweep();
+            world.answer();
+        } else {
+            world.wait(0);
+        }
+        assert_eq!((world.pages.len(), world.behind()), (1, 0));
+        world.page();
+        world.sweep();
+        world.settle();
+        world.all_arrived();
+    }
+}
+
 /// Behind a gap nothing is claimed and nothing is sent before the gap was read.
 #[test]
 fn nothing_is_claimed_behind_a_message_that_memory_lacks() {

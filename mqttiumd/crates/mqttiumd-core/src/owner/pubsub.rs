@@ -4165,10 +4165,12 @@ impl Owner {
             connection,
             discard: again,
             known_only: read.known_only,
+            // With no end, it goes on after `met` too: that message is over since,
+            // and the page says nothing of those behind it.
             next: if again {
                 read.after
             } else {
-                next.filter(|_| met.is_none() && end.is_none())
+                next.filter(|_| end.is_none())
             },
             end,
         }))
