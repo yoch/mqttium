@@ -125,10 +125,10 @@ in its `restart_required` record.
 | `global_max_connections` | Connections of all the listeners; the next one is closed at once, as at `max_connections`, the limit of one listener. Mosquitto's directive; `-1`, no limit there, is the default here. `--max-connections` on the command line wins | As many as `global_max_clients`, if the open files and an eighth of the memory allow it | 1 to 1,000,000; no more than `global_max_clients` are served | Lowering keeps memory and open files for the rest. A value that is written is not lowered by the memory, only by the sessions and the open files, with a start-up warning |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
-| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2 or is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a publication is refused (0x97) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
-| `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused (0x97). At most seven eighths of `mqttiumd_max_stored_messages` | 4,096 | 1 to 4,096 | Lowering bounds what one subscription may be sent at once |
+| `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2 or is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a message at QoS 1 or 2 is refused (0x97, or the connection is closed in MQTT 3.1.1: see below the table) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
+| `mqttiumd_max_retained_messages` | Retained messages; one for a further topic is refused in the same way. At most seven eighths of `mqttiumd_max_stored_messages` | 4,096 | 1 to 4,096 | Lowering bounds what one subscription may be sent at once |
 | `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x97, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
-| `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none and its publisher is told (0x97); a SUBSCRIBE of one more client to the same filter is refused | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
+| `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none: at QoS 1 or 2 the connection of its publisher is closed (DISCONNECT 0x97 in MQTT 5), at QoS 0 there is one `qos0_dropped` record. A SUBSCRIBE of one more client to the same filter is refused (0x97, or 0x80 in MQTT 3.1.1) | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
 
 These eight say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
 shard (`--delivery-shards`) reserves half as much again.
@@ -199,6 +199,21 @@ is free, or taken by the store already), `limit_bytes`, the whole,
 `stored_bytes`, the eight ninths of the messages and the Wills, and its shares
 `message_bytes`, `retained_bytes` and `will_bytes`. A limit above
 `available_bytes` draws a start-up warning.
+
+A message at QoS 1 or 2 is refused when it has no room: in the number of the
+stored messages, in their bytes or, for a retained one, in the number of the
+topics. No receiver gets it. An MQTT 5 client reads 0x97 in the PUBACK or the
+PUBREC and stays connected; no record of the journal names that refusal. MQTT
+3.1.1 has no code for it, and its PUBACK would say that the message is accepted:
+the connection is closed without a packet, and the journal has a
+`connection_closed` record with `capacity_exceeded`. The session is kept as at
+any other end. A client that sends the message again when it comes back is
+closed again, as long as there is no room. The record does not say which limit
+was reached. By default the number is 57,344: raise
+`mqttiumd_max_stored_messages` if so many messages wait for absent clients,
+`mqttiumd_stored_messages_limit` if they are large, or
+`mqttiumd_max_retained_messages` for the topics, where it is set lower than its
+greatest value. `max_queued_messages` limits what waits for one client.
 
 `mqttiumd_transit_messages_limit` is the limit of the messages in transit, in
 three equal parts: the messages at QoS 0 that wait for the turn of their
@@ -1268,7 +1283,9 @@ reference, independently of command-result receipt retirement.
 ## Incoming and outgoing QoS 1/2 guarantees
 
 A positive incoming PUBACK/PUBREC requires known atomic admission. Certain
-refusal may use Quota Exceeded (0x97) or Implementation Specific Error (0x83);
+refusal may use Quota Exceeded (0x97) or Implementation Specific Error (0x83).
+MQTT 3.1.1 has no code for either: the connection is closed without a packet
+(`capacity_exceeded`, or `failure_without_wire_ack` for the second). An
 unknown outcome allows neither success nor certain rejection and keeps the
 OperationId for resolution. Incoming QoS 1 has no durable AwaitPubrel marker,
 no durable exchange charge and no ReleaseInbound; its admission/pending PUBACK
