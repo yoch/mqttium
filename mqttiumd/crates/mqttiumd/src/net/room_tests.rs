@@ -230,8 +230,10 @@ fn the_time_of_a_client_begins_with_what_it_takes() {
     let mut bench = Bench::new(100 * KIB, 4);
     bench.sends(0, 102 * KIB);
     assert!(!bench.ask(1, 50 * KIB) && !bench.ask(3, 50 * KIB));
-    // The store is slow. Meanwhile short packets behind a publication that
-    // waits for a PUBREL come past what is a client's own.
+    // A short packet begins, within what is a client's own.
+    assert!(bench.ask(2, KIB));
+    // The store is slow. Meanwhile those before it, behind a publication that
+    // waits for a PUBREL, come past it.
     bench.pass(10);
     bench.change(2, |held| (held.whole, held.stuck) = (OWN + 58, true));
     // Then the store gives nothing back: a shortage.
