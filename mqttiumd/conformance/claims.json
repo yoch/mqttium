@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. The store of the tests answers every form of publication in one branch, with the same publication and the same exchange as before. The test checks by itself that the second command is a plain or claimed admission with another operation, so another form would fail it. Its message has no Message Expiry Interval, so the rule on when such a message is claimed with its commit does not reach it. It calls nothing in the file of tests beside it that changed. Since the reading before, its file changed in one helper only, `burst_world_with`, which this test does not reach."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. The outputs of its connections are now modelled beside it (`owner/tests/wire.rs`); the model acts on live QoS 0 messages and on the wait for an output only, and this test has neither: what goes in and comes out passes through it as it is. The rule that an answer goes only to the connection that carried the packet does not change it either: it has one connection."
       },
       "reviewed": {
-        "by": "independent review, line A",
-        "at": "18db47361",
-        "witness": "0677869ac2e92d616e6ebdc8c7df7fd4f95656a3e44a794d5454739aa9ffba5c",
+        "by": "independent review, close of line B",
+        "at": "251b93721",
+        "witness": "b0c9815cb326d0a9ac3c764c1563fc121af53e656fc2108485d1c419a07fdd24",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -1506,10 +1506,10 @@
         "source": "audit:certify-wave10 (217423fa)"
       },
       "reviewed": {
-        "by": "independent review, wills corrections",
-        "at": "3f8aea755",
+        "by": "independent review, close of line B",
+        "at": "251b93721",
         "witness": "f126c9168d4759a676d860c1d04b44d006a28e70c6ae5d5639466eef225576bb",
-        "mutant": "141d700e9102fe12bab6a07a6c6424369775eba72cc1131e2314ced81cd689ea"
+        "mutant": "bf0836dde7f10b186236cdf868a259a876880bad9767681913d63b74c94516ce"
       },
       "excludes": "Excludes withholding the matching SUBACK at zero send quota or letting the queued QoS 1 PUBLISH through before PUBCOMP restores quota."
     },
@@ -5900,9 +5900,9 @@
       },
       "excludes": "Excludes sending PUBACK before the held QoS 1 admission commits or failing to return an accepting PUBACK with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "05cfb8bddf7a27f8ce6211adf845359f874bbe9369de2390b65b622d7170fdad",
+        "by": "independent review, close of line B",
+        "at": "251b93721",
+        "witness": "c38fe2aeed1716a1196b0c737a0e34826a9a890c9a0ec0d75afe989708d63776",
         "mutant": "1f9f8b472503f455b5bc0fec7afc9839520a53ca70de2bc7504d49854574a3c2"
       }
     },
@@ -5931,9 +5931,9 @@
       },
       "excludes": "Excludes sending PUBREC before the held QoS 2 admission commits or failing to return a successful PUBREC with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "eb4aafc260f5701a3900e1e3250a8201420a898b95eb8296daaaa3b481f37b30",
+        "by": "independent review, close of line B",
+        "at": "251b93721",
+        "witness": "7cf42b4077bd6a41afa77353a4cc0e60e4757920299455d8e98b20e24e0feba7",
         "mutant": "0817830efd90eaeec671bfc73fea088864cf22be032293dcba4a24933df28661"
       }
     },
@@ -6046,9 +6046,9 @@
       },
       "excludes": "Excludes premature PUBREC, missing same-identifier PUBREC or duplicate onward delivery on a repeated PUBLISH before PUBREL, wrong PUBCOMP, and suppressing the new payload when the completed identifier is reused.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "190c9e7e9384e16160f24287fb66d7621d49defc5d18bf3c969e98088e8c3b49",
+        "by": "independent review, close of line B",
+        "at": "251b93721",
+        "witness": "19e7c4c7bfbb77a5895d2a26c03f7a5371af4b49aca0933ceb5dd8e95d31583e",
         "mutant": "ac901e9dfdebfc9792f7a86b68514bddf49f68042a955af6f87748fbbb0800fc"
       }
     },
@@ -7668,10 +7668,10 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK 0x83 refusing a Will Delay Interval, written or suppressed by Maximum Packet Size 4.",
       "reviewed": {
-        "by": "independent review, several Wills at once",
-        "at": "84346335d",
+        "by": "independent review, close of line B",
+        "at": "251b93721",
         "witness": "7dbc3fac9acd18a409e6720be36715be643772feec1d889492e2e7cb3d1f83fb",
-        "mutant": "23e47ff3cfe16c00cc5089cfc98a13c5c67b0a0d4d98d8976080270171461a04"
+        "mutant": "f1f6f0737caf7134283312edc4e685bd9692341b6fdca15bfbd37b4c2a29a7a5"
       }
     },
     {
@@ -8412,9 +8412,9 @@
       },
       "excludes": "Excludes PUBACK before the held ownership commit and excludes dropping the new publication or failing to acknowledge its reused identifier with either DUP setting.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
-        "witness": "f2890ecdc49d8048a9ba6b78c1d18686b1941d5ef8dc17c55b14d3fda7da50c7",
+        "by": "independent review, close of line B",
+        "at": "251b93721",
+        "witness": "a1c23417aa652217a94a1a573e4766553e31ac1ef11454f3cbfab1f3a1c0fa80",
         "mutant": "99a2e07bb59f28803b1c05033dcf632379af6a3f6cb052ad33408f39cb356dbb"
       }
     },
@@ -8777,10 +8777,10 @@
       },
       "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83 (a User Name outside the profile, or a Will Delay Interval), 0x85 or 0x8C.",
       "reviewed": {
-        "by": "independent review, several Wills at once",
-        "at": "84346335d",
+        "by": "independent review, close of line B",
+        "at": "251b93721",
         "witness": "0cf123e359b4a42a56684c8561025e5c077937447a0967fb019a7097fb387aa4",
-        "mutant": "9d4607e8a4c6d46727fc7a67bb4ef422a7e9467093c03acb78ae4ece226603f6"
+        "mutant": "02d9b146713039dea4b303b978926ed39950e4ea43554e01f1d5692a27820b11"
       }
     },
     {
