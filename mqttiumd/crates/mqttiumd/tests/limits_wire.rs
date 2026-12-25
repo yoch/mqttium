@@ -1561,7 +1561,10 @@ fn gets_through(broker: &Broker, mut message: impl FnMut()) {
     }
 }
 
-/// Clients that owe eight PUBRELs and go on with twelve messages of 64 KiB: the
+/// The messages at QoS 1 and 2 that a client may have under way.
+const PLACES: u8 = 20;
+
+/// Clients that owe all their PUBRELs and go on with twelve messages of 64 KiB: the
 /// broker cannot take these, and they need more than the part of the packets that
 /// arrive, 4 MiB here. Another client gets its own messages through, as those
 /// that keep the room for nothing lose their connection.
@@ -1602,13 +1605,13 @@ fn clients_that_owe_their_pubrels_leave_the_room_to_the_others() {
             body.extend_from_slice(payload);
             packet(0x34, &body)
         };
-        for id in 1..=8 {
+        for id in 1..=u16::from(PLACES) {
             silent.send(&publish(id, b"short"));
             assert_eq!(silent.expect(0x50), id.to_be_bytes());
         }
         // Its system holds what the broker does not read.
-        for id in 9..=20 {
-            silent.send(&publish(id, &[b'k'; 64 << 10]));
+        for id in 1..=12 {
+            silent.send(&publish(u16::from(PLACES) + id, &[b'k'; 64 << 10]));
         }
         begun.fetch_add(1, Ordering::Relaxed);
         reaches(&passed, 1);
@@ -1712,8 +1715,8 @@ fn a_short_message_does_not_wait_for_long_requests() {
 
 /// Clients of MQTT 3.1.1 without a Keep Alive that read a few bytes from time to
 /// time: their sockets take no more of what they are sent, messages for some and
-/// long answers for the others, and the answers to their eight messages under way
-/// wait behind it. The broker cannot take what they go on sending, which is more
+/// long answers for the others, and the answers to their messages under way, all
+/// that they may have, wait behind it. The broker cannot take what they go on sending, which is more
 /// than the part of the packets that arrive, 4 MiB here. Another client gets its
 /// own messages through, as those that read too little lose their connection.
 #[test]
@@ -1772,11 +1775,11 @@ fn clients_that_read_too_little_leave_the_room_to_the_others() {
                 client.send(&subscribe);
             }
         }
-        for id in 1..=8 {
+        for id in 1..=PLACES {
             client.send(&publish(0x32, b's', &[0, id], 1));
         }
         // Its system holds what the broker does not read.
-        for id in 9..=20 {
+        for id in PLACES + 1..=PLACES + 12 {
             client.send(&publish(0x32, b's', &[0, id], 64 << 10));
         }
         begun.fetch_add(1, Ordering::Relaxed);

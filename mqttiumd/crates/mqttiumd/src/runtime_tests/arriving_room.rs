@@ -70,6 +70,10 @@ fn frame(bytes: Vec<u8>) -> net::Write {
     }
 }
 
+/// The exchanges that a client may have open, and one more.
+const LAST: u8 = crate::settings::DEFAULT_INFLIGHT as u8;
+const OVER: u8 = LAST + 1;
+
 /// `UNREAD` messages for a client that does not read them. They are more than
 /// what its socket takes.
 const UNREAD: usize = 8;
@@ -158,7 +162,7 @@ fn what_the_core_admits_gives_its_room_back() {
     });
 }
 
-/// A client whose eight places wait for its PUBREL keeps the room of what it
+/// A client whose places all wait for its PUBREL keeps the room of what it
 /// sent behind them: the first of those that wait is told when the last PUBREC
 /// is written, and goes past the limit.
 #[test]
@@ -167,8 +171,8 @@ fn the_last_pubrec_wakes_the_first_in_the_line() {
         let room = small_room(runtime);
         let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
         let (waits, mut waiter) = connected(runtime, b"waits", codec::Version::V311);
-        let mut burst: Vec<u8> = (1..=8).flat_map(|id| message(2, id, 1)).collect();
-        burst.extend(message(2, 9, 45_000));
+        let mut burst: Vec<u8> = (1..=LAST).flat_map(|id| message(2, id, 1)).collect();
+        burst.extend(message(2, OVER, 45_000));
         holder.write_all(&burst).unwrap();
         until_read(|| runtime.peers[&holds].io.held_input() > 45_000);
         waiter.write_all(&message(1, 1, 40_000)).unwrap();
@@ -177,23 +181,23 @@ fn the_last_pubrec_wakes_the_first_in_the_line() {
         assert_eq!(served_frame(runtime, &mut waiter), (0x40, vec![0, 1]));
         assert!(runtime.peers[&holds].deferred_publish().is_some());
         until(runtime, |_| !room.is_short());
-        for id in 1..=8 {
+        for id in 1..=LAST {
             assert_eq!(served_frame(runtime, &mut holder), (0x50, vec![0, id]));
         }
-        // One PUBREL is enough for the ninth message.
+        // One PUBREL is enough for the last message.
         holder.write_all(&[0x62, 2, 0, 1]).unwrap();
         assert_eq!(served_frame(runtime, &mut holder), (0x70, vec![0, 1]));
-        assert_eq!(served_frame(runtime, &mut holder), (0x50, vec![0, 9]));
+        assert_eq!(served_frame(runtime, &mut holder), (0x50, vec![0, OVER]));
         until(runtime, |_| room.count() == 0);
     });
 }
 
 /// So does a client that does not read, long before its output is full: the
-/// answer that frees one of its eight places cannot leave, whether the others
+/// answer that frees one of its places cannot leave, whether the others
 /// wait for the same or for its PUBREL.
 #[test]
 fn an_answer_that_cannot_leave_wakes_the_first_in_the_line() {
-    for pubrels in [0, 7] {
+    for pubrels in [0, LAST - 1] {
         with_runtime(128, |runtime, _| {
             let room = small_room(runtime);
             let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
@@ -203,17 +207,19 @@ fn an_answer_that_cannot_leave_wakes_the_first_in_the_line() {
                 assert_eq!(served_frame(runtime, &mut holder), (0x50, vec![0, id]));
             }
             fill_output(runtime, holds);
-            let mut burst: Vec<u8> = (pubrels + 1..=8).flat_map(|id| message(1, id, 1)).collect();
-            burst.extend(message(1, 9, 45_000));
+            let mut burst: Vec<u8> = (pubrels + 1..=LAST)
+                .flat_map(|id| message(1, id, 1))
+                .collect();
+            burst.extend(message(1, OVER, 45_000));
             holder.write_all(&burst).unwrap();
             until_read(|| runtime.peers[&holds].io.held_input() > 45_000);
             waiter.write_all(&message(1, 1, 40_000)).unwrap();
             until_read(|| room.is_short());
             assert_eq!(served_frame(runtime, &mut waiter), (0x40, vec![0, 1]));
             assert!(runtime.peers[&holds].deferred_publish().is_some());
-            // It reads again, and its ninth message is admitted.
+            // It reads again, and its last message is admitted.
             read_unread(runtime, &mut holder);
-            for id in pubrels + 1..=9 {
+            for id in pubrels + 1..=OVER {
                 assert_eq!(served_frame(runtime, &mut holder), (0x40, vec![0, id]));
             }
             until(runtime, |_| room.count() == 0);
@@ -230,12 +236,12 @@ fn an_end_for_room_gives_no_new_time_to_a_client_that_reads() {
         with_runtime(128, |runtime, _| {
             let (ends, mut client) = connected(runtime, b"ends", codec::Version::V311);
             fill_output(runtime, ends);
-            let burst: Vec<u8> = (1..=9).flat_map(|id| message(1, id, 1)).collect();
+            let burst: Vec<u8> = (1..=OVER).flat_map(|id| message(1, id, 1)).collect();
             client.write_all(&burst).unwrap();
             client.shutdown(std::net::Shutdown::Write).unwrap();
             until(runtime, |r| {
                 r.peers[&ends].deferred_publish().is_some()
-                    && r.window_releases(ends).count() == 8
+                    && r.window_releases(ends).count() == usize::from(LAST)
                     && r.peers[&ends].io.output_progress().taken > 0
                     && end_wait(r, ends).is_some_and(|wait| wait.input.is_some())
             });
@@ -340,9 +346,9 @@ fn a_client_that_leaves_gives_back_what_waited_for_it() {
     with_runtime(128, |runtime, _| {
         let room = small_room(runtime);
         let (holds, mut holder) = connected(runtime, b"holds", codec::Version::V311);
-        let mut burst: Vec<u8> = (1..=8).flat_map(|id| message(2, id, 1)).collect();
-        burst.extend(message(2, 9, 20_000));
-        burst.extend(message(2, 10, 20_000));
+        let mut burst: Vec<u8> = (1..=LAST).flat_map(|id| message(2, id, 1)).collect();
+        burst.extend(message(2, OVER, 20_000));
+        burst.extend(message(2, OVER + 1, 20_000));
         holder.write_all(&burst).unwrap();
         until(runtime, |r| {
             r.peers[&holds].deferred_publish().is_some() && room.count() > 37_000

@@ -19,7 +19,7 @@
 //!
 //! The store frees most of the room by itself: the core admits what it can.
 //! Only the client frees the rest: a packet that is still arriving, whole
-//! packets behind eight exchanges that wait for its PUBREL, or behind an answer
+//! packets behind exchanges that wait for its PUBREL, or behind an answer
 //! that its socket does not take, and its long answers, until they have left.
 //! There is a shortage when the free room, and what the store alone gives back,
 //! are less than what the first of the line needs.

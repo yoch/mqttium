@@ -1,5 +1,5 @@
 //! The rules of `room`, one by one, then a small broker that follows them:
-//! connections, their lanes, their eight places, a store and clients, on a
+//! connections, their lanes, their places, a store and clients, on a
 //! clock of its own.
 
 use super::room::{Held, Holder, OWN, Room, Verdict};
@@ -1016,7 +1016,10 @@ const ONE_THREAD: Client = Client {
     one_thread: true,
     ..FAST
 };
-/// One of the eight places of a connection.
+/// The exchanges that a connection may have open.
+const PLACES: usize = crate::settings::DEFAULT_INFLIGHT as usize;
+
+/// One of them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     Free,
@@ -1046,7 +1049,7 @@ struct Peer {
     left: usize,
     waits: bool,
     lane: VecDeque<(usize, u8)>,
-    places: [Place; 8],
+    places: [Place; PLACES],
     looks_at: Option<Instant>,
     admitted: usize,
     closed: bool,
@@ -1081,7 +1084,7 @@ impl Broker {
             left: client.stops_after,
             waits: false,
             lane: VecDeque::new(),
-            places: [Place::Free; 8],
+            places: [Place::Free; PLACES],
             looks_at: None,
             admitted: 0,
             closed: false,
@@ -1124,7 +1127,7 @@ impl Broker {
         if peer.client.deaf || blocked {
             return;
         }
-        for place in 0..8 {
+        for place in 0..PLACES {
             if let Place::Answer(qos) = self.peers[index].places[place] {
                 if qos == 2 {
                     self.peers[index].places[place] = Place::Pubrel;
@@ -1302,8 +1305,8 @@ fn a_client_at_one_megabit_passes_silent_ones() {
     assert!((9..=12).contains(&closed.len()), "{closed:?}");
 }
 
-/// A long message passes beside clients of MQTT 3.1.1 that have more messages
-/// at QoS 2 under way than their eight places, and never pause.
+/// A long message passes beside clients that have as many messages at QoS 2 under
+/// way as they have places, and never pause.
 #[test]
 fn a_long_message_passes_beside_qos2_flows_that_never_pause() {
     let message = Sent::Publish(64 * KIB, 2);
@@ -1311,7 +1314,7 @@ fn a_long_message_passes_beside_qos2_flows_that_never_pause() {
         flows: Some(message),
         ..FAST
     };
-    let mut clients = vec![(flow, vec![message; 20]); 41];
+    let mut clients = vec![(flow, vec![message; PLACES]); 41];
     clients.push((FAST, vec![Sent::Publish(MIB, 1)]));
     let mut broker = Broker::new(2 * TICK, clients);
     assert!(broker.run(60, |peers| peers[41].admitted == 1));
@@ -1381,7 +1384,7 @@ fn clients_blocked_in_their_send_all_go_on() {
     }
 }
 
-/// A PUBREL behind a small message, which waits behind eight exchanges, is
+/// A PUBREL behind a small message, which waits behind other exchanges, is
 /// read though the room is taken.
 #[test]
 fn a_pubrel_behind_a_small_publish_is_read() {

@@ -161,7 +161,7 @@ impl Runtime<'_> {
     }
 
     /// What the packets of `generation` wait for besides the store: a PUBREL,
-    /// when its eight places all wait for one and a publication waits for a
+    /// when its places all wait for one and a publication waits for a
     /// place; or an answer that must leave, either for such a place or because
     /// its output is full and the next packet is owed an answer. Of the last, the
     /// transport alone knows whether its client has to read.
