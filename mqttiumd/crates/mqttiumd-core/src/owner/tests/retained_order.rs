@@ -1987,7 +1987,8 @@ fn a_message_that_expires_is_claimed_with_its_commit_only_with_its_place() {
         logical: 10 * NANOS_PER_SECOND,
     };
     for expires in [false, true] {
-        let mut flow = Flow::new();
+        // One reader fills its window, and the other gets a copy too.
+        let mut flow = Flow::of(burst_world_for(16, 1 << 22, 1 << 22, Qos::AtLeastOnce));
         flow.world.owner.enable_inline_claims();
         flow.applied(Input::MessageClock { now });
         asks_at(&mut flow, 12, Qos::AtLeastOnce, 0);

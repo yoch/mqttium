@@ -214,14 +214,15 @@ fn a_message_at_qos0_waits_for_the_one_at_qos1_before_it() {
 fn a_message_that_gives_way_leaves_nothing_behind_its_command() {
     let mut config = config();
     config.max_routes = bound(4);
-    config.payload_bytes = PayloadBytes::new(held(TOPIC, 1) + weight(64));
+    config.payload_bytes = PayloadBytes::new(held(TOPIC, 1) + weight(8));
     let mut world = World::with(config, EPOCH, CAPACITY);
     world.applied(page(&fixture(EPOCH), true));
     for (connection, client) in [(CONN, &b"p1-producer"[..]), (11, b"p1-b"), (12, b"p1-c")] {
         begin(&mut world, connection, client);
     }
     let first = given(&mut world, 1, b"a");
-    let old = bytes(&[b'o'; 64]);
+    // The longest message that this broker takes.
+    let old = bytes(&[b'o'; 8]);
     let mut packet = qos0_packet(CONN, 1, TOPIC);
     if let Input::Packet {
         packet: InboundPacket::Publish { payload, .. },
@@ -233,7 +234,7 @@ fn a_message_that_gives_way_leaves_nothing_behind_its_command() {
     world.applied(packet);
     assert_eq!(both(&run_volatile(&mut world)), nothing());
     assert!(old.holders() > 1, "it waits");
-    let new = [b'n'; 64];
+    let new = [b'n'; 8];
     assert_eq!(both(&live(&mut world, CONN, 2, TOPIC, &new)), nothing());
     assert_eq!(old.holders(), 1, "it gave way");
     let sent = answered(&mut world, committed(&first));

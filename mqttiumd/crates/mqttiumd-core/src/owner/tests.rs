@@ -5627,10 +5627,16 @@ fn burst_world_of(outgoing_bytes: u64) -> World {
 /// The same with `accepting_bytes` for the messages being accepted. Its
 /// subscriptions are granted `qos`.
 fn burst_world_with(outgoing_bytes: u64, accepting_bytes: u64, qos: Qos) -> World {
+    burst_world_for(8, outgoing_bytes, accepting_bytes, qos)
+}
+
+/// The same with room for `deliveries` at once, 8 in the others: the window of one
+/// reader.
+fn burst_world_for(deliveries: u32, outgoing_bytes: u64, accepting_bytes: u64, qos: Qos) -> World {
     let mut wide = config();
     wide.max_routes = bound(5);
     wide.max_exchanges = bound(4096);
-    wide.max_deliveries = bound(8);
+    wide.max_deliveries = bound(deliveries);
     wide.outgoing_bytes = outgoing_bytes;
     wide.payload_bytes = PayloadBytes::new(accepting_bytes);
     let mut world = World::with(wide, EPOCH, CAPACITY);

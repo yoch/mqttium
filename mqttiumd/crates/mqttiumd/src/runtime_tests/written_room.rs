@@ -212,26 +212,28 @@ fn a_report_that_woke_nobody_is_found_before_the_wait(writers: Writers) {
         // These passes do not end as those of the loop, which says that B waits.
         publisher.send(runtime, b'b', b"0123456789");
         until(runtime, |r| r.read_line.len() == 1);
-        while runtime.pass_runnable(true, true).is_some() {
+        loop {
+            for peer in runtime.peers.values() {
+                peer.io.settle_for_test(PATIENCE).unwrap();
+            }
+            let listed = |peer: &ConnectionGeneration| runtime.ready_peers.holds(peer.get());
+            if runtime.pass_runnable(true, true).is_none() && !runtime.peers.keys().any(listed) {
+                break;
+            }
             runtime.turn_at(Instant::now()).unwrap();
         }
-        let _ = runtime.wake.take_pending();
+        let _ = runtime.wake.take_sets_for_test();
         let written = runtime.peers[&a].io.written_published();
         runtime.peers[&a].io.hold_output(false);
-        let deadline = Instant::now() + PATIENCE;
-        while !runtime.ready_peers.holds(a.get()) {
-            assert!(
-                Instant::now() < deadline,
-                "A's delivery is not written: {}",
-                runtime.rest_report()
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // A transport that rests has signalled all that it reported.
+        runtime.peers[&a].io.settle_for_test(PATIENCE).unwrap();
         assert_eq!(runtime.peers[&a].io.written_published(), written + 1);
-        assert!(
-            !runtime.wake.is_pending(),
-            "the report woke the coordinator"
-        );
+        assert!(runtime.ready_peers.holds(a.get()), "A is not listed");
+        // Not `Wake::is_pending`: the writer's thread signals an answer after it
+        // gave it, and the coordinator may have taken that answer before.
+        let mut sets = runtime.wake.take_sets_for_test();
+        sets.retain(|set| !set.site.file().ends_with("writer.rs"));
+        assert!(sets.is_empty(), "the report woke the coordinator: {sets:?}");
         let now = Instant::now();
         assert_eq!(
             runtime.end_pass(true, true, now),
