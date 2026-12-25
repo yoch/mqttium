@@ -1563,10 +1563,10 @@
       },
       "excludes": "Excludes leaving the connection open after refusing a CONNECT of level 3 or of level 6, in either the MQTT 5 or the 3.1.1 layout.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "eaa24fc0b",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "a756bc51ffe7b3cf5aae010764abd152b2f4b0a457ec0aaf1ee0433792a1e63a",
-        "mutant": "3b08795ac1a7cbccb356594cc222b8e78d9992110b6f731bc048b4237fe41a4a"
+        "mutant": "e033094f7bcbbed7b602aecfcc3989ff2c0616136522bda558200984f58ea849"
       },
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
       "reference": {
@@ -1831,10 +1831,10 @@
       },
       "excludes": "Excludes leaving the connection open after a CONNACK with return code 0x01 or 0x02.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "7c3e1a50e371dd4a5687825bc12b7d490380683e04bc89b565f5e010199e552b",
-        "mutant": "50e25e65e470ffe2e8341d03b8f478d4758b263d26373cdaebb543aa9d7bcaed"
+        "mutant": "e533f0c579488c16760ce713f1a74ad8029c7de6bb532e62fb7a2d33dc637f59"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3322,10 +3322,10 @@
       },
       "excludes": "Excludes sending another CONNACK in response to a second CONNECT on the established socket, including before an error DISCONNECT or close.",
       "reviewed": {
-        "by": "independent review, l17-r4",
-        "at": "3de758400",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "aaf0896f1821845638f622ef0c46591cd0574442440b63af9ebc48dedb035309",
-        "mutant": "d912565c44d79584966eb54cda4f7bac46f64eb0ee9bf53ed259739390409ff5"
+        "mutant": "97226fec5bd88d61cee93650bff0f5919c379f06725b074097494719bf452548"
       }
     },
     {
@@ -3350,10 +3350,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 5 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "86c27f1fec5a6816442e2e28ca0b93083ec415b70d9887626ae9023ecccbdbad",
-        "mutant": "ac59caae1e5f57f02278e8557a90565bb20f9c47aab0d0fd5be8615fa1a1fde4"
+        "mutant": "c514ac91b547951fa93e22883cedb2b30130c560fa17acd8913aef4f3ba0d3bd"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3384,10 +3384,10 @@
       },
       "excludes": "Excludes sending CONNACK 0x85 for the rejected empty ClientID and leaving the connection open.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "0361a7673c5b665b4ccebf9f86fa399aa9e1ed0ba74b66b917de191fd2480474",
-        "mutant": "c8ad5489d42260496943e4b6cd1827239b266e0253fa6f89defb47837b39c371"
+        "mutant": "0e5dea67d8a01a69d19e9b24646619bb3d67df227e08237ed814d34fcbdbb754"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -3614,10 +3614,10 @@
       },
       "excludes": "Excludes processing a CONNECT or answering a PINGREQ pipelined behind a refused MQTT 3.1.1 CONNECT, including taking over the existing ClientId named by the later CONNECT.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "ed9e43a4194d27fbaf70bad40d3e8c2405b585b35ce60a168184444727b6557a",
-        "mutant": "a8cebf8842744afee3911f6dc9737897d41c1ead444a7305ff053ace6466f31e"
+        "mutant": "f276c93e9de64f605b7d304d4726b91421940ca62eb9cc3114208b519c0b1483"
       }
     },
     {
@@ -4835,10 +4835,10 @@
       },
       "excludes": "Excludes leaving the connection open after refusing the unsupported SCRAM-SHA-1 authentication method.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "f19f5ed2919e637e426d43c3944057ef5ad71c5846163c3a60b90231d4ef6f89",
-        "mutant": "36f4126c4b53623befa6e85b800d2e5da5122652d84758729b52744749406f43"
+        "mutant": "b1b6661ea46f98db81f2eab3c225eff252505b3f12f980f186bb749334ebef4d"
       }
     },
     {
@@ -4891,10 +4891,10 @@
       },
       "excludes": "Excludes a broker that refuses the certificate\u2019s unauthorized ClientID but leaves its TLS connection open until the CONNECT watchdog.",
       "reviewed": {
-        "by": "independent review, wave23",
-        "at": "712f20e8",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "67b19e911e29d3952625e0c02227f7d05c3f4407752d714d181fb4146a8143d9",
-        "mutant": "73b4a8e79b406215e57232e9879c18d9ff54dec9abc303ec2ae699db5bb0b52e"
+        "mutant": "2b275c8228665b1271af22b8f369194263670955912a67d519a1a9b55575de30"
       }
     },
     {
@@ -6354,10 +6354,10 @@
       },
       "excludes": "Excludes sending DISCONNECT for the pipelined malformed SUBSCRIBE before a successful CONNACK, the exact packet order observed in the mutant receipt.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "606a251b8c67ff74ba6275ecf997e161c7fa03e40fd68a8dd7692bd67dd39b3c",
-        "mutant": "376568492ececa2a291c9dfc6ff6cd2ab1ebb719e05478771cdd57f97ce6e7b8"
+        "mutant": "f27dd21b68edd1e2137ca4db86a9516fc36ac61c361b3083a88b3b317814df67"
       }
     },
     {
@@ -6810,10 +6810,10 @@
       },
       "excludes": "Excludes leaving the old MQTT 5 connection open after sending it DISCONNECT 0x8E on ClientId takeover.",
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "359ff1d5932988485e4b3a405305858a7e9e8ac0957b0c4991fd0dced8e5bd1c",
-        "mutant": "8dc9186de18e0fac05dc837ab9e98308cf7253d02c4b3e7f15e94c3910023ac6"
+        "mutant": "d6241fcfc85c02bbc395d5811e1218613d7e61d7dde5ef830af8271007f827f8"
       }
     },
     {
@@ -6837,10 +6837,10 @@
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
       "reviewed": {
-        "by": "independent review, assembled repairs",
-        "at": "9f9e46e1f",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "65114b8a8d7eee25831d174dc216b343b9a3e8656184a5538eedabb0f9596dbf",
-        "mutant": "314a6161011bcd7144f9a19fb2fba70ec8392d225898cc1f88bbba0601646561"
+        "mutant": "e1112c783f59cc9e040ca8caf16dfad346d0fb664e5d342ddbe7b573e3f96782"
       },
       "excludes": "Excludes sending a pipelined PINGRESP before a successful CONNACK on a fresh or resumed connection, or replaying a queued PUBLISH before the resumed CONNACK."
     },
@@ -7375,10 +7375,10 @@
         "source": "audit:certify-wave20 (af27be70)"
       },
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "afad8cb546160111f8a8ef72571156aed0598c38d13bd2fe597d2beaf9e24a8f",
-        "mutant": "dafe1545de22f384f8e76050db0a29c07c3f024130a7c995ae19343ea6a479be"
+        "mutant": "6f3c83dada0f26381c142b29368f4000c155ca0d5f97f4a822f99ae9a42f3c6f"
       },
       "excludes": "Excludes sending the expected DISCONNECT for a malformed header, malformed body or protocol error and leaving the connection open past the deadline measured from the offending write."
     },
@@ -7410,10 +7410,10 @@
       },
       "excludes": "Excludes sending DISCONNECT 0x82 for invalid subscription options and leaving the connection open until Keep Alive expires.",
       "reviewed": {
-        "by": "independent review, limits as settings",
-        "at": "177dff533",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
         "witness": "d7169462cdc57d9a34a7a5b7d79ab76aa8b14fa756372c1e3c0d3fb1be067db9",
-        "mutant": "5429d2ee5f6617e4879e0de827a53234c27b40d1fca9405df7658a4c46ad8f42"
+        "mutant": "2d73ad67c67e24b2660aa08becbc3916d2d841cc44cf931a52ba8277de8268b2"
       }
     },
     {
@@ -7725,9 +7725,9 @@
       },
       "excludes": "Excludes leaving an established MQTT 5.0 transport open when a malformed SUBSCRIBE calls for DISCONNECT 0x81 and the full output queue prevents its emission.",
       "reviewed": {
-        "by": "independent review, l17-r3",
-        "at": "38a9895d6",
-        "witness": "ee625a214469c0f9f6430e5784f1edf8c99dcc23c0f88607972e934667f81a31",
+        "by": "independent review, reports of QoS 0 messages",
+        "at": "100bd7cf6",
+        "witness": "8c2c6a9885c2d63537be836116657eac3db0f9bba33416535c37de1b53e1ca2c",
         "mutant": "153866d6a3b99f92456b276f70bece801fee2643eed690254dfe2da50f6b74ac"
       }
     },
