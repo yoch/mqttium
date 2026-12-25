@@ -715,57 +715,20 @@ pub(super) fn work(
     let read = conn.unchecked_transaction()?;
     caches.sync(&read)?;
     let meta = read_meta(&read)?;
-    let bounds = InventoryRows::FORMAT;
     if !caches.work_verified.contains(&session) {
         sessions::validate_metadata(&read, &meta, Some(session))?;
-        // The target's obligations are counted first, through the index by
-        // target and bounded: the check of their publications below lists
-        // them all before it reads one, so a target over the ceiling is
-        // refused before that list is built.
-        let obligations: i64 = read
-            .prepare_cached(
-                "SELECT count(*) FROM (SELECT 1 FROM obligations WHERE target=?1 LIMIT ?2)",
-            )?
-            .query_row(
-                params![session.to_be_bytes().as_slice(), past(bounds.obligations)],
-                |row| row.get(0),
-            )?;
-        if usize::try_from(obligations).map_err(|_| Fault::Corrupt)? > bounds.obligations {
-            return Err(Fault::Read(ReadError::LimitExceeded));
-        }
-        message_expiry::validate(&read, bounds.publications(), Some(session))?;
-        // Check the target's finite metadata domain before either the QoS or
-        // cursor selection can turn an invalid obligation into apparent absence.
-        // SQL inspects scalars only; no offending value or payload is copied.
-        let invalid: bool = read
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM obligations o \
-                 LEFT JOIN publications p ON p.id=o.publication \
-                 WHERE o.target=?1 AND (typeof(o.qos)!='integer' OR o.qos NOT IN (0,1,2) OR \
-                 typeof(o.cause)!='integer' OR o.cause NOT IN (1,2) OR \
-                 typeof(o.retain)!='integer' OR o.retain NOT IN (0,1) OR \
-                 typeof(o.phase)!='integer' OR o.phase NOT IN (1,2) OR (o.phase=2 AND o.qos!=2) \
-                 OR p.id IS NULL OR typeof(p.qos)!='integer' OR p.qos NOT IN (0,1,2) OR \
-                 (o.retain=1 AND p.retain!=1) OR (o.cause=2 AND (o.retain!=1 OR \
-                 p.retained_version IS NULL OR p.retained_version=p.id)) OR (o.cause=1 AND \
-                 p.retained_version IS NOT NULL)) \
-                 LIMIT 1)",
-            )?
-            .query_row([session.to_be_bytes().as_slice()], |row| row.get(0))?;
-        if invalid {
-            return Err(Fault::Corrupt);
-        }
         // A missing obligation must not turn an already claimed delivery into a
         // successful empty scan. Bound the target's claim set before checking it.
+        let most = InventoryRows::FORMAT.claims;
         let claims: i64 = read
             .prepare_cached(
                 "SELECT count(*) FROM (SELECT 1 FROM outbound WHERE target=?1 LIMIT ?2)",
             )?
             .query_row(
-                params![session.to_be_bytes().as_slice(), past(bounds.claims)],
+                params![session.to_be_bytes().as_slice(), past(most)],
                 |row| row.get(0),
             )?;
-        if usize::try_from(claims).map_err(|_| Fault::Corrupt)? > bounds.claims {
+        if usize::try_from(claims).map_err(|_| Fault::Corrupt)? > most {
             return Err(Fault::Read(ReadError::LimitExceeded));
         }
         let broken: bool = read
@@ -773,7 +736,8 @@ pub(super) fn work(
                 "SELECT EXISTS(SELECT 1 FROM outbound c \
                  LEFT JOIN obligations o ON o.publication=c.publication AND o.idx=c.idx \
                  WHERE c.target=?1 AND (o.publication IS NULL OR o.target!=c.target OR \
-                 o.target_revision!=c.target_revision OR o.qos NOT IN (1,2)) \
+                 o.target_revision!=c.target_revision OR o.qos NOT IN (1,2) OR \
+                 (o.phase=2 AND o.qos!=2) OR o.cause NOT IN (1,2)) \
                  LIMIT 1)",
             )?
             .query_row([session.to_be_bytes().as_slice()], |row| row.get(0))?;
@@ -783,7 +747,7 @@ pub(super) fn work(
         caches.work_verified.insert(session);
     }
     const SQL_FIRST: &str = "SELECT \
-                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev \
+                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev,p.qos,p.retain,p.retained_version \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
                              LEFT JOIN payloads y ON y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
@@ -791,7 +755,7 @@ pub(super) fn work(
                              WHERE o.target=?1 ORDER BY o.order_rev,o.publication,o.idx \
                              LIMIT ?2";
     const SQL_AFTER: &str = "SELECT \
-                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev \
+                             o.publication,o.idx,o.target_revision,p.topic,y.bytes,c.packet_id,c.claim,c.target,c.target_revision,s.revision,s.state,o.qos,o.retain,p.expiry_from,p.expiry_interval,o.cause,o.phase,p.properties,o.order_rev,p.qos,p.retain,p.retained_version \
                              FROM obligations o LEFT JOIN publications p ON p.id=o.publication \
                              LEFT JOIN payloads y ON y.id=p.payload \
                              LEFT JOIN outbound c ON c.publication=o.publication AND c.idx=o.idx \
@@ -862,6 +826,10 @@ pub(super) fn work(
                 return Err(Fault::Corrupt);
             }
             let qos = code_qos(row.get(11)?)?;
+            let cause = crate::codec::code_cause(row.get(15)?)?;
+            let retain = stored_rows::flag(row, 12)?;
+            code_qos(row.get(19)?)?;
+            stored_rows::copy_of_its_message(row, 20, delivery.publication, cause, retain)?;
             let expiry = message_expiry::decode(row, 13)?;
             let await_pubcomp =
                 code_obligation_phase(row.get(16)?)? == ObligationPhase::AwaitPubcomp;
@@ -903,14 +871,10 @@ pub(super) fn work(
                     target: session,
                     target_revision: revision,
                     qos,
-                    cause: crate::codec::code_cause(row.get(15)?)?,
+                    cause,
                     expiry,
                     properties,
-                    retain: match row.get::<_, i64>(12)? {
-                        0 => false,
-                        1 => true,
-                        _ => return Err(Fault::Corrupt),
-                    },
+                    retain,
                     topic: SharedBytes::copy_from(topic, STORED_TOPIC_BYTES)
                         .map_err(|_| ReadError::LimitExceeded)?,
                     payload: SharedBytes::copy_from(payload, STORED_PAYLOAD_BYTES)
@@ -936,6 +900,11 @@ pub(super) fn work(
         let mut statement = read.prepare_cached(SQL_FIRST)?;
         let rows = statement.query(params![session.to_be_bytes().as_slice(), fetch_limit])?;
         decode_rows(rows)?;
+    }
+    if items.as_slice().iter().any(|item| item.expiry.is_some())
+        && sessions::clock(&read)?.is_none()
+    {
+        return Err(Fault::Corrupt);
     }
     let next = if more {
         items.as_slice().last().map(WorkItem::cursor)

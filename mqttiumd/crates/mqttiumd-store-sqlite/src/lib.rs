@@ -153,6 +153,7 @@ pub(crate) type ActiveSession = (Revision, Option<SessionIdentity>);
 #[derive(Default)]
 pub(crate) struct StoreCaches {
     data_version: Option<i64>,
+    /// The sessions whose row and claims were checked (`pubsub::work`).
     pub(crate) work_verified: BTreeSet<SessionId>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, retained::OriginWitness>,
     pub(crate) open_receipts: Option<OpenReceipts>,
@@ -4254,7 +4255,7 @@ impl SqliteStore {
             return Err(Fault::Corrupt);
         }
         let publications = InventoryRows::FORMAT.publications();
-        message_expiry::validate(conn, publications, None)?;
+        message_expiry::validate(conn, publications)?;
         Ok(())
     }
 
@@ -5069,6 +5070,9 @@ mod transaction_read_tests {
 
 #[cfg(test)]
 mod counts_tests;
+
+#[cfg(test)]
+mod work_tests;
 
 #[cfg(test)]
 mod retained_cache_tests;

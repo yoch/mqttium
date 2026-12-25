@@ -1370,8 +1370,9 @@ summary). The only bounded re-check is the boot-time timer's fallback
 the coordinator keeps a 20 ms tick.
 
 Correlations/stamps reject stale pages after finish, consumption or takeover.
-Readers validate durable domains before QoS-specific selection, so an invalid
-obligation cannot appear as absent work. Artificial SQL changes after readiness
+The start checks every stored row, and each page of work the rows that it
+gives, so an invalid obligation cannot appear as absent work: it is refused
+when its page is read. Artificial SQL changes after readiness
 are corruption controls, not supported product operations; typed failures stop
 the runtime safely. Payload reads obey separate byte budgets.
 

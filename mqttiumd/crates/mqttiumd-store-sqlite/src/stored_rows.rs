@@ -94,7 +94,7 @@ impl<'c> StoredRows<'c> {
         let meta = read_meta(conn)?;
         check_row_counts(conn, &meta)?;
         reader::snapshot::<P>(conn, &meta, budget)?;
-        message_expiry::validate(conn, InventoryRows::FORMAT.publications(), None)?;
+        message_expiry::validate(conn, InventoryRows::FORMAT.publications())?;
         Ok(Self {
             conn,
             session_clock: sessions::clock(conn)?,
@@ -407,7 +407,7 @@ fn number(row: &Row<'_>, index: usize) -> Result<u64, Fault> {
     Ok(blob_u64(reader::borrow_blob(row, index, 8)?)?)
 }
 
-fn flag(row: &Row<'_>, index: usize) -> Result<bool, Fault> {
+pub(crate) fn flag(row: &Row<'_>, index: usize) -> Result<bool, Fault> {
     match row.get::<_, i64>(index)? {
         0 => Ok(false),
         1 => Ok(true),
@@ -496,6 +496,30 @@ fn payload<P: ReadPayload>(row: &Row<'_>, budget: ReadBudget) -> Result<(Payload
     Ok((id, P::read(row, references, budget)?))
 }
 
+/// Refuses a copy that its message cannot have made. `row` gives the `retain`
+/// of the message in the column `at`, and its `retained_version` in the next.
+pub(crate) fn copy_of_its_message(
+    row: &Row<'_>,
+    at: usize,
+    publication: PublicationId,
+    cause: DeliveryCause,
+    retain: bool,
+) -> Result<(), Fault> {
+    let retained = flag(row, at)?;
+    let version = optional_publication_id(row, at + 1)?;
+    let made = match cause {
+        DeliveryCause::RetainedReplay => {
+            retain && version.is_some_and(|version| version != publication)
+        }
+        DeliveryCause::LiveExact => version.is_none(),
+    };
+    if made && (retained || !retain) {
+        Ok(())
+    } else {
+        Err(Fault::Corrupt)
+    }
+}
+
 /// A copy, held against its message, and against its claim when it waits for
 /// a PUBCOMP.
 fn obligation(row: &Row<'_>) -> Result<(DeliveryId, ObligationRecord), Fault> {
@@ -509,19 +533,9 @@ fn obligation(row: &Row<'_>) -> Result<(DeliveryId, ObligationRecord), Fault> {
         phase: code_obligation_phase(row.get(6)?)?,
         order_rev: Revision::new(number(row, 8)?),
     };
-    let retained = flag(row, 9)?;
-    let version = optional_publication_id(row, 10)?;
-    let from_message = match record.cause {
-        DeliveryCause::RetainedReplay => {
-            record.retain && version.is_some_and(|version| version != id.publication)
-        }
-        DeliveryCause::LiveExact => version.is_none(),
-    };
+    copy_of_its_message(row, 9, id.publication, record.cause, record.retain)?;
     let claimed = !matches!(row.get_ref(11)?, ValueRef::Null);
-    if (record.retain && !retained)
-        || !from_message
-        || (record.phase == ObligationPhase::AwaitPubcomp
-            && (record.qos != Qos::ExactlyOnce || !claimed))
+    if record.phase == ObligationPhase::AwaitPubcomp && (record.qos != Qos::ExactlyOnce || !claimed)
     {
         return Err(Fault::Corrupt);
     }
