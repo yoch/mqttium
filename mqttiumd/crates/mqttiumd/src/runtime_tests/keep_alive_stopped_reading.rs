@@ -168,6 +168,72 @@ fn a_silent_client_is_closed_although_its_lane_is_full() {
     });
 }
 
+/// Nothing comes, and the broker may be the reason: the system of the client is
+/// asked whether it is there. Without an answer the connection ends once it has
+/// had the time for one. With one it goes on, and is judged again after another
+/// one and a half Keep Alive. It is asked no more then, nor once the broker reads.
+#[test]
+fn a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer() {
+    #[derive(PartialEq)]
+    enum Then {
+        Gone,
+        Answers,
+        Read,
+    }
+    for then in [Then::Gone, Then::Answers, Then::Read] {
+        with_runtime(128, |runtime, directory| {
+            let (generation, mut client) = connected(runtime, codec::Version::V5);
+            client.write_all(&[0xc0, 0].repeat(PAST_THE_LANE)).unwrap();
+            wait_unserved(|| runtime.peers[&generation].io.leaves_unread());
+            client.write_all(&[0x30, 9, 0]).unwrap();
+            wait_unserved(|| unheard(runtime, generation));
+            let judged_at = |runtime: &Runtime<'_>| {
+                let peer = &runtime.peers[&generation];
+                let basis = peer.last_heard_or_packet(runtime.started);
+                peer.keep_alive_at(basis, runtime.started).unwrap()
+            };
+            let check = |runtime: &mut Runtime<'_>, at| {
+                runtime
+                    .peer_deadline_check(generation, at, false, false)
+                    .unwrap();
+            };
+            runtime.peers[&generation].io.script_blocked(1);
+            let first = judged_at(runtime);
+            check(runtime, first);
+            assert!(runtime.peers[&generation].io.is_asking());
+            let answered_by = judged_at(runtime);
+            assert!(answered_by >= first + Duration::from_secs(5));
+            check(runtime, answered_by - Duration::from_nanos(1));
+            assert_eq!(closing(runtime, generation), None);
+            match then {
+                Then::Gone => runtime.peers[&generation].io.script_blocked(3),
+                Then::Answers => runtime.peers[&generation].io.script_blocked(0),
+                Then::Read => {
+                    for _ in 0..PAST_THE_LANE {
+                        assert_eq!(served_frame(runtime, &mut client), (0xd0, Vec::new()));
+                    }
+                    until(runtime, |r| !r.peers[&generation].io.leaves_unread());
+                    // Whatever was heard, the questions end when they were to.
+                    assert_eq!(judged_at(runtime), answered_by);
+                }
+            }
+            check(runtime, answered_by);
+            if then == Then::Gone {
+                assert!(closed_as_silent(runtime, directory, generation));
+                return;
+            }
+            // Read, it has said nothing for longer than its Keep Alive.
+            let asking = |peer: &Peer| peer.io.is_asking();
+            assert!(!runtime.peers.get(&generation).is_some_and(asking));
+            if then == Then::Answers {
+                assert_eq!(closing(runtime, generation), None);
+                let again = Duration::from_millis(keep_alive_ms(1));
+                assert!(judged_at(runtime) >= answered_by + again);
+            }
+        });
+    }
+}
+
 /// The client is gone in the middle of a packet, whose first bytes wait while
 /// the broker does not read. It is closed one and a half Keep Alive after they
 /// are taken, neither before nor later.

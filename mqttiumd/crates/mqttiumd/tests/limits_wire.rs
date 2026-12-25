@@ -357,6 +357,16 @@ struct Will {
 
 /// An MQTT 5 CONNECT with Keep Alive 0.
 fn connect(client_id: &str, clean_start: bool, expiry: u32, will: Option<&Will>) -> Vec<u8> {
+    connect_with(0, client_id, clean_start, expiry, will)
+}
+
+fn connect_with(
+    keep_alive: u16,
+    client_id: &str,
+    clean_start: bool,
+    expiry: u32,
+    will: Option<&Will>,
+) -> Vec<u8> {
     let mut flags = if clean_start { 0x02 } else { 0 };
     if let Some(will) = will {
         flags |= 0x04 | 0x08;
@@ -368,7 +378,7 @@ fn connect(client_id: &str, clean_start: bool, expiry: u32, will: Option<&Will>)
     field(b"MQTT", &mut body);
     body.push(5);
     body.push(flags);
-    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&keep_alive.to_be_bytes());
     let mut props = Vec::new();
     if expiry != 0 {
         props.push(0x11);
@@ -1714,6 +1724,57 @@ fn while_the_room_is_full(broker: &Broker, check: impl FnOnce()) {
     });
 }
 
+/// A client with a Will on `ended/will/<name>`, which has `sent` that.
+fn begins(broker: &Broker, keep_alive: u16, name: &str, sent: &[u8]) -> Client {
+    let will = Will {
+        topic: format!("ended/will/{name}"),
+        payload: Vec::new(),
+        retain: false,
+    };
+    let mut client = Client::open(broker.addr, name);
+    let connect = connect_with(keep_alive, name, true, 0, Some(&will));
+    assert_eq!(client.connect(&connect).1, 0);
+    client.send(sent);
+    client
+}
+
+/// A client that begins a message, waits for room and says nothing more is found
+/// after one and a half Keep Alive, though the room is still full. One that sends
+/// a byte from time to time is not, nor one that would send more and cannot, since
+/// the broker does not read it: its system answers for it.
+#[test]
+fn a_client_that_falls_silent_while_it_waits_is_found_at_its_keep_alive() {
+    let broker = Broker::configured(
+        "mqttiumd_transit_messages_limit 12M\n",
+        &["--storage-mode", "volatile"],
+    );
+    let (mut watches, _) = Client::session(broker.addr, "watches", true, 0);
+    watches.subscribe(1, &[("ended/#", 0)]);
+    while_the_room_is_full(&broker, || {
+        let long = publish("message", 0, false, 0, None, &vec![b'm'; (1 << 20) - 16]);
+        let begins = |name: &str| begins(&broker, 1, name, &long[..10 << 10]);
+        let (_silent, mut slow, blocked) = (begins("silent"), begins("slow"), begins("blocked"));
+        std::thread::scope(|scope| {
+            scope.spawn(|| (&blocked.writer).write_all(&long[10 << 10..]));
+            let mut wills = Vec::new();
+            for step in 0..18 {
+                slow.send(b"m");
+                if let Read1::Packet(first, body) = watches.read_within(Duration::from_millis(500))
+                {
+                    wills.push((message(first, &body).topic, step));
+                }
+            }
+            let _ = blocked.writer.shutdown(std::net::Shutdown::Both);
+            // 1.5 s, and as much again.
+            let found = [("ended/will/silent".to_owned(), 0..=6)];
+            assert_eq!(wills.len(), found.len(), "{wills:?}");
+            for ((name, step), (expected, within)) in wills.iter().zip(found) {
+                assert!(*name == expected && within.contains(step), "{wills:?}");
+            }
+        });
+    });
+}
+
 /// A client that ends its connection in the middle of a message that waits for
 /// room, or whose system resets it, has its Will published though the room is
 /// still full. One that ends behind a whole message and a DISCONNECT has its
@@ -1727,17 +1788,7 @@ fn a_client_that_ends_while_it_waits_for_room_is_known_at_once() {
     let (mut watches, _) = Client::session(broker.addr, "watches", true, 0);
     watches.subscribe(1, &[("ended/#", 0)]);
     while_the_room_is_full(&broker, || {
-        let begins = |name: &str, sent: &[u8]| {
-            let will = Will {
-                topic: format!("ended/will/{name}"),
-                payload: Vec::new(),
-                retain: false,
-            };
-            let mut client = Client::open(broker.addr, name);
-            assert_eq!(client.connect(&connect(name, true, 0, Some(&will))).1, 0);
-            client.send(sent);
-            client
-        };
+        let begins = |name: &str, sent: &[u8]| begins(&broker, 0, name, sent);
         let long = publish("ended/message", 0, false, 0, None, &[b'm'; 100 << 10]);
         drop(begins("whole", &[&long[..], &DISCONNECT].concat()));
         drop(begins("closes", &long[..10 << 10]));

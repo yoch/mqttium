@@ -53,9 +53,11 @@ mod room_tests;
 mod tls;
 #[cfg(test)]
 mod turn_tests;
+mod unread;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
+pub(crate) use unread::JudgedAgain;
 
 use intake::Reads;
 use reactor::{Driven, Link, Reactors, Turn};
@@ -1386,7 +1388,7 @@ pub(super) struct ConnCore {
     input_ended: AtomicBool,
     /// The socket's input has an end, which the transport may not have read
     /// yet (`reactor::Driven::input_closed`): the connection is going to
-    /// close. Only the transport's task writes and reads it.
+    /// close. Only the transport's task writes it.
     input_closed: AtomicBool,
     /// The frames and the bytes of `end_for_room`: zero frames, nothing is
     /// asked.
@@ -1438,6 +1440,9 @@ pub(super) struct ConnCore {
     /// of the socket's answer, for the tests of the read deferral.
     #[cfg(test)]
     scripted_peeks: Mutex<VecDeque<io::ErrorKind>>,
+    /// What the system says from now on (`look`).
+    #[cfg(test)]
+    scripted_look: Mutex<Option<unread::Look>>,
     /// How many of the next socket writes fail with `Interrupted`, writing
     /// nothing, for the tests of the write turn.
     #[cfg(test)]
@@ -2132,6 +2137,8 @@ impl ConnCore {
             #[cfg(test)]
             scripted_peeks: Mutex::new(VecDeque::new()),
             #[cfg(test)]
+            scripted_look: Mutex::new(None),
+            #[cfg(test)]
             interrupted_writes: AtomicUsize::new(0),
             #[cfg(test)]
             socket_writes: AtomicUsize::new(0),
@@ -2418,6 +2425,15 @@ impl ConnCore {
     #[inline]
     pub(super) fn has_pending_wire_progress(&self) -> bool {
         self.progress_pending.load(Ordering::Acquire)
+    }
+
+    /// What the system says of the socket, if it does.
+    fn look(&self) -> Option<unread::Look> {
+        #[cfg(test)]
+        if let Some(look) = *self.scripted_look.lock().unwrap() {
+            return Some(look);
+        }
+        None
     }
 
     /// One non-blocking peek of the socket: how many bytes it holds, at
