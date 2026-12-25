@@ -1064,7 +1064,7 @@ fn a_request_whose_answer_the_client_cannot_take_changes_nothing() {
     let broker = Broker::start();
     let mut publisher = connected(&broker, V5, b"publisher", None);
     // Each return to the session: its state, and what a message on `first` meets.
-    let mut open = |present: u8| {
+    let open = |present: u8| {
         let mut client = Client::open(&broker);
         // Clean Start off, a session that never expires, 32 bytes at most.
         client.send(&packet(

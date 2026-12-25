@@ -2433,7 +2433,7 @@ impl ConnCore {
     /// its hands (`held`) or from the socket (`allowed`). The clock of a client
     /// that waited for the broker starts again from there.
     #[inline]
-    pub(super) fn record_read(&self, packet: bool, held: bool, allowed: &intake::Allowance) {
+    fn record_read(&self, packet: bool, held: bool, allowed: &intake::Allowance) {
         let late = self.input_unread() || allowed.taken >= TURN_BYTES;
         if packet || late && (held || allowed.taken > 0) {
             record_heard(self);
