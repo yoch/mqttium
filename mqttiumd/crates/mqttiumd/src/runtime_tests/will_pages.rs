@@ -190,10 +190,12 @@ fn session_commands_go_before_the_next_read() {
 #[test]
 fn a_page_cut_by_two_commits_keeps_its_order() {
     const PAGE: usize = 8;
+    /// What a client may have unanswered, at least.
+    const EACH: usize = 8;
     lost(PAGE, |runtime, gate, _| {
         let messages = mqttiumd_store_sqlite::MAX_GROUP - PAGE / 2;
         let mut watching = watcher(runtime);
-        let senders: Vec<_> = (0..messages.div_ceil(crate::receiving::MAXIMUM))
+        let senders: Vec<_> = (0..messages.div_ceil(EACH))
             .map(|n| connected(runtime, format!("sender-{n}").as_bytes()))
             .collect();
         read(runtime, gate, |runtime| {
