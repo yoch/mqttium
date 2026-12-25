@@ -18,10 +18,11 @@ use crate::contract::pubsub::{
 use alloc::vec::Vec;
 
 /// The grant of every ordinary coordinator input (`Runtime::drain_inputs`).
-const TURN_GRANT: u64 = turn_work(SESSIONS, ROUTES).get();
+const TURN_GRANT: u64 = turn_work(SESSIONS, ROUTES, RECEIVERS).get();
 /// The product's default bounds (`Capacities::DEFAULT`).
 const SESSIONS: u32 = 4_096;
 const ROUTES: u32 = crate::contract::pubsub::MAX_SUBSCRIPTIONS as u32;
+const RECEIVERS: u32 = routing::DEFAULT_TARGETS as u32;
 const EXCHANGES: u32 = 4_096 * 8;
 /// The base charge of an input with pub/sub connections and the session
 /// lifecycle on: one unit, 16 + 32 for pub/sub, 32 for the lifecycle.
@@ -150,7 +151,7 @@ fn filled(max_sessions: u32, max_routes: u32, routes: u32) -> Owner {
     let mut facts = alloc::vec![
         RecoveredFact::Epoch { incarnation, epoch },
         RecoveredFact::Limits {
-            max_targets_per_admission: routing::MAX_TARGETS as u32,
+            max_targets_per_admission: RECEIVERS,
             max_topic_bytes: 64,
             max_payload_bytes: PayloadBytes::new(32_768),
         },
@@ -646,7 +647,7 @@ fn beyond(input: &Input) -> Option<u64> {
         // The commit of a retained publication or of a Will visits each of
         // its targets, and those of the older retained messages it ends.
         Input::StoreResult { .. } => {
-            Some(pubsub::stored_targets_work(2 * routing::MAX_TARGETS) + CLOSE)
+            Some(pubsub::stored_targets_work(2 * routing::DEFAULT_TARGETS) + CLOSE)
         }
         // The page of a Will closes no connection.
         Input::WillPage { .. } => Some(0),
@@ -691,9 +692,15 @@ fn every_ordinary_input_fits_the_runtime_turn_grant_at_the_product_bounds() {
 /// It fits as well under the smallest bounds and under larger ones.
 #[test]
 fn every_ordinary_input_fits_the_grant_of_other_bounds() {
-    for (sessions, routes) in [(2, 1), (3 * SESSIONS, 2 * ROUTES)] {
-        let grant = turn_work(sessions, routes).get();
-        largest_ordinary_charge(filled(sessions, routes, routes), grant);
+    for (sessions, routes, receivers) in [
+        (2, 1, 1),
+        (3 * SESSIONS, 2 * ROUTES, RECEIVERS),
+        (SESSIONS, ROUTES, 4 * RECEIVERS),
+    ] {
+        let grant = turn_work(sessions, routes, receivers).get();
+        let mut owner = filled(sessions, routes, routes);
+        owner.limits.as_mut().unwrap().max_targets = receivers;
+        largest_ordinary_charge(owner, grant);
     }
 }
 

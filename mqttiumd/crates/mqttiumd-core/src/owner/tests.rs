@@ -8,7 +8,7 @@ impl super::Answers {
 mod qos0_queue;
 
 use super::*;
-use crate::contract::command::StartupNonce;
+use crate::contract::command::{StartupNonce, Target};
 use crate::contract::effects::{EffectSink, InboundPhase, OwnerAuthority, SubmitResult};
 use crate::contract::ids::LogicalTime;
 use crate::contract::outcome::{

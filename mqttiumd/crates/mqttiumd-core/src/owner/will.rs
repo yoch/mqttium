@@ -6,6 +6,7 @@
 use super::pubsub::LiveMessage;
 use super::*;
 use crate::contract::pubsub::LiveOrigin;
+use crate::contract::wide::WideWill;
 use crate::contract::will::{WillIntent, WillPublication, WillState};
 
 /// The work a Will's page is charged besides the selection of its receivers.
@@ -559,7 +560,7 @@ impl Owner {
                 intent.spec.topic.as_slice(),
                 // The Will is published at the QoS its client asked for.
                 intent.spec.qos,
-                max_targets.min(super::routing::MAX_TARGETS as u32),
+                max_targets,
             ) {
                 Ok(selected) => selected,
                 Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
@@ -589,61 +590,69 @@ impl Owner {
             self.id,
             draw(&mut draft.counters.payload, PayloadSeq::checked_next)?,
         );
-        let mut targets = BoundedVec::with_capacity(selected.len())?;
-        for (index, target) in selected.iter().enumerate() {
-            targets
-                .try_push(Target {
-                    session: target.session,
-                    session_revision: target.revision,
-                    delivery: DeliveryId {
-                        publication,
-                        index: u32::try_from(index).map_err(|_| IMPOSSIBLE)?,
-                    },
-                    effective_qos: target.qos,
-                    cause: DeliveryCause::LiveExact,
-                })
-                .map_err(|_| IMPOSSIBLE)?;
-        }
-        let live_retain = if retain {
-            let mut iter = selected.iter();
-            Some(
-                crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
-                    iter.next().is_some_and(|target| target.rap)
-                })
-                .map_err(|_| IMPOSSIBLE)?,
-            )
-        } else {
-            None
-        };
+        let route_revision = self.route_revision.ok_or(IMPOSSIBLE)?;
+        let topic = intent.spec.topic.clone();
         let length = PayloadBytes::new(intent.spec.payload.len() as u64);
-        let will = Recipe::WillPublication(WillPublication {
-            operation,
-            will: intent.id,
-            publication,
-            route_revision: self.route_revision.ok_or(IMPOSSIBLE)?,
-            topic: intent.spec.topic.clone(),
-            payload: PayloadRef {
-                id: payload_id,
-                length,
-            },
-            costs: Costs {
-                payload_bytes: length,
-                references: References::new(
-                    selected.len() as u64 + u64::from(retain && length.get() != 0),
-                ),
-                exchange_slots: ExchangeSlots::ZERO,
-                receipt_slots: ReceiptSlots::new(1),
-            },
-            targets,
-            live_retain,
-        });
-        // The copies of those that keep up leave with the commit, as those of a
-        // PUBLISH do. Read after it, they could come behind what the client says
-        // next (`models/wills-together`).
-        let (topic, payload) = (&intent.spec.topic, &intent.spec.payload);
-        let bytes = || super::pubsub::carried_bytes(topic, payload, None);
-        let (claims, unclaimed) =
-            self.plan_claims(&selected, (retain, false), length.get(), bytes, oracle);
+        let payload = &intent.spec.payload;
+        let carried = PayloadRef {
+            id: payload_id,
+            length,
+        };
+        let costs = Costs {
+            payload_bytes: length,
+            references: References::new(
+                selected.len() as u64 + u64::from(retain && length.get() != 0),
+            ),
+            exchange_slots: ExchangeSlots::ZERO,
+            receipt_slots: ReceiptSlots::new(1),
+        };
+        let (will, claims, unclaimed) =
+            if let Some(targets) = receivers::packed(selected.len(), selected.iter(), retain)? {
+                let will = Recipe::WideWill(WideWill {
+                    operation,
+                    will: intent.id,
+                    publication,
+                    route_revision,
+                    retain,
+                    message: WideMessage {
+                        topic: topic.clone(),
+                        payload: carried,
+                        costs,
+                        targets,
+                    },
+                });
+                // No copy is claimed with the message: every receiver reads its own
+                // from the store, as for a PUBLISH.
+                (will, InlineClaimPlans::None, Self::unclaimed_of(&selected))
+            } else {
+                let mut targets = BoundedVec::with_capacity(selected.len())?;
+                for target in receivers::listed(publication, selected.iter()) {
+                    targets.try_push(target).map_err(|_| IMPOSSIBLE)?;
+                }
+                let live_retain = if retain {
+                    Some(receivers::flags(selected.len(), selected.iter())?)
+                } else {
+                    None
+                };
+                let will = Recipe::WillPublication(WillPublication {
+                    operation,
+                    will: intent.id,
+                    publication,
+                    route_revision,
+                    topic: topic.clone(),
+                    payload: carried,
+                    costs,
+                    targets,
+                    live_retain,
+                });
+                // The copies of those that keep up leave with the commit, as those
+                // of a PUBLISH do. Read after it, they could come behind what the
+                // client says next (`models/wills-together`).
+                let bytes = || super::pubsub::carried_bytes(&topic, payload, None);
+                let (claims, unclaimed) =
+                    self.plan_claims(&selected, (retain, false), length.get(), bytes, oracle);
+                (will, claims, unclaimed)
+            };
         let submitted = Self::with_claims(will, &claims).and_then(|recipe| {
             self.plan_submission(operation, recipe, Some(payload.clone()), draft)
         });

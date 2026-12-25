@@ -351,6 +351,11 @@ pub(crate) enum CoordToShard {
         dirty_seq: u64,
         clear_known_through: bool,
     },
+    /// `NotifyDirty` for the receivers of one commit that the shard serves,
+    /// each with its `dirty_seq`: they read from the start.
+    Stored {
+        receivers: Vec<(SessionId, u64)>,
+    },
     /// `Owner::shard_request_replay_room`. The copies of the last page are
     /// read first: it comes after the `NotifyDirty` or the `Attach` that has
     /// the session read from the start.
@@ -1464,15 +1469,8 @@ impl ShardPool {
         clear_known_through: bool,
         pending_inline_count: usize,
     ) {
-        let lease = self.lease_of(session);
-        let seq = lease.mark_dirty();
-        let dirty_seq = if pending_inline_count == 0 {
-            self.pending_dirty_barriers.remove(&session);
-            seq
-        } else {
-            self.pending_dirty_barriers.insert(session, seq);
-            0
-        };
+        let seq = self.lease_of(session).mark_dirty();
+        let dirty_seq = self.barrier_now(session, seq, pending_inline_count);
         let idx = self.shard_index(session);
         self.send_to(
             idx,
@@ -1482,6 +1480,41 @@ impl ShardPool {
                 clear_known_through,
             },
         );
+    }
+
+    /// The `dirty_seq` the shard of `session` is told: `seq`, or 0 while an
+    /// admission with claims of the session has no answer, whose barrier
+    /// follows.
+    fn barrier_now(&mut self, session: SessionId, seq: u64, pending_inline_count: usize) -> u64 {
+        if pending_inline_count == 0 {
+            self.pending_dirty_barriers.remove(&session);
+            seq
+        } else {
+            self.pending_dirty_barriers.insert(session, seq);
+            0
+        }
+    }
+
+    /// Tells the shards of the receivers of one commit, each with its count
+    /// of pending inline claims, in one message for each shard: however many
+    /// they are, they take one place of the line in front of it. A receiver
+    /// without a lease has had no connection since the start: it reads what is
+    /// stored when its shard attaches it.
+    pub(crate) fn notify_stored(&mut self, receivers: impl Iterator<Item = (SessionId, usize)>) {
+        let mut of_shard = vec![Vec::new(); self.shards.len()];
+        for (session, pending_inline_count) in receivers {
+            let Some(lease) = self.leases.get(&session) else {
+                continue;
+            };
+            let seq = lease.mark_dirty();
+            let dirty_seq = self.barrier_now(session, seq, pending_inline_count);
+            of_shard[self.shard_index(session)].push((session, dirty_seq));
+        }
+        for (idx, receivers) in of_shard.into_iter().enumerate() {
+            if !receivers.is_empty() {
+                self.send_to(idx, CoordToShard::Stored { receivers });
+            }
+        }
     }
 
     /// Asks the shard of `session` to say when at most `most_left` copies of
@@ -3637,18 +3670,11 @@ impl DeliveryShardWorker {
                 session,
                 dirty_seq,
                 clear_known_through,
-            } => {
-                if let Some(sess) = self.sessions.get_mut(&session) {
-                    sess.lease_published = false;
-                    if dirty_seq > 0 {
-                        sess.seen_dirty_seq = sess.seen_dirty_seq.max(dirty_seq);
-                    } else {
-                        sess.seen_dirty_seq = 0;
-                    }
+            } => self.notified(session, dirty_seq, clear_known_through),
+            CoordToShard::Stored { receivers } => {
+                for (session, dirty_seq) in receivers {
+                    self.notified(session, dirty_seq, true);
                 }
-                self.owner.shard_notify_dirty(session, clear_known_through);
-                self.fence_after_message(session, dirty_seq);
-                self.queue_work(session);
             }
             CoordToShard::ReplayRoom { session, most_left } => {
                 self.owner.shard_request_replay_room(session, most_left);
@@ -3753,6 +3779,22 @@ impl DeliveryShardWorker {
             },
         }
         Ok(())
+    }
+
+    /// Something was stored for `session`, which reads it after what the
+    /// coordinator still owes it (`CoordToShard::NotifyDirty`).
+    fn notified(&mut self, session: SessionId, dirty_seq: u64, clear_known_through: bool) {
+        if let Some(sess) = self.sessions.get_mut(&session) {
+            sess.lease_published = false;
+            if dirty_seq > 0 {
+                sess.seen_dirty_seq = sess.seen_dirty_seq.max(dirty_seq);
+            } else {
+                sess.seen_dirty_seq = 0;
+            }
+        }
+        self.owner.shard_notify_dirty(session, clear_known_through);
+        self.fence_after_message(session, dirty_seq);
+        self.queue_work(session);
     }
 
     /// Every binding names a packet identifier its session holds: the end

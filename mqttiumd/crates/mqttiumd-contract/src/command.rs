@@ -823,6 +823,14 @@ impl Recipe {
             _ => None,
         }
     }
+    /// Whether this is the publication of a Will, whatever its form.
+    #[must_use]
+    pub fn is_will(&self) -> bool {
+        matches!(
+            self.inner_publication(),
+            Self::WillPublication(_) | Self::WideWill(_)
+        )
+    }
     /// The publication without its properties (`AnnotatedPublication`) nor the
     /// claims it comes with (`WithClaims`, `claims`).
     #[must_use]

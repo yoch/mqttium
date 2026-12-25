@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 97c626349..a62f4b071 100644
+index f609d6529..eba6027b5 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -1036,7 +1036,8 @@ impl InlineClaimPlan {
+@@ -1043,7 +1043,8 @@ impl InlineClaimPlan {
              target: selected.session,
              target_revision: selected.revision,
              qos: selected.qos,
@@ -12,17 +12,20 @@ index 97c626349..a62f4b071 100644
              packet_id,
              generation,
          }
-@@ -4544,8 +4545,9 @@ impl Owner {
-         }
-         let retain_targets = if admission.retain {
-             let mut iter = selected.iter();
-+            // MUTANT MQTT-3.3.1-9 (with the writer): every live target keeps RETAIN.
-             RetainMask::from_predicate(selected.len(), |_| {
--                iter.next().is_some_and(|target| target.rap)
-+                iter.next().is_some()
-             })
-             .map_err(|_| IMPOSSIBLE)?
-         } else {
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs b/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
+index 0648c1ba2..6401019ad 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
+@@ -27,7 +27,8 @@ pub(super) fn flags<'a>(
+     count: usize,
+     mut selected: impl Iterator<Item = &'a Selected>,
+ ) -> Result<RetainMask, Stop> {
+-    RetainMask::from_predicate(count, |_| selected.next().is_some_and(|target| target.rap))
++    // MUTANT MQTT-3.3.1-9 (with the writer): every live target keeps RETAIN.
++    RetainMask::from_predicate(count, |_| selected.next().is_some())
+         .map_err(|_| IMPOSSIBLE)
+ }
+ 
 diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
 index b96433736..6772bb28d 100644
 --- a/mqttiumd/crates/mqttiumd/src/codec.rs

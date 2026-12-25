@@ -1,0 +1,40 @@
+{
+  "acceptance": 2,
+  "module": "MWidePasses.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "Who has the core after a wide message with the store in memory: the others, until a whole pass finds nothing to do for them, and for as long as that message held it at most, so that the next one goes however much they send.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+    "mqttiumd/crates/mqttiumd/tests/limits_wire.rs"
+  ],
+  "mutant_actions": {},
+  "configs": [
+    {
+      "config": "MWidePasses-repaired-in-memory.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OthersWaitForOneWide",
+        "WideWaitsForItsTimeOnly"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MWidePasses-mut-no-limit.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WideWaitsForItsTimeOnly",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/wide_turns.rs",
+          "test": "a_wide_message_goes_though_no_pass_is_empty"
+        }
+      ]
+    }
+  ]
+}

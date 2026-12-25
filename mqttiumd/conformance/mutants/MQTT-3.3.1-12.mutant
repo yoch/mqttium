@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 97c626349..9c06e412f 100644
+index f609d6529..ef34a21a7 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -1036,7 +1036,8 @@ impl InlineClaimPlan {
+@@ -1043,7 +1043,8 @@ impl InlineClaimPlan {
              target: selected.session,
              target_revision: selected.revision,
              qos: selected.qos,
@@ -12,30 +12,18 @@ index 97c626349..9c06e412f 100644
              packet_id,
              generation,
          }
-@@ -4544,8 +4545,10 @@ impl Owner {
-         }
-         let retain_targets = if admission.retain {
-             let mut iter = selected.iter();
-+            // MUTANT MQTT-3.3.1-12: a live delivery keeps RETAIN 1 for a
-+            // Retain As Published 0 subscription.
-             RetainMask::from_predicate(selected.len(), |_| {
--                iter.next().is_some_and(|target| target.rap)
-+                iter.next().is_some()
-             })
-             .map_err(|_| IMPOSSIBLE)?
-         } else {
-diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 764d47b8d..82c2aeb21 100644
---- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-+++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -2183,8 +2183,9 @@ impl Owner {
-         }
-         let mut rap_iter = selected.iter();
-         let retain_targets =
-+            // MUTANT MQTT-3.3.1-12: RETAIN kept for Retain As Published 0.
-             crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
--                rap_iter.next().is_some_and(|target| target.rap)
-+                rap_iter.next().is_some()
-             })
-             .map_err(|_| IMPOSSIBLE)?;
-         let retained = crate::contract::retained::RetainedQos0 {
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs b/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
+index 0648c1ba2..01e88e544 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
+@@ -27,7 +27,9 @@ pub(super) fn flags<'a>(
+     count: usize,
+     mut selected: impl Iterator<Item = &'a Selected>,
+ ) -> Result<RetainMask, Stop> {
+-    RetainMask::from_predicate(count, |_| selected.next().is_some_and(|target| target.rap))
++    // MUTANT MQTT-3.3.1-12: a live delivery keeps RETAIN 1 for a Retain As
++    // Published 0 subscription.
++    RetainMask::from_predicate(count, |_| selected.next().is_some())
+         .map_err(|_| IMPOSSIBLE)
+ }
+ 

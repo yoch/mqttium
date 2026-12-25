@@ -103,6 +103,10 @@ pub enum Resource {
 pub enum WakeCondition {
     /// A holder released some of the resource.
     ResourceReleased,
+    /// The place of a command to more receivers than an ordinary one lists is
+    /// free, and it is the turn of this message
+    /// (`Owner::set_wide_place` in the core).
+    WidePlaceFree,
     /// An adapter accepted an effect and freed its slot.
     EffectAccepted,
     /// A result was delivered and its reserve returned.
