@@ -234,13 +234,13 @@ fn a_client_that_does_not_read_cannot_pin_the_effect_box_with_unknown_pubrels() 
     );
 }
 
-/// Four clients that do not read each send eight refused QoS 1 PUBLISHes
+/// Four clients that do not read each send a window of refused QoS 1 PUBLISHes
 /// (the broker's Receive Maximum: one more closes the connection, 0x93):
 /// each owes a PUBACK 0x87. Each is owed at most one frame in the box, and
 /// the rest of the broker is served.
 #[test]
 fn clients_that_do_not_read_cannot_pin_the_effect_box_with_refused_publishes() {
-    let owed = broker_serves_beside_unread_answers(4, |_| refused_publishes(8));
+    let owed = broker_serves_beside_unread_answers(4, |_| refused_publishes(LAST));
     assert!(
         owed.iter().all(|&owed| owed <= 1),
         "more than one frame owed to a client that does not read: {owed:?}"

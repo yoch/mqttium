@@ -21,7 +21,7 @@ import threading
 import time
 
 from tcp_probe import (
-    Frame, FrameDecoder, Observations, ReceiptFailure, Wire, assert_no_positive_ack,
+    WINDOW, Frame, FrameDecoder, Observations, ReceiptFailure, Wire, assert_no_positive_ack,
     database, operation_hex, packet, positive_acknowledgements, publish_packet, pubrel_packet,
     require, write_json,
 )
@@ -453,24 +453,24 @@ def late_receipt(binary: Path, case: Path) -> dict:
             # still held. A new occurrence can reuse PI1 and even change QoS.
             wire.send(publish_packet("reception/late", b"new-qos2", 1, qos=2))
             wire.expect(0x50, 1)
-            for identifier in range(2, 9):
+            for identifier in range(2, WINDOW + 1):
                 wire.send(publish_packet("reception/late", b"held-qos2", identifier, qos=2))
                 wire.expect(0x50, identifier)
             before = database(broker.db)
-            require(len(before["admissions"]) == 9 and before["counts"]["inbound"] == 8,
+            require(len(before["admissions"]) == WINDOW + 1 and before["counts"]["inbound"] == WINDOW,
                     "receive_window_not_filled")
             write_json(case / "before-old-receipt.json", before)
             broker.release("ack.receipt")
             released = broker.wait_event("barrier_released", point="ack.receipt", after=int(hit["seq"]))
             require(released.get("details", {}).get("effect") == hit.get("details", {}).get("effect"),
                     "wrong_deferred_receipt_released")
-            wire.send(publish_packet("reception/late", b"ninth", 9, qos=1))
+            wire.send(publish_packet("reception/late", b"one-more", WINDOW + 1, qos=1))
             frame = wire.poll(3)
             require(frame is not None, "receive_maximum_refusal_missing")
             if frame.kind == 0x40:
                 identifier, reason = frame.ack()
-                require(not (identifier == 9 and reason < 128), "stale_receipt_released",
-                        "Old PUBACK freed a new QoS 2 occurrence and allowed the ninth live identifier")
+                require(not (identifier == WINDOW + 1 and reason < 128), "stale_receipt_released",
+                        "Old PUBACK freed a new QoS 2 occurrence and allowed one more live identifier")
             require(frame.kind == 0xE0 and frame.body and frame.body[0] == 0x93,
                     "wrong_receive_maximum_refusal", hex(frame.header))
             after = database(broker.db)
@@ -478,7 +478,7 @@ def late_receipt(binary: Path, case: Path) -> dict:
         broker.stop()
         return {"criterion": "C-late-receipt", "status": "PASS", "deferred_ack": hit,
                 "released_ack": released,
-                "active_new_qos2": 8, "ninth_identifier_refused": True,
+                "active_new_qos2": WINDOW, "one_more_identifier_refused": True,
                 "client_received_first_puback": True}
     finally:
         broker.cleanup()

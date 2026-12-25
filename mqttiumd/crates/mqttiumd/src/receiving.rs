@@ -4,7 +4,9 @@
 
 use mqttiumd_contract::packet::Qos;
 
-pub const MAXIMUM: usize = 8;
+/// The exchanges that a connection may have open: what the usual libraries of
+/// MQTT 3.1.1, which announces no maximum, have under way by default.
+pub const MAXIMUM: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Terminal {
@@ -39,9 +41,8 @@ impl ReceiveStep {
     }
 }
 
-/// Inline compact receive-window table (`MAXIMUM = 8`), laid out as a
-/// structure of arrays so `ids` packs into 16 bytes (one SIMD register) and
-/// the entire window fits in 96 bytes instead of 200 bytes.
+/// The receive window, laid out as a structure of arrays: `ids` is searched
+/// alone, and the whole fits in 224 bytes instead of 320.
 #[derive(Clone)]
 pub struct Window {
     serials: [u64; MAXIMUM],
@@ -195,8 +196,11 @@ impl Window {
 
 #[cfg(test)]
 mod tests {
-    use super::{Terminal, Window};
+    use super::{MAXIMUM, Terminal, Window};
     use mqttiumd_contract::packet::Qos;
+
+    const LAST: u16 = MAXIMUM as u16;
+    const OVER: u16 = LAST + 1;
 
     #[test]
     fn lookahead_requires_written_pubrec_for_every_live_occurrence() {
@@ -228,7 +232,7 @@ mod tests {
             "PUBREL preceded the delayed write receipt"
         );
         assert!(window.complete_frame(1, Some(100), Terminal::Pubcomp));
-        window.publish_qos(9, 101, Qos::AtLeastOnce).unwrap();
+        window.publish_qos(OVER, 101, Qos::AtLeastOnce).unwrap();
         assert!(
             !window.all_wait_for_remote_pubrel(),
             "PUBACK can free the QoS 1 slot locally"
@@ -275,7 +279,7 @@ mod tests {
     #[test]
     fn a_negative_pubrec_and_puback_reclaim_their_exact_receive_credit() {
         let mut window = Window::default();
-        for id in 1..=8 {
+        for id in 1..=LAST {
             let qos = if id % 2 == 0 {
                 Qos::AtLeastOnce
             } else {
@@ -283,16 +287,16 @@ mod tests {
             };
             assert_eq!(window.publish_qos(id, u64::from(id), qos), Ok(()));
         }
-        assert_eq!(window.publish_qos(9, 9, Qos::AtLeastOnce), Err(()));
+        assert_eq!(window.publish_qos(OVER, 28, Qos::AtLeastOnce), Err(()));
         assert!(window.complete_frame(1, Some(1), Terminal::RejectedPubrec));
-        assert_eq!(window.publish_qos(9, 9, Qos::AtLeastOnce), Ok(()));
-        assert_eq!(window.publish_qos(10, 10, Qos::ExactlyOnce), Err(()));
+        assert_eq!(window.publish_qos(OVER, 28, Qos::AtLeastOnce), Ok(()));
+        assert_eq!(window.publish_qos(OVER + 1, 29, Qos::ExactlyOnce), Err(()));
         assert!(window.complete_frame(2, Some(2), Terminal::Puback));
-        assert_eq!(window.publish_qos(10, 10, Qos::ExactlyOnce), Ok(()));
+        assert_eq!(window.publish_qos(OVER + 1, 29, Qos::ExactlyOnce), Ok(()));
         assert!(!window.complete_frame(1, Some(1), Terminal::RejectedPubrec));
-        assert_eq!(window.publish_qos(11, 11, Qos::AtLeastOnce), Err(()));
-        assert!(!window.complete_frame(9, Some(9), Terminal::RejectedPubrec));
-        assert_eq!(window.serial(9), Some(9));
+        assert_eq!(window.publish_qos(OVER + 2, 30, Qos::AtLeastOnce), Err(()));
+        assert!(!window.complete_frame(OVER, Some(28), Terminal::RejectedPubrec));
+        assert_eq!(window.serial(OVER), Some(28));
     }
 
     #[test]
@@ -307,22 +311,22 @@ mod tests {
             Some(2),
             "the new exchange still holds its slot"
         );
-        for id in 2..=8 {
+        for id in 2..=LAST {
             assert_eq!(
                 window.publish_qos(id, u64::from(id) + 1, Qos::ExactlyOnce),
                 Ok(())
             );
         }
         assert_eq!(
-            window.publish_qos(9, 10, Qos::ExactlyOnce),
+            window.publish_qos(OVER, 30, Qos::ExactlyOnce),
             Err(()),
-            "the ninth distinct exchange is refused"
+            "one more distinct exchange is refused"
         );
-        assert_eq!(window.serial(9), None);
+        assert_eq!(window.serial(OVER), None);
         window.complete_frame(1, Some(2), Terminal::Pubcomp);
         assert_eq!(window.serial(1), None);
         assert_eq!(
-            window.publish_qos(9, 10, Qos::ExactlyOnce),
+            window.publish_qos(OVER, 30, Qos::ExactlyOnce),
             Ok(()),
             "a matching receipt frees its slot"
         );
@@ -345,19 +349,19 @@ mod tests {
     #[test]
     fn duplicate_refreshes_remain_bounded_and_need_their_latest_serial() {
         let mut window = Window::default();
-        for id in 1..=8 {
+        for id in 1..=LAST {
             assert_eq!(
                 window.publish_qos(id, u64::from(id), Qos::ExactlyOnce),
                 Ok(())
             );
         }
-        for serial in 9..=1024 {
+        for serial in u64::from(OVER)..=1024 {
             assert_eq!(window.publish_qos(1, serial, Qos::ExactlyOnce), Ok(()));
         }
-        assert_eq!(window.publish_qos(9, 1025, Qos::ExactlyOnce), Err(()));
+        assert_eq!(window.publish_qos(OVER, 1025, Qos::ExactlyOnce), Err(()));
         window.complete_frame(1, Some(1), Terminal::Pubcomp);
         assert_eq!(window.serial(1), Some(1024));
         window.complete_frame(1, Some(1024), Terminal::Pubcomp);
-        assert_eq!(window.publish_qos(9, 1025, Qos::ExactlyOnce), Ok(()));
+        assert_eq!(window.publish_qos(OVER, 1025, Qos::ExactlyOnce), Ok(()));
     }
 }

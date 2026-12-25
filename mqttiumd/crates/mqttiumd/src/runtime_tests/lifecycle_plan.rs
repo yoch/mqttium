@@ -250,7 +250,7 @@ fn no_receipt_for_an_open(
         let before = used(runtime);
         id += 1;
         runtime.packet(publisher, 0x32, publish_body(id)).unwrap();
-        // One at a time: a client may have eight unanswered.
+        // One at a time: a client may have only so many unanswered.
         let deadline = Instant::now() + PATIENCE;
         while used(runtime) == before || !runtime.inflight.is_empty() {
             assert!(
@@ -455,7 +455,7 @@ fn a_publication_with_nothing_waiting_costs_no_lifecycle_choice() {
         // Each publication waits for its PUBACK, as a client within its
         // Receive Maximum: handed on faster than the window the broker
         // grants is released (a PUBACK released once its write is seen),
-        // the ninth would find the window full and be deferred.
+        // one would find the window full and be deferred.
         for n in 1..=100u16 {
             runtime.packet(publisher, 0x32, publish_body(n)).unwrap();
             runtime.drain_inputs().unwrap();

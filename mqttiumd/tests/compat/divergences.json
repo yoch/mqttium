@@ -10,9 +10,9 @@
   {
     "id": "connect/connack-capabilities-v5",
     "class": "profile-refused",
-    "difference": "Mosquitto announces Receive Maximum 20, Topic Alias Maximum 10 and Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Receive Maximum 8, Maximum Packet Size 1 048 584, Topic Alias Maximum 0, and shared subscriptions and Subscription Identifiers not available.",
-    "lot": "The capabilities of the v0.1 profile: Topic Alias from client to server (Topic Alias Maximum above 0); Shared subscriptions (CMP-002); Subscription Identifiers; Receive Maximum and Maximum Packet Size of the runtime profile",
-    "fingerprint": "d80423b8f9620e5c"
+    "difference": "Both announce Receive Maximum 20. Mosquitto announces Topic Alias Maximum 10 and Maximum Packet Size 2 000 000 and leaves every other capability at its default; mqttiumd announces Maximum Packet Size 1 048 584, Topic Alias Maximum 0, and shared subscriptions and Subscription Identifiers not available.",
+    "lot": "The capabilities of the v0.1 profile: Topic Alias from client to server (Topic Alias Maximum above 0); Shared subscriptions (CMP-002); Subscription Identifiers; Maximum Packet Size of the runtime profile",
+    "fingerprint": "79d5a57c9deeedb0"
   },
   {
     "id": "connect/empty-clientid-v4",
@@ -82,11 +82,11 @@
   {
     "id": "publish/receive-maximum-inbound-v5",
     "class": "reference-nonconformant",
-    "difference": "On a ninth QoS 2 PUBLISH while eight exchanges are open, Mosquitto answers PUBREC 0x97 (Quota exceeded) and keeps the connection open; mqttiumd sends DISCONNECT 0x93 (Receive Maximum exceeded) and closes.",
+    "difference": "On one more QoS 2 PUBLISH while twenty exchanges are open, Mosquitto answers PUBREC 0x97 (Quota exceeded) and keeps the connection open; mqttiumd sends DISCONNECT 0x93 (Receive Maximum exceeded) and closes.",
     "statement": "MQTT-4.13.1-1, with section 3.3.4: a client that exceeds Receive Maximum (MQTT-3.3.4-7) makes a Protocol Error for which the Reason Code 0x93 is given, so the server must close the connection",
     "mqttiumd": "Sends DISCONNECT 0x93 (Receive Maximum exceeded) and closes the network connection.",
     "decision": "0049",
-    "fingerprint": "967d3cf1ba4eb6a1"
+    "fingerprint": "776079ff3aaddf18"
   },
   {
     "id": "publish/topic-with-wildcard-v5",
@@ -97,21 +97,21 @@
     "fingerprint": "3d5fe5d94ba4a6cf"
   },
   {
-    "id": "session/ninth-exchange-after-reconnection-v4",
+    "id": "session/one-more-exchange-after-reconnection-v4",
     "class": "reference-nonconformant",
-    "difference": "A 3.1.1 session owes the PUBREL of eight exchanges and publishes a ninth QoS 2 message. Mosquitto answers PUBREC, later answers its PUBREL with PUBCOMP, and the subscriber never receives the message (upstream ticket 3809); mqttiumd does not acknowledge the PUBLISH and closes the connection. On both, the connected QoS 1 subscriber acknowledges the first eight messages and receives no ninth before the idle deadline.",
+    "difference": "A 3.1.1 session owes the PUBREL of twenty exchanges and publishes one more QoS 2 message. Mosquitto answers PUBREC, later answers its PUBREL with PUBCOMP, and the subscriber never receives the message (upstream ticket 3809); mqttiumd does not acknowledge the PUBLISH and closes the connection. On both, the connected QoS 1 subscriber acknowledges the first twenty messages and does not receive the last before the idle deadline.",
     "statement": "MQTT-4.3.3-2: a PUBREC says the receiver accepted ownership of the message, and MQTT-4.5.0-1 that a message it owns is added to the matching sessions",
-    "mqttiumd": "Does not acknowledge the ninth PUBLISH and closes the network connection: the message stays the client's. A PUBREL for its identifier is answered with PUBCOMP, as 3.1.1 answers any PUBREL.",
+    "mqttiumd": "Does not acknowledge the last PUBLISH and closes the network connection: the message stays the client's. A PUBREL for its identifier is answered with PUBCOMP, as 3.1.1 answers any PUBREL.",
     "decision": "0061",
-    "fingerprint": "43c0e0825bf3cada"
+    "fingerprint": "b1a51376913cff13"
   },
   {
-    "id": "session/ninth-exchange-after-reconnection-v5",
+    "id": "session/one-more-exchange-after-reconnection-v5",
     "class": "unspecified",
-    "difference": "For the first PUBLISH on a resumed MQTT 5 connection, Mosquitto refuses the ninth session exchange with PUBREC 0x97 and stays open. mqttiumd sends DISCONNECT 0x97 for its session quota. Both deliver the eight earlier messages to the QoS 1 subscriber.",
+    "difference": "For the first PUBLISH on a resumed MQTT 5 connection, Mosquitto refuses one more session exchange than twenty with PUBREC 0x97 and stays open. mqttiumd sends DISCONNECT 0x97 for its session quota. Both deliver the twenty earlier messages to the QoS 1 subscriber.",
     "statement": "MQTT-3.3.4-7 and MQTT-4.9.0-1 apply to one Network Connection. Sections 3.5.2.1 and 3.14.2.1 permit Quota exceeded (0x97) in PUBREC and DISCONNECT.",
     "decision": "0061",
-    "fingerprint": "48039034f9303d84"
+    "fingerprint": "4ec5dd29e20a26a4"
   },
   {
     "id": "session/redelivery-pubrel-after-expiry-v5",

@@ -1649,11 +1649,12 @@ const CONNACK_PROPERTIES: usize = 20;
 /// no Shared Subscriptions.
 fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
     let _ = info;
+    let [high, low] = (crate::receiving::MAXIMUM as u16).to_be_bytes();
     [
         19,
         0x21,
-        0,
-        8,
+        high,
+        low,
         0x27,
         ANNOUNCED[0],
         ANNOUNCED[1],
@@ -4603,7 +4604,7 @@ mod tests {
             &[
                 0x21,
                 0,
-                8,
+                20,
                 0x27,
                 ANNOUNCED[0],
                 ANNOUNCED[1],

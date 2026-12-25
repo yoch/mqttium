@@ -255,16 +255,16 @@ fn burst_then_end(
 /// The client's state before its burst.
 #[derive(Clone, Copy)]
 enum Setup {
-    /// MQTT 3.1.1, the window full of eight QoS 2 exchanges: the burst's
-    /// first packet, a ninth QoS 2 publication, waits for a slot.
+    /// MQTT 3.1.1, the window full of QoS 2 exchanges: the burst's first
+    /// packet, one more QoS 2 publication, waits for a slot.
     Legacy,
-    /// MQTT 5, seven QoS 2 exchanges and a QoS 1 PUBACK the client has read
-    /// before its transport published the progress: the burst's first
-    /// packet, a QoS 1 publication of identifier 9, waits for that progress.
+    /// MQTT 5, all places but one with a QoS 2 exchange, and a QoS 1 PUBACK the
+    /// client has read before its transport published the progress: the burst's
+    /// first packet, the QoS 1 publication `OVER`, waits for that progress.
     PendingTerminal,
-    /// MQTT 5, the window full of eight QoS 2 exchanges whose PUBRECs are
-    /// written: the burst's first packet, a QoS 1 publication of identifier
-    /// 9, exceeds the Receive Maximum.
+    /// MQTT 5, the window full of QoS 2 exchanges whose PUBRECs are written:
+    /// the burst's first packet, the QoS 1 publication `OVER`, exceeds the
+    /// Receive Maximum.
     Exceeding,
     /// `PendingTerminal` with a Session Expiry Interval of zero.
     PendingTerminalEnding,
@@ -367,8 +367,8 @@ fn burst_after_watching(
         assert_eq!(served_frame(runtime, &mut client), (0x90, vec![0, 1, 1]));
     }
     let qos2 = match setup {
-        Setup::PendingTerminal | Setup::PendingTerminalEnding => 7,
-        _ => crate::receiving::MAXIMUM as u16,
+        Setup::PendingTerminal | Setup::PendingTerminalEnding => LAST - 1,
+        _ => LAST,
     };
     for id in 1..=qos2 {
         let body = if v5 {
@@ -394,14 +394,14 @@ fn burst_after_watching(
         }
         Setup::PendingTerminal | Setup::PendingTerminalEnding => {
             runtime.peers[&source].io.pause_wire_progress(true);
-            runtime.packet(source, 0x32, publish_body(8)).unwrap();
+            runtime.packet(source, 0x32, publish_body(LAST)).unwrap();
             until(runtime, |r| {
                 r.frames.values().any(|p| p.kind == FrameKind::Puback)
             });
-            assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
-            wire_publish(1, 9, true)
+            assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
+            wire_publish(1, OVER, true)
         }
-        Setup::Exceeding => wire_publish(1, 9, true),
+        Setup::Exceeding => wire_publish(1, OVER, true),
     };
     let topic_watcher = watch_topic.then(|| {
         let (generation, mut client) = peer(runtime);
@@ -461,7 +461,8 @@ fn burst_after_watching(
             let parked = |runtime: &Runtime<'_>| {
                 runtime.peers[&source].cold.as_deref().is_some_and(|cold| {
                     cold.behind
-                        .back()
+                        .iter()
+                        .next_back()
                         .is_some_and(|(first, ..)| *first == last[0])
                 })
             };
@@ -839,13 +840,13 @@ fn a_pubrel_read_after_a_malformed_packet_by_a_waiting_connection_is_not_applied
 }
 
 /// One answer that may free a slot excuses one publication over the
-/// window, not two: with the PUBACK's progress pending, publications 9 and
-/// 10 exceed the MQTT 5 Receive Maximum.
+/// window, not two: with the PUBACK's progress pending, publications `OVER`
+/// and the next exceed the MQTT 5 Receive Maximum.
 #[test]
 fn one_pending_release_excuses_one_publication_over_the_window() {
     will_published(
         Setup::PendingTerminal,
-        &wire_publish(1, 10, true),
+        &wire_publish(1, OVER + 1, true),
         DISCONNECT_5,
         End::Fin,
         "receive_maximum",
@@ -911,7 +912,7 @@ fn an_unsubscribe_in_the_prefix(end: End, applied: bool) {
             runtime,
             directory,
             Setup::LegacySubscribed,
-            // Its identifier is free: 1 to 9 are those of the QoS 2 messages.
+            // Its identifier is free: the QoS 2 messages have the first ones.
             &[0xa2, 5, 0, 99, 0, 1, b'x'],
             DISCONNECT_311,
             end,
@@ -994,8 +995,8 @@ fn a_pubrel_blocked_by_a_malformed_packet_ends_the_open_connection_now() {
 }
 
 /// A publication kept behind the waiting one that already exceeds what
-/// the MQTT 5 window can become (one release pending, publications 9 and
-/// 10) ends the connection before a PUBREL read after it can free a slot.
+/// the MQTT 5 window can become (one release pending, publications
+/// `OVER` and the next) ends the connection before a PUBREL read after it can free a slot.
 #[test]
 fn a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum() {
     with_runtime(128, |runtime, directory| {
@@ -1003,7 +1004,7 @@ fn a_pubrel_does_not_overtake_a_publication_beyond_the_receive_maximum() {
             runtime,
             directory,
             Setup::PendingTerminal,
-            &wire_publish(1, 10, true),
+            &wire_publish(1, OVER + 1, true),
             PUBREL_ONE,
             End::Fin,
         );
@@ -1040,22 +1041,22 @@ fn both_readings(between: &[u8]) -> (Option<String>, Option<String>) {
     (codes.pop().unwrap(), scan)
 }
 
-/// The one release (PUBACK 8) admits publication 9 in place of 8: a fresh
-/// publication reusing identifier 8 then needs a slot of its own, and
+/// The one release (PUBACK `LAST`) admits publication `OVER` in its place: a
+/// fresh publication reusing identifier `LAST` then needs a slot of its own, and
 /// exceeds the window. The ordinary reading and the closing scan agree.
 #[test]
 fn a_reused_identifier_after_the_release_it_left_agrees_in_both_readings() {
-    let (ordinary, scan) = both_readings(&wire_publish(1, 8, true));
+    let (ordinary, scan) = both_readings(&wire_publish(1, LAST, true));
     assert_eq!(ordinary.as_deref(), Some("receive_maximum"));
     assert_eq!(scan, ordinary, "the closing scan departs from the window");
 }
 
-/// A publication repeating the identifier 9 of the waiting one takes no
-/// slot more once 9 is admitted. The ordinary reading and the closing
+/// A publication repeating the identifier of the waiting one takes no slot
+/// more once that one is admitted. The ordinary reading and the closing
 /// scan agree.
 #[test]
 fn a_repeated_identifier_agrees_in_both_readings() {
-    let (ordinary, scan) = both_readings(&wire_publish(1, 9, true));
+    let (ordinary, scan) = both_readings(&wire_publish(1, OVER, true));
     assert_eq!(scan, ordinary, "the closing scan departs from the window");
 }
 
@@ -1137,7 +1138,7 @@ fn refused_with(between: &[u8], code: &str, refusal: Vec<u8>) {
 #[test]
 fn a_pubrel_that_ends_the_connection_on_the_receive_maximum_writes_its_refusal() {
     refused_with(
-        &wire_publish(1, 10, true),
+        &wire_publish(1, OVER + 1, true),
         "receive_maximum",
         codec::disconnect_reason(0x93),
     );
@@ -1167,7 +1168,7 @@ fn a_waiting_publication_is_not_admitted_after_the_refusal_of_a_later_packet() {
             runtime,
             directory,
             Setup::PendingTerminal,
-            &wire_publish(1, 10, true),
+            &wire_publish(1, OVER + 1, true),
             PUBREL_ONE,
             End::OpenProgressAtClose,
             true,
@@ -1469,15 +1470,15 @@ fn an_oversized_delivery_notice_behind_a_disconnect_closes_as_the_client_decided
 }
 
 /// The model's `reach-excused` for a close of the broker's own reason:
-/// MQTT 5, PUBACK 8 pending, P9 waits, PUBREL 1 goes ahead and is applied
-/// (its PUBCOMP, queued, is a second release), P10 and the DISCONNECT are
-/// kept behind; the stop: P9 and P10 take the two releases, the close is
-/// the client's.
+/// MQTT 5, PUBACK `LAST` pending, `OVER` waits, PUBREL 1 goes ahead and is
+/// applied (its PUBCOMP, queued, is a second release), the publication after
+/// `OVER` and the DISCONNECT are kept behind; the stop: these two publications
+/// take the two releases, the close is the client's.
 #[test]
 fn an_own_close_after_an_applied_pubrel_excuses_both_publications() {
     with_runtime(128, |runtime, directory| {
         let mut between = PUBREL_ONE.to_vec();
-        between.extend_from_slice(&wire_publish(1, 10, true));
+        between.extend_from_slice(&wire_publish(1, OVER + 1, true));
         let outcome = burst_after(
             runtime,
             directory,
@@ -1492,12 +1493,13 @@ fn an_own_close_after_an_applied_pubrel_excuses_both_publications() {
 
 /// The model's `reach-refused` for a close of the broker's own reason: the
 /// same burst, the stop before the core has read any of it: PUBREL 1 is
-/// not applied, P9 takes the one release, P10 exceeds the Receive Maximum.
+/// not applied, `OVER` takes the one release, the next publication exceeds the
+/// Receive Maximum.
 #[test]
 fn an_own_close_before_the_pubrel_is_applied_refuses_the_second_publication() {
     with_runtime(128, |runtime, directory| {
         let mut between = PUBREL_ONE.to_vec();
-        between.extend_from_slice(&wire_publish(1, 10, true));
+        between.extend_from_slice(&wire_publish(1, OVER + 1, true));
         let outcome = burst_after(
             runtime,
             directory,

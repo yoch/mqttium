@@ -24,6 +24,10 @@ MAX_RECORD = 2048
 TABLES = ("meta", "sessions", "routes", "operations", "fences", "publications",
           "payloads", "obligations", "inbound")
 
+# The exchanges at QoS 1 and 2 that a connection may have open
+# (`max_inflight_messages`, its default).
+WINDOW = 20
+
 
 class ReceiptFailure(AssertionError):
     def __init__(self, code: str, detail: str = ""):

@@ -214,7 +214,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-            "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
+            "test": "a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
@@ -2360,7 +2360,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-            "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
+            "test": "a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
@@ -2442,7 +2442,7 @@
         "applies_to_server": false,
         "status": "not-applicable",
         "evidence": [],
-        "note": "Binds the client. Receive Maximum 8 applies to the current network connection. The broker signals 0x93 for a ninth open exchange there. ADR 0061 separately defines the session resource limit across reconnects."
+        "note": "Binds the client. Receive Maximum 20 applies to the current network connection. The broker signals 0x93 for one more open exchange there. ADR 0061 separately defines the session resource limit across reconnects."
       },
       {
         "id": "MQTT-3.3.4-8",
@@ -3536,7 +3536,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-            "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
+            "test": "a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier"
           }
         ],
         "evidence_kind": "direct",
@@ -3632,7 +3632,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-            "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
+            "test": "a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier"
           }
         ],
         "evidence_kind": "direct",
@@ -4085,7 +4085,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-            "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
+            "test": "a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier"
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
@@ -4823,7 +4823,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-            "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
+            "test": "a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/reactor_wake.rs",
@@ -6397,7 +6397,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-            "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
+            "test": "a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
@@ -7211,7 +7211,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/reactor_wake.rs",
-            "test": "mqtt311_resumes_after_a_42_publication_pipeline_fills_the_prefix"
+            "test": "mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix"
           }
         ],
         "evidence_kind": "direct",
@@ -7586,7 +7586,7 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/reactor_wake.rs",
-            "test": "mqtt311_resumes_after_a_42_publication_pipeline_fills_the_prefix"
+            "test": "mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix"
           }
         ],
         "note": "A saturated lookahead that cannot reach the remote PUBREL ends that connection. A second live peer answers a PING and the persistent client completes its eight admitted exchanges after reconnect."

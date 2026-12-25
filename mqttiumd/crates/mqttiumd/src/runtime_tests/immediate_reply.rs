@@ -113,7 +113,7 @@ impl Runtime<'_> {
                 peer.cold
                     .as_ref()
                     .is_some_and(|c| c.deferred_publish.is_some()),
-                peer.cold.as_ref().map_or(0, |c| c.behind.len()),
+                peer.cold.as_ref().map_or(0, |c| c.behind.iter().len()),
             );
         }
         let _ = writeln!(

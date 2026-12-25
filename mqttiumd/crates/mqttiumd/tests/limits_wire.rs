@@ -631,8 +631,8 @@ impl Client {
         accepted(ack_reason(&body))
     }
 
-    /// QoS 1 PUBLISHes of `payloads` on `topic`, eight in flight (the
-    /// broker's Receive Maximum): the reason code of each PUBACK, in order.
+    /// QoS 1 PUBLISHes of `payloads` on `topic`, eight in flight (fewer than
+    /// the broker's Receive Maximum): the reason code of each PUBACK, in order.
     fn publish1_many(
         &mut self,
         topic: &str,

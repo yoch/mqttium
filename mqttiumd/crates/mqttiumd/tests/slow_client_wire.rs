@@ -415,28 +415,31 @@ fn number_of(payload: &[u8]) -> u32 {
     u32::from_be_bytes(payload[..4].try_into().unwrap())
 }
 
-/// A client receives a message of 1 MiB at 2 Mbit/s and sends nine messages
+/// The exchanges that the broker keeps for a connection.
+const WINDOW: u16 = 20;
+
+/// A client receives a message of 1 MiB at 2 Mbit/s and sends messages
 /// meanwhile, one more than the exchanges the broker keeps for a connection.
-/// MQTT 3.1.1 announces it no such number: the ninth waits until the answers of
+/// MQTT 3.1.1 announces it no such number: the last waits until the answers of
 /// the others have left, behind the long message, and nobody is closed.
 #[test]
-fn a_ninth_message_waits_for_the_answers_behind_a_long_one() {
+fn a_message_over_the_window_waits_for_the_answers_behind_a_long_one() {
     for run in RUNS {
-        nine_behind_a_long_one(run, false);
+        a_window_and_one_behind_a_long_one(run, false);
     }
 }
 
-/// The same, and the client ends its side after the ninth. It goes on reading,
-/// so the ninth is taken, though that lasts longer than the limit of an end
+/// The same, and the client ends its side after the last. It goes on reading,
+/// so the last is taken, though that lasts longer than the limit of an end
 /// that waits, one second here.
 #[test]
-fn a_ninth_message_is_taken_when_its_client_ends_and_goes_on_reading() {
+fn a_message_over_the_window_is_taken_when_its_client_ends_and_goes_on_reading() {
     for run in RUNS {
-        nine_behind_a_long_one(run, true);
+        a_window_and_one_behind_a_long_one(run, true);
     }
 }
 
-fn nine_behind_a_long_one(run: (&str, &str), ends: bool) {
+fn a_window_and_one_behind_a_long_one(run: (&str, &str), ends: bool) {
     let broker = Broker::start_with(run, "24M", if ends { 1 } else { 5 });
     let mut slow = Client::narrow(&broker, "slow");
     slow.subscribe("long");
@@ -449,8 +452,8 @@ fn nine_behind_a_long_one(run: (&str, &str), ends: bool) {
     let mut part = vec![0; 16 << 10];
     slow.0.read_exact(&mut part[..1]).unwrap();
     left -= 1;
-    for id in 1u16..=9 {
-        if id == 9 {
+    for id in 1..=WINDOW + 1 {
+        if id > WINDOW {
             // The answers of the others are ready, and cannot leave.
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -468,10 +471,10 @@ fn nine_behind_a_long_one(run: (&str, &str), ends: bool) {
         std::thread::sleep(Duration::from_millis(62));
     }
     // The last answer may not be written to a client that has ended its side.
-    for id in 1u16..=if ends { 8 } else { 9 } {
+    for id in 1..=if ends { WINDOW } else { WINDOW + 1 } {
         assert_eq!(slow.expect(0x40), id.to_be_bytes(), "{run:?}");
     }
-    for _ in 0..9 {
+    for _ in 0..=WINDOW {
         assert!(reader.expect(0x30).ends_with(b"m"), "{run:?}");
     }
 }

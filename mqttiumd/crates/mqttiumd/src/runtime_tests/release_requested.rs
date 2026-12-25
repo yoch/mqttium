@@ -27,8 +27,8 @@ fn closed(frames: &[(u8, Vec<u8>)]) -> bool {
     frames.iter().any(|(kind, _)| *kind == 0xe0)
 }
 
-/// Major (resumed session): a session resumes with its eight exchanges at
-/// PUBREC, its bound. Its PUBREL finds no room for its answer, then a
+/// Major (resumed session): a session resumes with as many exchanges at
+/// PUBREC as it may have. Its PUBREL finds no room for its answer, then a
 /// fresh QoS 2 PUBLISH arrives on the new connection. The client supplied
 /// the release: the publication must wait for it, not close the
 /// connection for want of a PUBREL. Returning only the room completes the
@@ -37,26 +37,26 @@ fn a_recorded_release_is_not_awaited_from_a_resumed_client(mode: Mode) {
     with_exchanges(mode, 128, |runtime| {
         let _clients = hold_the_last_reply_place(runtime, mode);
         let (first, mut first_client) =
-            super::settled_wait::connected(runtime, b"eight-held", SessionExpiry::Never);
-        for id in 1..=8 {
+            super::settled_wait::connected(runtime, b"window-held", SessionExpiry::Never);
+        for id in 1..=LAST {
             runtime.packet(first, 0x34, publish_body(id)).unwrap();
         }
         let frames = serve_frames(
             runtime,
             &mut [&mut first_client],
             Duration::from_secs(5),
-            |frames| (1..=8).all(|id| has(&frames[0], 0x50, id)),
+            |frames| (1..=LAST).all(|id| has(&frames[0], 0x50, id)),
         );
         assert!(
-            (1..=8).all(|id| has(&frames[0], 0x50, id)),
+            (1..=LAST).all(|id| has(&frames[0], 0x50, id)),
             "{mode:?}: {frames:?}"
         );
         // The session resumes on a fresh connection.
         let (second, mut client) =
-            super::settled_wait::connected(runtime, b"eight-held", SessionExpiry::Never);
+            super::settled_wait::connected(runtime, b"window-held", SessionExpiry::Never);
         no_reply_room(runtime, mode);
         runtime.packet(second, 0x62, vec![0, 1]).unwrap();
-        runtime.packet(second, 0x34, publish_body(9)).unwrap();
+        runtime.packet(second, 0x34, publish_body(OVER)).unwrap();
         let early = serve_frames(
             runtime,
             &mut [&mut client],
@@ -72,14 +72,14 @@ fn a_recorded_release_is_not_awaited_from_a_resumed_client(mode: Mode) {
             runtime,
             &mut [&mut client],
             Duration::from_secs(5),
-            |frames| has(&frames[0], 0x70, 1) && has(&frames[0], 0x50, 9),
+            |frames| has(&frames[0], 0x70, 1) && has(&frames[0], 0x50, OVER),
         );
         // The served rounds are partial passes: the deadlines a pass would
         // settle at its end are settled before the report reads them.
         runtime.settle_peer_deadlines(Instant::now());
         let report = format!("{mode:?}: {frames:?}; {}", runtime.rest_report());
         assert!(has(&frames[0], 0x70, 1), "PUBCOMP: {report}");
-        assert!(has(&frames[0], 0x50, 9), "PUBREC: {report}");
+        assert!(has(&frames[0], 0x50, OVER), "PUBREC: {report}");
         assert!(!closed(&frames[0]), "{report}");
         assert!(runtime.peers.contains_key(&second), "{report}");
     });

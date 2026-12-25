@@ -1060,6 +1060,11 @@ fn read_frame(client: &mut impl Read) -> (u8, Vec<u8>) {
     try_read_frame(client).unwrap()
 }
 
+/// The identifiers of the last publication that has a place in the window of its
+/// connection, and of the one that finds none.
+const LAST: u16 = crate::receiving::MAXIMUM as u16;
+const OVER: u16 = LAST + 1;
+
 fn publish_body(packet_id: u16) -> Vec<u8> {
     let [high, low] = packet_id.to_be_bytes();
     vec![0, 1, b't', high, low, 0, b'v']
@@ -3520,7 +3525,7 @@ fn a_write_confirmation_alone_takes_up_a_publication_that_waits_for_a_credit() {
 
 /// A session that was offline reads what was published meanwhile in the
 /// order the broker received it, across the pages its window cuts the
-/// backlog into (twelve messages, a window of eight), and at QoS 2 the
+/// backlog into (twelve messages, a smaller window), and at QoS 2 the
 /// PUBRELs follow the order of the PUBRECs it sent (MQTT-4.6.0-5 of MQTT 5,
 /// MQTT-4.6.0-6 of 3.1.1). Both protocol versions, QoS 1 and 2.
 #[test]
@@ -3948,16 +3953,18 @@ fn a_real_delayed_pubcomp_write_receipt_cannot_release_a_new_packet_identifier_u
             "the receipt of the old PUBCOMP was consumed"
         );
         assert_eq!(runtime.peers[&generation].receiving_serial(1), Some(serial));
-        for next in 2..=8 {
+        for next in 2..=LAST {
             runtime
                 .packet(generation, 0x34, publish_body(next))
                 .unwrap();
         }
-        runtime.packet(generation, 0x34, publish_body(9)).unwrap();
+        runtime
+            .packet(generation, 0x34, publish_body(OVER))
+            .unwrap();
         assert_eq!(
             runtime.peers[&generation].closing().map(|v| v.0),
             Some("receive_maximum"),
-            "the ninth actual PUBLISH is refused despite the late old completion"
+            "an actual PUBLISH over the window is refused despite the late old completion"
         );
     });
 }
@@ -3994,9 +4001,13 @@ fn unmatched(id: u16) -> Vec<u8> {
     [&id.to_be_bytes()[..], &[0x10]].concat()
 }
 
-fn seven_qos2(runtime: &mut Runtime<'_>, generation: ConnectionGeneration, client: &mut TcpStream) {
+fn all_but_the_last_qos2(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    client: &mut TcpStream,
+) {
     let session = runtime.sessions[b"flow-new-id".as_slice()].id;
-    for id in 1..=7 {
+    for id in 1..LAST {
         runtime.packet(generation, 0x34, publish_body(id)).unwrap();
         until(runtime, |r| {
             r.owner
@@ -4016,18 +4027,20 @@ fn a_new_identifier_after_received_puback_does_not_exceed_receive_maximum() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        seven_qos2(runtime, generation, &mut client);
-        runtime.packet(generation, 0x32, publish_body(8)).unwrap();
+        all_but_the_last_qos2(runtime, generation, &mut client);
+        runtime
+            .packet(generation, 0x32, publish_body(LAST))
+            .unwrap();
         until(runtime, |r| {
             r.frames.values().any(|p| p.kind == FrameKind::Puback)
         });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
         assert!(
             runtime.frames.values().any(|p| p.kind == FrameKind::Puback),
             "the core's write receipt is still unprocessed"
         );
         let mut bytes = vec![0x32, 7];
-        bytes.extend_from_slice(&publish_body(9));
+        bytes.extend_from_slice(&publish_body(OVER));
         client.write_all(&bytes).unwrap();
         // The real reader has decoded a new identifier after the peer received
         // the old PUBACK. Deliberately process that input before Written.
@@ -4053,9 +4066,9 @@ fn a_new_identifier_after_received_puback_does_not_exceed_receive_maximum() {
         until(runtime, |r| {
             r.frames
                 .values()
-                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(9))
+                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(OVER))
         });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(9)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(OVER)));
     });
 }
 
@@ -4068,16 +4081,18 @@ fn a_received_puback_can_precede_publication_of_its_network_progress() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        seven_qos2(runtime, generation, &mut client);
+        all_but_the_last_qos2(runtime, generation, &mut client);
         // Pause only the private test seam between write_one success and the
         // progress lane publication. The real socket write still completes.
         until(runtime, |r| r.frames.is_empty());
         runtime.peers[&generation].io.pause_wire_progress(true);
-        runtime.packet(generation, 0x32, publish_body(8)).unwrap();
+        runtime
+            .packet(generation, 0x32, publish_body(LAST))
+            .unwrap();
         until(runtime, |r| {
             r.frames.values().any(|p| p.kind == FrameKind::Puback)
         });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
         let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.wire_progress_is_waiting() && Instant::now() < deadline
         {
@@ -4085,7 +4100,7 @@ fn a_received_puback_can_precede_publication_of_its_network_progress() {
         }
         assert!(runtime.peers[&generation].io.wire_progress_is_waiting());
         let mut bytes = vec![0x32, 7];
-        bytes.extend_from_slice(&publish_body(9));
+        bytes.extend_from_slice(&publish_body(OVER));
         client.write_all(&bytes).unwrap();
         let net::Incoming::Packet {
             first,
@@ -4114,15 +4129,15 @@ fn a_received_puback_can_precede_publication_of_its_network_progress() {
         until(runtime, |r| {
             r.frames
                 .values()
-                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(9))
+                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(OVER))
         });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(9)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(OVER)));
         assert!(runtime.peers[&generation].deferred_publish().is_none());
     });
 }
 
 #[test]
-fn eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier() {
+fn a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier() {
     with_runtime(128, |runtime, _| {
         let (generation, mut client) = peer(runtime);
         runtime
@@ -4130,16 +4145,20 @@ fn eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        seven_qos2(runtime, generation, &mut client);
+        all_but_the_last_qos2(runtime, generation, &mut client);
         let session = runtime.sessions[b"flow-new-id".as_slice()].id;
-        runtime.packet(generation, 0x34, publish_body(8)).unwrap();
+        runtime
+            .packet(generation, 0x34, publish_body(LAST))
+            .unwrap();
         until(runtime, |r| {
             r.owner
-                .exchange(session, InboundPacketId::new(8).unwrap())
+                .exchange(session, InboundPacketId::new(LAST).unwrap())
                 .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel)
         });
-        assert_eq!(read_frame(&mut client), (0x50, vec![0, 8]));
-        runtime.packet(generation, 0x32, publish_body(9)).unwrap();
+        assert_eq!(read_frame(&mut client), (0x50, LAST.to_be_bytes().to_vec()));
+        runtime
+            .packet(generation, 0x32, publish_body(OVER))
+            .unwrap();
         assert_eq!(
             runtime.peers[&generation].closing().map(|v| v.0),
             Some("receive_maximum")
@@ -4161,15 +4180,17 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        seven_qos2(runtime, generation, &mut client);
-        runtime.packet(generation, 0x32, publish_body(8)).unwrap();
+        all_but_the_last_qos2(runtime, generation, &mut client);
+        runtime
+            .packet(generation, 0x32, publish_body(LAST))
+            .unwrap();
         until(runtime, |r| r.deferred_ack.is_some());
         // With test hooks the inline dispatch, and with it the immediate
         // store result, is compiled off: a held barrier sees the queued path.
         assert_eq!(runtime.immediate_replies, 0);
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
         let mut bytes = vec![0x32, 7];
-        bytes.extend_from_slice(&publish_body(9));
+        bytes.extend_from_slice(&publish_body(OVER));
         client.write_all(&bytes).unwrap();
         let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline
@@ -4180,7 +4201,7 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
             && !runtime
                 .frames
                 .values()
-                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(9))
+                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(OVER))
         {
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
@@ -4192,7 +4213,7 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
                 .is_some_and(|p| p.closing().is_none()),
             "Receive Maximum must use actual wire progress independently of the held core receipt"
         );
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(9)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(OVER)));
         assert!(
             runtime.deferred_ack.is_some(),
             "the old core receipt was not released to make this pass"

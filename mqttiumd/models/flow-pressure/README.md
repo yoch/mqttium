@@ -52,7 +52,7 @@ work. Two packets or two byte units fit behind the waiting publication.
 
 The product keeps `BEHIND_PACKETS` = 32 packets and `BEHIND_BYTES` = the
 bytes of one largest packet behind it, on a window of
-`MAXIMUM` = 8 slots (`receiving.rs`). Byte units stand for encoded body sizes;
+`MAXIMUM` = 20 slots (`receiving.rs`). Byte units stand for encoded body sizes;
 the comparison is checked at equality and past it.
 
 A slot is `RecQueued` (the PUBREC is not written yet: `ReceiveStep::Pubrec`),
@@ -258,7 +258,7 @@ Notes on the replays:
 - `reach-blocked-pubrel` shows a PUBREL ending an open connection on the
   malformed packet it cannot pass.
 - The lookahead tests of the repair stage what is kept behind and the held
-  packet through `Peer::keep_behind`, with 32 packets behind.
+  packet through `Peer::keep_behind`, with `BEHIND_PACKETS` behind.
 - `mut-nolane` has no test of its own. The two `reach-` configurations of
   the non-equivalence are replayed for a close of the broker's own reason
   (`an_own_close_after_an_applied_pubrel_excuses_both_publications`,
@@ -396,7 +396,7 @@ operator of the module itself, not the constant `Mutation`.
 and `mqtt311_byte_lookahead_closes_only_the_blocked_peer`: a full window
 whose PUBREC are all written, the bound reached, one more packet, the
 close with `receive_lookahead_capacity`, another client still served, and
-the session resumed with its eight exchanges. The trace `mut-close` would
+the session resumed with the exchanges of its window. The trace `mut-close` would
 close in is `mqtt311_saturated_lookahead_waits_for_an_already_observed_release`
 (a PUBREL already read: the connection stays open) and
 `lookahead_requires_written_pubrec_for_every_live_occurrence` (a PUBREC not

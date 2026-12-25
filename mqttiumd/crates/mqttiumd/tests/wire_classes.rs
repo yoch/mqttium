@@ -347,14 +347,14 @@ fn an_unknown_protocol_level_is_refused_with_return_code_one() {
 }
 
 /// Upstream tickets 3588 and 3611. An MQTT 5 client was told Receive
-/// Maximum 8: a ninth QoS 2 exchange is answered with DISCONNECT 0x93,
+/// Maximum 20: one more QoS 2 exchange is answered with DISCONNECT 0x93,
 /// Receive Maximum exceeded, and the connection is closed ([MQTT-3.3.4-9]).
 #[test]
-fn a_ninth_exchange_of_an_mqtt5_client_is_receive_maximum_exceeded() {
+fn an_exchange_over_the_window_of_an_mqtt5_client_is_receive_maximum_exceeded() {
     let broker = Broker::start("receive-maximum");
-    let mut client = connect_v5(broker.address, "ninth", &[], false);
+    let mut client = connect_v5(broker.address, "over", &[], false);
     let mut burst = Vec::new();
-    for id in 1..=9 {
+    for id in 1..=21 {
         burst.extend_from_slice(&packet(0x34, &publish_body("classes/q", Some(id), true)));
     }
     client.write_all(&burst).unwrap();
