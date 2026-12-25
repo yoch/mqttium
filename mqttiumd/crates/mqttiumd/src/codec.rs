@@ -1657,11 +1657,12 @@ const CONNACK_PROPERTIES: usize = 20;
 /// no Shared Subscriptions.
 fn connack_properties(info: &ConnackInfo<'_>) -> [u8; CONNACK_PROPERTIES] {
     let _ = info;
+    let [high, low] = crate::settings::DEFAULT_INFLIGHT.to_be_bytes();
     [
         19,
         0x21,
-        0,
-        8,
+        high,
+        low,
         0x27,
         ANNOUNCED[0],
         ANNOUNCED[1],
@@ -1737,10 +1738,15 @@ const ANNOUNCED: [u8; 4] = ANNOUNCED_PACKET_BYTES.to_be_bytes();
 /// An MQTT 5 success CONNACK as `encode_frame_bytes` or `encode_connack`
 /// writes it (the fixed properties first, then any Session Expiry
 /// Interval, Server Keep Alive or Assigned Client Identifier, with lengths
-/// of any size), announcing `max_packet` (`max_packet_size`) instead
-/// of the broker's own Maximum Packet Size; `None` for any other frame.
+/// of any size), announcing `receive_maximum` (`max_inflight_messages`) and
+/// `max_packet` (`max_packet_size`) instead of the broker's defaults; `None`
+/// for any other frame.
 #[must_use]
-pub fn announcing_maximum_packet(bytes: &[u8], max_packet: u32) -> Option<crate::net::FrameBytes> {
+pub fn announcing(
+    bytes: &[u8],
+    receive_maximum: u16,
+    max_packet: u32,
+) -> Option<crate::net::FrameBytes> {
     // The fixed header and its Remaining Length, the flags, the reason
     // (success), the properties' length, Receive Maximum (3 bytes), then
     // Maximum Packet Size: identifier and four bytes.
@@ -1758,6 +1764,7 @@ pub fn announcing_maximum_packet(bytes: &[u8], max_packet: u32) -> Option<crate:
         return None;
     }
     let mut copy = crate::net::FrameBytes::from_slice(bytes);
+    copy.as_mut_slice()[properties + 1..at].copy_from_slice(&receive_maximum.to_be_bytes());
     copy.as_mut_slice()[at + 1..at + 5].copy_from_slice(&max_packet.to_be_bytes());
     Some(copy)
 }
@@ -4694,7 +4701,7 @@ mod tests {
             &[
                 0x21,
                 0,
-                8,
+                20,
                 0x27,
                 ANNOUNCED[0],
                 ANNOUNCED[1],

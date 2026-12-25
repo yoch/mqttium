@@ -284,17 +284,17 @@ fn a_denied_publish_behind_a_waiting_publication_decides_the_close_before_the_di
     client.send(&connect_with_will(b"capteur-1", GRANTED));
     let first = client.read();
     assert!(is_success(&first), "{first:02x?}");
-    // Eight QoS 2 exchanges fill the window.
-    for id in 1..=8u16 {
+    // Twenty QoS 2 exchanges fill the window.
+    for id in 1..=20u16 {
         client.send(&publish(GRANTED, 2, id));
         assert_eq!(
             client.read(),
             Read1::Packet(0x50, id.to_be_bytes().to_vec())
         );
     }
-    // The ninth waits for a slot; the denied PUBLISH and the DISCONNECT
-    // are kept behind it; then the stream ends.
-    let mut burst = publish(GRANTED, 2, 9);
+    // One more waits for a slot; the denied PUBLISH and the DISCONNECT are
+    // kept behind it; then the stream ends.
+    let mut burst = publish(GRANTED, 2, 21);
     burst.extend_from_slice(&publish(b"not/granted", 0, 0));
     burst.extend_from_slice(&[0xe0, 0]);
     client.send(&burst);

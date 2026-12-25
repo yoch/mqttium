@@ -1,6 +1,6 @@
 """PUBLISH in both directions: QoS 0/1/2, downgrade, duplicates, invalid topics, flow control."""
 import mqttwire as wire
-from dsl import (ack, collect, connect, disconnect, mark, publish, publish_ack, publish_qos2, publish_sync, quiet, recv,
+from dsl import (WINDOW, ack, collect, connect, disconnect, mark, publish, publish_ack, publish_qos2, publish_sync, quiet, recv,
                  scenario, send, subscribe, tally, until_close)
 from expectations import CLOSED, at, at_most, expectation, one_of
 
@@ -124,6 +124,20 @@ scenario(
 )
 
 scenario(
+    "publish/pipelined-qos1-v5",
+    doc="""A MQTT 5 client writes sixty QoS 1 PUBLISH packets at once, three times the
+    Receive Maximum of both brokers, before reading any PUBACK, as a library does that
+    never reads the Receive Maximum: all sixty are acknowledged, in the order of the
+    PUBLISH packets.""",
+    steps=[
+        connect("pub", "p-pipe5-pub", level=5),
+        send("pub", b"".join(wire.publish("pipe/t", f"m{index}", qos=1, packet_id=index, level=5) for index in range(1, 61)),
+             note="sixty QoS 1 PUBLISH on pipe/t, Packet Identifiers 1 to 60, in one write"),
+        tally("pub", 60, kind="PUBACK", sequence=range(1, 61)),
+    ],
+)
+
+scenario(
     "publish/burst-qos0-v4",
     doc="""A publisher writes 100 QoS 0 PUBLISH packets with payloads m0 through m99 in one
     write to exercise per-connection pacing (record 0063). The tally compares the subscriber's
@@ -167,24 +181,22 @@ scenario(
 
 scenario(
     "publish/receive-maximum-inbound-v5",
-    doc="""Both brokers announce Receive Maximum 8 (the reference by `max_inflight_messages
-    8`). The client opens eight QoS 2 exchanges, reads each PUBREC, completes none and
-    sends a ninth PUBLISH.""",
-    reference_config=["max_inflight_messages 8"],
+    doc="""Both brokers announce Receive Maximum 20. The client opens twenty QoS 2 exchanges,
+    reads each PUBREC, completes none and sends one more PUBLISH.""",
     steps=[
         connect("a", "p-rmax", level=5), mark("connection"),
         [[publish("a", "rmax/t", f"m{index}", qos=2, packet_id=index, level=5), recv("a"), mark(f"accepted-{index}")]
-         for index in range(1, 9)],
-        publish("a", "rmax/t", "m9", qos=2, packet_id=9, level=5),
-        until_close("a"), mark("ninth"),
+         for index in range(1, WINDOW + 1)],
+        publish("a", "rmax/t", f"m{WINDOW + 1}", qos=2, packet_id=WINDOW + 1, level=5),
+        until_close("a"), mark("one-more"),
     ],
     expectations=[expectation(
         "connection-receive-maximum", statement="MQTT-3.3.4-7, MQTT-4.13.1-1",
-        requires="The ninth outstanding QoS 2 PUBLISH on one connection with Receive Maximum eight requires closure.",
-        when=[at("connection", {"got": [{"type": "CONNACK", "properties": {"receive_maximum": 8}}]}),
+        requires="One more outstanding QoS 2 PUBLISH on one connection than its Receive Maximum requires closure.",
+        when=[at("connection", {"got": [{"type": "CONNACK", "properties": {"receive_maximum": WINDOW}}]}),
               *[at(f"accepted-{i}", {"got": [{"type": "PUBREC", "packet_id": i, "reason": one_of(0, 0x10)}]})
-                for i in range(1, 9)]],
-        then=[at("ninth", {"end": CLOSED})])],
+                for i in range(1, WINDOW + 1)]],
+        then=[at("one-more", {"end": CLOSED})])],
 )
 
 scenario(

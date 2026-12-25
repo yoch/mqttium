@@ -510,8 +510,7 @@ fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
             let used = |r: &Runtime<'_>| r.owner.receipt_status().expect("receipts are kept").1;
             let mut id = 0;
             while used(runtime) < last {
-                // A client may have eight unanswered, and one counts until
-                // its PUBACK is written.
+                // Eight unanswered: one counts until its PUBACK is written.
                 let full = last.min(used(runtime) + 8);
                 for _ in used(runtime)..full {
                     id += 1;

@@ -40,10 +40,10 @@ pub(super) fn serve_frames(
     frames
 }
 
-pub(super) fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u8) -> bool {
+pub(super) fn has(frames: &[(u8, Vec<u8>)], kind: u8, id: u16) -> bool {
     frames
         .iter()
-        .any(|(first, body)| *first == kind && body.get(..2) == Some(&[0, id][..]))
+        .any(|(first, body)| *first == kind && body.get(..2) == Some(&id.to_be_bytes()[..]))
 }
 
 /// Major: a deferred publication must not block the PUBREL that frees its

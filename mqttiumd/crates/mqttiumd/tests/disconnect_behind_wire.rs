@@ -229,10 +229,10 @@ fn a_disconnect_behind_a_waiting_publication_then_a_fin_discards_the_will() {
         assert_eq!(read_packet(&mut client), (0x20, vec![0, 0]), "{mode:?}");
         let opened = broker.opened();
         let connection = opened.last().unwrap().clone();
-        // Eight exchanges fill the window, the ninth waits for a slot, the
+        // Twenty exchanges fill the window, one more waits for a slot, the
         // DISCONNECT is read behind it, then the stream ends.
         let mut burst = Vec::new();
-        for id in 1..=9 {
+        for id in 1..=21 {
             burst.extend_from_slice(&publish_qos2(id));
         }
         burst.extend_from_slice(&[0xe0, 0]);

@@ -917,12 +917,18 @@ impl EffectSink for Sink<'_, '_> {
                 #[cfg(feature = "mutants")]
                 let bytes =
                     crate::mutant::after_size_check(peer.version.unwrap_or_default(), frame, bytes);
-                // `max_packet_size`: the CONNACK announces it.
-                let announced = self.limits.settings.announced_packet_bytes();
-                let bytes = if announced != codec::ANNOUNCED_PACKET_BYTES
+                // `max_inflight_messages` and `max_packet_size`: the CONNACK
+                // announces them.
+                let settings = &self.limits.settings;
+                let (window, packet) = (settings.window(), settings.announced_packet_bytes());
+                let defaults = (
+                    crate::settings::DEFAULT_INFLIGHT,
+                    codec::ANNOUNCED_PACKET_BYTES,
+                );
+                let bytes = if (window, packet) != defaults
                     && matches!(frame, OutboundFrame::Connack { .. })
                 {
-                    codec::announcing_maximum_packet(bytes.as_slice(), announced).unwrap_or(bytes)
+                    codec::announcing(bytes.as_slice(), window, packet).unwrap_or(bytes)
                 } else {
                     bytes
                 };

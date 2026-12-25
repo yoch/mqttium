@@ -77,10 +77,11 @@ fn with_will(client_id: &[u8]) -> codec::Connect {
 }
 
 /// A PUBLISH of a 3.1.1 client on the wire, on `TOPIC`.
-fn wire(qos: Qos, id: u8, payload: u8) -> Vec<u8> {
+fn wire(qos: Qos, id: u16, payload: u8) -> Vec<u8> {
+    let [high, low] = id.to_be_bytes();
     match qos {
         Qos::AtMostOnce => vec![0x30, 4, 0, 1, TOPIC, payload],
-        _ => vec![0x30 | (qos as u8) << 1, 6, 0, 1, TOPIC, 0, id, payload],
+        _ => vec![0x30 | (qos as u8) << 1, 6, 0, 1, TOPIC, high, low, payload],
     }
 }
 
@@ -210,7 +211,7 @@ fn a_takeover_waits_for_what_the_core_put_aside() {
     });
 }
 
-/// 3.1.1 clients send more than their window of eight, then leave.
+/// 3.1.1 clients send more than their window, then leave.
 #[test]
 fn everything_sent_before_the_end_of_the_input_is_taken() {
     for disconnects in [true, false] {
@@ -257,19 +258,20 @@ fn up_to_the_will(runtime: &mut Runtime<'_>, reader: &mut TcpStream) -> String {
     read
 }
 
-/// No PUBREL can come after the end: the ninth message at QoS 2 and the one
-/// at QoS 1 behind it have no place, and what needs none is taken.
+/// No PUBREL can come after the end: the message at QoS 2 over the window and
+/// the one at QoS 1 behind it have no place, and what needs none is taken.
 #[test]
-fn a_ninth_qos2_message_does_not_hold_the_end() {
+fn a_qos2_message_over_the_window_does_not_hold_the_end() {
     with_runtimes(|runtime, directory| {
         limit(runtime, Duration::from_secs(3600));
         let mut reader = reads_all(runtime);
         let (generation, mut sender) = passes(runtime, with_will(b"sender"));
         let mut sent = Vec::new();
-        for id in 1..=9 {
-            sent.extend(wire(Qos::ExactlyOnce, id, b'0' + id));
+        for id in 1..=LAST {
+            sent.extend(wire(Qos::ExactlyOnce, id, b'a'));
         }
-        sent.extend(wire(Qos::AtLeastOnce, 10, b'y'));
+        sent.extend(wire(Qos::ExactlyOnce, OVER, b'x'));
+        sent.extend(wire(Qos::AtLeastOnce, OVER + 1, b'y'));
         sent.extend(wire(Qos::AtMostOnce, 0, b'z'));
         sender.write_all(&sent).unwrap();
         sender.shutdown(Shutdown::Write).unwrap();
@@ -278,20 +280,22 @@ fn a_ninth_qos2_message_does_not_hold_the_end() {
         assert_eq!(details["not_taken"], not_taken(0, 1, 1));
         let read = up_to_the_will(runtime, &mut reader);
         assert!(read.contains('z'), "{read}");
-        assert!(!read.contains(['9', 'y']), "{read}");
+        assert!(!read.contains(['x', 'y']), "{read}");
     });
 }
 
-/// A 3.1.1 client with a Will, whose eight places wait for a PUBREL each and
-/// whose ninth message at QoS 2 waits for one of them.
-fn waits_with_a_ninth(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+/// A 3.1.1 client with a Will, whose places wait for a PUBREL each and whose
+/// next message at QoS 2 waits for one of them.
+fn waits_over_the_window(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut sender) = passes(runtime, with_will(b"sender"));
-    for id in 1..=8 {
+    for id in 1..=LAST {
         sender.write_all(&wire(Qos::ExactlyOnce, id, b'a')).unwrap();
-        assert_eq!(served_frame(runtime, &mut sender), (0x50, vec![0, id]));
+        let answer = (0x50, id.to_be_bytes().to_vec());
+        assert_eq!(served_frame(runtime, &mut sender), answer);
     }
     until(runtime, |r| r.frames.is_empty());
-    sender.write_all(&wire(Qos::ExactlyOnce, 9, b'a')).unwrap();
+    let over = wire(Qos::ExactlyOnce, OVER, b'a');
+    sender.write_all(&over).unwrap();
     until(runtime, |r| {
         r.peers[&generation].deferred_publish().is_some()
     });
@@ -312,12 +316,12 @@ fn ends_with(runtime: &Runtime<'_>, from: ConnectionGeneration, socket: &TcpStre
 }
 
 /// The PUBREL packets that free its place were received before the end, more
-/// packets away than one visit reads: the ninth message at QoS 2 is taken.
+/// packets away than one visit reads: the message that waits is taken.
 #[test]
-fn a_ninth_qos2_message_is_taken_when_a_pubrel_was_received() {
+fn a_qos2_message_over_the_window_is_taken_when_a_pubrel_was_received() {
     with_runtimes(|runtime, directory| {
         let mut reader = reads_all(runtime);
-        let (generation, sender) = waits_with_a_ninth(runtime);
+        let (generation, sender) = waits_over_the_window(runtime);
         let mut sent = wire(Qos::AtMostOnce, 0, b'z').repeat(20);
         for id in 1..=8 {
             sent.extend([0x62, 2, 0, id]);
@@ -337,44 +341,61 @@ fn a_ninth_qos2_message_is_taken_when_a_pubrel_was_received() {
         let details = closed(runtime, directory, generation);
         assert!(details.get("not_taken").is_none(), "{details}");
         let read = up_to_the_will(runtime, &mut reader);
-        assert_eq!(sorted(&read), ["aaaaaaaaa", "w", &"z".repeat(20)].concat());
+        assert_eq!(
+            sorted(&read),
+            [&*"a".repeat(OVER.into()), "w", &"z".repeat(20)].concat()
+        );
     });
 }
 
-/// Behind the ninth is more than a connection keeps, where a client that
-/// stays is closed: after the end of the input, the ninth is given up and what
-/// needs no place is taken. The same when the connection reads no more already
+/// Behind the message that waits is more than a connection keeps, where a
+/// client that stays is closed: after the end of the input, that message is
+/// given up and what needs no place is taken. The same when the connection reads no more already
 /// as the end comes.
 #[test]
-fn a_ninth_qos2_message_holds_nothing_when_no_more_can_be_read() {
-    for before in [20, BEHIND_PACKETS + 1] {
+fn a_qos2_message_over_the_window_holds_nothing_when_no_more_can_be_read() {
+    const ALL: usize = BEHIND_PACKETS + 8;
+    for before in [BEHIND_PACKETS - 12, BEHIND_PACKETS + 1] {
         with_runtimes(|runtime, directory| {
             let mut reader = reads_all(runtime);
-            let (generation, mut sender) = waits_with_a_ninth(runtime);
-            let some = |count| wire(Qos::AtMostOnce, 0, b'z').repeat(count);
+            let (generation, mut sender) = waits_over_the_window(runtime);
+            // Few of them are messages: the reader is not served meanwhile.
+            let some = |count| {
+                let pings = [0xc0, 0].repeat(count - 5);
+                [pings, wire(Qos::AtMostOnce, 0, b'z').repeat(5)].concat()
+            };
             sender.write_all(&some(before)).unwrap();
             until(runtime, |r| {
                 let peer = &r.peers[&generation];
-                let kept = peer.cold.as_deref().map_or(0, |cold| cold.behind.len());
+                let kept = peer
+                    .cold
+                    .as_deref()
+                    .map_or(0, |cold| cold.behind.iter().len());
                 kept == before || peer.lookahead_blocked()
             });
-            ends_with(runtime, generation, &sender, &some(40 - before));
+            ends_with(runtime, generation, &sender, &some(ALL - before));
             let details = closed(runtime, directory, generation);
             assert_eq!(details["code"], "eof", "{before} before the end");
             assert_eq!(details["not_taken"], not_taken(0, 0, 1));
             let read = up_to_the_will(runtime, &mut reader);
-            assert_eq!(sorted(&read), ["aaaaaaaa", "w", &"z".repeat(40)].concat());
+            assert_eq!(
+                sorted(&read),
+                [&*"a".repeat(LAST.into()), "w", &"z".repeat(10)].concat()
+            );
         });
     }
 }
 
+/// Messages past the window, more than a connection reads behind the first.
+const MORE: u16 = BEHIND_PACKETS as u16 + 8;
+
 /// Connects a client with a Will and holds the store on the command of
-/// another; the client then sends `count` messages at QoS 1, its first eight
-/// `a` and the others `b`, its DISCONNECT if it `disconnects`, and ends its
+/// another; the client then sends its window of messages at QoS 1, `a`, and
+/// `over` more, `b`, its DISCONNECT if it `disconnects`, and ends its
 /// input.
 fn leaves_behind(
     world: &mut World<'_, '_>,
-    count: u8,
+    over: u16,
     disconnects: bool,
 ) -> (ConnectionGeneration, TcpStream) {
     world.gate.free();
@@ -384,8 +405,8 @@ fn leaves_behind(
     world.runtime.close(world.other.0, "test_close").unwrap();
     world.given();
     let mut sent = Vec::new();
-    for id in 1..=count {
-        let payload = if id <= 8 { b'a' } else { b'b' };
+    for id in 1..=LAST + over {
+        let payload = if id <= LAST { b'a' } else { b'b' };
         sent.extend(wire(Qos::AtLeastOnce, id, payload));
     }
     if disconnects {
@@ -402,7 +423,7 @@ fn leaves_behind(
 #[test]
 fn a_message_taken_from_the_line_is_progress() {
     with_held_stores(|mut world| {
-        let (generation, _sender) = leaves_behind(&mut world, 12, false);
+        let (generation, _sender) = leaves_behind(&mut world, 4, false);
         until(world.runtime, |r| {
             end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
         });
@@ -411,7 +432,7 @@ fn a_message_taken_from_the_line_is_progress() {
         let peer = world.runtime.peers.get_mut(&generation).unwrap();
         peer.cold_mut().end_wait.as_mut().unwrap().since = long_ago;
         world.runtime.progress_at.line = Instant::now();
-        // The writing of the answers to the eight is not reported: the
+        // The writing of the answers to the first is not reported: the
         // window is still full at the next visit.
         world.runtime.peers[&generation]
             .io
@@ -424,8 +445,9 @@ fn a_message_taken_from_the_line_is_progress() {
         world.runtime.peers[&generation]
             .io
             .pause_wire_progress(false);
-        let read = payloads(world.runtime, &mut world.reader.1, 13, false);
-        assert_eq!(read, "aaaaaaaabbbbw");
+        let all = usize::from(LAST) + 5;
+        let read = payloads(world.runtime, &mut world.reader.1, all, false);
+        assert_eq!(read, "a".repeat(LAST.into()) + "bbbbw");
         let details = closed(world.runtime, world.directory, generation);
         assert!(details.get("not_taken").is_none(), "{details}");
     });
@@ -439,9 +461,9 @@ fn a_message_taken_from_the_line_is_progress() {
 fn nothing_is_taken_after_the_limit() {
     with_held_stores(|mut world| {
         limit(world.runtime, Duration::from_millis(300));
-        // Eight go to the core; the rest is more than the connection reads
-        // behind a publication that waits.
-        let (generation, _sender) = leaves_behind(&mut world, 60, true);
+        // A window goes to the core; the rest is more than the connection
+        // reads behind a publication that waits.
+        let (generation, _sender) = leaves_behind(&mut world, MORE, true);
         until(world.runtime, |r| {
             r.peers[&generation]
                 .cold
@@ -451,11 +473,11 @@ fn nothing_is_taken_after_the_limit() {
         // The store answers before the connection is visited again.
         world.gate.free();
         leaves_the_line(world.runtime, generation);
-        let read = payloads(world.runtime, &mut world.reader.1, 8, false);
-        assert_eq!(read, "a".repeat(8));
+        let read = payloads(world.runtime, &mut world.reader.1, LAST.into(), false);
+        assert_eq!(read, "a".repeat(LAST.into()));
         let details = closed(world.runtime, world.directory, generation);
         assert_eq!(details["code"], "client_disconnect");
-        assert_eq!(details["not_taken"], not_taken(0, 52, 0));
+        assert_eq!(details["not_taken"], not_taken(0, MORE.into(), 0));
         settle(world.runtime);
         assert_eq!(world.reads(), "");
     });
@@ -467,14 +489,14 @@ fn nothing_is_taken_after_the_limit() {
 #[test]
 fn a_disconnect_behind_what_is_given_up_is_read() {
     with_held_stores(|mut world| {
-        let (generation, _sender) = leaves_behind(&mut world, 12, true);
+        let (generation, _sender) = leaves_behind(&mut world, 4, true);
         until(world.runtime, |r| {
             end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
         });
         at_its_limit(world.runtime, generation);
         let details = closed(world.runtime, world.directory, generation);
         assert_eq!(details["code"], "client_disconnect");
-        assert_eq!(details["not_taken"], not_taken(0, 12, 0));
+        assert_eq!(details["not_taken"], not_taken(0, u32::from(LAST) + 4, 0));
         world.gate.free();
         settle(world.runtime);
         assert_eq!(world.reads(), "");
@@ -490,7 +512,7 @@ fn the_limit_of_an_end_asks_for_the_next_visit() {
     with_held_stores(|mut world| {
         let moment = Duration::from_secs(1);
         limit(world.runtime, moment);
-        let (generation, _sender) = leaves_behind(&mut world, 60, true);
+        let (generation, _sender) = leaves_behind(&mut world, MORE, true);
         let sent = Instant::now();
         let gives_up = |r: &mut Runtime<'_>| {
             let cold = r.peers[&generation].cold.as_deref();
@@ -928,7 +950,7 @@ fn a_message_sent_once_an_unread_packet_was_refused_is_kept() {
             let mut next = None;
             match way {
                 "shard" => runtime.shard_close(generation, "outgoing_packet_limit", None, false),
-                "deadline" => runtime.close_decided(generation, "wire_progress_deadline"),
+                "deadline" => runtime.close_decided(generation, "keep_alive"),
                 _ => {
                     let (after, socket) = peer(runtime);
                     next = Some((after, socket));
@@ -1060,7 +1082,7 @@ fn a_blocked_output_holds_the_end_up_to_its_limit() {
 fn a_transport_that_fails_while_the_end_waits_does_not_change_the_reason() {
     for failure in ["write_timeout", "write_room_needed"] {
         with_held_stores(|mut world| {
-            let (generation, _sender) = leaves_behind(&mut world, 12, false);
+            let (generation, _sender) = leaves_behind(&mut world, 4, false);
             until(world.runtime, |r| {
                 end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
             });
@@ -1094,8 +1116,8 @@ fn a_transport_that_fails_while_the_end_waits_does_not_change_the_reason() {
             let details = closed(world.runtime, world.directory, generation);
             assert_eq!(details["code"], "eof");
             assert_eq!(details["not_taken"], not_taken(0, 4, 0));
-            let read = payloads(world.runtime, &mut world.reader.1, 9, false);
-            assert_eq!(read, "aaaaaaaaw");
+            let read = payloads(world.runtime, &mut world.reader.1, OVER.into(), false);
+            assert_eq!(read, "a".repeat(LAST.into()) + "w");
         });
     }
 }

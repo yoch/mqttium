@@ -166,14 +166,14 @@ fn closed_connections_cause_no_wake_up_at_their_old_deadlines() {
             .count();
         assert_eq!(dead, 0, "entries of closed connections were kept");
         // The earliest deadline a live connection owes.
-        let live_due = |runtime: &Runtime<'_>, now: Instant| {
+        let live_due = |runtime: &Runtime<'_>| {
             let mut owed = Vec::new();
             for peer in runtime.peers.values() {
-                runtime.scan_peer_deadlines(peer, now, &mut owed);
+                runtime.scan_peer_deadlines(peer, &mut owed);
             }
             owed.into_iter().map(|(_, at)| at).min()
         };
-        let expected = live_due(runtime, clock.now());
+        let expected = live_due(runtime);
         // Each wake-up of the idle coordinator before that deadline, at
         // the earliest entry: for a closed connection when no entry of a
         // live one is due then (a live connection's entry is a lower bound

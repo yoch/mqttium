@@ -1,6 +1,6 @@
 # Deadlines deferred to read what the peer sent
 
-One model of a connection's deadline charged to the peer, Keep Alive or the
+Two models. `MReadDeferral` is a connection's deadline charged to the peer, Keep Alive or the
 CONNECT deadline before the coordinator takes the CONNECT, judged by the
 coordinator while the connection's transport reads the socket on another
 thread. It is runtime-tier evidence: a TLA+ model with one configuration per
@@ -10,6 +10,7 @@ its tests.
 | Module | Status | Question |
 | - | - | - |
 | `MReadDeferral` | refinement | Can the coordinator close a peer whose packet arrived in time, spin at zero time on a deferred deadline, defer for longer than its grace, or wait past the deadline? |
+| `MStoppedReading` | refinement | While the transport has stopped reading, its lane towards the core full: can Keep Alive close a client whose bytes wait there, or miss one that is gone? |
 
 The repaired configurations are the code with the read grace counted from
 when its first deferral is recorded (`3065f3fc0`), an interrupted peek
@@ -57,7 +58,9 @@ judges the deadline as `Peer::keep_alive_at` / `Peer::connect_at` give it
 (`Peer::read_deferred_at`: the instant, or the deferral's recheck when
 later). Past it, the code's predicates:
 
-- Keep Alive defers iff `may_have_heard_since(mark) && (read_grace(last heard) || heard_mark() != mark)`;
+- Keep Alive defers iff `may_have_heard_since(mark) && (read_grace(last heard) || heard_mark() != mark)`,
+  the grace begins anew while the transport leaves the input unread
+  (`MStoppedReading`);
 - the CONNECT deadline defers iff `!connect_taken && (mark != 0 || may_have_heard_since(mark)) && (read_grace(acceptance) || heard_mark() != mark)`;
 
 where `Connection::may_have_heard_since` is three observations, three
@@ -376,6 +379,32 @@ than one read per turn, and the two loads of `ConnCore::heard` in the check
 record between them moves the basis to the record's instant, never before
 the pass's `now`, and the deadline judged from it is not yet due.
 
+## A transport that has stopped reading
+
+`MStoppedReading` is one client under Keep Alive and a transport that reads no
+more once the packets that it framed have filled the lane towards the core
+(`ConnCore::note_input`). A client whose bytes wait then, in the socket or in
+the hands of the transport, has spoken, and only the broker has not listened:
+past its deadline the grace of the read begins anew at each judgement
+(`Connection::leaves_unread`, `Peer::read_grace`). The turn that takes these
+bytes records them heard, even when they end no packet
+(`ConnCore::record_read`), so the clock starts again there.
+
+The core empties the lane when it pleases, and the client may send no more at
+any point. In the `on-time` configurations no time passes inside a turn nor
+before a judgement that is due: the bound on a dead client is stated there.
+
+| Property | Statement | How it can fail |
+| - | - | - |
+| `NotJudgedUnheard` | A client is not closed when, at the start of the pass, its bytes waited and the input was stopped. | `mut-judged-unheard`: the code before the rule, which closed it once the grace of a late read was over. `mut-hand-forgotten`: the transport does not say that it holds bytes |
+| `AWholeSpanFromTheReading` | Whoever is closed was silent for one and a half Keep Alive since the transport took up its reading, when its judgement began. | `mut-never-restarts`: the clock does not start again when a stopped input is read. `mut-part-not-recorded`: it does not for bytes that end no packet, and a client stopped in the middle of a long packet is closed as soon as it is read again |
+| `ADeadClientIsFound` | A client that sends no more is closed one and a half Keep Alive after its last byte was taken, and the grace, at most. | `mut-any-stop`: every client of a full lane is spared, the silent ones too. `mut-stop-kept`: an input once stopped stays so for the coordinator, and a client that is gone after its bytes were read is never found |
+
+The four `reach-` configurations show a client spared, one closed after it was
+spared, a clock started again by a part of a packet, and a silent client closed
+behind a full lane. How long the input may stay stopped is not in the model: the
+store, the write of the answers and the wait for a credit have their own limits.
+
 ## Running
 
 From `mqttiumd/`:
@@ -385,9 +414,11 @@ python models/check_models.py
 python ../tools/formal/run_tlc.py --models-dir models/read-deferral
 ```
 
-30 configurations; the largest explores 1,036,698 distinct states
-(`repaired-ka-two-packets`, about eight minutes with coverage on an idle
-machine), the others at most 379,395 (`repaired-ka-held`).
+42 configurations. Of `MReadDeferral` the largest explores 1,036,698 distinct
+states (`repaired-ka-two-packets`, about eight minutes with coverage on an idle
+machine), the others at most 379,395 (`repaired-ka-held`). Of `MStoppedReading`
+the two that pass explore 3,688,073 (`repaired`) and 2,222,075
+(`repaired-on-time`), in seven and three minutes with coverage on a busy one.
 
 ## Correspondence
 
@@ -413,3 +444,19 @@ machine), the others at most 379,395 (`repaired-ka-held`).
 | `Settle` | `Runtime::settle_wait`, `PeerDeadlines::settle` and its gate, `PeerDeadlines::settle_head`, then the wait | `the_take_of_a_connect_waiting_for_its_password_check_settles_its_deadline_again` |
 | `Tick` | time; a stop of the broker | `a_stop_inside_a_pass_does_not_spend_the_read_grace` |
 | `Quiescent` | the end of the logical clock | none |
+
+`MStoppedReading`:
+
+| Model action | Code | Replay |
+| - | - | - |
+| `Send` | the client writes packets, or the start of one | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
+| `Room` | the coordinator takes the lane of the connection | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
+| `Begin`, `Take` | `Task::input_turn` (`net.rs`, `net/tls.rs`): `ConnCore::reading` set, then the bytes in its hands or those of the socket | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
+| `Record` | `ConnCore::record_read` | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
+| `Clear` | `ConnCore::reading` cleared after the record | `a_client_gone_behind_a_stopped_reading_is_closed_once_its_bytes_are_read` |
+| `Note` | `ConnCore::push_incoming_batch` leaves a packet without room, then `ConnCore::note_input` | `keep_alive_does_not_judge_a_client_whose_bytes_the_transport_holds` |
+| `Judge` | `Runtime::peer_deadline_check`: `Connection::heard_mark`, `Peer::keep_alive_at` | `a_silent_client_is_closed_although_its_lane_is_full` |
+| `Load` | `Connection::leaves_unread` | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
+| `Peek`, `Flag` | `Connection::may_have_heard_since` | `keep_alive_does_not_judge_a_client_whose_bytes_the_transport_holds` |
+| `Decide` | `Peer::read_grace`, `Runtime::close_decided` | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |
+| `Tick` | time | `keep_alive_does_not_judge_a_client_whose_messages_wait_for_the_store` |

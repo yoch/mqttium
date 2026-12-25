@@ -13,13 +13,13 @@
 (*   Blocking        Runtime::blocking_decision                            *)
 (*   PacketAt        Runtime::packet_at, Runtime::refuse_receive_maximum   *)
 (*   Judge           Runtime::judge_prefix with ShadowWindow::admit, its   *)
-(*                   releases those of Runtime::window_releases            *)
+(*                   releases those of Runtime::window_releases, and       *)
+(*                   Window::free_a_place                                  *)
 (*   InputEnded      Runtime::on_input_ended                               *)
 (*   TakeFailure     Runtime::close_at_transport_end                       *)
 (*   Lookahead       Runtime::cold_peer_prelude: Peer::lookahead_blocked,  *)
 (*                   Window::all_wait_for_remote_pubrel                    *)
 (*   Resume          Runtime::retry_deferred_publish                       *)
-(*   WireDeadline    Runtime::close_overdue_wire                           *)
 (*   OwnClose        Runtime::close_decided, Runtime::start_takeover       *)
 (*                                                                         *)
 (* The window has two slots; identifiers 1 and 2 hold them at the start.   *)
@@ -29,21 +29,19 @@
 (* `Judge`, counting releases instead of completing occurrences.           *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
-CONSTANTS Mutation, Scenario, HeldJudged, DeadlineJudged
+CONSTANTS Mutation, Scenario, HeldJudged
 \* HeldJudged: the close on the lookahead bound reads the decoded prefix
 \* first (Runtime::close_decided: what is kept behind, the held packet, the
 \* lane). TRUE is the code; FALSE is the code before that repair, which
 \* judged `behind` only (Runtime::blocking_decision).
-\* DeadlineJudged: the wire progress deadline of a waiting publication reads
-\* the decoded prefix first (Runtime::close_decided from
-\* Runtime::close_overdue_wire and Runtime::retry_deferred_publish). TRUE is
-\* the code; FALSE is the code before that repair, which closed at once.
 
 Ids == 1..5
 Cap == 2
 BehindCap == 2
 Pkt(k, i) == [k |-> k, id |-> i]
 P(i) == Pkt("P", i)      \* a QoS 2 PUBLISH
+Q(i) == Pkt("Q", i)      \* a QoS 1 PUBLISH
+Publishes == {"P", "Q"}
 R(i) == Pkt("R", i)      \* a PUBREL
 D == Pkt("D", 0)         \* a valid DISCONNECT
 X == Pkt("X", 0)         \* a packet that does not decode (a PINGREQ with a payload)
@@ -63,12 +61,15 @@ Streams == { <<P(3), D>>,
              <<P(3), X, G, G>>,
              <<P(3), G, G, D>>,
              <<P(3), G, G, X>>,
-             <<P(3), G, G, G, D>> }
+             <<P(3), G, G, G, D>>,
+             <<Q(3), Q(4), D>>,
+             <<Q(3), P(4), P(5)>> }
 Win(a, b) == [i \in Ids |-> CASE i = 1 -> a [] i = 2 -> b [] OTHER -> "Free"]
 \* RecQueued: ReceiveStep::Pubrec, the PUBREC not written. RecWritten:
 \* RemotePubrel. Releasing: the PUBREL applied, its PUBCOMP queued.
-\* OwnAck: a QoS 1 occurrence, its PUBACK queued. The last two are the
-\* occurrences Runtime::window_releases lists.
+\* OwnAck: a QoS 1 occurrence, its PUBACK owed or queued. The last two come
+\* free without the client: Window::frees_a_place, and once their answer is
+\* queued Runtime::window_releases.
 Windows(v) == IF v = "V311"
               THEN { Win("RecWritten", "RecWritten"), Win("RecQueued", "RecWritten"),
                      Win("OwnAck", "RecWritten") }
@@ -81,15 +82,14 @@ RA == Win("RecWritten", "OwnAck")
 \* `whole`: the end follows the whole stream (a test ends its stream once
 \* the transport decoded its last packet). `paused`: no terminal answer is
 \* written before the close is decided (a test that pauses the progress
-\* of the pending PUBACK). `timer`: the wire progress deadline may fire
-\* (WireDeadline); a test reads its burst well within it. `own`: the broker
-\* may close for a reason of its own (OwnClose).
+\* of the pending PUBACK). `own`: the broker may close for a reason of its
+\* own (OwnClose).
 Sc(v, w, st, e) == [vers |-> {v}, wins |-> {w}, streams |-> {st}, ends |-> e,
-                    whole |-> TRUE, paused |-> FALSE, timer |-> FALSE, own |-> FALSE]
+                    whole |-> TRUE, paused |-> FALSE, own |-> FALSE]
 Paused(sc) == [sc EXCEPT !.paused = TRUE]
 Scen == CASE Scenario = "All" -> [vers |-> {"V311", "V5"}, wins |-> {},
                                    streams |-> Streams, ends |-> {"fin", "fail"},
-                                   whole |-> FALSE, paused |-> FALSE, timer |-> TRUE,
+                                   whole |-> FALSE, paused |-> FALSE,
                                    own |-> TRUE]
           [] Scenario = "DisconnectFin" -> Sc("V311", RW, <<P(3), D>>, {"fin"})
           [] Scenario = "DisconnectThenBadPubrel" -> Sc("V311", RW, <<P(3), D, XR>>, {"fin"})
@@ -102,7 +102,7 @@ Scen == CASE Scenario = "All" -> [vers |-> {"V311", "V5"}, wins |-> {},
           [] Scenario = "HeldMalformed" -> Sc("V311", RW, <<P(3), G, G, X>>, {})
           [] Scenario = "LaneBehindHeld" -> Sc("V311", RW, <<P(3), G, G, G, D>>, {})
           [] Scenario = "DisconnectBehindOwnClose" -> [Sc("V311", RW, <<P(3), D>>, {}) EXCEPT !.own = TRUE]
-          [] Scenario = "DisconnectBehindWire" -> [Paused(Sc("V5", RA, <<P(3), D>>, {})) EXCEPT !.timer = TRUE]
+          [] Scenario = "BurstAtQos1" -> Paused(Sc("V5", RA, <<Q(3), Q(4), D>>, {"fin"}))
           [] Scenario = "PubrelBeforeExcess" -> Sc("V5", RA, <<P(3), R(1), P(4), D>>, {"fail"})
 
 VARIABLES ver, stream, slots, dec, tend, endAt, failed, taken, behind, held,
@@ -125,7 +125,7 @@ Releases(w) == {i \in Ids : w[i] \in {"OwnAck", "Releasing"}}
 Admits(w, i) == w[i] # "Free" \/ Occupied(w) < Cap
 \* raw_publish_id: none (NoId) for a packet that is not a PUBLISH.
 NoId == 99
-RawPubId(p) == IF p.k \in {"P", "XP"} THEN p.id ELSE NoId
+RawPubId(p) == IF p.k \in Publishes \cup {"XP"} THEN p.id ELSE NoId
 RelHeader(p) == p.k \in {"R", "XR"}       \* first >> 4 == 6
 WaitId == IF deferred = 0 THEN NoId ELSE stream[deferred].id
 Overtakes(p) == /\ RelHeader(p) /\ p.id # WaitId
@@ -139,26 +139,35 @@ None == [at |-> 0, code |-> "none"]
 
 (* ---- Runtime::judge_prefix ------------------------------------------- *)
 \* An occurrence refreshed by a publication of the prefix (serial 0) is
-\* "Pub0": no release completes it any more (Window::complete_frame).
-ShadowPublish(w, i) == IF Admits(w, i) THEN [ok |-> TRUE, w |-> [w EXCEPT ![i] = "Pub0"]]
+\* "Pub1" or "Pub2", by its QoS: no release completes it any more
+\* (Window::complete_frame), and at QoS 1 it still comes free without the
+\* client.
+Pub(p) == IF p.k = "Q" THEN "Pub1" ELSE "Pub2"
+ShadowPublish(w, p) == IF Admits(w, p.id) THEN [ok |-> TRUE, w |-> [w EXCEPT ![p.id] = Pub(p)]]
                        ELSE [ok |-> FALSE, w |-> w]
+\* Window::free_a_place. QueuedOnly: only an answer already queued frees a
+\* place (the code before a publication waited for the others).
+FreeAPlace(w, p) ==
+    LET own == {i \in Ids : w[i] \in {"OwnAck", "Releasing", "Pub1"}} IN
+    IF own = {} \/ Mutation = "QueuedOnly" THEN [ok |-> FALSE, w |-> w]
+    ELSE ShadowPublish([w EXCEPT ![Max(own)] = "Free"], p)
 RECURSIVE PopLoop(_, _, _)
-PopLoop(w, rels, i) ==
-    IF rels = {} THEN [ok |-> FALSE, w |-> w, rels |-> rels]
+PopLoop(w, rels, p) ==
+    IF rels = {} THEN LET pub == FreeAPlace(w, p) IN [ok |-> pub.ok, w |-> pub.w, rels |-> rels]
     ELSE LET r == Max(rels) IN
          IF w[r] \in {"OwnAck", "Releasing"}
-         THEN LET pub == ShadowPublish([w EXCEPT ![r] = "Free"], i)
+         THEN LET pub == ShadowPublish([w EXCEPT ![r] = "Free"], p)
               IN [ok |-> pub.ok, w |-> pub.w, rels |-> rels \ {r}]
-         ELSE PopLoop(w, rels \ {r}, i)
+         ELSE PopLoop(w, rels \ {r}, p)
 \* ShadowWindow::admit. AnyRelease: any pending release excuses every
 \* publication over the window and takes no slot (the code before the
 \* releases were counted).
-ShadowAdmit(st, i) ==
-    LET pub == ShadowPublish(st.w, i) IN
+ShadowAdmit(st, p) ==
+    LET pub == ShadowPublish(st.w, p) IN
     IF pub.ok THEN [ok |-> TRUE, w |-> pub.w, rels |-> st.rels]
     ELSE IF ver = "V311" THEN [ok |-> TRUE, w |-> st.w, rels |-> st.rels]
     ELSE IF Mutation = "AnyRelease" THEN [ok |-> st.rels # {}, w |-> st.w, rels |-> st.rels]
-    ELSE PopLoop(st.w, st.rels, i)
+    ELSE PopLoop(st.w, st.rels, p)
 RECURSIVE JudgeFrom(_, _, _)
 JudgeFrom(q, n, st) ==
     IF n > Len(q) THEN None
@@ -166,7 +175,8 @@ JudgeFrom(q, n, st) ==
          CASE p.k = "C" -> [at |-> n, code |-> "second_connect"]
            [] p.k \in {"X", "XP", "XR"} -> [at |-> n, code |-> "packet_refused"]
            [] p.k = "D" -> [at |-> n, code |-> "client_disconnect"]
-           [] p.k = "P" -> LET a == ShadowAdmit(st, p.id) IN
+           [] p.k \in Publishes ->
+                           LET a == ShadowAdmit(st, p) IN
                            IF a.ok THEN JudgeFrom(q, n + 1, [w |-> a.w, rels |-> a.rels])
                            ELSE [at |-> n, code |-> "receive_maximum"]
            [] OTHER -> JudgeFrom(q, n + 1, st)
@@ -174,7 +184,7 @@ JudgeFrom(q, n, st) ==
 \* place first (pressure, judged when it was read).
 Judge(ps) ==
     LET st0 == [w |-> slots, rels |-> Releases(slots)]
-        st == IF deferred = 0 THEN st0 ELSE LET a == ShadowAdmit(st0, WaitId)
+        st == IF deferred = 0 THEN st0 ELSE LET a == ShadowAdmit(st0, stream[deferred])
                                             IN [w |-> a.w, rels |-> a.rels]
         j == JudgeFrom(Pkts(ps), 1, st)
     IN IF j.at = 0 THEN None ELSE [at |-> ps[j.at], code |-> j.code]
@@ -183,7 +193,8 @@ Blocking == IF behind = <<>> THEN None ELSE Judge(behind)
 (* ---- The reference: the first deciding packet in reception order ---- *)
 \* Written apart from Judge, on a count of slots and of releases. Each
 \* release excuses one publication over the window (MQTT 5 4.9: the quota
-\* comes back with a PUBACK or PUBCOMP the client may have received).
+\* comes back with a PUBACK or PUBCOMP the client may have received), and a
+\* publication at QoS 1 gives one: its own PUBACK.
 \* MQTT 3.1.1 announces no maximum: a publication over it is pressure.
 \* No stream reuses an identifier, so the count needs no identity.
 RECURSIVE RefFrom(_, _, _, _, _)
@@ -191,14 +202,15 @@ RefFrom(ps, n, occ, present, budget) ==
     IF n > Len(ps) THEN "none"
     ELSE LET p == stream[ps[n]]
              next(o, pr, b) == RefFrom(ps, n + 1, o, pr, b)
+             own == IF p.k = "Q" THEN 1 ELSE 0
          IN CASE p.k = "C" -> "second_connect"
               [] p.k \in {"X", "XP", "XR"} -> "packet_refused"
               [] p.k = "D" -> "client_disconnect"
-              [] p.k = "P" ->
+              [] p.k \in Publishes ->
                    IF p.id \in present THEN next(occ, present, budget)
-                   ELSE IF occ < Cap THEN next(occ + 1, present \cup {p.id}, budget)
+                   ELSE IF occ < Cap THEN next(occ + 1, present \cup {p.id}, budget + own)
                    ELSE IF ver = "V5" /\ budget > 0
-                        THEN next(occ, present \cup {p.id}, budget - 1)
+                        THEN next(occ, present \cup {p.id}, budget - 1 + own)
                    ELSE IF ver = "V311" \/ ps[n] = deferred
                         THEN next(occ, present, budget)
                    ELSE "receive_maximum"
@@ -217,15 +229,16 @@ Decide(code, ps, ph) ==
 Remove(s, k) == SelectSeq(s, LAMBDA x : x # k)
 
 (* ---- Runtime::packet_at on the packet at position k ------------------ *)
+Taken(p) == IF p.k = "Q" THEN "OwnAck" ELSE "RecQueued"
 PacketAt(k, ps, ghost) ==
     LET p == stream[k] IN
-    CASE p.k = "P" ->
+    CASE p.k \in Publishes ->
            IF Admits(slots, p.id)
-           THEN /\ slots' = [slots EXCEPT ![p.id] = "RecQueued"]
+           THEN /\ slots' = [slots EXCEPT ![p.id] = Taken(p)]
                 /\ log' = Append(log, Entry("admit", k, FALSE))
                 /\ UNCHANGED <<deferred, facts, phase>>
-           \* MQTT 3.1.1: pressure. MQTT 5: an answer that may free a slot
-           \* is queued (a wire wait), else a Receive Maximum violation.
+           \* MQTT 3.1.1: pressure. MQTT 5: a slot comes free without the
+           \* client, else a Receive Maximum violation.
            ELSE IF ver = "V311" \/ Releases(slots) # {}
            THEN /\ deferred' = k
                 /\ UNCHANGED <<slots, facts, phase, log>>
@@ -335,17 +348,6 @@ Lookahead ==
        ELSE Decide("receive_lookahead_capacity", Pending, "Retired")
     /\ UNCHANGED <<ver, stream, slots, dec, tend, endAt, failed, taken, behind, held, deferred>>
 
-\* MQTT 5: the waiting publication's wire progress deadline passes while
-\* its window still refuses it (Runtime::close_overdue_wire,
-\* Runtime::retry_deferred_publish). A timer: it may fire at any time of
-\* the wait and is not fair.
-WireDeadline ==
-    /\ Scen.timer /\ Reading /\ ver = "V5" /\ deferred # 0 /\ ~Admits(slots, WaitId)
-    /\ LET s == IF DeadlineJudged THEN Scan ELSE None IN
-       IF s.at # 0 THEN Decide(s.code, Pending, "Closing")
-       ELSE Decide("wire_progress_deadline", Pending, "Retired")
-    /\ UNCHANGED <<ver, stream, slots, dec, tend, endAt, failed, taken, behind, held, deferred>>
-
 \* Runtime::retry_deferred_publish. AdmitWhileClosing: no test of the
 \* decision (the code before a decided close stopped admissions).
 \* A close the broker decides for a reason of its own at any time: Keep
@@ -364,7 +366,7 @@ Resume ==
     /\ deferred # 0
     /\ IF Mutation = "AdmitWhileClosing" THEN phase # "Retired" ELSE Reading
     /\ Admits(slots, WaitId)
-    /\ slots' = [slots EXCEPT ![WaitId] = "RecQueued"]
+    /\ slots' = [slots EXCEPT ![WaitId] = Taken(stream[deferred])]
     /\ deferred' = 0
     /\ log' = Append(log, Entry("admit", deferred, FALSE))
     /\ UNCHANGED <<ver, stream, dec, tend, endAt, failed, taken, behind, held, facts, phase>>
@@ -400,7 +402,7 @@ Fail == /\ "fail" \in Scen.ends /\ (Scen.whole => dec = Len(stream)) /\ phase # 
                        deferred, facts, phase, log>>
 Terminal == phase = "Retired" /\ UNCHANGED vars
 
-Next == Read \/ InputEnded \/ TakeFailure \/ Lookahead \/ WireDeadline \/ OwnClose \/ Resume \/ WriteRec
+Next == Read \/ InputEnded \/ TakeFailure \/ Lookahead \/ OwnClose \/ Resume \/ WriteRec
         \/ FinishRel \/ Flush \/ Decode \/ PeerEnd \/ Fail \/ Terminal
 FairSpec == Init /\ [][Next]_vars
             /\ WF_vars(Read) /\ WF_vars(InputEnded) /\ WF_vars(TakeFailure)

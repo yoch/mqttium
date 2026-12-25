@@ -112,17 +112,18 @@ in its `restart_required` record.
 | `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer. Keep it longer than `mqttiumd_credit_timeout`: the end of a connection may wait that long for what its client sent before it |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance, or on a TLS listener from the start of its handshake, to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`); also how long the end of a connection waits, without progress, for the packets received before it | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept, and gives up sooner what a client sent just before it left |
-| `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole. On TLS, a record a client has started has the same time, whatever its Keep Alive, 0 included; one that brings nothing to a packet does not start the time of that packet again. When unfinished packets hold more than their third of `mqttiumd_transit_messages_limit`, the largest have 5 s in all, counted from the first moment no more of their bytes were there to read (`packet_room_needed`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
+| `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole. On TLS, a record a client has started has the same time, whatever its Keep Alive, 0 included; one that brings nothing to a packet does not start the time of that packet again. When other clients wait for the memory that its packets hold, it has 5 s and 1 s more for each 32 KiB that it sends (`packet_room_needed`, see `mqttiumd_transit_messages_limit`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
 | `mqttiumd_write_timeout` | Time a client may take no byte of what the broker writes to it: past it the connection ends (`write_timeout`, `tls_write_timeout`). Each byte its socket takes starts the time again, so a client on a slow link receives a long message whole. It is 2 s at most once the broker has decided to close the connection, or the client has ended its input: in MQTT 5, a device that comes back when its link has just been cut can wait as long for its CONNACK. It can be closed sooner when others need the memory it holds (`write_room_needed`, see `mqttiumd_transit_messages_limit`) | 60 s | 1 to 3,600 s | Raising keeps a client whose link is cut for longer; lowering closes a client that no longer reads sooner, and with it one whose link was only silent |
 | `mqttiumd_tls_handshake_timeout` | Time a client of a TLS listener may take to send its first TLS record, from the accept, and then time its handshake may take, from the place it is given (`mqttiumd_tls_max_handshakes`); past either `tls_handshake_deadline` closes it. The wait for a place, between the two, is the broker's and is not counted | 2 s | 1 to 30 s | Raising serves clients on slow links or with slow certificate checks, at the cost of holding a silent connection, or a handshake place for a client that never finishes, longer; lowering frees them sooner. With a TLS listener it must stay shorter than `mqttiumd_connect_timeout`, which counts from the same place there: otherwise the start and `check-config` refuse the configuration |
-| `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next clients of that listener wait, accepted, for a place | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes; lowering bounds them more tightly and lengthens the wait for a place. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
+| `mqttiumd_tls_max_handshakes` | TLS handshakes in progress at once on each TLS listener, counted apart so that one listener's stalled handshakes never hold another; the next clients of that listener wait, accepted, for a place | 64 | 8 to 1,024 | Raising accepts a reconnection storm faster, at the cost of the CPU and memory of more concurrent unauthenticated handshakes, up to 64 KiB each; lowering bounds them more tightly and lengthens the wait for a place. A TLS listener's `max_connections` bounds its handshakes too: a value written above it draws a start-up warning, the smaller bound holding |
 | `mqttiumd_tls_chain_certificates` | Certificates of a client's chain, its leaf included, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 4 | 4 to 10 | Raising admits deeper client PKIs (more intermediates), at the cost of more signature checks per handshake |
 | `mqttiumd_tls_certificate_bytes` | Size of each certificate of a client's chain, on a listener that requires client certificates; the chain stays within 32,768 bytes in all | 8,192 bytes | 8,192 to 16,384 bytes | Raising admits certificates with large extensions, at the cost of more bytes parsed per unauthenticated handshake |
 | `mqttiumd_auth_per_source` | Password checks of one source address queued or running at once; its next CONNECTs wait their turn within the CONNECT timeout, at most four times this many (at least 64) | 4 | 1 to 64 | Raising serves many clients behind one address (a gateway, a NAT) sooner while other addresses also connect, at the cost of a larger share of the checks one address can take from the others; lowering bounds that share more tightly |
 | `mqttiumd_max_client_id_bytes` | Length of the ClientID of a CONNECT; a longer one is refused (0x85, or return code 2 in MQTT 3.1.1) | 1,024 bytes | 23 to 65,535 bytes | Raising serves clients with longer identifiers. No other limit counts the ClientIDs of the sessions: the broker keeps, in memory and in the store, up to this many bytes for each session `global_max_clients` allows, 4 MiB by default and 6.5 GB for 100,000 clients at 65,535 bytes. Lowering refuses the clients whose ClientID is longer: a store that holds one opens all the same, and its session waits for the setting to be raised, or expires |
 | `mqttiumd_max_topic_bytes` | Length of the topic of a message, of the topic of a Will, and of a filter of a SUBSCRIBE. A PUBLISH with a longer topic closes the connection (DISCONNECT 0x90 in MQTT 5), a CONNECT with a longer Will topic is refused (0x90, or return code 3 in MQTT 3.1.1), a longer filter is refused for itself (0x97, or 0x80 in MQTT 3.1.1) | 1,024 bytes | 1 to 65,535 bytes | Raising serves longer topics. The topics of the stored messages count in `mqttiumd_stored_messages_limit`, but no limit counts the filters: the broker keeps, in memory and in the store, up to this many bytes for each subscription `mqttiumd_max_subscriptions` allows, 21 MB by default and 33 GB for 500,000 subscriptions at 65,535 bytes. The messages on their way to a slow client, 1,248 at most at QoS 0, are counted by their payload, not by their topic. Lowering keeps what is stored with a longer topic or filter: the messages are delivered, the subscriptions served, and an UNSUBSCRIBE removes them |
-| `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 3.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
+| `global_max_clients` | Sessions, connected or stored; a CONNECT that needs one more is refused (0x97, or return code 3 in MQTT 3.1.1). Mosquitto's directive; `-1`, no limit there, is the default here | 4,096 | 1 to 1,000,000 | Raising serves more clients, and reserves their places at the start: about 8.6 KB of address space each, which takes memory as the clients come. Lowering refuses the clients past it. A policy file (`mqttiumd_identities`) may hold as many principals, certificates and ClientIDs, 4,096 of each at least, with four rules for each |
 | `global_max_connections` | Connections of all the listeners; the next one is closed at once, as at `max_connections`, the limit of one listener. Mosquitto's directive; `-1`, no limit there, is the default here. `--max-connections` on the command line wins | As many as `global_max_clients`, if the open files and an eighth of the memory allow it | 1 to 1,000,000; no more than `global_max_clients` are served | Lowering keeps memory and open files for the rest. A value that is written is not lowered by the memory, only by the sessions and the open files, with a start-up warning |
+| `max_inflight_messages` | Messages at QoS 1 and 2 that a client may have sent before their end, announced to an MQTT 5 client as the Receive Maximum; also those an MQTT 3.1.1 client is sent before it acknowledges them. Mosquitto's directive | 20 | 1 to 256; 0 and a larger value are 256 | Raising serves clients that send more at once without waiting, and reserves about 420 bytes of address space for each more of each client of `global_max_clients`. Lowering bounds what one client may hold; a client that sends more than it is told is closed. [Some libraries](#the-window-of-a-client) have more under way by default |
 | `mqttiumd_max_subscriptions` | Subscriptions of all the clients; a SUBSCRIBE that needs one more is refused (0x97, or 0x80 in MQTT 3.1.1) | 5 for each client of `global_max_clients`, 20,480 at least | 1 to 10,000,000 | Raising reserves about 40 bytes of address space for each |
 | `mqttiumd_max_subscriptions_per_client` | Subscriptions of one client, refused in the same way; at most `mqttiumd_max_subscriptions` | 16,384 | 1 to 10,000,000 | Lowering keeps one client from taking the subscriptions of the others |
 | `mqttiumd_max_stored_messages` | Stored messages: a message counts once for each receiver that gets it at QoS 1 or 2 or is absent, a retained one and a Will once. An eighth of them is for the Wills. Past it a message at QoS 1 or 2 is refused (0x97, or the connection is closed in MQTT 3.1.1: see below the table) | 10 for each client of `global_max_clients`, 65,536 at least | 8 to 100,000,000 | Raising keeps more messages for absent clients, and reserves about 360 bytes of address space for each |
@@ -130,7 +131,7 @@ in its `restart_required` record.
 | `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x97, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none: at QoS 1 or 2 the connection of its publisher is closed (DISCONNECT 0x97 in MQTT 5), at QoS 0 there is one `qos0_dropped` record. A SUBSCRIBE of one more client to the same filter is refused (0x97, or 0x80 in MQTT 3.1.1) | 1,024 | 1 to 1,024 | Lowering bounds what one publication may cost |
 
-These eight say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
+These nine say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
 shard (`--delivery-shards`) reserves half as much again.
 `global_max_clients 100000` alone is enough to serve so many clients: the
 subscriptions, the stored messages and the Wills left out follow it. A
@@ -144,7 +145,7 @@ the machine or of its container: 4 GiB hold 32,768 of them with TLS and 87,381
 without. It is one number for all the listeners, so with one TLS listener the
 connections of the others are counted for 16 KiB too: where most clients come
 without TLS, write `global_max_connections`. The start
-says the eight on standard error, which are written, which follow the clients,
+says the nine on standard error, which are written, which follow the clients,
 what bounds the connections (`written`, `global_max_clients`, `open files` or
 `memory`, also in `max_connections_bound` of the `ready` event), and when
 `mqttiumd_stored_messages_limit` has no room for so many messages or Wills,
@@ -233,13 +234,68 @@ written, it is 9%, and never less than 12 MiB, for each delivery shard if there
 are any; it is 192 MiB where the system does not tell its memory. With delivery
 shards, each has an equal share of the two first parts.
 
-A packet that is not whole yet counts for the room it was given, from 4 KiB:
-at most twice what has arrived of it. When these packets pass their part, the
-largest, as few as it takes, have 5 seconds in all, from the first moment when
-no more of their bytes were there to read. One that is not whole by then ends
-its connection (`packet_room_needed`). The others keep their time
-(`mqttiumd_partial_packet_timeout`), and one always does: a packet larger than
-the part can still arrive.
+The packets that arrive count from their first byte until the broker has taken
+them: stored, answered or refused. Those that were read at once, 32 KiB at most,
+or came in one TLS record, count until the last of them is taken: the broker keeps
+them together. The answer to a long SUBSCRIBE or UNSUBSCRIBE,
+if it has more than 30 bytes, then counts in the place of its request until it
+has left. A packet kept behind a publication that waits for a place in the window
+counts 58 bytes more, whatever its length. Each connection has 2 KiB of its own,
+which does not count in the part. A packet that is longer than what is left of them
+takes the room of its whole length, once, and is then read to its end. When the
+part is full, it waits, and the rest of it stays in the socket of its client,
+which TCP slows down. Those that wait are served in their order.
+
+A quarter of the part is for short packets, so that they do not wait for the
+long ones: a SUBSCRIBE of thousands of filters keeps its room until the store has
+taken them. A connection that has 64 KiB at most in the broker, its next packet
+included, takes room there when there is no other. When the quarter is full too,
+the short packets wait, and are served in their order. A connection that must
+wait, and whose packets wait for its client, for a PUBREL most often, leaves the
+quarter: what it has counts with the long packets from then on. What has no
+place in their three quarters is missing in the quarter until some of it ends.
+
+A packet of 9 bytes at most neither counts nor waits, so an acknowledgement or a
+PINGREQ always passes. Known limit: with delivery shards, a longer
+acknowledgement, one that has properties, does not count from the end of its
+packet to its shard.
+
+On TLS a record can be read only once it is whole. One that has begun counts what
+the broker needs to keep it, its length or 24 KiB at most, until it is whole, and
+waits for that room as a packet does; its packets count then. A packet that takes
+the room of its whole length takes 24 KiB more, for the records that bring it:
+one of more than 40 KiB is a long one on TLS. A record of 64 bytes at most
+neither counts nor waits: that is room for eight acknowledgements. Known limit: a
+client of MQTT 3.1.1 with more than eight messages at QoS 2 under way, whose
+PUBREL comes in a longer record, may lose its connection though it does all it
+can, when such clients alone fill the part. So may another client beside them
+with more than eight at QoS 2 under way, whatever its records. So may a client
+that reads slowly while others wait for room, since what it reads gives it no
+time: one that has not read the whole answer to a SUBSCRIBE of more than about
+2,000 filters, or one of MQTT 3.1.1 with more than eight messages under way,
+whose socket does not take their acknowledgements. The session of each is kept.
+
+While a client waits, one that holds room and whose packets the broker cannot
+take without it, because one or its TLS record is not whole or it owes a PUBREL
+or does not read, so that an answer cannot leave before them, has 5 seconds, and
+1 second more for each 32 KiB that it sends. So has one whose long answer has not
+left. Then its connection ends (`packet_room_needed`): at once, and all its room
+comes back; or, if only its last packet was not whole, once the broker has taken
+the packets before it. It waits for nothing of that client then, for 5 seconds at
+most after the last of them that it takes. The time that a client waits
+for room itself is not counted, there or in `mqttiumd_partial_packet_timeout`.
+When what the broker can store by itself would not be enough for the first that
+waits, that one goes past the part, one connection at a time and for two packets
+at most: a packet larger than the part can still arrive. It must ask for the
+second within 5 seconds, and 1 second more for each 32 KiB that it was given;
+past them the broker reads no more of it while others wait.
+
+A CONNECT never waits. Beyond the 2 KiB of its connection, it counts apart, as
+its bytes come and until its session is open: the CONNECTs have an eighth of the
+part, and never less than two of the longest packets. The connection of one that
+finds no room there ends at once (`connect_room_full`); a CONNECT of 2 KiB at
+most never does. What a client sends behind its CONNECT has the 2 KiB of its
+connection alone, and the rest waits for its session to be open.
 
 The messages being accepted, from their admission to the answer of the store, do
 not count in it. They have 3% of the memory, 4 MiB at least and 64 MiB at most,
@@ -255,10 +311,6 @@ dropped. Three quarters are for the messages at QoS 1 and 2. One quarter is for
 the retained messages at QoS 0: one that the store did not execute is kept until
 it is sent there again, and does not hold back the messages at QoS 1 and 2. The
 longest message has room as soon as half of that quarter is free.
-
-No limit in bytes counts the packets that are whole and wait for their
-admission. Their number is limited for each connection: one that sends messages
-of 1 MiB without waiting can make the broker hold 44 MiB.
 
 A QoS 0 message counts its payload once, and its topic, its properties and 320
 bytes for each receiver; one at QoS 1 or 2 counts its payload, its topic and
@@ -599,13 +651,13 @@ none is taken after an earlier one was given up. An MQTT 3.1.1 publication that
 waits for the answers to the ones before it has more time: until these answers
 have left, while the client goes on reading. A DISCONNECT behind the packets
 given up is read all the same, with its own expiry and Will decision. The
-broker reads only some tens of packets behind one that waits, though: a
+broker reads at most 1,024 packets behind one that waits, though: a
 DISCONNECT behind more than that is still in the socket when the connection
 closes, is not read, and the Will is published. At QoS 2 the broker takes at
-most eight publications without a PUBREL, whether the client stays or not:
-after the end of the input no PUBREL can come, so the ninth and every
+most twenty publications without a PUBREL, whether the client stays or not:
+after the end of the input no PUBREL can come, so the next one and every
 publication at QoS 1 or 2 behind it are given up at once. A client that sends
-its DISCONNECT behind such a ninth publication and leaves its socket open has
+its DISCONNECT behind such a publication and leaves its socket open has
 not ended its input: only its Keep Alive closes it. `connection_closed`
 counts the PUBLISH packets given up, by QoS, in `not_taken`:
 `{"qos0": 0, "qos1": 0, "qos2": 1}`; the field is absent when there is none.
@@ -717,7 +769,7 @@ Necessary CONNECT properties are validated. Peer Maximum Packet Size constrains
 every output. Peer Receive Maximum constrains QoS 1 and QoS 2 output in addition to the
 local limit; QoS 0 neither consumes nor returns receive-window credit in either
 direction. Topic Alias Maximum and Request Problem Information are checked;
-no alias or diagnostic string is emitted. CONNACK advertises Receive Maximum 8,
+no alias or diagnostic string is emitted. CONNACK advertises Receive Maximum 20 (or `max_inflight_messages`),
 Maximum Packet Size 1,048,584 (or `max_packet_size`), wildcard and retained availability, and no subscription-identifier, shared
 or topic-alias support. The announced size follows the payload limit: no
 PUBLISH within it carries more than 1,048,576 bytes of payload, so none is refused
@@ -934,7 +986,7 @@ reads or leaves. Reserving each answer's place in the connection's own
 output when its packet is taken, deliveries seeing the room less those
 reservations, would close it without slowing anyone.
 
-With the default capacities there are 32,768 incoming exchange entries, eight
+With the default capacities there are 81,920 incoming exchange entries, twenty
 for each session the broker can hold (`global_max_clients`) whatever
 `--max-connections`
 ([ADR 0061](decisions/0061-session-exchange-bound.md)), and a separate
@@ -952,34 +1004,37 @@ connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
 a volatile queue of 32,768 entries. The memory of both is that of
 `mqttiumd_transit_messages_limit`. The frozen profile had 128 entries and 4 MiB for each. The durable
-account has 65,536 references, 98,304 exchange slots and the memory
-`mqttiumd_stored_messages_limit` gives the stored messages. The slots are eight
+account has 65,536 references, 147,456 exchange slots and the memory
+`mqttiumd_stored_messages_limit` gives the stored messages. The slots are twenty
 for each session, for incoming QoS 2, and one for each message the store may
 hold, which an outgoing QoS 1 or 2 message takes until its client has
 acknowledged it: what some clients leave unacknowledged takes no slot of the
 others. Seven eighths of the references are for the messages, the whole for those the Wills become. For outgoing QoS 1 and 2 the broker caps the active PUBLISH window at
 256 per connection and honors a smaller Receive Maximum from the peer. The
-eight announced by the broker is the incoming limit. QoS 0 uses no such slot.
+twenty announced by the broker is the incoming limit. QoS 0 uses no such slot.
 
-A packet in progress takes the memory of the bytes that have arrived, twice
-at most and never more than the packet, not of the Remaining Length its header
-announces: a peer that announces 1 MiB and sends ten bytes holds almost
-nothing, connected or not. Socket
+A packet in progress takes 2 KiB at most until that much of it has arrived,
+then the memory of its whole length, which is counted: a peer that announces
+1 MiB and sends ten bytes holds almost nothing. A CONNECT takes the memory of
+the bytes that have arrived, twice at most. Socket
 send buffers keep the size the system gives them; the effective value is
 recorded. Separate
 reader/writer tasks serve each connection. SQLite runs on its exclusive worker,
 never in the owner reactor. A packet that has begun to arrive has 60 seconds
 without a byte of it (`mqttiumd_partial_packet_timeout`), again after each
-byte, as a TLS record has, or 5 seconds in all when it is among the largest and unfinished packets
-hold more than their third of `mqttiumd_transit_messages_limit`
-(`packet_room_needed`); a packet counts there from 4 KiB of room. No socket is
-left unread to make room. CONNECT has 3 seconds from the accept
+byte, as a TLS record has, or 5 seconds and 1 more for each 32 KiB when others
+wait for the room that it holds (`packet_room_needed`). A socket is left unread
+while its packet waits for its part of `mqttiumd_transit_messages_limit`. CONNECT has 3 seconds from the accept
 (`mqttiumd_connect_timeout`), and each active write (a frame, a coalesced
 batch, or a TLS control output) 60 seconds without a byte taken
 (`mqttiumd_write_timeout`): the time counts from its activation, and starts
 again at each byte the socket takes. It is 2 s at most once the broker has
 decided to close the connection, or the client has ended its input, even if
-the broker has not read the bytes before that end. A connection whose memory
+the broker has not read the bytes before that end. While the broker leaves
+unread what the client sends, because that waits for room or for the store, the
+client may be blocked in its own send: the time stops, and starts again when the
+broker reads. It runs if that waits for the client itself, which does not read
+its answers or owes a PUBREL. A connection whose memory
 others need can end before that time (`write_room_needed`,
 `mqttiumd_transit_messages_limit`). That time is judged only
 immediately after a non-blocking write attempt that leaves bytes
@@ -1020,7 +1075,31 @@ deferred deadline costs at most about 250 judgments of its connection, and a
 peer that keeps one deferred does not keep the broker busy. A packet that
 arrives meanwhile is served at once, as any packet is; a peer whose bytes have
 all been read, a byte of a packet and silence included, is not deferred and is
-closed at its deadline. The CONNECT deadline has two parts. The
+closed at its deadline.
+
+Keep Alive does not judge a client that the broker has stopped reading while
+its bytes wait, in the socket or in the transport: its messages wait for the
+store, for room, for a place in its window or for a credit, and its PINGREQ behind
+them. The clock starts again when these bytes are read, and with each 256 KiB that
+the broker reads at once of a longer packet, so a client that is gone
+meanwhile is found one and a half Keep Alive after its last byte is read, and
+5 seconds at most if the broker was reading as it was judged. The write of its
+answers has its own limit (`mqttiumd_write_timeout`). A client
+whose bytes have all been read is judged, although its later packets would find
+no room.
+
+A client that is gone and waits for room is found one and a half Keep Alive after
+its turn comes. No single time bounds that turn: it depends on those that wait
+before it. Each of them has 5 seconds, and 1 second more for each 32 KiB that it
+sends: 39 seconds at most for the longest packet. As many have theirs at once as
+three quarters of the part hold, about twenty of the longest packets on a machine
+of 1 GiB. So a hundred clients before it, each in the middle of such a packet, take
+half a minute if they are gone too, and three minutes at most if they send as
+slowly as the broker allows. All the 4,096 of the default would take twenty minutes,
+and two hours at most. Meanwhile it keeps its connection and about 34 KiB, and its
+Will is not published; its own next connection takes its place at once.
+
+The CONNECT deadline has two parts. The
 peer's: its CONNECT received within the CONNECT timeout (3 s by default) of
 the acceptance, judged the same
 way (bytes in the socket, a transport reading them, or a packet the transport
@@ -1318,22 +1397,71 @@ also checks QoS/packet kind: PUBACK for 1, PUBCOMP or negative PUBREC for 2.
 
 Receive Maximum uses actual bounded terminal-ACK wire progress rather than
 waiting for ordinary Written callbacks. Connection/effect/occurrence/QoS guards
-remain. The write-to-progress publication gap can retain one decoded PUBLISH
-for at most 500 ms while a matching accepted terminal ACK is pending. Submission
-alone returns no credit. A genuine ninth unfinished exchange remains refused.
+remain. Submission alone returns no credit. A PUBLISH that finds none waits, as
+long as it takes, while one comes back without the client: the credit of a
+publication at QoS 1, or at QoS 2 once its PUBREL is received. When every credit
+waits for a PUBREL, an MQTT 5 client is refused with DISCONNECT 0x93.
 
-MQTT 3.1.1 announces no window: a ninth exchange is pressure, and its PUBLISH
-waits for a slot, as long as the answers before it take to leave. The broker goes on reading behind it
+### The window of a client
+
+The window has twenty places, as many as the messages that libmosquitto and
+Paho for Python have under way by default. `max_inflight_messages`, 20 by
+default, gives another number, 256 at most (0 is as many); it is also the
+window of what an MQTT 3.1.1 client is sent, as in Mosquitto. Each place more
+takes memory only for a client that uses it.
+
+One PUBLISH more waits for a place, whatever the version of MQTT, as long as the
+answers before it take to leave: a client that sends at QoS 1 more messages at
+once than the window has places is slowed, never closed for it. The broker goes
+on reading behind the PUBLISH that waits
 ([ADR 0060](decisions/0060-reading-behind-a-waiting-publication.md)): the
-PUBREL of another exchange goes ahead and frees a slot, every other packet
-waits behind in order, up to 32 packets and the bytes of one largest packet.
-A 3.1.1 client can have 41 QoS 2 exchanges in flight; beyond that it stalls
-until Keep Alive.
+PUBREL of another exchange goes ahead and frees a place, every other packet
+waits behind in order, up to 1,024 packets and the bytes of one largest packet;
+then the reading stops.
+
+At QoS 2 a place comes free once the client has sent its PUBREL. When all of them
+wait for one, the two versions differ. MQTT 5 announces the window, as the
+Receive Maximum: one PUBLISH more is a violation, and the client is closed with
+DISCONNECT 0x93. MQTT 3.1.1 announces none: the PUBLISH waits, and the PUBREL is
+looked for behind it.
+With twenty places, a 3.1.1 client can have 1,045 QoS 2 exchanges in flight, as long as the messages
+that wait have no more than 1,115,136 bytes together. Beyond that, once only its
+own PUBRELs could free a place, its connection is closed
+(`receive_lookahead_capacity`), and its session kept.
+
+Some libraries have more than twenty messages under way by default in MQTT
+3.1.1: rumqttc 100, MQTT.js, Paho Go and the asynchronous client of Paho C as
+many as there are identifiers. A burst of large messages at QoS 2 from one of
+them is closed so, and the first messages come again while the rest is late, or
+never arrives with a clean session: write `max_inflight_messages 100` for
+rumqttc, and give the others a limit of their own, or let the application wait
+for the end of its first messages.
+
+Paho for Python keeps to its twenty while it is connected, but not at a new
+connection: it sends at once all the messages at QoS 1 and 2 that it holds, those
+published while it was offline included, whatever the Receive Maximum. In MQTT
+3.1.1, and at QoS 1 in MQTT 5, they wait as above. In MQTT 5, more than twenty at
+QoS 2 are a violation: the client is closed with 0x93, and again at each new
+connection. Let the application publish once it is connected.
+
+A client of MQTT 3.1.1 that sends at QoS 2 more than the numbers above before it
+reads can turn in a circle: it is closed, comes back, sends the same messages
+again and is closed again. The journal then has the same client at each
+reconnection, twice a second with Paho, with the code
+`receive_lookahead_capacity`. Two settings help, either of them:
+
+- on the broker, `max_inflight_messages 256`: 256 messages of any size, or 1,281
+  small ones, then pass at once. A session can hold thirteen times the memory for
+  its open exchanges;
+- in the client, a bound on the messages that it keeps:
+  `max_queued_messages_set(1000)` in Paho for Python.
+
+At QoS 1 no number of messages closes the connection.
 
 The window is also the bound of a session
 ([ADR 0061](decisions/0061-session-exchange-bound.md)): a session holds at
-most eight inbound QoS 2 exchanges across its connections. A session that
-owes eight PUBREL and publishes a new QoS 2 message is not acknowledged
+most as many inbound QoS 2 exchanges, twenty by default, across its connections. A session that
+owes as many PUBREL and publishes a new QoS 2 message is not acknowledged
 and its connection is closed with `capacity_exceeded`; an MQTT 5 client is
 sent DISCONNECT 0x97 first. Sending the owed PUBREL again, as a client
 must when it reconnects, makes room. An exchange that awaits its PUBREL holds an entry and
@@ -1351,6 +1479,13 @@ SUBSCRIBE's retained replay is never truncated and may take a session past
 the threshold, a disconnection lowers it without removing what is already
 queued, and such a session takes no new message until it is below. The
 bound is read at start: a change applies at a restart, not at a reload.
+
+A connected reader can meet this bound too, in a burst of more than 1,000 messages
+that come faster than it takes them: a publisher that sends without a pause has
+twenty messages stored at once (`max_inflight_messages`), where a window of eight
+held it to the pace of the reader. The record names the session, the number of
+messages left out and the bound. Raise `max_queued_messages` for such readers, or
+write 0 and let `mqttiumd_max_stored_messages` alone bound them.
 
 Outgoing QoS 1 progresses Queued → ClaimPending → AwaitPuback → FinishPending
 → Terminal. Known ClaimDelivery commit associates DeliveryId, target/revision,

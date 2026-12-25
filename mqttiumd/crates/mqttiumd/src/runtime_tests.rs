@@ -457,7 +457,7 @@ fn with_runtime_at(
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),
-            session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
+            session_qos2_exchanges: nz(crate::settings::DEFAULT_INFLIGHT.into()),
             account: AccountId::new(1),
             outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
             payload_bytes: PayloadBytes::new(PAYLOAD_BYTES.with(std::cell::Cell::get)),
@@ -539,7 +539,8 @@ fn with_runtime_at(
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         room_wanted: true,
-        arriving: Arc::new(net::Arriving::new(u64::MAX)),
+        input_room: Arc::new(net::InputRoom::new(usize::MAX, net::PACKET_ROOM)),
+        admitted_of: Vec::new(),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
@@ -885,6 +886,7 @@ fn peer_with_budget(
     runtime.generation = runtime.generation.checked_next().unwrap();
     let generation = runtime.generation;
     let ready = (runtime.ready_peers.clone(), generation.get());
+    let limits = runtime.transport_limits();
     runtime.pending_peers.insert(generation);
     let now_ns = runtime.elapsed_ns(crate::mono::now());
     let created_ns =
@@ -898,7 +900,7 @@ fn peer_with_budget(
                 runtime.wake.clone(),
                 ready,
                 runtime.system_clock,
-                runtime.limits.settings.bounds.transport(),
+                limits,
             )
             .unwrap(),
             created_ns,
@@ -906,13 +908,15 @@ fn peer_with_budget(
             last_packet_ns: now_ns,
             live_given: false,
             ingress: 0,
+            arrived: Arrived::default(),
             opened_by_seq: 0,
             session: None,
             receiving: None,
             cold: None,
             connect_expiry: SessionExpiry::OnDisconnect,
             max_packet: 268_435_455,
-            receive_maximum: crate::receiving::MAXIMUM as u16,
+            receive_maximum: crate::settings::DEFAULT_INFLIGHT,
+            window: runtime.limits.settings.window(),
             keep_alive: 0,
             version: None,
             connected: false,
@@ -1106,6 +1110,11 @@ fn try_read_frame(client: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
 fn read_frame(client: &mut impl Read) -> (u8, Vec<u8>) {
     try_read_frame(client).unwrap()
 }
+
+/// The identifiers of the last publication that has a place in the window of its
+/// connection, and of the one that finds none.
+const LAST: u16 = crate::settings::DEFAULT_INFLIGHT;
+const OVER: u16 = LAST + 1;
 
 fn publish_body(packet_id: u16) -> Vec<u8> {
     let [high, low] = packet_id.to_be_bytes();
@@ -2826,7 +2835,7 @@ fn mqtt311_lookahead(case: LookaheadCase) {
         runtime.connect(source, persistent()).unwrap();
         assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
         let session = runtime.peers[&source].session.unwrap();
-        let window = crate::receiving::MAXIMUM as u16;
+        let window = crate::settings::DEFAULT_INFLIGHT;
         let publish = |runtime: &mut Runtime<'_>, source, id: u16| {
             let [high, low] = id.to_be_bytes();
             runtime
@@ -3147,7 +3156,7 @@ fn the_last_places_of_the_lane_are_kept_for_packets_that_release_capacity() {
 /// connection is still read.
 #[test]
 fn a_connection_keeps_at_most_its_window_of_business_packets_waiting() {
-    const WINDOW: usize = crate::receiving::MAXIMUM;
+    const WINDOW: usize = crate::settings::DEFAULT_INFLIGHT as usize;
     with_runtime(128, |runtime, _| {
         let (waiting, mut first) = connected(runtime, b"deferred-waiting");
         let (other, mut second) = connected(runtime, b"deferred-other");
@@ -3659,7 +3668,7 @@ fn a_write_confirmation_alone_takes_up_a_publication_that_waits_for_a_credit() {
 
 /// A session that was offline reads what was published meanwhile in the
 /// order the broker received it, across the pages its window cuts the
-/// backlog into (twelve messages, a window of eight), and at QoS 2 the
+/// backlog into (twelve messages, a smaller window), and at QoS 2 the
 /// PUBRELs follow the order of the PUBRECs it sent (MQTT-4.6.0-5 of MQTT 5,
 /// MQTT-4.6.0-6 of 3.1.1). Both protocol versions, QoS 1 and 2.
 #[test]
@@ -4087,16 +4096,18 @@ fn a_real_delayed_pubcomp_write_receipt_cannot_release_a_new_packet_identifier_u
             "the receipt of the old PUBCOMP was consumed"
         );
         assert_eq!(runtime.peers[&generation].receiving_serial(1), Some(serial));
-        for next in 2..=8 {
+        for next in 2..=LAST {
             runtime
                 .packet(generation, 0x34, publish_body(next))
                 .unwrap();
         }
-        runtime.packet(generation, 0x34, publish_body(9)).unwrap();
+        runtime
+            .packet(generation, 0x34, publish_body(OVER))
+            .unwrap();
         assert_eq!(
             runtime.peers[&generation].closing().map(|v| v.0),
             Some("receive_maximum"),
-            "the ninth actual PUBLISH is refused despite the late old completion"
+            "an actual PUBLISH over the window is refused despite the late old completion"
         );
     });
 }
@@ -4133,9 +4144,13 @@ fn unmatched(id: u16) -> Vec<u8> {
     [&id.to_be_bytes()[..], &[0x10]].concat()
 }
 
-fn seven_qos2(runtime: &mut Runtime<'_>, generation: ConnectionGeneration, client: &mut TcpStream) {
+fn all_but_the_last_qos2(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    client: &mut TcpStream,
+) {
     let session = runtime.sessions[b"flow-new-id".as_slice()].id;
-    for id in 1..=7 {
+    for id in 1..LAST {
         runtime.packet(generation, 0x34, publish_body(id)).unwrap();
         until(runtime, |r| {
             r.owner
@@ -4155,18 +4170,20 @@ fn a_new_identifier_after_received_puback_does_not_exceed_receive_maximum() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        seven_qos2(runtime, generation, &mut client);
-        runtime.packet(generation, 0x32, publish_body(8)).unwrap();
+        all_but_the_last_qos2(runtime, generation, &mut client);
+        runtime
+            .packet(generation, 0x32, publish_body(LAST))
+            .unwrap();
         until(runtime, |r| {
             r.frames.values().any(|p| p.kind == FrameKind::Puback)
         });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
         assert!(
             runtime.frames.values().any(|p| p.kind == FrameKind::Puback),
             "the core's write receipt is still unprocessed"
         );
         let mut bytes = vec![0x32, 7];
-        bytes.extend_from_slice(&publish_body(9));
+        bytes.extend_from_slice(&publish_body(OVER));
         client.write_all(&bytes).unwrap();
         // The real reader has decoded a new identifier after the peer received
         // the old PUBACK. Deliberately process that input before Written.
@@ -4192,9 +4209,9 @@ fn a_new_identifier_after_received_puback_does_not_exceed_receive_maximum() {
         until(runtime, |r| {
             r.frames
                 .values()
-                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(9))
+                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(OVER))
         });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(9)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(OVER)));
     });
 }
 
@@ -4207,16 +4224,18 @@ fn a_received_puback_can_precede_publication_of_its_network_progress() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        seven_qos2(runtime, generation, &mut client);
+        all_but_the_last_qos2(runtime, generation, &mut client);
         // Pause only the private test seam between write_one success and the
         // progress lane publication. The real socket write still completes.
         until(runtime, |r| r.frames.is_empty());
         runtime.peers[&generation].io.pause_wire_progress(true);
-        runtime.packet(generation, 0x32, publish_body(8)).unwrap();
+        runtime
+            .packet(generation, 0x32, publish_body(LAST))
+            .unwrap();
         until(runtime, |r| {
             r.frames.values().any(|p| p.kind == FrameKind::Puback)
         });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
         let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.wire_progress_is_waiting() && Instant::now() < deadline
         {
@@ -4224,7 +4243,7 @@ fn a_received_puback_can_precede_publication_of_its_network_progress() {
         }
         assert!(runtime.peers[&generation].io.wire_progress_is_waiting());
         let mut bytes = vec![0x32, 7];
-        bytes.extend_from_slice(&publish_body(9));
+        bytes.extend_from_slice(&publish_body(OVER));
         client.write_all(&bytes).unwrap();
         let net::Incoming::Packet {
             first,
@@ -4253,15 +4272,15 @@ fn a_received_puback_can_precede_publication_of_its_network_progress() {
         until(runtime, |r| {
             r.frames
                 .values()
-                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(9))
+                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(OVER))
         });
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(9)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(OVER)));
         assert!(runtime.peers[&generation].deferred_publish().is_none());
     });
 }
 
 #[test]
-fn eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier() {
+fn a_full_window_of_live_qos2_exchanges_still_refuses_one_more_identifier() {
     with_runtime(128, |runtime, _| {
         let (generation, mut client) = peer(runtime);
         runtime
@@ -4269,16 +4288,20 @@ fn eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        seven_qos2(runtime, generation, &mut client);
+        all_but_the_last_qos2(runtime, generation, &mut client);
         let session = runtime.sessions[b"flow-new-id".as_slice()].id;
-        runtime.packet(generation, 0x34, publish_body(8)).unwrap();
+        runtime
+            .packet(generation, 0x34, publish_body(LAST))
+            .unwrap();
         until(runtime, |r| {
             r.owner
-                .exchange(session, InboundPacketId::new(8).unwrap())
+                .exchange(session, InboundPacketId::new(LAST).unwrap())
                 .is_some_and(|(_, phase)| phase == ExchangePhase::AwaitPubrel)
         });
-        assert_eq!(read_frame(&mut client), (0x50, vec![0, 8]));
-        runtime.packet(generation, 0x32, publish_body(9)).unwrap();
+        assert_eq!(read_frame(&mut client), (0x50, LAST.to_be_bytes().to_vec()));
+        runtime
+            .packet(generation, 0x32, publish_body(OVER))
+            .unwrap();
         assert_eq!(
             runtime.peers[&generation].closing().map(|v| v.0),
             Some("receive_maximum")
@@ -4300,12 +4323,14 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
             .unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x20);
-        seven_qos2(runtime, generation, &mut client);
-        runtime.packet(generation, 0x32, publish_body(8)).unwrap();
+        all_but_the_last_qos2(runtime, generation, &mut client);
+        runtime
+            .packet(generation, 0x32, publish_body(LAST))
+            .unwrap();
         until(runtime, |r| r.deferred_ack.is_some());
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(LAST)));
         let mut bytes = vec![0x32, 7];
-        bytes.extend_from_slice(&publish_body(9));
+        bytes.extend_from_slice(&publish_body(OVER));
         client.write_all(&bytes).unwrap();
         let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline
@@ -4316,7 +4341,7 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
             && !runtime
                 .frames
                 .values()
-                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(9))
+                .any(|p| p.kind == FrameKind::Puback && p.packet_id == Some(OVER))
         {
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
@@ -4328,7 +4353,7 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
                 .is_some_and(|p| p.closing().is_none()),
             "Receive Maximum must use actual wire progress independently of the held core receipt"
         );
-        assert_eq!(read_frame(&mut client), (0x40, unmatched(9)));
+        assert_eq!(read_frame(&mut client), (0x40, unmatched(OVER)));
         assert!(
             runtime.deferred_ack.is_some(),
             "the old core receipt was not released to make this pass"
@@ -12310,7 +12335,7 @@ fn direct_runtime<'a>(
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
             max_deliveries: nz(max_exchanges),
-            session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
+            session_qos2_exchanges: nz(crate::settings::DEFAULT_INFLIGHT.into()),
             account: AccountId::new(1),
             outgoing_bytes: OUTGOING_BYTES.with(std::cell::Cell::get).unwrap_or(1 << 26),
             payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
@@ -12389,7 +12414,8 @@ fn direct_runtime<'a>(
         topic_cache: codec::TopicCache::new(),
         ready_peers: net::ReadyQueue::new(),
         room_wanted: true,
-        arriving: Arc::new(net::Arriving::new(u64::MAX)),
+        input_room: Arc::new(net::InputRoom::new(usize::MAX, net::PACKET_ROOM)),
+        admitted_of: Vec::new(),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(16),
         capacity_waiters: 0,
@@ -12677,8 +12703,6 @@ fn only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication() {
         peer.cold_mut().deferred_publish = Some(DeferredPublish {
             packet: waiting,
             ingress_order: 9,
-            since: Instant::now(),
-            wire: false,
         });
         let raw = |first: u8, body: &[u8]| {
             (
@@ -12717,26 +12741,85 @@ fn only_the_pubrel_of_another_exchange_goes_ahead_of_a_waiting_publication() {
         assert_eq!(raw_publish_id(0x34, b"\0\x01t\0"), None);
         assert_eq!(raw_publish_id(0x62, &[0, 5]), None);
 
-        // The bound: one lane of packets, and the bytes of one largest packet.
+        // The bound: a number of packets, and the bytes of one largest packet.
         for _ in 1..BEHIND_PACKETS {
             peer.keep_behind(raw(0xc0, &[])).unwrap();
         }
         assert!(
             peer.keep_behind(raw(0xc0, &[])).is_err(),
-            "one lane of packets"
+            "a number of packets"
         );
-        peer.cold_mut().behind.clear();
-        peer.cold_mut().behind_bytes = 0;
+        peer.cold_mut().behind = Behind::default();
         let large = vec![0u8; BEHIND_BYTES];
         peer.keep_behind(raw(0x30, &large)).unwrap();
         assert!(
             peer.keep_behind(raw(0x30, &[0])).is_err(),
             "bytes of one packet"
         );
-        assert_eq!(
-            peer.cold.as_deref().map_or(0, |c| c.behind_bytes),
-            BEHIND_BYTES
-        );
+        // What leaves gives its room back; what is put back takes it again, and
+        // its identifier with it.
+        let behind = &mut peer.cold_mut().behind;
+        let packet = behind.pop_front().unwrap();
+        assert!(behind.is_empty() && behind.has_room(BEHIND_BYTES));
+        behind.put_back(packet);
+        assert!(!behind.has_room(1));
+        behind.pop_front();
+        behind.keep(raw(0x34, b"\0\x01t\0\x05payload")).unwrap();
+        let packet = behind.pop_front().unwrap();
+        assert!(!behind.publishes(5));
+        behind.put_back(packet);
+        assert!(behind.publishes(5) && !behind.publishes(6));
+        assert_eq!(size_of::<behind::Packet>(), 56);
+    });
+}
+
+/// A PUBREL judges each packet kept behind once: the connection ends on the
+/// one that came since, whatever came before it, and at its place.
+#[test]
+fn a_pubrel_judges_what_came_behind_since_the_last_one() {
+    with_runtime(16, |runtime, _| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(
+                generation,
+                codec::Connect {
+                    version: codec::Version::V311,
+                    ..connect_packet(b"judged-once")
+                },
+            )
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client), (0x20, vec![0, 0]));
+        for id in 1..=crate::settings::DEFAULT_INFLIGHT as u8 + 1 {
+            runtime
+                .packet(generation, 0x34, vec![0, 1, b't', 0, id, b'v'])
+                .unwrap();
+        }
+        let observed = Ok(MessageTime { logical: 0 });
+        let keep = |runtime: &mut Runtime<'_>, first: u8, body: &[u8]| {
+            let peer = runtime.peers.get_mut(&generation).unwrap();
+            assert!(peer.deferred_publish().is_some());
+            let body = net::FrameBytes::from_slice(body);
+            peer.keep_behind((first, body, observed)).unwrap();
+        };
+        let judged = |runtime: &Runtime<'_>| {
+            let cold = runtime.peers[&generation].cold.as_deref().unwrap();
+            cold.behind.judged()
+        };
+        for kept in 1..=3 {
+            keep(runtime, 0xc0, &[]);
+            assert!(runtime.blocking_decision(generation).is_none());
+            assert_eq!(judged(runtime), kept);
+        }
+        let cold = runtime.peers.get_mut(&generation).unwrap().cold_mut();
+        assert!(cold.behind.pop_front().is_some());
+        assert_eq!(judged(runtime), 2);
+        keep(runtime, 0xc0, &[]);
+        keep(runtime, 0xc0, &[0]);
+        for _ in 0..2 {
+            let (at, decision) = runtime.blocking_decision(generation).unwrap();
+            assert_eq!((at, decision.code()), (3, "packet_refused"));
+            assert_eq!(judged(runtime), 2, "what decides is judged again");
+        }
     });
 }
 
@@ -12967,6 +13050,8 @@ mod page_admission;
 mod parked_heads;
 #[path = "runtime_tests/past_the_store.rs"]
 mod past_the_store;
+#[path = "runtime_tests/past_the_window.rs"]
+mod past_the_window;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
 #[path = "runtime_tests/per_pass.rs"]
@@ -13104,6 +13189,8 @@ mod writer_budget;
 #[path = "runtime_tests/written_room.rs"]
 mod written_room;
 // --- L17 slice D ---
+#[path = "runtime_tests/arriving_room.rs"]
+mod arriving_room;
 #[path = "runtime_tests/assigned_client_id.rs"]
 mod assigned_client_id;
 
@@ -13166,6 +13253,8 @@ fn acceptor_lane_count_follows_sends_takes_and_the_end() {
 #[path = "runtime_tests/keep_alive_read_record.rs"]
 mod keep_alive_read_record;
 
+#[path = "runtime_tests/keep_alive_stopped_reading.rs"]
+mod keep_alive_stopped_reading;
 #[path = "runtime_tests/keep_alive_tls_turn.rs"]
 mod keep_alive_tls_turn;
 

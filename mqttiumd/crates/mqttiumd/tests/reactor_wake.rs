@@ -920,7 +920,7 @@ fn a_request_with_many_filters_is_served_like_its_unit_requests() {
 }
 
 /// The Receive Maximum of the CONNACK is a promise to every client at
-/// once. A hundred clients each open the eight QoS 2 exchanges it allows, all
+/// once. A hundred clients each open the QoS 2 exchanges it allows, all
 /// together, and answer every PUBREC with its PUBREL as it arrives: they
 /// respect the window and give the broker what it needs to finish. None
 /// of these clients may be closed, and every exchange completes
@@ -929,15 +929,15 @@ fn a_request_with_many_filters_is_served_like_its_unit_requests() {
 ///
 /// When this test was written the broker held 128 exchange credits for
 /// all its clients and most of these publications waited for one. The
-/// table is now sized for the sessions (record 0061), so the eight
-/// hundred exchanges each find theirs; the wait for a credit is covered by
+/// table is now sized for the sessions (record 0061), so their
+/// exchanges each find theirs; the wait for a credit is covered by
 /// the tests of the loop that give the broker a table of one or eight.
 #[test]
 fn clients_that_fill_their_announced_window_together_all_complete() {
     // Every client has its publications and, behind them in its stream,
     // the PUBRELs of the first ones acknowledged.
     const CLIENTS: usize = 100;
-    const WINDOW: u16 = 8;
+    const WINDOW: u16 = 20;
     // The instrumented build defaults to the sixteen connections of the
     // bounded profile.
     // A CONNECT is answered once its session is committed: on a slow medium
@@ -1033,7 +1033,7 @@ fn mqtt311_qos1_pipeline_waits_for_local_credit() {
 }
 
 /// MQTT 3.1.1 has no Receive Maximum: a client may have more QoS 2
-/// exchanges in flight than the broker's window of eight. The broker holds
+/// exchanges in flight than the broker's window of twenty. The broker holds
 /// the PUBLISH it has no slot for. A slot is freed by a PUBCOMP, which
 /// needs the PUBREL of an earlier exchange, and that PUBREL is behind the
 /// held PUBLISH in the client's stream: the broker must go on reading it.
@@ -1042,25 +1042,26 @@ fn mqtt311_qos1_pipeline_waits_for_local_credit() {
 /// [MQTT-4.5.0-1], [MQTT-4.6.0-5]).
 #[test]
 fn a_3_1_1_client_with_more_qos2_exchanges_than_the_window_completes_them_all() {
-    // Twelve; the twenty a common client library keeps in flight; and the
-    // most the broker reads past the publication that waits: its window of
-    // eight, that publication, and one lane of thirty-two packets behind.
-    for exchanges in [12, 20, 41] {
+    // The twenty a common client library keeps in flight; a few more; and all
+    // that another library has to send, up to the most the broker reads past
+    // the publication that waits: its window of twenty, that publication, and
+    // 1,024 packets behind.
+    for exchanges in [20, 30, 1_045] {
         qos2_pipeline_completes(exchanges);
     }
 }
 
 /// The first publication outside the bounded prefix gets no PUBREC. The
-/// publisher can resume the eight admitted exchanges on a new connection.
+/// publisher can resume the twenty admitted exchanges on a new connection.
 #[test]
-fn mqtt311_resumes_after_a_42_publication_pipeline_fills_the_prefix() {
+fn mqtt311_resumes_after_a_publication_pipeline_fills_the_prefix() {
     let broker = Broker::start("qos2-pipeline-resume");
     let mut witness = connect(broker.address, "independent");
     let name = "pipeline-persistent";
     let (mut publisher, present) = resume_311(broker.address, name);
     assert!(!present);
     let mut burst = Vec::new();
-    for id in 1..=42_u16 {
+    for id in 1..=1_046_u16 {
         let mut body = Vec::new();
         text("pipeline/t", &mut body);
         body.extend_from_slice(&id.to_be_bytes());
@@ -1068,7 +1069,7 @@ fn mqtt311_resumes_after_a_42_publication_pipeline_fills_the_prefix() {
         burst.extend_from_slice(&packet(0x34, &body));
     }
     publisher.write_all(&burst).unwrap();
-    for id in 1..=8_u16 {
+    for id in 1..=20_u16 {
         assert_eq!(
             read_packet(&mut publisher),
             (0x50, id.to_be_bytes().to_vec())
@@ -1080,12 +1081,12 @@ fn mqtt311_resumes_after_a_42_publication_pipeline_fills_the_prefix() {
 
     let (mut resumed, present) = resume_311(broker.address, name);
     assert!(present);
-    for id in 1..=8_u16 {
+    for id in 1..=20_u16 {
         resumed.write_all(&packet(0x62, &id.to_be_bytes())).unwrap();
         assert_eq!(read_packet(&mut resumed), (0x70, id.to_be_bytes().to_vec()));
     }
-    qos2_publish(&mut resumed, false, 9, "after-resume");
-    assert_eq!(read_packet(&mut resumed), (0x50, vec![0, 9]));
+    qos2_publish(&mut resumed, false, 21, "after-resume");
+    assert_eq!(read_packet(&mut resumed), (0x50, vec![0, 21]));
 }
 
 fn qos2_pipeline_completes(exchanges: u16) {
@@ -1106,6 +1107,8 @@ fn qos2_pipeline_completes(exchanges: u16) {
         body.extend_from_slice(format!("message-{id}").as_bytes());
         burst.extend_from_slice(&packet(0x34, &body));
     }
+    // It reads meanwhile: its queue has room for fewer than the most of them.
+    let receiving = std::thread::spawn(move || receive_qos2(&mut subscriber, exchanges.into()));
     publisher.stream.write_all(&burst).unwrap();
     let mut completed = Vec::new();
     while completed.len() < usize::from(exchanges) {
@@ -1134,8 +1137,8 @@ fn qos2_pipeline_completes(exchanges: u16) {
     completed.sort_unstable();
     assert_eq!(completed, (1..=exchanges).collect::<Vec<_>>());
 
-    let delivered = receive_qos2(&mut subscriber, usize::from(exchanges));
     let expected: Vec<_> = (1..=exchanges).map(|id| format!("message-{id}")).collect();
+    let delivered = receiving.join().unwrap();
     assert_eq!(delivered, expected, "each message once, in order");
 }
 
@@ -1204,14 +1207,14 @@ fn qos2_publish(stream: &mut TcpStream, duplicate: bool, id: u16, payload: &str)
 /// duplicate of an old PUBLISH is acknowledged again and not delivered
 /// again (MQTT 3.1.1 §4.3.3, §4.4).
 ///
-/// A session holds eight such exchanges and no more (record 0061). A new
-/// QoS 2 publication of a session that owes eight PUBREL is not
+/// A session holds twenty such exchanges and no more (record 0061). A new
+/// QoS 2 publication of a session that owes twenty PUBREL is not
 /// acknowledged and its connection is closed: only the client can make room, by the PUBREL
 /// it must send again when it reconnects ([MQTT-4.4.0-1]). Once it did,
 /// the publication is accepted and delivered once: nothing was lost.
 #[test]
 fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication() {
-    const WINDOW: u16 = 8;
+    const WINDOW: u16 = 20;
     let broker = Broker::start("stale-qos2-311");
     let mut subscriber = Peer::connect(broker.address, "stale-subscriber", false);
     let mut body = subscriber.head(1);
@@ -1254,7 +1257,7 @@ fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication()
     assert_eq!(
         packet_or_end(&mut publisher),
         None,
-        "a ninth exchange of the session was answered"
+        "one more exchange of the session was answered"
     );
     // The event is written by the broker after the stream ended.
     let recorded = || {
@@ -1314,13 +1317,13 @@ fn stale_qos2_exchanges_of_a_3_1_1_session_are_bounded_and_lose_no_publication()
     );
 }
 
-/// The same bound for an MQTT 5 session: a session that owes eight PUBREL
-/// and opens a ninth QoS 2 exchange is told Quota exceeded (0x97) before
+/// The same bound for an MQTT 5 session: a session that owes twenty PUBREL
+/// and opens one more QoS 2 exchange is told Quota exceeded (0x97) before
 /// its connection is closed. A QoS 1 publication is not such an exchange:
 /// the broker's own PUBACK ends it, and it is served.
 #[test]
 fn an_mqtt5_session_that_owes_its_window_of_pubrel_is_told_quota_exceeded() {
-    const WINDOW: u16 = 8;
+    const WINDOW: u16 = 20;
     let publish = |stream: &mut TcpStream, first: u8, id: u16| {
         let mut body = Vec::new();
         text("stale/v5", &mut body);
@@ -1435,7 +1438,7 @@ fn another_client_is_served(broker: &Broker) {
 /// still acknowledged.
 #[test]
 fn one_session_cannot_hold_the_inbound_exchanges_of_every_client() {
-    const WINDOW: u16 = 8;
+    const WINDOW: u16 = 20;
     let broker = Broker::start_with("exchange-hoard", &["--max-connections", "16"]);
     let mut id = 0u16;
     'connections: for _ in 0..16 {
@@ -1468,9 +1471,9 @@ fn one_session_cannot_hold_the_inbound_exchanges_of_every_client() {
 /// exchanges at PUBREC do not use up the 64 MiB every client shares.
 #[test]
 fn exchanges_left_at_pubrec_do_not_hold_the_payload_bytes_of_every_client() {
-    const SESSIONS: usize = 8;
-    const WINDOW: u16 = 8;
-    // The largest payload, 1 MiB: eight sessions of eight are 64 MiB.
+    const SESSIONS: usize = 4;
+    const WINDOW: u16 = 20;
+    // The largest payload, 1 MiB: four sessions of twenty are 80 MiB.
     let payload = vec![b'x'; 1_048_576];
     let broker = Broker::start_with("payload-hoard", &["--max-connections", "16"]);
     let mut holders = Vec::new();

@@ -157,6 +157,9 @@ pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
 /// over its grace, and a packet recorded meanwhile is served at the
 /// signal of its lane, not at the step.
 pub(crate) const READ_DEFER_STEP: Duration = Duration::from_millis(20);
+/// The same while the transport leaves unread what the peer sent, whose end the
+/// step does not decide.
+pub(crate) const UNREAD_DEFER_STEP: Duration = Duration::from_secs(1);
 /// How long a deadline charged to the peer, past its instant, may wait
 /// for the transport to read what the peer sent (`Peer::read_grace`),
 /// from its first deferral. Fixed, and independent of the partial-packet
@@ -579,9 +582,7 @@ impl Limits {
             connections
         };
         let frames = connections * (net::OUTPUT_SLOTS + 9);
-        // The first profile sized these for sixteen connections; they grow
-        // with every further sixteen.
-        let scale = connections.div_ceil(Self::BOUNDED_CONNECTIONS);
+        let scale = Self::scale(connections);
         let effect_box = if 128 * scale > 4_096 {
             4_096
         } else {
@@ -609,11 +610,7 @@ impl Limits {
             closing_inputs: 2 * connections,
             frames,
             terminal_inputs: frames + effect_box + connections,
-            // Every connection may have its announced window of
-            // publications waiting for a credit at once; the lane holds
-            // them all beside its ordinary share, so its control reserve
-            // is never what keeps a window-respecting client waiting.
-            ordinary_inputs: ORDINARY_INPUTS * scale + connections * crate::receiving::MAXIMUM,
+            ordinary_inputs: Self::lane(connections, &crate::settings::Applied::DEFAULT),
             effect_box,
             outgoing_bindings: Capacities::DEFAULT.delivery_rows(),
             timers: TIMERS * scale,
@@ -625,9 +622,24 @@ impl Limits {
         }
     }
 
+    /// The first profile sized the lanes for sixteen connections; they grow
+    /// with every further sixteen.
+    const fn scale(connections: usize) -> usize {
+        connections.div_ceil(Self::BOUNDED_CONNECTIONS)
+    }
+
+    /// The places of the ordinary lane. Every connection may have its announced
+    /// window of publications waiting for a credit at once; the lane holds
+    /// them all beside its ordinary share, so its control reserve is never
+    /// what keeps a window-respecting client waiting.
+    const fn lane(connections: usize, settings: &crate::settings::Applied) -> usize {
+        ORDINARY_INPUTS * Self::scale(connections) + connections * settings.window() as usize
+    }
+
     /// These limits, applying the operator `settings`.
     #[must_use]
     pub const fn with_settings(mut self, settings: crate::settings::Applied) -> Self {
+        self.ordinary_inputs = Self::lane(self.connections, &settings);
         self.outgoing_bindings = settings.capacities.delivery_rows();
         self.turn_work = settings.capacities.turn_work();
         self.settings = settings;
@@ -785,10 +797,8 @@ struct PeerCold {
     /// retirement begins once the transport's watermark reaches it.
     flush_target: Option<u64>,
     deferred_publish: Option<DeferredPublish>,
-    /// The packets read past `deferred_publish`, in their order, with their
-    /// bytes counted.
-    behind: VecDeque<(u8, net::FrameBytes, net::FrameObservation)>,
-    behind_bytes: usize,
+    /// The packets read past `deferred_publish`.
+    behind: Behind,
     /// A failure of the transport a receipt reported while a publication
     /// was weighed against the receive window (`Runtime::packet_at`): the
     /// visit closes on it once the packets read with it are applied.
@@ -816,9 +826,6 @@ struct PeerCold {
     /// the attempt since (a policy reload included): it is no longer one
     /// the broker can withdraw as if nothing had been done for it.
     takeover_begun: bool,
-    /// The ingress order of the waiting publication whose wire progress
-    /// deadline fired.
-    wire_fired: Option<u64>,
     /// The connection entered its TLS terminal grace, whatever the index
     /// did since (tests: the oracle's own observation of the grace).
     #[cfg(test)]
@@ -877,10 +884,6 @@ struct ConnackValues {
 }
 
 impl PeerCold {
-    fn room_behind(&self, bytes: usize) -> bool {
-        self.behind.len() < BEHIND_PACKETS && bytes <= BEHIND_BYTES - self.behind_bytes
-    }
-
     /// Nothing of the cold part is owed: the end's reserved facts
     /// (`input_end`) included, which a collection during the end's drain
     /// (the last credit wait cleared there) would otherwise free before
@@ -990,16 +993,13 @@ impl PeerCold {
     fn give_up_waiting(&mut self) {
         self.give_up_deferred();
         self.requests = None;
-        let mut kept = VecDeque::new();
-        for packet in std::mem::take(&mut self.behind) {
+        for packet in std::mem::take(&mut self.behind).into_packets() {
             if business_header(packet.0) {
                 self.note_not_taken(packet.0);
             } else {
-                kept.push_back(packet);
+                self.behind.keep(packet).expect("it had room before");
             }
         }
-        self.behind_bytes = kept.iter().map(|(_, body, _)| body.len()).sum();
-        self.behind = kept;
         if let Some((first, ..)) = self.held_packet
             && business_header(first)
         {
@@ -1023,6 +1023,7 @@ struct Peer {
     connect_taken_ns: u64,
     last_packet_ns: u64,
     ingress: u64,
+    arrived: Arrived,
     opened_by_seq: u64,
     session: Option<SessionId>,
     receiving: Option<Box<crate::receiving::Window>>,
@@ -1030,6 +1031,8 @@ struct Peer {
     connect_expiry: SessionExpiry,
     max_packet: u32,
     receive_maximum: u16,
+    /// The exchanges that the client may have open (`Applied::window`).
+    window: u16,
     keep_alive: u16,
     version: Option<Version>,
     connected: bool,
@@ -1104,9 +1107,11 @@ fn span_ns(span: Duration) -> u64 {
     u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The packets kept behind a waiting publication: one more lane of them,
-/// and no more bytes than one packet of the largest size.
-const BEHIND_PACKETS: usize = net::INPUT_SLOTS;
+/// The packets kept behind a waiting publication, and their bytes: those of
+/// one packet of the largest size. Some libraries of MQTT 3.1.1 send all that
+/// they are given without waiting, so the bytes are the bound that counts;
+/// that of the packets is for the small ones, which take 58 bytes beside them.
+const BEHIND_PACKETS: usize = 1_024;
 const BEHIND_BYTES: usize = net::MAX_PACKET_BYTES;
 
 /// What `Runtime::take_up_decoded_prefix` did with a connection's decoded
@@ -1157,21 +1162,21 @@ impl PrefixDecision {
 /// The receive window as reading a prefix would leave it
 /// (`Runtime::judge_prefix`). A publication over it takes the place of an
 /// occurrence whose terminal answer may be written
-/// (`Runtime::window_releases`), that occurrence leaving: what
-/// `Runtime::packet_at` does when it defers such a publication until that
-/// answer frees its slot, then admits it. With none left, MQTT 5 counts a
-/// Receive Maximum violation; MQTT 3.1.1 announces no maximum, a burst
+/// (`Runtime::window_releases`), or that comes free without the client
+/// (`Window::frees_a_place`), that occurrence leaving: what
+/// `Runtime::packet_at` does when it defers such a publication until the
+/// place is free, then admits it. With none left, it is a Receive
+/// Maximum violation. Of MQTT 5 only: MQTT 3.1.1 announces no maximum, a burst
 /// beyond the window is pressure.
 struct ShadowWindow {
     window: crate::receiving::Window,
     releases: Vec<(u16, Option<u64>, crate::receiving::Terminal)>,
-    legacy: bool,
 }
 
 impl ShadowWindow {
     /// Reads a publication of `id` at `qos`: whether it is admissible.
     fn admit(&mut self, id: u16, qos: Qos) -> bool {
-        if self.window.publish_qos(id, 0, qos).is_ok() || self.legacy {
+        if self.window.publish_qos(id, 0, qos).is_ok() {
             return true;
         }
         while let Some((left, serial, terminal)) = self.releases.pop() {
@@ -1179,7 +1184,7 @@ impl ShadowWindow {
                 return self.window.publish_qos(id, 0, qos).is_ok();
             }
         }
-        false
+        self.window.free_a_place() && self.window.publish_qos(id, 0, qos).is_ok()
     }
 }
 
@@ -1333,15 +1338,21 @@ impl Peer {
     /// is later than `now` and never moves earlier: the coordinator's wait
     /// ends there, not at once.
     ///
+    /// The grace starts when the broker reads: a deferral has no end while it
+    /// leaves `unread` what the peer sent, and is judged again a second later.
+    /// The standard counts from the last packet that the server receives
+    /// (MQTT-3.1.2-22). One that the broker holds and has not read, in the
+    /// socket or in the transport, is received.
+    ///
     /// The first deferral's instant is read from the clock when it is
     /// recorded, not taken from `now`: the pass read `now` before the
     /// process may have stopped, and a grace counted from it could be spent
     /// before the broker runs again to read. Whether the deferral is within
     /// the grace is judged at `now`, the instant the pass read what it saw.
-    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant) -> bool {
+    fn read_grace(&mut self, basis: Instant, now: Instant, started: Instant, unread: bool) -> bool {
         let (basis, now) = (ns_since(started, basis), ns_since(started, now));
         let mut from = now;
-        if self.read_deferred.basis != basis {
+        if unread || self.read_deferred.basis != basis {
             from = now.max(ns_since(started, crate::mono::now()));
             self.read_deferred = ReadDeferral {
                 basis,
@@ -1354,7 +1365,12 @@ impl Peer {
             .first
             .saturating_add(span_ns(READ_DEFER_GRACE))
             .saturating_add(1);
-        let step = from.saturating_add(span_ns(READ_DEFER_STEP));
+        let step = if unread {
+            UNREAD_DEFER_STEP
+        } else {
+            READ_DEFER_STEP
+        };
+        let step = from.saturating_add(span_ns(step));
         let within = now < grace_end;
         let recheck = if within { step.min(grace_end) } else { step };
         self.read_deferred.recheck = self.read_deferred.recheck.max(recheck);
@@ -1546,7 +1562,9 @@ impl Peer {
 
     #[inline]
     fn receiving_mut(&mut self) -> &mut crate::receiving::Window {
-        self.receiving.get_or_insert_with(Default::default)
+        let window = self.window;
+        self.receiving
+            .get_or_insert_with(|| Box::new(crate::receiving::Window::new(window)))
     }
 
     #[inline]
@@ -1596,39 +1614,26 @@ impl Peer {
                 _ => None,
             });
         waiting != Some(id)
-            && cold
-                .behind
-                .iter()
-                .all(|(first, body, _)| raw_publish_id(*first, body) != Some(id))
+            // A PUBREL of identifier 0 is refused at once.
+            && (id == 0 || !cold.behind.publishes(id))
     }
 
     /// The retained head cannot be examined again until a receive credit
     /// returns. An independent PUBREL can still pass a completely full prefix.
     fn lookahead_blocked(&self) -> bool {
-        self.version == Some(codec::Version::V311)
-            && self.cold.as_deref().is_some_and(|cold| {
-                cold.deferred_publish.is_some()
-                    && cold.held_packet.as_ref().is_some_and(|(first, body, _)| {
-                        !cold.room_behind(body.len()) && !self.overtakes_deferred(*first, body)
-                    })
-            })
+        self.cold.as_deref().is_some_and(|cold| {
+            cold.deferred_publish.is_some()
+                && cold.held_packet.as_ref().is_some_and(|(first, body, _)| {
+                    !cold.behind.has_room(body.len()) && !self.overtakes_deferred(*first, body)
+                })
+        })
     }
 
     /// Keeps a packet behind the waiting publication, or hands it back
     /// when the bound is reached: it then stays the held packet and the
     /// rest stays with the transport.
-    fn keep_behind(
-        &mut self,
-        packet: (u8, net::FrameBytes, net::FrameObservation),
-    ) -> Result<(), (u8, net::FrameBytes, net::FrameObservation)> {
-        let bytes = packet.1.len();
-        let cold = self.cold_mut();
-        if !cold.room_behind(bytes) {
-            return Err(packet);
-        }
-        cold.behind_bytes += bytes;
-        cold.behind.push_back(packet);
-        Ok(())
+    fn keep_behind(&mut self, packet: behind::Packet) -> Result<(), behind::Packet> {
+        self.cold_mut().behind.keep(packet)
     }
 
     #[inline]
@@ -1659,6 +1664,8 @@ struct Requests {
     left: codec::FilterRequests,
     /// The packet, as it came.
     body: net::FrameBytes,
+    /// Its bytes in the room (`arrived`).
+    length: u32,
     /// The codes of the filters served so far, in order, as this protocol
     /// version writes them.
     codes: Vec<u8>,
@@ -1667,16 +1674,12 @@ struct Requests {
     /// The journal says that this client may not use one of the filters.
     denied: bool,
 }
+/// A publication that found no place in the window of its connection. It waits
+/// for the answers of the earlier ones as long as they take: the store ends
+/// them, and the time of a write bounds their way out.
 struct DeferredPublish {
     packet: InboundPacket,
     ingress_order: u64,
-    since: Instant,
-    /// MQTT 5: the client may publish past its window once it has an answer,
-    /// so that answer has left and only its report is missing: a short,
-    /// bounded wait. MQTT 3.1.1 announces no window: the publication waits
-    /// for the answers of the earlier ones as long as they take to leave,
-    /// which the time of a write bounds.
-    wire: bool,
 }
 struct PendingFrame {
     connection: ConnectionKey,
@@ -2220,8 +2223,11 @@ struct Runtime<'a> {
     ready_peers: Arc<net::ReadyQueue>,
     /// What `ready_peers` was last told (`net::ReadyQueue::want_room`).
     room_wanted: bool,
-    /// The packets in progress of every connection.
-    arriving: Arc<net::Arriving>,
+    /// The room of the packets that arrive, of every connection.
+    input_room: Arc<net::InputRoom>,
+    /// The connections of which packets were admitted since the room was last
+    /// told (`arrived`).
+    admitted_of: Vec<ConnectionGeneration>,
     ready_raw: Vec<u64>,
     pending_peers: PendingPeers,
     capacity_waiters: usize,
@@ -5144,10 +5150,8 @@ impl Runtime<'_> {
     /// is due (a genuinely idle broker does not wait zero; an entry that
     /// fell due after the pass is a lower bound the next pass meets). It
     /// holds no entry but those the connections have armed. The one-shot
-    /// kinds are observed apart from the flags the index keeps: the grace
-    /// from its entry (`PeerCold::grace_entered`), the wire progress from
-    /// the publication's window (past its deadline, a publication the
-    /// window would take waits for room, not for the index).
+    /// kind is observed apart from the flag the index keeps: the grace from
+    /// its entry (`PeerCold::grace_entered`).
     #[cfg(test)]
     pub(super) fn check_peer_deadlines(&self, now: Instant) {
         self.peer_deadlines.check_held(&self.peers);
@@ -5160,7 +5164,7 @@ impl Runtime<'_> {
         let mut owed = Vec::new();
         for (&generation, peer) in self.peers.iter() {
             owed.clear();
-            self.scan_peer_deadlines(peer, now, &mut owed);
+            self.scan_peer_deadlines(peer, &mut owed);
             for &(kind, at) in &owed {
                 let entry = indexed.get(&(generation, kind)).copied();
                 assert!(
@@ -5203,7 +5207,7 @@ impl Runtime<'_> {
             && let Some(peer) = self.peers.get(&generation)
         {
             owed.clear();
-            self.scan_peer_deadlines(peer, now, &mut owed);
+            self.scan_peer_deadlines(peer, &mut owed);
             let due = owed
                 .iter()
                 .find(|(kind, _)| *kind == PeerDeadline::IdleShrink)
@@ -5221,12 +5225,7 @@ impl Runtime<'_> {
     /// Each deadline `peer` owes, by kind, past ones included, by the
     /// checks that act on it (tests).
     #[cfg(test)]
-    fn scan_peer_deadlines(
-        &self,
-        peer: &Peer,
-        now: Instant,
-        owed: &mut Vec<(PeerDeadline, Instant)>,
-    ) {
+    fn scan_peer_deadlines(&self, peer: &Peer, owed: &mut Vec<(PeerDeadline, Instant)>) {
         use peer_deadlines::fire_instant;
         let cold = peer.cold.as_deref();
         let mut owe = |kind, at: Option<Instant>| {
@@ -5245,30 +5244,6 @@ impl Runtime<'_> {
         }
         if cold.is_some_and(|c| c.retire_code.is_some()) {
             return;
-        }
-        // Past its deadline, a waiting publication whose window still
-        // refuses it closes its connection, unless its close is decided; one
-        // the window would take waits for room.
-        if let Some(deferred) = peer.deferred_publish()
-            && deferred.wire
-            && peer.closing().is_none()
-        {
-            let at = fire_instant(deferred.since, peer_deadlines::WIRE_PROGRESS, true);
-            let parked_for_room = at.is_some_and(|at| at <= now)
-                && match &deferred.packet {
-                    InboundPacket::Publish {
-                        packet_id: Some(id),
-                        qos,
-                        ..
-                    } => peer
-                        .receiving
-                        .as_ref()
-                        .is_none_or(|window| window.can_publish_qos(id.get(), *qos)),
-                    _ => true,
-                };
-            if !parked_for_room {
-                owe(PeerDeadline::DeferredWire, at);
-            }
         }
         if let Some((_, since)) = peer.closing() {
             owe(
@@ -5576,7 +5551,7 @@ impl Runtime<'_> {
 
     fn transport_limits(&self) -> net::TransportLimits {
         net::TransportLimits {
-            arriving: Some(self.arriving.clone()),
+            room: Some(self.input_room.clone()),
             ..self.limits.settings.bounds.transport()
         }
     }
@@ -5693,13 +5668,15 @@ impl Runtime<'_> {
                 connect_taken_ns: u64::MAX,
                 last_packet_ns: now_ns,
                 ingress: 0,
+                arrived: Arrived::default(),
                 opened_by_seq: 0,
                 session: None,
                 receiving: None,
                 cold: None,
                 connect_expiry: SessionExpiry::OnDisconnect,
                 max_packet: 268_435_455,
-                receive_maximum: crate::receiving::MAXIMUM as u16,
+                receive_maximum: self.limits.settings.window(),
+                window: self.limits.settings.window(),
                 keep_alive: 0,
                 version: None,
                 connected: false,
@@ -5876,7 +5853,7 @@ impl Runtime<'_> {
         self.ordinary_room() < self.business_reserve
             || (!self.deferred_by_conn.is_empty()
                 && self.deferred_by_conn.get(&generation).copied().unwrap_or(0)
-                    >= crate::receiving::MAXIMUM)
+                    >= usize::from(self.limits.settings.window()))
     }
 
     /// Whether a packet of this connection that its broker answers with a
@@ -6248,12 +6225,18 @@ impl Runtime<'_> {
         }
         #[cfg(feature = "mutants")]
         let bytes = crate::mutant::assembled_suback(version, unsubscribe, bytes);
+        let length = requests.length;
+        let kept = Arrived::kept(length, bytes.len());
         let write = net::Write {
             expiry: None,
             correlation: None,
             bytes: net::FrameBytes::from(bytes),
             payload: None,
-            report: net::WriteReport::None,
+            report: if kept > 0 {
+                net::WriteReport::Complete
+            } else {
+                net::WriteReport::None
+            },
             live: None,
         };
         let sent = if shards_active && !unsubscribe {
@@ -6264,6 +6247,7 @@ impl Runtime<'_> {
         if sent.is_ok() {
             let notify_session = (!unsubscribe).then_some(p.session).flatten();
             cold.requests = None;
+            p.arrived.answered(length, kept);
             p.gc_cold();
             self.progress = self.progress.wrapping_add(1);
             if let Some(session) = notify_session
@@ -6933,7 +6917,7 @@ impl Runtime<'_> {
         }
         // Before its CONNECT is read a connection has no prefix to read.
         peer.version?;
-        let mut prefix: Vec<(u8, net::FrameBytes, net::FrameObservation)> = Vec::new();
+        let mut prefix: Vec<behind::Packet> = Vec::new();
         if let Some(cold) = peer.cold.as_deref() {
             prefix.extend(cold.behind.iter().cloned());
             if let Some(packet) = &cold.held_packet {
@@ -6959,10 +6943,7 @@ impl Runtime<'_> {
         if prefix.is_empty() {
             return None;
         }
-        let decided = self.judge_prefix(
-            generation,
-            prefix.iter().map(|(first, body, _)| (*first, &body[..])),
-        );
+        let decided = self.judge_prefix(generation, 0, prefix.iter());
         // What the lane had before that packet is read once and goes with it.
         let end = decided.map_or(prefix.len(), |(at, _)| at);
         for &(first, ..) in prefix.get(kept..end).unwrap_or_default() {
@@ -7022,28 +7003,34 @@ impl Runtime<'_> {
     /// the checks that need no owner or store state: a second CONNECT, the
     /// MQTT 5 maximum packet size, and the receive window as reading each
     /// publication would leave it (`ShadowWindow`, the releases those of
-    /// `Runtime::packet_at`), once the session is open.
+    /// `Runtime::packet_at`), once the session is open. The first `judged` of
+    /// them were judged before and end nothing: they only take their places in
+    /// the window.
     fn judge_prefix<'b>(
         &self,
         generation: ConnectionGeneration,
-        packets: impl IntoIterator<Item = (u8, &'b [u8])>,
+        judged: usize,
+        packets: impl Iterator<Item = &'b behind::Packet>,
     ) -> Option<(usize, PrefixDecision)> {
         let peer = self.peers.get(&generation)?;
         let version = peer.version?;
-        let mut window = ShadowWindow {
-            window: peer.receiving.as_deref().cloned().unwrap_or_default(),
+        let mut window = (version == codec::Version::V5 && peer.connected).then(|| ShadowWindow {
+            window: match peer.receiving.as_deref() {
+                Some(window) => window.clone(),
+                None => crate::receiving::Window::new(peer.window),
+            },
             releases: self.window_releases(generation).collect(),
-            legacy: version == codec::Version::V311,
-        };
-        if let Some(InboundPacket::Publish {
-            packet_id: Some(id),
-            qos,
-            ..
-        }) = peer
-            .cold
-            .as_deref()
-            .and_then(|cold| cold.deferred_publish.as_ref())
-            .map(|deferred| &deferred.packet)
+        });
+        if let Some(window) = &mut window
+            && let Some(InboundPacket::Publish {
+                packet_id: Some(id),
+                qos,
+                ..
+            }) = peer
+                .cold
+                .as_deref()
+                .and_then(|cold| cold.deferred_publish.as_ref())
+                .map(|deferred| &deferred.packet)
         {
             // Pressure, judged when it was read: it takes the place it
             // waits for.
@@ -7057,8 +7044,8 @@ impl Runtime<'_> {
             .as_ref()
             .map(|security| (&security.policy, peer.io.principal()));
         let bounds = self.bounds();
-        for (index, (first, body)) in packets.into_iter().enumerate() {
-            let refused = |code| Some((index, PrefixDecision::Refused(code)));
+        let refused = |code| Some(PrefixDecision::Refused(code));
+        let judge = |first: u8, body: &[u8]| -> Option<PrefixDecision> {
             if first >> 4 == 1 {
                 return refused("second_connect");
             }
@@ -7083,14 +7070,11 @@ impl Runtime<'_> {
                         expiry,
                         publish_will,
                     }) => {
-                        return Some((
-                            index,
-                            if disconnect_expiry_forbidden(peer.connect_expiry, expiry) {
-                                PrefixDecision::Refused("packet_refused")
-                            } else {
-                                PrefixDecision::Disconnect(expiry, publish_will)
-                            },
-                        ));
+                        return if disconnect_expiry_forbidden(peer.connect_expiry, expiry) {
+                            refused("packet_refused")
+                        } else {
+                            Some(PrefixDecision::Disconnect(expiry, publish_will))
+                        };
                     }
                     Ok(packet) => Some(packet),
                 }
@@ -7119,13 +7103,23 @@ impl Runtime<'_> {
                     return refused("not_authorized");
                 }
             }
-            if first >> 4 == 3
-                && peer.connected
-                && let Some(id) = raw_publish_id(first, body)
+            None
+        };
+        // Without a window to fill, those judged before are not read again.
+        let from = if window.is_some() { 0 } else { judged };
+        for (index, (first, body, _)) in packets.enumerate().skip(from) {
+            if index >= judged
+                && let Some(decision) = judge(*first, body)
+            {
+                return Some((index, decision));
+            }
+            if let Some(window) = &mut window
+                && first >> 4 == 3
+                && let Some(id) = raw_publish_id(*first, body)
                 && let Some(qos) = Qos::from_wire((first >> 1) & 3)
                 && !window.admit(id, qos)
             {
-                return refused("receive_maximum");
+                return Some((index, PrefixDecision::Refused("receive_maximum")));
             }
         }
         None
@@ -7136,19 +7130,19 @@ impl Runtime<'_> {
     /// that ends the connection, received first: what the packets kept
     /// behind decide, if anything (`Runtime::judge_prefix`).
     fn blocking_decision(
-        &self,
+        &mut self,
         generation: ConnectionGeneration,
     ) -> Option<(usize, PrefixDecision)> {
-        let cold = self.peers.get(&generation)?.cold.as_deref()?;
-        if cold.behind.is_empty() {
+        let behind = &self.peers.get(&generation)?.cold.as_deref()?.behind;
+        if behind.is_empty() {
             return None;
         }
-        self.judge_prefix(
-            generation,
-            cold.behind
-                .iter()
-                .map(|(first, body, _)| (*first, &body[..])),
-        )
+        let decided = self.judge_prefix(generation, behind.judged(), behind.iter());
+        if decided.is_none() {
+            let peer = self.peers.get_mut(&generation)?;
+            peer.cold.as_deref_mut()?.behind.note_judged();
+        }
+        decided
     }
 
     /// Latches what a prefix decided as the decision to close.
@@ -7184,11 +7178,7 @@ impl Runtime<'_> {
             .peers
             .get_mut(&generation)
             .and_then(|peer| peer.cold.as_deref_mut())
-            .and_then(|cold| {
-                let packet = cold.behind.remove(at)?;
-                cold.behind_bytes -= packet.1.len();
-                Some(packet)
-            })
+            .and_then(|cold| cold.behind.remove(at))
         else {
             return Ok(());
         };
@@ -7509,7 +7499,7 @@ impl Runtime<'_> {
     /// the answers to others, the bytes that the client took since the limit
     /// was last read are progress: it gets that time again, as long as these
     /// answers are being written. The limit of a write ends a client that
-    /// takes nothing.
+    /// takes nothing. An end for room gives no such time: others wait for it.
     fn end_at_limit(&mut self, generation: ConnectionGeneration, now: Instant) -> bool {
         let (line, credit) = (self.progress_at.line, self.limits.settings.bounds.credit);
         let Some((peer, cold, wait)) = self.peers.get(&generation).and_then(|peer| {
@@ -7522,7 +7512,9 @@ impl Runtime<'_> {
             return false;
         }
         let taken = peer.io.output_progress().taken;
-        let reads = wait.since.is_some()
+        let mut ends = cold.input_end.iter().chain(&wait.input);
+        let reads = ends.all(|end| end.code != net::ROOM_NEEDED)
+            && wait.since.is_some()
             && cold.deferred_publish.is_some()
             && taken > wait.taken
             && self.window_releases(generation).next().is_some();
@@ -7559,7 +7551,7 @@ impl Runtime<'_> {
                     && self
                         .deferred_by_conn
                         .get(&generation)
-                        .is_some_and(|&packets| packets >= crate::receiving::MAXIMUM)
+                        .is_some_and(|&packets| packets >= usize::from(peer.window))
             }
             None => !peer.io.has_pending_incoming(),
         }
@@ -8354,6 +8346,7 @@ impl Runtime<'_> {
                         peer.session = Some(session);
                         peer.set_opened_by(changed_by, origin);
                         peer.connected = true;
+                        peer.io.open_input(peer.arrived.open());
                         // The ordered CONNACK, not cache installation, releases
                         // the bounded pre-CONNACK ingress gate.
                         peer.pending = true;
@@ -8681,6 +8674,12 @@ impl Runtime<'_> {
     }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
         self.owner.live_freed(self.ready_peers.live.freed());
+        self.step_inputs()?;
+        self.settle_admitted();
+        Ok(())
+    }
+
+    fn step_inputs(&mut self) -> Result<(), Failure> {
         // Without a queue bound nothing is skipped, so nothing is
         // journalled (the bound is set once, at start).
         if self.owner.queue_bounded() || !self.queue_dropped.pending.is_empty() {
@@ -9200,6 +9199,9 @@ impl Runtime<'_> {
                                 self.lifecycle_settle_due = true;
                             }
                         }
+                        if let Some((connection, order)) = facts.packet {
+                            self.packet_admitted(connection, order);
+                        }
                         if facts.stepped_release && self.owner.release_wake_owed() {
                             self.release_requested();
                         }
@@ -9702,8 +9704,11 @@ impl Runtime<'_> {
                 facts.ready_work = Some((connection.session, false));
             }
             Input::Packet {
-                connection, packet, ..
+                connection,
+                ingress_order,
+                packet,
             } => {
+                facts.packet = Some((*connection, *ingress_order));
                 if matches!(
                     packet,
                     InboundPacket::Puback { .. } | InboundPacket::Qos2Ack { .. }
@@ -13127,7 +13132,7 @@ impl Runtime<'_> {
                         break;
                     }
                     self.progress = self.progress.wrapping_add(1);
-                    self.packet_at(old, first, body, observed)?;
+                    self.arrived_packet(old, first, body, observed)?;
                 }
                 // A refused header ends the connection as on the ordinary
                 // path, with its own cause and reason code.
@@ -13982,6 +13987,8 @@ impl Runtime<'_> {
                 if shards_active && !requests.unsubscribe {
                     p.io.owe_suback();
                 }
+                // `serve_requests` answers it at once when it refuses each filter.
+                let length = p.arrived.take(p.ingress + 1).unwrap_or_default();
                 let cold = p.cold_mut();
                 if cold.requests.is_some() {
                     return Err(Failure::plain("requests_overlap"));
@@ -13989,6 +13996,7 @@ impl Runtime<'_> {
                 cold.requests = Some(Requests {
                     left: requests,
                     body,
+                    length,
                     codes: Vec::with_capacity(requests.filters),
                     awaiting: false,
                     denied: false,
@@ -14152,27 +14160,29 @@ impl Runtime<'_> {
                             });
                         }
                     }
-                    let pending_terminal = self.window_releases(generation).next().is_some();
+                    let answer_leaves = self.window_releases(generation).next().is_some();
                     let Some(p) = self.peers.get_mut(&generation) else {
                         return Ok(());
                     };
-                    // MQTT 3.1.1 has no Receive Maximum to announce: a burst
-                    // beyond the window is pressure, never a violation.
-                    let unannounced = p.version == Some(codec::Version::V311);
-                    if pending_terminal || unannounced {
+                    // The publication waits while a place comes free without
+                    // the client, so the broker never has more of them than
+                    // the Receive Maximum. Once every place waits for a
+                    // PUBREL, one more is a violation of MQTT 5. MQTT 3.1.1
+                    // announces no maximum: there it is pressure, and the
+                    // PUBREL is looked for behind it (record 0060).
+                    if answer_leaves
+                        || p.version == Some(codec::Version::V311)
+                        || p.receiving
+                            .as_ref()
+                            .is_some_and(|window| window.frees_a_place())
+                    {
                         let cold = p.cold_mut();
                         if cold.deferred_publish.is_some() {
                             return Err(Failure::plain("deferred_publish_overlap"));
                         }
-                        // A successful write can become visible to the client
-                        // just before the network thread publishes its progress.
-                        // Keep this one bounded input instead of declaring a
-                        // Receive Maximum violation from a stale window.
                         cold.deferred_publish = Some(DeferredPublish {
                             packet,
                             ingress_order,
-                            since: crate::mono::now(),
-                            wire: pending_terminal && !unannounced,
                         });
                         self.pending_peers.insert(generation);
                         self.events
@@ -14188,8 +14198,7 @@ impl Runtime<'_> {
                     }
                     return self.refuse_receive_maximum(generation);
                 }
-                if p.version == Some(codec::Version::V311)
-                    && let InboundPacket::Pubrel { packet_id } = &packet
+                if let InboundPacket::Pubrel { packet_id } = &packet
                     && let Some(window) = p.receiving.as_mut()
                 {
                     window.pubrel_observed(packet_id.get());
@@ -14426,12 +14435,6 @@ impl Runtime<'_> {
                     } else {
                         false
                     };
-                    // The wire progress deadline of a waiting publication
-                    // holds whether or not the retry above ran: neither
-                    // a full lane nor output backpressure postpones it.
-                    if deadline_due && has_cold {
-                        self.close_overdue_wire(generation, now)?;
-                    }
                     drained_incoming = false;
                     if !backpressured
                         && self.ordinary_room() >= 2
@@ -14603,7 +14606,7 @@ impl Runtime<'_> {
                                             break;
                                         }
                                         answers += usize::from(Self::answered_with_frame(first));
-                                        self.packet_at(generation, first, body, observed)?;
+                                        self.arrived_packet(generation, first, body, observed)?;
                                     }
                                     net::Incoming::Refused { code } => {
                                         hit_terminal = true;
@@ -14727,7 +14730,6 @@ impl Runtime<'_> {
                                     }
                                     let (first, body, observed) =
                                         cold.behind.pop_front().expect("checked packet behind");
-                                    cold.behind_bytes -= body.len();
                                     p.gc_cold();
                                     from_behind = true;
                                     Ok(net::Incoming::Packet {
@@ -14899,8 +14901,7 @@ impl Runtime<'_> {
                                     {
                                         let cold = peer.cold_mut();
                                         if from_behind {
-                                            cold.behind_bytes += body.len();
-                                            cold.behind.push_front((first, body, observed));
+                                            cold.behind.put_back((first, body, observed));
                                         } else {
                                             cold.held_packet = Some((first, body, observed));
                                         }
@@ -14915,8 +14916,7 @@ impl Runtime<'_> {
                                     {
                                         let cold = peer.cold_mut();
                                         if from_behind {
-                                            cold.behind_bytes += body.len();
-                                            cold.behind.push_front((first, body, observed));
+                                            cold.behind.put_back((first, body, observed));
                                         } else {
                                             cold.held_packet = Some((first, body, observed));
                                         }
@@ -14924,7 +14924,7 @@ impl Runtime<'_> {
                                     }
                                     answers += usize::from(Self::answered_with_frame(first));
                                     self.note_end_progress(generation);
-                                    self.packet_at(generation, first, body, observed)?
+                                    self.arrived_packet(generation, first, body, observed)?
                                 }
                                 Ok(net::Incoming::Refused { code }) => {
                                     self.header_refused(generation, code)?;
@@ -15074,6 +15074,7 @@ impl Runtime<'_> {
                         self.close(generation, code)?;
                     }
                 }
+                self.settle_input(generation);
                 if needs_deadline_check {
                     self.peer_deadline_check(generation, now, deadline_due, active)?;
                 }
@@ -15215,26 +15216,6 @@ impl Runtime<'_> {
         Ok(Some(backpressured || blocked_prefix || answer_held))
     }
 
-    /// Closes `generation` when its waiting publication is past its wire
-    /// progress deadline and its window still refuses it (cold). A close
-    /// that is decided goes on: its flush has its own limit.
-    #[cold]
-    #[inline(never)]
-    fn close_overdue_wire(
-        &mut self,
-        generation: ConnectionGeneration,
-        now: Instant,
-    ) -> Result<(), Failure> {
-        if self
-            .peers
-            .get(&generation)
-            .is_some_and(|peer| peer_deadlines::wire_progress_overdue(peer, now))
-        {
-            self.close_decided(generation, "wire_progress_deadline")?;
-        }
-        Ok(())
-    }
-
     /// The deadlines of a connection: its close timeout, the CONNECT
     /// deadline, a capacity wait and keep alive, then idle shrinking on a
     /// sweep (cold: a sweep every 100 ms, or a connection not yet plain).
@@ -15288,6 +15269,7 @@ impl Runtime<'_> {
                 && now.saturating_duration_since(p.idle_since(self.started))
                     >= peer_deadlines::IDLE_SHRINK
             {
+                p.arrived.shrink();
                 let _released = p.io.shrink_idle_queues();
                 #[cfg(test)]
                 start::census_shrink(_released);
@@ -15313,6 +15295,10 @@ impl Runtime<'_> {
         // The deferral lets the broker read; it lasts the grace of
         // `Peer::read_grace` unless a packet is recorded: bytes that frame
         // no packet (TLS records without application data) do not hold it.
+        // A transport that has stopped reading, its lane full, may take
+        // longer: while bytes wait there (`Connection::leaves_unread`), a
+        // packet has reached the server and only the broker has not looked at
+        // it, so the grace has not begun.
         // A deferred deadline is judged again a step later
         // (`READ_DEFER_STEP`), not at the next pass: its instant, the same
         // here and in the index (`Peer::keep_alive_at`, `Peer::connect_at`),
@@ -15328,14 +15314,15 @@ impl Runtime<'_> {
         let judged = expired;
         let expired = expired.filter(|&code| match code {
             "keep_alive" => !self.peers.get_mut(&generation).is_some_and(|p| {
+                let unread = p.io.leaves_unread();
                 p.io.may_have_heard_since(heard_mark)
-                    && (p.read_grace(last_heard_or_pkt, now, started)
+                    && (p.read_grace(last_heard_or_pkt, now, started, unread)
                         || p.io.heard_mark() != heard_mark)
             }),
             "connect_deadline" => !self.peers.get_mut(&generation).is_some_and(|p| {
                 !p.connect_taken()
                     && (heard_mark != 0 || p.io.may_have_heard_since(heard_mark))
-                    && (p.read_grace(p.created_instant(started), now, started)
+                    && (p.read_grace(p.created_instant(started), now, started, false)
                         || p.io.heard_mark() != heard_mark)
             }),
             _ => true,
@@ -15517,6 +15504,8 @@ impl Runtime<'_> {
                             self.written_complete(effect, connection, bytes)?;
                             #[cfg(feature = "model-trace")]
                             self.trace_collect(effect, connection, "Complete");
+                        } else if let Some(peer) = self.peers.get_mut(&generation) {
+                            peer.arrived.has_left(bytes);
                         }
                     }
                     net::Written::Failed { correlation, code } => {
@@ -15730,13 +15719,7 @@ impl Runtime<'_> {
         else {
             return Err(Failure::plain("deferred_publish_kind"));
         };
-        let (id_raw, qos_val, ingress_order, wire, since) = (
-            id.get(),
-            *qos,
-            deferred.ingress_order,
-            deferred.wire,
-            deferred.since,
-        );
+        let (id_raw, qos_val, ingress_order) = (id.get(), *qos, deferred.ingress_order);
         if peer
             .receiving_mut()
             .publish_qos(id_raw, ingress_order, qos_val)
@@ -15754,8 +15737,6 @@ impl Runtime<'_> {
                 ingress_order: deferred.ingress_order,
                 packet: deferred.packet,
             })?;
-        } else if wire && crate::mono::since(since) > Duration::from_millis(500) {
-            self.close_decided(generation, "wire_progress_deadline")?;
         }
         Ok(())
     }
@@ -15810,7 +15791,6 @@ impl Runtime<'_> {
             && pending.terminal.is_none()
             && let Some(id) = id
             && let Some(peer) = self.peers.get_mut(&generation)
-            && peer.version == Some(codec::Version::V311)
             && let Some(window) = peer.receiving.as_mut()
         {
             window.pubrec_written(id, pending.receive_serial);
@@ -16214,6 +16194,8 @@ struct StepFacts {
     /// issuing a fenced end again, a recovery): the live lifecycle is
     /// watched across it however quiet the queue.
     may_raise_lifecycle: bool,
+    /// A packet, and its ingress order.
+    packet: Option<(ConnectionGeneration, u64)>,
     business: Option<ConnectionGeneration>,
     ready_work: Option<(SessionId, bool)>,
     observed_puback: Option<(ConnectionKey, OutboundPacketId, u8, PubackTarget)>,
@@ -16666,6 +16648,8 @@ fn nz(v: u32) -> NonZeroU32 {
     NonZeroU32::new(v).expect("fixed nonzero budget")
 }
 
+mod arrived;
+mod behind;
 mod lane;
 // The pure functions of the lifecycle choice are its specification: the
 // check of every test build recomputes each decision with them, and the
@@ -16688,6 +16672,8 @@ pub(crate) mod timers;
 pub(crate) mod turns;
 mod wait_bound;
 pub(crate) mod waiting_frames;
+use arrived::Arrived;
+use behind::Behind;
 use lane::{Closes, Lane, Ordered, Park, Releases, Results};
 use peer_deadlines::{PeerDeadline, PeerDeadlines};
 use retiring::Retiring;

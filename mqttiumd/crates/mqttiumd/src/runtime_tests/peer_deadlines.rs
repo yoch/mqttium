@@ -89,81 +89,15 @@ fn owe_idle_shrink(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) 
     runtime.settle_peer_deadlines(crate::mono::now());
 }
 
-/// Makes `generation` wait with a publication whose window is held by a
-/// frame whose write is not reported, since `since`. `full`: the window
-/// refuses it.
-fn defer_on_the_wire(
-    runtime: &mut Runtime<'_>,
-    generation: ConnectionGeneration,
-    since: Instant,
-    full: bool,
-) {
+/// Makes `generation` keep a publication that its window takes, and that
+/// waits for room.
+fn defer(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) {
     let peer = runtime.peers.get_mut(&generation).unwrap();
-    if full {
-        let window = peer.receiving_mut();
-        for id in 1..=crate::receiving::MAXIMUM as u16 {
-            window
-                .publish_qos(id, u64::from(id), Qos::AtLeastOnce)
-                .unwrap();
-        }
-    }
     peer.cold_mut().deferred_publish = Some(DeferredPublish {
         packet: publication(200),
         ingress_order: 1_000,
-        since,
-        wire: true,
     });
     runtime.pending_peers.insert(generation);
-}
-
-/// A publication that waits on the wire past its 500 ms deadline while
-/// its window still refuses it is closed although the ordinary lane is
-/// full: the retry that would queue it needs room, the deadline does not.
-#[test]
-fn a_waiting_publication_past_its_wire_deadline_is_closed_under_a_full_lane() {
-    with_runtime(128, |runtime, _| {
-        let (generation, _socket) = established(runtime, b"wire-full-lane", 0);
-        let since = crate::mono::now() - Duration::from_millis(600);
-        defer_on_the_wire(runtime, generation, since, true);
-        fill_ordinary_inputs(runtime, generation);
-        assert_eq!(runtime.ordinary_room(), 0, "the ordinary lane is full");
-        for _ in 0..2 {
-            runtime.connections().unwrap();
-        }
-        let closed = ended(runtime, generation);
-        runtime.inputs.clear();
-        assert!(
-            closed,
-            "a publication 600 ms past its wire deadline keeps its connection open behind a full lane"
-        );
-    });
-}
-
-/// A packet that does not decode waits behind a publication past its wire
-/// deadline. The DISCONNECT that refuses it is sent, although the deadline is
-/// due in the visit that finds it.
-#[test]
-fn a_refusal_decided_at_the_wire_deadline_is_sent() {
-    let reason = codec::decode_for(codec::Version::V5, 0xc0, &[0], BOUNDS)
-        .expect_err("a PINGREQ with a payload does not decode")
-        .reason_code();
-    with_runtime(128, |runtime, _| {
-        let (generation, mut socket) = established(runtime, b"wire-refusal", 0);
-        let now = crate::mono::now();
-        defer_on_the_wire(runtime, generation, now - Duration::from_millis(600), true);
-        let observed = Ok(MessageTime { logical: 0 });
-        let peer = runtime.peers.get_mut(&generation).unwrap();
-        peer.keep_behind((0xc0, vec![0].into(), observed)).unwrap();
-        // It cannot leave before the end of that visit.
-        peer.io.hold_output(true);
-        runtime.settle_peer_deadlines(now);
-        until(runtime, |r| r.peers[&generation].closing().is_some());
-        let peer = &runtime.peers[&generation];
-        assert_eq!(peer.retire_code(), None, "its transport is closed first");
-        peer.io.hold_output(false);
-        assert_eq!(served_frame(runtime, &mut socket), (0xe0, vec![reason, 0]));
-        until(runtime, |r| !r.peers.contains_key(&generation));
-    });
 }
 
 /// A connection that never sends its CONNECT is closed for its CONNECT
@@ -319,153 +253,58 @@ fn a_blocked_connack_keeps_the_connect_deadline() {
 /// Alive of one connection closes it while the other's waiting
 /// publication, which its window would now take, waits for room. The
 /// blocked one neither hides the other nor makes the coordinator wait
-/// zero: its wire progress deadline fired once and is no longer held, and
-/// the wait after the passes ends later than now. Once room returns, the
-/// publication is taken.
+/// zero: the wait after the passes ends later than now. Once room returns,
+/// the publication is taken.
 #[test]
 fn a_due_obligation_blocked_on_a_full_lane_neither_hides_another_nor_spins() {
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
-        blocked_on_a_full_lane(runtime);
-    });
-}
-
-/// The case of `a_due_obligation_blocked_on_a_full_lane_neither_hides_another_nor_spins`.
-fn blocked_on_a_full_lane(runtime: &mut Runtime<'_>) {
-    let (silent, _silent_socket) = established(runtime, b"due-silent", 1);
-    let (waiting, _waiting_socket) = established(runtime, b"due-waiting", 0);
-    let clock = crate::mono::Frozen::at(Instant::now());
-    defer_on_the_wire(runtime, waiting, clock.now(), false);
-    clock.advance(Duration::from_millis(1600));
-    fill_ordinary_inputs(runtime, waiting);
-    let queued = runtime.inputs.len();
-    for _ in 0..3 {
-        runtime.connections_at(clock.now()).unwrap();
-    }
-    let now = clock.now();
-    let held = entries_of(runtime, waiting);
-    // The connections' part of the wait: the passes above visit the
-    // connections only, so a sweep or a scan may be due by now.
-    let wait = runtime.peer_deadlines.earliest();
-    let closed = ended(runtime, silent);
-    let parked = runtime.peers[&waiting].deferred_publish().is_some();
-    let obligations = runtime.tick_obligations(now);
-    // Room returns: the publication is taken.
-    assert!(queued > 0);
-    runtime.inputs.clear();
-    assert!(closed, "the silent connection is open");
-    assert!(
-        !ended(runtime, waiting),
-        "the waiting publication's window takes it: no reason to close"
-    );
-    assert!(parked, "the publication was queued into a full lane");
-    assert!(
-        held.iter()
-            .all(|(kind, _)| *kind != PeerDeadline::DeferredWire),
-        "the wire progress deadline that fired is held again: {held:?}"
-    );
-    assert!(
-        wait.is_none_or(|until| until > now),
-        "the wait after the passes ends {:?} before now",
-        wait.map(|until| now.saturating_duration_since(until))
-    );
-    assert!(
-        obligations
-            .iter()
-            .all(|(name, _)| !PEER_OBLIGATIONS.contains(name)),
-        "a connection's deadline still needs the tick: {obligations:?}"
-    );
-    runtime.connections_at(clock.now()).unwrap();
-    assert!(
-        runtime
-            .peers
-            .get(&waiting)
-            .is_some_and(|peer| peer.deferred_publish().is_none()),
-        "the publication still waits once room returned"
-    );
-    runtime.inputs.clear();
-}
-
-/// The witness above rejects a wire progress deadline that fires again at
-/// every pass: with its firing left unrecorded, the entry is held again
-/// past.
-#[test]
-fn the_full_lane_witness_rejects_a_wire_deadline_that_fires_again() {
-    with_runtime(128, |runtime, _| {
-        let _uncapped = Uncapped::on();
-        set_planted(Planted::WireRefires);
-        let message = panic_of(|| blocked_on_a_full_lane(runtime));
-        set_planted(Planted::None);
-        runtime.inputs.clear();
-        assert!(
-            message
-                .as_deref()
-                .is_some_and(|m| m.contains("is held again")),
-            "a wire deadline firing at every pass passed the witness: {message:?}"
-        );
-    });
-}
-
-/// A waiting publication whose window still refuses it, behind retained
-/// output while the ordinary lane has room: output backpressure skips the
-/// retry, and the wire progress deadline alone closes the connection,
-/// not at 500 ms, one nanosecond after.
-#[test]
-fn retained_output_does_not_postpone_the_wire_deadline() {
-    with_runtime(128, |runtime, _| {
+        let (silent, _silent_socket) = established(runtime, b"due-silent", 1);
+        let (waiting, _waiting_socket) = established(runtime, b"due-waiting", 0);
         let clock = crate::mono::Frozen::at(Instant::now());
-        let (generation, _client) = established(runtime, b"wire-retained", 0);
-        // The output lane of the client has no room: a full substitute.
-        let (full, _queued) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
-        for _ in 0..net::OUTPUT_SLOTS {
-            full.try_send(net::Write {
-                expiry: None,
-                correlation: None,
-                bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
-                payload: None,
-                report: net::WriteReport::Complete,
-                live: None,
-            })
-            .unwrap();
+        defer(runtime, waiting);
+        clock.advance(Duration::from_millis(1600));
+        fill_ordinary_inputs(runtime, waiting);
+        let queued = runtime.inputs.len();
+        for _ in 0..3 {
+            runtime.connections_at(clock.now()).unwrap();
         }
-        let original = std::mem::replace(
-            &mut runtime.peers.get_mut(&generation).unwrap().io.outgoing,
-            full.into(),
-        );
-        runtime
-            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
-            .unwrap();
-        until(runtime, |r| {
-            r.inputs.is_empty() && r.peers[&generation].blocked_output().is_some()
-        });
-        let since = clock.now();
-        defer_on_the_wire(runtime, generation, since, true);
-        runtime.connections_at(since).unwrap();
-        assert!(runtime.ordinary_room() > 0, "the ordinary lane is full");
+        let now = clock.now();
+        // The connections' part of the wait: the passes above visit the
+        // connections only, so a sweep or a scan may be due by now.
+        let wait = runtime.peer_deadlines.earliest();
+        let closed = ended(runtime, silent);
+        let parked = runtime.peers[&waiting].deferred_publish().is_some();
+        let obligations = runtime.tick_obligations(now);
+        // Room returns: the publication is taken.
+        assert!(queued > 0);
+        runtime.inputs.clear();
+        assert!(closed, "the silent connection is open");
         assert!(
-            entries_of(runtime, generation).contains(&(
-                PeerDeadline::DeferredWire,
-                since + Duration::from_millis(500) + Duration::from_nanos(1)
-            )),
-            "the wire progress deadline is not held at 500 ms: {:?}",
-            entries_of(runtime, generation)
+            !ended(runtime, waiting),
+            "the waiting publication's window takes it: no reason to close"
         );
-        clock.advance(Duration::from_millis(500));
-        runtime.connections_at(clock.now()).unwrap();
-        let survived = !ended(runtime, generation);
-        let retained = runtime.peers[&generation].blocked_output().is_some();
-        clock.advance(Duration::from_nanos(1));
-        runtime.connections_at(clock.now()).unwrap();
-        let closed = ended(runtime, generation);
-        if let Some(peer) = runtime.peers.get_mut(&generation) {
-            peer.io.outgoing = original;
-        }
-        assert!(survived, "closed at 500 ms");
-        assert!(retained, "the output is no longer retained");
+        assert!(parked, "the publication was queued into a full lane");
         assert!(
-            closed,
-            "a publication past its wire deadline keeps its connection open behind retained output"
+            wait.is_none_or(|until| until > now),
+            "the wait after the passes ends {:?} before now",
+            wait.map(|until| now.saturating_duration_since(until))
         );
+        assert!(
+            obligations
+                .iter()
+                .all(|(name, _)| !PEER_OBLIGATIONS.contains(name)),
+            "a connection's deadline still needs the tick: {obligations:?}"
+        );
+        runtime.connections_at(clock.now()).unwrap();
+        assert!(
+            runtime
+                .peers
+                .get(&waiting)
+                .is_some_and(|peer| peer.deferred_publish().is_none()),
+            "the publication still waits once room returned"
+        );
+        runtime.inputs.clear();
     });
 }
 
@@ -770,14 +609,12 @@ fn the_oracle_rejects_a_missing_keep_alive_masked_or_past() {
     });
 }
 
-/// The one-shot deadlines are observed apart from the flags the index
-/// keeps: a TLS grace entered, or a publication waiting on the wire,
-/// recorded as fired but never held, is rejected.
+/// The one-shot deadline is observed apart from the flag the index keeps: a
+/// TLS grace entered, recorded as fired but never held, is rejected.
 #[test]
 fn the_oracle_rejects_a_one_shot_deadline_recorded_as_fired_unheld() {
     with_runtime(128, |runtime, _| {
         let (grace, _grace_socket) = established(runtime, b"grace-unheld", 0);
-        let (wire, _wire_socket) = established(runtime, b"wire-unheld", 0);
         let now = crate::mono::now();
         let peer = runtime.peers.get_mut(&grace).unwrap();
         peer.decide_close_for_test("normal_disconnect", now);
@@ -785,36 +622,23 @@ fn the_oracle_rejects_a_one_shot_deadline_recorded_as_fired_unheld() {
         cold.tls_grace = true;
         cold.grace_entered = true;
         runtime.pending_peers.insert(grace);
-        defer_on_the_wire(runtime, wire, now, true);
         set_planted(Planted::OneShotForgotten);
         runtime.settle_peer_deadlines(now);
         set_planted(Planted::None);
-        let mut passed = Vec::new();
-        for (generation, kind) in [(grace, "TlsGrace"), (wire, "DeferredWire")] {
-            let message = oracle_at(runtime, now);
-            if message.is_none_or(|m| {
-                !m.contains(&format!(
-                    "connection {} owes a deadline ({kind})",
-                    generation.get()
-                ))
-            }) {
-                passed.push(kind);
-            }
-            // Held, the connection passes.
-            let peer = runtime.peers.get_mut(&generation).unwrap();
-            peer.cold_mut().tls_grace = kind == "TlsGrace";
-            peer.cold_mut().wire_fired = None;
-            runtime.pending_peers.insert(generation);
-            runtime.settle_peer_deadlines(now);
-        }
+        let message = oracle_at(runtime, now);
         assert!(
-            passed.is_empty(),
-            "a one-shot deadline recorded as fired passed the oracle: {passed:?}"
+            message.as_deref().is_some_and(|m| m.contains(&format!(
+                "connection {} owes a deadline (TlsGrace)",
+                grace.get()
+            ))),
+            "a one-shot deadline recorded as fired passed the oracle: {message:?}"
         );
+        // Held, the connection passes.
+        runtime.peers.get_mut(&grace).unwrap().cold_mut().tls_grace = true;
+        runtime.pending_peers.insert(grace);
+        runtime.settle_peer_deadlines(now);
         assert_eq!(oracle_at(runtime, now), None);
-        for generation in [grace, wire] {
-            runtime.close(generation, "test_end").unwrap();
-        }
+        runtime.close(grace, "test_end").unwrap();
     });
 }
 

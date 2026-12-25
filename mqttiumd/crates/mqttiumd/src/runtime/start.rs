@@ -2881,7 +2881,7 @@ pub(super) fn run_inner_with(
                 "max_client_id_bytes": limits.settings.max_client_id_bytes,
                 "max_topic_bytes": limits.settings.max_topic_bytes,
                 "max_payload_bytes": crate::writer::MAX_PAYLOAD,
-                "receive_maximum": crate::receiving::MAXIMUM,
+                "receive_maximum": limits.settings.window(),
                 "max_exchange_slots": capacities.exchange_slots(),
                 "input_slots": net::INPUT_SLOTS,
                 "output_slots": net::OUTPUT_SLOTS,
@@ -3241,7 +3241,7 @@ pub(super) fn runtime_on_boot<'a>(
             max_routes: nz(capacities.subscriptions),
             max_exchanges: nz(capacities.exchange_slots()),
             max_deliveries: nz(capacities.delivery_table()),
-            session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
+            session_qos2_exchanges: nz(capacities.exchanges.into()),
             account: AccountId::new(1),
             outgoing_bytes: limits.settings.outgoing_bytes,
             payload_bytes: PayloadBytes::new(accepting - accepting_retained),
@@ -3371,7 +3371,14 @@ pub(super) fn runtime_on_boot<'a>(
         topic_cache: codec::TopicCache::new(),
         ready_peers,
         room_wanted: true,
-        arriving: Arc::new(net::Arriving::new(limits.settings.arriving_bytes)),
+        input_room: Arc::new(
+            net::InputRoom::new(
+                usize::try_from(limits.settings.arriving_bytes).unwrap_or(usize::MAX),
+                net::PACKET_ROOM,
+            )
+            .with_reserve(),
+        ),
+        admitted_of: Vec::new(),
         ready_raw: Vec::new(),
         pending_peers: PendingPeers::new(sessions),
         capacity_waiters: 0,

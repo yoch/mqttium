@@ -21,7 +21,7 @@
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
-      "test": "a_ninth_qos2_message_does_not_hold_the_end"
+      "test": "a_qos2_message_over_the_window_does_not_hold_the_end"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
@@ -132,7 +132,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/ends_take_their_turn.rs",
-          "test": "a_ninth_qos2_message_does_not_hold_the_end"
+          "test": "a_qos2_message_over_the_window_does_not_hold_the_end"
         }
       ],
       "allow_deadlock": "no state deadlocks: a connection that is gone can always come back; the flag is what a liveness counterexample asks for"

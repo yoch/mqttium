@@ -2134,7 +2134,10 @@ fn tls_read_to_end(
 }
 
 /// The close codes journalled for `generation`.
-fn closed_codes(directory: &Path, generation: ConnectionGeneration) -> Vec<serde_json::Value> {
+pub(super) fn closed_codes(
+    directory: &Path,
+    generation: ConnectionGeneration,
+) -> Vec<serde_json::Value> {
     let key = generation.get().to_string();
     journal_of(directory, "connection_closed")
         .into_iter()
