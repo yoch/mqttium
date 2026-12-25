@@ -1934,9 +1934,12 @@ not decode, a commit whose outcome is not known, and in
 that failed, a directory sync owed or a stall.
 
 While the purge of a reload waits, the new rules stay in force. No stored
-message they revoke starts to be sent, whatever its QoS, and no live one:
-only those a subscriber was already being sent when they came into force
-finish. A CONNECT
+message they revoke starts to be sent, and no live one, with two exceptions:
+what a subscriber was already being sent when they came into force finishes,
+and so does a QoS 1 or 2 message that had its Packet Identifier by then. The
+broker gives one to as many messages as the Receive Maximum of the subscriber
+allows, and to as many more, 8 at least and 256 at most: these are ready when a
+PUBACK or a PUBCOMP comes. A CONNECT
 the reload holds stays held up to its deadline. `policy_reload_deferred` is
 recorded once per stall, not at each attempt, and `policy_reload_completed`
 once the purge has ended by itself. A clock checkpoint deferred long enough

@@ -1146,6 +1146,58 @@ impl InlineClaimPlans {
     }
 }
 
+/// The receivers for which a message, a Will too, is stored without a claim.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct Unclaimed {
+    /// They read it from the store once it is committed.
+    read: alloc::vec::Vec<FromStore>,
+    /// Memory keeps it for them.
+    kept: alloc::vec::Vec<Keep>,
+}
+
+impl Unclaimed {
+    /// None if there is none.
+    fn boxed(
+        read: alloc::vec::Vec<FromStore>,
+        kept: alloc::vec::Vec<Keep>,
+    ) -> Option<alloc::boxed::Box<Self>> {
+        (!read.is_empty() || !kept.is_empty()).then(|| alloc::boxed::Box::new(Self { read, kept }))
+    }
+}
+
+/// A receiver that reads a message from the store.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FromStore {
+    session: SessionId,
+    /// At which it was chosen.
+    revision: Revision,
+    /// It is absent, and gets the message at QoS 0 (`qos0_queue`).
+    at_qos0: bool,
+}
+
+impl From<&routing::Selected> for FromStore {
+    fn from(target: &routing::Selected) -> Self {
+        Self {
+            session: target.session,
+            revision: target.revision,
+            at_qos0: target.qos == Qos::AtMostOnce,
+        }
+    }
+}
+
+/// A message that memory keeps while it is stored (`Owner::plan_keep`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Keep {
+    target_index: u32,
+    target: SessionId,
+    target_revision: Revision,
+    qos: Qos,
+    /// The RETAIN bit of its copy.
+    retain: bool,
+    /// It comes after a gap (`Deliveries::place_behind`).
+    behind: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum InlineSlotOutcome {
     Committed {
@@ -1201,7 +1253,7 @@ enum Change {
         cost: Credits,
         in_flight: InFlight,
         inline_claims: InlineClaimPlans,
-        dirty_targets: Option<alloc::boxed::Box<[Unclaimed]>>,
+        unclaimed: Option<alloc::boxed::Box<Unclaimed>>,
     },
     /// The admission of the exchange is known committed.
     Committed {
@@ -1287,26 +1339,6 @@ enum Change {
         slot: usize,
         pubrel: (ConnectionGeneration, u64),
     },
-}
-
-/// A receiver that an admission stores a delivery for without a claim.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Unclaimed {
-    session: SessionId,
-    /// At which it was chosen.
-    revision: Revision,
-    /// It is absent, and gets the message at QoS 0 (`qos0_queue`).
-    at_qos0: bool,
-}
-
-impl From<&routing::Selected> for Unclaimed {
-    fn from(target: &routing::Selected) -> Self {
-        Self {
-            session: target.session,
-            revision: target.revision,
-            at_qos0: target.qos == Qos::AtMostOnce,
-        }
-    }
 }
 
 /// The effects of a plan: at most `MAX_TRANSITION_EFFECTS`, in the order of
@@ -1728,8 +1760,7 @@ pub struct Owner {
     last_delegated_rejected: Option<DelegatedInlineBatch>,
     last_delegated_qos0: Option<DelegatedQos0Batch>,
     last_finished_delivery: Option<(SessionId, Option<OutboundPacketId>)>,
-    non_inline_targets_by_op:
-        ScopedSeqMap<OperationId, (PublicationId, alloc::vec::Vec<Unclaimed>)>,
+    non_inline_targets_by_op: ScopedSeqMap<OperationId, (PublicationId, Unclaimed)>,
     /// How many of them have too many targets for the listed kinds
     /// (`Self::wide_commands_full`).
     wide_admissions: usize,
@@ -2409,7 +2440,8 @@ impl Owner {
         }
         if let Some(old) = replaced {
             self.keep_discovery_of(session, old);
-            // What it held goes with it: the next one reads it back.
+            // What it held goes with it, but for a message whose store has not
+            // answered yet: the next one reads it back.
             self.pubsub.deliveries.evict_session(session, None, 0);
         }
         if let Some(new) = connection {
@@ -4639,9 +4671,9 @@ impl Owner {
             receipt_slots: ReceiptSlots::new(1),
         };
         let packed = receivers::packed(targets, selected.iter(), *retain)?;
-        let (inline_claims, dirty_targets) = if packed.is_some() {
-            // No copy is claimed with the message: every receiver reads its
-            // own from the store.
+        let (inline_claims, unclaimed) = if packed.is_some() {
+            // No copy is claimed with the message nor kept in memory: every
+            // receiver reads its own from the store.
             (InlineClaimPlans::None, Self::unclaimed_of(&selected))
         } else {
             let bytes = || pubsub::carried_bytes(topic, payload, properties.as_deref());
@@ -4742,7 +4774,7 @@ impl Owner {
             cost,
             in_flight,
             inline_claims,
-            dirty_targets,
+            unclaimed,
         })
     }
 
@@ -4822,7 +4854,7 @@ impl Owner {
         length: u64,
         bytes: impl FnOnce() -> u64,
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
-    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
+    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<Unclaimed>>) {
         if !self.delegated_deliveries {
             return self.local_claims(selected, (retain, expires), bytes());
         }
@@ -4846,9 +4878,9 @@ impl Owner {
         (retain, expires): (bool, bool),
         length: u64,
         oracle: &mut dyn InlineClaimOracle,
-    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
+    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<Unclaimed>>) {
         let mut plans = alloc::vec::Vec::with_capacity(selected.len());
-        let mut unclaimed = alloc::vec::Vec::new();
+        let mut read = alloc::vec::Vec::new();
         for (idx, target) in selected.iter().enumerate() {
             if target.qos != Qos::AtMostOnce
                 && self.session_claimable(target.session)
@@ -4857,26 +4889,27 @@ impl Owner {
             {
                 plans.push(InlineClaimPlan::new(target_index, target, retain, place));
             } else {
-                unclaimed.push(Unclaimed::from(target));
+                read.push(FromStore::from(target));
             }
         }
         (
             InlineClaimPlans::from_vec(plans),
-            (!unclaimed.is_empty()).then(|| unclaimed.into_boxed_slice()),
+            Unclaimed::boxed(read, alloc::vec::Vec::new()),
         )
     }
 
     /// The inline claims the owner plans when it keeps its deliveries:
     /// the only target when it can be claimed or, with several targets,
     /// each one that can while the delivery table has a free row and the
-    /// payload budget room for it. The other targets are read from the
+    /// payload budget room for it. For the others the message is stored, and
+    /// memory keeps it if it can (`Self::plan_keep`). The rest read it from the
     /// store after the commit.
     fn local_claims(
         &self,
         selected: &routing::Selection,
         (retain, expires): (bool, bool),
         bytes: u64,
-    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<[Unclaimed]>>) {
+    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<Unclaimed>>) {
         if selected.len() == 1
             && let Some(only) = selected.iter().next().copied()
             && let Some(place) = self.plan_inline_claim(only, bytes, expires)
@@ -4884,42 +4917,56 @@ impl Owner {
             let plan = InlineClaimPlan::new(0, &only, retain, place);
             return (InlineClaimPlans::One(plan), None);
         }
-        if selected.len() <= 1 || !self.inline_claims_globally_allowed() {
+        if selected.len() == 0 || !self.inline_claims_globally_allowed() {
             return (InlineClaimPlans::None, Self::unclaimed_of(selected));
         }
         let mut remaining_slots = self.pubsub.free_rows();
         let mut running_bytes = self.pubsub.taken_bytes();
-        let mut plans = alloc::vec::Vec::with_capacity(selected.len());
-        let mut unclaimed = alloc::vec::Vec::new();
+        let several = selected.len() > 1;
+        let mut plans = alloc::vec::Vec::with_capacity(if several { selected.len() } else { 0 });
+        let mut read = alloc::vec::Vec::new();
+        let mut kept = alloc::vec::Vec::new();
         for (idx, target) in selected.iter().enumerate() {
-            if let Ok(target_index) = u16::try_from(idx)
-                && remaining_slots > 0
-                && self.pubsub.has_room(running_bytes, bytes)
+            let room = remaining_slots > 0 && self.pubsub.has_room(running_bytes, bytes);
+            // The only target was refused its claim above.
+            if room
+                && several
+                && let Ok(target_index) = u16::try_from(idx)
                 && let Some(place) =
                     self.plan_inline_claim_target(*target, (running_bytes, bytes), expires)
             {
-                remaining_slots -= 1;
-                running_bytes = running_bytes.saturating_add(bytes);
                 plans.push(InlineClaimPlan::new(target_index, target, retain, place));
+            } else if room
+                && remaining_slots > crate::contract::pubsub::WORK_PAGE_LIMIT as usize
+                && let Ok(target_index) = u32::try_from(idx)
+                && let Some(behind) = self.plan_keep(*target, (running_bytes, bytes))
+            {
+                kept.push(Keep {
+                    target_index,
+                    target: target.session,
+                    target_revision: target.revision,
+                    qos: target.qos,
+                    retain: retain && target.rap,
+                    behind,
+                });
             } else {
-                unclaimed.push(Unclaimed::from(target));
+                read.push(FromStore::from(target));
+                continue;
             }
+            remaining_slots -= 1;
+            running_bytes = running_bytes.saturating_add(bytes);
         }
         (
             InlineClaimPlans::from_vec(plans),
-            (!unclaimed.is_empty()).then(|| unclaimed.into_boxed_slice()),
+            Unclaimed::boxed(read, kept),
         )
     }
 
-    /// Every selected target, read from the store after the commit; none
-    /// when nothing is selected.
-    fn unclaimed_of(selected: &routing::Selection) -> Option<alloc::boxed::Box<[Unclaimed]>> {
-        if selected.len() == 0 {
-            return None;
-        }
-        let mut unclaimed = alloc::vec::Vec::with_capacity(selected.len());
-        unclaimed.extend(selected.iter().map(Unclaimed::from));
-        Some(unclaimed.into_boxed_slice())
+    /// Every selected target, which reads the message from the store after the
+    /// commit; none when nothing is selected.
+    fn unclaimed_of(selected: &routing::Selection) -> Option<alloc::boxed::Box<Unclaimed>> {
+        let read = selected.iter().map(FromStore::from).collect();
+        Unclaimed::boxed(read, alloc::vec::Vec::new())
     }
 
     /// The claims of a recipe that names several inline claims.
@@ -4933,12 +4980,13 @@ impl Owner {
 
     /// The command `operation` is given to the store: the copies of `message`,
     /// its topic, payload, expiry and properties, wait for its answer with their
-    /// `claims`.
+    /// `claims`, and those `kept` in memory without one.
     fn apply_claims(
         &mut self,
         operation: OperationId,
         publication: PublicationId,
         claims: InlineClaimPlans,
+        kept: &[Keep],
         message: (
             SharedBytes,
             SharedBytes,
@@ -4966,6 +5014,21 @@ impl Owner {
             };
             self.delegated_inline_by_op.insert(operation, batch);
             return Ok(());
+        }
+        for &keep in kept {
+            self.apply_keep(
+                operation,
+                publication,
+                keep,
+                topic.clone(),
+                payload.clone(),
+                expiry,
+                properties.clone(),
+            )?;
+            // Its claim does not wait for the answer.
+            if !keep.behind {
+                self.push_inline_ready_target(keep.target);
+            }
         }
         match claims {
             InlineClaimPlans::None => {}
@@ -6113,14 +6176,18 @@ impl Owner {
             }
             _ => None,
         };
-        // An inline claim takes the PUBLISH's bytes when it is applied: the
-        // command then shares them.
+        // An inline claim takes the PUBLISH's bytes when it is applied, and so
+        // does a message that memory keeps: the command then shares them.
         let admitted = match &*change {
             Change::Admit {
                 in_flight,
                 inline_claims,
+                unclaimed,
                 ..
-            } => Some((in_flight.answers.persist, inline_claims.is_empty())),
+            } => {
+                let kept = unclaimed.as_ref().is_some_and(|u| !u.kept.is_empty());
+                Some((in_flight.answers.persist, inline_claims.is_empty() && !kept))
+            }
             _ => None,
         };
         if let Some((persist, false)) = admitted {
@@ -6206,16 +6273,17 @@ impl Owner {
             }
         }
         if let Some((operation, committed)) = draft.non_inline_resolved
-            && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
+            && let Some((publication, Unclaimed { read, kept })) =
+                self.non_inline_targets_by_op.remove(&operation)
         {
-            self.wide_admissions -= usize::from(targets.len() >= MIN_WIDE_TARGETS);
+            self.wide_admissions -= usize::from(read.len() >= MIN_WIDE_TARGETS);
             self.pubsub
-                .close_stored(publication, targets.iter().map(|to| to.session));
-            for Unclaimed {
+                .close_stored(publication, read.iter().map(|to| to.session));
+            for FromStore {
                 session: target,
                 at_qos0,
                 ..
-            } in targets
+            } in read
             {
                 if at_qos0 {
                     self.pubsub.stored_qos0.remove_one(target);
@@ -6236,6 +6304,9 @@ impl Owner {
                         self.last_step_may_unblock_work = true;
                     }
                 }
+            }
+            for keep in kept {
+                self.kept_answered(operation, publication, keep, committed);
             }
         }
         if after && let Some(released) = draft.released {
@@ -6322,11 +6393,9 @@ impl Owner {
                 if self.message_now.replace(now).is_none() {
                     self.wake_replays();
                 }
-                let mut evicted = alloc::vec::Vec::new();
-                self.pubsub.evict_expired_cache(now, &mut evicted);
                 // A copy evicted in front of a sendable one leaves its
                 // session work: it is named, as every removal names it.
-                for target in evicted {
+                for target in self.evict_expired_cache(now) {
                     if !self.session_provably_idle_work(target) {
                         self.push_ready_target_once(target);
                     }
@@ -6370,7 +6439,7 @@ impl Owner {
                 cost,
                 in_flight,
                 inline_claims,
-                dirty_targets,
+                unclaimed,
             } => {
                 // The one that its client has forgotten, at QoS 1
                 // (`belongs_to`). Its command goes on, for its receivers.
@@ -6421,7 +6490,9 @@ impl Owner {
                     digest,
                     replaced: false,
                 })?;
-                if !inline_claims.is_empty() {
+                let Unclaimed { read, kept } =
+                    unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
+                if !inline_claims.is_empty() || !kept.is_empty() {
                     let Some(Input::Packet {
                         packet:
                             InboundPacket::Publish {
@@ -6437,15 +6508,14 @@ impl Owner {
                         return Err(STALE);
                     };
                     let message = (topic, payload, expiry, properties);
-                    self.apply_claims(op, publication, inline_claims, message)?;
+                    self.apply_claims(op, publication, inline_claims, &kept, message)?;
                 }
-                if let Some(dirty_targets) = dirty_targets {
-                    let dirty_targets = dirty_targets.into_vec();
-                    for &Unclaimed {
+                if !read.is_empty() {
+                    for &FromStore {
                         session: target,
                         at_qos0,
                         ..
-                    } in &dirty_targets
+                    } in &read
                     {
                         if at_qos0 {
                             self.pubsub.stored_qos0.add_one(target);
@@ -6458,12 +6528,14 @@ impl Owner {
                         self.mark_session_dirty(target, false);
                     }
                     self.pubsub
-                        .open_stored(publication, dirty_targets.iter().map(|to| to.session));
-                    let wide = dirty_targets.len() >= MIN_WIDE_TARGETS;
+                        .open_stored(publication, read.iter().map(|to| to.session));
+                    let wide = read.len() >= MIN_WIDE_TARGETS;
                     self.wide_admissions += usize::from(wide);
                     self.message_went(wide);
+                }
+                if !read.is_empty() || !kept.is_empty() {
                     self.non_inline_targets_by_op
-                        .insert(op, (publication, dirty_targets));
+                        .insert(op, (publication, Unclaimed { read, kept }));
                 }
             }
             Change::Committed { slot, admission } => {

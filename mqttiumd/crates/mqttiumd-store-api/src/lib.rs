@@ -1277,7 +1277,9 @@ pub fn work_row(
 pub struct WorkPage {
     pub items: BoundedVec<WorkItem>,
     /// Where the next page starts; `None` when this page is the last, or
-    /// when it is empty for want of bytes (`left_out`).
+    /// when it is empty for want of bytes (`left_out`). The place of the row
+    /// that the read names as its end, when the page has met it: it shows all
+    /// that comes before, and that row is not in it.
     pub next: Option<WorkCursor>,
     /// The bytes that the row after the last one of the page needs, when
     /// the page ends there because they did not fit; 0 otherwise.
@@ -1913,15 +1915,23 @@ pub trait DurableStore {
         after: Option<WorkCursor>,
         limit: usize,
     ) -> Result<WorkPage, ReadError> {
-        self.read_work_within(session, after, limit, ReadBudget::PAGE.max_bytes as u64)
+        self.read_work_within(
+            session,
+            after,
+            None,
+            limit,
+            ReadBudget::PAGE.max_bytes as u64,
+        )
     }
 
     /// `read_work`, whose page ends before the row that would pass `bytes`
-    /// (`WorkPage::left_out`).
+    /// (`WorkPage::left_out`), and before the row `until`, whatever the number
+    /// of rows and of bytes it has by then.
     fn read_work_within(
         &self,
         _session: SessionId,
         _after: Option<WorkCursor>,
+        _until: Option<DeliveryId>,
         _limit: usize,
         _bytes: u64,
     ) -> Result<WorkPage, ReadError> {

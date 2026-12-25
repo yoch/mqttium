@@ -25,54 +25,29 @@ And several messages can share a revision: the copies of retained messages that
 one SUBSCRIBE stores.
 
 A read begins after the last message that stands before the first one without
-content. A place that is too low is safe here: some messages are read twice. It
-is not safe to say that a message ended before the place where the read began.
+content, at the place that the core has for it. A place that is too low is safe
+here: some messages are read twice, and none is left out. It is not safe to say
+from it that a message ended before the place where the read began.
 
-## Two rules
+## The rule
 
-- **`whole-revision`,** that of the code. The read begins with the whole
-  revision of that last message. Its page is void, and read again, for each
-  message that ends while it is under way. A read that goes on after a page
-  begins at an exact place: its page is void unless the revision and the
-  identity both put the end before it.
-- **`leaves-out`,** a simpler one, which the code does not have: its
-  configurations are comparisons. The read begins after that last message, at
-  the place that the core has for it. While it is under way it keeps the
-  identities of the messages that end, and its page leaves them out. No place is
-  compared, and no page is void.
+A read keeps the identities of the messages that end while it is under way, and
+its page leaves them out. No place is compared, and no page is read in vain.
 
-Both hold when the messages are committed in the order of their admission. The
-command of a Will may pass the others. The first rule is then not enough
-(`comparison-the-whole-revision-beside-a-will`), and the second one is:
-
-1. message 2 is claimed with its admission; the Will 3 comes behind it, passes
-   it, and is stored first;
-2. a page shows 3; the next read begins after it, and shows 2;
-3. 2 ends. Its revision in the core is too low and its identity is lower than
-   that of 3, so the page is taken, and 2 is sent again.
-
-**A store that lets a Will pass and that answers in any order breaks the rule of
-the code.** No store of the broker does both: the one in the thread of the
-coordinator does each command at once, and the others answer an end and a page
-in one queue. A store that is added and does both needs the second rule.
+It asks nothing of the order in which the store does its commands: the command
+of a Will may pass the others (`repaired-beside-a-will`).
 
 ## What would break
 
-- The read begins at the place in memory (`mut-the-place-in-memory`), the one
-  that the core has, and an end is compared with it. Messages 1 and 2 are
-  claimed, and 3 loses its content. The read begins after 2, whose place is too
-  low, so its page shows 1 and 2 again. 1 ends: its place is before that of 2,
-  the page is taken, and 1 is sent again.
+- The page does not use the identities (`mut-the-page-leaves-nothing-out`).
+- An end is compared by its place instead (`mut-compares-the-places`): it makes
+  the page void unless it stands before the start of the read. Messages 1 and 2
+  are claimed, and 3 loses its content. The read begins after 2, whose place is
+  too low, so its page shows 1 and 2 again. 1 ends: its place is before that of
+  2, the page is taken, and 1 is sent again.
 - The read begins after the whole revision (`mut-begins-after-the-revision`): of
   two copies of one SUBSCRIBE, the first is known and the second has lost its
   content. It is never read.
-- An end of the same revision is spared (`mut-spares-the-same-revision`): 1 and
-  2 of the first case share a revision in the core.
-- After a page, the revision alone is compared (`mut-compares-no-identity`):
-  that of a claimed message is too low.
-- A void page is not asked for again (`mut-a-void-page-is-not-asked-again`).
-- The second rule keeps the identities, and its page does not use them
-  (`comparison-the-page-leaves-nothing-out`).
 
 ## Properties
 
@@ -82,12 +57,12 @@ in one queue. A store that is added and does both needs the second rule.
 | `NothingIsSkipped` | With no read owed nor under way, the core has each message that the store has, with its content if it waits. |
 | `NeverTooHigh` | The place that the core has is exact, or lower. |
 | `InOrder` | The client gets the messages in the order of the store. Not beside a Will, which may be stored before a message that is claimed already. |
-| `EachOneGoes` | Each stored message ends: void pages do not go on for ever. |
+| `EachOneGoes` | Each stored message ends. |
 
 ## Correspondence
 
 Each test was seen to fail with the defect of the mutant that it stands for.
-Those of `mut-the-place-in-memory` failed with the code as it was before.
+Those of `mut-compares-the-places` failed with the code as it was before.
 
 | Model action | In the code | Replay |
 | - | - | - |
@@ -96,11 +71,11 @@ Those of `mut-the-place-in-memory` failed with the code as it was before.
 | `Commits` | the commit and its answer (`Connections::mark_dirty_from`) | none |
 | `Send` | `Owner::plan_delivery_emit` | none |
 | `Ends` | PUBACK, then the store does `FinishDelivery` | none |
-| `EndComes` | the answer of `FinishDelivery` (`Connections::invalidate_reads_for`) | `a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again` and, with the broker, `an_end_that_passes_a_page_keeps_its_message_ended` (`mut-the-place-in-memory`, `mut-spares-the-same-revision`); `a_finish_spares_a_read_only_when_key_and_id_are_before_it` (`mut-compares-no-identity`) |
+| `EndComes` | the answer of `FinishDelivery` (`Connections::ended`) | `a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again` and, with the broker, `an_end_that_passes_a_page_keeps_its_message_ended` (`mut-compares-the-places`) |
 | `GivesBack` | `Deliveries::evict_session`, `Connections::read_again` | `a_read_of_messages_of_one_revision_leaves_none_out` (`mut-begins-after-the-revision`) |
 | `Asks` | `Owner::plan_page_read`, `Connections::begin_scan` | none |
 | `StoreReads` | the store reads the page of `LoadWork` | none |
-| `PageComes` | `Owner::plan_work_page`, `Connections::complete_page` | `a_client_that_never_pauses_gets_what_is_read_for_it` (`mut-a-void-page-is-not-asked-again`) |
+| `PageComes` | `Owner::plan_work_page`, `Connections::complete_page` | `a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again`, the same at QoS 2, `a_page_under_way_does_not_bring_back_a_message_that_ended` (`mut-the-page-leaves-nothing-out`) |
 | `Done` | nothing is left to do | none |
 
 ## What is not here
@@ -109,8 +84,7 @@ Those of `mut-the-place-in-memory` failed with the code as it was before.
   the answer of a commit are in `MWorkCursorFrontier` (`models/scan-frontier`),
   with the end of a connection and retained copies in several pages.
 - QoS 2. A message ends there with the answer of its last command, as here.
-- Messages that expire: they void each read of the session, or are left out of
-  the page if the core does not know them.
+- Messages that expire. They are left out of the page as those that end are.
 - Bytes and other clients: any message that waits may lose its content here, and
   those behind it lose theirs too.
 - An unknown outcome of an end.

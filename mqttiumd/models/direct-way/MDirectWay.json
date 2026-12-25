@@ -1,0 +1,389 @@
+{
+  "acceptance": 2,
+  "module": "MDirectWay.tla",
+  "status": "specification",
+  "applies_to": "head",
+  "summary": "A client that once had too much waiting goes back to the direct way (a message claimed by the command that stores it, and sent from memory) while its publishers go on without a pause. The messages that memory lacks are a gap; those behind it are stored without a claim, but memory keeps them; a read goes up to the first one kept, and once nothing is left before it they are claimed in their order, and the next message goes by the direct way. The client gets its messages in the order of their admission, none twice; in the store no claimed message is behind one that is not, so a crash or another connection finds the order that it finds today; each message leaves; and once the client keeps up, all of them go by the direct way in the end. The configuration of the rule of today shows the trap. Not modelled: bytes, several clients that share the room, the end of a connection, the copies of retained messages.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {
+    "EveryMessageGoes": [
+      "MDirectWay-reach-gap-on-both-sides.cfg"
+    ]
+  },
+  "configs": [
+    {
+      "config": "MDirectWay-repaired-comes-back.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheGapIsKnown",
+        "InOrder",
+        "ClaimsComeFirst",
+        "NothingTwice"
+      ],
+      "property": "ComesBack",
+      "disabled_actions": {
+        "Settles": "every outcome is known; tested in repaired-a-refusal"
+      }
+    },
+    {
+      "config": "MDirectWay-repaired-every-message.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheGapIsKnown",
+        "InOrder",
+        "ClaimsComeFirst",
+        "NothingTwice"
+      ],
+      "property": "EveryMessageGoes",
+      "disabled_actions": {
+        "Settles": "every outcome is known; tested in repaired-a-refusal"
+      }
+    },
+    {
+      "config": "MDirectWay-repaired-a-refusal.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheGapIsKnown",
+        "InOrder",
+        "ClaimsComeFirst",
+        "NothingTwice"
+      ],
+      "property": "EveryMessageGoes",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MDirectWay-repaired-a-refusal-comes-back.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheGapIsKnown",
+        "InOrder",
+        "ClaimsComeFirst",
+        "NothingTwice"
+      ],
+      "property": "ComesBack",
+      "disabled_actions": {}
+    },
+    {
+      "config": "MDirectWay-repaired-one-in-flight.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheGapIsKnown",
+        "InOrder",
+        "ClaimsComeFirst",
+        "NothingTwice"
+      ],
+      "property": "ComesBack",
+      "disabled_actions": {
+        "Settles": "every outcome is known; tested in repaired-a-refusal"
+      }
+    },
+    {
+      "config": "MDirectWay-repaired-small-room.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheGapIsKnown",
+        "InOrder",
+        "ClaimsComeFirst",
+        "NothingTwice"
+      ],
+      "property": "EveryMessageGoes",
+      "disabled_actions": {
+        "Settles": "every outcome is known; tested in repaired-a-refusal"
+      }
+    },
+    {
+      "config": "MDirectWay-repaired-small-room-comes-back.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "TheGapIsKnown",
+        "InOrder",
+        "ClaimsComeFirst",
+        "NothingTwice"
+      ],
+      "property": "ComesBack",
+      "disabled_actions": {
+        "Settles": "every outcome is known; tested in repaired-a-refusal"
+      }
+    },
+    {
+      "config": "MDirectWay-mut-the-rule-of-today.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ComesBack",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_client_comes_back_to_the_direct_way_under_a_publisher_that_never_pauses"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-claims-behind-the-gap.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClaimsComeFirst",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_page_that_has_not_met_its_end_does_not_close_the_gap"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-the-gap-ends-with-the-page.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClaimsComeFirst",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_message_stored_since_the_read_is_still_lacking"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_page_that_has_not_met_its_end_does_not_close_the_gap"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-keeps-behind-two-gaps.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClaimsComeFirst",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "nothing_is_kept_behind_a_second_gap"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_window_that_was_full_is_left_behind"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-a-row-read-goes-last.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClaimsComeFirst",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "what_a_page_reads_goes_in_front_of_those_kept"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-a-row-kept-enters-twice.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingTwice",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_page_that_shows_a_message_kept_ends_the_gap"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-a-page-goes-past-those-kept.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "InOrder",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_gap_is_read_though_those_kept_fill_the_room"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-an-empty-page-ends-the-gap.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClaimsComeFirst",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "an_empty_page_does_not_close_the_gap"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-a-page-brings-back.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "NothingTwice",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_page_under_way_does_not_bring_back_a_message_that_ended"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-an-end-given-up-ends-the-gap.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "ClaimsComeFirst",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_message_stored_since_the_read_is_still_lacking"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-a-refused-row-stays.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryMessageGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_message_kept_that_the_store_refuses_leaves_the_memory"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-kept-rows-hold-the-room.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "EveryMessageGoes",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "the_messages_kept_give_their_room_to_the_read_of_the_gap"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-a-message-waits-for-the-claims.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ComesBack",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_client_comes_back_to_the_direct_way_under_a_publisher_that_never_pauses"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-room-is-given-before-it-is-needed.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ComesBack",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "a_read_that_finds_nothing_takes_no_room_from_those_kept"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-mut-claims-wait-for-the-window.cfg",
+      "kind": "guard",
+      "expect": "liveness",
+      "property": "ComesBack",
+      "allow_deadlock": "a liveness mutant: its counterexample is a cycle, not a state where nothing can happen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/way_back.rs",
+          "test": "the_claims_of_the_messages_kept_do_not_wait_for_the_window"
+        }
+      ]
+    },
+    {
+      "config": "MDirectWay-reach-gap-on-both-sides.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoGapOnBothSidesWitness"
+    },
+    {
+      "config": "MDirectWay-reach-page-of-both.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageOfBothWitness"
+    },
+    {
+      "config": "MDirectWay-reach-page-beyond-those-kept.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoPageBeyondThoseKeptWitness"
+    },
+    {
+      "config": "MDirectWay-reach-end-during-a-read.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndDuringAReadWitness"
+    },
+    {
+      "config": "MDirectWay-reach-nothing-before-the-end.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoNothingBeforeTheEndWitness"
+    },
+    {
+      "config": "MDirectWay-reach-end-given-up.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoEndGivenUpWitness"
+    },
+    {
+      "config": "MDirectWay-reach-room-given-back.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoRoomGivenBackWitness"
+    },
+    {
+      "config": "MDirectWay-reach-claim-before-the-outcome.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoClaimBeforeTheOutcomeWitness"
+    },
+    {
+      "config": "MDirectWay-reach-claim-of-a-lost-one.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoClaimOfALostOneWitness"
+    },
+    {
+      "config": "MDirectWay-reach-first-one-kept-lost.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFirstOneKeptLostWitness"
+    },
+    {
+      "config": "MDirectWay-reach-way-back.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoWayBackWitness"
+    }
+  ]
+}

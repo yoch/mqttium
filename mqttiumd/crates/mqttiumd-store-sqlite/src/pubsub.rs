@@ -713,6 +713,7 @@ pub(super) fn work(
     caches: &mut StoreCaches,
     session: SessionId,
     after: Option<WorkCursor>,
+    until: Option<DeliveryId>,
     limit: usize,
     bytes: u64,
 ) -> Result<WorkPage, Fault> {
@@ -777,12 +778,25 @@ pub(super) fn work(
     let mut taken = 0;
     let mut left_out = 0;
     let mut more = false;
+    let mut end = None;
     let frontier = replay::frontier(&read, session)?;
     let mut decode_rows = |mut rows: rusqlite::Rows<'_>| -> Result<(), Fault> {
         while let Some(row) = rows.next()? {
             let order_rev = Revision::new(blob_u64(reader::borrow_blob(row, 18, 8)?)?);
             // The rows come in this order: none after it is within the frontier.
             if frontier.is_some_and(|frontier| order_rev > frontier) {
+                break;
+            }
+            let delivery = DeliveryId {
+                publication: PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
+                    .map_err(|_| Fault::Corrupt)?,
+                index: u32::try_from(row.get::<_, i64>(1)?).map_err(|_| Fault::Corrupt)?,
+            };
+            if until == Some(delivery) {
+                end = Some(WorkCursor {
+                    order_rev,
+                    delivery,
+                });
                 break;
             }
             if items.len() == limit {
@@ -823,11 +837,6 @@ pub(super) fn work(
                     }
                     Some(std::sync::Arc::new(parsed))
                 }
-            };
-            let delivery = DeliveryId {
-                publication: PublicationId::from_be_slice(reader::borrow_blob(row, 0, 32)?)
-                    .map_err(|_| Fault::Corrupt)?,
-                index: u32::try_from(row.get::<_, i64>(1)?).map_err(|_| Fault::Corrupt)?,
             };
             let revision = Revision::new(blob_u64(reader::borrow_blob(row, 2, 8)?)?);
             if code_session_state(row.get(10)?)? != SessionState::Active
@@ -919,7 +928,7 @@ pub(super) fn work(
     let next = if more {
         items.as_slice().last().map(WorkItem::cursor)
     } else {
-        None
+        end
     };
     read.commit()?;
     Ok(WorkPage {

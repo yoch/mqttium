@@ -223,10 +223,12 @@ impl DurableStore for Imaged {
         &self,
         session: SessionId,
         after: Option<WorkCursor>,
+        until: Option<DeliveryId>,
         limit: usize,
         bytes: u64,
     ) -> Result<WorkPage, ReadError> {
-        self.store.read_work_within(session, after, limit, bytes)
+        self.store
+            .read_work_within(session, after, until, limit, bytes)
     }
 
     fn read_wills(

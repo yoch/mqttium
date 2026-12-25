@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use mqttiumd_contract::command::{Command, EpochLedger, OpenEpoch};
-use mqttiumd_contract::ids::{OperationId, SessionId, StoreIncarnation};
+use mqttiumd_contract::ids::{DeliveryId, OperationId, SessionId, StoreIncarnation};
 use mqttiumd_contract::message_expiry::MessageTime;
 use mqttiumd_contract::outcome::{OpeningOutcome, StoreOutcome};
 use mqttiumd_contract::pubsub::WorkCursor;
@@ -258,10 +258,12 @@ impl DurableStore for VolatileHandle {
         &self,
         session: SessionId,
         after: Option<WorkCursor>,
+        until: Option<DeliveryId>,
         limit: usize,
         bytes: u64,
     ) -> Result<WorkPage, ReadError> {
-        self.store.read_work_within(session, after, limit, bytes)
+        self.store
+            .read_work_within(session, after, until, limit, bytes)
     }
 
     #[inline]

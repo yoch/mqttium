@@ -319,15 +319,15 @@ impl Trio {
         let vol = self
             .vol
             .store
-            .read_work_within(session, after, limit, bytes);
+            .read_work_within(session, after, None, limit, bytes);
         let mem = self
             .mem
             .store
-            .read_work_within(session, after, limit, bytes);
+            .read_work_within(session, after, None, limit, bytes);
         let sql = self
             .sql
             .store
-            .read_work_within(session, after, limit, bytes);
+            .read_work_within(session, after, None, limit, bytes);
         assert_eq!(
             vol, mem,
             "memory work page differs at {after:?}/{limit}/{bytes}"

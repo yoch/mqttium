@@ -5388,7 +5388,7 @@ fn ready_work_reports_only_useful_loaded_or_cursor_progress() {
 }
 
 #[test]
-fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
+fn a_page_read_while_a_message_ends_counts_and_nothing_is_read_again() {
     let mut world = product_world();
     let session = SessionId::new(PRODUCER);
     world.applied(product_settings(CONN, 8));
@@ -5418,15 +5418,10 @@ fn an_invalidated_page_requests_one_rescan_without_periodic_polling() {
         read_rev: Revision::new(99),
     });
     assert!(world.drain().is_empty());
-    assert!(
-        world.owner.has_ready_work(session),
-        "discarding a finish-invalidated page preserves one useful rescan"
-    );
-    load_work(&mut world, &[], None);
-    assert!(
-        !world.owner.has_ready_work(session),
-        "the valid empty rescan consumes the hint"
-    );
+    let claim = pubsub_flight(&mut world, work_available());
+    world.applied(committed(&claim));
+    assert_eq!(kinds(&world.drain()), ["EmitPublish"]);
+    assert!(!world.owner.has_ready_work(session), "it is read again");
 }
 
 fn load_work(
@@ -8051,8 +8046,20 @@ fn product_pubsub_delivery_over_peer_maximum_packet_size_is_discarded_and_the_ne
         "the discard is the finish guarded by the claim"
     );
     assert_ne!(discard.operation, claim.operation);
+    let next = pubsub_flight(&mut world, work_available());
+    assert_eq!(
+        next.facts,
+        CommitFacts::DeliveryClaimed {
+            delivery: small_work_item(1).delivery,
+            target: session,
+            packet_id: OutboundPacketId::new(2).unwrap(),
+            claim: next.operation,
+        },
+        "the next delivery is claimed beside it"
+    );
+    world.applied(committed(&next));
     assert!(
-        world.sent(work_available()).is_empty(),
+        world.drain().is_empty() && world.sent(work_available()).is_empty(),
         "the window of the discarded delivery is held until its finish is known"
     );
     world.applied(committed(&discard));
@@ -8069,18 +8076,7 @@ fn product_pubsub_delivery_over_peer_maximum_packet_size_is_discarded_and_the_ne
         "the observation names the committed finish"
     );
     assert!(world.owner.has_ready_work(session));
-    let next = pubsub_flight(&mut world, work_available());
-    assert_eq!(
-        next.facts,
-        CommitFacts::DeliveryClaimed {
-            delivery: small_work_item(1).delivery,
-            target: session,
-            packet_id,
-            claim: next.operation,
-        },
-        "the next delivery reuses the freed Packet Identifier on the same connection"
-    );
-    world.applied(committed(&next));
+    world.applied(work_available());
     let publish = world.drain();
     assert_eq!(kinds(&publish), ["EmitPublish"]);
     assert!(matches!(
@@ -8408,14 +8404,16 @@ fn a_request_sent_again_while_it_is_pending_is_answered_for_itself() {
 
 #[test]
 fn product_pubsub_claim_and_finish_each_require_their_own_commit() {
-    let mut world = product_world();
+    let mut world = product_world_of(3);
     world.applied(product_settings(CONN, 1));
-    load_work(&mut world, &[work_item(0), work_item(1)], None);
-    let claim = pubsub_flight(&mut world, work_available());
-    assert!(
-        world.sent(work_available()).is_empty(),
-        "claim consumes the peer window before commit"
+    load_work(
+        &mut world,
+        &[work_item(0), work_item(1), work_item(2)],
+        None,
     );
+    let claim = pubsub_flight(&mut world, work_available());
+    let beside = pubsub_flight(&mut world, work_available());
+    let last = pubsub_flight(&mut world, work_available());
     world.applied(committed(&claim));
     let effects = world.drain();
     assert_eq!(kinds(&effects), ["EmitPublish"]);
@@ -8449,34 +8447,46 @@ fn product_pubsub_claim_and_finish_each_require_their_own_commit() {
         world.drain().is_empty(),
         "a local write never finishes an obligation"
     );
+    world.applied(committed(&beside));
+    assert!(
+        world.drain().is_empty() && world.sent(work_available()).is_empty(),
+        "claim consumes the peer window until its finish"
+    );
     let finish = pubsub_flight(&mut world, outgoing_puback(CONN, 1, 0));
     assert!(
         world.sent(work_available()).is_empty(),
         "finish pending holds its peer window"
     );
     world.applied(committed(&finish));
-    assert!(world.drain().is_empty());
-    let next = pubsub_flight(&mut world, work_available());
-    let CommitFacts::DeliveryClaimed {
-        packet_id,
-        delivery,
-        ..
-    } = next.facts
-    else {
-        panic!("claim")
-    };
+    let mut effects = world.drain();
+    if effects.is_empty() {
+        world.applied(work_available());
+        effects = world.drain();
+    }
+    assert!(matches!(
+        &effects[..],
+        [(_, Effect::EmitPublish { delivery, packet_id, .. })]
+            if *delivery == work_item(1).delivery && packet_id.get() == 2
+    ));
     assert_eq!(
-        packet_id.get(),
-        1,
+        (world.owner.pubsub)
+            .free_packet_id(SessionId::new(PRODUCER), 1)
+            .map(OutboundPacketId::get),
+        Some(1),
         "known Finish application makes the resource number reusable"
     );
-    assert_ne!(claim.operation, next.operation);
-    assert_eq!(delivery, work_item(1).delivery);
-    // A new claim that has not committed has no eligible emission target,
-    // even though it reuses the previous occurrence's resource number.
-    assert!(world.sent(outgoing_puback(CONN, 1, 0)).is_empty());
-    world.applied(committed(&next));
-    assert_eq!(kinds(&world.drain()), ["EmitPublish"]);
+    // A claim that has not committed has no eligible emission target.
+    assert!(world.sent(outgoing_puback(CONN, 3, 0)).is_empty());
+    world.applied(committed(&last));
+    assert!(world.drain().is_empty());
+    let finish = pubsub_flight(&mut world, outgoing_puback(CONN, 2, 0));
+    world.applied(committed(&finish));
+    let mut effects = world.drain();
+    if effects.is_empty() {
+        world.applied(work_available());
+        effects = world.drain();
+    }
+    assert_eq!(kinds(&effects), ["EmitPublish"]);
 }
 
 #[test]

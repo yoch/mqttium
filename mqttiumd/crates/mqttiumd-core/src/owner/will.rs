@@ -60,9 +60,10 @@ pub(super) struct Flight {
     in_flight: InFlight,
     /// How many sessions its commit stores a message for.
     receivers: usize,
-    /// Those that the commit makes no claim for: on it, those that
-    /// survive owe a scan. One that gets it at QoS 0 was not connected.
-    unclaimed: alloc::boxed::Box<[Unclaimed]>,
+    /// Those that the commit makes no claim for. On it, those that read their
+    /// copy from the store owe a scan if they survive; one that gets it at
+    /// QoS 0 was not connected. For the others, memory keeps it.
+    unclaimed: Unclaimed,
     /// Whether a session gets it, from a row or from memory (`qos0_queue`).
     received: bool,
     /// Whose Will it is, and its topic.
@@ -89,7 +90,7 @@ struct Released {
 impl Flight {
     /// The sessions that have a row to be sent at QoS 0.
     fn at_qos0(&self) -> impl Iterator<Item = (SessionId, Revision)> {
-        (self.unclaimed.iter())
+        (self.unclaimed.read.iter())
             .filter(|target| target.at_qos0)
             .map(|target| (target.session, target.revision))
     }
@@ -236,6 +237,12 @@ impl State {
     }
     fn of(&self, operation: OperationId) -> Option<&Flight> {
         (self.flights.iter()).find(|flight| flight.in_flight.operation == operation)
+    }
+    /// The receivers without a claim of the command `operation`, if it
+    /// publishes a Will and has no last answer.
+    pub(super) fn unclaimed_mut(&mut self, operation: OperationId) -> Option<&mut Unclaimed> {
+        let flight = self.of_mut(operation).ok()?;
+        Some(&mut flight.unclaimed)
     }
     fn of_mut(&mut self, operation: OperationId) -> Result<&mut Flight, CoreFault> {
         (self.flights.iter_mut())
@@ -836,7 +843,7 @@ impl Owner {
             publication,
             in_flight,
             receivers: selected.len(),
-            unclaimed: unclaimed.unwrap_or_default(),
+            unclaimed: unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed),
             received,
             source: intent.session,
             topic: topic.clone(),
@@ -1058,14 +1065,15 @@ impl Owner {
                 if let Some(queue) = flight.queue.take() {
                     self.apply_queue(flight.in_flight.operation, *queue, oracle);
                 }
-                self.pubsub.open_stored(
-                    flight.publication,
-                    flight.unclaimed.iter().map(|target| target.session),
-                );
-                if !claims.is_empty() {
+                let Unclaimed { read, kept } = &flight.unclaimed;
+                if !read.is_empty() {
+                    let sessions = read.iter().map(|target| target.session);
+                    self.pubsub.open_stored(flight.publication, sessions);
+                }
+                if !claims.is_empty() || !kept.is_empty() {
                     let message = (flight.topic.clone(), payload, None, None);
                     let operation = flight.in_flight.operation;
-                    self.apply_claims(operation, flight.publication, claims, message)?;
+                    self.apply_claims(operation, flight.publication, claims, kept, message)?;
                 }
                 self.wills.flights.push(flight);
                 self.wills.deferred = None;
@@ -1092,10 +1100,9 @@ impl Owner {
                 self.wide_admissions -= usize::from(flight.receivers >= MIN_WIDE_TARGETS);
                 self.settle_queue(flight.in_flight.operation, !deferred);
                 self.retained_decided(flight.in_flight.operation, !deferred);
-                self.pubsub.close_stored(
-                    flight.publication,
-                    flight.unclaimed.iter().map(|target| target.session),
-                );
+                let Unclaimed { read, kept } = &flight.unclaimed;
+                self.pubsub
+                    .close_stored(flight.publication, read.iter().map(|to| to.session));
                 match waits {
                     Some(Waits::Receipts) => {
                         self.wills.receipts = true;
@@ -1124,19 +1131,22 @@ impl Owner {
                     if self.delegated_deliveries
                         && let Some(oracle) = oracle.as_deref_mut()
                     {
-                        for target in &flight.unclaimed {
+                        for target in read {
                             oracle.mark_ineligible(target.session);
                         }
                     }
                     self.stored_targets_committed(
                         flight.publication,
-                        flight.unclaimed.iter().map(|to| (to.session, to.revision)),
+                        read.iter().map(|to| (to.session, to.revision)),
                     );
                     // A retained Will cleared or replaced a retained value;
                     // one stored for nobody returned its own room.
                     if flight.retain || flight.receivers == 0 {
                         self.will_stored_released();
                     }
+                }
+                for &keep in kept {
+                    self.kept_answered(finished.operation, flight.publication, keep, !deferred);
                 }
                 self.remember_finished(finished)?;
             }

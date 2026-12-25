@@ -373,6 +373,7 @@ fn page(boot: &Boot, seq: u64) -> Request {
         Effect::LoadWork {
             session: SessionId::new(1),
             after: None,
+            until: None,
             limit: 8,
             bytes: 1024,
         },

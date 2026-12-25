@@ -4826,11 +4826,12 @@ impl DurableStore for SqliteStore {
         &self,
         session: SessionId,
         after: Option<WorkCursor>,
+        until: Option<DeliveryId>,
         limit: usize,
         bytes: u64,
     ) -> Result<WorkPage, ReadError> {
         let mut caches = self.caches.borrow_mut();
-        pubsub::work(&self.conn, &mut caches, session, after, limit, bytes)
+        pubsub::work(&self.conn, &mut caches, session, after, until, limit, bytes)
             .map_err(|fault| fault.read_error())
     }
 

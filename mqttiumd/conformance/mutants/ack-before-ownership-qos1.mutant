@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index f609d6529..271e7cc0a 100644
+index df5a30e95..ab872463c 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -4457,6 +4457,21 @@ impl Owner {
+@@ -4670,6 +4670,21 @@ impl Owner {
              exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
              receipt_slots: ReceiptSlots::new(1),
          };
@@ -22,5 +22,5 @@ index f609d6529..271e7cc0a 100644
 +            )?;
 +        }
          let packed = receivers::packed(targets, selected.iter(), *retain)?;
-         let (inline_claims, dirty_targets) = if packed.is_some() {
-             // No copy is claimed with the message: every receiver reads its
+         let (inline_claims, unclaimed) = if packed.is_some() {
+             // No copy is claimed with the message nor kept in memory: every

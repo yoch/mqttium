@@ -524,11 +524,12 @@ pub enum Effect {
     /// has its own `EffectId` while targeting the same `OperationId`.
     ResolveAndFence { operation: OperationId },
     /// Read a coherent bounded page of existing obligations: `limit` rows at
-    /// most, whose messages fit in `bytes`.
+    /// most, whose messages fit in `bytes`, and none from the row `until` on.
     LoadWork {
         session: SessionId,
         limit: u32,
         after: Option<WorkCursor>,
+        until: Option<DeliveryId>,
         bytes: u64,
     },
     EmitPublish {
@@ -2079,6 +2080,7 @@ mod tests {
                 session: SessionId::new(sequence),
                 limit: 8,
                 after: None,
+                until: None,
                 bytes: 0,
             },
         )

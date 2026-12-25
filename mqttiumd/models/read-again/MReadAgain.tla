@@ -5,12 +5,14 @@
 (*                                                                         *)
 (* The page of a read and the answer of an end come by two roads, so in    *)
 (* any order. A page may then show a message whose end the core knows.     *)
-(* Taken as it is, the message would be sent again.                        *)
+(* Taken as it is, the message would be sent again. So a read keeps the    *)
+(* messages that end while it is under way, and its page leaves them out.  *)
 (*                                                                         *)
 (* A place is [rev, id]: the revision of the commit, then the identity.    *)
 (* The store orders by it. The core has the exact place of what a page     *)
 (* showed. For a message claimed with its admission it knows no revision:  *)
-(* it takes the greatest one that it holds, which is too low.              *)
+(* it takes the greatest one that it holds, which is too low. A read may   *)
+(* begin there: it shows some messages twice, and leaves none out.         *)
 (*                                                                         *)
 (* One client, its messages at QoS 1, and no other connection.             *)
 (***************************************************************************)
@@ -23,15 +25,12 @@ CONSTANTS
     Page,      \* the most messages in a page
     Window,    \* the most messages sent and not acknowledged
     GiveBacks, \* how many times contents are given back
-    Rule,      \* "place-in-memory", "whole-revision" or "leaves-out"
     Mutation   \* "none" or the name of a planted defect
 
 ASSUME /\ Count >= 2 /\ Copies \subseteq 1..Count /\ Wills \subseteq (1..Count) \ Copies
        /\ Page >= 1 /\ Window >= 1 /\ GiveBacks \in Nat
-       /\ Rule \in {"place-in-memory", "whole-revision", "leaves-out"}
-       /\ Mutation \in {"none", "begins-after-the-revision", "spares-the-same-revision",
-                        "compares-no-identity", "leaves-nothing-out",
-                        "a-void-page-is-not-asked-again"}
+       /\ Mutation \in {"none", "begins-after-the-revision", "leaves-nothing-out",
+                        "compares-the-places"}
 
 Messages == 1..Count
 
@@ -57,8 +56,8 @@ Least(a, b) == IF Below(a, b) THEN a ELSE b
 Greatest(places) == IF places = {} THEN Lowest
                     ELSE CHOOSE p \in places : \A q \in places : ~Below(p, q)
 \* at: "no", "asked" or "read"; after: where it begins; rows: what the page shows; more:
-\* rows are left behind them; void: not to be used; late: the messages stored meanwhile;
-\* lost: contents were given back meanwhile; gone: the messages that ended meanwhile.
+\* rows are left behind them; late: the messages stored meanwhile; lost: contents were given
+\* back meanwhile; gone: the messages that ended meanwhile; void: not to be used (a mutant).
 NoRead == [at |-> "no", after |-> Lowest, rows |-> {}, more |-> FALSE, void |-> FALSE,
            late |-> {}, lost |-> FALSE, gone |-> {}]
 
@@ -121,26 +120,21 @@ Ends(m) ==
     /\ store' = [store EXCEPT ![m] = "gone"]
     /\ UNCHANGED <<rev, place, mine, full, times, cursor, owed, read, backs>>
 
-\* Whether a read that began after this place may show the message that ended. After a
-\* whole revision the second test is always true: each end makes the page void.
-MayShow(done, after) ==
-    IF Mutation = "spares-the-same-revision" /\ after.id = 0 THEN done.rev > after.rev
-    ELSE ~Below(done, after) \/ (done.id >= after.id /\ Mutation # "compares-no-identity")
 \* The answer of an end reaches the core.
 EndComes(m) ==
     /\ row[m] = "ended" /\ row' = [row EXCEPT ![m] = "none"]
     /\ mine' = [mine EXCEPT ![m] = Lowest]
     /\ read' = CASE read.at = "no" -> read
-                 [] Rule = "leaves-out" -> [read EXCEPT !.gone = @ \cup {m}]
-                 [] OTHER -> [read EXCEPT !.void = @ \/ MayShow(mine[m], read.after)]
+                 [] Mutation = "compares-the-places" ->
+                       [read EXCEPT !.void = @ \/ ~Below(mine[m], read.after)]
+                 [] OTHER -> [read EXCEPT !.gone = @ \cup {m}]
     /\ UNCHANGED <<rev, store, place, full, times, cursor, owed, backs>>
 
 \* Room is needed: from some message on, those that wait lose their content. A message
 \* on its way to the store keeps it. The next read begins after the row before them.
 Begins(before) ==
-    CASE Mutation = "begins-after-the-revision" -> [rev |-> before.rev, id |-> Count + 1]
-      [] Rule = "whole-revision" -> [rev |-> before.rev, id |-> 0]
-      [] OTHER -> before
+    IF Mutation = "begins-after-the-revision" THEN [rev |-> before.rev, id |-> Count + 1]
+    ELSE before
 GivesBack ==
     /\ backs > 0 /\ backs' = backs - 1
     /\ \E m \in full :
@@ -172,10 +166,8 @@ StoreReads ==
 PageComes ==
     /\ read.at = "read" /\ read' = NoRead
     /\ IF read.void
-       THEN /\ owed' = (Mutation # "a-void-page-is-not-asked-again" \/ owed)
-            /\ UNCHANGED <<core, cursor>>
-       ELSE LET out == IF Rule = "leaves-out" /\ Mutation # "leaves-nothing-out"
-                       THEN read.gone ELSE {}
+       THEN owed' = TRUE /\ UNCHANGED <<core, cursor>>
+       ELSE LET out == IF Mutation = "leaves-nothing-out" THEN {} ELSE read.gone
                 new == {m \in read.rows \ out : row[m] = "none"}
                 last == Greatest({place[m] : m \in read.rows})
                 missed == \/ read.lost

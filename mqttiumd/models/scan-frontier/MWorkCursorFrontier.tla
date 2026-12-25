@@ -17,9 +17,9 @@
 (*   alike: its commit marks from its publication, though a publish of a   *)
 (*   greater identity may have committed before it. Replay and frontier    *)
 (*   changes clear the cursors whatever they are (DirtyDuringLoad::Any);   *)
-(* - FinishDelivery invalidation, so a finished delivery cannot be         *)
-(*   resurrected by an in-flight read: a finish spares the read only when  *)
-(*   WorkCursor and pub both put the row before its cursor;                *)
+(* - FinishDelivery during a read, so a finished delivery cannot be        *)
+(*   resurrected by an in-flight read: the read keeps the deliveries that  *)
+(*   finish while it is under way, and its page leaves them out;           *)
 (* - inline claims, in the owner's memory before their commit, ordered     *)
 (*   there by (greatest order_rev held or read, pub), below their key;     *)
 (* - connection disconnect and rebind preserving unfinished discovery.     *)
@@ -35,7 +35,7 @@ CONSTANTS
     AllowInline,        \* BOOLEAN: live publishes may be claimed inline (a third one is added)
     Mutation            \* "none", "validate-by-delivery-id", "read-ignores-frontier",
                         \* "frontier-clear-no-rescan", "advance-under-pending",
-                        \* "finish-by-delivery-id", "finish-by-key",
+                        \* "the-page-leaves-nothing-out",
                         \* "will-commit-marks-nothing", "will-not-pending"
 
 Mutations == {
@@ -44,8 +44,7 @@ Mutations == {
     "read-ignores-frontier",
     "frontier-clear-no-rescan",
     "advance-under-pending",
-    "finish-by-delivery-id",
-    "finish-by-key",
+    "the-page-leaves-nothing-out",
     "will-commit-marks-nothing",
     "will-not-pending"
 }
@@ -111,7 +110,7 @@ VARIABLES
     dirtyPubs,          \* DirtyDuringLoad::Pubs (set of PublicationIds)
     loading,            \* LoadWork in flight
     readAfter,          \* WorkCursor sent with in-flight LoadWork
-    readInvalidated,    \* In-flight LoadWork invalidated by FinishDelivery
+    readEnded,          \* SUBSET Slots finished since the LoadWork in flight was asked for
     pageReady,          \* Store produced WorkPage reply
     pageItems,          \* SUBSET Slots in WorkPage reply
     pageNext,           \* WorkCursor next in WorkPage reply
@@ -124,7 +123,7 @@ vars == <<
     streamStarted, streamActive, streamCutoff, replayCommitted,
     claims, place, newest,
     loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
-    dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
+    dirtyAny, dirtyPubs, loading, readAfter, readEnded,
     pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect
 >>
 
@@ -167,7 +166,7 @@ Init ==
     /\ dirtyPubs = {}
     /\ loading = FALSE
     /\ readAfter = NoneCursor
-    /\ readInvalidated = FALSE
+    /\ readEnded = {}
     /\ pageReady = FALSE
     /\ pageItems = {}
     /\ pageNext = NoneCursor
@@ -184,7 +183,7 @@ AdmitWill ==
     /\ UNCHANGED <<claims, place, newest, rev, committed, commitRev, notified,
                    streamStarted, streamActive, streamCutoff, replayCommitted,
                    loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
-                   dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
+                   dirtyAny, dirtyPubs, loading, readAfter, readEnded,
                    pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 2. Admit next ordinary non-inline live publish (slot 2, 3, then 5).
@@ -197,7 +196,7 @@ AdmitLive ==
         /\ UNCHANGED <<claims, place, newest, rev, committed, commitRev, notified,
                        streamStarted, streamActive, streamCutoff, replayCommitted,
                        loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
-                       dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
+                       dirtyAny, dirtyPubs, loading, readAfter, readEnded,
                        pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 2b. A caught-up session claims the next live publish inline: its row is in
@@ -219,7 +218,7 @@ AdmitInline ==
         /\ UNCHANGED <<rev, committed, commitRev, notified,
                        streamStarted, streamActive, streamCutoff, replayCommitted,
                        newest, finished, connected, owed, rescanNeeded, after, knownThrough,
-                       dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
+                       dirtyAny, dirtyPubs, loading, readAfter, readEnded,
                        pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 3. Store commits one submitted live or will admission, in any order. The broker
@@ -235,7 +234,7 @@ StoreCommit ==
               /\ UNCHANGED <<claims, place, newest, nextPub, pubId, submitted, notified,
                              streamStarted, streamActive, streamCutoff, replayCommitted,
                              loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
-                             dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
+                             dirtyAny, dirtyPubs, loading, readAfter, readEnded,
                              pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* The commit of publication s, stored for the session, is known: the session
@@ -257,7 +256,7 @@ ApplyLiveCommit ==
         /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev,
                        streamStarted, streamActive, streamCutoff, replayCommitted,
                        loaded, finished, connected, dirtyAny,
-                       loading, readAfter, readInvalidated,
+                       loading, readAfter, readEnded,
                        pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 4b. The commit of an inline claim is known, from its answer or from a
@@ -269,7 +268,7 @@ AnswerClaim ==
                        streamStarted, streamActive, streamCutoff, replayCommitted,
                        claims, place, newest,
                        loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
-                       dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
+                       dirtyAny, dirtyPubs, loading, readAfter, readEnded,
                        pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 5. Owner applies the commit of the Will, as that of any other publication
@@ -285,7 +284,7 @@ ApplyWillCommit ==
     /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev,
                    streamStarted, streamActive, streamCutoff, replayCommitted,
                    loaded, finished, connected, dirtyAny,
-                   loading, readAfter, readInvalidated,
+                   loading, readAfter, readEnded,
                    pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 6. Paged SUBSCRIBE commits: sets active stream with cutoff = r and clears cursors.
@@ -304,7 +303,7 @@ SubscribePaged ==
           /\ knownThrough' = NoneCursor
           /\ UNCHANGED <<claims, place, newest, nextPub, pubId, submitted, committed, commitRev, notified,
                          replayCommitted, loaded, finished, connected, dirtyPubs,
-                         loading, readAfter, readInvalidated,
+                         loading, readAfter, readEnded,
                          pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 7. ReplayPage commits slot 4 (fresh PublicationId, order_rev = streamCutoff <= later live rev).
@@ -325,7 +324,7 @@ CommitReplayPage ==
           /\ UNCHANGED <<claims, place, newest, submitted, notified,
                          streamStarted, streamActive, streamCutoff,
                          loaded, finished, connected, dirtyPubs,
-                         loading, readAfter, readInvalidated,
+                         loading, readAfter, readEnded,
                          pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 8. Replay stream exhausts: clears frontier F so live rows > cutoff become visible.
@@ -343,7 +342,7 @@ StreamExhaust ==
             /\ knownThrough' = NoneCursor
     /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified,
                    streamStarted, replayCommitted, loaded, finished, connected, dirtyPubs,
-                   loading, readAfter, readInvalidated,
+                   loading, readAfter, readEnded,
                    pageReady, pageItems, pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 \* 9. Owner starts a LoadWork scan from after (if set) else knownThrough.
@@ -353,7 +352,7 @@ BeginScan ==
     /\ LET cur == IF ~IsNone(after) THEN after ELSE knownThrough
        IN /\ loading' = TRUE
           /\ readAfter' = cur
-          /\ readInvalidated' = FALSE
+          /\ readEnded' = {}
           /\ pageReady' = FALSE
           /\ pageItems' = {}
           /\ pageNext' = NoneCursor
@@ -387,17 +386,15 @@ StoreSnapshot ==
           /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified,
                          streamStarted, streamActive, streamCutoff, replayCommitted,
                          loaded, finished, connected, owed, rescanNeeded, after, knownThrough,
-                         dirtyAny, dirtyPubs, loading, readAfter, readInvalidated,
+                         dirtyAny, dirtyPubs, loading, readAfter, readEnded,
                          pageFatal, didDisconnect>>
 
 \* 11. Owner validates (plan_work_page) and applies WorkPage completion.
 CompletePage ==
     /\ loading /\ pageReady
-    /\ LET discard == readInvalidated
-           \* plan_work_page checks: repaired checks WorkCursor; mutant checks pub only.
+    /\ LET \* plan_work_page checks: repaired checks WorkCursor; mutant checks pub only.
            badOrder ==
-               IF discard THEN FALSE
-               ELSE IF Mutation = "validate-by-delivery-id"
+               IF Mutation = "validate-by-delivery-id"
                THEN \/ (\E x, y \in pageItems :
                             CursorLt(CursorOf(x, commitRev, pubId), CursorOf(y, commitRev, pubId))
                             /\ pubId[x] >= pubId[y])
@@ -407,7 +404,10 @@ CompletePage ==
                             x # y /\ CursorOf(x, commitRev, pubId) = CursorOf(y, commitRev, pubId))
                     \/ (~IsNone(readAfter) /\ pageItems # {}
                         /\ ~CursorGt(CursorOf(MinSlotByCursor(pageItems, commitRev, pubId), commitRev, pubId), readAfter))
-           added == IF discard \/ badOrder THEN {} ELSE pageItems
+           \* The page counts whole, and brings back nothing that has finished.
+           added == IF badOrder THEN {}
+                    ELSE pageItems \ (IF Mutation = "the-page-leaves-nothing-out" THEN {}
+                                      ELSE readEnded)
            high == IF ~IsNone(pageNext) THEN pageNext
                    ELSE IF pageItems # {} THEN CursorOf(MaxSlotByCursor(pageItems, commitRev, pubId), commitRev, pubId)
                    ELSE NoneCursor
@@ -442,14 +442,14 @@ CompletePage ==
                        THEN MaxRev({newest} \cup {commitRev[x] : x \in added}) ELSE newest
           /\ loading' = FALSE
           /\ readAfter' = NoneCursor
-          /\ readInvalidated' = FALSE
+          /\ readEnded' = {}
           /\ pageReady' = FALSE
           /\ pageItems' = {}
           /\ pageNext' = NoneCursor
           /\ pageFrontier' = 0
           /\ dirtyAny' = FALSE
           /\ dirtyPubs' = {}
-          /\ IF discard \/ badOrder THEN
+          /\ IF badOrder THEN
                 /\ rescanNeeded' = TRUE
                 /\ after' = NoneCursor
                 /\ knownThrough' = knownThrough
@@ -482,30 +482,17 @@ CompletePage ==
                          streamStarted, streamActive, streamCutoff, replayCommitted,
                          claims, place, finished, connected, owed, didDisconnect>>
 
-\* 12. Finish a loaded delivery: invalidates an in-flight scan unless its key and
-\*     its pub both put it before readAfter. The pub is exact for an inline claim,
-\*     whose key is not known: nothing planned after it commits before it. The key
-\*     is exact for every other row. Mutants "finish-by-delivery-id" and
-\*     "finish-by-key" compare one of the two only.
+\* 12. Finish a loaded delivery: a read under way keeps it, for its page.
 FinishDelivery ==
     /\ AllowFinish
     /\ \E s \in loaded :
         /\ s \in claims => s \in notified
         /\ loaded' = loaded \ {s}
         /\ finished' = finished \cup {s}
-        /\ LET mayContain ==
-                   IF IsNone(readAfter) THEN TRUE
-                   ELSE \/ /\ Mutation # "finish-by-key"
-                           /\ readAfter.pub <= pubId[s]
-                        \/ /\ Mutation # "finish-by-delivery-id"
-                           /\ CursorLe(readAfter, OwnKey(s))
-           IN IF loading /\ mayContain
-              THEN /\ readInvalidated' = TRUE
-                   /\ after' = NoneCursor
-              ELSE UNCHANGED <<readInvalidated, after>>
+        /\ readEnded' = IF loading THEN readEnded \cup {s} ELSE readEnded
         /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified,
                        streamStarted, streamActive, streamCutoff, replayCommitted,
-                       connected, owed, rescanNeeded, knownThrough, dirtyAny, dirtyPubs,
+                       connected, owed, rescanNeeded, after, knownThrough, dirtyAny, dirtyPubs,
                        loading, readAfter, pageReady, pageItems, pageNext, pageFrontier,
                        pageFatal, didDisconnect>>
 
@@ -521,7 +508,7 @@ Disconnect ==
     /\ knownThrough' = NoneCursor
     /\ loading' = FALSE
     /\ readAfter' = NoneCursor
-    /\ readInvalidated' = FALSE
+    /\ readEnded' = {}
     /\ pageReady' = FALSE
     /\ pageItems' = {}
     /\ pageNext' = NoneCursor
@@ -541,7 +528,7 @@ Rebind ==
     /\ UNCHANGED <<claims, place, newest, rev, nextPub, pubId, submitted, committed, commitRev, notified,
                    streamStarted, streamActive, streamCutoff, replayCommitted,
                    loaded, finished, after, knownThrough, dirtyAny, dirtyPubs,
-                   loading, readAfter, readInvalidated, pageReady, pageItems,
+                   loading, readAfter, readEnded, pageReady, pageItems,
                    pageNext, pageFrontier, pageFatal, didDisconnect>>
 
 Terminal ==

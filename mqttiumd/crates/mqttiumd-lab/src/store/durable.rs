@@ -2597,6 +2597,7 @@ impl DurableStore for MemoryStore {
         &self,
         session: SessionId,
         after: Option<WorkCursor>,
+        until: Option<DeliveryId>,
         limit: usize,
         bytes: u64,
     ) -> Result<WorkPage, ReadError> {
@@ -2624,7 +2625,12 @@ impl DurableStore for MemoryStore {
             .filter(|(place, ..)| frontier.is_none_or(|frontier| place.order_rev <= frontier))
             .collect();
         rows.sort_by_key(|(place, ..)| *place);
-        for (_, delivery, record) in rows {
+        let mut end = None;
+        for (place, delivery, record) in rows {
+            if until == Some(*delivery) {
+                end = Some(place);
+                break;
+            }
             if items.len() == limit {
                 more = true;
                 break;
@@ -2676,7 +2682,7 @@ impl DurableStore for MemoryStore {
         let next = if more {
             items.as_slice().last().map(WorkItem::cursor)
         } else {
-            None
+            end
         };
         Ok(WorkPage {
             items,

@@ -37,6 +37,36 @@ pub(super) const CLIENT_MOST: u64 = 1024 * 1024;
 pub(super) const REPORT_BYTES: u64 = 32 * 1024;
 const _: () = assert!(REPORT_BYTES < CLIENT_BYTES);
 
+/// The revision of a row whose place is not known: it comes after a gap,
+/// messages of its session that are stored and not in memory.
+const BEHIND: Revision = Revision::new(u64::MAX);
+
+/// The rows of a session behind a gap (`BEHIND`): their messages were stored
+/// without a claim, and memory kept them, content included. A read of the gap
+/// ends at the first of them, and they are claimed once all that comes before it
+/// has been shown.
+#[derive(Debug, Default)]
+struct Behind {
+    /// In the order of their identities, which is that of their commits.
+    rows: alloc::vec::Vec<usize>,
+    /// The bytes of their contents.
+    bytes: u64,
+    /// A message that comes after them is not in memory: the next gap. No other
+    /// one is kept before the first gap is read.
+    cut: bool,
+}
+
+/// A message that left memory while it was kept behind a gap.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Gone {
+    pub(super) session: SessionId,
+    /// At which the session was chosen for it.
+    pub(super) revision: Revision,
+    pub(super) publication: PublicationId,
+    /// The command that stores it, if that has no answer yet.
+    pub(super) unanswered: Option<OperationId>,
+}
+
 /// Room of a part of the outgoing messages: what is missing of it, or what a
 /// connection holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +94,9 @@ pub(super) struct Sent {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum Phase {
+    /// Stored without a claim by this publication, which has no answer yet:
+    /// memory kept the message (`Owner::plan_keep`).
+    StorePending(OperationId),
     Queued,
     ClaimPending(InFlight),
     /// Provisionally claimed atomically by a `Recipe::ClaimedPublication`
@@ -151,6 +184,12 @@ impl Delivery {
         }
     }
 
+    /// Whether it comes after a gap (`Behind`): it is neither sent nor claimed
+    /// before that has been read.
+    pub(super) fn is_behind(&self) -> bool {
+        self.order_rev == BEHIND
+    }
+
     pub(super) fn expiry(&self) -> Option<MessageExpiry> {
         self.expiry.as_deref().copied()
     }
@@ -223,7 +262,7 @@ impl Delivery {
         generation: ConnectionGeneration,
         now: Option<MessageTime>,
     ) -> bool {
-        if self.retired {
+        if self.retired || self.is_behind() {
             return false;
         }
         if !matches!(self.phase, Phase::Qos0Ready(_, _)) && !self.expiry_allows_send(now) {
@@ -239,7 +278,8 @@ impl Delivery {
             Phase::AwaitPuback => self
                 .frame
                 .is_none_or(|(_, key)| key.generation != generation),
-            Phase::Queued
+            Phase::StorePending(_)
+            | Phase::Queued
             | Phase::ClaimPending(_)
             | Phase::InlineClaimPending(_)
             | Phase::ConsumePending(_, _)
@@ -356,8 +396,12 @@ pub(super) struct SessionDeliveries {
     /// belong to the current generation, every delivery satisfying
     /// `waiting_to_send` lives in this small set.
     pub(super) unsent: UnorderedIndexSet,
+    /// Those that nothing can be done with now: they wait for the store, or
+    /// are behind a gap.
     pub(super) busy: u16,
     pub(super) queued: u16,
+    /// None: no row is behind a gap.
+    behind: Option<alloc::boxed::Box<Behind>>,
     /// The newest connection that one of the rows held was sent on, how many
     /// were, and how many on those before it.
     sent_gen: Option<ConnectionGeneration>,
@@ -386,6 +430,7 @@ impl Default for SessionDeliveries {
             unsent: UnorderedIndexSet::default(),
             busy: 0,
             queued: 0,
+            behind: None,
             sent_gen: None,
             sent_count: 0,
             sent_before: 0,
@@ -410,6 +455,11 @@ impl SessionDeliveries {
         } else {
             &self.all
         }
+    }
+
+    /// Whether rows are kept behind a gap.
+    pub(super) fn has_behind(&self) -> bool {
+        self.behind.is_some()
     }
 
     pub(super) fn used_pi_mask(&self) -> [u64; PI_BITMAP_WORDS] {
@@ -705,6 +755,7 @@ impl Deliveries {
 
     pub(super) fn is_busy_delivery(d: &Delivery) -> bool {
         d.retired
+            || d.is_behind()
             || matches!(
                 d.phase,
                 Phase::FinishPending(_)
@@ -721,7 +772,7 @@ impl Deliveries {
     }
 
     fn is_queued_delivery(d: &Delivery) -> bool {
-        !d.retired && matches!(d.phase, Phase::Queued)
+        !d.retired && !d.is_behind() && matches!(d.phase, Phase::Queued | Phase::StorePending(_))
     }
 
     fn is_unsent_delivery(d: &Delivery) -> bool {
@@ -939,7 +990,14 @@ impl Deliveries {
             let sd = self.by_session.get_or_insert_default(d.target);
             sd.all.insert(index);
             sd.count(d.loaded_bytes(), 0);
-            sd.max_order_rev = sd.max_order_rev.max(d.order_rev);
+            if d.is_behind() {
+                let behind = sd.behind.get_or_insert_default();
+                let at = (behind.rows).partition_point(|&other| self.rows[other].id < d.id);
+                behind.rows.insert(at, index);
+                behind.bytes += d.loaded_bytes();
+            } else {
+                sd.max_order_rev = sd.max_order_rev.max(d.order_rev);
+            }
             if let Some(claim) = d.claim {
                 sd.add_pi(claim.packet_id);
             }
@@ -1017,6 +1075,7 @@ impl Deliveries {
         let was_inline = Self::is_inline_pending(d);
         let was_unsent = Self::is_unsent_delivery(d);
         let was_queued = Self::is_queued_delivery(d);
+        let was_behind = d.is_behind();
         let loaded = d.loaded_bytes();
         let was_ctrl = Self::is_control_candidate(d);
         let had_expiry = d.expiry.is_some();
@@ -1043,6 +1102,10 @@ impl Deliveries {
             }
             if was_queued {
                 sd.queued = sd.queued.saturating_sub(1);
+            }
+            if was_behind && let Some(behind) = &mut sd.behind {
+                behind.rows.retain(|&other| other != index);
+                behind.bytes = behind.bytes.saturating_sub(loaded);
             }
         }
         self.loaded_bytes = self.loaded_bytes.saturating_sub(loaded);
@@ -1078,6 +1141,86 @@ impl Deliveries {
         }
     }
 
+    /// The place of the delivery `id`, behind the gap of its session.
+    pub(super) fn place_behind(id: DeliveryId) -> WorkCursor {
+        WorkCursor {
+            order_rev: BEHIND,
+            delivery: id,
+        }
+    }
+
+    fn behind(&self, session: SessionId) -> Option<&Behind> {
+        self.session(session)?.behind.as_deref()
+    }
+
+    /// The end of the gap of `session`: the first row kept behind it.
+    pub(super) fn end_of_gap(&self, session: SessionId) -> Option<&Delivery> {
+        let first = self.behind(session)?.rows.first();
+        first.map(|&index| &self.rows[index])
+    }
+
+    /// Whether `session` lacks messages behind those it keeps too.
+    pub(super) fn is_cut(&self, session: SessionId) -> bool {
+        self.behind(session).is_some_and(|behind| behind.cut)
+    }
+
+    /// A message for `session` is stored, or will be, that memory does not have,
+    /// after all those that it keeps.
+    pub(super) fn cut(&mut self, session: SessionId) {
+        if !self.by_session.is_empty()
+            && let Some(sd) = self.by_session.get_mut(&session)
+            && let Some(behind) = &mut sd.behind
+        {
+            behind.cut = true;
+        }
+    }
+
+    /// All that comes before the first row kept behind the gap of `session` has
+    /// been shown, and that row stands at `place`: they follow what was shown.
+    /// The places of the others are not known. They have that of the first, and
+    /// their identities keep their order (`Self::claim_place`). Returns whether
+    /// the session lacks messages behind them.
+    pub(super) fn close_gap(&mut self, session: SessionId, place: WorkCursor) -> bool {
+        let sd = self.by_session.get_mut(&session);
+        let Some(behind) = sd.and_then(|sd| sd.behind.take()) else {
+            return false;
+        };
+        for index in behind.rows {
+            self.rewrite(index, |d| d.order_rev = place.order_rev);
+        }
+        behind.cut
+    }
+
+    /// The last messages that `session` keeps behind a gap leave memory, until
+    /// they have given `need` bytes. They leave whole: nothing of them says that
+    /// a page has shown them. Returns the bytes freed.
+    pub(super) fn let_go(
+        &mut self,
+        session: SessionId,
+        need: u64,
+        gone: &mut alloc::vec::Vec<Gone>,
+    ) -> u64 {
+        let mut freed = 0;
+        while freed < need
+            && let Some(&last) = self.behind(session).and_then(|behind| behind.rows.last())
+        {
+            let d = &self.rows[last];
+            freed += d.loaded_bytes();
+            gone.push(Gone {
+                session,
+                revision: d.revision,
+                publication: d.id.publication,
+                unanswered: match d.phase {
+                    Phase::StorePending(operation) => Some(operation),
+                    _ => None,
+                },
+            });
+            self.cut(session);
+            self.remove(last);
+        }
+        freed
+    }
+
     pub(super) fn push(&mut self, delivery: Delivery) -> Result<(), CoreFault> {
         let index = self
             .rows
@@ -1089,8 +1232,18 @@ impl Deliveries {
 
     pub(super) fn remove(&mut self, index: usize) {
         self.released += 1;
+        let (target, behind) = (self.rows[index].target, self.rows[index].is_behind());
         self.unindex(index);
         self.rows.discard(index);
+        if behind
+            && let Some(sd) = self.by_session.get_mut(&target)
+            && sd
+                .behind
+                .as_ref()
+                .is_some_and(|behind| behind.rows.is_empty())
+        {
+            sd.behind = None;
+        }
     }
 
     /// Rewrites arbitrary fields of a delivery row, fully refreshing all
@@ -1382,20 +1535,22 @@ impl Deliveries {
     }
 
     /// What `connection` holds of the messages of `session`. From
-    /// `CLIENT_BYTES` on, what waits behind a message without its content is not
-    /// counted: it leaves after the read of that one. O(rows not sent) then, or
-    /// O(rows) where `SessionDeliveries::waiting_candidates` gives them all.
+    /// `CLIENT_BYTES` on, what waits behind a message without its content, or
+    /// behind a gap, is not counted: it leaves after the read of that one. O(rows
+    /// not sent) then, or O(rows) where `SessionDeliveries::waiting_candidates`
+    /// gives them all.
     pub(super) fn held(&self, session: SessionId, connection: ConnectionGeneration) -> u64 {
         let Some(sd) = self.session(session) else {
             return 0;
         };
-        if sd.loaded < CLIENT_BYTES {
-            return sd.loaded;
+        let loaded = sd.loaded - sd.behind.as_ref().map_or(0, |behind| behind.bytes);
+        if loaded < CLIENT_BYTES {
+            return loaded;
         }
         let waiting = || {
             (sd.waiting_candidates(connection).iter())
                 .map(|index| &self.rows[index])
-                .filter(|d| !d.retired)
+                .filter(|d| !d.retired && !d.is_behind())
         };
         let missing = waiting()
             .filter(|d| d.wants_content(connection))
@@ -1407,7 +1562,7 @@ impl Deliveries {
                 .map(Delivery::loaded_bytes)
                 .sum()
         });
-        sd.loaded.saturating_sub(behind)
+        loaded.saturating_sub(behind)
     }
 
     /// The connections that have a content to write whose end they report, and
@@ -1740,7 +1895,7 @@ impl Deliveries {
     /// those from the first that waits: at QoS 1 or 2 without a place of its
     /// `window`, or at any QoS without content. What follows it is not sent
     /// before it. Returns the bytes freed, and the row known before the first
-    /// without content.
+    /// without content. Those behind a gap leave whole (`Self::let_go`).
     pub(super) fn evict_session(
         &mut self,
         session: SessionId,
@@ -1760,6 +1915,9 @@ impl Deliveries {
         let mut gap = connection.is_none();
         for index in rows {
             let d = &self.rows[index];
+            if d.is_behind() {
+                break;
+            }
             let waits = !d.retired
                 && d.in_flight().is_none()
                 && (matches!(d.phase, Phase::Queued)
@@ -1794,16 +1952,22 @@ impl Deliveries {
     /// `evict_session` for each session, until `need` bytes are freed.
     /// `binding` gives the connection of a session and its window. Each
     /// connection that is to read again is pushed to `again`, with the row it
-    /// reads after. O(rows), on a refusal for the payload cache only.
+    /// reads after, and each message kept that leaves to `gone`. O(rows), on a
+    /// refusal for the payload cache only.
     pub(super) fn evict_unsendable(
         &mut self,
         need: u64,
         binding: impl Fn(SessionId) -> Option<(Option<ConnectionGeneration>, usize)>,
         again: &mut alloc::vec::Vec<(ConnectionGeneration, Option<WorkCursor>)>,
+        gone: &mut alloc::vec::Vec<Gone>,
     ) -> u64 {
         let mut freed = 0u64;
         let sessions: alloc::vec::Vec<SessionId> = self.by_session.keys().copied().collect();
         for session in sessions {
+            if freed >= need {
+                break;
+            }
+            freed = freed.saturating_add(self.let_go(session, need - freed, gone));
             if freed >= need {
                 break;
             }
@@ -1823,6 +1987,7 @@ impl Deliveries {
         &mut self,
         now: MessageTime,
         evicted: &mut alloc::vec::Vec<SessionId>,
+        ends: &mut alloc::vec::Vec<SessionId>,
     ) {
         if self.expiring.is_empty() {
             return;
@@ -1843,6 +2008,10 @@ impl Deliveries {
             let target = self.rows[index].target;
             if !evicted.contains(&target) {
                 evicted.push(target);
+            }
+            let end = self.end_of_gap(target).map(|end| end.id);
+            if end == Some(self.rows[index].id) && !ends.contains(&target) {
+                ends.push(target);
             }
             self.remove(index);
         }
@@ -2019,17 +2188,26 @@ impl Deliveries {
         }
     }
 
+    /// The next claim or consumption that goes before the answer to an earlier
+    /// one, and whether a page may be read meanwhile. `room` in the window of
+    /// `generation` is for the PUBLISH: no more than `most` messages are claimed
+    /// that have no place in it. A claim follows those of all the rows before it,
+    /// and `submitted` tells whether the command of a publication is.
+    ///
+    /// A message that expires is claimed only as it takes its place. After a
+    /// restart nobody knows whether a claimed message was sent, so it is sent
+    /// whatever its age: one that never was would come after its time
+    /// ([MQTT-3.3.2-5] of MQTT 5.0).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn next_pipelined_action(
         &self,
         session: SessionId,
         generation: ConnectionGeneration,
         now: Option<MessageTime>,
-        room: bool,
+        (room, most): (bool, usize),
         qos0_room: bool,
+        submitted: impl Fn(OperationId) -> bool,
     ) -> (Option<PipelinedAction<'_>>, bool) {
-        if !room && !qos0_room {
-            return (None, false);
-        }
         let Some(sd) = self.by_session.get(&session) else {
             return (None, room || qos0_room);
         };
@@ -2037,6 +2215,7 @@ impl Deliveries {
         let mut claim_blocker: Option<WorkCursor> = None;
         let mut best_claim: Option<(usize, &Delivery)> = None;
         let mut claim_blocked_all = !room;
+        let mut waiting = 0;
 
         let mut consume_blocker: Option<WorkCursor> = None;
         let mut best_consume: Option<(usize, &Delivery)> = None;
@@ -2047,20 +2226,28 @@ impl Deliveries {
             if !d.waiting_to_send(generation, now) || d.awaits_pubcomp() {
                 continue;
             }
-            if room {
-                match &d.phase {
-                    Phase::ClaimPending(f) if f.phase == CommandPhase::Submitted => {}
-                    Phase::AwaitPuback if d.window == Some(generation) => {}
-                    Phase::Queued if d.qos != Qos::AtMostOnce && d.payload.is_some() => {
-                        if best_claim.is_none_or(|(_, prev)| d.cursor() < prev.cursor()) {
-                            best_claim = Some((idx, d));
-                        }
+            waiting += usize::from(d.claim.is_some() && d.window != Some(generation));
+            match &d.phase {
+                Phase::ClaimPending(f) if f.phase == CommandPhase::Submitted => {}
+                Phase::AwaitPuback => claim_blocked_all |= d.window != Some(generation),
+                Phase::InlineClaimPending(op) if submitted(*op) => claim_blocked_all = true,
+                Phase::StorePending(op) if !submitted(*op) => {
+                    claim_blocked_all = true;
+                    if claim_blocker.is_none_or(|prev| d.cursor() < prev) {
+                        claim_blocker = Some(d.cursor());
                     }
-                    _ => {
-                        claim_blocked_all = true;
-                        if claim_blocker.is_none_or(|prev| d.cursor() < prev) {
-                            claim_blocker = Some(d.cursor());
-                        }
+                }
+                Phase::Queued | Phase::StorePending(_)
+                    if d.qos != Qos::AtMostOnce && d.payload.is_some() =>
+                {
+                    if best_claim.is_none_or(|(_, prev)| d.cursor() < prev.cursor()) {
+                        best_claim = Some((idx, d));
+                    }
+                }
+                _ => {
+                    claim_blocked_all = true;
+                    if claim_blocker.is_none_or(|prev| d.cursor() < prev) {
+                        claim_blocker = Some(d.cursor());
                     }
                 }
             }
@@ -2082,6 +2269,11 @@ impl Deliveries {
                     }
                 }
             }
+        }
+        let ahead = !room || waiting > 0;
+        if waiting >= most || ahead && best_claim.is_some_and(|(_, d)| d.expiry().is_some()) {
+            best_claim = None;
+            claim_blocked_all = true;
         }
         if let Some((idx, d)) = best_claim
             && claim_blocker.is_none_or(|b| d.cursor() < b)
@@ -2120,12 +2312,13 @@ mod tests {
             self.by_consumed_op.clear();
             self.by_target_pi.clear();
             // A row that left may have raised it: kept, not found again.
-            let kept: alloc::vec::Vec<(SessionId, Revision, (u64, u64, u64))> = self
+            let kept: alloc::vec::Vec<(SessionId, Revision, bool, (u64, u64, u64))> = self
                 .by_session
                 .iter()
                 .map(|(&session, sd)| {
                     let reports = (sd.untold, sd.asked, sd.covers);
-                    (session, sd.max_order_rev, reports)
+                    let cut = sd.behind.as_ref().is_some_and(|behind| behind.cut);
+                    (session, sd.max_order_rev, cut, reports)
                 })
                 .collect();
             self.by_session.clear();
@@ -2140,7 +2333,11 @@ mod tests {
             for index in live {
                 self.index(index);
             }
-            for (session, order_rev, reports) in kept {
+            for (session, order_rev, cut, reports) in kept {
+                if cut {
+                    self.cut(session);
+                    assert!(self.is_cut(session), "no row is kept behind the gap");
+                }
                 let sd = self.by_session.get_or_insert_default(session);
                 assert!(
                     sd.max_order_rev <= order_rev,
@@ -2167,6 +2364,7 @@ mod tests {
         u16,
         Vec<(ConnectionGeneration, usize)>,
         u64,
+        Option<(Vec<usize>, u64, bool)>,
     );
 
     impl SessionDeliveries {
@@ -2176,6 +2374,7 @@ mod tests {
                 && self.unsent.is_empty()
                 && self.busy == 0
                 && self.queued == 0
+                && self.behind.is_none()
                 && self.sent_count == 0
                 && self.sent_before == 0
                 && self.used_pi_mask == [0u64; PI_BITMAP_WORDS]
@@ -2215,6 +2414,8 @@ mod tests {
                 self.pi_collisions,
                 sent,
                 self.loaded,
+                (self.behind.as_ref())
+                    .map(|behind| (behind.rows.clone(), behind.bytes, behind.cut)),
             )
         }
     }

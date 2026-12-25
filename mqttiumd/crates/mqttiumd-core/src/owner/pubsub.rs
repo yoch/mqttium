@@ -1122,6 +1122,9 @@ pub(super) enum Change {
         /// Where the next read starts. A page that is dropped has none, but
         /// one that was empty for want of bytes: the start of its own read.
         next: Option<WorkCursor>,
+        /// The place of the first message kept behind the gap, whose reads it
+        /// ends: what it shows from there on is known.
+        end: Option<WorkCursor>,
     },
     Claim {
         slot: usize,
@@ -1213,7 +1216,7 @@ pub(super) enum Change {
 
 impl State {
     /// The publication `publication`, a Will's included, is submitted: it
-    /// stores a delivery without a claim for each of `targets`. Until
+    /// stores for each of `targets` a delivery that memory does not have. Until
     /// `close_stored`, no publication is claimed for them. Any other command
     /// that stores a delivery for another session than its own would have to
     /// count here too: a shared subscription that loses a member, for one.
@@ -1224,6 +1227,7 @@ impl State {
     ) {
         for target in targets {
             self.non_inline_by_session.add_one(target);
+            self.deliveries.cut(target);
         }
         self.pending_non_inline_pubs.insert(publication);
     }
@@ -1421,14 +1425,27 @@ impl State {
         session: SessionId,
         generation: ConnectionGeneration,
         now: Option<MessageTime>,
-        room: bool,
+        (room, receive_maximum): (bool, u16),
         qos0_room: bool,
+        submitted: impl Fn(OperationId) -> bool,
     ) -> (Option<deliveries::PipelinedAction<'_>>, bool) {
-        self.deliveries
-            .next_pipelined_action(session, generation, now, room, qos0_room)
+        let active = self.active(generation);
+        let most = most_claimed(receive_maximum).saturating_sub(active);
+        self.deliveries.next_pipelined_action(
+            session,
+            generation,
+            now,
+            (room, most),
+            qos0_room,
+            submitted,
+        )
     }
 
-    fn free_packet_id(&self, session: SessionId, maximum: u16) -> Option<OutboundPacketId> {
+    pub(super) fn free_packet_id(
+        &self,
+        session: SessionId,
+        maximum: u16,
+    ) -> Option<OutboundPacketId> {
         self.deliveries.free_packet_id(
             session,
             maximum,
@@ -1451,16 +1468,6 @@ impl State {
     pub(super) fn free_rows(&self) -> usize {
         let taken = self.deliveries.len() + self.connections.taken_by_reads().0;
         self.deliveries.capacity().saturating_sub(taken)
-    }
-
-    /// Evicts the cached copies expired at `now`, unclaimed and queued;
-    /// the sessions they belonged to, each once, in `evicted`.
-    pub(super) fn evict_expired_cache(
-        &mut self,
-        now: MessageTime,
-        evicted: &mut alloc::vec::Vec<SessionId>,
-    ) {
-        self.deliveries.evict_expired(now, evicted);
     }
 
     pub(super) fn close_work(&self) -> u64 {
@@ -1527,6 +1534,12 @@ impl State {
     pub(super) fn known(&self, operation: OperationId) -> Option<Finished> {
         self.deliveries.known_claim_result(operation)
     }
+
+    /// Whether a change of the subscriptions of `session` is with the store:
+    /// its commit may add messages for that session, and for no other.
+    fn changes_of(&self, session: SessionId) -> bool {
+        self.changes.of(session).is_some()
+    }
 }
 
 /// What the owner may do now with a claimed delivery.
@@ -1581,6 +1594,31 @@ pub(super) fn stored_targets_work(targets: usize) -> u64 {
     capacity_of(targets).saturating_mul(4)
 }
 
+/// How many messages of a client may be claimed: those of its window, and as
+/// many more, so that the claim of one is known by the time that the window has
+/// room for it. A short window has 8 more: the commits under way are not fewer
+/// because the window is short.
+fn most_claimed(receive_maximum: u16) -> usize {
+    let window = usize::from(receive_maximum);
+    window.saturating_add(window.clamp(8, 256))
+}
+
+/// Whether `delivery`, the first of its session that is to be sent to
+/// `generation`, waits for the store or for the window: those after it may be
+/// claimed meanwhile.
+fn waits_for_others(delivery: &Delivery, generation: ConnectionGeneration, room: bool) -> bool {
+    match delivery.phase {
+        Phase::ClaimPending(_)
+        | Phase::ConsumePending(_, _)
+        | Phase::InlineClaimPending(_)
+        | Phase::StorePending(_) => true,
+        Phase::Queued | Phase::AwaitPuback => {
+            !room && delivery.qos != Qos::AtMostOnce && !delivery.ready_to_send(generation, room)
+        }
+        _ => false,
+    }
+}
+
 impl Owner {
     pub(super) fn retained_work_bound(&self, input: &Input) -> u64 {
         if let Input::StoreResult { operation, .. } = input {
@@ -1622,7 +1660,7 @@ impl Owner {
         sd.all
             .iter()
             .map(|idx| self.pubsub.deliveries.row(idx))
-            .find(|d| matches!(d.phase, Phase::Queued))
+            .find(|d| matches!(d.phase, Phase::Queued) && !d.is_behind())
             .map(|d| d.id)
     }
 
@@ -1702,21 +1740,17 @@ impl Owner {
                 {
                     return Some(generation);
                 }
-                if matches!(
-                    delivery.phase,
-                    Phase::ClaimPending(_)
-                        | Phase::ConsumePending(_, _)
-                        | Phase::InlineClaimPending(_)
-                ) {
-                    if sd.queued == 0 && !needs_scan {
+                if waits_for_others(delivery, generation, room) {
+                    if sd.queued == 0 && !(room && needs_scan) {
                         return None;
                     }
                     let (candidate, can_prefetch) = self.pubsub.next_pipelined_action(
                         session,
                         generation,
                         self.message_now,
-                        room,
+                        (room, settings.receive_maximum),
                         qos0_room,
+                        |operation| self.is_submitted(operation),
                     );
                     if candidate.is_some() {
                         return Some(generation);
@@ -3706,10 +3740,17 @@ impl Owner {
         }
         let connections = &self.pubsub.connections;
         let generation = connections.as_slice()[connection].generation;
-        let rows = u32::try_from(self.pubsub.free_rows())
+        let mut rows = u32::try_from(self.pubsub.free_rows())
             .map_or(WORK_PAGE_LIMIT, |free| free.min(WORK_PAGE_LIMIT));
-        let bytes = (self.pubsub).read_bytes(session, generation, self.page_reads_wait);
-        if rows == 0 || !self.pubsub.has_room(self.pubsub.taken_bytes(), bytes) {
+        let mut bytes = (self.pubsub).read_bytes(session, generation, self.page_reads_wait);
+        let until = self.pubsub.deliveries.end_of_gap(session).map(|d| d.id);
+        let room = |bytes| self.pubsub.has_room(self.pubsub.taken_bytes(), bytes);
+        if until.is_some() && !room(bytes) && !connections.left_out(generation) {
+            // Nothing may be in the gap: this asks. If there is something, the
+            // messages kept behind it give their room to the next read.
+            (rows, bytes) = (rows.min(1), 0);
+        }
+        if rows == 0 || !room(bytes) {
             draft.page_refused = true;
             return Err(Stop::Need(CapacityNeed {
                 resource: Resource::PayloadBytes,
@@ -3725,6 +3766,7 @@ impl Owner {
             session,
             limit: rows,
             after,
+            until,
             bytes,
         })?;
         Ok(changed(Change::Scan {
@@ -3733,9 +3775,10 @@ impl Owner {
                 effect,
                 session,
                 after,
+                until,
                 rows,
                 bytes,
-                invalidated: false,
+                ended: alloc::vec::Vec::new(),
                 known_only: connections.is_leased(generation),
             },
         }))
@@ -3794,17 +3837,10 @@ impl Owner {
         let mut consume_target = None;
         let mut allow_prefetch = true;
         if let Some((_, d)) = next
-            && matches!(
-                d.phase,
-                Phase::ClaimPending(_) | Phase::ConsumePending(_, _) | Phase::InlineClaimPending(_)
-            )
+            && waits_for_others(d, generation, room)
         {
-            let has_queued = self
-                .pubsub
-                .deliveries
-                .session(session)
-                .is_some_and(|sd| sd.queued > 0);
-            if !has_queued && (!needs_scan || loading) {
+            let sd = self.pubsub.deliveries.session(session).ok_or(IMPOSSIBLE)?;
+            if sd.queued == 0 && (!room || !needs_scan || loading) {
                 return Ok(super::Change::Nothing);
             }
             let qos0_room = self.pubsub.qos0_consume_room(session, generation);
@@ -3817,8 +3853,9 @@ impl Owner {
                 session,
                 generation,
                 self.message_now,
-                room,
+                (room, settings.receive_maximum),
                 qos0_room,
+                |operation| self.is_submitted(operation),
             );
             match candidate {
                 Some(deliveries::PipelinedAction::Claim(slot, d)) => {
@@ -3921,7 +3958,7 @@ impl Owner {
                 None
             }
         });
-        if room && let Some((slot, d)) = claim_candidate {
+        if let Some((slot, d)) = claim_candidate {
             let Some(packet_id) = self.pubsub.free_packet_id(session, u16::MAX) else {
                 draft.close(generation, CloseReason::CapacityExceeded)?;
                 return Ok(super::Change::Nothing);
@@ -3956,6 +3993,7 @@ impl Owner {
                         Phase::ClaimPending(_)
                             | Phase::ConsumePending(_, _)
                             | Phase::InlineClaimPending(_)
+                            | Phase::StorePending(_)
                     )
                 }))
         {
@@ -3982,14 +4020,17 @@ impl Owner {
             .connections
             .loading_of(settings.generation)
             .ok_or(IMPOSSIBLE)?;
-        if read.invalidated || self.connection_of(session) != Some(settings.generation) {
+        if self.connection_of(session) != Some(settings.generation) {
             return Ok(changed(Change::Page {
                 connection,
                 discard: true,
                 known_only: read.known_only,
                 next: None,
+                end: None,
             }));
         }
+        // The place of the message that the read was to end at, met.
+        let met = next.filter(|next| read.until == Some(next.delivery));
         // Nothing committed after the start of a replay under way is shown.
         if items.len() > read.rows as usize
             || frontier
@@ -3998,7 +4039,14 @@ impl Owner {
             || read
                 .after
                 .is_some_and(|after| items.first().is_some_and(|first| first.cursor() <= after))
-            || next.is_some_and(|next| items.last().is_none_or(|last| last.cursor() != next))
+            || match met {
+                Some(end) => (items.last().map(WorkItem::cursor))
+                    .max(read.after)
+                    .is_some_and(|before| before >= end),
+                None => {
+                    next.is_some_and(|next| items.last().is_none_or(|last| last.cursor() != next))
+                }
+            }
         {
             return Err(IMPOSSIBLE);
         }
@@ -4010,7 +4058,9 @@ impl Owner {
         let mut bytes = 0;
         for (position, item) in items.iter().enumerate() {
             bytes += carried_bytes(&item.topic, &item.payload, item.properties.as_deref());
-            if read.known_only && self.pubsub.delivery(item.delivery).is_none() {
+            if read.ended.contains(&item.delivery)
+                || read.known_only && self.pubsub.delivery(item.delivery).is_none()
+            {
                 continue;
             }
             if item.target != session
@@ -4099,11 +4149,28 @@ impl Owner {
         // One that ended before its first message, for want of bytes, is read
         // again, with room for it.
         let again = items.is_empty() && left_out > 0;
+        // The first message kept behind the gap ends it: the one that the read
+        // was to end at, or one that it shows, kept since it was asked for. A
+        // read that has met neither says nothing of what lacks.
+        let kept = |id| {
+            let known = self.pubsub.delivery(id);
+            known.is_some_and(|slot| self.pubsub.deliveries.row(slot).is_behind())
+        };
+        let end = if again {
+            None
+        } else {
+            (items.iter().map(WorkItem::cursor).chain(met)).find(|place| kept(place.delivery))
+        };
         Ok(changed(Change::Page {
             connection,
             discard: again,
             known_only: read.known_only,
-            next: if again { read.after } else { next },
+            next: if again {
+                read.after
+            } else {
+                next.filter(|_| met.is_none() && end.is_none())
+            },
+            end,
         }))
     }
 
@@ -4628,10 +4695,11 @@ impl Owner {
                         finished: done,
                     })));
                 }
-                // The store no longer has the message. It had ended, it
+                // The store does not have the message. It had ended, it
                 // expired, or a policy reload removed it, and the answer to
                 // that comes after this one, or the page that showed the
-                // message came after that answer. The client did nothing
+                // message came after that answer. Or memory kept it while it
+                // was stored, and the store refused it. The client did nothing
                 // wrong: the message leaves the memory.
                 //
                 // A store that refused a message which it still holds would
@@ -5236,7 +5304,12 @@ impl Owner {
         }
     }
 
+    /// `session` lacks stored messages, or will. `rescan`: it may read them now,
+    /// and they may be anywhere.
     pub(super) fn mark_session_dirty(&mut self, session: SessionId, rescan: bool) {
+        if rescan {
+            self.pubsub.deliveries.cut(session);
+        }
         match self.settled_connection(session) {
             Some(generation) => self.pubsub.connections.mark_dirty(generation, rescan),
             None => self.owe_discovery(session),
@@ -5288,6 +5361,13 @@ impl Owner {
         self.pubsub.free_rows() > 0 && self.pubsub.has_room(self.pubsub.taken_bytes(), bytes)
     }
 
+    /// `delivery`, for `session`, has ended (`Connections::ended`).
+    fn ended_for(&mut self, session: SessionId, delivery: DeliveryId) {
+        if let Some(generation) = self.connection_of(session) {
+            self.pubsub.connections.ended(generation, delivery);
+        }
+    }
+
     /// The adapter has disposed of the page of `read`. If its connection had
     /// ended, its room comes back now, not before.
     pub fn page_gone(&mut self, read: EffectId) {
@@ -5324,6 +5404,7 @@ impl Owner {
     /// Takes back the content of the messages of `session` that it cannot send
     /// now.
     fn evict_session(&mut self, session: SessionId) {
+        self.let_go_all(session);
         if let Some((connection, window)) = Self::window_of(
             &self.sessions,
             &self.session_by_id,
@@ -5435,14 +5516,56 @@ impl Owner {
         let connections = &self.pubsub.connections;
         let binding = |session| Self::window_of(sessions, session_by_id, connections, session);
         let mut again = alloc::vec::Vec::new();
+        let mut gone = alloc::vec::Vec::new();
         let freed = self
             .pubsub
             .deliveries
-            .evict_unsendable(need, binding, &mut again);
+            .evict_unsendable(need, binding, &mut again, &mut gone);
         for (generation, before) in again {
             self.pubsub.connections.read_again(generation, before);
         }
+        self.read_back(gone);
         freed
+    }
+
+    /// The messages that `session` keeps behind a gap leave memory.
+    fn let_go_all(&mut self, session: SessionId) {
+        let mut gone = alloc::vec::Vec::new();
+        (self.pubsub.deliveries).let_go(session, u64::MAX, &mut gone);
+        self.read_back(gone);
+    }
+
+    /// The messages of `gone` left memory: their sessions read them back, those
+    /// not committed yet once they are.
+    fn read_back(&mut self, gone: alloc::vec::Vec<deliveries::Gone>) {
+        for deliveries::Gone {
+            session,
+            revision,
+            publication,
+            unanswered,
+        } in gone
+        {
+            let unclaimed = unanswered.and_then(|operation| {
+                match self.non_inline_targets_by_op.get_mut(&operation) {
+                    Some((_, unclaimed)) => Some(unclaimed),
+                    None => self.wills.unclaimed_mut(operation),
+                }
+            });
+            match unclaimed {
+                Some(unclaimed) => {
+                    unclaimed.kept.retain(|keep| keep.target != session);
+                    // `plan_keep` keeps none at QoS 0.
+                    let at_qos0 = false;
+                    unclaimed.read.push(super::FromStore {
+                        session,
+                        revision,
+                        at_qos0,
+                    });
+                    self.pubsub.open_stored(publication, [session]);
+                }
+                None => self.mark_session_dirty_from(session, publication),
+            }
+        }
     }
 
     /// What a read that takes `bytes` lacks, with a sixteenth more so that the
@@ -5594,12 +5717,13 @@ impl Owner {
     }
 
     /// `generation` of `session` ends or is replaced: the discovery it
-    /// left unfinished goes back to the session.
+    /// left unfinished goes back to the session, with what was kept behind it.
     pub(super) fn keep_discovery_of(
         &mut self,
         session: SessionId,
         generation: ConnectionGeneration,
     ) {
+        self.let_go_all(session);
         if self.pubsub.connections.discovery_unfinished(generation) {
             self.pubsub.discovery_owed.insert(session);
         }
@@ -5643,6 +5767,41 @@ impl Owner {
         self.plan_inline_claim_target(selected, (self.pubsub.taken_bytes(), bytes), at_once)
     }
 
+    /// Whether memory keeps a message stored without a claim for `selected`, and
+    /// whether it comes after a gap then. It counts `bytes`, and `taken` are
+    /// taken already. As many are kept as may be claimed. None is kept behind a
+    /// second gap: the read of the first one says where one row stands, no
+    /// other.
+    pub(super) fn plan_keep(
+        &self,
+        selected: routing::Selected,
+        (taken, bytes): (u64, u64),
+    ) -> Option<bool> {
+        let session = selected.session;
+        // A copy of a retained message, or a message stored at QoS 0, is still
+        // to be read: they say themselves when that has been done.
+        if selected.qos == Qos::AtMostOnce
+            || self.pubsub.retained.owes(session)
+            || self.replaying(session)
+            || self.pubsub.qos0_holds.contains_key(&session)
+        {
+            return None;
+        }
+        let generation = self.settled_connection(session)?;
+        let settings = self.pubsub.connections.as_slice()[self.pubsub.connection(generation)?];
+        let deliveries = &self.pubsub.deliveries;
+        let rows = deliveries.session(session).map_or(0, |sd| sd.all.len());
+        let behind = self.pubsub.connections.has_more(&settings)
+            || self.pubsub.non_inline_by_session.contains_key(&session)
+            || deliveries.end_of_gap(session).is_some();
+        (rows < most_claimed(settings.receive_maximum)
+            && self
+                .pubsub
+                .takes_more(deliveries.session_bytes(session), taken, bytes)
+            && !(behind && deliveries.is_cut(session)))
+        .then_some(behind)
+    }
+
     /// `plan_inline_claim` for one of several targets: the message counts
     /// `bytes`, and `taken` are taken already.
     pub(super) fn plan_inline_claim_target(
@@ -5657,19 +5816,12 @@ impl Owner {
         let generation = self.connection_of(selected.session)?;
         let conn_idx = self.pubsub.connection(generation)?;
         let settings = self.pubsub.connections.as_slice()[conn_idx];
-        let rm = usize::from(settings.receive_maximum);
-        let preclaim_cap = rm.saturating_add(rm.min(256));
-        let session_deliveries = self
-            .pubsub
-            .deliveries
-            .session(selected.session)
-            .map_or(0, |sd| sd.all.len());
-        if !settings.caught_up
-            || self.pubsub.connections.is_loading(generation)
-            || self.pubsub.connections.has_after(generation)
-            || settings.rescan_needed
-            || session_deliveries >= preclaim_cap
-            || at_once && !self.takes_window(selected.session, generation)
+        let session_deliveries = self.pubsub.deliveries.session(selected.session);
+        if self.pubsub.connections.has_more(&settings)
+            || session_deliveries.is_some_and(|sd| {
+                sd.has_behind() || sd.all.len() >= most_claimed(settings.receive_maximum)
+            })
+            || at_once && !self.takes_window(selected.session, generation, None)
             || !(self.pubsub).takes_more(
                 self.pubsub.deliveries.session_bytes(selected.session),
                 taken,
@@ -5678,7 +5830,7 @@ impl Owner {
         {
             return None;
         }
-        if let Some(sd) = self.pubsub.deliveries.session(selected.session)
+        if let Some(sd) = session_deliveries
             && !sd.all.is_empty()
         {
             let sent = sd.sent_on(generation, self.pubsub.deliveries.slab());
@@ -5687,11 +5839,7 @@ impl Owner {
             if sent + busy + inline_len == sd.all.len() {
                 for idx in &sd.inline_pending {
                     let d = self.pubsub.deliveries.row(idx);
-                    if let Phase::InlineClaimPending(op) = &d.phase {
-                        if !self.is_submitted(*op) {
-                            return None;
-                        }
-                    } else {
+                    if !matches!(d.phase, Phase::InlineClaimPending(op) if self.is_submitted(op)) {
                         return None;
                     }
                 }
@@ -5773,23 +5921,6 @@ impl Owner {
         }
     }
 
-    /// Whether a message claimed for `session` now has its place in the window of
-    /// `generation` at once: there is one, and no earlier message waits for it.
-    fn takes_window(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
-        let room = self
-            .pubsub
-            .connection(generation)
-            .is_some_and(|i| (self.pubsub).takes_message(&self.pubsub.connections.as_slice()[i]));
-        let waits = |sd: &deliveries::SessionDeliveries| {
-            sd.waiting_candidates(generation).iter().any(|index| {
-                let earlier = self.pubsub.deliveries.row(index);
-                earlier.window != Some(generation)
-                    && earlier.waiting_to_send(generation, self.message_now)
-            })
-        };
-        room && !self.pubsub.deliveries.session(session).is_some_and(waits)
-    }
-
     /// The stored message in `slot` is given to its connection.
     fn apply_emit(&mut self, slot: usize, sent: Sent) -> Result<(), CoreFault> {
         if self.pubsub.deliveries.get(slot).is_none() {
@@ -5831,7 +5962,7 @@ impl Owner {
             Some(claim),
         );
         d.phase = Phase::InlineClaimPending(of.claim_operation);
-        d.window = (self.takes_window(of.target, of.generation)).then_some(of.generation);
+        d.window = (self.takes_window(of.target, of.generation, None)).then_some(of.generation);
         d.may_have_started = false;
         d.certain_never_started = true;
         d.retain = of.retain;
@@ -5840,6 +5971,138 @@ impl Owner {
         d.payload = Some(payload);
         d.properties = properties;
         self.pubsub.deliveries.push(d)
+    }
+
+    /// Memory keeps the message of `publication`, which `operation` stores.
+    pub(super) fn apply_keep(
+        &mut self,
+        operation: OperationId,
+        publication: PublicationId,
+        keep: super::Keep,
+        topic: SharedBytes,
+        payload: SharedBytes,
+        expiry: Option<MessageExpiry>,
+        properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
+    ) -> Result<(), CoreFault> {
+        let id = DeliveryId {
+            publication,
+            index: keep.target_index,
+        };
+        let place = if keep.behind {
+            Deliveries::place_behind(id)
+        } else {
+            self.pubsub.deliveries.claim_place(keep.target, id)
+        };
+        let mut d = Delivery::metadata(place, keep.target, keep.target_revision, keep.qos, None);
+        d.phase = Phase::StorePending(operation);
+        d.retain = keep.retain;
+        d.expiry = expiry.map(alloc::boxed::Box::new);
+        d.topic = Some(topic);
+        d.payload = Some(payload);
+        d.properties = properties;
+        self.pubsub.deliveries.push(d)
+    }
+
+    /// `operation`, which stores the message that memory keeps for `keep`, has
+    /// its answer.
+    pub(super) fn kept_answered(
+        &mut self,
+        operation: OperationId,
+        publication: PublicationId,
+        keep: super::Keep,
+        committed: bool,
+    ) {
+        let session = keep.target;
+        let id = DeliveryId {
+            publication,
+            index: keep.target_index,
+        };
+        let Some(slot) = self.pubsub.deliveries.slot_of(id) else {
+            // It left memory first. The store has it, unless its session was
+            // retired.
+            if committed && self.session_by_id.contains_key(&session) {
+                self.mark_session_dirty_from(session, publication);
+                self.push_inline_ready_target(session);
+                self.last_step_may_unblock_work = true;
+            }
+            return;
+        };
+        let before = self.stored_end(session);
+        let deliveries = &mut self.pubsub.deliveries;
+        let row = deliveries.row(slot);
+        if committed {
+            if matches!(row.phase, Phase::StorePending(op) if op == operation) {
+                deliveries.mutate(slot, |d| d.phase = Phase::Queued);
+            }
+        } else if row.in_flight().is_some() {
+            // Its claim is refused too, and that answer ends the row.
+            deliveries.rewrite(slot, |d| {
+                d.retired = true;
+                d.window = None;
+                d.topic = None;
+                d.payload = None;
+                d.properties = None;
+            });
+        } else {
+            deliveries.remove(slot);
+        }
+        self.ask_for_the_end(session, before);
+        self.push_inline_ready_target(session);
+        self.last_step_may_unblock_work = true;
+        self.give_back_unsendable(session);
+    }
+
+    /// The message that ends the gap of `session`, if a read finds it: from its
+    /// commit on.
+    fn stored_end(&self, session: SessionId) -> Option<DeliveryId> {
+        let end = self.pubsub.deliveries.end_of_gap(session);
+        end.filter(|d| matches!(d.phase, Phase::Queued))
+            .map(|d| d.id)
+    }
+
+    /// Evicts the cached copies expired at `now`, unclaimed and queued. Returns
+    /// the sessions they belonged to, each once.
+    pub(super) fn evict_expired_cache(&mut self, now: MessageTime) -> alloc::vec::Vec<SessionId> {
+        let (mut evicted, mut ends) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+        self.pubsub
+            .deliveries
+            .evict_expired(now, &mut evicted, &mut ends);
+        for session in ends {
+            self.ask_for_the_end(session, None);
+        }
+        evicted
+    }
+
+    /// The gap of `session` ended at `before`. A read is owed if it ends at
+    /// another message now, which none has looked for.
+    fn ask_for_the_end(&mut self, session: SessionId, before: Option<DeliveryId>) {
+        if let Some(end) = self.stored_end(session).filter(|end| before != Some(*end)) {
+            self.mark_session_dirty_from(session, end.publication);
+        }
+    }
+
+    /// Whether the row of `session` at `place`, or one that comes after them all,
+    /// has its place of the window of `generation` as soon as it is claimed: the
+    /// window has room, and no row before it still waits for its own.
+    fn takes_window(
+        &self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+        place: Option<WorkCursor>,
+    ) -> bool {
+        let room = self
+            .pubsub
+            .connection(generation)
+            .is_some_and(|i| (self.pubsub).takes_message(&self.pubsub.connections.as_slice()[i]));
+        let waits = |sd: &deliveries::SessionDeliveries| {
+            sd.waiting_candidates(generation).iter().any(|index| {
+                let earlier = self.pubsub.deliveries.row(index);
+                earlier.window != Some(generation)
+                    && place.is_none_or(|place| earlier.cursor() < place)
+                    && earlier.waiting_to_send(generation, self.message_now)
+            })
+        };
+        room && !self.pubsub.deliveries.session(session).is_some_and(waits)
     }
 
     /// Fast O(1) check whether `session` definitely has no ready outbound work
@@ -6148,9 +6411,9 @@ impl Owner {
                 emission,
                 held_for,
             } => {
-                let (target, place) = {
+                let (target, id) = {
                     let d = self.pubsub.deliveries.get(slot).ok_or(stale)?;
-                    (d.target, d.cursor())
+                    (d.target, d.id)
                 };
                 if let Some(connection) = held_for {
                     self.pubsub.deliveries.mutate(slot, |d| {
@@ -6166,7 +6429,7 @@ impl Owner {
                         d.frame = emission;
                     });
                 }
-                self.pubsub.connections.invalidate_reads_for(target, place);
+                self.ended_for(target, id);
             }
             Change::Settings { index, value } => {
                 match index {
@@ -6257,6 +6520,7 @@ impl Owner {
                 discard,
                 known_only,
                 next,
+                end,
             } => {
                 let page_session = match input {
                     Input::WorkPage { session, .. } => Some(*session),
@@ -6274,18 +6538,19 @@ impl Owner {
                     && hold.asked
                     && !hold.passed
                 {
-                    // A page held back at a frontier passes nothing.
+                    // A page held back at a frontier passes nothing, and one
+                    // that ends the gap not what is behind it.
                     let up_to = *hold.up_to.get_or_insert(*read_rev);
-                    hold.passed =
-                        frontier.is_none() && next.is_none_or(|next| next.order_rev > up_to);
+                    hold.passed = frontier.is_none()
+                        && end.is_none()
+                        && next.is_none_or(|next| next.order_rev > up_to);
                 }
                 let owed_retained = page_session.is_some_and(|s| self.pubsub.retained.owes(s));
-                // Its own SUBSCRIBE may store copies for it. That of another
-                // client stores none, and nothing would read it again after.
-                let no_pending_non_inline = page_session.is_some_and(|s| {
-                    !self.pubsub.non_inline_by_session.contains_key(&s)
-                        && self.pubsub.changes.of(s).is_none()
-                }) && !owed_retained;
+                let changes = page_session.is_some_and(|s| self.pubsub.changes_of(s));
+                let no_pending_non_inline = page_session
+                    .is_some_and(|s| !self.pubsub.non_inline_by_session.contains_key(&s))
+                    && !changes
+                    && !owed_retained;
                 let (page_items, left_out, frontier) = match input {
                     Input::WorkPage {
                         items,
@@ -6295,19 +6560,24 @@ impl Owner {
                     } => (items.as_slice(), *left_out, *frontier),
                     _ => (&[][..], 0, None),
                 };
+                // Without the end of the gap, what it lacks is not known.
+                let gap_ends = end.is_some()
+                    || page_session.is_some_and(|s| self.pubsub.deliveries.end_of_gap(s).is_none());
                 // The copies of a replay under way will stand at or before
                 // the frontier, and more rows may wait behind it: such a
                 // page has not read to the end, nor passed any row for good.
                 let whole = frontier.is_none();
-                let (generation, allow_advance) = self.pubsub.connections.complete_page(
+                let (generation, allow_advance, ended) = self.pubsub.connections.complete_page(
                     connection,
                     discard,
-                    next,
+                    (next, end),
                     left_out,
                     page_items,
-                    whole && no_pending_non_inline && !known_only,
+                    whole && no_pending_non_inline && !known_only && gap_ends,
                 )?;
-                if !discard {
+                if discard {
+                    self.pubsub.connections.page_entered(ended);
+                } else {
                     let Input::WorkPage { items, .. } = input else {
                         return Err(stale);
                     };
@@ -6316,6 +6586,9 @@ impl Owner {
                     // into the delivery rows.
                     items.as_mut_slice().reverse();
                     while let Some(item) = items.pop() {
+                        if ended.contains(&item.delivery) {
+                            continue;
+                        }
                         if let Some(i) = self.pubsub.delivery(item.delivery) {
                             // As `plan_work_page` charged it: an expired,
                             // unclaimed item stays without bytes.
@@ -6349,6 +6622,7 @@ impl Owner {
                             self.pubsub.deliveries.push(d)?;
                         }
                     }
+                    self.pubsub.connections.page_entered(ended);
                     // The returned items are valid. Their high-water mark can
                     // advance whenever no dirty notification at or below `high`
                     // was missed and no lower non-inline admission is pending.
@@ -6356,7 +6630,7 @@ impl Owner {
                         && whole
                         && !known_only
                         && self.inline_claim_enabled
-                        && self.pubsub.changes.is_empty()
+                        && !changes
                         && !owed_retained
                         && let Some(high) = next.or(last)
                         && self
@@ -6370,6 +6644,11 @@ impl Owner {
                             .advance_known_through(generation, high);
                     }
                     if let Some(session) = page_session {
+                        if let Some(end) = end
+                            && self.pubsub.deliveries.close_gap(session, end)
+                        {
+                            self.pubsub.connections.mark_dirty(generation, true);
+                        }
                         self.give_back_unsendable(session);
                         if known_only && !self.pubsub.deliveries.wants_content(session, generation)
                         {
@@ -6391,13 +6670,16 @@ impl Owner {
                     .get(connection)
                     .ok_or(stale)?
                     .generation;
-                if self.pubsub.deliveries.get(slot).is_none() {
+                let Some(d) = self.pubsub.deliveries.get(slot) else {
                     return Err(stale);
-                }
+                };
+                let window = self
+                    .takes_window(d.target, generation, Some(d.cursor()))
+                    .then_some(generation);
                 self.pubsub.deliveries.mutate(slot, |d| {
                     d.claim = Some(claim);
                     d.phase = Phase::ClaimPending(in_flight);
-                    d.window = Some(generation);
+                    d.window = window;
                 });
             }
             Change::Claimed {
@@ -6497,9 +6779,9 @@ impl Owner {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
-                let (target, place, finished_pi) = {
+                let (target, id, finished_pi) = {
                     let row = self.pubsub.deliveries.row(slot);
-                    (row.target, row.cursor(), row.claim.map(|c| c.packet_id))
+                    (row.target, row.id, row.claim.map(|c| c.packet_id))
                 };
                 if let Some(claimed) = self.pubsub.deliveries.row(slot).claim_result() {
                     self.remember_finished(claimed)?;
@@ -6507,7 +6789,7 @@ impl Owner {
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);
                 self.last_finished_delivery = Some((target, finished_pi));
-                self.pubsub.connections.invalidate_reads_for(target, place);
+                self.ended_for(target, id);
                 if self.session_provably_idle_work(target) {
                     self.last_step_may_unblock_work = false;
                 } else {
@@ -6650,6 +6932,7 @@ impl Owner {
                 };
                 for expired in deliveries.as_slice() {
                     self.expired_removed(expired.target);
+                    self.ended_for(expired.target, expired.delivery);
                     let Some(slot) = self.pubsub.delivery(expired.delivery) else {
                         continue;
                     };
@@ -6662,6 +6945,7 @@ impl Owner {
                     if skip {
                         continue;
                     }
+                    let end = self.stored_end(target);
                     if retire {
                         self.pubsub.deliveries.rewrite(slot, |d| {
                             d.retired = true;
@@ -6672,7 +6956,7 @@ impl Owner {
                     } else {
                         self.pubsub.deliveries.remove(slot);
                     }
-                    self.pubsub.connections.invalidate_reads(target);
+                    self.ask_for_the_end(target, end);
                     // A removed or retired copy frees its slot of the window.
                     if !self.session_provably_idle_work(target) {
                         self.push_ready_target_once(target);

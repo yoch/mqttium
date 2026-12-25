@@ -113,7 +113,7 @@ pub(super) fn publish(owner: &mut Owner, seq: u16) -> (EffectId, Command) {
 }
 
 pub(super) fn is_claimed(command: &Command) -> bool {
-    matches!(command.recipe.get(), Recipe::ClaimedPublication(_))
+    !command.recipe.get().claims().is_empty()
 }
 
 /// The delivery to the target of the publication `command` admits.
@@ -552,48 +552,6 @@ fn a_claim_goes_after_every_row_held() {
         [first.delivery, claimed],
         "sent again in the same order"
     );
-}
-
-/// A finish leaves a read in flight alone only if both the place and the
-/// identity of its row are before the start of the read. The place of a
-/// claim may be below its exact one, and the last row of a page may be a
-/// claim at its exact one: either alone would spare a read that brings the
-/// finished row back.
-#[test]
-fn a_finish_spares_a_read_only_when_key_and_id_are_before_it() {
-    let spared = |done: WorkCursor, after: Option<WorkCursor>| {
-        let mut owner = world();
-        let index = owner.pubsub.connection(CONNECTION).unwrap();
-        let read = Read {
-            effect: EffectId {
-                epoch: RunEpoch::new(2),
-                owner: LogicalOwnerId::new(4),
-                sequence: crate::contract::ids::EffectSeq::new(1_000),
-            },
-            session: TARGET,
-            after,
-            rows: 1,
-            bytes: 1,
-            invalidated: false,
-            known_only: false,
-        };
-        let connections = &mut owner.pubsub.connections;
-        connections.begin_scan(index, read).unwrap();
-        connections.invalidate_reads_for(TARGET, done);
-        !connections.loading_of(CONNECTION).unwrap().invalidated
-    };
-    let after = Some(at(7, stored(5)));
-    assert!(spared(at(6, stored(4)), after), "before by both");
-    assert!(
-        !spared(at(6, stored(6)), after),
-        "its place alone is before"
-    );
-    assert!(
-        !spared(at(8, stored(4)), after),
-        "its identity alone is before"
-    );
-    assert!(!spared(at(7, stored(5)), after), "where the read begins");
-    assert!(!spared(at(6, stored(4)), None), "a read from the start");
 }
 
 /// A Will in flight without a claim forbids those of the sessions it is stored

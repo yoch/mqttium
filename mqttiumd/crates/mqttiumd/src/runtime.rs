@@ -11807,6 +11807,10 @@ impl Runtime<'_> {
         self.queue_work(session);
         Ok(())
     }
+    /// In front, so before the next packet is taken: a new message for a client
+    /// that has just been read to its end goes the direct way only if the
+    /// messages kept before it have their claims with the store
+    /// (`plan_inline_claim_target`).
     #[inline]
     fn rearm_ready_work(&mut self, session: SessionId, initial: bool) {
         if self.shards.is_some() {

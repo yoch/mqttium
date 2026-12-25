@@ -3,10 +3,7 @@
 use super::pubsub::carried_bytes;
 use crate::contract::capacity::{AllocationFailed, BoundedVec};
 use crate::contract::flat_map::{ScopedSeqMap, SegmentedMap};
-use crate::contract::ids::{
-    ConnectionGeneration, DeliveryId, EffectId, LogicalOwnerId, PublicationId, PublicationSeq,
-    Revision, RunEpoch, SessionId, StoreIncarnation,
-};
+use crate::contract::ids::{ConnectionGeneration, DeliveryId, EffectId, PublicationId, SessionId};
 use crate::contract::pubsub::{WORK_PAGE_LIMIT, WorkCursor, WorkItem};
 use crate::contract::step::CoreFault;
 use alloc::collections::BTreeMap;
@@ -43,7 +40,14 @@ struct DirtyCheck {
 }
 
 impl DirtyDuringLoad {
-    fn check(dirty: Option<&Self>, bound: Option<PublicationId>, items: &[WorkItem]) -> DirtyCheck {
+    /// What was committed during a read whose page holds `items`, and shows all
+    /// that comes up to `bound`; `end` is known besides.
+    fn check(
+        dirty: Option<&Self>,
+        (bound, end): (Option<PublicationId>, Option<WorkCursor>),
+        items: &[WorkItem],
+    ) -> DirtyCheck {
+        let end = end.map(|end| end.delivery.publication);
         match dirty {
             None => DirtyCheck {
                 missed: false,
@@ -82,7 +86,7 @@ impl DirtyDuringLoad {
                         has_above = true;
                         break;
                     }
-                    if !items.iter().any(|item| item.delivery.publication == p) {
+                    if end != Some(p) && !items.iter().any(|item| item.delivery.publication == p) {
                         missed = true;
                         break;
                     }
@@ -98,46 +102,24 @@ impl DirtyDuringLoad {
 pub(super) const PAGE_BYTES: u64 = 64 * 1024;
 
 /// A read of outgoing work in flight on a connection.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Read {
     pub(super) effect: EffectId,
     pub(super) session: SessionId,
     pub(super) after: Option<WorkCursor>,
+    /// The message it ends before: the first one that memory keeps behind the
+    /// gap that it reads.
+    pub(super) until: Option<DeliveryId>,
     /// The room it took: its page holds no more, in rows and in bytes.
     pub(super) rows: u32,
     pub(super) bytes: u64,
-    pub(super) invalidated: bool,
+    /// The messages that ended since it was asked for. The store may have read
+    /// them before: its page leaves them out.
+    pub(super) ended: Vec<DeliveryId>,
     /// Asked for while the lease of the session is published
     /// (`Owner::shard_lease_published`): its page only gives their content
     /// back to the messages that the shard knows.
     pub(super) known_only: bool,
-}
-
-/// Whether a read that begins after `after` may bring back the row that
-/// finished at `done`. The place of a claim made with its admission can be
-/// below its exact one, and a page can end on the exact one of another: the
-/// place alone does not tell that the row is before the read. Such claims
-/// commit in the order of their identities, and every other row has its
-/// exact place: before by both, it is before.
-fn read_may_hold(done: WorkCursor, after: Option<WorkCursor>) -> bool {
-    after.is_none_or(|after| done >= after || done.delivery >= after.delivery)
-}
-
-/// The place before every row of `order_rev`.
-fn before_all_of(order_rev: Revision) -> WorkCursor {
-    let publication = PublicationId::new(
-        StoreIncarnation::new(0),
-        RunEpoch::new(0),
-        LogicalOwnerId::new(0),
-        PublicationSeq::new(0),
-    );
-    WorkCursor {
-        order_rev,
-        delivery: DeliveryId {
-            publication,
-            index: 0,
-        },
-    }
 }
 
 /// Per-connection outgoing delivery settings and catch-up flags.
@@ -198,6 +180,8 @@ pub(super) struct Connections {
     /// The reads whose connection ended before their page came: each holds
     /// its room until then (`Owner::page_gone`).
     ended_reads: BTreeMap<EffectId, Read>,
+    /// The list of the last page (`Read::ended`), for the next read.
+    spare: Vec<DeliveryId>,
     /// What the last page of a connection says of its next one, if that is
     /// longer than most.
     next_by_gen: SegmentedMap<ConnectionGeneration, NextPage>,
@@ -220,6 +204,7 @@ impl Connections {
             loading_by_gen: SegmentedMap::with_limit(limit),
             reading: (0, 0),
             ended_reads: BTreeMap::new(),
+            spare: Vec::new(),
             next_by_gen: SegmentedMap::with_limit(limit),
             dirty_by_gen: SegmentedMap::with_limit(limit),
         })
@@ -265,11 +250,11 @@ impl Connections {
         }
     }
 
-    pub(super) fn loading_of(&self, generation: ConnectionGeneration) -> Option<Read> {
+    pub(super) fn loading_of(&self, generation: ConnectionGeneration) -> Option<&Read> {
         if self.loading_by_gen.is_empty() {
             None
         } else {
-            self.loading_by_gen.get(&generation).copied()
+            self.loading_by_gen.get(&generation)
         }
     }
 
@@ -408,8 +393,8 @@ impl Connections {
         if let Some(read) = read {
             self.reading.0 += read.rows as usize;
             self.reading.1 += read.bytes;
-            self.loading_by_gen.insert(generation, read);
             self.by_loading_effect.insert(read.effect, index);
+            self.loading_by_gen.insert(generation, read);
         }
     }
 
@@ -440,6 +425,21 @@ impl Connections {
                 .copied()
                 .unwrap_or_default()
         }
+    }
+
+    /// Whether the last page of `generation` ended before a message for want of
+    /// bytes.
+    pub(super) fn left_out(&self, generation: ConnectionGeneration) -> bool {
+        self.next_page(generation).left_out > 0
+    }
+
+    /// Whether the session of `connection` has stored messages to read, or may
+    /// have some.
+    pub(super) fn has_more(&self, connection: &Connection) -> bool {
+        !connection.caught_up
+            || connection.rescan_needed
+            || self.is_loading(connection.generation)
+            || self.has_after(connection.generation)
     }
 
     /// The least room that the next read of `generation` takes.
@@ -484,21 +484,14 @@ impl Connections {
         }
     }
 
-    /// The next read of `generation` starts with the revision of `before` at the
-    /// latest: rows that follow it lost their content.
-    ///
-    /// With all of that revision: the copies of one SUBSCRIBE share theirs, and
-    /// `before` can be below its place in the store, where rows that memory
-    /// puts before it follow it. The end of any of them voids the page
-    /// (`read_may_hold`), or it would bring the message back. Pages count again
-    /// at the latest when all that was sent has ended: nothing is sent past the
-    /// first content that is missing.
+    /// The next read of `generation` starts after `before` at the latest: rows
+    /// that follow it lost their content. Its place in memory is at most the one
+    /// that the store gives it, so the read leaves none of them out.
     pub(super) fn read_again(
         &mut self,
         generation: ConnectionGeneration,
         before: Option<WorkCursor>,
     ) {
-        let before = before.map(|row| before_all_of(row.order_rev));
         let known = self
             .after_of(generation)
             .or_else(|| self.known_through_of(generation))
@@ -524,16 +517,16 @@ impl Connections {
     fn index(&mut self, index: usize) {
         let c = self.rows.as_slice()[index];
         self.by_generation.insert(c.generation, index);
-        if let Some(read) = self.loading_of(c.generation) {
-            self.by_loading_effect.insert(read.effect, index);
+        if let Some(effect) = self.loading_of(c.generation).map(|read| read.effect) {
+            self.by_loading_effect.insert(effect, index);
         }
     }
 
     fn unindex(&mut self, index: usize) {
         let c = self.rows.as_slice()[index];
         self.by_generation.remove(&c.generation);
-        if let Some(read) = self.loading_of(c.generation) {
-            self.by_loading_effect.remove(&read.effect);
+        if let Some(effect) = self.loading_of(c.generation).map(|read| read.effect) {
+            self.by_loading_effect.remove(&effect);
         }
     }
 
@@ -574,7 +567,7 @@ impl Connections {
         Ok(())
     }
 
-    pub(super) fn begin_scan(&mut self, index: usize, read: Read) -> Result<(), CoreFault> {
+    pub(super) fn begin_scan(&mut self, index: usize, mut read: Read) -> Result<(), CoreFault> {
         if index >= self.rows.len() {
             return Err(CoreFault::StalePlan);
         }
@@ -588,20 +581,24 @@ impl Connections {
         if !self.dirty_by_gen.is_empty() {
             self.dirty_by_gen.remove(&generation);
         }
+        read.ended = core::mem::take(&mut self.spare);
         self.set_loading(generation, index, Some(read));
         self.relist(index);
         Ok(())
     }
 
+    /// The page of the read of the connection at `index` holds `items`. Then
+    /// comes `next`, or the `end` of the gap, which memory has. Returns the
+    /// messages that ended since the read was asked for.
     pub(super) fn complete_page(
         &mut self,
         index: usize,
         discard: bool,
-        next: Option<WorkCursor>,
+        (next, end): (Option<WorkCursor>, Option<WorkCursor>),
         left_out: u64,
         items: &[WorkItem],
         may_catch_up: bool,
-    ) -> Result<(ConnectionGeneration, bool), CoreFault> {
+    ) -> Result<(ConnectionGeneration, bool, Vec<DeliveryId>), CoreFault> {
         if index >= self.rows.len() {
             return Err(CoreFault::StalePlan);
         }
@@ -629,7 +626,8 @@ impl Connections {
                     has_above: true,
                 }
             } else {
-                DirtyDuringLoad::check(dirty.as_ref(), Some(cursor.delivery.publication), items)
+                let bound = Some(cursor.delivery.publication);
+                DirtyDuringLoad::check(dirty.as_ref(), (bound, None), items)
             };
             if check.missed {
                 c.rescan_needed = true;
@@ -641,14 +639,15 @@ impl Connections {
                 (Some(cursor), true)
             }
         } else {
-            let bound = items.last().map(|item| item.delivery.publication);
+            let last = items.last().map(WorkItem::cursor);
+            let bound = end.max(last).map(|place| place.delivery.publication);
             let check = if c.rescan_needed && dirty.is_none() {
                 DirtyCheck {
                     missed: true,
                     has_above: true,
                 }
             } else {
-                DirtyDuringLoad::check(dirty.as_ref(), bound, items)
+                DirtyDuringLoad::check(dirty.as_ref(), (bound, end), items)
             };
             if check.missed {
                 c.rescan_needed = true;
@@ -657,15 +656,17 @@ impl Connections {
             } else if check.has_above {
                 c.rescan_needed = true;
                 c.caught_up = false;
-                (None, bound.is_some())
+                (None, last.is_some())
             } else {
                 let all_dirty_covered = dirty.is_some();
                 c.rescan_needed = false;
                 c.caught_up = (!c.dirty_during_load || all_dirty_covered) && may_catch_up;
-                (None, bound.is_some())
+                (None, last.is_some())
             }
         };
         c.dirty_during_load = false;
+        let read = self.loading_by_gen.get_mut(&generation);
+        let ended = read.map_or_else(Vec::new, |read| core::mem::take(&mut read.ended));
         self.set_loading(generation, index, None);
         self.set_after(generation, next_after);
         let longest = (items.iter())
@@ -679,7 +680,13 @@ impl Connections {
             self.next_by_gen.remove(&generation);
         }
         self.relist(index);
-        Ok((generation, allow_advance))
+        Ok((generation, allow_advance, ended))
+    }
+
+    /// The page is entered: its list serves the next read.
+    pub(super) fn page_entered(&mut self, mut ended: Vec<DeliveryId>) {
+        ended.clear();
+        self.spare = ended;
     }
 
     fn record_dirty_pub(&mut self, generation: ConnectionGeneration, publication: PublicationId) {
@@ -797,29 +804,13 @@ impl Connections {
         }
     }
 
-    pub(super) fn invalidate_reads(&mut self, session: SessionId) {
-        self.invalidate_reads_matching(session, None);
-    }
-
-    pub(super) fn invalidate_reads_for(&mut self, session: SessionId, finished: WorkCursor) {
-        self.invalidate_reads_matching(session, Some(finished));
-    }
-
-    fn invalidate_reads_matching(&mut self, session: SessionId, finished: Option<WorkCursor>) {
-        if self.loading_by_gen.is_empty() {
-            return;
-        }
-        let mut invalidated_gens = alloc::vec::Vec::new();
-        for (&generation, read) in self.loading_by_gen.iter_mut() {
-            if read.session == session
-                && finished.is_none_or(|done| read_may_hold(done, read.after))
-            {
-                read.invalidated = true;
-                invalidated_gens.push(generation);
-            }
-        }
-        for generation in invalidated_gens {
-            self.after_by_gen.remove(&generation);
+    /// `delivery`, for the client of `generation`, has ended: the store has it
+    /// no more, and no page brings it back.
+    pub(super) fn ended(&mut self, generation: ConnectionGeneration, delivery: DeliveryId) {
+        if !self.loading_by_gen.is_empty()
+            && let Some(read) = self.loading_by_gen.get_mut(&generation)
+        {
+            read.ended.push(delivery);
         }
     }
 }

@@ -55,8 +55,8 @@ index 9cd03b278..2d98ceb28 100644
                      replaced: false,
 +                    expiry,
                  })?;
-                 if !inline_claims.is_empty() {
-                     let Some(Input::Packet {
+                 let Unclaimed { read, kept } =
+                     unclaimed.map_or_else(Unclaimed::default, |unclaimed| *unclaimed);
 @@ -6951,6 +6967,7 @@ impl Owner {
                      retired: false,
                      digest: None,

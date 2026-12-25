@@ -3,16 +3,16 @@
   "status": "specification",
   "acceptance": 2,
   "applies_to": "head",
-  "summary": "Single-order sharded delivery, shard-side synthetic inline keys, and uniform finish read-invalidation (records 0032, 0063, 0066, and 0079): every delivery on the shard uses (order_rev, pub) with no ordering flag, no per-row mark, and no commit revision carried from the coordinator; inline claims take (max order_rev in memory, pub) on entering shard memory and send from memory even on receipt resolution with Receive Maximum 1; a finish spares an in-flight paginated read only if both its key and its DeliveryId strictly precede the cursor; read_work computes and returns the active replay frontier on WorkPage; the commit of a SUBSCRIBE takes the lease back in its own step, before the SUBACK.",
+  "summary": "Single-order sharded delivery, shard-side synthetic inline keys, and pages that leave out what finished during their read (records 0032, 0063, 0066, and 0079): every delivery on the shard uses (order_rev, pub) with no ordering flag, no per-row mark, and no commit revision carried from the coordinator; inline claims take (max order_rev in memory, pub) on entering shard memory and send from memory even on receipt resolution with Receive Maximum 1; a read keeps the deliveries that finish while it is in flight, and its page leaves them out; read_work computes and returns the active replay frontier on WorkPage; the commit of a SUBSCRIBE takes the lease back in its own step, before the SUBACK.",
   "issues": [
     648
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
     "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/replays.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_lease.rs",
-    "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs"
+    "mqttiumd/crates/mqttiumd-core/src/owner/shard.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_lease.rs"
   ],
   "mutant_actions": {},
   "witnesses": {},
@@ -95,10 +95,10 @@
       }
     },
     {
-      "config": "MShardReplayHold-reach-page-set-aside.cfg",
+      "config": "MShardReplayHold-reach-page-leaves-out.cfg",
       "kind": "reach",
       "expect": "violation",
-      "invariant": "NoPageSetAsideWitness"
+      "invariant": "NoPageLeavesOutWitness"
     },
     {
       "config": "MShardReplayHold-reach-replay-over-before-suback.cfg",
@@ -161,14 +161,18 @@
       ]
     },
     {
-      "config": "MShardReplayHold-mut-finish-by-key.cfg",
+      "config": "MShardReplayHold-mut-the-page-leaves-nothing-out.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "NoDuplicate",
       "replayed_by": [
         {
-          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/order.rs",
-          "test": "a_finish_spares_a_read_only_when_key_and_id_are_before_it"
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+          "test": "a_qos1_message_that_ends_during_the_read_after_it_is_not_sent_again"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests/any_order.rs",
+          "test": "a_qos2_message_that_ends_during_the_read_after_it_is_not_sent_again"
         }
       ]
     }

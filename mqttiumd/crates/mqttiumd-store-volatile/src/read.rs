@@ -697,6 +697,7 @@ pub(crate) fn work_page(
     store: &VolatileStore,
     session: SessionId,
     after: Option<WorkCursor>,
+    until: Option<DeliveryId>,
     limit: usize,
     bytes: u64,
 ) -> Result<WorkPage, ReadError> {
@@ -718,15 +719,20 @@ pub(crate) fn work_page(
     let mut left_out = 0;
     let mut items = BoundedVec::with_capacity(limit).map_err(|_| ReadError::AllocationFailed)?;
     let mut more = false;
+    let mut end = None;
     let frontier = store.streams.frontier(session);
     if let Some(set) = store.obligations_by_target.get(&session) {
-        for WorkCursor {
-            order_rev,
-            delivery,
-        } in set.iter_after(after)
-        {
+        for place in set.iter_after(after) {
+            let WorkCursor {
+                order_rev,
+                delivery,
+            } = place;
             // The rows come in this order: none after it is within the frontier.
             if frontier.is_some_and(|frontier| order_rev > frontier) {
+                break;
+            }
+            if until == Some(delivery) {
+                end = Some(place);
                 break;
             }
             if items.len() == limit {
@@ -786,7 +792,7 @@ pub(crate) fn work_page(
     let next = if more {
         items.as_slice().last().map(WorkItem::cursor)
     } else {
-        None
+        end
     };
     Ok(WorkPage {
         items,

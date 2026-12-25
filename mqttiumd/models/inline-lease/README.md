@@ -231,9 +231,9 @@ claim made meanwhile would pass them (`mut-mark-behind-suback`). Once the SUBACK
 is in the output of the connection, `NotifyDirty` makes the shard read, and so
 it does when the last page is served.
 
-The counter of the worker (`scanned`) is moved when a page is received; the core
-may still set that page aside, because a delivery finished meanwhile
-(`reach-page-set-aside`). The counter serves the lease only.
+The counter of the worker (`scanned`) is moved when a page is received; a
+delivery that the page shows may still finish before the core applies it, and is
+left out (`reach-page-leaves-out`). The counter serves the lease only.
 
 The notification waits for the SUBACK, but the copies do not: a barrier, or the
 notification of another publication, can make the shard read and send a copy
@@ -254,8 +254,8 @@ a claim.
 | `mut-publish-under-frontier` | The shard gives the lease back after a read under a frontier | `InOrder` violated |
 | `mut-claims-while-subscribe-open` | A claim is made between the SUBSCRIBE and the answer of its commit | `InOrder` violated |
 | `mut-mark-behind-suback` | The lease is taken back with the notification, behind the SUBACK | `InOrder` violated |
-| `mut-finish-by-key` | A finish spares a read by its key alone | `NoDuplicate` violated |
-| `reach-page-set-aside` | The worker has counted the last page, and the core will set it aside | reached |
+| `mut-the-page-leaves-nothing-out` | A page brings back a delivery that finished during its read | `NoDuplicate` violated |
+| `reach-page-leaves-out` | The worker has counted the last page, and the core will leave a delivery of it out | reached |
 | `reach-replay-over-before-suback`, `reach-copy-before-suback` | The last page is served, or its copy sent, before the SUBACK is queued | reached |
 
 One session and one connection, one SUBSCRIBE, one copy, one page of the

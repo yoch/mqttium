@@ -3,9 +3,10 @@
 //! count of durable QoS 1/2 obligations read at recovery.
 //!
 //! The purge is the sibling of message expiry's cancel of never-started
-//! copies: a delivery with an `outbound` claim is kept and finishes (at most
-//! the session's outgoing window of them), every other one the policy no
-//! longer lets its target read ends through `end_obligation`, which releases
+//! copies: a delivery with an `outbound` claim is kept and finishes, sent or
+//! not (at most the session's outgoing window of them, and as many more, 8 at
+//! least and 256 at most), every other one the policy no longer lets its
+//! target read ends through `end_obligation`, which releases
 //! exactly what it held. There is no time guard and no receipt: a page run
 //! again removes nothing more, so a lost answer is retried with its cursor.
 use super::*;

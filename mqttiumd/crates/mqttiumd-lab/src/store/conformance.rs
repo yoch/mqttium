@@ -3321,13 +3321,44 @@ pub fn outgoing_work_is_bounded_and_independent_of_notifications<S: DurableStore
     let properties = item.properties.as_ref().map_or(0, |p| p.wire_len());
     let needs = 256 + (item.topic.len() + item.payload.len() + properties) as u64;
     for bytes in [0, 1, needs - 1] {
-        let page = world.store.read_work_within(world.b, None, 8, bytes);
+        let page = world.store.read_work_within(world.b, None, None, 8, bytes);
         let page = page.unwrap();
         assert_eq!(
             (page.items.len(), page.next, page.left_out),
             (0, None, needs),
             "within {bytes} bytes"
         );
+    }
+    // A page ends before the row that its read names, even if it has no room
+    // left for a row or a byte by then, and says where that row is.
+    let whole = world.store.read_work(world.b, None, 8).unwrap().items;
+    let named = |after, until, limit, bytes| {
+        let page = world
+            .store
+            .read_work_within(world.b, after, until, limit, bytes);
+        let page = page.unwrap();
+        (page.items, page.next, page.left_out)
+    };
+    for (rank, row) in whole.as_slice().iter().enumerate() {
+        let (items, next, left_out) =
+            named(None, Some(row.delivery), rank.max(1), needs * rank as u64);
+        assert_eq!(items.as_slice(), &whole.as_slice()[..rank]);
+        assert_eq!((next, left_out), (Some(row.cursor()), 0), "before {rank}");
+    }
+    // Named, but passed already or not stored: the page is that of any read.
+    let passed = whole.as_slice()[0].cursor();
+    let unknown = DeliveryId {
+        publication: publication_id(world.epoch, 99),
+        index: 0,
+    };
+    for until in [passed.delivery, unknown] {
+        for (limit, bytes) in [(8, needs * 8), (3, needs * 8), (8, needs * 3)] {
+            assert_eq!(
+                named(Some(passed), Some(until), limit, bytes),
+                named(Some(passed), None, limit, bytes)
+            );
+        }
+        assert_eq!(named(Some(passed), Some(until), 8, needs * 8).1, None);
     }
     assert_eq!(
         world.store.snapshot().unwrap(),

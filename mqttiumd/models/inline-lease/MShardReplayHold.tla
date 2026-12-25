@@ -10,14 +10,14 @@
 (*   or resolved from a receipt, takes the key (greatest order_rev the     *)
 (*   session holds in memory, its own publication), keeps it, and is sent  *)
 (*   from memory;                                                          *)
-(* - a finish spares a read in flight only if its key and its publication  *)
-(*   both come before the cursor of the read;                              *)
+(* - a read keeps the deliveries that finish while it is in flight, and    *)
+(*   its page leaves them out;                                             *)
 (* - the store computes the frontier F of the active replay stream in the  *)
 (*   read itself, hides the rows above it, and returns it with the page.   *)
 (*                                                                         *)
 (* The worker around the core of the shard has a counter (`scanned`), moved*)
-(* when a page is received, before the core applies it or sets it aside: it*)
-(* serves the lease.                                                       *)
+(* when a page is received, before the core applies it: it serves the      *)
+(* lease.                                                                  *)
 (*                                                                         *)
 (* The commit of a SUBSCRIBE takes the lease back in the same step, not    *)
 (* with the notification: until the SUBACK is queued the shard may not know*)
@@ -47,7 +47,7 @@ Mutations == {
     "publish-under-frontier",
     "claims-while-subscribe-open",
     "mark-behind-suback",
-    "finish-by-key"
+    "the-page-leaves-nothing-out"
 }
 
 Pubs == 1..N
@@ -104,7 +104,7 @@ VARIABLES
     shardFrontier,      \* frontier of the last work page applied (0 = none)
     read,               \* "none", "asked", "answered" by the store, "received" by
                         \* the worker and not applied by the core yet
-    readSeen, readAfter, readItems, readNext, readFrontier, readInvalidated,
+    readSeen, readAfter, readItems, readNext, readFrontier, readEnded,
     rows, rowPi, rowRev, sent,
     lastEmittedCur,     \* highest durable (commitRev, pubId) emitted so far
     orderViolated,      \* safety latch: out-of-commit-order wire emission
@@ -116,7 +116,7 @@ coordVars == <<
     dirty, acked, elig, inflight, used, count, nonInline, barrier, held, chan
 >>
 readVars == <<
-    read, readSeen, readAfter, readItems, readNext, readFrontier, readInvalidated
+    read, readSeen, readAfter, readItems, readNext, readFrontier, readEnded
 >>
 wireVars == << sent, lastEmittedCur, orderViolated, dupViolated >>
 rowVars == << rows, rowPi, rowRev >>
@@ -155,7 +155,7 @@ Init ==
     /\ shardFrontier = 0
     /\ read = "none" /\ readSeen = 0
     /\ readAfter = NoneCursor /\ readItems = {} /\ readNext = NoneCursor
-    /\ readFrontier = 0 /\ readInvalidated = FALSE
+    /\ readFrontier = 0 /\ readEnded = {}
     /\ rows = {} /\ rowPi = [r \in Rows |-> 0] /\ rowRev = [r \in Rows |-> 0]
     /\ sent = {} /\ lastEmittedCur = NoneCursor
     /\ orderViolated = FALSE /\ dupViolated = FALSE
@@ -436,7 +436,7 @@ Recv ==
                     dirty, acked, elig, inflight, used, count, nonInline,
                     barrier, held, scanned, shardFrontier,
                     read, readSeen, readAfter, readItems, readNext, readFrontier,
-                    readInvalidated, rowVars, wireVars >>
+                    readEnded, rowVars, wireVars >>
 
 \* A committed inline claim enters the core's memory, with the key
 \* (greatest order_rev held, its publication), and keeps it.
@@ -474,7 +474,7 @@ BeginRead ==
     /\ coreDirty' = FALSE
     /\ UNCHANGED << storeVars, coordVars, seen, scanned, published, fenced, pendingInl,
                     shardAfter, shardFrontier,
-                    readInvalidated, rowVars, wireVars >>
+                    readEnded, rowVars, wireVars >>
 
 StoreRead ==
     /\ read = "asked"
@@ -482,11 +482,11 @@ StoreRead ==
     /\ Answer(readAfter)
     /\ UNCHANGED << storeVars, coordVars, seen, scanned, published, fenced, coreDirty, pendingInl,
                     shardAfter, shardFrontier,
-                    readSeen, readAfter, readInvalidated, rowVars, wireVars >>
+                    readSeen, readAfter, readEnded, rowVars, wireVars >>
 
 \* The worker receives the page and moves its counter if it is the last of the
-\* scan. The core has not seen it: it may wait there behind other inputs, and be
-\* set aside.
+\* scan. The core has not seen it: it may wait there behind other inputs, and
+\* deliveries that it shows may finish meanwhile.
 Counted == IF IsNone(readNext) THEN Max2(scanned, readSeen) ELSE scanned
 ReceivePage ==
     /\ SplitRead /\ read = "answered"
@@ -495,10 +495,10 @@ ReceivePage ==
     /\ UNCHANGED << storeVars, coordVars, seen, published, fenced, coreDirty, pendingInl,
                     shardAfter, shardFrontier,
                     readSeen, readAfter, readItems, readNext, readFrontier,
-                    readInvalidated, rowVars, wireVars >>
+                    readEnded, rowVars, wireVars >>
 
-\* The core applies the page, or sets it aside if a delivery finished meanwhile
-\* that the page may hold. A notification received since the read began sends the
+\* The core applies the page, but for the deliveries that finished since the read
+\* began. A notification received since the read began sends the
 \* scan back to its start.
 ApplyPage ==
     /\ read = (IF SplitRead THEN "received" ELSE "answered")
@@ -506,20 +506,16 @@ ApplyPage ==
     /\ scanned' = (IF SplitRead THEN scanned ELSE Counted)
     /\ readSeen' = 0 /\ readAfter' = NoneCursor /\ readItems' = {}
     /\ readNext' = NoneCursor /\ readFrontier' = 0
-    /\ readInvalidated' = FALSE
-    /\ IF readInvalidated THEN
-           /\ shardAfter' = NoneCursor
-           /\ coreDirty' = TRUE
-           /\ UNCHANGED << shardFrontier, rowVars >>
-       ELSE
-           LET st == LoadRows([rows |-> rows, pi |-> rowPi, rev |-> rowRev,
-                               caught |-> TRUE], readItems)
-           IN /\ shardAfter' = IF st.caught /\ ~coreDirty THEN readNext ELSE NoneCursor
-              /\ shardFrontier' = readFrontier
-              /\ rows' = st.rows
-              /\ rowPi' = st.pi
-              /\ rowRev' = st.rev
-              /\ coreDirty' = (coreDirty \/ ~st.caught)
+    /\ readEnded' = {}
+    /\ LET ended == IF Mutation = "the-page-leaves-nothing-out" THEN {} ELSE readEnded
+           st == LoadRows([rows |-> rows, pi |-> rowPi, rev |-> rowRev,
+                           caught |-> TRUE], readItems \ ended)
+       IN /\ shardAfter' = IF st.caught /\ ~coreDirty THEN readNext ELSE NoneCursor
+          /\ shardFrontier' = readFrontier
+          /\ rows' = st.rows
+          /\ rowPi' = st.pi
+          /\ rowRev' = st.rev
+          /\ coreDirty' = (coreDirty \/ ~st.caught)
     /\ UNCHANGED << storeVars, coordVars, seen, published, fenced, pendingInl,
                     wireVars >>
 
@@ -539,10 +535,8 @@ Emit ==
     /\ UNCHANGED << storeVars, coordVars, seen, scanned, published, fenced, coreDirty, pendingInl,
                     shardAfter, shardFrontier, readVars, rowVars >>
 
-\* Subscriber acknowledges delivery: finishes row and invalidates any in-flight read
-\* under the uniform rule (no per-row mark): a finish spares the read ONLY if both
-\* its key and its DeliveryId strictly precede readAfter.
-\* Mutant "finish-by-key" checks only the key and misses a synthetic-key finish.
+\* Subscriber acknowledges delivery: finishes row. A read in flight keeps it, for its
+\* page.
 Ack ==
     /\ \E r \in rows \cap sent :
         /\ rows' = rows \ {r}
@@ -550,13 +544,7 @@ Ack ==
         /\ rowRev' = [rowRev EXCEPT ![r] = 0]
         /\ sent' = IF r = ReplayRow THEN sent ELSE sent \ {r}
         /\ store' = [store EXCEPT ![r] = IF @ = "committed" THEN "finished" ELSE @]
-        /\ LET spare == /\ ~IsNone(readAfter)
-                        /\ CursorLt([rev |-> rowRev[r], pub |-> pubId[r]], readAfter)
-                        /\ (Mutation = "finish-by-key" \/ pubId[r] < readAfter.pub)
-           IN IF read # "none" /\ ~spare THEN
-                  /\ readInvalidated' = TRUE
-                  /\ shardAfter' = NoneCursor
-              ELSE UNCHANGED << readInvalidated, shardAfter >>
+        /\ readEnded' = IF read = "none" THEN readEnded ELSE readEnded \cup {r}
         /\ IF published /\ rowPi[r] \in used
            THEN /\ used' = used \ {rowPi[r]}
                 /\ inflight' = inflight - 1
@@ -565,7 +553,7 @@ Ack ==
                     next, nextPub, pubId, kind, pid, adm, replies, sub, page, suback,
                     dirty, acked, elig, count, nonInline, barrier, held, chan,
                     seen, scanned, published, fenced, coreDirty, pendingInl,
-                    shardFrontier,
+                    shardAfter, shardFrontier,
                     read, readSeen, readAfter, readItems, readNext, readFrontier,
                     lastEmittedCur, orderViolated, dupViolated >>
 
@@ -654,11 +642,11 @@ TerminalEligible ==
 \* Reach witnesses
 -----------------------------------------------------------------------------
 
-\* The worker received the last page of a scan, and counted it; the core will set it
-\* aside, and the copy needs another scan.
-NoPageSetAsideWitness ==
+\* The worker received the last page of a scan, and counted it. The core will leave
+\* out a delivery that it shows, and take the copy.
+NoPageLeavesOutWitness ==
     ~(/\ read = "received" /\ IsNone(readNext) /\ ReplayRow \in readItems
-      /\ scanned >= seen /\ readInvalidated)
+      /\ scanned >= seen /\ readEnded \cap readItems # {})
 
 \* The replay is over, its page known, and the SUBACK is not queued: nothing told the
 \* shard yet.

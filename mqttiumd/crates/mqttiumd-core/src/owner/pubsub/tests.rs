@@ -585,6 +585,8 @@ fn qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known() {
     else {
         panic!("QoS 2 PUBLISH")
     };
+    let (_, sent) = claim_next(&mut owner, TARGET);
+    assert!(sent.is_empty(), "the second waits for the window: {sent:?}");
     let prepared = send_ack(&mut owner, Qos2Ack::Pubrec, packet_id);
     let (effect, Effect::Persist { command }) = &prepared[0] else {
         panic!("prepare submission")
@@ -5386,21 +5388,25 @@ fn a_pending_discard_holds_its_window_and_identifier_until_its_finish_is_known()
         let (effect, discard, _) = discard_next(&mut owner, TARGET, &claim);
         assert_eq!(owner.pubsub.active(CONNECTION), 1);
         assert_eq!(owner.pubsub.free_packet_id(TARGET, 4).unwrap().get(), 2);
+        let (next, sent) = claim_next(&mut owner, TARGET);
+        assert!(
+            matches!(next.recipe.get(), Recipe::ClaimDelivery(c) if c.delivery == delivery(1) && c.packet_id.get() == 2),
+            "the next delivery is claimed beside the pending discard"
+        );
+        let is_sent = |sent: &[(EffectId, Effect)]| {
+            matches!(
+                sent,
+                [(_, Effect::EmitPublish { delivery: d, dup: false, .. })] if *d == delivery(1)
+            )
+        };
         if receive_maximum == 1 {
             assert!(
-                apply(&mut owner, Input::WorkAvailable { session: TARGET }).is_empty(),
-                "the full window admits no claim while the discard is pending"
+                sent.is_empty()
+                    && apply(&mut owner, Input::WorkAvailable { session: TARGET }).is_empty(),
+                "the full window sends nothing while the discard is pending"
             );
         } else {
-            let (next, sent) = claim_next(&mut owner, TARGET);
-            assert!(
-                matches!(next.recipe.get(), Recipe::ClaimDelivery(c) if c.delivery == delivery(1) && c.packet_id.get() == 2),
-                "the free window admits the next delivery beside the pending discard"
-            );
-            assert!(matches!(
-                &sent[..],
-                [(_, Effect::EmitPublish { delivery: d, dup: false, .. })] if *d == delivery(1)
-            ));
+            assert!(is_sent(&sent), "the window has room: {sent:?}");
         }
         let observed = known(&mut owner, effect, &discard);
         assert_eq!(names(&observed), ["DeliveryDiscarded"]);
@@ -5408,16 +5414,13 @@ fn a_pending_discard_holds_its_window_and_identifier_until_its_finish_is_known()
             discarded(&observed),
             (delivery(0), TARGET, discard.recipe.operation())
         );
+        assert_eq!(owner.pubsub.free_packet_id(TARGET, 1).unwrap().get(), 1);
         if receive_maximum == 1 {
-            let (next, sent) = claim_next(&mut owner, TARGET);
+            let sent = apply(&mut owner, Input::WorkAvailable { session: TARGET });
             assert!(
-                matches!(next.recipe.get(), Recipe::ClaimDelivery(c) if c.delivery == delivery(1) && c.packet_id.get() == 1),
-                "the commit of the discard returns the window and the identifier"
+                is_sent(&sent),
+                "the commit of the discard returns the window: {sent:?}"
             );
-            assert!(matches!(
-                &sent[..],
-                [(_, Effect::EmitPublish { delivery: d, dup: false, .. })] if *d == delivery(1)
-            ));
         }
         assert_eq!(owner.pubsub.deliveries.len(), 1);
         assert_eq!(owner.pubsub.active(CONNECTION), 1);
@@ -6194,7 +6197,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
         };
     let catch_up = |owner: &mut Owner, sess: SessionId| {
         let scan_eff = apply(owner, Input::WorkAvailable { session: sess });
-        let (scan_id, Effect::LoadWork { .. }) = &scan_eff[0] else {
+        let (scan_id, Effect::LoadWork { until, .. }) = &scan_eff[0] else {
             panic!("LoadWork expected");
         };
         let _ = apply(
@@ -6203,7 +6206,10 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
                 effect: *scan_id,
                 session: sess,
                 items: BoundedVec::with_capacity(0).unwrap(),
-                next: None,
+                next: until.map(|delivery| WorkCursor {
+                    order_rev: Revision::new(99),
+                    delivery,
+                }),
                 left_out: 0,
                 frontier: None,
                 read_rev: Revision::new(99),
@@ -6252,9 +6258,8 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
     assert_eq!(mc1.admission.targets.len(), 3);
     assert_eq!(mc1.claims.len(), 2);
     assert_eq!(owner.inline_claim_targets(cmd1.recipe.operation()).len(), 2);
-    assert!(owner.pubsub.non_inline_by_session.contains_key(&s4));
-    assert!(!owner.pubsub.non_inline_by_session.contains_key(&TARGET));
-    assert!(!owner.pubsub.non_inline_by_session.contains_key(&s3));
+    assert!(owner.pubsub.non_inline_by_session.is_empty());
+    assert!(owner.pubsub.deliveries.end_of_gap(s4).is_some());
 
     let res1 = apply(
         &mut owner,
@@ -6268,7 +6273,8 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
         },
     );
     // One claimed target emits directly on PublicationAdmitted; the other claimed target
-    // emits on its WorkAvailable with ZERO LoadWork/ClaimDelivery, while s4 is marked dirty.
+    // emits on its WorkAvailable with ZERO LoadWork/ClaimDelivery, while memory keeps the
+    // message of s4 until it has read what comes before.
     let direct_emits = res1
         .iter()
         .filter(|(_, e)| matches!(e, Effect::EmitPublish { .. }))
@@ -6297,6 +6303,11 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
 
     // 2) Catch s4 up; now a publish becomes a FULL 3-of-3 MultiClaimedPublication!
     catch_up(&mut owner, s4);
+    let (_, sent) = claim_next(&mut owner, s4);
+    assert!(matches!(
+        &sent[..],
+        [(_, Effect::EmitPublish { payload, .. })] if payload.as_slice() == b"partial"
+    ));
     let p2 = publish(&mut owner, 2, 2, b"full-3");
     let (eff2, Effect::Persist { command: cmd2 }) = &p2[0] else {
         panic!("Persist 2 expected");
@@ -6365,7 +6376,7 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
 
 #[test]
 fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
-    let mut owner = world();
+    let mut owner = world_with_exchanges(16);
     owner.enable_inline_claims();
     owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
     let pub_conn = ConnectionGeneration::new(11);
@@ -6455,10 +6466,10 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
         )
     };
 
-    // RM = 2 -> preclaim_cap = 4: first 4 publishes are ClaimedPublication,
-    // 5th falls back to AdmitPublication without breaking strict FIFO or RM=2.
+    // RM = 2 -> preclaim_cap = 10: first 10 publishes are ClaimedPublication,
+    // 11th falls back to AdmitPublication without breaking strict FIFO or RM=2.
     let mut admitted = alloc::vec::Vec::new();
-    for seq in 1..=4u16 {
+    for seq in 1..=10u16 {
         let effs = publish(&mut owner, seq);
         let (eff_id, Effect::Persist { command }) = &effs[0] else {
             panic!("persist expected for {seq}");
@@ -6481,17 +6492,17 @@ fn inline_preclaim_burst_respects_receive_maximum_and_emits_fifo() {
             cp.admission.source.exchange,
         ));
     }
-    // 5th publish exceeds preclaim_cap=4 -> AdmitPublication (non-inline fallback).
-    let eff5 = publish(&mut owner, 5);
-    let (_, Effect::Persist { command: cmd5 }) = &eff5[0] else {
-        panic!("persist expected for 5");
+    // 11th publish exceeds preclaim_cap=10 -> AdmitPublication (non-inline fallback).
+    let eff11 = publish(&mut owner, 11);
+    let (_, Effect::Persist { command: cmd11 }) = &eff11[0] else {
+        panic!("persist expected for 11");
     };
     assert!(
-        matches!(cmd5.recipe.get(), Recipe::AdmitPublication(_)),
-        "5th publish should fall back to AdmitPublication"
+        matches!(cmd11.recipe.get(), Recipe::AdmitPublication(_)),
+        "11th publish should fall back to AdmitPublication"
     );
 
-    // Commit all 4 ClaimedPublications: ONLY #1 and #2 may emit on the wire!
+    // Commit all 10 ClaimedPublications: ONLY #1 and #2 may emit on the wire!
     let mut emitted = alloc::vec::Vec::new();
     for (eff_id, op, pub_id, exch) in admitted {
         let res = apply(
@@ -8051,4 +8062,5 @@ mod page_admission;
 mod queue_bound;
 mod replays;
 mod rest;
+mod way_back;
 mod will_claims;

@@ -643,13 +643,16 @@ impl DurableStore for StoreBackend {
         &self,
         session: SessionId,
         after: Option<mqttiumd_contract::pubsub::WorkCursor>,
+        until: Option<mqttiumd_contract::ids::DeliveryId>,
         limit: usize,
         bytes: u64,
     ) -> Result<WorkPage, ReadError> {
         match self {
-            Self::Durable(s) => s.read_work_within(session, after, limit, bytes),
-            Self::Log(s) => s.read_work_within(session, after, limit, bytes),
-            Self::Volatile { handle, .. } => handle.read_work_within(session, after, limit, bytes),
+            Self::Durable(s) => s.read_work_within(session, after, until, limit, bytes),
+            Self::Log(s) => s.read_work_within(session, after, until, limit, bytes),
+            Self::Volatile { handle, .. } => {
+                handle.read_work_within(session, after, until, limit, bytes)
+            }
         }
     }
 
@@ -5483,6 +5486,7 @@ fn effect_response(
         Effect::LoadWork {
             session,
             after,
+            until,
             limit,
             bytes,
         } => {
@@ -5534,7 +5538,7 @@ fn effect_response(
             Response::Work {
                 effect,
                 session,
-                result: store.read_work_within(session, after, limit as usize, bytes),
+                result: store.read_work_within(session, after, until, limit as usize, bytes),
             }
         }
         _ => {
@@ -9051,6 +9055,7 @@ mod tests {
                 Effect::LoadWork {
                     session: sids[1].id,
                     after: None,
+                    until: None,
                     limit: WORK_PAGE_LIMIT,
                     bytes: ReadBudget::PAGE.max_bytes as u64,
                 },
@@ -9157,6 +9162,7 @@ mod tests {
                         Effect::LoadWork {
                             session: SessionId::new(1),
                             after: None,
+                            until: None,
                             limit: WORK_PAGE_LIMIT,
                             bytes: ReadBudget::PAGE.max_bytes as u64,
                         },

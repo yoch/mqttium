@@ -4159,10 +4159,11 @@ impl DurableStore for VolatileStore {
         &self,
         session: SessionId,
         after: Option<WorkCursor>,
+        until: Option<DeliveryId>,
         limit: usize,
         bytes: u64,
     ) -> Result<WorkPage, ReadError> {
-        read::work_page(self, session, after, limit, bytes)
+        read::work_page(self, session, after, until, limit, bytes)
     }
 
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {

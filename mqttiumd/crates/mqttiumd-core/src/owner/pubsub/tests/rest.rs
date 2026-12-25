@@ -271,7 +271,7 @@ fn a_lone_qos2_row_waiting_for_its_pubrel_ready_answer_rests() {
 }
 
 /// QoS 1 with a Receive Maximum of one: m0 sent and not acknowledged, m1
-/// queued behind the window. Nothing can leave before m0's PUBACK: no
+/// claimed and behind the window. Nothing can leave before m0's PUBACK: no
 /// read, no offer that changes nothing; the PUBACK's finish sends m1.
 #[test]
 fn a_qos1_row_behind_the_receive_maximum_rests() {
@@ -291,8 +291,14 @@ fn a_qos1_row_behind_the_receive_maximum_rests() {
     };
     let (reads, others) = rest(&mut owner);
     assert_eq!((reads, frames(&others)), (0, Vec::new()));
-    let _ = known(&mut owner, *effect, command);
-    assert_eq!(publish_all(&mut owner).len(), 1, "m1 after m0's finish");
+    let mut sent = frames(&known(&mut owner, *effect, command));
+    let (reads, others) = rest(&mut owner);
+    sent.extend(frames(&others));
+    assert_eq!(
+        (reads, sent),
+        (0, alloc::vec![("PUBLISH", 2)]),
+        "m1 after m0's finish"
+    );
 }
 
 /// Inline claims: two QoS 1 publications claimed in their admissions, the
