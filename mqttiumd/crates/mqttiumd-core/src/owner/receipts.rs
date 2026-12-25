@@ -778,6 +778,45 @@ mod tests {
         assert!(state.next_collection().is_none());
     }
 
+    /// A collection costs a commit, whatever it takes.
+    #[test]
+    fn a_collection_without_pressure_takes_as_many_receipts_as_it_may() {
+        let mut state = state();
+        for sequence in 1..=u64::from(MAX_COLLECTION_ROWS) {
+            assert!(state.next_collection().is_none(), "{sequence}");
+            state
+                .apply_issued(Some(entry(&state, sequence, true)))
+                .unwrap();
+        }
+        let closure = state.next_collection().unwrap().closure;
+        assert_eq!(closure.through.get(), u64::from(MAX_COLLECTION_ROWS));
+    }
+
+    /// Whichever kind the receipts that wait for a collection are of, each kind
+    /// finds what is kept for it.
+    #[test]
+    fn the_receipts_that_wait_leave_every_kind_its_part() {
+        for class in ReceiptClass::ALL {
+            let mut state = state();
+            for sequence in 1..RECEIPT_COLLECTION_TRIGGER as u64 {
+                let entry = Entry {
+                    class,
+                    ..entry(&state, sequence, true)
+                };
+                state.apply_issued(Some(entry)).unwrap();
+            }
+            assert!(state.next_collection().is_none());
+            let parts = [
+                RECEIPT_OPEN_PART,
+                RECEIPT_BUSINESS_PART,
+                RECEIPT_WINDOW - RECEIPT_DATA_WINDOW,
+            ];
+            for (kind, part) in ReceiptClass::ALL.into_iter().zip(parts) {
+                assert!(state.free(kind) >= part, "{kind:?} behind {class:?}");
+            }
+        }
+    }
+
     /// The count of the consumed entries in front is what a walk finds, whatever
     /// the order in which the commands end.
     #[test]

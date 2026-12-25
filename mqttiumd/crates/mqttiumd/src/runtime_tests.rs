@@ -7420,6 +7420,8 @@ fn a_writer_that_answers_stop_at_its_deadline_has_its_answer_counted() {
 
 #[test]
 fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_lane() {
+    use mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER;
+    let closed = RECEIPT_COLLECTION_TRIGGER as u64;
     with_runtime(8, |runtime, path| {
         runtime.queue(Input::MaintainReceipts).unwrap();
         until(runtime, |r| r.owner.collection_ready());
@@ -7434,7 +7436,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             known_open_span, 1,
             "the confirmed Open owns one consumed receipt before publications"
         );
-        for _ in known_open_span..63 {
+        for _ in known_open_span..RECEIPT_COLLECTION_TRIGGER - 1 {
             runtime.packet(generation, 0x32, publish_body(1)).unwrap();
             until(runtime, |r| {
                 r.frames.values().any(|f| f.kind == FrameKind::Puback)
@@ -7449,7 +7451,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
         while !runtime
             .owner
             .receipt_status()
-            .is_some_and(|(_, span, holes)| span == 64 && holes == 0)
+            .is_some_and(|(_, span, holes)| span == RECEIPT_COLLECTION_TRIGGER && holes == 0)
             && Instant::now() < deadline
         {
             event_turn_without_scan(runtime);
@@ -7459,7 +7461,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             runtime
                 .owner
                 .receipt_status()
-                .is_some_and(|(_, s, h)| s == 64 && h == 0)
+                .is_some_and(|(_, s, h)| s == RECEIPT_COLLECTION_TRIGGER && h == 0)
         );
         runtime.drain_inputs().unwrap(); // submit the real closure, leave its reply unread
         assert_eq!(runtime.timers.len(), 1);
@@ -7515,7 +7517,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             .unwrap()
             .receipt_frontiers
             .values()
-            .any(|f| f.through.get() == 64)
+            .any(|f| f.through.get() == closed)
             && Instant::now() < committed_by
         {
             thread::sleep(Duration::from_millis(1));
@@ -7525,7 +7527,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
                 .unwrap()
                 .receipt_frontiers
                 .values()
-                .any(|f| f.through.get() == 64),
+                .any(|f| f.through.get() == closed),
             "the precise closure must really commit before the input-pressure check"
         );
         let deadline = Instant::now() + PATIENCE;
@@ -7550,7 +7552,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             durable
                 .receipt_frontiers
                 .values()
-                .any(|f| f.through.get() == 64)
+                .any(|f| f.through.get() == closed)
         );
         assert!(
             result.is_ok(),
@@ -7571,7 +7573,10 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             ),
             StepOutcome::Applied { .. }
         ));
-        assert_eq!(runtime.owner.receipt_status().unwrap().0.through.get(), 64);
+        assert_eq!(
+            runtime.owner.receipt_status().unwrap().0.through.get(),
+            closed
+        );
     });
 }
 
