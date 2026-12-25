@@ -556,6 +556,33 @@ impl Effect {
             _ => None,
         }
     }
+
+    /// Whether the effect may leave while an older one waits for the store. It
+    /// was decided by answers that the broker has, so it waits for nothing
+    /// that the older one will bring. A command, a read or a question to the
+    /// store keeps its place, and so does a deadline, which may watch the
+    /// command that waits.
+    #[must_use]
+    pub fn passes_the_store(&self) -> bool {
+        match self {
+            Self::SessionRefused { .. }
+            | Self::SessionChanged { .. }
+            | Self::EmitQos0 { .. }
+            | Self::Qos0Dropped { .. }
+            | Self::DeliveryDiscarded { .. }
+            | Self::EmitPublish { .. }
+            | Self::EmitFrame { .. }
+            | Self::CloseConnection { .. }
+            | Self::SessionQueueDropped { .. } => true,
+            Self::LoadWills { .. }
+            | Self::CollectReceipts { .. }
+            | Self::Persist { .. }
+            | Self::ResolveAndFence { .. }
+            | Self::LoadWork { .. }
+            | Self::ArmDeadline { .. }
+            | Self::Continue { .. } => false,
+        }
+    }
 }
 
 /// An effect together with its identity. It is moved, never copied: at any
@@ -990,6 +1017,8 @@ struct ControlCounts {
     replies: u32,
     /// The resolutions, of any operation.
     resolutions: u32,
+    /// What may leave while the store has no place ([`Effect::passes_the_store`]).
+    passing: u32,
 }
 
 impl ControlCounts {
@@ -1020,6 +1049,7 @@ impl ControlCounts {
         self.business_persists += u32::from(!p && matches!(effect, Effect::Persist { .. }));
         self.replies += u32::from(b);
         self.resolutions += u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
+        self.passing += u32::from(effect.passes_the_store());
     }
 
     fn sub(&mut self, effect: &Effect) {
@@ -1030,6 +1060,7 @@ impl ControlCounts {
         self.business_persists -= u32::from(!p && matches!(effect, Effect::Persist { .. }));
         self.replies -= u32::from(b);
         self.resolutions -= u32::from(matches!(effect, Effect::ResolveAndFence { .. }));
+        self.passing -= u32::from(effect.passes_the_store());
     }
 }
 
@@ -1037,8 +1068,9 @@ impl ControlCounts {
 ///
 /// A transition reserves its slots, mutates, then publishes into the
 /// reserved slots; publication cannot fail for lack of room. The dispatcher
-/// moves effects to an adapter in order and puts a refused effect back in
-/// its place without recreating it.
+/// offers the effects to an adapter in order and keeps a refused effect in
+/// its place without recreating it. What may pass it is stated at
+/// [`Outbox::dispatch`].
 ///
 /// Invariant: effects held plus slots reserved never exceed the capacity,
 /// and the slots reserved equal the sum over the live reservations.
@@ -1136,19 +1168,6 @@ impl Outbox {
     fn push_back_tracked(&mut self, effect: OwnedEffect) -> Result<(), OwnedEffect> {
         self.controls.add(effect.effect());
         if let Err(effect) = self.queue.try_push_back(effect) {
-            self.controls.sub(effect.effect());
-            return Err(effect);
-        }
-        Ok(())
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "returns the unpushed OwnedEffect by value without heap allocation"
-    )]
-    fn push_front_tracked(&mut self, effect: OwnedEffect) -> Result<(), OwnedEffect> {
-        self.controls.add(effect.effect());
-        if let Err(effect) = self.queue.try_push_front(effect) {
             self.controls.sub(effect.effect());
             return Err(effect);
         }
@@ -1578,54 +1597,74 @@ impl Outbox {
         DispatchReport { accepted, blocked }
     }
 
-    /// A full wire queue holds later writes on that generation. Other effects
-    /// can pass it in one bounded scan. Global refusals still stop the scan.
+    /// Hands the effects to `sink` in order, in one bounded scan. Two refusals
+    /// do not end it:
+    ///
+    /// - a full wire queue holds the later writes of its generation;
+    /// - an effect that waits for the store holds the later ones that wait for
+    ///   it too ([`Effect::passes_the_store`]).
+    ///
+    /// What stays keeps its order.
     pub fn dispatch(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
+        self.scan(sink, false)
+    }
+
+    /// [`Self::dispatch`] once the store has refused an effect: only what
+    /// passes the store is offered.
+    pub fn dispatch_past_the_store(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
+        self.scan(sink, true)
+    }
+
+    fn scan(&mut self, sink: &mut dyn EffectSink, mut store_waits: bool) -> DispatchReport {
         let mut accepted = 0;
-        let mut held = 0;
         let mut blocked = None;
-        for remaining in (0..self.queue.len()).rev() {
+        // The visited effects that stay, which go behind the unvisited ones
+        // until the scan ends, and the writes among them.
+        let mut held = 0;
+        let mut held_writes = 0;
+        for unvisited in (0..self.queue.len()).rev() {
+            if store_waits && self.controls.passing as usize == held_writes {
+                break;
+            }
             let effect = self.pop_front_tracked().expect("unvisited effect");
             let wire = effect.effect().wire_generation();
-            if let Some(key) = wire
-                && held != 0
-                && self
-                    .queue
-                    .iter()
-                    .skip(remaining)
-                    .any(|older| older.effect().wire_generation() == Some(key))
-            {
-                let restored = self.push_back_tracked(effect);
-                debug_assert!(restored.is_ok(), "the popped slot was taken");
-                held += 1;
-                continue;
-            }
-            match sink.try_submit(effect) {
-                SubmitResult::Accepted => accepted += 1,
-                SubmitResult::NotSubmitted { effect, reason } => {
-                    blocked.get_or_insert(reason);
-                    let transport_only =
-                        reason == SubmitBlock::TransportBackpressure && wire.is_some();
-                    if !transport_only && held == 0 {
-                        let restored = self.push_front_tracked(effect);
-                        debug_assert!(restored.is_ok(), "the popped slot was taken");
-                        break;
+            let passes = effect.effect().passes_the_store();
+            let stays = if passes {
+                wire.is_some()
+                    && held_writes != 0
+                    && self
+                        .queue
+                        .iter()
+                        .skip(unvisited)
+                        .any(|older| older.effect().wire_generation() == wire)
+            } else {
+                store_waits
+            };
+            let (effect, goes_on) = if stays {
+                (effect, true)
+            } else {
+                match sink.try_submit(effect) {
+                    SubmitResult::Accepted => {
+                        accepted += 1;
+                        continue;
                     }
-                    let restored = self.push_back_tracked(effect);
-                    debug_assert!(restored.is_ok(), "the popped slot was taken");
-                    if !transport_only {
-                        // Put the already visited refusals before the unvisited tail.
-                        for _ in 0..remaining {
-                            let effect = self.pop_front_tracked().expect("unvisited effect");
-                            let restored = self.push_back_tracked(effect);
-                            debug_assert!(restored.is_ok(), "the popped slot was taken");
-                        }
-                        break;
+                    SubmitResult::NotSubmitted { effect, reason } => {
+                        blocked.get_or_insert(reason);
+                        store_waits |= !passes;
+                        let write = wire.is_some() && reason == SubmitBlock::TransportBackpressure;
+                        (effect, write || !passes)
                     }
-                    held += 1;
                 }
+            };
+            held += 1;
+            held_writes += usize::from(wire.is_some());
+            let restored = self.push_back_tracked(effect);
+            debug_assert!(restored.is_ok(), "the popped slot was taken");
+            if !goes_on {
+                break;
             }
         }
+        self.queue.rotate_right(held);
         DispatchReport { accepted, blocked }
     }
 }
@@ -2702,6 +2741,184 @@ mod tests {
             "the deadline overtook the effect it watches"
         );
         assert_eq!(sequences(&outbox), vec![0, 1]);
+    }
+
+    /// What a box of [`Mixed`] holds.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Kind {
+        /// A question to the store.
+        Command,
+        Deadline,
+        /// A frame of one of two connections.
+        Frame(u64),
+        /// The end of another connection.
+        Close,
+    }
+
+    impl Kind {
+        const ALL: [Self; 5] = [
+            Self::Command,
+            Self::Deadline,
+            Self::Frame(1),
+            Self::Frame(2),
+            Self::Close,
+        ];
+
+        fn effect(self) -> Effect {
+            use crate::ids::OperationSeq;
+
+            match self {
+                Self::Command => Effect::ResolveAndFence {
+                    operation: OperationId::new(
+                        StoreIncarnation::new(1),
+                        RunEpoch::new(1),
+                        LogicalOwnerId::new(0),
+                        OperationSeq::new(1),
+                    ),
+                },
+                Self::Deadline => Effect::ArmDeadline {
+                    token: DeadlineToken::new(1),
+                    after: LogicalDuration::new(5),
+                },
+                Self::Frame(generation) => Effect::EmitFrame {
+                    connection: ConnectionKey {
+                        session: SessionId::new(generation),
+                        generation: ConnectionGeneration::new(generation),
+                    },
+                    frame: OutboundFrame::Pingresp,
+                    publish_order: None,
+                    pubrel: None,
+                },
+                Self::Close => Effect::CloseConnection {
+                    connection: ConnectionGeneration::new(3),
+                    reason: CloseReason::ProtocolError,
+                },
+            }
+        }
+
+        fn waits_for_the_store(self) -> bool {
+            matches!(self, Self::Command | Self::Deadline)
+        }
+    }
+
+    /// A sink with little room, and every offer made to it.
+    struct Mixed {
+        /// The commands that the store still takes.
+        commands: usize,
+        /// How often the wire queue of connection 1 is full before it has room.
+        wire_full: usize,
+        /// The effects that it takes before it refuses everything.
+        shared: usize,
+        offers: Vec<(u64, Result<(), SubmitBlock>)>,
+    }
+
+    impl EffectSink for Mixed {
+        fn offer<'o>(&mut self, offer: EffectOffer<'o>) -> SubmitDecision<'o> {
+            let effect = offer.effect();
+            let id = effect.id().sequence.get();
+            let command = matches!(effect.effect(), Effect::ResolveAndFence { .. });
+            let first = ConnectionGeneration::new(1);
+            let answer = if self.shared == 0 {
+                Err(SubmitBlock::QueueFull)
+            } else if command && self.commands == 0 {
+                Err(SubmitBlock::InFlightLimit)
+            } else if self.wire_full > 0 && effect.effect().wire_generation() == Some(first) {
+                self.wire_full -= 1;
+                Err(SubmitBlock::TransportBackpressure)
+            } else {
+                self.shared -= 1;
+                self.commands -= usize::from(command);
+                Ok(())
+            };
+            self.offers.push((id, answer));
+            match answer {
+                Ok(()) => offer.accept_mut(|_| {}),
+                Err(reason) => offer.refuse(reason),
+            }
+        }
+    }
+
+    /// Every box of five effects at most, before every sink: what waits for
+    /// the store and the frames of each connection keep their order, each
+    /// effect is offered once at most, and one that stays has a reason to.
+    #[test]
+    fn an_effect_stays_in_the_box_only_for_a_reason() {
+        for length in 1..=5u32 {
+            for shape in 0..5usize.pow(length) {
+                let kinds: Vec<Kind> = (0..length)
+                    .map(|at| Kind::ALL[shape / 5usize.pow(at) % 5])
+                    .collect();
+                for commands in 0..=1 {
+                    for wire_full in [0, 1, kinds.len()] {
+                        for shared in 0..=kinds.len() {
+                            one_scan(
+                                &kinds,
+                                Mixed {
+                                    commands,
+                                    wire_full,
+                                    shared,
+                                    offers: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn one_scan(kinds: &[Kind], mut sink: Mixed) {
+        let mut outbox = outbox_of(0, kinds.len() as u64);
+        let key = outbox.reserve(slots(kinds.len())).expect("room");
+        for (sequence, kind) in kinds.iter().enumerate() {
+            let id = effect(sequence as u64).id();
+            let effect = OwnedEffect::new(id, kind.effect());
+            outbox.publish(key, effect).expect("reserved");
+        }
+        let report = outbox.dispatch(&mut sink);
+        let case = format!("{kinds:?}, offers {:?}", sink.offers);
+
+        let left = |at: usize| sink.offers.contains(&(at as u64, Ok(())));
+        let stay: Vec<usize> = (0..kinds.len()).filter(|at| !left(*at)).collect();
+        let in_the_box: Vec<usize> = sequences(&outbox).iter().map(|id| *id as usize).collect();
+        assert_eq!(in_the_box, stay, "{case}");
+        assert_eq!(report.accepted, kinds.len() - stay.len(), "{case}");
+        assert_eq!(report.blocked.is_some(), !stay.is_empty(), "{case}");
+        assert!(
+            sink.offers.is_sorted_by(|one, next| one.0 < next.0),
+            "offered twice, or out of order: {case}"
+        );
+
+        let refusal = |at: usize| {
+            let offer = sink.offers.iter().find(|(id, _)| *id == at as u64);
+            offer.and_then(|(_, answer)| answer.err())
+        };
+        // The queue that refused an effect that passes the store has no room
+        // for another; the one that refused a command is not theirs.
+        let ended = (0..kinds.len()).find(|&at| {
+            refusal(at) == Some(SubmitBlock::QueueFull) && !kinds[at].waits_for_the_store()
+        });
+        if let Some(end) = ended {
+            let last = sink.offers.last().expect("an offer").0;
+            assert_eq!(last, end as u64, "offered to a queue that is full: {case}");
+        }
+        for (at, kind) in kinds.iter().enumerate() {
+            let behind = stay.iter().take_while(|older| **older < at).any(|older| {
+                if kind.waits_for_the_store() {
+                    kinds[*older].waits_for_the_store()
+                } else {
+                    matches!(kind, Kind::Frame(_)) && kinds[*older] == *kind
+                }
+            });
+            if left(at) {
+                assert!(!behind, "{at} passed its elder: {case}");
+            } else {
+                assert!(
+                    refusal(at).is_some() || behind || ended.is_some_and(|end| end < at),
+                    "{at} stays without a reason: {case}"
+                );
+            }
+        }
     }
 
     #[test]

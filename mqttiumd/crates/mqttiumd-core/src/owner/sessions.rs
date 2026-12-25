@@ -47,13 +47,12 @@ pub const PROMPT_OPEN_RESOLUTIONS: usize = 4;
 /// (`Owner::set_resolution_room`). The adapter reserves the room of an
 /// answer when it accepts the resolution and returns it once the answer is
 /// disposed of; a resolution it cannot admit waits in the box, and with it
-/// every control and effect the box holds behind it, among which the
-/// session changes whose answers would return that room. So a resolution
-/// is emitted only when the room left, less the resolutions already
-/// waiting in the box, admits it: a deadline that finds none is handed
-/// back and taken up again once an answer is disposed of; an undecided
-/// answer that finds none keeps the open's prompt permission, as when its
-/// places are all taken.
+/// everything behind it that waits for the store. So a resolution is
+/// emitted only when the room left, less the resolutions already waiting in
+/// the box, admits it: a deadline that finds none is handed back and taken
+/// up again once an answer is disposed of; an undecided answer that finds
+/// none keeps the open's prompt permission, as when its places are all
+/// taken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ResolutionRoom {
     /// The answers the adapter can admit now.
@@ -156,13 +155,12 @@ pub(super) fn no_persist_room() -> Stop {
 /// `Persist`s and resolutions, and the pages of Will reads. The adapter
 /// charges an answer's room from the effect's acceptance to the answer's
 /// disposition; an effect it cannot admit waits in the box, and with it
-/// every effect the box holds behind it, among which the acknowledgements
-/// whose emission is what disposes of the answers that would return that
-/// room. So such an effect is emitted only when the room left, less those
-/// already waiting in the box or drafted in this step, admits it: a step
-/// that finds none is handed back and taken up again once a business
-/// answer is disposed of. The step that disposes of an answer finds that
-/// answer's room among the free: a follow-up of the answer reuses it.
+/// everything behind it that waits for the store. So such an effect is
+/// emitted only when the room left, less those already waiting in the box or
+/// drafted in this step, admits it: a step that finds none is handed back and
+/// taken up again once a business answer is disposed of. The step that
+/// disposes of an answer finds that answer's room among the free: a follow-up
+/// of the answer reuses it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ReplyRoom {
     /// The business answers the adapter can admit before the step.

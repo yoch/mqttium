@@ -334,7 +334,7 @@ impl EffectSink for SwallowClose {
 }
 
 /// Whether the owner's box holds a session Close.
-fn close_in_box(runtime: &Runtime<'_>) -> bool {
+pub(super) fn close_in_box(runtime: &Runtime<'_>) -> bool {
     runtime.owner.outbox().pending().any(|pending| {
         matches!(pending.effect(), Effect::Persist { command }
             if matches!(command.recipe.get(), Recipe::SessionLifecycle(lifecycle)

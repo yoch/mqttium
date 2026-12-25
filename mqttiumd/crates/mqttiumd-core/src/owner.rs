@@ -2028,7 +2028,8 @@ impl Owner {
     }
 
     /// Hands effects to `sink` with the receipt and lifecycle control lanes.
-    /// A transport refusal preserves write order on its generation.
+    /// A transport refusal preserves write order on its generation. A command
+    /// that the store refuses holds what waits for the store, and nothing else.
     pub fn dispatch(&mut self, sink: &mut dyn EffectSink) -> DispatchReport {
         if self.outbox.is_empty() {
             return DispatchReport::default();
@@ -2075,8 +2076,8 @@ impl Owner {
         let blocked = lifecycle.as_ref().and_then(|control| control.blocked);
         let mut report = if blocked.is_some() {
             DispatchReport {
-                accepted: 0,
                 blocked,
+                ..self.outbox.dispatch_past_the_store(sink)
             }
         } else {
             self.outbox.dispatch(sink)

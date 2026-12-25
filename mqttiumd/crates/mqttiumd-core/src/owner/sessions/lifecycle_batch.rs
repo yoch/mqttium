@@ -4,7 +4,7 @@
 
 use super::super::*;
 use super::MAX_CONCURRENT_SESSION_OPENS;
-use crate::contract::effects::{OwnerAuthority, SubmitResult};
+use crate::contract::effects::{OwnerAuthority, SubmitBlock, SubmitResult};
 use crate::contract::ids::LogicalTime;
 use crate::contract::opening::{
     EpochOpened, EpochOpening, OpeningOutcome, OpeningReply, StartupNonce,
@@ -642,3 +642,62 @@ fn lifecycle_batch_drain_barrier_admits_nothing_beside_a_live_lifecycle() {
 }
 
 mod owed_will_turn;
+
+/// The store has no place for the command of a session. The answer to a client
+/// that asked for nothing of the store leaves; the command and its deadline
+/// stay, and go first once there is a place.
+#[test]
+fn an_answer_leaves_while_the_command_of_a_session_waits() {
+    struct StoreFull(Vec<OwnedEffect>);
+    impl EffectSink for StoreFull {
+        fn offer<'o>(
+            &mut self,
+            offer: crate::contract::effects::EffectOffer<'o>,
+        ) -> crate::contract::effects::SubmitDecision<'o> {
+            offer.submit_with(|effect| {
+                if matches!(effect.effect(), Effect::Persist { .. }) {
+                    return SubmitResult::NotSubmitted {
+                        effect,
+                        reason: SubmitBlock::InFlightLimit,
+                    };
+                }
+                self.0.push(effect);
+                SubmitResult::Accepted
+            })
+        }
+    }
+
+    let mut owner = world(2);
+    open_session(&mut owner, 1, SessionExpiry::Never);
+    let ping = Input::Packet {
+        connection: ConnectionGeneration::new(1),
+        ingress_order: 0,
+        packet: InboundPacket::Pingreq,
+    };
+    for input in [open_input(2, &[2], SessionExpiry::Never), ping] {
+        let result = owner.step_checked(input, TURN);
+        assert!(matches!(result, StepOutcome::Applied { .. }), "{result:?}");
+    }
+    let mut sink = StoreFull(Vec::new());
+    let report = owner.dispatch(&mut sink);
+    assert_eq!(report.blocked, Some(SubmitBlock::InFlightLimit));
+    assert!(
+        matches!(
+            sink.0.iter().map(OwnedEffect::effect).collect::<Vec<_>>()[..],
+            [Effect::EmitFrame {
+                frame: OutboundFrame::Pingresp,
+                ..
+            }]
+        ),
+        "{:?}",
+        sink.0
+    );
+    let rest = drain(&mut owner);
+    assert!(
+        matches!(
+            rest[..],
+            [(_, Effect::Persist { .. }), (_, Effect::ArmDeadline { .. })]
+        ),
+        "{rest:?}"
+    );
+}

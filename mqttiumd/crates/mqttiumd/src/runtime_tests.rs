@@ -7896,9 +7896,17 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
                 blocked_persist,
                 "the same ordinary effect remains retained with its original identity"
             );
-            assert!(
-                runtime.peers[&new_generation].pending,
-                "CONNACK remains behind the older ordinary Persist until that exact operation can be submitted"
+            until_phase(
+                runtime,
+                path,
+                "CONNACK does not wait for the older ordinary Persist",
+                |r| !r.peers[&new_generation].pending,
+            );
+            assert_eq!(read_frame(&mut new).0, 0x20);
+            assert_eq!(
+                runtime.owner.outbox().pending().next().unwrap().id(),
+                blocked_persist,
+                "nothing released a store slot for it"
             );
             runtime
                 .queue(Input::ObservedPuback {
@@ -7949,14 +7957,10 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
             until_phase(
                 runtime,
                 path,
-                "one ordinary reply releases only the retained Persist and CONNACK",
-                |r| {
-                    !r.peers.contains_key(&old_generation)
-                        && r.peers.get(&new_generation).is_some_and(|p| !p.pending)
-                },
+                "one ordinary reply releases only the retained Persist",
+                |r| !(r.owner.outbox().pending()).any(|effect| effect.id() == blocked_persist),
             );
             assert_eq!(runtime.inflight.len(), IN_FLIGHT);
-            assert_eq!(read_frame(&mut new).0, 0x20);
             runtime.packet(new_generation, 0xc0, vec![]).unwrap();
             runtime.packet(third, 0xc0, vec![]).unwrap();
             runtime.drain_inputs().unwrap();
@@ -12830,6 +12834,8 @@ mod output_end;
 mod page_admission;
 #[path = "runtime_tests/parked_heads.rs"]
 mod parked_heads;
+#[path = "runtime_tests/past_the_store.rs"]
+mod past_the_store;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
 #[path = "runtime_tests/per_pass.rs"]

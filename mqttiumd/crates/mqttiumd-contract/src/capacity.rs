@@ -245,18 +245,15 @@ impl<T> BoundedQueue<T> {
         Ok(())
     }
 
-    /// Puts an item back at the front, or returns it untouched when full.
-    pub fn try_push_front(&mut self, item: T) -> Result<(), T> {
-        if self.items.len() >= self.capacity {
-            return Err(item);
-        }
-        self.items.push_front(item);
-        Ok(())
-    }
-
     /// Removes and returns the oldest item.
     pub fn pop_front(&mut self) -> Option<T> {
         self.items.pop_front()
+    }
+
+    /// Puts the `count` newest items in front of the others, each part in its
+    /// order.
+    pub fn rotate_right(&mut self, count: usize) {
+        self.items.rotate_right(count);
     }
 
     /// Number of items held.
@@ -321,7 +318,6 @@ mod tests {
         assert!(items.is_empty());
         let mut queue = BoundedQueue::with_capacity(0).expect("empty allocation");
         assert_eq!(queue.try_push_back(1u8), Err(1));
-        assert_eq!(queue.try_push_front(1u8), Err(1));
     }
 
     #[test]
@@ -338,7 +334,8 @@ mod tests {
         assert_eq!(queue.try_push_back(2), Ok(()));
         assert_eq!(queue.try_push_back(3), Err(3));
         assert_eq!(queue.pop_front(), Some(1));
-        assert_eq!(queue.try_push_front(1), Ok(()));
+        assert_eq!(queue.try_push_back(1), Ok(()));
+        queue.rotate_right(1);
         assert_eq!(queue.iter().copied().collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(queue.len(), 2);
     }
