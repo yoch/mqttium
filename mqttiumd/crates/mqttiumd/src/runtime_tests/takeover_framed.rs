@@ -326,7 +326,7 @@ fn on_the_pool(runtime: &mut Runtime<'_>, pool: &Reactors) -> World {
 /// The client comes back, and `release` lets the thread of its old connection go
 /// on within the time that it has: the clock stands still until that connection
 /// is gone.
-fn back_in_time(runtime: &mut Runtime<'_>, world: &World, release: Option<Release>) -> TcpStream {
+fn back_in_time(runtime: &mut Runtime<'_>, world: &World, release: Release) -> TcpStream {
     let _clock = Frozen::at(Instant::now());
     let (_, client) = connect_again(runtime);
     drop(release);
@@ -347,7 +347,7 @@ fn a_disconnect_not_read_yet_cancels_the_will_before_a_takeover() {
             .old_client
             .shutdown(std::net::Shutdown::Write)
             .unwrap();
-        let mut client = back_in_time(runtime, &world, Some(release));
+        let mut client = back_in_time(runtime, &world, release);
         assert_eq!(after_connack(runtime, &world, &mut client), None);
         assert_eq!(published(directory, world.will), 0, "it left in good order");
     });
@@ -362,19 +362,22 @@ fn a_disconnect_on_its_way_from_the_transport_cancels_the_will_before_a_takeover
         let (stopped, release) = stop_in_gap(runtime, world.old);
         world.old_client.write_all(&[0xe0, 0]).unwrap();
         stopped.recv_timeout(PATIENCE).expect("it is read");
-        let mut client = back_in_time(runtime, &world, Some(release));
+        let mut client = back_in_time(runtime, &world, release);
         assert_eq!(after_connack(runtime, &world, &mut client), None);
         assert_eq!(published(directory, world.will), 0, "it left in good order");
     });
 }
 
 /// More packets than the lane holds come with the DISCONNECT. The transport
-/// keeps it behind the lane, framed or not, and has read the whole socket.
+/// keeps it behind the lane, framed or not, and has read the whole socket. Its
+/// thread is busy when the client comes back: nothing takes the places that the
+/// lane gives back until then.
 #[test]
 fn a_disconnect_behind_a_full_lane_cancels_the_will_before_a_takeover() {
     for before in [net::INPUT_SLOTS, net::INPUT_SLOTS + 9] {
+        let pool = Reactors::new(1).unwrap();
         with_runtime(128, |runtime, directory| {
-            let mut world = world(runtime);
+            let mut world = on_the_pool(runtime, &pool);
             let mut sent = [0xc0, 0].repeat(before);
             sent.extend([0xe0, 0]);
             framed(runtime, &mut world, &sent, net::INPUT_SLOTS);
@@ -383,8 +386,9 @@ fn a_disconnect_behind_a_full_lane_cancels_the_will_before_a_takeover() {
                 assert!(Instant::now() < deadline, "the transport did not stop");
                 thread::sleep(Duration::from_millis(1));
             }
-            let mut client = back_in_time(runtime, &world, None);
-            after_connack(runtime, &world, &mut client);
+            let (_other, release) = busy(runtime, &pool);
+            let mut client = back_in_time(runtime, &world, release);
+            assert_eq!(after_connack(runtime, &world, &mut client), None);
             assert_eq!(published(directory, world.will), 0, "{before} before it");
         });
     }
