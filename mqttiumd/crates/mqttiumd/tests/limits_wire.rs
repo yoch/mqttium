@@ -2469,7 +2469,7 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
             self.0.store(true, Ordering::Release);
         }
     }
-    for mode in ["durable", "log"] {
+    for mode in ["durable", "log", "volatile"] {
         let start = Instant::now();
         // Nobody reads the messages: the limit lets all of them wait.
         let room = 4 * RECEIVERS * MESSAGES;
@@ -2561,6 +2561,14 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
                 seen.keys().all(|&(_, wide)| wide <= 2),
                 "{mode}, {window} at a time: {seen:?}"
             );
+        }
+        // With nobody else, nothing but the loop itself brings the next one.
+        let (mut source, _) = Client::session(broker.addr, "alone", true, 0);
+        for id in 1..=3 {
+            source.send(&publish("flow/x", 1, false, id, None, b"to all"));
+        }
+        for _ in 1..=3 {
+            assert_eq!(accepted(ack_reason(&source.expect(0x40))), 0);
         }
     }
 }
