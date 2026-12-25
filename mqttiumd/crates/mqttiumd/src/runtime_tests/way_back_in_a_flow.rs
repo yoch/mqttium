@@ -8,6 +8,9 @@ const PUBLISHERS: u8 = 58;
 /// The publications that each one has unanswered. With all of them, the broker
 /// still takes the packets that it is given at once.
 const UNANSWERED: usize = 8;
+/// The places of the box that a packet leaves to the maintenance: with no more
+/// than these, those of the line wait for an answer of the store.
+const MARGIN: usize = 2;
 
 struct Publisher {
     generation: ConnectionGeneration,
@@ -101,13 +104,14 @@ fn a_client_comes_back_to_the_direct_way_while_a_line_waits() {
                         pump(runtime);
                     }
                     let line = runtime.inputs.len() + runtime.deferred_inputs.len();
-                    if line > 0 && runtime.owner.outbox().free_slots() == 0 {
+                    if line > 0 && runtime.owner.outbox().free_slots() <= MARGIN {
                         break;
                     }
                     assert!(
                         Instant::now() < deadline,
-                        "round {round}, no line: {} inputs, {} in the box, {} with the store",
+                        "round {round}, no line: {} new, {} waiting, {} in the box, {} with the store",
                         runtime.inputs.len(),
+                        runtime.deferred_inputs.len(),
                         runtime.owner.outbox().len(),
                         runtime.inflight.len()
                     );
