@@ -201,13 +201,16 @@ fn grant(lines: &[u8], origins: &[String]) -> Result<String, Refusal> {
         return Err(Refusal::Subprotocol);
     }
     let accept = base64(&sha1(&[key, GUID].concat()));
-    Ok(format!(
+    let answer = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Accept: {accept}\r\n\
          Sec-WebSocket-Protocol: mqtt\r\n\r\n"
-    ))
+    );
+    #[cfg(feature = "mutants")]
+    let answer = crate::mutant::websocket_answer(answer);
+    Ok(answer)
 }
 
 /// `GET <target> HTTP/1.1`, or a later 1.x. The target says nothing to MQTT.

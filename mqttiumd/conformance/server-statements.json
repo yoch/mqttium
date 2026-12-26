@@ -4888,14 +4888,21 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
-            "test": "a_websocket_client_and_another_one_talk"
+            "test": "the_packets_stand_anywhere_in_the_frames",
+            "assertion": "websocket-packets-in-binary-frames"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
-            "test": "a_text_frame_ends_the_connection"
+            "test": "a_text_frame_ends_the_connection",
+            "assertion": "websocket-text-frame-closes"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "a_websocket_client_and_another_one_talk"
           }
         ],
         "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/net/ws/frame.rs:begins"
         ],
@@ -4909,10 +4916,12 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
-            "test": "the_packets_stand_anywhere_in_the_frames"
+            "test": "the_packets_stand_anywhere_in_the_frames",
+            "assertion": "websocket-packets-across-frames"
           }
         ],
         "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/net/ws.rs:fill"
         ],
@@ -4934,7 +4943,8 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
-            "test": "the_subprotocol_is_mqtt"
+            "test": "the_subprotocol_is_mqtt",
+            "assertion": "websocket-subprotocol-mqtt"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
@@ -4942,6 +4952,7 @@
           }
         ],
         "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/net/ws/handshake.rs:grant"
         ],
@@ -7649,14 +7660,21 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
-            "test": "a_websocket_client_and_another_one_talk"
+            "test": "legacy_packets_stand_anywhere_in_the_frames",
+            "assertion": "websocket-packets-in-binary-frames"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
-            "test": "a_text_frame_ends_a_legacy_connection"
+            "test": "a_text_frame_ends_a_legacy_connection",
+            "assertion": "websocket-text-frame-closes"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+            "test": "a_websocket_client_and_another_one_talk"
           }
         ],
         "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/net/ws/frame.rs:begins"
         ],
@@ -7670,10 +7688,12 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
-            "test": "legacy_packets_stand_anywhere_in_the_frames"
+            "test": "legacy_packets_stand_anywhere_in_the_frames",
+            "assertion": "websocket-packets-across-frames"
           }
         ],
         "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/net/ws.rs:fill"
         ],
@@ -7695,7 +7715,8 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
-            "test": "the_subprotocol_of_a_legacy_client_is_mqtt"
+            "test": "the_subprotocol_of_a_legacy_client_is_mqtt",
+            "assertion": "websocket-subprotocol-mqtt"
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
@@ -7703,6 +7724,7 @@
           }
         ],
         "evidence_kind": "direct",
+        "certification": "killed-unreviewed",
         "code": [
           "mqttiumd/crates/mqttiumd/src/net/ws/handshake.rs:grant"
         ],

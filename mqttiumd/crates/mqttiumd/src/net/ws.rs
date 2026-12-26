@@ -317,6 +317,13 @@ impl<'a, B: Bytes> Source<'a, B> {
             })?;
             self.bytes.take(taken);
             self.moved = true;
+            #[cfg(feature = "mutants")]
+            if partial
+                && self.framed.data > 0
+                && crate::mutant::active(crate::mutant::Mutant::LegacyWebsocketPacketCutRefused)
+            {
+                return Err("ws_protocol_error");
+            }
         }
         Ok(came)
     }
@@ -340,6 +347,14 @@ impl<B: Bytes> super::Source for Source<'_, B> {
     }
 
     fn pass(&mut self, count: usize) {
+        #[cfg(feature = "mutants")]
+        let count = if self.framed.data > count
+            && crate::mutant::active(crate::mutant::Mutant::WebsocketFrameTailDropped)
+        {
+            self.framed.data
+        } else {
+            count
+        };
         self.framed.data -= count;
         self.bytes.take(count);
     }

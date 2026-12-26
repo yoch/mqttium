@@ -106,6 +106,12 @@ impl Reader {
                 let part = &mut bytes[taken..taken + count];
                 self.unmask(part);
                 taken += count;
+                #[cfg(feature = "mutants")]
+                if self.opcode() == TEXT
+                    && crate::mutant::active(crate::mutant::Mutant::LegacyWebsocketTextSkipped)
+                {
+                    continue;
+                }
                 match self.opcode() {
                     PING | CLOSE => self.control.iter_mut().for_each(|c| c.push(part)),
                     PONG => {}
@@ -199,6 +205,13 @@ impl Reader {
         let last = first & FIN != 0;
         if first & 0x70 != 0 {
             return Err(Fault::Protocol);
+        }
+        #[cfg(feature = "mutants")]
+        if self.opcode() == TEXT
+            && (crate::mutant::active(crate::mutant::Mutant::WebsocketTextRead)
+                || crate::mutant::active(crate::mutant::Mutant::LegacyWebsocketTextSkipped))
+        {
+            return Ok(());
         }
         match self.opcode() {
             TEXT => return Err(Fault::Text),
@@ -296,6 +309,10 @@ impl Header {
     pub(crate) fn binary(length: usize) -> Self {
         let mut bytes = [0; HEADER_BYTES];
         bytes[0] = FIN | BINARY;
+        #[cfg(feature = "mutants")]
+        {
+            bytes[0] = crate::mutant::websocket_frame(bytes[0]);
+        }
         if length <= SHORT {
             bytes[1] = length as u8;
         } else if let Ok(length) = u16::try_from(length) {
