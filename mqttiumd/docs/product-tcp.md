@@ -1528,6 +1528,12 @@ them, an access file must keep `$SYS/broker/log/#` for those who may. A broker
 whose only destination is `topic` keeps its journal nowhere, and what happens
 while nobody subscribes is lost.
 
+Under load, records are lost for these topics rather than any client waiting. A
+client that reads them too slowly loses the oldest of those that wait for it, as
+with any message at QoS 0. When the broker has 4,096 of them still to publish,
+the newer ones are lost, and an `events_dropped` record says how many once there
+is room again. The other destinations have their own queues.
+
 ## Durable obligations delivered at QoS 0
 
 QoS 1/2 admissions atomically include all recipient obligations at QoS 1 and 2,
