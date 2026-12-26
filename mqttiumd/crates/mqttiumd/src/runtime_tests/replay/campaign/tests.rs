@@ -351,11 +351,8 @@ fn search_takeover_over_an_unread_puback() {
 /// Each oracle bites: a planted defect, a seed of `s6-uniform/6` (the same
 /// run as in `s6-uniform/5` and `s6-uniform/4` for these families) that
 /// meets it, and the oracle's words in the failure. The same seed without
-/// the defect passes every oracle. Since the replay's coordinator consumes
-/// a signal left on a runnable pass, as the served loop does, the first
-/// seeds that meet them (`search_mutant_seeds`, both modes) replace those
-/// kept before for quiescence (0), DUP (75), routing (1) and a message
-/// expired (96).
+/// the defect passes every oracle. Each seed does so with the 20 ms tick and
+/// without it (`search_mutant_seeds`).
 const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     // Session Present and refusals against the store.
     (
@@ -390,7 +387,7 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
         Family::Takeover,
         0,
         true,
-        2,
+        34,
         "again without DUP",
     ),
     // A named shutdown, clean when nothing failed.
@@ -506,13 +503,14 @@ fn each_oracle_catches_its_planted_defect_on_a_kept_seed() {
 
 /// The generator, not a hand-written schedule, reaches the takeover over
 /// an unread PUBACK, at K = 0 and K = 2: the old connection's PUBACK held
-/// in its input, the new connection's CONNECT taken, the delivery read
-/// again with DUP by the new connection; every oracle holds, and the kept
-/// text replays to itself. The seeds are the first that reach it in both
-/// modes (`search_takeover_over_an_unread_puback`).
+/// in its input for the whole time that a takeover leaves it to be read, the
+/// new connection's CONNECT taken, the delivery read again with DUP by the
+/// new connection; every oracle holds, and the kept text replays to itself.
+/// The seeds are the first that reach it both with the 20 ms tick and without
+/// it (`search_takeover_over_an_unread_puback`).
 #[test]
 fn the_generator_reaches_a_takeover_over_an_unread_puback() {
-    for (k, seed) in [(0, 459), (2, 226)] {
+    for (k, seed) in [(0, 2290), (2, 226)] {
         let spec = spec(Family::Takeover, k, true);
         let outcome = run_seed(spec, seed, Mutant::None);
         assert!(
@@ -554,26 +552,11 @@ fn a_takeover_over_an_unread_puback_lets_the_coordinator_rest() {
     }
 }
 
-/// The faulted seeds of the next test, with the coordinator's 20 ms tick
-/// (`MQTTIUMD_CAPPED_IDLE=1`) and without it (the default run): the first
-/// seeds of the qos2 family, K = 0, with faults, whose run reaches every
-/// precondition of the test (`search_recovered_pubrel_seeds`). With the
-/// tick, seeds 200, 201 and 298 of 0..300 meet them; seed 14, kept before,
-/// no longer does once no Will discovery is due while a Will read, an
-/// admission, a lifecycle operation or a subscription change is pending
-/// (the stop finds nothing stored for `s`). Without it, no seed of 0..300
-/// meets them, and the first above were seeds 446 and 463; seed 95, kept
-/// before, no longer does on the same revision (the stop finds only m1
-/// stored for `s`). Since the replay's coordinator consumes a signal left
-/// on a runnable pass, as the served loop does, 446 no longer does either
-/// (the stop finds nothing stored for `s`), and seeds 185, 319, 524 and
-/// 551 do (with the tick: 200, 304, 305 and 398). Since a transport whose
-/// peer ended its input stays open until the coordinator closes it, 200
-/// no longer does with the tick (the stop finds nothing stored for `s`):
-/// seeds 199, 304, 305, 398, 446 and 547 of 0..600 do; 185 still does
-/// without it.
-const CAPPED_PUBREL_SEED: u64 = 199;
-const UNCAPPED_PUBREL_SEED: u64 = 185;
+/// The faulted seed of the next test: the first of the qos2 family, K = 0, whose
+/// run reaches every precondition of the test both with the coordinator's 20 ms
+/// tick (`MQTTIUMD_CAPPED_IDLE=1`) and without it, the default run
+/// (`search_recovered_pubrel_seeds`).
+const RECOVERED_PUBREL_SEED: u64 = 319;
 
 /// Whether the faulted run of `seed` reaches the preconditions of the next
 /// test: two executions, m0 and m1 stored for `s` at the stop, m0 claimed,
@@ -609,29 +592,18 @@ fn search_recovered_pubrel_seeds() {
     );
 }
 
-/// Kept seeds of the qos2 family (`s6-uniform/6`, the run of
-/// `s6-uniform/5`, K = 0) where the store
-/// reopens on a session whose first delivery awaits its PUBCOMP: seed 266
-/// with no fault (the next delivery queued, never sent), and with faults
-/// `CAPPED_PUBREL_SEED` with the 20 ms tick (`MQTTIUMD_CAPPED_IDLE=1`) or
-/// `UNCAPPED_PUBREL_SEED` without it (the next one sent before the stop
-/// and unanswered; with the tick, seed 14 until no Will discovery was due
-/// while a lifecycle operation was pending, seed 200
-/// until the Will inventory was read only when owed, 199 until the writer
-/// waited for a signal only). Both runs
+/// Kept seeds of the qos2 family (`s6-uniform/6`, K = 0) where the store reopens
+/// on a session whose first delivery awaits its PUBCOMP: seed 266 with no fault
+/// (the next delivery queued, never sent), and `RECOVERED_PUBREL_SEED` with
+/// faults (the next one sent before the stop and unanswered). Both runs
 /// execute; the store at the stop holds m0 claimed (its PUBREL due: the
-/// reopened connection reads PUBREL 1) and m1, read and unanswered or
-/// never read before the stop; the
-/// resumed connection must get the PUBREL, then the next PUBLISH.
+/// reopened connection reads PUBREL 1) and m1, read and unanswered or never
+/// read before the stop; the resumed connection must get the PUBREL, then the
+/// next PUBLISH.
 #[test]
 fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
     let mut failing = Vec::new();
-    let faulted = if uncapped() {
-        UNCAPPED_PUBREL_SEED
-    } else {
-        CAPPED_PUBREL_SEED
-    };
-    for (faults, seed, m1_sent) in [(false, 266, false), (true, faulted, true)] {
+    for (faults, seed, m1_sent) in [(false, 266, false), (true, RECOVERED_PUBREL_SEED, true)] {
         let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
         let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
         assert_eq!(outcome.executed.len(), 2, "seed {seed}: the reopen ran");

@@ -70,23 +70,11 @@ expect written B connack
 expect untouched A
 ";
 
-/// The end of a run: the coordinator's stop path stops the writer, which
-/// takes `Stop` in its first pass and publishes `Stopped` as it exits.
-#[cfg(feature = "model-trace")]
+/// The end of a run: the coordinator's stop path stops the writer. In its
+/// first pass it serves the read that the coordinator left it, if there is one,
+/// and takes `Stop` after it; it publishes `Stopped` as it exits.
 const STOP: &str = "
 stop-run
-writer
-writer
-poll
-expect closed A
-expect closed B
-";
-
-/// The end of a run whose coordinator left the writer a request: the writer
-/// serves it, then takes `Stop`.
-const STOP_AFTER_REQUEST: &str = "
-stop-run
-writer
 writer
 writer
 poll
@@ -111,7 +99,7 @@ coord
 expect connack A 0x00
 check-reconciled
 ",
-        STOP_AFTER_REQUEST,
+        STOP,
     )
 }
 
@@ -126,7 +114,7 @@ coord
 expect connack A 0x88
 check-reconciled
 ",
-        STOP_AFTER_REQUEST,
+        STOP,
     )
 }
 
@@ -151,7 +139,7 @@ coord
 check-reconciled
 check-live r1-a
 ",
-        STOP_AFTER_REQUEST,
+        STOP,
     )
 }
 
@@ -239,7 +227,6 @@ expect connack A 0x00 # CONNACK 0x00 session present 0
 check-reconciled # no open left undecided
 stop-run # stop path exit ok
 writer # by signal; again
-writer # again
 writer # exit ok; 2 unread by the coordinator
 poll # the stop wait polls again
 expect closed A # closed, nothing received
@@ -293,7 +280,6 @@ check-reconciled # no open left undecided
 check-live r1-a # session of r1-a live at revision 1
 stop-run # stop path exit ok
 writer # again
-writer # again
 writer # exit ok; 3 unread by the coordinator
 poll # the stop wait polls again
 expect closed A # closed, nothing received
@@ -342,7 +328,6 @@ expect connack A 0x88 # CONNACK 0x88 session present 0
 check-reconciled # no open left undecided
 stop-run # stop path exit ok
 writer # by signal; again
-writer # again
 writer # exit ok; 2 unread by the coordinator
 poll # the stop wait polls again
 expect closed A # closed, nothing received
