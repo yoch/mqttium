@@ -726,9 +726,20 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
             assert!(Instant::now() < deadline, "the transport ends");
             thread::sleep(Duration::from_millis(1));
         }
-        // The first change is answered: the step of that answer wakes the line.
+        // The first change is answered. The step of that answer wakes the line,
+        // and leaves in the box what is for the lost client. Another input that
+        // is due may go before it.
         gate.grant();
         runtime.writer_results().unwrap();
+        runtime.hold_effects = true;
+        let steps = std::mem::replace(&mut runtime.limits.drain_steps, 1);
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.deferred_retries == 0 {
+            assert!(Instant::now() < deadline, "the answer wakes the line");
+            runtime.drain_inputs().unwrap();
+        }
+        runtime.limits.drain_steps = steps;
+        runtime.hold_effects = false;
         let lost =
             |r: &Runtime<'_>| (r.peers.get(&slow)).is_none_or(|peer| peer.retire_code().is_some());
         let state = format!(
@@ -739,11 +750,11 @@ fn a_subscription_that_gives_way_may_be_served_by_the_close_of_a_client() {
         );
         assert!(runtime.owner.outbox().free_slots() <= 64 - 17, "{state}");
         assert!(!lost(runtime) && !runtime.lifecycle.is_empty(), "{state}");
-        assert_eq!(runtime.deferred_retries, 0, "{state}");
+        assert!(runtime.head_lets_others_go(), "{state}");
         DEFERRED_RETRIES_REFUSED.with(|refused| refused.set(0));
         runtime.drain_inputs().unwrap();
         assert!(lost(runtime), "the box was not handed on: {state}");
-        // The close used that wake.
+        // The close used the wake that the pass had seen before it gave way.
         assert_eq!(
             DEFERRED_RETRIES_REFUSED.with(std::cell::Cell::get),
             1,
