@@ -383,6 +383,87 @@ fn a_long_replay_begins_without_the_suback_of_a_lost_connection() {
     });
 }
 
+/// `reader` subscribes, and is back on a new connection before the answer of
+/// the store comes; no SUBACK goes. Its new connection.
+fn back_before_the_answer(runtime: &mut Runtime<'_>, filter: &[u8]) -> TcpStream {
+    let (reader, socket) = connected(runtime, b"reader");
+    subscribe(runtime, reader, 1, filter);
+    runtime.drain_inputs().unwrap();
+    runtime.dispatch().unwrap();
+    // The answer, held back as by a store that is late.
+    let deadline = Instant::now() + PATIENCE;
+    let answer = loop {
+        assert!(Instant::now() < deadline, "the store does not answer");
+        runtime.writer_results().unwrap();
+        let committed = |input: &Input| {
+            matches!(
+                input,
+                Input::StoreResult {
+                    reply: StoreReply::Outcome(StoreOutcome::Committed(
+                        CommitFacts::SubscriptionsChanged { .. }
+                    )),
+                    ..
+                }
+            )
+        };
+        if let Some(at) = runtime.inputs.iter().position(committed) {
+            break runtime.inputs.remove(at).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    leave(runtime, reader, &socket);
+    let (_, back) = connected(runtime, b"reader");
+    // The time for its shard to look for work, and rest.
+    let looked = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < looked {
+        runtime.turn_at(Instant::now()).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(runtime.owner.changes_in_flight() != ChangesInFlight::None);
+    runtime.queue(answer).unwrap();
+    back
+}
+
+/// The client is back before the store has answered its SUBSCRIBE: the
+/// connection that asked gets no SUBACK, and the new one, which has found
+/// nothing to do, is told of the replay all the same.
+#[test]
+fn a_long_replay_begins_on_a_connection_older_than_the_answer() {
+    let _pages = Pages::on();
+    for shards in 0..=2 {
+        let directory = Directory::new();
+        at(&directory.0, shards, |runtime, _| {
+            let label = format!("{shards} shards");
+            let (_, _publishing) = fill(runtime, false);
+            let socket = back_before_the_answer(runtime, REPLAYED);
+            rest_to(socket, Vec::new(), runtime, shards);
+            assert!(runtime.pending_suback_notify.is_empty(), "{label}");
+        });
+    }
+}
+
+/// So it is of retained messages served with the SUBSCRIBE: they come, and the
+/// live messages at QoS 0 after them.
+#[test]
+fn live_messages_go_on_after_a_connection_older_than_the_answer() {
+    for shards in 0..=2 {
+        let directory = Directory::new();
+        at(&directory.0, shards, |runtime, _| {
+            let label = format!("{shards} shards");
+            let (publisher, _publishing) = connected(runtime, b"publisher");
+            publish(runtime, publisher, 0x31, b"r/kept");
+            let mut socket = back_before_the_answer(runtime, REPLAYED);
+            until(runtime, |r| {
+                r.owner.changes_in_flight() == ChangesInFlight::None
+            });
+            publish(runtime, publisher, 0x30, b"r/live");
+            let topics = read(runtime, &mut socket, 2).into_iter().map(|read| read.1);
+            assert!(topics.eq([b"r/kept", b"r/live"]), "{label}");
+            assert!(runtime.pending_suback_notify.is_empty(), "{label}");
+        });
+    }
+}
+
 #[test]
 fn a_long_replay_goes_on_after_a_restart() {
     let _pages = Pages::on();

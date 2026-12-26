@@ -10203,7 +10203,7 @@ impl Runtime<'_> {
                             facts.ready_work = Some((*session, false));
                             if let Some(shards) = self.shards.as_mut()
                                 && self.session_ids.contains(session)
-                                && self.owner.subscribe_in_flight(*operation)
+                                && let Some(asked) = self.owner.subscribe_in_flight(*operation)
                             {
                                 // The committed session, answered or
                                 // resolved: its shard is notified once
@@ -10211,7 +10211,17 @@ impl Runtime<'_> {
                                 // output, so retained replays never
                                 // overtake it (MQTT-3.8.4-1). An
                                 // UNSUBACK consumes no notification.
-                                self.pending_suback_notify.insert(*session);
+                                // Without the connection that asked, no
+                                // SUBACK goes: the next one, if it is
+                                // there, is notified after this step, or
+                                // else its attachment reads the store.
+                                let connection = self.owner.connection_of(*session);
+                                if connection == Some(asked) {
+                                    self.pending_suback_notify.insert(*session);
+                                } else {
+                                    self.pending_suback_notify.remove(session);
+                                    facts.resumed = connection.and(Some(*session));
+                                }
                                 // Its lease is taken back now: the SUBACK
                                 // may wait for a place, and a publication
                                 // claimed meanwhile would pass the
@@ -10487,6 +10497,9 @@ impl Runtime<'_> {
             // A committed Will's step names the sessions it stored a
             // delivery for (`last_inline_ready_target`), woken below.
             self.continue_will_discovery()?;
+        }
+        if let Some(session) = facts.resumed {
+            self.notify_work(session)?;
         }
         Ok(())
     }
@@ -16607,6 +16620,9 @@ struct StepFacts {
     finish: Option<(OperationId, DeliveryId)>,
     collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)>,
     will_progress: bool,
+    /// With delivery shards, the session of a SUBSCRIBE committed after it
+    /// went on to another connection.
+    resumed: Option<SessionId>,
     opening: Option<ConnectionGeneration>,
     settings: Option<ConnectionGeneration>,
     previous_lifecycle: Option<OperationId>,

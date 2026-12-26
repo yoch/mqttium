@@ -5626,13 +5626,15 @@ impl Owner {
         self.pubsub.volatile.holders(gone)
     }
 
-    /// Whether `operation` is that of a SUBSCRIBE in flight: its commit
-    /// is answered by a SUBACK, and its retained values follow it. An
-    /// UNSUBSCRIBE's is not.
+    /// The connection that sent the SUBSCRIBE in flight of `operation`, if it
+    /// is that of one: its commit is answered there by a SUBACK, and its
+    /// retained values follow it, unless the session has left that
+    /// connection. An UNSUBSCRIBE's is not.
     #[must_use]
-    pub fn subscribe_in_flight(&self, operation: OperationId) -> bool {
+    pub fn subscribe_in_flight(&self, operation: OperationId) -> Option<ConnectionGeneration> {
         (self.pubsub.changes.by_operation(operation))
-            .is_some_and(|control| matches!(control.packet, InboundPacket::Subscribe { .. }))
+            .filter(|control| matches!(control.packet, InboundPacket::Subscribe { .. }))
+            .map(|control| control.connection.generation)
     }
 
     /// A message published at QoS 0 enters the lanes of its receivers. Those
