@@ -5891,7 +5891,7 @@ fn volatile_frames(
                 LiveOrigin::Volatile { publication } => {
                     Some((*id, *connection, publication.ingress_order))
                 }
-                LiveOrigin::Will { .. } => None,
+                LiveOrigin::Will { .. } | LiveOrigin::Broker { .. } => None,
             },
             _ => None,
         })

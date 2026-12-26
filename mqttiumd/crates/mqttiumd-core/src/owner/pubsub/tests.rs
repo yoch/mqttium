@@ -8107,6 +8107,7 @@ mod fenced_delivery {
 }
 
 mod any_order;
+mod broker_topics;
 mod full_output;
 mod gone;
 mod lent_bytes;

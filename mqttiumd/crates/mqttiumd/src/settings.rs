@@ -10,6 +10,8 @@ use crate::stored_memory::SizeSetting;
 
 /// Mosquitto's default `max_queued_messages`.
 pub const DEFAULT_MAX_QUEUED_MESSAGES: u32 = 1_000;
+/// Mosquitto's default `sys_interval`, in seconds.
+pub const DEFAULT_SYS_INTERVAL: u16 = 10;
 /// Mosquitto's default `max_inflight_messages`, and what the usual libraries of
 /// MQTT 3.1.1, which announces no maximum, have under way by default.
 pub const DEFAULT_INFLIGHT: u16 = 20;
@@ -88,6 +90,9 @@ pub struct Settings {
     /// `max_keepalive`: the longest Keep Alive a client may use, in
     /// seconds; 0: any.
     pub max_keepalive: u16,
+    /// `sys_interval`: the seconds between two readings of the broker's own
+    /// topics (`$SYS`); 0: it has none.
+    pub sys_interval: u16,
     /// `log_dest none`: the journal has no destination but those written
     /// after it, neither the file beside the store nor standard error.
     pub log_dest_none: bool,
@@ -137,6 +142,7 @@ impl Default for Settings {
             max_topic_bytes: DEFAULT_TOPIC_BYTES,
             persistent_client_expiration: None,
             max_keepalive: 0,
+            sys_interval: DEFAULT_SYS_INTERVAL,
             log_dest_none: false,
             log_type_none: false,
             log_timestamp: true,
@@ -526,6 +532,7 @@ impl Settings {
             max_topic_bytes: self.max_topic_bytes,
             persistent_client_expiration: self.persistent_client_expiration,
             max_keepalive: self.max_keepalive,
+            sys_interval: self.sys_interval,
         }
     }
 }
@@ -604,12 +611,12 @@ fn atoi(text: &str) -> i32 {
     int
 }
 
-/// Reads a `max_keepalive` value as Mosquitto does: the first word, a
-/// whole number in C's `strtol` base 0 (`0x` hexadecimal, a leading `0`
+/// Reads a `max_keepalive` or a `sys_interval` as Mosquitto does: the first
+/// word, a whole number in C's `strtol` base 0 (`0x` hexadecimal, a leading `0`
 /// octal), within 0..=65535; `None` otherwise. The flag says the text is
 /// not plainly the decimal digits of the value read.
 #[must_use]
-pub fn parse_max_keepalive(text: &str) -> Option<(u16, bool)> {
+pub fn parse_seconds(text: &str) -> Option<(u16, bool)> {
     let word = text.split(' ').next().unwrap_or("");
     let (negative, unsigned) = match word.as_bytes().first() {
         Some(b'-') => (true, &word[1..]),
@@ -678,6 +685,7 @@ pub struct Applied {
     pub max_topic_bytes: u16,
     pub persistent_client_expiration: Option<u32>,
     pub max_keepalive: u16,
+    pub sys_interval: u16,
 }
 
 impl Applied {
@@ -699,6 +707,7 @@ impl Applied {
         max_topic_bytes: DEFAULT_TOPIC_BYTES,
         persistent_client_expiration: None,
         max_keepalive: 0,
+        sys_interval: DEFAULT_SYS_INTERVAL,
     };
 
     /// The Session Expiry Interval the broker uses for one a client gave
@@ -1109,10 +1118,10 @@ mod tests {
             ("010", (8, true)),
             ("+5", (5, true)),
         ] {
-            assert_eq!(parse_max_keepalive(text), Some(read), "{text}");
+            assert_eq!(parse_seconds(text), Some(read), "{text}");
         }
         for text in ["65536", "-1", "abc", "1.5", "10s", ""] {
-            assert_eq!(parse_max_keepalive(text), None, "{text}");
+            assert_eq!(parse_seconds(text), None, "{text}");
         }
     }
 
@@ -1251,6 +1260,32 @@ mod tests {
                 DirectiveStatus::Blocking,
                 "{line}"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sys_interval`, read as `max_keepalive`: 10 seconds unless it is written.
+    #[test]
+    fn sys_interval_reads_as_mosquitto() {
+        let dir = std::env::temp_dir().join(format!("mqttiumd-sys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (line, read) in [
+            ("", 10),
+            ("sys_interval 0\n", 0),
+            ("sys_interval 0x10\n", 16),
+            ("sys_interval 65535\n", 65_535),
+        ] {
+            let (report, settings) = configured(&dir, line);
+            assert!(report.ok, "{line}: {:?}", report.errors);
+            assert_eq!(settings.unwrap().sys_interval, read, "{line}");
+        }
+        for line in [
+            "sys_interval 65536\n",
+            "sys_interval -1\n",
+            "sys_interval\n",
+        ] {
+            let (report, settings) = configured(&dir, line);
+            assert!(!report.ok && settings.is_none(), "{line}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

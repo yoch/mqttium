@@ -65,6 +65,7 @@ use crate::contract::message_digest::MessageDigest;
 use crate::contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 
+mod broker_topics;
 mod changes;
 mod connections;
 mod deliveries;
@@ -80,6 +81,7 @@ mod routing;
 mod sessions;
 mod shard;
 mod will;
+pub use broker_topics::Population;
 pub use changes::{ChangesInFlight, MAX_CHANGES_TOGETHER};
 pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
 pub use pubsub::{
@@ -1655,6 +1657,9 @@ pub struct Owner {
     /// were last taken (`take_rebound`); `None` until they are asked for
     /// (`watch_bindings`), so that an owner nobody asks keeps none.
     rebound: Option<alloc::vec::Vec<ConnectionKey>>,
+    /// The subscriptions owed the values of the broker's topics since they were
+    /// last taken (`broker_topics`); `None` where nobody publishes them.
+    new_broker_readers: Option<alloc::vec::Vec<(SessionId, SharedBytes)>>,
     slots: BoundedSlab<Slot>,
     slot_by_key: SegmentedMap<(SessionId, InboundPacketId), usize>,
     slot_by_op: ScopedSeqMap<OperationId, usize>,
@@ -2032,6 +2037,7 @@ impl Owner {
             session_by_client: BTreeMap::new(),
             session_by_conn: SegmentedMap::with_limit(max_sessions),
             rebound: None,
+            new_broker_readers: None,
             slots,
             slot_by_key: SegmentedMap::with_limit(max_exchanges),
             slot_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),

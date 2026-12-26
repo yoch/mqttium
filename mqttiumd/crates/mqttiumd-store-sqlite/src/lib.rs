@@ -166,6 +166,8 @@ pub(crate) struct StoreCaches {
     /// The stored active sessions and routes, which their limits count.
     pub(crate) sessions: counts::Stored,
     pub(crate) routes: counts::Stored,
+    /// The accounts as the last command left them ([`SqliteStore::held`]).
+    accounts: Option<Accounts>,
     /// The access policy the retained replay serves under (`None`: allow
     /// everything), installed by `DurableStore::set_access_policy`. Not a
     /// cache of the file: no invalidation clears it.
@@ -203,9 +205,17 @@ impl StoreCaches {
         self.retained = None;
         self.sessions = counts::Stored::default();
         self.routes = counts::Stored::default();
+        self.accounts = None;
+    }
+
+    /// A collection of receipts was committed: it leaves `accounts`.
+    fn receipts_collected(&mut self, accounts: Accounts) {
+        self.clear_receipt_caches();
+        self.accounts = Some(accounts);
     }
 
     pub(crate) fn clear_receipt_caches(&mut self) {
+        self.accounts = None;
         self.witnesses.clear();
         self.open_receipts = None;
         self.frontiers.clear();
@@ -216,6 +226,7 @@ impl StoreCaches {
     fn settle_counts(&mut self, meta: &Meta, committed: bool) {
         self.sessions.settle(meta.sessions_staged, committed);
         self.routes.settle(meta.routes_staged, committed);
+        self.accounts = committed.then_some(meta.accounts);
     }
 
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
@@ -3500,6 +3511,19 @@ impl SqliteStore {
         Ok((meta.accounts, meta.limits))
     }
 
+    /// What the store holds ([`Self::usage`]), from memory: as the last command
+    /// left it. The file is read after the opening, and after a commit whose
+    /// outcome is not known.
+    pub fn held(&self) -> Result<Accounts, ReadError> {
+        let held = self.caches.borrow().accounts;
+        if let Some(held) = held {
+            return Ok(held);
+        }
+        let (held, _) = self.usage()?;
+        self.caches.borrow_mut().accounts = Some(held);
+        Ok(held)
+    }
+
     /// Gives the rows of the durable state to `read`.
     pub fn read_rows<T>(
         &self,
@@ -3636,7 +3660,7 @@ impl SqliteStore {
             self.caches.get_mut().clear_receipt_caches();
             return Ok(ReceiptCollectionReply::PendingOrUnknown);
         }
-        self.caches.get_mut().clear_receipt_caches();
+        self.caches.get_mut().receipts_collected(meta.accounts);
         #[cfg(feature = "kill-points")]
         receipt_points::pass(
             &self.receipt_hook,
@@ -3672,7 +3696,7 @@ impl SqliteStore {
             self.caches.get_mut().clear_receipt_caches();
             return Ok(ClosedReceiptReply::PendingOrUnknown);
         }
-        self.caches.get_mut().clear_receipt_caches();
+        self.caches.get_mut().receipts_collected(meta.accounts);
         Ok(reply)
     }
 

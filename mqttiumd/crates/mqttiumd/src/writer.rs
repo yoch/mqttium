@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc::{self, Receiver, TryRecvError, TrySendError},
 };
 use std::thread::{self, JoinHandle};
@@ -133,6 +133,16 @@ impl StoreBackend {
             Self::Durable(s) => s.has_expiring_publications(),
             Self::Log(s) => s.store().has_expiring_publications(),
             Self::Volatile { handle, .. } => handle.has_expiring_publications(),
+        }
+    }
+
+    /// The messages that `usage` counts, from memory.
+    #[inline]
+    fn held(&self) -> Result<Accounts, ReadError> {
+        match self {
+            Self::Durable(s) => s.held(),
+            Self::Log(s) => Ok(s.store().usage().0),
+            Self::Volatile { handle, .. } => Ok(handle.usage().0),
         }
     }
 
@@ -1368,6 +1378,70 @@ impl Hooks {
         Ok(())
     }
 }
+/// The messages a store holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoredMessages {
+    /// Each once, whatever the number of its receivers, retained or not.
+    pub count: u64,
+    pub payload_bytes: u64,
+    /// Those that are the retained message of a topic.
+    pub retained: u64,
+}
+
+impl From<Accounts> for StoredMessages {
+    fn from(held: Accounts) -> Self {
+        Self {
+            count: held.payloads,
+            payload_bytes: held.payload_bytes.get(),
+            retained: held.retained,
+        }
+    }
+}
+
+/// What the store holds, as the writer's thread left it: the coordinator reads
+/// it without a request.
+struct Mirror {
+    /// `StoreBackend::has_expiring_publications()`: without one, the empty
+    /// sweeps of `MessageExpiry` neither wake the writer's thread nor take a
+    /// place of the control lane.
+    expiring: AtomicBool,
+    messages: AtomicU64,
+    payload_bytes: AtomicU64,
+    retained: AtomicU64,
+}
+
+impl Mirror {
+    fn new() -> Self {
+        Self {
+            expiring: AtomicBool::new(true),
+            messages: AtomicU64::new(0),
+            payload_bytes: AtomicU64::new(0),
+            retained: AtomicU64::new(0),
+        }
+    }
+
+    /// The writer's thread changed `store`. A store that cannot be read leaves
+    /// the numbers of the messages as they were.
+    #[inline]
+    fn follow(&self, store: &StoreBackend) {
+        if let Ok(held) = store.held().map(StoredMessages::from) {
+            self.messages.store(held.count, Ordering::Relaxed);
+            (self.payload_bytes).store(held.payload_bytes, Ordering::Relaxed);
+            self.retained.store(held.retained, Ordering::Relaxed);
+        }
+        self.expiring
+            .store(store.has_expiring_publications(), Ordering::Release);
+    }
+
+    fn messages(&self) -> StoredMessages {
+        StoredMessages {
+            count: self.messages.load(Ordering::Relaxed),
+            payload_bytes: self.payload_bytes.load(Ordering::Relaxed),
+            retained: self.retained.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Dedicated SPSC request/reply store handle for one `DeliveryShard` owner
 /// (`LogicalOwnerId(1 + shard_index)`). Shares the writer thread's single
 /// request `Wake` so commands from all owners coalesce into one group commit
@@ -1378,7 +1452,6 @@ pub struct ShardStoreHandle {
     pub control_sender: crate::wake::Signalled<ControlRequest>,
     pub control_receiver: crate::wake::LaneReceiver<ControlResponse>,
     pub wake: crate::wake::Wake,
-    pub has_expiring: Arc<AtomicBool>,
 }
 
 struct OwnerLane {
@@ -1429,10 +1502,8 @@ pub struct Writer {
     pub wake: crate::wake::Wake,
     /// Asks the worker for an image (`StoreHandle::save_now`).
     save: crate::signals::Request,
-    /// Shared mirror of `StoreBackend::has_expiring_publications()` so the
-    /// reactor can skip empty 100 ms `MessageExpiry` sweeps without waking
-    /// the writer thread or starving write batches on the control lane.
-    has_expiring: Arc<AtomicBool>,
+    /// What the store holds, as the writer's thread left it.
+    mirror: Arc<Mirror>,
     /// Number of owner-0 lifecycle `ResolveAndFence` requests currently queued
     /// for or executing inside the writer thread, decremented as soon as the
     /// writer finishes each request (independent of lossy outcome replies).
@@ -1842,8 +1913,8 @@ impl Writer {
             .is_some()
             .then_some(Duration::from_millis(1));
         let (cctx, ccrx) = crate::wake::bounded_with_space(CONTROL_QUEUE, &requests);
-        let has_expiring = Arc::new(AtomicBool::new(true));
-        let worker_has_expiring = Arc::clone(&has_expiring);
+        let mirror = Arc::new(Mirror::new());
+        let worker_mirror = Arc::clone(&mirror);
         let lifecycle_resolve_pending = Arc::new(AtomicUsize::new(0));
         let worker_resolve_pending = Arc::clone(&lifecycle_resolve_pending);
         let opening = Progress::until(Arc::clone(&cancel));
@@ -1872,7 +1943,6 @@ impl Writer {
                 control_sender: sctx,
                 control_receiver: sccrx,
                 wake: swake,
-                has_expiring: Arc::clone(&has_expiring),
             });
         }
         Ok((
@@ -1886,7 +1956,7 @@ impl Writer {
                 ending: ending.clone(),
                 wake,
                 save: save.clone(),
-                has_expiring,
+                mirror,
                 lifecycle_resolve_pending,
                 entered,
                 shard_handles,
@@ -1911,7 +1981,7 @@ impl Writer {
                 events,
                 hooks,
                 cancel,
-                worker_has_expiring,
+                worker_mirror,
                 worker_resolve_pending,
                 worker_entered,
                 idle,
@@ -1977,7 +2047,7 @@ pub(crate) struct WriterStart {
     events: Events,
     hooks: Hooks,
     cancel: Arc<AtomicBool>,
-    worker_has_expiring: Arc<AtomicBool>,
+    worker_mirror: Arc<Mirror>,
     worker_resolve_pending: Arc<AtomicUsize>,
     worker_entered: Arc<AtomicBool>,
     idle: Option<Duration>,
@@ -2048,7 +2118,7 @@ impl WriterStart {
             events,
             hooks,
             cancel,
-            worker_has_expiring,
+            worker_mirror,
             worker_resolve_pending,
             worker_entered,
             idle,
@@ -2095,7 +2165,7 @@ impl WriterStart {
         }
         #[cfg(feature = "test-hooks")]
         log_test_controls(&mut store, &hooks);
-        worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+        worker_mirror.follow(&store);
         if btx.send(Ok(boot)).is_err() {
             return None;
         }
@@ -2115,7 +2185,7 @@ impl WriterStart {
             events,
             hooks,
             cancel,
-            worker_has_expiring,
+            worker_mirror,
             worker_resolve_pending,
             idle,
             group,
@@ -2269,7 +2339,7 @@ pub(crate) struct WriterLoop {
     events: Events,
     hooks: Hooks,
     cancel: Arc<AtomicBool>,
-    worker_has_expiring: Arc<AtomicBool>,
+    worker_mirror: Arc<Mirror>,
     worker_resolve_pending: Arc<AtomicUsize>,
     /// The bound of a wait with no store deadline: the hooks directory's
     /// 1 ms poll, or none.
@@ -2371,7 +2441,7 @@ impl WriterLoop {
             events,
             hooks,
             cancel,
-            worker_has_expiring,
+            worker_mirror,
             worker_resolve_pending,
             idle,
             group,
@@ -2552,8 +2622,7 @@ impl WriterLoop {
                         });
                         let reply = control_response(store, request, events, hooks, cancel, state);
                         drop(_resolve_done);
-                        worker_has_expiring
-                            .store(store.has_expiring_publications(), Ordering::Release);
+                        worker_mirror.follow(store);
                         #[cfg(feature = "test-hooks")]
                         if idx == 0 {
                             if let ControlResponse::Collected {
@@ -2891,7 +2960,7 @@ impl WriterLoop {
                 let answer = control_response(store, question, events, hooks, cancel, state);
                 lanes[0].pending_control.push_back(answer);
             }
-            worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+            worker_mirror.follow(store);
             // The answers of the session commands do not wait for the reads
             // behind the group.
             match hand_over_control(0, &mut lanes[0]) {
@@ -2916,7 +2985,7 @@ impl WriterLoop {
         if let Some((effect, work)) = wide {
             let resp = effect_response(store, effect, work, events, hooks, cancel, state);
             lanes[0].pending.push_back(resp);
-            worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+            worker_mirror.follow(store);
         }
         if let Some(start) = commit_start {
             let took = crate::mono::since(start);
@@ -2953,12 +3022,12 @@ impl WriterLoop {
                 Some((owner_idx, Err(request))) => {
                     let resp = business_response(store, request, events, hooks, cancel, state);
                     lanes[owner_idx].pending.push_back(resp);
-                    worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+                    worker_mirror.follow(store);
                 }
                 Some((owner_idx, Ok((effect, work)))) => {
                     let resp = effect_response(store, effect, work, events, hooks, cancel, state);
                     lanes[owner_idx].pending.push_back(resp);
-                    worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+                    worker_mirror.follow(store);
                 }
                 None => {}
             }
@@ -3331,6 +3400,11 @@ impl DirectWriter {
         self.store.last_image(&self.events, ending)
     }
 
+    /// The messages the store holds.
+    pub(crate) fn stored(&self) -> StoredMessages {
+        self.store.held().map(Into::into).unwrap_or_default()
+    }
+
     /// Whether the medium of the durable store takes no write (tests).
     #[cfg(test)]
     pub(crate) fn refuse_writes(&mut self, refused: bool) {
@@ -3384,8 +3458,16 @@ impl StoreHandle<'_> {
     #[inline]
     pub(crate) fn skip_empty_message_expiry_sweep(&self) -> bool {
         match self {
-            Self::Threaded(writer) => !writer.has_expiring.load(Ordering::Acquire),
+            Self::Threaded(writer) => !writer.mirror.expiring.load(Ordering::Acquire),
             Self::Direct(direct) => !direct.store.has_expiring_publications(),
+        }
+    }
+
+    /// The messages the store holds, as its writer left them.
+    pub(crate) fn stored(&self) -> StoredMessages {
+        match self {
+            Self::Threaded(writer) => writer.mirror.messages(),
+            Self::Direct(direct) => direct.stored(),
         }
     }
 
@@ -3406,7 +3488,7 @@ impl StoreHandle<'_> {
                 );
                 let res = writer.sender.try_send(request);
                 if res.is_ok() && maybe_expiring {
-                    writer.has_expiring.store(true, Ordering::Release);
+                    writer.mirror.expiring.store(true, Ordering::Release);
                 }
                 res
             }

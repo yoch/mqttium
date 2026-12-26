@@ -5354,6 +5354,7 @@ impl EffectSink for ShardSink<'_> {
                             && (version == Version::V5
                                 || sess.bridge
                                 || cause == DeliveryCause::RetainedReplay
+                                || origin.is_present_value()
                                 || codec::legacy_live_retain_kept()),
                         expiry_val.map(|v| v.interval),
                         properties.as_deref(),

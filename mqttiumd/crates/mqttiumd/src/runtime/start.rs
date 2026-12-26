@@ -3278,6 +3278,9 @@ pub(super) fn runtime_on_boot<'a>(
     )
     .map_err(|refused| Failure::unmade_owner("owner_creation", &refused.reason))?;
     owner.watch_bindings();
+    if limits.settings.sys_interval != 0 {
+        owner.publish_broker_topics();
+    }
     owner.set_open_resolution_delay(super::open_resolution_delay_for(
         limits.settings.bounds.connect,
     ));
@@ -3341,6 +3344,7 @@ pub(super) fn runtime_on_boot<'a>(
         progress: 0,
         wake,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        sys: super::sys_tree::SysTree::new(limits.settings.sys_interval, crate::mono::now()),
         local_tallies: events.local_tallies(),
         limits,
         listeners: ListenerRuntime::single(security.as_ref()),

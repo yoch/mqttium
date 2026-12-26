@@ -347,6 +347,7 @@ impl EffectSink for Sink<'_, '_> {
                             && (version == Version::V5
                                 || peer.bridge
                                 || *cause == DeliveryCause::RetainedReplay
+                                || origin.is_present_value()
                                 || codec::legacy_live_retain_kept()),
                         expiry_val.map(|value| value.interval),
                         properties.as_deref(),

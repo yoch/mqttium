@@ -528,6 +528,7 @@ fn with_runtime_at(
         session_scan_left: false,
         pass_now: None,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        sys: super::sys_tree::SysTree::new(0, Instant::now()),
         local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
@@ -12380,6 +12381,7 @@ fn direct_runtime<'a>(
         session_scan_left: false,
         pass_now: None,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        sys: super::sys_tree::SysTree::new(0, Instant::now()),
         local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
@@ -13157,6 +13159,8 @@ mod stop_progress;
 mod stop_wake;
 #[path = "runtime_tests/stored_receivers.rs"]
 mod stored_receivers;
+#[path = "runtime_tests/sys_topics.rs"]
+mod sys_topics;
 #[path = "runtime_tests/takeover_framed.rs"]
 mod takeover_framed;
 #[path = "runtime_tests/takeover_lane.rs"]

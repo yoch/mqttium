@@ -1551,6 +1551,7 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         "persistent_client_expiration",
     );
     named |= check(s.max_keepalive != t.max_keepalive, "max_keepalive");
+    named |= check(s.sys_interval != t.sys_interval, "sys_interval");
     named |= check(s.log_timestamp != t.log_timestamp, "log_timestamp");
     named |= check(
         s.stored_messages_limit != t.stored_messages_limit,

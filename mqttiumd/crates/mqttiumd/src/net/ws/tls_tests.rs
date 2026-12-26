@@ -149,6 +149,7 @@ fn the_client_reads_the_packets_over_tls_whatever_the_socket_takes() {
         // the frame, and inside the packet.
         for most in [1, 5, 6, 7, 40, usize::MAX] {
             let case = format!("{}, {most}", driver.name());
+            let before = driver.pool().traffic();
             let (opened, open) = mpsc::channel();
             let (connection, client) = with_client(
                 &driver,
@@ -189,6 +190,11 @@ fn the_client_reads_the_packets_over_tls_whatever_the_socket_takes() {
                 packets.push(write(head, Some(&long[..MAX_PACKET_BYTES - 3])));
             }
             let count = packets.len() as u64;
+            // The frames and the answer to the request do not count.
+            let mut traffic = before;
+            for packet in &packets {
+                traffic.sent(packet.total_len(), packet.published(0));
+            }
             connection.script_writes(&[ScriptedWrite::AtMost(most); 40]);
             let mut expected = Vec::new();
             for packet in packets {
@@ -209,6 +215,8 @@ fn the_client_reads_the_packets_over_tls_whatever_the_socket_takes() {
                 driver.until(PATIENCE, left),
                 "{case}: a packet has not left"
             );
+            let counted = || driver.pool().traffic() == traffic;
+            assert!(driver.until(PATIENCE, counted), "{case}: another traffic");
             ends(&driver, &connection);
             let (heard, clean) = client.join().unwrap();
             assert!(clean, "{case}: the TLS session is cut");

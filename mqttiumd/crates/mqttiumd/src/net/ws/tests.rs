@@ -421,9 +421,53 @@ fn a_packet_is_said_written_with_its_last_byte() {
         connection.drain_written(&mut written, 8);
         let said: Vec<_> = written
             .iter()
-            .map(|w| matches!(w, Written::Complete { bytes: 4.., .. }))
+            .map(|w| matches!(w, Written::Complete { bytes: 4, .. }))
             .collect();
         assert_eq!(said, [whole > 0, false], "{taken} bytes: {written:?}");
+    }
+}
+
+/// The broker counts what it carries of MQTT: neither the frames, nor the
+/// request and its answer, nor a Ping and its Pong.
+#[test]
+fn the_traffic_is_that_of_the_packets() {
+    let mut bench = Bench::opened();
+    assert_eq!(bench.scratch.traffic, Traffic::default());
+    let received = [packet(0x30, 200), packet(0xc0, 0), packet(0x30, 5_000)].concat();
+    bench.say(in_frames(&received, &[7, 1_000]));
+    bench.run().unwrap();
+    let mut traffic = Traffic {
+        bytes_received: received.len() as u64,
+        packets_received: 3,
+        ..Traffic::default()
+    };
+    // The Pong of the last Ping.
+    let pong = bench.hears(2)[1];
+    bench.hears(pong.into());
+    assert_eq!(bench.scratch.traffic, traffic);
+    // Alone, each behind a header of another length; then in one frame.
+    let long = vec![b'x'; 70_000];
+    for (packets, header) in [
+        (&[(4, 0)][..], 2),
+        (&[(5, 100)], 2),
+        (&[(5, 5_000)], 4),
+        (&[(6, 70_000)], 10),
+        (&[(4, 0), (5, 100), (5, 200)], 4),
+    ] {
+        let mut all = 0;
+        for &(head, payload) in packets {
+            let mut bytes = vec![0; head];
+            bytes[0] = if payload > 0 { 0x30 } else { 0x40 };
+            let payload = (payload > 0).then(|| &long[..payload]);
+            let frame = write(FrameBytes::from(bytes), payload);
+            all += frame.total_len();
+            traffic.sent(frame.total_len(), payload.map(<[u8]>::len));
+            bench.connection.try_send_outgoing(frame).unwrap();
+        }
+        bench.run().unwrap();
+        let heard = bench.hears(header + all);
+        assert_eq!(frames(&heard).len(), 1, "{packets:?}");
+        assert_eq!(bench.scratch.traffic, traffic, "{packets:?}");
     }
 }
 

@@ -106,6 +106,11 @@ pub enum LiveOrigin {
     Will {
         will: OperationId,
     },
+    /// The broker, on a topic of its own (`$SYS`). `present`: the value that a
+    /// new subscription is given, as it is given a retained message.
+    Broker {
+        present: bool,
+    },
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Qos0Origin {
@@ -114,6 +119,14 @@ pub enum Qos0Origin {
         delivery: DeliveryId,
         operation: OperationId,
     },
+}
+impl Qos0Origin {
+    /// Whether it is a value that a new subscription is given, with RETAIN 1 in
+    /// each version of the protocol (MQTT 3.1.1, MQTT-3.3.1-8).
+    #[must_use]
+    pub const fn is_present_value(self) -> bool {
+        matches!(self, Self::Live(LiveOrigin::Broker { present: true }))
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Qos0DropReason {

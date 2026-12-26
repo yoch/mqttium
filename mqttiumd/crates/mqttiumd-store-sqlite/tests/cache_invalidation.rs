@@ -49,6 +49,54 @@ fn fresh_world(name: &str) -> (World<SqliteStore>, PathBuf) {
     (world, path)
 }
 
+/// What the store says from memory that it holds is what its file has: after
+/// the opening, a message, a group with a refusal, a collection of receipts and
+/// the end of the session that the messages were for.
+#[test]
+fn what_is_held_from_memory_is_what_the_file_has() {
+    let (mut world, path) = fresh_world("held");
+    let messages = |store: &SqliteStore| {
+        let (file, _) = store.usage().expect("the file");
+        assert_eq!(store.held().expect("from memory"), file);
+        file.payloads
+    };
+    assert_eq!(messages(&world.store), 0);
+    let first = world.admission(1, 1, b"p1", &[world.b]);
+    assert!(world.store.apply(&first).committed_now());
+    assert_eq!(messages(&world.store), 1);
+    let second = world.admission(2, 2, b"p2", &[world.b]);
+    let refused = world.release(3, 99, 99);
+    (world.store.apply_group(&[&second, &refused])).expect("group");
+    assert_eq!(messages(&world.store), 2);
+    let origin = ReceiptOrigin {
+        incarnation: INCARNATION,
+        epoch: world.epoch,
+        owner: LogicalOwnerId::new(0),
+    };
+    let before = world.store.held().expect("from memory").receipt_slots.get();
+    let collected = world.store.collect_receipts(ReceiptCollection {
+        closure: ReceiptClosure {
+            origin,
+            through: OperationSeq::new(1),
+            publication_through: PublicationSeq::new(1),
+            payload_through: PayloadSeq::new(1),
+        },
+        limit: 16,
+    });
+    assert!(matches!(
+        collected,
+        Ok(ReceiptCollectionReply::Applied { .. })
+    ));
+    assert_eq!(messages(&world.store), 2);
+    assert!(world.store.held().expect("from memory").receipt_slots.get() < before);
+    let session = world.b;
+    (world.store.admin(AdminCommand::DeleteSession { session })).expect("deleted");
+    assert_eq!(messages(&world.store), 0);
+
+    drop(world);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 #[test]
 fn staged_duplicate_and_rejection_in_same_group_bypass_fresh_op_fast_path() {
     let (mut world, path) = fresh_world("same-group-dup");
