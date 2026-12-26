@@ -476,8 +476,8 @@ while all of these hold:
   and that predicted held answer only, and each probe runs one place short
   of it and with exactly enough.
 
-The perimeter is stage 1: the events PublishQos2, Pubrel, AdmissionResult,
-ReleaseResult and ReleaseWake in the eight states of the machine, and the
+The perimeter is stage 1: the events PublishQos2, Pubrel, ExchangeReplaced,
+AdmissionResult, ReleaseResult and ReleaseWake in the eight states of the machine, and the
 machine `release_continuation` of record 0074 beside it (the wake asked
 while one is owed, and the steps of the continuation), checked by the same
 rule. The deadlines of an operation and the reissue of a fenced release as

@@ -8,7 +8,9 @@ the core, and a table sized for the sessions.
 evidence.
 
 Amended 22 December 2026, by the project owner (the deliveries have a table of
-their own).
+their own). Amended 26 December 2026, by the project owner (the bytes of
+a QoS 1 exchange, the exchange account of the store, and the window as a
+setting, twenty by default).
 
 It changes one public type of the core tier: `OwnerConfig` has a new field,
 `session_qos2_exchanges`. `LeaseTable` has a new method, `lighten`. No durable
@@ -24,8 +26,9 @@ by the broker's own PUBACK. A QoS 2 exchange ends by its PUBCOMP, which
 needs the PUBREL of the client: between PUBREC and PUBREL, only the client
 can end it.
 
-The runtime bounds a connection to eight exchanges (`receiving::MAXIMUM`,
-announced as Receive Maximum to MQTT 5). Nothing bounded a session. A
+The runtime bounds a connection to the window (`max_inflight_messages`, twenty
+by default, announced as Receive Maximum to MQTT 5). Nothing bounded a
+session. A
 session that reconnects leaves the exchanges of its earlier connection at
 PUBREC and gets a new window. Two resources of every client were held that
 way.
@@ -49,8 +52,9 @@ what is now `mqttiumd_credit_timeout`, settable from 1 to 60 seconds)
 ### A bound per session, at admission
 
 `OwnerConfig::session_qos2_exchanges` is the number of inbound QoS 2
-exchanges one session can hold at a time, across its connections. The
-product sets it to eight, the window. A PUBLISH received again for an
+exchanges one session can hold at a time, across its connections. The product
+sets it to the window, `max_inflight_messages`: twenty by default. A PUBLISH
+received again for an
 exchange the session holds is not a new exchange and is answered as
 before.
 
@@ -87,8 +91,9 @@ session and retain their packet identifiers [MQTT-4.4.0-1]. A new PUBLISH
 can fit the connection's advertised window and still exceed the broker's
 session resource limit. In that case mqttiumd can send DISCONNECT 0x97
 (Quota exceeded). MQTT 5 also permits refusing just that publication with
-PUBREC 0x97. Exceeding the advertised window on the current connection
-is a distinct condition handled with DISCONNECT 0x93.
+PUBREC 0x97. Exceeding the advertised window on the current connection is a
+distinct condition handled with DISCONNECT 0x93, when all its places wait for
+a PUBREL (record 0024).
 
 MQTT 3.1.1 has no Receive Maximum or negative PUBREC. If the broker
 cannot process a publication at the bound it closes that connection
@@ -102,22 +107,25 @@ When an exchange comes to await its PUBREL, by the result of its admission,
 by a held PUBREC that leaves, or by the end of the connection that held
 that PUBREC, its lease is replaced by a lease of one exchange and no byte:
 what the lease of a recovered exchange holds. The bytes of the account are
-those of the publications the owner is admitting or acknowledging.
+those of the publications the owner is admitting.
 `LeaseTable::lighten` does it in the slot of the lease, through the release
 and the charge the table already has (record 0010): the old key is stale,
 the slot moves to its next generation. A slot at its last generation keeps
 its lease as it is.
 
-A QoS 1 exchange keeps its bytes until its PUBACK is written, as before.
+A QoS 1 exchange gives its bytes back at the answer of the store, and keeps
+its place until its PUBACK is written: clients that publish and read nothing
+do not take the room of the others.
 
 ### A table sized for the sessions
 
-The product sizes the exchange table as `SESSIONS × receiving::MAXIMUM`,
-32,768 entries, whatever `--max-connections`: every session the broker can
-hold can owe its eight PUBREL at once and an entry is left for none of
-them to take from another. It is the size the default limit of 4,096
-connections already gave, and the size of the exchange account of the
-store. `max(128, connections × 8)` of record 0051 is replaced.
+The product sizes the exchange table as the sessions times the window: 81,920
+entries by default, whatever `--max-connections`: every session the broker can
+hold can owe its whole window of PUBREL at once and an entry is left for none
+of them to take from another. The exchange account of the store has these
+entries, and one for each message the store may hold: an outgoing QoS 1 or 2
+message takes one from its claim until its client has acknowledged it.
+`max(128, connections × 8)` of record 0051 is replaced.
 
 The deliveries the owner tracks have a table of their own, sized for the
 references the store admits: a stored delivery keeps its place whether or not
@@ -136,8 +144,9 @@ This amends records 0046 (the broker no longer holds 128 credits for all),
 
 ## Consequences
 
-- A session that owes eight PUBREL and publishes a new QoS 2 message is
-  closed. A device that loses its state, keeps its client identifier and
+- A session that owes its whole window of PUBREL and publishes a new QoS 2
+  message is closed. A device that loses its state, keeps its client
+  identifier and
   its session, and never sends those PUBREL can publish nothing at QoS 2
   until its session ends (Clean Session, Clean Start, expiry); it still
   publishes at QoS 0 and 1. Before this record it went on until the table
@@ -147,8 +156,8 @@ This amends records 0046 (the broker no longer holds 128 credits for all),
   all acknowledged. It now states this one.
 - With a small `--max-connections` the broker reserves the table of the
   default limit. Report 0035 has the measured memory.
-- The readiness event reports `max_exchange_slots` 32,768 for every
-  connection limit.
+- The readiness event reports `max_exchange_slots` 81,920 by default, for
+  every connection limit.
 - Core tests that stated the bytes of an exchange at PUBREC now state none.
 - The bench of the lab sets no bound of its own
   (`session_qos2_exchanges` at its maximum): the table of a fixture bounds
@@ -171,12 +180,13 @@ This amends records 0046 (the broker no longer holds 128 credits for all),
 - The table also holds the exchanges the broker is ending by itself: QoS 1
   exchanges until their PUBACK is written, and exchanges of a session that
   ended whose operations are still in flight. They are bounded by the
-  windows of the connections and end with the broker's progress; with
-  every session at its bound the table can be asked for more than
-  `sessions × 8` entries, and a publication then waits for one.
-- A database written before this record can hold a session with more than
-  eight exchanges. They are recovered; that session admits nothing new
-  until it is under the bound.
+  windows of the connections and end with the broker's progress; with every
+  session at its bound the table can be asked for more entries than the
+  sessions times the window, and a publication then waits for one.
+- A session can hold more than its window when the setting was lowered. Its
+  exchanges are recovered; it admits nothing new at QoS 2 until it is under
+  the bound. A store that holds more of them than all its sessions may have
+  refuses the start, and names `max_inflight_messages`.
 - The wait of a publication for a credit still resumes from the head of
   one queue (record 0046).
 

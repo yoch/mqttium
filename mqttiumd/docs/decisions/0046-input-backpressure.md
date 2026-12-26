@@ -7,14 +7,19 @@ changes no public type of the core tier, no durable encoding and no
 contract. The contract digest that `validate` prints moves only because
 the register lists the accepted records.
 
+Amended 26 December 2026, by the project owner (when a packet that waits
+for a receipt is tried again; the window as a setting; Keep Alive while the
+broker does not read; how long a receipt waits for the core).
+
 Amended by 0060 (accepted): the reader goes on behind a publication that
 waits for a slot of the window, so the PUBREL of a 3.1.1 client that was
 announced no window is read too, up to a bound.
 
 Amended by 0061 (accepted): the exchange table is sized for the sessions,
-eight entries each, so the broker no longer holds 128 credits for all its
-clients; a session holds at most eight QoS 2 exchanges across its
-connections.
+a window each, so the broker no longer holds 128 credits for all its clients;
+a session holds at most its window of QoS 2 exchanges across its connections.
+The window is `max_inflight_messages`, twenty by default (record 0060); the
+eight of the text below is that of its date.
 
 Amended by 0063 (accepted). Live QoS 0 deliveries wait up to a bound. A
 required retained replay waits on its own generation when its socket
@@ -131,22 +136,23 @@ this way, so nothing of its connection passes it. (Added on 21 November
 2026, after the acceptance of this record.)
 
 **A wake tries the deferred packets from the oldest.** What a deferred
-packet waits for can arrive with an answer of the store, with the
-terminal receipt of a frame or a closed connection (each can end an
-exchange and return its credit), or with effects the adapters accepted.
-On each of these the oldest deferred packet is served ahead of
-everything else, then the next, until one still cannot be served: that
-one keeps its place and the others are not touched. A wake costs one
-failed attempt whatever the number of packets that wait, and no packet
+packet waits for can arrive with an answer of the store, with the terminal
+receipt of a frame or a closed connection (each can end an exchange and
+return its credit), or with effects the adapters accepted. On each of these
+the oldest deferred packet is served ahead of everything else, then the
+next, until one still cannot be served: that one keeps its place and the
+others are not touched. If it waits for a receipt, it is tried again only
+once a collection may have brought one back: no other wake can. A wake costs
+one failed attempt whatever the number of packets that wait, and no packet
 overtakes an older one. Two earlier forms are withdrawn. The first took
 every deferred packet up again on an answer of the store and on nothing
-else: at QoS 1 the credit comes back with the write receipt of the
-PUBACK, so a publication waited for a credit that was already free
+else: at QoS 1 the credit comes back with the write receipt of the PUBACK,
+so a publication waited for a credit that was already free
 (`a_write_confirmation_alone_takes_up_a_publication_that_waits_for_a_credit`),
-and with several hundred packets waiting each answer of the store put
-them all in front of the next answer: a hundred clients filling their
-window completed nothing in five seconds, where they now complete in
-less than two. The second did the same on every receipt as well.
+and with several hundred packets waiting each answer of the store put them
+all in front of the next answer: a hundred clients filling their window
+completed nothing in five seconds, where they now complete in less than two.
+The second did the same on every receipt as well.
 
 **A wait for a credit is bounded by the broker's silence.** A credit can
 be held by an exchange that a client never finishes. A connection whose
@@ -171,9 +177,12 @@ the CONNECT deadline, Keep Alive, the partial-packet budget of a frame
 that is being read, the write budget of a frame that is being written.
 
 **Receipts keep their deadline.** A receipt the core does not take within
-100 ms still ends the task (`write_result_queue_full`,
-`wire_progress_unavailable`): a core that stopped taking receipts cannot
-be told what was written, and that is a fault, not pressure.
+60 s ends the task (`write_result_queue_full`,
+`wire_progress_unavailable`): a core that takes none for so long is a fault.
+A shorter lateness is not: the transport writes nothing more meanwhile, and
+goes on once the core takes some. The limit was 100 ms, which a loaded
+machine exceeds, and a client with many messages under way lost its
+connection for it.
 
 ## Consequences
 
@@ -201,7 +210,13 @@ be told what was written, and that is a fault, not pressure.
   is therefore the bound on how long a packet can be held: with Keep
   Alive 0 there is none. An earlier form of this record suspended the
   clock while any framed packet was untaken; the independent audit of
-  `8e4303d` showed that one held packet then hid any silence.
+  `8e4303d` showed that one held packet then hid any silence. A peer that the
+  broker has stopped reading is another case: while its bytes wait in the
+  socket or in the transport, for the store, for room, for a place in its
+  window or for a credit, it is not judged, since it has spoken and only the
+  broker has not listened. The clock starts again when they are read, so a
+  peer that is gone is found one and a half Keep Alive after its last byte is
+  read, and one whose bytes have all been read is judged as before.
 - The reserve protects places in a lane, not a deadline: the packets it
   lets through are those at the head of their connection's stream. Result,
   receipt and effect slots are released by the store's results and by the

@@ -18,7 +18,10 @@ full); the Will inventory read and the message-expiry sweep run, at most
 every 100 ms, only while one is owed; every other deadline is waited for at
 its instant, and the 20 ms tick that capped every wait applies only to the
 coordinator of the delivery shards, which keeps it. A 20 ms re-check remains
-while a session or parked-page expiry has no boot-time timer armed at it.
+while a session expiry has no boot-time timer armed at it.
+
+Amended 26 December 2026, by the project owner (no
+page of deliveries is kept aside any more, so none expires).
 
 ## Context
 

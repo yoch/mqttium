@@ -11,6 +11,8 @@ Amendment of acceptance (21 November 2026).
 Amended 23 December 2026, by the project owner (the stop lasts as long as it
 advances, commits only what the next start could not find out by itself, and
 publishes no Will).
+Amended 26 December 2026, by the project owner (the size of the receipt
+window, and when an open waits for a receipt).
 Amended by 0058 (accepted): a DISCONNECT of any reason code a client may
 send carries its Session Expiry Interval, not only reasons 0x00 and 0x04.
 Amended by 0033. At sixteen connections reserve 544 terminal inputs for 208
@@ -19,9 +21,11 @@ frame registrations, including the two facts of an expiring frame. Record
 0048 states the capacities of the runtime and their derivation; the sixteen-
 connection numbers below describe the bounded qualification profile.
 
-Amended by 0030 (record 0047): finite session expiry intervals are
-supported, and the business threshold of the receipt window is 512 where
-this record says 640.
+Amended by 0030 (record 0047): finite session expiry intervals are supported.
+The receipt window has 4,096 positions, and each kind of new work has a part
+of it (record 0027): the numbers below, 1,024, 640 and 384, are those of the
+first profile. An open waits when the opens have no receipt left, or theirs
+hold 8 MiB, not at one threshold for everybody.
 
 Note (21 November 2026): the budgets this record states for sixteen connections are
 the bounded profile of `runtime::Limits`. The connection limit is an option

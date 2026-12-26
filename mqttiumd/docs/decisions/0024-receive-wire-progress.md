@@ -2,6 +2,9 @@
 
 Status: **Accepted** (21 November 2026, by the repository owner).
 
+Amended 26 December 2026, by the project owner (a publication past the
+window waits as long as a place comes free without its client).
+
 Receive Maximum accounting must not confuse a delayed internal callback with
 an outstanding MQTT exchange. A peer can receive PUBACK and send a new
 identifier before the reactor consumes Written. Seven held QoS 2 exchanges
@@ -15,12 +18,15 @@ the core receipt, not this independent transport fact. Written never releases
 the same credit twice; stale/duplicate receipt guards remain.
 
 The writer can be preempted after bytes become visible but before publishing
-progress. At a full window with a matching accepted terminal ACK, retain at
-most one decoded PUBLISH per peer, for at most 500 milliseconds, and retry
-after actual progress. Submission alone never returns credit or admits the
+progress. At a full window, retain at most one decoded PUBLISH per peer while
+a place comes free without the client: that of a publication at QoS 1, or at
+QoS 2 once its PUBREL is received. Retry after actual progress. The wait has
+no limit of its own: it ends with the store, or with the write of the answers.
+Submission alone never
+returns credit or admits the
 deferred packet. Closure/deadline stays explicit and bounded. A full window
-without a terminal ACK candidate refuses a genuine ninth exchange. Neither
-the advertised maximum eight nor its occurrence/QoS guards are increased.
+whose places all wait for a PUBREL refuses one more exchange of an MQTT 5
+client. The occurrence and QoS guards are unchanged.
 
 Deterministic real-reactor tests hold Written after client receipt and pause
 the private test-only write/progress gap. A normal bounded TCP trial keeps

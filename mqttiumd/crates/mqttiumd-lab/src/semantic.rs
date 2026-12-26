@@ -2300,9 +2300,9 @@ mod tests {
             BTreeSet::from(["resumed", "same"]),
             "one row after a reconnect and one on a live connection"
         );
-        // Past the identifier collision, which no exchange in this state
-        // meets, and the guard every PUBLISH meets first (record 0074, as
-        // amended): while it holds the PUBLISH back, it is handed back.
+        // Past another message under the identifier of the exchange, and the
+        // guard every PUBLISH meets first (record 0074, as amended): while
+        // either holds the PUBLISH back, it is handed back.
         let (gated, rules): (Vec<_>, Vec<_>) = rules
             .into_iter()
             .partition(|(guard, ..)| names(guard, "publish_gate") != ["open"]);
@@ -2312,8 +2312,8 @@ mod tests {
             .collect();
         assert_eq!(
             gates,
-            [(vec!["held"], "DEFER"), (vec!["collision"], "UNREACHABLE")],
-            "one row for a held PUBLISH, one for a collision"
+            [(vec!["held"], "DEFER"), (vec!["another_message"], "DEFER")],
+            "one row for a held PUBLISH, one for another message"
         );
         // Past the gate the repeat is absorbed; it is handed back only
         // when the box lacks room for the held answer of another exchange
@@ -2514,15 +2514,40 @@ mod tests {
                 required: &[],
                 forbidden: &["Persist", "EmitPubrec"],
             },
-            // PUBREL never creates the initial distribution (ADM-005).
+            // PUBREL never creates the initial distribution (ADM-005): on the
+            // connection of the PUBLISH the client broke the order, and one
+            // that came back is told that its identifier is not known.
             Expected {
                 state: "AdmissionPending",
                 event: "Pubrel",
-                point: &[SUFFICIENT],
+                point: &[("connection", "same"), SUFFICIENT],
                 disposition: "CLOSE",
                 next: "AdmissionPending",
                 required: &["CloseConnection"],
                 forbidden: &["Persist", "EmitPubcomp", "EmitPubcompNotFound"],
+            },
+            Expected {
+                state: "AdmissionPending",
+                event: "Pubrel",
+                point: &[("connection", "resumed"), SUFFICIENT],
+                disposition: "REJECT",
+                next: "AdmissionPending",
+                required: &["EmitPubcompNotFound"],
+                forbidden: &["Persist", "EmitPubcomp"],
+            },
+            Expected {
+                state: "AdmissionPending",
+                event: "Pubrel",
+                point: &[INSUFFICIENT],
+                disposition: "DEFER",
+                next: "AdmissionPending",
+                required: &[],
+                forbidden: &[
+                    "Persist",
+                    "CloseConnection",
+                    "EmitPubcomp",
+                    "EmitPubcompNotFound",
+                ],
             },
             // Terminal knowledge never regresses; a contradiction is a fault.
             Expected {

@@ -2,6 +2,9 @@
 
 Status: **Accepted** (27 November 2026, by the repository owner after the validation of `9dfd568`, report 0043; proposed on 22 November 2026).
 
+Amended 26 December 2026, by the project owner (the range of `max_connections`;
+`max_inflight_messages` is a setting).
+
 ## Context
 
 `mqttiumd` previously accepted configuration exclusively through command-line
@@ -25,9 +28,10 @@ security-weakening directives.
      startup before opening any socket or SQLite database (`CFG-002`).
 2. **Supported Mosquitto subset**:
    - Network: single `listener PORT [BIND_IP]` (or legacy `port`/`bind_address`),
-     `protocol mqtt`, `max_connections` (`-1` translated to `Limits::MAX_CONNECTIONS`,
-     or `1..=4096`), `max_packet_size` (`0` or `ANNOUNCED_PACKET_BYTES`),
-     `max_inflight_messages 8`, `max_qos 2`, `retain_available true`.
+     `protocol mqtt`, `max_connections` (`-1`, the limits of the broker alone, or
+     `1..=1000000`), `max_packet_size` (`0` or `ANNOUNCED_PACKET_BYTES`),
+     `max_inflight_messages` (1 to 256, record 0060; `0` and a larger value
+     are 256), `max_qos 2`, `retain_available true`.
    - Durability (`CFG-006`, `DUR-001`, `DUR-002`): `persistence true` translates
      explicitly to `StorageMode::Durable` (highlighting per-commit WAL
      durability/cost differences vs Mosquitto periodic snapshots);

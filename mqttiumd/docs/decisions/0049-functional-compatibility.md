@@ -10,6 +10,9 @@ Of the two cases of `reference-nonconformant` below, the second no longer
 stands: Mosquitto 2.1.3 refuses a packet over its announced Maximum Packet
 Size.
 
+Amended 26 December 2026, by the project owner (a client that exceeds
+the Receive Maximum at QoS 1 waits).
+
 ## Context
 
 The product is meant to replace Mosquitto 2.0.21 for the clients that use
@@ -34,7 +37,9 @@ specification.** The difference is classified `reference-nonconformant`
 with the statement it rests on. Two cases stand today:
 
 - A client that exceeds the Receive Maximum the broker announced is
-  disconnected with 0x93 (MQTT-3.3.4-7, MQTT-4.13.1-1). Mosquitto answers
+  disconnected with 0x93 (MQTT-3.3.4-7, MQTT-4.13.1-1) when no place comes
+  free without it. At QoS 1 its messages wait and are served, as with
+  Mosquitto. Mosquitto answers
   PUBREC 0x97 and keeps the connection.
 - A packet larger than the Maximum Packet Size the broker announced is
   refused with 0x95 (section 3.2.2.3.6, MQTT-4.13.1-1). Mosquitto serves

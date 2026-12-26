@@ -8,14 +8,17 @@ found the defect this record fixes.
 holds the evidence. No public type of the core tier, durable encoding,
 injection point or schema changes.
 
-Amended by 0061 (accepted), which decides the point this record left
-open: a session holds at most eight inbound QoS 2 exchanges and the table
-is sized for the sessions.
+Amended by 0061 (accepted), which decides the point this record left open: a
+session holds at most as many inbound QoS 2 exchanges as its connection may
+have open and the table is sized for the sessions. Amended 26
+December 2026, by the project owner (one exchange too many waits in MQTT 5 too;
+twenty exchanges and 1,024 packets: last section).
 
 ## Context
 
 A connection has a window of eight inbound exchanges (`receiving::MAXIMUM`).
-MQTT 5 announces it as Receive Maximum 8, and a ninth exchange is a
+MQTT 5 announces it as its Receive Maximum. One exchange more waits while a
+place comes free without the client; once they all wait for a PUBREL it is a
 violation, answered with DISCONNECT 0x93. MQTT 3.1.1 has nothing to
 announce: a burst beyond the window is pressure, never a violation (record
 0046). The runtime holds the PUBLISH that has no slot (`deferred_publish`)
@@ -70,7 +73,8 @@ announced no window, up to the bound above.
   them all, and its subscribers receive the messages once and in order.
 - A connection can hold thirty-two more packets, and the bytes of one
   largest packet, than its lane already could.
-- MQTT 5 retains its Receive Maximum and DISCONNECT 0x93.
+- MQTT 5 retains its Receive Maximum, and DISCONNECT 0x93 where MQTT 3.1.1
+  would look for a PUBREL behind the publication that waits.
 
 When delivery shards are enabled, record 0066 assigns subscriber PUBACK,
 PUBREC and PUBCOMP to the delivery owner for that connection generation.
@@ -125,3 +129,32 @@ capacities of record 0048, and is left to a decision.
   applied. The Will follows the eventual transport close, including a
   close at the lookahead bound.
 - `MReadBehind` checks ordering, bounded reads and progress with a local or remote release in [the flow-pressure models](../../models/flow-pressure/README.md).
+
+## Amended: twenty exchanges, 1,024 packets, and a setting
+
+The window of a connection has twenty exchanges, and
+`max_inflight_messages` gives another number, from 1 to 256. It is
+announced to an MQTT 5 client as its Receive Maximum. The directive also
+bounds what an MQTT 3.1.1 client is sent, as in Mosquitto.
+
+*Why twenty.* libmosquitto and Paho for Python have twenty messages under
+way by default, and announce nothing in MQTT 3.1.1. With eight places, a
+burst of messages of 120 KiB at QoS 2 from either of them filled the bytes
+kept behind. The connection was closed, the first eight messages came
+again after each reconnection, and the others never arrived. With twenty,
+a client of these two that is connected never has a publication that waits
+for a place. Paho for Python goes past them only at a new connection,
+where it sends all that was published while it was offline: these wait
+behind the first twenty.
+
+*Behind a publication that waits*, up to 1,024 packets are kept instead of
+32, and the bytes of one packet of the largest size, as before. The bytes
+are the bound that counts: the places of 1,024 packets take 82 KiB at
+most.
+
+*What is still closed.* A client of MQTT 3.1.1 that has more than its
+window under way at QoS 2, once what waits behind passes either bound and
+all its places wait for a PUBREL (`receive_lookahead_capacity`,
+[MQTT-4.8.0-2]). rumqttc has 100 under way by default; MQTT.js, Paho Go
+and the asynchronous client of Paho C have no limit but the identifiers.
+The setting serves the first. The others need a limit of their own.

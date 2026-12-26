@@ -2,6 +2,8 @@
 
 Status: **Accepted** (21 November 2026, by the repository owner).
 
+Amended 26 December 2026, by the project owner (the write deadline of record 0022).
+
 Amended by 0040 (record 0047): incoming QoS 2 is part of the MQTT 3.1.1
 profile.
 
@@ -29,7 +31,7 @@ The storage schema and canonical recipes use their existing encodings.
 A timed publication from a level-5 publisher still has a write deadline when
 its subscriber negotiated level 4. The network task checks that expiry
 before beginning the frame even when there is no expiry property to rewrite;
-the 250 ms write budget is not judged before an attempt.
+the write deadline is not judged before an attempt.
 Protocol-level exchange state stays in memory at the transport boundary.
 
 The first level-4 profile includes QoS 0/1 PUBLISH, PUBACK, SUBSCRIBE,

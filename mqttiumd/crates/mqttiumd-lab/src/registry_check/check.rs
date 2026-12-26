@@ -14,8 +14,8 @@ use mqttiumd_core::owner::{RawExchange, RawExchangeState};
 use super::registry::{GuardPoint, Registry, Rule};
 use super::shadow::{Belief, OpKind, PRODUCER, Shadow, Terminal, recipe_target};
 use super::world::{
-    ACCOUNT_BYTES, Action, MAX_EXCHANGES, MAX_PAYLOAD, OVERSIZED, OutcomeChoice, PAYLOAD, Profile,
-    Stepped, TOPIC, World, kind_name,
+    ACCOUNT_BYTES, Action, MAX_EXCHANGES, MAX_PAYLOAD, OutcomeChoice, PAYLOAD, Profile, Stepped,
+    TOPIC, World, kind_name, payload_of,
 };
 
 /// The kinds of disagreement the checker reports.
@@ -107,8 +107,9 @@ pub fn modelled(registry: &Registry, class: Class) -> Class {
 /// the machine.
 pub fn target(shadow: &Shadow, action: &Action) -> Option<(u16, &'static str)> {
     match *action {
-        Action::Publish { pid, .. } => Some((pid, "PublishQos2")),
+        Action::Publish { pid, .. } | Action::PublishAnother { pid } => Some((pid, "PublishQos2")),
         Action::Pubrel { pid } => Some((pid, "Pubrel")),
+        Action::Replace { pid } => Some((pid, "ExchangeReplaced")),
         Action::Result { op, .. } => {
             let record = shadow.ops.get(op)?;
             Some((
@@ -131,6 +132,7 @@ pub fn target(shadow: &Shadow, action: &Action) -> Option<(u16, &'static str)> {
         | Action::Close
         | Action::Reconnect
         | Action::PubrelShort { .. }
+        | Action::ReplaceShort { .. }
         | Action::Subscribe
         | Action::ControlResult
         | Action::Wake => None,
@@ -195,8 +197,7 @@ impl Facts {
 /// `admission_limits`, in the order `Owner::plan_admission` checks them:
 /// the recovered limits, the session's QoS 2 exchange bound, then the
 /// lease account and its table.
-fn admission_limits(shadow: &Shadow, profile: &Profile, big: bool) -> &'static str {
-    let payload = if big { OVERSIZED } else { PAYLOAD };
+fn admission_limits(shadow: &Shadow, profile: &Profile, payload: &[u8]) -> &'static str {
     let length = payload.len() as u64;
     if length > MAX_PAYLOAD {
         return "permanent";
@@ -262,6 +263,14 @@ fn history(shadow: &Shadow, op: usize, pending: bool, outcome: OutcomeChoice) ->
 pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
     let shadow = &world.shadow;
     let mut out = Facts::default();
+    out.set(
+        "connection",
+        if shadow.published_here(pid) {
+            "same"
+        } else {
+            "resumed"
+        },
+    );
     let held = matches!(
         class,
         "AnswerHeldAccept" | "AnswerHeldRefusal" | "AnswerHeldResent"
@@ -271,27 +280,23 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
     let preceded_at =
         |order: Option<u64>| order.is_some_and(|order| shadow.preceded(order, Some((pid, None))));
     match *action {
-        Action::Publish { big, .. } => {
-            // The control request of the alphabet takes an identifier no
-            // PUBLISH carries: no collision. Its pending store result, or a
-            // lifecycle transition under way, holds every PUBLISH back.
+        Action::Publish { .. } | Action::PublishAnother { .. } => {
+            let payload = payload_of(action);
+            // The pending store result of a control request, or a lifecycle
+            // transition under way, holds every PUBLISH back.
             out.set(
                 "publish_gate",
                 if shadow.lifecycle_pending || shadow.control.is_some() {
                     "held"
+                } else if shadow.another_message(pid, payload) {
+                    "another_message"
                 } else {
                     "open"
                 },
             );
-            let carried = shadow.slots.get(&pid).is_none_or(|slot| {
-                shadow
-                    .conn
-                    .is_some_and(|conn| slot.publish_conns.contains(&conn))
-            });
-            out.set("connection", if carried { "same" } else { "resumed" });
             out.set(
                 "admission_limits",
-                admission_limits(shadow, &world.profile, big),
+                admission_limits(shadow, &world.profile, payload),
             );
             let place = shadow.place(pid).unwrap_or(newest);
             let order = match class {
@@ -403,10 +408,12 @@ pub fn facts(world: &World, class: &str, pid: u16, action: &Action) -> Facts {
         Action::Continue => {
             out.release = shadow.held_release(None);
         }
+        Action::Replace { .. } => {}
         Action::Deadline { .. }
         | Action::Close
         | Action::Reconnect
         | Action::PubrelShort { .. }
+        | Action::ReplaceShort { .. }
         | Action::Subscribe
         | Action::ControlResult
         | Action::Wake => {}
@@ -476,6 +483,7 @@ pub fn demand(
         ("AwaitPubrel", "PublishQos2") => usize::from(first),
         ("ReleasePending" | "ReleaseRequested", "PublishQos2") => 1,
         ("AwaitPubrel", "Pubrel") => command,
+        ("AwaitPubrel", "ExchangeReplaced") if value("connection") == "resumed" => command,
         ("AnswerHeldResent", "Pubrel") => command + bystander,
         ("ReleasePending" | "ReleaseRequested", "Pubrel") => 0,
         ("ReleaseRequested", "ReleaseWake") => command + bystander,

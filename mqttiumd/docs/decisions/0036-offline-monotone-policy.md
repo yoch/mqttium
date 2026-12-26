@@ -4,6 +4,9 @@ Status: **Accepted** (21 November 2026, by the repository owner). This decision
 extends the schema 11 product boundary of 0035. An existing secure database can gain principals, ClientIDs
 and permission subtrees while its business history and authority are retained.
 
+Amended 26 December 2026, by the project owner (the size of a file whose policy
+changes is bounded as at the opening of the broker).
+
 ## Authority and inclusion
 
 The broker and offline command use one bounded parser, one canonical
@@ -40,8 +43,9 @@ schema, existing live session owners, metadata, routes, retaineds, shared
 payloads, obligations, claims, inbound exchanges, Wills and receipts,
 including the fences and frontiers. Only the authority singleton and the
 ClientID owner registry are outside this business digest. Their contents are
-checked separately. The inventory uses the existing snapshot bounds and a
-128 MiB page-image cap.
+checked separately. The inventory uses the bounds of the format, those of the
+opening of the broker: the size of a store that it opens never refuses a
+change of policy.
 
 Apply uses the writer's adjacent file lease, the exact database path and a
 local filesystem. The operator stops all writers and preserves the lock

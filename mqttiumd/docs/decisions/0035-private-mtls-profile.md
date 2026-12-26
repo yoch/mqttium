@@ -5,6 +5,9 @@ repository owner's delegation on the advice of the independent audit of
 `8e4303d`). This decision applies to the private-network MQTT 5 product and
 preserves the existing clear-text loopback profile.
 
+Amended 26 December 2026, by the project owner (when a frame is sealed, its
+write deadline, where the two seconds of a handshake start, the size of a policy).
+
 Amendment of acceptance (21 November 2026).
 Amended by 0058 (accepted): the broker sends close_notify on an orderly TLS
 close, and the TLS task shuts its own socket.
@@ -84,32 +87,39 @@ One nonblocking task owns the socket I/O and a single TLS state. Unauthenticated
 handshakes may occupy the transport slots up to a number per TLS listener
 of 64 (default; settable from 8 to 1,024 by `mqttiumd_tls_max_handshakes`);
 the bounded qualification profile of this record used eight of its 16
-transport slots. Each has a two-second (default; settable from 1 to 30
-seconds by `mqttiumd_tls_handshake_timeout`, and shorter than
+transport slots. Each has a two-second (default; settable from 1 to 30 seconds
+by `mqttiumd_tls_handshake_timeout`, and shorter than
 `mqttiumd_connect_timeout` on a broker with a TLS listener, or the start is
-refused) and 64 KiB incoming budget. Up to four certificates (default;
+refused) and 64 KiB incoming budget. The two seconds count from the place,
+after as much for the first record of the client (record 0082). Up to four
+certificates (default;
 settable from 4 to 10 by `mqttiumd_tls_chain_certificates`) of up to 8 KiB
 each (default; settable from 8,192 to 16,384 bytes by
 `mqttiumd_tls_certificate_bytes`) are permitted per chain, and 32 KiB in
 all. The TLS library send buffers
 have a 96 KiB limit; the application holds one bounded MQTT frame and
 one sealed ciphertext frame in addition to existing bounded input and
-output queues. The static configuration admits 128 principals, 128 distinct
-ClientIDs, 256 certificate pins and 512 prefix rules in at most 256 KiB.
+output queues. The policy file admits as many principals, distinct ClientIDs
+and certificate pins as `global_max_clients`, 4,096 of each at least, with
+four prefix rules for each.
 
 Handshake, alert and KeyUpdate outputs use the control path. The TLS task
 drains queued control ciphertext before sealing one MQTT frame. It verifies
 the resulting length against the pinned TLS 1.3 record framing and refuses
 ambiguous output before writing it. The first positive socket write of that
 ciphertext publishes the correlated Started fact. MQTT plaintext acceptance
-does not publish Started. Before each zero-progress retry the task checks
-the original expiration timestamp. A sealed expired frame reports NotStarted
-and closes, since skipping previously sealed records would leave a TLS
-sequence gap. If the encoded remaining lifetime ages before first progress,
-the task closes without claiming transmission. After positive progress the
-same frame completes or its connection closes at its write budget, which is
-judged only after an attempt that leaves ciphertext outstanding: ciphertext
-the transport accepted whole completes the frame whatever the clock reads.
+does not publish Started. A frame with a message expiry is sealed once the
+transport has accepted a byte of it: the header of its first record, which
+depends on its length alone, is offered first. Before each such offer the task
+checks the original expiration timestamp and writes the lifetime left into the
+frame. A frame that expires before is reported NotStarted, and the connection
+goes on, since nothing of it was sealed. After positive progress the same
+frame completes or its connection closes at its write deadline (record 0022),
+which is judged only after an attempt that leaves ciphertext outstanding:
+ciphertext the transport accepted whole completes the frame whatever the clock
+reads. A frame longer than one record (16 KiB of plaintext) is sealed one
+record at a time, each once the transport has accepted the one before; a
+control output may leave between two records.
 Started and completion remain independent observations, and the existing
 durable claim handles early PUBACK and an interrupted write.
 

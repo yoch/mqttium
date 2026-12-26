@@ -2,8 +2,8 @@
 
 Status: **Accepted** (27 November 2026, by the repository owner after the validation of `9dfd568`, report 0043; proposed on 22 November 2026). Applied to contract, core, SQLite store, and runtime.
 
-Amended by 0061 (accepted): `OwnerConfig.max_exchanges` is `SESSIONS × receiving::MAXIMUM`
-(32,768) whatever the connection limit, and `OwnerConfig.session_qos2_exchanges` bounds the
+Amended by 0061 (accepted): `OwnerConfig.max_exchanges` is the sessions times the window (81,920
+by default) whatever the connection limit, and `OwnerConfig.session_qos2_exchanges` bounds the
 QoS 2 exchanges of a session.
 
 Amended 19 December 2026, by the project owner (the default serving mode, which point 5
@@ -20,6 +20,21 @@ before. The readiness line names the mode and the reason (`io=single-owner exper
 (default for plain TCP)`, `io=threaded (default with TLS)`, `io=threaded (default with delivery
 shards)`, `io=<mode> (set)`); the `ready` event keeps recording the mode in `single_owner`
 (record 0077), and its value is now `true` for a default plain TCP start.
+
+Amended 26 December 2026, by the project owner (the bounds of point 1 are settings). They
+are read from the configuration file, and the numbers of point 1 are no longer constants of the
+code: sessions (`global_max_clients`, 4,096 by default, 1 to 1,000,000); subscriptions
+(`mqttiumd_max_subscriptions`, five for each client by default and 20,480 at least, 1 to
+10,000,000); Wills (`mqttiumd_max_wills`, one for each client by default and 4,096 at least, 1
+to 1,000,000); retained messages (`mqttiumd_max_retained_messages`, 4,096, and no more), the
+default of these two being lower where `mqttiumd_max_stored_messages` is written lower;
+receivers of one message (`mqttiumd_max_receivers`, one for each client by default, 1 to
+1,000,000; how those of more than 1,024 are served is in the last section). The bytes of the
+stored
+messages, retained ones and Wills included, have one limit (`mqttiumd_stored_messages_limit`),
+in place of `MAX_RETAINED_BYTES` and `MAX_WILL_BYTES`. A collection takes 512 rows at most. The
+index of point 4 on the obligations is `(target, order_rev, publication, idx)`: the store reads
+the messages of a session in the order in which they were stored.
 
 ## Context
 
@@ -75,3 +90,37 @@ capacity refusals under multi-client overload (report 0028).
 - Legacy schema versions (`<= 13`) are refused cleanly before any mutation.
 - Frozen v1 contracts (`contracts/v1/product-profile.json`) and Kani proof
   sources remain unmodified.
+
+## Amended: messages to more than 1,024 receivers
+
+A message may have as many receivers as there are sessions. For more than 1,024 of them the
+recipes have kinds of their own: 26 (a PUBLISH), 27 (a retained message at QoS 0) and 28 (a
+Will). They name the receivers in a packed form; the others keep their kinds.
+
+Such a message is one long commit, alone in its group. The store is given one at a time, and the
+rule for those who wait is this:
+
+- **It holds nobody else.** The next ones wait aside with the later packets of their own client,
+  whose order does not change. A client that connects, subscribes or publishes to fewer
+  receivers waits for one of these commits at most, however many such messages come.
+- **They take turns.** Once one is answered, the CONNECTs that waited then go first, then the
+  client that has waited the longest. A client whose message was served goes behind the others.
+- **The Wills count among them,** all together as one client. At their turn the one that has
+  waited the longest goes. If the store refuses it, it waits as any refused Will does (record
+  0071), then goes behind the other Wills. The Wills give their turn back while they wait for a
+  receipt.
+- **The others come first.** After each of these commits they are served first, for as long as
+  it took at most. This counts in the mode `volatile` without delivery shards, where the thread
+  that serves the clients makes the commit.
+
+Three waits may be longer. A SUBSCRIBE or an UNSUBSCRIBE of more than 8 filters goes to the
+store in several requests, and each may wait for one of these commits. A client that connects
+again while its former connection has such messages waiting, or a Will to that many receivers,
+waits until they are stored; after `mqttiumd_connect_timeout` it has to connect again. In that
+same mode, if what the others sent takes longer to serve than the commit took, some of them wait
+for several of these commits: the two then share the time of the broker, about half each.
+
+The model `MWideTurns` has the order of the clients, and `MWidePasses` the time that the others
+have after a commit. In both the Wills are one more client. That a refused Will goes behind the
+others, and that Wills give their turn back while they wait for a receipt, is held by tests of
+the core and by no model.

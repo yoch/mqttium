@@ -46,6 +46,11 @@ The schema is amended; the product keeps both pieces of information.
    names the first time a field was added.
 3. The enumeration of `command_kind` admits `Resolve`.
 
+4. `$defs/ready_details` names `max_connections_bound`, a string that says
+   what decided the number of connections: `written`, `global_max_clients`,
+   `open files` or `memory` (amended 26 December 2026, by the project
+   owner).
+
 The readers derive the readiness bound from the names:
 `tests/system/tcp_probe.py`, whose quick reader applies a field count and no
 names, counts the named properties of `$defs/ready_details`;
