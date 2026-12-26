@@ -47,7 +47,7 @@ its source; a test fails when the register and the records drift apart.
 | [0030](0030-finite-session-expiry.md) | Accepted | Finite session expiry with a durable temporal anchor | Product |
 | [0031](0031-hierarchical-subscriptions.md) | Accepted | Hierarchical subscriptions and per-destination aggregation | Product |
 | [0032](0032-durable-retained.md) | Accepted | Topic-owned retained references, atomic frozen replay, ordered RH and live RAP | Product |
-| [0033](0033-message-expiry.md) | Accepted with amendments | Original message lifetime, bounded expiry and temporal quarantine | Product/system reception |
+| [0033](0033-message-expiry.md) | Accepted with amendments | Original message lifetime, in the broker's one time, and bounded expiry | Product/system reception |
 | [0034](0034-durable-will.md) | Accepted with amendments | Durable zero-delay QoS1 Will and source-independent intentions | Product and bounded system reception |
 | [0035](0035-private-mtls-profile.md) | Accepted with amendments | TLS 1.3, durable ClientID ownership and topic grants | Product |
 | [0036](0036-offline-monotone-policy.md) | Accepted | Offline inventory, checked backup and atomic monotone authority transition | Product and SQLite |
@@ -96,7 +96,7 @@ its source; a test fails when the register and the records drift apart.
 | [0079](0079-lot17-contract-additions.md) | Accepted | The contract additions of Lot 17: the owner of a session on its Open (action8), Will QoS, the end reason `PolicyRevoked`, the rejection `OwnerMismatch`, the access-policy trait and the receiptless purge interface, `ExpiredDelivery.payload_len`, `Effect::SessionQueueDropped` | L17 |
 | [0080](0080-session-owner-will-qos-and-revocation-in-the-stores.md) | Accepted | Schema 16/17: the owner of a session compared inside the Open and before any takeover, the Will QoS kept and published, the retained producer's owner, `PolicyRevoked` without Will, the receiptless policy purge and the recovery count | L17 |
 | [0081](0081-access-rules.md) | Accepted | Access rules: the `acl_file` read as Mosquitto reads it with its two tiers, the read check at receiver selection with `fully_covered`, the refused PUBLISH answered with `NotAuthorized` (0x87) after the earlier answers, the topics reserved for the broker | L17 |
-| [0082](0082-tls-handshake-budget-backlog.md) | Accepted | A TLS connection past the handshake budget waits in its listener's TCP backlog: at most `mqttiumd_tls_max_handshakes` handshakes at once per TLS listener (64 by default), hold-back instead of refusal, every place freed within the handshake timeout | Runtime |
+| [0082](0082-tls-handshake-budget-backlog.md) | Accepted | A TLS client waits for a handshake place once it has sent its first record: at most `mqttiumd_tls_max_handshakes` handshakes at once per TLS listener (64 by default); on a full broker, the clients slow to send it lose their room first | Runtime |
 | [0083](0083-product-event-wall-clock-time.md) | Accepted | The v1 product-event schema admits `time`, the wall clock of a record in RFC 3339 UTC with microseconds, written when `log_timestamp` is on; `seq` keeps ordering the records; a journal file that failed ends the run at `audit` and is tried again at `ops`; `schema_version` stays 1 | Contract, runtime |
 | [0084](0084-claim-reading-follows-the-witness-code.md) | Accepted | The reading of a conformance claim is bound to the code of its witness, not to its comments or layout, and to its mutant as written; present digests only, no history | Conformance register |
 

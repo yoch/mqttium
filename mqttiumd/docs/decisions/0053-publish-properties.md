@@ -2,6 +2,8 @@
 
 Status: **Accepted** (27 November 2026, by the repository owner after the validation of `9dfd568`, report 0043; proposed on 22 November 2026).
 
+Amended 26 December 2026, by the project owner (what bounds the properties).
+
 ## Context
 
 Previously, `mqttiumd` validated incoming MQTT 5 PUBLISH properties in the wire
@@ -16,9 +18,10 @@ Correlation Data, Payload Format Indicator, and ordered User Properties.
 1. **Contract type (`mqttiumd_contract::properties::PublishProperties`)**:
    - Carries `payload_format_indicator: Option<u8>`, `content_type: Option<SharedBytes>`,
      `response_topic: Option<SharedBytes>`, `correlation_data: Option<SharedBytes>`,
-     and ordered `user_properties: Arc<[(SharedBytes, SharedBytes)]>`.
-   - Bounded by `MAX_USER_PROPERTIES = 64` and `MAX_PROPERTY_BYTES = 16_384`
-     logical bytes; validated before any application-owned copy in `codec.rs`
+     and ordered User Properties, held as one block of bytes as in the packet.
+   - Bounded by the length of the longest packet that the broker receives
+     (`MAX_PROPERTY_BYTES = 1_115_136`), which bounds the number of User
+     Properties too; validated before any application-owned copy in `codec.rs`
      and inside the pure core (`no_std + alloc`, `#![forbid(unsafe_code)]`).
    - When `payload_format_indicator == Some(1)`, RFC 3629 UTF-8 validity of the
      payload is enforced (`0x99 PayloadFormatInvalid`, MQTT 5.0 section 3.3.2.3.2;

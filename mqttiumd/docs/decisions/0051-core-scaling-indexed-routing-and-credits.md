@@ -21,6 +21,19 @@ before. The readiness line names the mode and the reason (`io=single-owner exper
 shards)`, `io=<mode> (set)`); the `ready` event keeps recording the mode in `single_owner`
 (record 0077), and its value is now `true` for a default plain TCP start.
 
+Amended 26 December 2026, by the project owner (the bounds of point 1 are settings). They
+are read from the configuration file, and the numbers of point 1 are no longer constants of the
+code: sessions (`global_max_clients`, 4,096 by default, 1 to 1,000,000); subscriptions
+(`mqttiumd_max_subscriptions`, five for each client by default and 20,480 at least, 1 to
+10,000,000); Wills (`mqttiumd_max_wills`, one for each client by default and 4,096 at least, 1
+to 1,000,000); retained messages (`mqttiumd_max_retained_messages`, 4,096, and no more), the
+default of these two being lower where `mqttiumd_max_stored_messages` is written lower;
+receivers of one message (`mqttiumd_max_receivers`, 1,024, and no more). The bytes of the stored
+messages, retained ones and Wills included, have one limit (`mqttiumd_stored_messages_limit`),
+in place of `MAX_RETAINED_BYTES` and `MAX_WILL_BYTES`. A collection takes 512 rows at most. The
+index of point 4 on the obligations is `(target, order_rev, publication, idx)`: the store reads
+the messages of a session in the order in which they were stored.
+
 ## Context
 
 The initial bounded product profile capped the pure core at 128 sessions and

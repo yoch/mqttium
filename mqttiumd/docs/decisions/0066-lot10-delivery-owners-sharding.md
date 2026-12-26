@@ -2,6 +2,8 @@
 
 Status: **Proposed** (25 November 2026). Applied to `mqttiumd-core`, `mqttiumd-store-volatile`, and `mqttiumd`. [Report 0041](../reports/0041-lot10-arm64-delivery-sharding.md) records the ARM64 empirical scaling measurements (`K = 0, 1, 2, 3` vs Mosquitto 2.1.2), per-thread `perf` balance profiles, idle-memory footprint, and full verification ledger.
 
+What bounds the QoS 0 deliveries that wait for a shard is agreed 26 December 2026, by the project owner; the record stays proposed.
+
 This record introduces no wire-format changes, no SQLite schema changes (Schema 14/15 unchanged), no `.mlog` record changes, and no new `Recipe` variants (`Recipe` kinds `0..=25` unchanged). `crates/mqttiumd-contract/src/capacity.rs` and all files hashed in `proofs/credits/BODY.sha256` remain byte-for-byte unchanged (`71378725…`), pure crates keep `#![no_std]` + `alloc` and `#![forbid(unsafe_code)]`, the pure-crate boundary suite passes (`17/17`), and the contract digest reported by `mqttiumd-lab validate --contracts contracts/v1` remains unchanged (`sha256:21e96cc81c1f48d59841d8424fee2290102c6782b025222f2d6d2fe72ccf9bb5`).
 
 ## Relation to record 0044, and what the code does not meet (added 26 November 2026)
@@ -70,9 +72,11 @@ Each by a test committed while it failed, then the fix:
   for every holder.
 - A connection the shards cannot attach (no session revision, or a second
   attach of one generation) is closed with a reason that names the cause.
-- A shard keeps at most `PENDING_QOS0_LIMIT` (4,096) delegated QoS 0
-  deliveries its core cannot take yet, and sheds the next ones with the
-  journal entry the core gives a QoS 0 its volatile queue cannot hold.
+- The delegated QoS 0 deliveries that the core of a shard cannot take yet are
+  bounded with those of its volatile queue, by what their messages count:
+  there is no limit on their number. When there is no room, what waits at the
+  slowest clients gives way first, then the oldest of these is dropped with
+  the journal entry the core gives a QoS 0 its volatile queue cannot hold.
 - The count of claims in flight on a lease never wraps below zero.
 - The route of a connection to its shard is boxed: a connection without
   shards pays a pointer for it, not 112 bytes.

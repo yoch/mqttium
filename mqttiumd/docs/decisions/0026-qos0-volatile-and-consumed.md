@@ -18,6 +18,13 @@ restart. Measure the fallback's cost and maximum detection delay. Record
 0048 states the capacities of the runtime and their derivation; the sixteen-
 connection numbers below describe the bounded qualification profile.
 
+Amended 26 December 2026, by the project owner (a connected recipient
+at QoS 0 is served from memory, whatever the QoS of the publication, and in
+which order).
+
+Amended 26 December 2026, by the project owner (the order holds for a
+Will at QoS 1 or 2 too).
+
 Amended by 0041 (record 0047): a QoS 2 request is granted QoS 2; "QoS 2
 requests grant 1" below no longer holds.
 
@@ -35,9 +42,40 @@ transports lead to explicit owner Qos0Dropped decisions. Accepted effects
 are transferred once; a failed or ambiguous write never permits replay on
 another connection. An incomplete frame completes or closes that transport.
 
-Durable QoS 1/2 admissions continue to atomically create every obligation,
-with effective QoS min(published, granted). QoS 0 obligations survive an
-absent recipient as a bounded profile choice, unlike initially QoS 0 traffic.
+A connected session receives a publication made at QoS 0 with RETAIN by the
+same queue, and a Will that it gets at QoS 0 once the command of the Will is
+committed. The store holds a message published at QoS 0 for a session in two
+cases only: it was published while the session was absent, or it is a copy
+that its SUBSCRIBE asked for. The live messages of a session wait until
+every one of these has been sent. A command that may still store one when
+the session comes back holds them too, until its last answer. One case is
+outside this order: a client that sends a SUBSCRIBE again while messages at
+QoS 0 are on their way to it may get the retained value, with RETAIN 1,
+before those that had not left yet. After an answer of the store that was
+lost, it may also get, with RETAIN 1, the value that the store held before
+a message that it already has; the stored value then comes to it again. The
+last value it gets is still the right one, unless a message for it was
+dropped for want of room.
+
+Durable QoS 1/2 admissions atomically create every obligation whose
+effective QoS min(published, granted) is 1 or 2, and one at QoS 0 for each
+recipient that is absent when the command is given to the store. A recipient
+that is connected then, and whose effective QoS is 0, gets the message from
+memory once the commit is known, by the queue of every QoS 0 message. What
+one client publishes on one topic leaves for it in the order of reception
+(MQTT-4.6.0-5 in MQTT 5, MQTT-4.6.0-6 in MQTT 3.1.1): a QoS 0 message waits
+for the commands of its publisher on its topic that are still open.
+
+The retained messages of a topic, the retained Wills among them, leave from
+memory in the order of reception, whoever published them and at whatever
+QoS: the recipients granted QoS 0 end on the value the store holds. A
+recipient granted QoS 1 or 2 gets the messages of these QoS from its session
+and the others from memory, in the same two orders. This holds for a recipient
+that keeps up: its session is up to date, and there is room in its window and
+in its connection. It does not hold for one that is behind, nor when the store
+is near its limit or its answer is lost.
+
+QoS 0 obligations survive an absent recipient as a bounded profile choice.
 Online work loads their bytes into bounded RAM, then ConsumeDelivery commits
 conditional removal/reference collection and a receipt before one volatile
 attempt on the original generation. Unknown outcomes retain OperationId and

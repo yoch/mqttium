@@ -9,7 +9,8 @@ Will QoS, `PolicyRevoked` and the policy purge (mission
 oracle of `mqttiumd-lab` and the session planner of `mqttiumd-core`.
 
 Point 6 amended 22 December 2026, by the project owner (the fence held while
-the purge lasts).
+the purge lasts). Point 7 amended 26 December 2026, by the project owner
+(what is counted).
 
 ## Context
 
@@ -56,9 +57,9 @@ access rules a password file implies forbid it.
    no such copy starts to be sent while a page waits. The log store records
    the identities a page ended and the refusals of that fence, and replays
    exactly them; the policy is not part of the log.
-7. **Recovery count.** Per target, the durable QoS 1/2 obligations and their
-   payload bytes, from one ordered read (the length is an 8-byte BLOB SQL
-   cannot sum).
+7. **Recovery count.** Per target, the number of its durable QoS 1/2
+   obligations and whether it has some at QoS 0, from one read. Their bytes
+   are not counted for each target.
 
 ## Consequences
 

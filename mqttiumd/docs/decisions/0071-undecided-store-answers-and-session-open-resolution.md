@@ -1,6 +1,6 @@
 # 0071 — Undecided store answers (`Applied`, `UnknownCause`) and session open resolution
 
-Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Amended 21 December 2026, by the project owner (the outcomes at the CONNECT budget, by what the CONNECT reached). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
+Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Amended 21 December 2026, by the project owner (the outcomes at the CONNECT budget, by what the CONNECT reached). Amended 26 December 2026, by the project owner (a Will without a final answer, one that finds no receipt, and the code of a CONNECT refused for its Will; several retained QoS 0 mutations at once, in the order of each topic). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
 
 ## Context
 
@@ -148,7 +148,9 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     explicitly pinned in `codec::legacy_connack_refusal`), `Session Present = 0`,
     followed by connection close.
   - Other recorded rejections preserve their own reason (`0x97` / `0x03` for
-    session capacity; `0x80` / `0x03` for other lifecycle rejections).
+    session capacity and for a Will without room, `0x89` / `0x03` for a
+    missing receipt, `0x80` / `0x03` for the lifecycle rejections that have no
+    reason of their own).
   - Still undecided, or the CONNECT budget expires on a serving turn before
     `CONNACK` (success or refusal) enters the connection's output ->
     **silent close** (fallback I) while the core finishes background
@@ -196,22 +198,46 @@ operation was for. The rule implemented since:
   one `resolution_delay` later under a fresh `OperationId`. A late answer of
   the fenced operation is judged as finished. The parked sets are bounded:
   sixteen session ends (a new lifecycle command waits while they are full; a
-  reissue does not), one delivery command per delivery row, one retained
-  QoS 0 mutation, one release per inbound exchange. A session end is
+  reissue does not), one delivery command per delivery row, the retained QoS 0
+  mutations in flight, as many as one commit takes (record 0032), one release
+  per inbound exchange. A session end is
   reissued only against the session it was
   for: the session, its `opened_by`, and for `Expire` the exact detachment and
   due time; an open of the same client waits for the end, so the old Will
   disposition is ordered before its successor. A delivery command whose
   session ended meanwhile goes with its row.
-- **Retained mutations keep their admission order.** While the owner holds a
-  retained QoS 0 command, in flight or parked, a later retained QoS 0
-  publication, a retained QoS 1 or 2 admission and a retained Will wait for
-  it, so its reissue cannot overwrite a newer retained value. A fenced clear
-  still removes the old value ([MQTT-3.3.1-6]); a fenced non-empty value is
-  reissued too. A decided refusal (capacity) still drops a QoS 0 retained
-  value and leaves the previous one, as before; a reissue the store refuses
-  for a reason other than a fence, or whose source session is gone, is
-  dropped the same way.
+- **Retained mutations keep their admission order on each topic.** Retained
+  QoS 0 commands are submitted without waiting for each other, and the store
+  executes them in the order of their submission. A retained QoS 1 or 2
+  admission and a retained Will take their place in the same order. A
+  command that is uncertain or fenced holds nobody back.
+
+  A fenced one is issued again only while its value is still the newest:
+  once every later command of its topic has its answer, the oldest first,
+  and once no subscription change or session command is open. It is not
+  issued again if a later value, clear or Will of its topic is committed, or
+  if its source session is gone: the previous value then stays. Its reissue
+  therefore never overwrites a newer retained value. A fenced clear still
+  removes the old value ([MQTT-3.3.1-6]). A QoS 0 retained value without
+  room leaves no previous one (record 0032).
+
+  A retained Will reaches its receivers once it is stored, a retained QoS 0
+  message at once. A retained QoS 0 message therefore waits behind the
+  messages that record 0026 puts before it: those of its publisher on the
+  topic, and the older retained ones of the topic at QoS 1 or 2, or of a
+  Will, until their answer. A fenced one at QoS 0 holds nobody.
+
+  A reissue chooses its receivers again: those that still exist, still
+  subscribe to the topic and may read it. It also goes to a client whose
+  SUBSCRIBE was stored after the first issue and asked for retained
+  messages, since the store gave that client the value before: to as many of
+  them as one admission serves, and the journal reports the loss for the
+  others. A value goes with RETAIN 1. A clear answers no SUBSCRIBE, so it
+  goes as to any established subscription: RETAIN 0, or 1 with Retain As
+  Published. It does not go to a client if, since that SUBSCRIBE, a later
+  message of the topic was for it: from the same publisher, or retained and
+  still to be stored. A PUBLISH, a second issue and a Will count alike, and
+  so does one that the client then lost at QoS 0.
 - **Client-driven operations keep their refusal.** A fenced open answers
   `0x88` / `0x03` (section 2); a fenced SUBSCRIBE, UNSUBSCRIBE or PUBLISH
   admission is refused to its client, who may send it again.
@@ -247,7 +273,11 @@ operation was for. The rule implemented since:
   another client publishes between the refusal and the retry is therefore
   replaced by the Will when the retry commits (5 December 2026): the
   retained state follows the order of the messages delivered live, and MQTT
-  gives a failed store attempt no place in the publication order.
+  gives a failed store attempt no place in the publication order. The same
+  holds between two Wills of one topic, and for a Will whose answer was lost
+  and that the store does not have: the next Wills do not wait for it. While
+  its outcome is unknown a Will holds its own client, and the later messages
+  at QoS 1 or 2 of the readers that its command had claimed it for.
 
 The four-preparation bound of a fenced inbound release (record
 [0013](0013-broker-behaviours-left-open.md), behaviour 4) is removed by that
@@ -327,10 +357,10 @@ the capacity had come back at once.
 
 | Cause of the refusal | Decided by | Release the owner observes |
 | - | - | - |
-| Destinations beyond one admission (`Fanout`) | the owner, on the page | a subscription change that removes or replaces a route |
-| The owner's receipt window full (`ReceiptCapacity`) | the owner, on the page | a collection of receipts confirmed |
+| Destinations beyond one admission (`Fanout`) | the owner, on the page | a subscription change that removes or replaces a route, or a session that goes |
+| The owner's receipt window full (`ReceiptCapacity`) | the owner, on the page | a collection of receipts confirmed: the Will is not put off, it stays the next one, and the reads go on from it |
 | Receipt slots (`CapacityExceeded(ReceiptSlots)`) | the store | a collection of receipts confirmed |
-| Message references or payload bytes (`CapacityExceeded(References)`, `CapacityExceeded(PayloadBytes)`), of the store's accounts or of its retained inventory (topics, bytes): the refusal does not say which | the store | a stored delivery that ends (finished, discarded or expired, also by the expiry sweep, or a stored QoS 0 delivery consumed); a retained value cleared or replaced, at QoS 0, 1 or 2 or by a retained Will; a session that ends, which already owed a read |
+| Message references or payload bytes (`CapacityExceeded(References)`, `CapacityExceeded(PayloadBytes)`), of the store's accounts or of its retained inventory (topics, bytes): the refusal does not say which | the store | a stored delivery that ends (finished, discarded or expired, also by the expiry sweep, or a stored QoS 0 delivery consumed); a retained value cleared or replaced, at QoS 0, 1 or 2 or by a retained Will; a session that goes; a Will cancelled by a DISCONNECT, or published to nobody; a replay of retained messages that ends; the PUBREL of a QoS 2 message, which gives back its topic and its properties |
 | A topic or payload beyond the run's limits (`PayloadLimit`) | the owner, on the page | none: read again after a restart, unchanged |
 | A fence (`Fenced`) | the store | none: the retry deadline, unchanged |
 | `PreconditionFailed`, `EpochClosed` | the store | none (not a capacity): the retry deadline, unchanged |

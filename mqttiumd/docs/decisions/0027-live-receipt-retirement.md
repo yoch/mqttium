@@ -6,8 +6,12 @@ ARC-019 within ARC-021, without hot epoch rotation or a global broker proof.
 Amended 22 December 2026, by the project owner (the budget of the
 compatibility reading, the sweep at start).
 
-Amended by 0029 and 0030 (record 0047): the business threshold of the
-receipt window is 640, then 512, where this record says 768.
+Amended 26 December 2026, by the project owner (when the receipts are
+collected; the present size of the receipt window, the part of each kind of
+new work, and the bytes of the receipts).
+
+Amended by 0029 and 0030 (record 0047) for the business threshold of the
+receipt window, whose present values are below.
 
 The pure owner issues contiguous checked OperationSeq values per
 (StoreIncarnation, RunEpoch, LogicalOwnerId). A bounded issuance window records
@@ -34,8 +38,9 @@ An alias refusal for a new operation is itself durably recorded/fenced: an
 identity guard alone cannot prove every recipe under that new operation closed.
 
 CollectReceipts is a control, not a Recipe. A transaction validates the bounded
-new prefix (at most 128 new sequences, each with a terminal receipt/fence), advances all three
-monotone guards, deletes at most 128 physical receipt/fence rows and subtracts
+new prefix (at most 512 new sequences, each with a terminal receipt/fence),
+advances all three
+monotone guards, deletes at most 512 physical receipt/fence rows and subtracts
 exactly the rows removed. Closure and deletion become visible atomically.
 Logical lookup at/below the guard returns RetiredOutcomeUnavailable even when
 a bounded sweep leaves physical rows. This forbids execution but does not prove
@@ -45,16 +50,46 @@ count is never a reusable credit grant. An uncertain commit is reconciled by
 reading/repeating the same closure. Maintenance creates no receipt recursively.
 
 The product enables collection explicitly; existing fixture campaigns do not
-silently acquire this new semantic scope. The origin window is 1024 issued
-operations beyond the last durably acknowledged prefix; new business is limited
-to a span of 768, leaving 256 sequence positions for continuation commands.
+silently acquire this new semantic scope. The origin window is 4,096 issued
+operations beyond the last durably acknowledged prefix; new business is
+limited to a span of 3,584, leaving 512 sequence positions for continuation
+commands. Of the 3,584, each kind of new work has a part that nothing else
+takes: 64 for session opens, 512 for publications and subscriptions. What a
+kind has not taken of its part is left free by the other kind and by the
+continuations, so a client connects, publishes and subscribes while deliveries
+that never stop, or other clients, fill the rest. A command that takes a
+receipt of its part may pass the span of 3,584; it takes nothing from the
+continuations, which had not that receipt. The price is that the stored
+messages of clients that come back together are delivered somewhat later,
+since other clients no longer wait for the end of these deliveries.
 There are at most 128 inbound and 128 outgoing responsibilities. Resolution
-uses the existing operation identity. The unchanged 8192 receipt budget reserves
+uses the existing operation identity. The receipt budget of the store, 65,536,
+reserves
 512 rows from new business for terminations/fences, exceeding these 256 live
 continuations plus bounded writer/unknown requests. Maintenance itself needs no
 receipt slot. At most 64 compact origin rows exist; live work is separate.
-Collection normally triggers after 64 consumed operations and continues bounded
-sweeps when physical rows remain. Empty or hole-blocked producers do not spin.
+Collection normally triggers after 512 consumed operations, as many as one
+collection takes, and continues bounded sweeps when physical rows remain. It
+triggers sooner when one kind of operation has no room left. A collection has a
+transaction of its own, whose flush the commands behind it wait for, and no
+client waits for it. Empty or hole-blocked producers do not spin.
+
+The receipts not yet collected are counted in bytes as well, each kind apart,
+by an upper bound of what each holds, read from the lengths of its command. A
+session open waits for the next collection once the receipts of the opens hold
+8 MiB; a publication or a subscription change, once those of the new work of
+its kind do; the publication of a Will, once those of the continuations hold 4
+MiB. A command is admitted on what the others hold, so one may pass its bound
+by its own length. The other continuations take at most 512 bytes each and
+wait for no bytes: what ends a message never waits for new work. The sum of
+these bounds, with the longest command of each kind and a full window of short
+ones, stays under the 24 MiB one page of collection may read, which the
+compiler checks: whatever the commands, a collection is possible.
+
+A page reads the receipts of one run. Those that earlier runs left are swept
+at a start, before the first command, when they come from 32 origins, or are
+4,096, or hold more than what the stores keep beside the opens of a run (some
+7.8 MiB). A start that finds less sweeps nothing.
 
 Maintenance has a reserved writer request/reply lane. Its explicit Outbox
 controls may bypass blocked network effects, without reordering business store
@@ -68,7 +103,8 @@ existing collected_through ledger, without deleting live business records or
 inventing current-origin consumption. It does not reset an incomplete recovery.
 The product retains a bounded diagnostic history on short healthy restarts;
 at 32 retained origins or 4096 physical receipts it sweeps closed scopes before
-readiness, leaving headroom under the 64-origin and 8192-receipt bounds. The
+readiness, leaving headroom under the bounds of 64 origins and 65,536
+receipts. The
 sweep goes on until no closed receipt is left, whatever their number. A pass
 that removes nothing and leaves more is a fault; one whose outcome is unknown
 is asked again, and only a removal extends the time allowed.

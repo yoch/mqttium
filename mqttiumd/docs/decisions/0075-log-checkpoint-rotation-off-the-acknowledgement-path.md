@@ -15,6 +15,9 @@ is bounded by its progress).
 Amended 24 December 2026, by the project owner (a start in another storage
 mode serves what the log holds).
 
+Amended 26 December 2026, by the project owner (the state of an image
+is shared with the writer, not copied by it).
+
 ## Context
 
 In `--storage-mode log` the store appends each committed group to
@@ -44,16 +47,16 @@ depend on one sector write; this record describes the corrected form.
 ### Files
 
 - `<path>`: the SQLite checkpoint, revision `C`. Unchanged format.
-- `<path>.mlog`: the log, v2 format unchanged, plus one header flag,
+- `<path>.mlog`: the log, its format unchanged, plus one header flag,
   `SEALED = 0x0006` (beside `KEYED_FOOTERS = 0x0001`), two bits so that the
   sealed flags `0x0007` are two bits away from the unsealed `0x0001`. The
   seal writes one byte, the low byte of the flags (`0x01` → `0x07`); the
   header check is left as computed with the flags before the seal. A
-  reader accepts a v2 header whose check matches the header as written or
+  reader accepts a header whose check matches the header as written or
   the header with the other of the two legal flags values, and takes the
   seal from the flags byte.
 - `<path>.mlog.next`: present only during a rotation. An ordinary unsealed
-  v2 segment based at `R1`.
+  segment based at `R1`.
 - `<path>.mqttiumd-tmp/`: the temporary directory of the store, mode
   `0o700` (the umask only removes bits: never more open than that), marked
   by the file `owner`, whose content is exactly
@@ -155,13 +158,12 @@ length):
    rotation is refused and attempted again after as much log again. The
    sealed segment must end at `R1` exactly for recovery. (A frame written
    since then zero-fills those bytes first and clears the condition.)
-3. Take the state at `R1` (in memory; payloads are shared).
-4. Seal `.mlog`: write the low byte of its flags and `fdatasync`. A
+3. Seal `.mlog`: write the low byte of its flags and `fdatasync`. A
    one-byte write cannot be torn: after a power loss the header is the one
    before or the sealed one, and both are read. A failed seal leaves either,
    and the store keeps appending to `.mlog` (a sealed `.mlog` alone is an
    ordinary log).
-5. Create `.mlog.next` based at `R1`: header written and `fsync`ed under a
+4. Create `.mlog.next` based at `R1`: header written and `fsync`ed under a
    temporary name, renamed without replacement (the temporary name checked
    to name the written file first; a file someone else put at `.mlog.next`
    is kept and stalls the store), directory synced. The file is kept open,
@@ -169,6 +171,9 @@ length):
    holds the written file (it happened), or nothing while the temporary
    name still holds it (it did not: back to `.mlog`), or anything else (an
    unexplained state: the store writes nothing more until reopened).
+5. Share the tables at `R1`. No message, session or receipt is copied and
+   nothing can fail, so this is the last step (see "The state of the
+   image").
 6. Every later frame goes to `.mlog.next`. A failed directory sync of its
    name leaves a sync due: no frame is written, so none acknowledged, until
    a sync succeeds. No frame is appended to `.mlog` again: recovery needs it
@@ -180,7 +185,7 @@ length):
    temporary name (`prepare_state_image`), off the writer thread.
 8. On the writer: the image is renamed over `<path>` after the `-wal`/`-shm`
    sidecars are removed, then the directory is synced. A rename error is
-   reconciled by identity as in 5; a failed directory sync leaves a sync
+   reconciled by identity as in 4; a failed directory sync leaves a sync
    due.
 9. Promotion: once every due directory sync succeeded (so the checkpoint at
    `R1` is durable before `.mlog` disappears), and only if `.mlog.next`
@@ -203,6 +208,54 @@ A failed checkpoint keeps the state at `R1` and is attempted again after as
 much log again (bytes) or a time — see Backpressure. A previously synced
 frame is never undone by a failed checkpoint.
 
+### The state of the image
+
+The writer copies no message, session or receipt at `R1` (only the receipt
+frontiers, 64 at most): with 400,000 stored messages on a small 64-bit ARM
+computer, the start of a rotation takes it 1.9 ms of processor, and 18 ms
+with its two syncs.
+
+- The tables are in small parts: about 256 rows found by their hash
+  (`flat_map::shared`), 64 consecutive places, or at most 128 rows in
+  order (`ordered_map.rs`). `VolatileStore::share_state` gives the worker
+  a share of each part (`StateView`).
+- The writer copies a part when it first changes it while the image holds
+  it, and never again for that image. A part whose image is gone is taken
+  back without a copy. A read copies nothing.
+- Before it writes, the worker holds the state against the rules of the
+  store's own reading (`read::check_state`): a state that they refuse is
+  not written, so that it never replaces the checkpoint before it. A test
+  damages one relation at a time, from a list, and requires the same
+  answer from the check and from the opening of the image. Each row
+  checked is a step of the image, for a stop that waits for it.
+- A failed check is the sign of a defect of the broker. The view does not
+  change, so every later attempt of that rotation fails in the same way.
+  It is reported as any failed attempt; the store goes on until
+  `.mlog.next` is at its cap, then refuses writes. An opening that finds
+  the same state at `R1` is refused, as that of a SQLite store with the
+  same damage is, with every file kept: the older checkpoint and both
+  segments hold every acknowledged command.
+- The writer keeps its share until the image is installed: a failed
+  attempt is made again from the same view. Then a short thread frees it,
+  joined as the workers are; if it does not start, the writer frees it.
+  The writer also frees the view when the store closes during a rotation,
+  and the one of a repair. While the thread runs, the writer may still
+  copy a part: if the thread lets the part go during the copy, the writer
+  frees that one part.
+- What the parts copied for an image take is not counted in
+  `mqttiumd_stored_messages_limit`. It is at most what the state took when
+  the image began.
+- The image creates its secondary indexes after its rows. SQLite sorts
+  them one after another, in files without a name in the directory of the
+  store; if that directory cannot be named to SQLite, a warning is given
+  and they go to one of the system.
+- `log/handover.rs` starts both threads. The Loom harness of the crate
+  `mqttiumd` compiles that file and the part (`part.rs`): in every
+  interleaving of its bounds the worker reads the rows of `R1`, the writer
+  loses none, a second attempt finds the view whole, and the writer, whose
+  image is installed, does not free the state: at most the part it has
+  just copied.
+
 ### The worker and its lifetime
 
 - One worker thread per attempt writes the image of the state at `R1`
@@ -218,8 +271,9 @@ frame is never undone by a failed checkpoint.
   commit, `Drop` joins the others. So a thread still tearing down after
   its result was sent holds no request. The worker never waits on the
   writer, so a read of its result ends when the image write does; a
-  result sent after the store is gone has its image removed. A worker that panics is a failed attempt; the state at `R1`
-  (shared, `Arc<DurableState>`) is kept for the next one, and the
+  result sent after the store is gone has its image removed. A worker that
+  panics is a failed attempt; the state at `R1` is kept for the next one, and
+  the
   temporary files of the store are removed after the join (the image the
   worker may have left among them).
 - `compact` (the explicit checkpoint, at shutdown) joins the worker,
@@ -370,10 +424,14 @@ frame is never undone by a failed checkpoint.
   attempted again at the next write. The explicit checkpoint attempts
   either at once.
 - Disk use during a rotation stays below the sealed segment, the cap and
-  one frame, one preallocation chunk (4 MiB) and one checkpoint image,
-  plus temporary files a crash or a panic left until the next open removes
-  them. The sealed segment is the threshold and one frame when the rotation
-  starts at its first attempt; a rotation that fails to start (no seal, or
+  one frame, one preallocation chunk (4 MiB), one checkpoint image and the
+  sort of one of its indexes, in files without a name, plus temporary files a
+  crash or a panic left until the next open removes
+  them. The sealed segment is the threshold and one frame when the image
+  before it was installed in time. After a rotation that reached its cap it
+  has that length: twice the threshold, and two frames at most. The two
+  segments together therefore take up to four times the threshold, and a few
+  frames. A rotation that fails to start (no seal, or
   `.mlog.next` not created) waits for as much log again, and `.mlog` grows
   meanwhile as it did before this record, by the threshold per failed start.
   The first failed start of a run is reported as `log_checkpoint_failed`.
@@ -403,8 +461,8 @@ is needed only by the process that wrote it. A directory that cannot be
 listed does not stop the open.
 
 The whole file set is validated before a missing log is created or a stale
-one replaced. With `.mlog.next` present, `.mlog` must be a regular, sealed,
-v2 segment and `.mlog.next` a regular, unsealed v2 segment of the same
+one replaced. With `.mlog.next` present, `.mlog` must be a regular, sealed
+segment and `.mlog.next` a regular, unsealed segment of the same
 incarnation as the checkpoint, with `R1 > R0`:
 
 | `C` | Action |
@@ -549,7 +607,7 @@ Everything this record changes in what is written, in one place:
 | What | Written by this record | Never released |
 |---|---|---|
 | `.mlog` header flags | `0x0001` unsealed, `0x0007` sealed (one byte written in place) | `0x0003` (the one-bit seal of the rotation line before its review): refused as `UnsupportedLogFormat` when written whole with its check, as `Corrupt` when the check is that of a legal value (below) |
-| `<path>.mlog.next` | an ordinary unsealed v2 segment | |
+| `<path>.mlog.next` | an ordinary unsealed segment | |
 | `<path>.mqttiumd-tmp/` and its `owner` record | published whole at the first open of a `log` store (built as `<path>.mqttiumd-tmp.<pid>.<seq>.new`, renamed without replacement), mode `0o700`, kept | temporaries beside the database: `<path>.mlog.rotate.*.tmp` no longer created or removed; `<path>.snapshot.<pid>.<seq>.tmp` no longer created by the `log` store, never removed by it, and counted and reported at its open under the rule below |
 | checkpoint `<path>` | unchanged SQLite format | |
 
@@ -591,7 +649,7 @@ Everything this record changes in what is written, in one place:
   `-journal` beside it, which deleted the operator's backup. The
   `volatile` mode's periodic snapshot still writes such a temporary beside
   the database; under the lease the two modes never run at once.
-- A v2 header whose flags are neither legal value: `Corrupt` when its
+- A header whose flags are neither legal value: `Corrupt` when its
   check matches the header with one of the two legal values (the header
   was written in this format and its flags damaged since: the two values
   are two bits apart, so a flipped bit is one bit away from exactly one of

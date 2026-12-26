@@ -2,6 +2,10 @@
 
 Status: **Accepted** (21 November 2026, by the repository owner).
 
+Amended 26 December 2026, by the project owner (a retained QoS0 message
+goes to the connected sessions from memory; what the store keeps when it lacks
+room; several retained QoS0 operations at once).
+
 ## Decision
 
 A topic has at most one retained reference to an immutable publication version.
@@ -12,13 +16,36 @@ An empty retained publication clears the entry and is still distributed live.
 Non-retained publications never mutate it. QoS2 mutates at admission, not PUBREL.
 QoS0 retained uses a durable operation with a volatile origin and no MQTT Packet
 Identifier, acknowledgement, exchange slot or Receive Maximum credit. Ordinary
-QoS0 remains volatile. Retained QoS0 uses the common durable live obligations
-(consumed before one QoS0 emission), including bounded offline responsibilities.
-All mutations, live responsibilities and receipts commit
-atomically; unknown outcomes retain the exact operation and canonical bytes.
+QoS0 remains volatile.
 
-One retained QoS0 operation (at most32768payload bytes and16targets) may be
-held by the owner while uncertain; no second such operation is admitted then.
+A connected session receives a retained QoS0 message by the volatile queue
+of every QoS0 message, in the order of reception and without waiting for the
+mutation to commit: after a crash, or when a command that never ran is
+dropped with the session of its publisher, it may have read a value that the
+store does not hold. It waits only behind the messages of its topic that
+record 0026 puts before it, those of its publisher and the older retained
+ones: its own command goes to the store meanwhile, and what waits counts
+with the messages being accepted, where the oldest one of the client and
+topic that hold the most is dropped first when there is no room.
+
+The store holds the value and one obligation for each session that was
+absent, consumed before one QoS0 emission. When it has no room for all of
+it, it keeps the value without the obligations; when it has no room for the
+value, the topic has no retained value. The answer and the receipt then hold
+`RetainedQos0Short`, which says which of the two, and the loss is one
+`qos0_dropped`, `capacity_exceeded`. A publication with more receivers than
+an admission takes is dropped for all of them and still replaces the value.
+The mutation, these obligations and the receipt commit atomically, in each
+of these cases; unknown outcomes retain the exact operation and canonical
+bytes.
+
+The owner gives the store at once as many retained QoS0 operations as one
+commit takes (64 with `durable`, 256 with `log` and `volatile`), and holds 256
+at most with the fenced ones that it keeps; at most half of the commands the
+store is given at once are theirs. What they carry has one quarter of the room
+of the messages being accepted; the publications at QoS 1 and 2 have the three
+others, so that a fenced one, which is kept until its second issue, holds none
+of them back. None waits for the answer of another, whatever its outcome.
 Replay uses at most256metadata plans and existing eight-item work pages.
 
 Inventory: 32 exact topics, 1 MiB current retained bytes; existing 4 MiB payload,

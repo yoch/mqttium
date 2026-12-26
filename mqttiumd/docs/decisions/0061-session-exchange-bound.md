@@ -8,7 +8,8 @@ the core, and a table sized for the sessions.
 evidence.
 
 Amended 22 December 2026, by the project owner (the deliveries have a table of
-their own).
+their own). Amended 26 December 2026, by the project owner (the bytes of
+a QoS 1 exchange, and the exchange account of the store).
 
 It changes one public type of the core tier: `OwnerConfig` has a new field,
 `session_qos2_exchanges`. `LeaseTable` has a new method, `lighten`. No durable
@@ -102,13 +103,15 @@ When an exchange comes to await its PUBREL, by the result of its admission,
 by a held PUBREC that leaves, or by the end of the connection that held
 that PUBREC, its lease is replaced by a lease of one exchange and no byte:
 what the lease of a recovered exchange holds. The bytes of the account are
-those of the publications the owner is admitting or acknowledging.
+those of the publications the owner is admitting.
 `LeaseTable::lighten` does it in the slot of the lease, through the release
 and the charge the table already has (record 0010): the old key is stale,
 the slot moves to its next generation. A slot at its last generation keeps
 its lease as it is.
 
-A QoS 1 exchange keeps its bytes until its PUBACK is written, as before.
+A QoS 1 exchange gives its bytes back at the answer of the store, and keeps
+its place until its PUBACK is written: clients that publish and read nothing
+do not take the room of the others.
 
 ### A table sized for the sessions
 
@@ -116,8 +119,10 @@ The product sizes the exchange table as `SESSIONS × receiving::MAXIMUM`,
 32,768 entries, whatever `--max-connections`: every session the broker can
 hold can owe its eight PUBREL at once and an entry is left for none of
 them to take from another. It is the size the default limit of 4,096
-connections already gave, and the size of the exchange account of the
-store. `max(128, connections × 8)` of record 0051 is replaced.
+connections already gave. The exchange account of the store has these entries,
+and one for each message the store may hold: an outgoing QoS 1 or 2 message
+takes one from its claim until its client has acknowledged it. `max(128,
+connections × 8)` of record 0051 is replaced.
 
 The deliveries the owner tracks have a table of their own, sized for the
 references the store admits: a stored delivery keeps its place whether or not

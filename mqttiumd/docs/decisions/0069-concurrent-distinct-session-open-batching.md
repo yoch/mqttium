@@ -1,6 +1,6 @@
 # 0069 — Concurrent distinct-client session open batching
 
-Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; section 3 amended 19 December 2026, by the project owner: the choice of the lifecycle operations to admit, what is guaranteed and how it is done; section 3 amended 21 December 2026, by the project owner: three precisions of how it is done, and the delay of an owed Will read, which has no bound while lifecycle operations overlap). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
+Status: **Accepted** (8 December 2026, by the repository owner; proposed on 27 November 2026, amended on acceptance by section 3, lifecycle operations of disjoint entities; section 3 amended 19 December 2026, by the project owner: the choice of the lifecycle operations to admit, what is guaranteed and how it is done; section 3 amended 21 December 2026, by the project owner: three precisions of how it is done, and the delay of an owed Will read, which has no bound while lifecycle operations overlap; amended 26 December 2026, by the project owner: the read of the Wills waits for no empty lifecycle, which ends that delay, publications change no bound of what is guaranteed, an operation that finds none of the receipts it may take does not hold those of the other kind, and a message at QoS 0 without RETAIN waits for no lifecycle operation). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`) and [decision 0030](0030-finite-session-expiry.md) (the singleton owner flight).
 
 ## Context
 
@@ -53,8 +53,10 @@ opening throughput was capped at one client per `fsync` round-trip.
    - In `writer.rs`, consecutive `ControlRequest::Lifecycle(Effect::Persist)`
      items on the coordinator lane (when `group > 1`, i.e. outside single-step
      test-hook mode) coalesce into one atomic `store.apply_group(&commands)`
-     transaction, preserving per-command `record_applied`, `record_result`, and
-     FIFO `ControlResponse::Lifecycle` ordering.
+     transaction, preserving per-command `record_applied`, `record_result`,
+     and FIFO `ControlResponse::Lifecycle` ordering. A question whether a
+     client still has a Will (`ControlRequest::WillBarrier`) between them does
+     not end the group: it is answered after its commit.
    - `Runtime` tracks out-of-order completions within an active batch in a
      bounded `batch_session_changes` vector alongside `last_session_change`,
      preserving stale-replay fencing across epochs and past batches without
@@ -99,36 +101,24 @@ opening throughput was capped at one client per `fsync` round-trip.
      (`PreconditionFailed`, the Will retried at its deadline), no longer by
      the revision. Any future reader of the route table during a live
      lifecycle must likewise check each target; PUBLISH and SUBSCRIBE
-     admissions need an empty lifecycle, when every answer is applied.
+     admissions need an empty lifecycle, when every answer is applied. A
+     PUBLISH at QoS 0 without RETAIN has no admission: no command of the store
+     carries it, and it waits for no lifecycle operation.
    - **Progress** (the rule chosen from the model). The drain barrier
      (`Owner::set_lifecycle_barrier`, set by the runtime before each
      lifecycle step): nothing joins a live lifecycle while a PUBLISH,
-     SUBSCRIBE or UNSUBSCRIBE deferred by the adapter may wait for it to
-     empty (`Runtime::route_admission_deferred`, a count of the deferred
-     route packets kept where they are deferred and taken back), or while a
-     CONNECT waits for its own pending Will (`Runtime::will_connect_waits`:
-     its Will check answered that the Will is still stored, and the store
-     refuses its open until the Will is published). While such a CONNECT
-     waits, the read of the Will inventory, which needs an empty lifecycle,
-     goes first once an answer empties it: no operation joins the idle
-     lifecycle while that read could start (`Owner::set_will_read_first`),
-     and the runtime asks for it at once
-     (`Runtime::ask_will_read_for_connect`). Without both, a client reconnecting while its Will is pending
-     waited for the whole expiry wave and could be closed by its CONNECT
-     deadline (3 s by default; settable from 1 to 60 s by
-     `mqttiumd_connect_timeout`); with them it waits for one drain of at most 16 live
-     operations, the read and the Will's publication. The cost: while it
-     waits, an unrelated open waits for that drain too (the model's
-     `progress-batched-rule-will-connect`, 2 group commits instead of 1).
-     An owed read of the Will inventory that no CONNECT waits for does not
-     raise the barrier: one is owed from start-up until the first read, and
-     raised for it the barrier held every open alone from the start-up read
-     on and reordered the deterministic replays. Such a read starts only on an idle lifecycle. It is delayed to the end of an
-     expiry wave (about two seconds for 4 095 sessions on the reference
-     disk), and for as long as lifecycle operations of other clients keep
-     overlapping, without bound. That delays the Will's publication, not a
-     client: a limit knowingly taken, pinned by the test
-     `an_owed_will_read_waits_while_unrelated_opens_overlap`. The runtime queues at most
+     SUBSCRIBE or UNSUBSCRIBE deferred by the adapter, or the page of a Will,
+     may wait for it to empty (`Runtime::route_admission_deferred`, a count
+     of the deferred route packets kept where they are deferred and taken
+     back). The read of the Will inventory needs no empty lifecycle. It
+     stands in the line of the packets that found no place, behind one
+     subscription change at most, since each change is a commit of its own,
+     and goes past a packet that waits for an exchange of its client. The
+     lifecycle operations that may go are handed over before the read is
+     asked for: the page that it brings would hold them, each time. A Will
+     that is due therefore goes while the opens and the ends of other
+     clients overlap (`an_owed_will_goes_while_unrelated_opens_overlap`), and
+     a CONNECT that waits for its Will needs no rule of its own here. The runtime queues at most
      16 due expiries per pass (`SESSION_EXPIRY_PER_TURN`); queued expiries
      are admitted by the lifecycle choice, from the background class of the
      one lifecycle queue, not by a budget of their own.
@@ -142,9 +132,10 @@ opening throughput was capped at one client per `fsync` round-trip.
      admitted together onto an empty lifecycle, with any admitted beside
      them before it is empty again.
 
-     Under normal service (the store answers, no subscription change
-     pending, room for the answers, no earlier operation of the same session
-     waiting, no unsettled close of its generation or session ahead of it,
+     Under normal service (the store answers, no subscription change pending,
+     room for the answers, a receipt free for the operation, no earlier
+     operation of the same session waiting, no unsettled close of its
+     generation or session ahead of it,
      no fenced end), counted from the moment the operation is in the
      lifecycle queue (a CONNECT enters it once its Will check has answered
      and its predecessor's close intent is in the lifecycle order):
@@ -166,16 +157,25 @@ opening throughput was capped at one client per `fsync` round-trip.
         interactive operations wait, is admitted after at most that
         background group and one interactive group (at most 16 interactive
         operations admitted after it, two groups).
-     5. Under a barrier (a deferred PUBLISH, SUBSCRIBE or UNSUBSCRIBE, or a
-        CONNECT waiting for its pending Will, whose Will read goes before
-        the next group on an empty lifecycle), groups have one operation,
-        and for the oldest eligible operation of either class the same
-        bounds hold in operations: none of the other class, or one plus one.
+     5. Publications change none of these bounds. However many messages
+        clients send, and with no place left in the store for another, a
+        lifecycle operation is admitted within the groups that 1 to 4
+        count: two at most for the oldest. Before a group is committed the
+        store finishes at most the messages it held when the group was
+        admitted, and none that came later. The bounds are the same while
+        a SUBSCRIBE, an UNSUBSCRIBE or a Will waits. In return, a message
+        the store has a place for waits for one group at most.
+        The two groups are those of the oldest. An operation with others
+        ahead of it waits for theirs too, at most 16 in a group: of
+        10 000 clients that connect at once, the last waits for more than
+        600 groups, and a CONNECT that waits longer than the connect
+        timeout is refused.
      6. Within a class, the older goes first: among interactive operations,
         the older CONNECT or intent (a close before the open of the CONNECT
-        waiting for it); among expiries, the one due first. At 12 ends (16 less the 4
-        kept for opens) only eligible opens can join: a younger open then goes
-        before an older close.
+        waiting for it); among expiries, the one due first. Two exceptions. At 12
+        ends (16 less the 4 kept for opens) only eligible opens can join: a younger
+        open then goes before an older close. And an operation that finds none of the
+        receipts it may take is passed over by a younger one of the other kind.
      7. Within the bounds of its exhaustive exploration (3 places, 3
         clients, one or two waiters per class; with unsettled closes,
         parking, connections and a room of 0 to 3, 3 clients to depth 4 and
@@ -222,15 +222,22 @@ opening throughput was capped at one client per `fsync` round-trip.
      - **One decision** (`plan`, the pure function of `runtime/lifecycle_queue.rs`
        explored exhaustively, walked over the real containers by
        `LifecycleQueue::decide`): hold while a subscription change is pending, no
-       answer room, no receipt, no box room or the fenced ends are full; on an empty
-       lifecycle, hold while a CONNECT waits for its Will and the Will read can start,
-       or a deferred route packet can be retried; on a live one, hold under a barrier,
+       answer room, no receipt left for any lifecycle operation, no box room or the
+       fenced ends are full; an operation that finds none of the receipts it may
+       take (record 0027) is passed over, and those behind it go on: the closes,
+       Will ends, detachments and expiries past an open, the opens past one of
+       these. An open also finds no receipt when those of the opens hold their bytes
+       (record 0027): it waits for the next collection, and is not refused; on an
+       empty
+       lifecycle, hold while a deferred route packet or the page of a Will can be
+       retried; on a live one, hold under a barrier,
        at 16 places, beside an exclusive flight, or while the other class has an
        eligible operation (the group is closed); otherwise form the set at once: the
        leading class first (on an empty lifecycle, the background if it is owed the
        next group), at most the room left (never held for room: what fits goes). A member requiring an empty
        lifecycle starts a set or stops selection before itself. Compatible members may
-       follow unless exclusive or under a barrier.
+       follow unless exclusive. A barrier does not cut a set: it keeps the next
+       operations out of a live one.
      - **Two kept bits** (`Turn`): which class leads the live group, written when the
        live lifecycle goes from empty to one (the class of the planned member; for a
        fenced end issued again without a plan, the class that does not lead next),
@@ -288,15 +295,16 @@ opening throughput was capped at one client per `fsync` round-trip.
      retry its deferred packets first, with the lifecycle empty. This was
      read from the code (`owner.rs`, the PUBLISH admission;
      `runtime.rs`, the retry after a store result) and reproduced by the
-     model; it was not measured. The barrier's floor is that behaviour:
-     while a packet waits, the lifecycle forms groups of one operation.
+     model; it was not measured. Under the barrier a held PUBLISH waits for
+     at most the group in flight.
    - **Cost**. At most 12 expiries per group commit: 4 095 simultaneous
      expiries take 342 group commits (256 at 16, 4 095 one at a time).
-     These figures assume no route admission during the wave: every PUBLISH
-     that meets a live lifecycle is deferred and raises the barrier, so
-     with steady publishers the barrier is up for most of the wave, which
-     then takes about one group commit per expiry, as before section 3,
-     never worse.
+     Publications do not change the number of groups: a PUBLISH that meets
+     a live lifecycle is deferred, raises the barrier, and goes before the
+     next group. With groups of one operation under the barrier, the rule
+     until the amendment of 26 December 2026, publishers that kept the
+     store full left one operation to each turn, and CONNECTs that came
+     faster were refused after their 3 s.
    - **Where the code differed from the design note** (the code decided):
      (a) the plain overwrite of the route revision could not regress
      silently: the answer's check against the owner's current revision made
