@@ -23,6 +23,7 @@ const BOUNDS: Bounds = Bounds {
     max_topic: 1024,
     max_filters: 16_384,
     max_payload: 1_048_576,
+    bridge: false,
 };
 
 fn temp_dir(name: &str) -> PathBuf {

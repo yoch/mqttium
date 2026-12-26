@@ -945,6 +945,7 @@ fn peer_with_budget(
             window: runtime.limits.settings.window(),
             keep_alive: 0,
             version: None,
+            bridge: false,
             connected: false,
             pending: false,
             will_managed: false,
