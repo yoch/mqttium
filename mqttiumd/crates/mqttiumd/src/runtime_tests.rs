@@ -1089,6 +1089,7 @@ fn until_within(
 /// Reads the next frame, serving the runtime while it has not arrived: a
 /// four-slot output lane is refilled by dispatches, and a wait for output
 /// must not depend on how the transport's thread was scheduled.
+#[track_caller]
 fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u8>) {
     let deadline = Instant::now() + PATIENCE;
     let mut first = [0u8; 1];
@@ -1105,7 +1106,11 @@ fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                assert!(Instant::now() < deadline, "no frame arrived");
+                assert!(
+                    Instant::now() < deadline,
+                    "no frame arrived; {}",
+                    runtime.rest_report()
+                );
                 pump(runtime);
             }
             Err(err) => panic!("peek failed waiting for frame: {err:?}"),
