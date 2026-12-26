@@ -71,8 +71,8 @@ pub(super) trait Framing: Send + 'static {
     /// `None`: it holds none, but what the framing had to send.
     fn before(frame: &Write) -> Option<usize>;
 
-    /// Puts in `out` what goes before the packets of `batch`; how many bytes.
-    fn begin(batch: &[Write], out: &mut Vec<u8>) -> usize;
+    /// Puts in `out` what goes before the packets of `batch`.
+    fn begin(batch: &[Write], out: &mut Vec<u8>);
 
     /// The connection ends with `code`, and no write is in progress: its last
     /// bytes, if the client can read them.
@@ -152,9 +152,7 @@ impl Framing for Plain {
     }
 
     #[inline(always)]
-    fn begin(_: &[Write], _: &mut Vec<u8>) -> usize {
-        0
-    }
+    fn begin(_: &[Write], _: &mut Vec<u8>) {}
 
     #[inline(always)]
     fn end(&mut self, _: &ConnCore, _: &'static str) -> Option<FrameBytes> {

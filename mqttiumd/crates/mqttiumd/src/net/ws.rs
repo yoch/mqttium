@@ -224,10 +224,9 @@ impl Framing for Framed {
     }
 
     /// One frame holds the whole batch.
-    fn begin(batch: &[Write], out: &mut Vec<u8>) -> usize {
+    fn begin(batch: &[Write], out: &mut Vec<u8>) {
         let header = Header::binary(batch.iter().map(Write::total_len).sum());
         out.extend_from_slice(header.as_bytes());
-        header.as_bytes().len()
     }
 
     /// A client that has not had the answer to its request can read nothing

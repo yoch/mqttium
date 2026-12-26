@@ -6770,9 +6770,10 @@ impl Active {
     /// unwritten ones; a single frame is retired when its last byte left.
     /// Returns the frames of the write that are left unwritten.
     fn retire_written(self, reports: &mut Vec<Report>, left: &mut Left) -> Vec<Kept> {
-        let offset = self.offset;
+        let (offset, total) = (self.offset, self.frame.total_len());
         let mut kept = self.into_kept();
-        let mut end = 0usize;
+        // What the framing put before the first frame of a batch leaves with it.
+        let mut end = total - kept.iter().map(|kept| kept.bytes).sum::<usize>();
         let whole = kept.iter().take_while(|kept| {
             end += kept.bytes;
             end <= offset
@@ -7199,16 +7200,13 @@ impl<F: Framing> Task<F> {
                     // Coalesced batch fast path: flatten into reusable scratch bytes
                     // (zero heap allocation when the single write succeeds).
                     scratch.coalesce_bytes.clear();
-                    let lead = F::begin(&scratch.write_batch, &mut scratch.coalesce_bytes);
+                    F::begin(&scratch.write_batch, &mut scratch.coalesce_bytes);
                     for f in &scratch.write_batch {
                         f.append_to_vec(&mut scratch.coalesce_bytes);
                     }
                     let total = scratch.coalesce_bytes.len();
                     let materialize =
                         |batch: &mut Vec<Write>, bytes: &[u8], offset: usize| -> Box<Active> {
-                            let mut entries: Vec<Kept> = batch.drain(..).map(Kept::from).collect();
-                            // What goes before the first frame leaves with it.
-                            entries[0].bytes += lead;
                             let mut act = Active::new(Write {
                                 correlation: None,
                                 bytes: FrameBytes::from(bytes.to_vec()),
@@ -7217,7 +7215,7 @@ impl<F: Framing> Task<F> {
                                 report: WriteReport::None,
                                 live: None,
                             });
-                            act.batch = entries;
+                            act.batch = batch.drain(..).map(Kept::from).collect();
                             act.offset = offset;
                             Box::new(act)
                         };

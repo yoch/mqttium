@@ -434,16 +434,15 @@ fn the_traffic_is_that_of_the_packets() {
     let mut bench = Bench::opened();
     assert_eq!(bench.scratch.traffic, Traffic::default());
     let received = [packet(0x30, 200), packet(0xc0, 0), packet(0x30, 5_000)].concat();
-    bench.say(in_frames(&received, &[7, 1_000]));
+    let (first, rest) = received.split_at(7);
+    bench.say([frame(0x02, first), frame(PING, b"ping"), frame(0x80, rest)].concat());
     bench.run().unwrap();
     let mut traffic = Traffic {
         bytes_received: received.len() as u64,
         packets_received: 3,
         ..Traffic::default()
     };
-    // The Pong of the last Ping.
-    let pong = bench.hears(2)[1];
-    bench.hears(pong.into());
+    assert_eq!(frames(&bench.hears(6)), [(PONG, b"ping".to_vec())]);
     assert_eq!(bench.scratch.traffic, traffic);
     // Alone, each behind a header of another length; then in one frame.
     let long = vec![b'x'; 70_000];
