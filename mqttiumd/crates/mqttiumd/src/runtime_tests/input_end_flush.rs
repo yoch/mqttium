@@ -390,6 +390,38 @@ fn a_qos0_completion_past_the_lanes_slots_is_collected_before_the_close() {
     });
 }
 
+/// More answers of one connection than its transport keeps receipts for, and
+/// a core kept away before it takes the first: the transport waits for it,
+/// and the client is served to the end.
+#[test]
+fn a_core_kept_away_with_the_receipt_lane_full_costs_no_client_its_connection() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = connected(runtime, b"core-kept-away");
+        until(runtime, |r| {
+            r.frames.is_empty() && !r.peers[&generation].io.has_pending_written()
+        });
+        let before = runtime.peers[&generation].io.written_published();
+        super::fill_ordinary_inputs(runtime, generation);
+        let pings = runtime.inputs.len();
+        assert!(pings > net::WRITTEN_SLOTS);
+        // Steps of the core that visit no connection.
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.frames.len() < pings
+            || runtime.peers[&generation].io.written_published() - before < net::WRITTEN_SLOTS
+        {
+            assert!(Instant::now() < deadline, "set-up: the lane never filled");
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(300));
+        client.write_all(&[0xc0, 0]).unwrap();
+        for _ in 0..=pings {
+            assert_eq!(served_frame(runtime, &mut client), (0xd0, vec![]));
+        }
+        assert!(runtime.peers.contains_key(&generation));
+    });
+}
+
 /// Model transport-credit, mutation UnlatchedRefusalObservedAt. A session
 /// with a finite expiry; the broker refuses a header and queues its
 /// DISCONNECT while the output waits; the session clock moves on before

@@ -79,7 +79,11 @@ pub const WRITTEN_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
 const WIRE_PROGRESS_SLOTS: usize = OUTPUT_SLOTS + 1 + 8;
 #[cfg(test)]
 const POLL: Duration = Duration::from_millis(20);
-const RESULT_WAIT: Duration = Duration::from_millis(100);
+/// How long a transport keeps a receipt the lane of the core has no room for.
+/// It writes nothing more meanwhile and goes on once the core takes some: a
+/// core that a loaded machine keeps away for a while costs no client its
+/// connection. One that takes none for so long is a fault, and ends it.
+const RESULT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 /// How long a packet in progress may wait without a byte arriving, unless
 /// `mqttiumd_partial_packet_timeout` says otherwise: each byte that arrives
 /// starts it again.
@@ -11702,7 +11706,7 @@ mod tests {
             let started = Instant::now();
             connection.try_send_outgoing(pingresp(1)).unwrap();
             assert!(
-                driver.until(Duration::from_secs(2), || connection.is_finished()),
+                driver.until(2 * RESULT_WAIT, || connection.is_finished()),
                 "{}: the refused receipt never ended the transport",
                 driver.name()
             );
