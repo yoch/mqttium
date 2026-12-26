@@ -121,13 +121,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged; the file of the test names one more file of tests, which it does not call. An exchange keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message; one without a digest takes any other message for a copy. Neither weakens the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. A message can wait for a place at the store, or for a change of subscriptions or of a session: the test sets no bound and has no such change under way, so its second PUBLISH waits for neither."
+        "note": "Re-read at the stated commit: the test is unchanged, and the planted defect does the same thing where the decision is now taken, in the last arm of a refused result, which only a refused QoS 2 admission reaches; the file of the test names one more file of tests, which it does not call. An exchange keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message; one without a digest takes any other message for a copy. Neither weakens the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. A message can wait for a place at the store, or for a change of subscriptions or of a session: the test sets no bound and has no such change under way, so its second PUBLISH waits for neither."
       },
       "reviewed": {
-        "by": "independent review, the joined version D",
-        "at": "a3946b1a4",
+        "by": "independent review, the decisions of the acknowledgements in one module",
+        "at": "47974b73d",
         "witness": "e7ebb3089cb52e0c40742a4f4b7a5fadd7d79fedd75b7eadfdef781b4e3eeaf7",
-        "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
+        "mutant": "bd6832482e5a52df92218dcd3e618faf5e45bb4157791afafcc03b590fa0d9ee"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
     },
@@ -1479,13 +1479,13 @@
       "review": {
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)",
-        "note": "Re-read at the stated commit: an exchange has two fields more, the digest of its message and whether another message took its identifier, and the planted defect adds its own beside them. The rest is as before: PUBCOMP is left out only once the interval of that exchange has passed, and the unexpired one still gets its own. The publisher of the test keeps its connection, so nothing takes its identifiers. The test is unchanged."
+        "note": "Re-read at the stated commit: an exchange has two fields more, the digest of its message and whether another message took its identifier, and the planted defect adds its own beside them. It stands in the last arm of a committed result, which only a release reaches. The rest is as before: PUBCOMP is left out only once the interval of that exchange has passed, and the unexpired one still gets its own. The publisher of the test keeps its connection, so nothing takes its identifiers. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
+        "by": "independent review, the decisions of the acknowledgements in one module",
+        "at": "47974b73d",
         "witness": "6e1f78a729bb0759b1c46f33c1b970b4bf52ceb91f0d730b11c865d9392347db",
-        "mutant": "3fd94d67573d1e4407cf79672abfe7ea4c9552e01dea2eb6d7ae7c8839087009"
+        "mutant": "02e293bb2ddaaeaa6ce3b643e54a36f566f786a3ad111573ab9404231e3880f6"
       },
       "excludes": "Excludes suppressing the successful same-identifier PUBCOMP after the message has demonstrably expired, or withholding it until the publisher sends another packet."
     },
