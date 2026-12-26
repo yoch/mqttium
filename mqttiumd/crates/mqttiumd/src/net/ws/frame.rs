@@ -110,7 +110,7 @@ impl Reader {
                 if self.opcode() == TEXT
                     && crate::mutant::active(crate::mutant::Mutant::LegacyWebsocketTextSkipped)
                 {
-                    continue;
+                    return Ok((taken, Event::Ping(Control::new(PONG))));
                 }
                 match self.opcode() {
                     PING | CLOSE => self.control.iter_mut().for_each(|c| c.push(part)),

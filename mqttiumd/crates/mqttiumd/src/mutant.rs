@@ -552,7 +552,7 @@ mutants! {
     WebsocketTextRead => "websocket-text-read",
         "A WebSocket text frame is read as a binary one (MQTT-6.0.0-1).";
     LegacyWebsocketTextSkipped => "legacy-websocket-text-skipped",
-        "A WebSocket text frame is passed over and the connection goes on (MQTT 3.1.1 MQTT-6.0.0-1).";
+        "A WebSocket text frame is answered with a Pong, its packet passed over, and the connection goes on (MQTT 3.1.1 MQTT-6.0.0-1).";
     WebsocketFrameTailDropped => "websocket-frame-tail-dropped",
         "What follows a whole packet in its WebSocket frame is dropped (MQTT-6.0.0-2).";
     LegacyWebsocketPacketCutRefused => "legacy-websocket-packet-cut-refused",

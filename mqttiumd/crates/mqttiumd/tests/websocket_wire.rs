@@ -435,14 +435,53 @@ fn packets_across_frames(level: u8) {
 }
 
 /// MQTT is in binary frames: one of text ends the connection (MQTT-6.0.0-1),
-/// and neither the packet that it holds nor the next one is taken.
+/// whether its payload is UTF-8 or not, and neither the packet that it holds nor
+/// the next one is taken.
 #[test]
 fn a_text_frame_ends_the_connection() {
+    let broker = broker("text-alone");
+    let address = broker.address(0);
+    let mut client = Client::new(Box::new(tcp(address)), address);
+    client.connect(V5, b"ws");
+    client.subscribe(V5, b'a');
+    // UTF-8, and a whole packet; nothing follows it.
+    let message = publish(V5, b'a', b"1");
+    assert!(std::str::from_utf8(&message).is_ok());
+    client.sends(TEXT, &message);
+    assert_eq!(
+        client.hears(),
+        Some((CLOSE, b"\x03\xeb".to_vec())),
+        "conformance-assert: websocket-text-frame-closes (valid text)"
+    );
+    assert_eq!(
+        client.hears(),
+        None,
+        "conformance-assert: websocket-text-frame-closes (it stays open after valid text)"
+    );
     text_frame_closes(V5);
 }
 
 #[test]
 fn a_text_frame_ends_a_legacy_connection() {
+    let broker = broker("legacy-text-alone");
+    let address = broker.address(0);
+    let mut client = Client::new(Box::new(tcp(address)), address);
+    client.connect(V311, b"ws");
+    client.subscribe(V311, b'a');
+    // UTF-8, and a whole packet; nothing follows it.
+    let message = publish(V311, b'a', b"1");
+    assert!(std::str::from_utf8(&message).is_ok());
+    client.sends(TEXT, &message);
+    assert_eq!(
+        client.hears(),
+        Some((CLOSE, b"\x03\xeb".to_vec())),
+        "conformance-assert: websocket-text-frame-closes (valid text)"
+    );
+    assert_eq!(
+        client.hears(),
+        None,
+        "conformance-assert: websocket-text-frame-closes (it stays open after valid text)"
+    );
     text_frame_closes(V311);
 }
 

@@ -9120,7 +9120,17 @@
         "runtime": "websocket-packets-in-text"
       },
       "mutant_does": "The packets leave in WebSocket text frames",
-      "excludes": "Excludes a broker that sends its MQTT 5 packets in WebSocket text frames."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:websocket-claims (3dc5ac670)"
+      },
+      "excludes": "Excludes sending the observed MQTT 5 CONNACK, SUBACK, PUBLISH or PINGRESP in WebSocket text frames.",
+      "reviewed": {
+        "by": "independent review, the joined version D",
+        "at": "3dc5ac670",
+        "witness": "732dffd1612c157d8d4dd631341fe7ef5d90cbb3b97fabaeb43c10b963ef9942",
+        "mutant": "062674518f2d0ce2c54bde0b2a60eee7d150782949419b902feb19385db52476"
+      }
     },
     {
       "version": "3.1.1",
@@ -9138,7 +9148,17 @@
         "runtime": "legacy-websocket-packets-in-reserved"
       },
       "mutant_does": "The packets leave in WebSocket frames of the reserved opcode 3",
-      "excludes": "Excludes a broker that sends its MQTT 3.1.1 packets in data frames that are not binary."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:websocket-claims (3dc5ac670)"
+      },
+      "excludes": "Excludes sending the observed MQTT 3.1.1 CONNACK, SUBACK, PUBLISH or PINGRESP with reserved WebSocket opcode 3.",
+      "reviewed": {
+        "by": "independent review, the joined version D",
+        "at": "3dc5ac670",
+        "witness": "d1ce5c68b8d15f9b85ce224aaddcd1083a9e5312b5e6af9b807903fcb206b2d8",
+        "mutant": "dadc04a50957c990851db58ddcabb3881e53cd69add9995ffaa25fb1d62c43c7"
+      }
     },
     {
       "version": "5.0",
@@ -9156,7 +9176,7 @@
         "runtime": "websocket-text-read"
       },
       "mutant_does": "A WebSocket text frame is read as a binary one",
-      "excludes": "Excludes a broker that takes the packets of a WebSocket text frame on an MQTT 5 connection."
+      "excludes": "Excludes a broker that takes the packet of a WebSocket text frame on an MQTT 5 connection, valid UTF-8 or not, or that ends the connection only when the text is not UTF-8."
     },
     {
       "version": "3.1.1",
@@ -9173,8 +9193,8 @@
       "mutant": {
         "runtime": "legacy-websocket-text-skipped"
       },
-      "mutant_does": "A WebSocket text frame is passed over and the connection goes on",
-      "excludes": "Excludes a broker that ignores a WebSocket text frame on an MQTT 3.1.1 connection and keeps it open."
+      "mutant_does": "A WebSocket text frame is answered with a Pong, its packet passed over, and the connection goes on",
+      "excludes": "Excludes a broker that passes over a WebSocket text frame on an MQTT 3.1.1 connection and keeps it open, valid UTF-8 or not, or that ends the connection only when the text is not UTF-8."
     },
     {
       "version": "5.0",
@@ -9192,7 +9212,17 @@
         "runtime": "websocket-frame-tail-dropped"
       },
       "mutant_does": "What follows a whole packet in its WebSocket frame is dropped",
-      "excludes": "Excludes a broker that takes only the first of several MQTT 5 packets of one WebSocket frame."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:websocket-claims (3dc5ac670)"
+      },
+      "excludes": "Excludes requiring an aligned MQTT 5 CONNECT or dropping, duplicating or reordering any of the three publications across the tested frame cuts, including all three in one frame.",
+      "reviewed": {
+        "by": "independent review, the joined version D",
+        "at": "3dc5ac670",
+        "witness": "9234f6a3b6f5536e064ae2b629d57ca8113b4f54594d8e51a5dad9dd86af708e",
+        "mutant": "1d9f6519696498da3495f13e072b70cb270ab029cffad588c921c14be8a8b9dd"
+      }
     },
     {
       "version": "3.1.1",
@@ -9210,7 +9240,17 @@
         "runtime": "legacy-websocket-packet-cut-refused"
       },
       "mutant_does": "A packet that goes on in the next WebSocket frame ends the connection",
-      "excludes": "Excludes a broker that refuses an MQTT 3.1.1 packet cut between two WebSocket frames."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:websocket-claims (3dc5ac670)"
+      },
+      "excludes": "Excludes rejecting the fragmented MQTT 3.1.1 CONNECT or losing packet boundaries when three publications share or span frames at any tested split.",
+      "reviewed": {
+        "by": "independent review, the joined version D",
+        "at": "3dc5ac670",
+        "witness": "60b2c590703909d6da96e5be27a54944cf7f81d30b2b6cd7c75ee91b0cb0c21e",
+        "mutant": "b076a822e965b24ff2ca96dcea0251ca028fb569b3e9b59a4f9d805b154e74c0"
+      }
     },
     {
       "version": "5.0",
@@ -9228,7 +9268,17 @@
         "runtime": "websocket-subprotocol-unnamed"
       },
       "mutant_does": "The answer to a WebSocket request names no subprotocol",
-      "excludes": "Excludes a broker that opens the WebSocket connection of an MQTT 5 client without the name of the subprotocol."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:websocket-claims (3dc5ac670)"
+      },
+      "excludes": "Excludes omitting the selected subprotocol or returning a different name instead of mqtt on the tested upgrades followed by MQTT 5 CONNECT.",
+      "reviewed": {
+        "by": "independent review, the joined version D",
+        "at": "3dc5ac670",
+        "witness": "5678fa17fb269bbb5bb2ef24cce09b12fd6ba08d1510f34f0b8a02a01511713e",
+        "mutant": "a30ac6d73ecd22901fdff00e28c42801f6bef5d65a39b389e228aff3c0bffcc9"
+      }
     },
     {
       "version": "3.1.1",
@@ -9246,7 +9296,17 @@
         "runtime": "legacy-websocket-subprotocol-old"
       },
       "mutant_does": "The answer to a WebSocket request names the subprotocol `mqttv3.1`",
-      "excludes": "Excludes a broker that answers an MQTT 3.1.1 client with the subprotocol `mqttv3.1`."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:websocket-claims (3dc5ac670)"
+      },
+      "excludes": "Excludes selecting mqttv3.1 instead of mqtt on the tested upgrades followed by MQTT 3.1.1 CONNECT, including when mqttv3.1 is offered first.",
+      "reviewed": {
+        "by": "independent review, the joined version D",
+        "at": "3dc5ac670",
+        "witness": "26023ee5d2b10f996b8b8b15c1520a546f914909b6cb0f435396da5d13592b31",
+        "mutant": "1bcd40c0bdb281513fa5eca6ae61a126e8bc21e90e1103235d6fd33923012417"
+      }
     }
   ]
 }
