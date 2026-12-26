@@ -9,7 +9,14 @@
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_tls_turn.rs",
+    "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+    "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/stopped_broker.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/takeover_framed.rs",
+    "mqttiumd/crates/mqttiumd/src/net/diag.rs",
+    "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs"
   ],
   "replays": [
     {
@@ -332,10 +339,16 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhoSpokeIsSpared",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/read_deferral_wait.rs",
+          "test": "keep_alive_spares_a_client_whose_bytes_are_left_unread"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-part-not-recorded.cfg",
@@ -366,180 +379,252 @@
       "kind": "guard",
       "expect": "violation",
       "invariant": "ABlockedClientIsSpared",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_read_while_it_is_judged_again_has_its_time_from_there"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-refused-not-seen.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ABlockedClientIsSpared",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-no-question.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AGoneClientIsFound",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-half-the-time-to-answer.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhoKeepsItIsSpared",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_cut_of_less_than_half_a_keep_alive_leaves_a_question_that_is_answered"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-mark-not-read-again.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AWholeSpanFromTheReading",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_read_while_it_is_judged_again_has_its_time_from_there"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-turn-not-seen.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ABlockedClientIsSpared",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_whose_bytes_are_being_read_is_not_silent"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-gap-gives-nothing.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ABlockedClientIsSpared",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_wait_cut_by_a_stop_is_judged_once_the_thread_has_run"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/stopped_broker.rs",
+          "test": "a_client_in_the_middle_of_a_packet_is_not_closed_by_a_stop"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-one-time-for-every-wait.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ABlockedClientIsSpared",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_second_stop_takes_nothing_of_what_the_first_gave"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-first-gap-decides.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "ABlockedClientIsSpared",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/stopped_broker.rs",
+          "test": "a_client_in_the_middle_of_a_packet_is_not_closed_by_a_stop"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/stopped_broker.rs",
+          "test": "a_client_that_waits_for_a_credit_is_not_closed_by_a_stop"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_long_pass_early_in_a_wait_takes_nothing_from_a_stop_at_its_end"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_stop_does_not_use_up_at_its_end_what_an_earlier_one_gave"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-time-runs-in-a-gap.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhoIsClosedHadItsTime",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_second_stop_takes_nothing_of_what_the_first_gave"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/takeover_framed.rs",
+          "test": "a_stop_takes_nothing_of_the_wait_before_a_takeover"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-gap-that-ran-out-is-forgotten.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AStopGivesOneGrace",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/gaps_tests.rs",
+          "test": "a_wait_ends_however_often_the_thread_stops"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-asked-though-it-reads.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AWholeSpanFromTheReading",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-questions-go-on.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "QuestionsEnd",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_that_may_be_blocked_is_closed_if_its_system_does_not_answer"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-question-kept.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AWaitEndsLater",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/keep_alive_stopped_reading.rs",
+          "test": "a_client_read_while_it_is_judged_again_has_its_time_from_there"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-time-from-the-judgement.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "AGoneClientIsFound",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/unread.rs",
+          "test": "a_client_is_silent_if_it_could_have_sent_more_or_if_its_system_is_gone"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-end-is-judged.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhatIsWholeIsRead",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/diag.rs",
+          "test": "the_system_tells_when_bytes_came_and_the_memory_that_they_take"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-end-is-not-compared.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhatIsWholeIsRead",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs",
+          "test": "a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-mut-end-waits-for-its-turn.cfg",
       "kind": "guard",
       "expect": "violation",
       "invariant": "WhoCouldWriteIsFound",
-      "pending": {
-        "date": "2026-12-25",
-        "reason": "the test of this defect is written with the code of the rule"
-      }
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/src/net/intake_tests.rs",
+          "test": "a_client_that_ends_in_a_packet_without_room_does_not_wait_for_it"
+        }
+      ]
     },
     {
       "config": "MStoppedReading-comparison-a-client-that-hangs.cfg",
