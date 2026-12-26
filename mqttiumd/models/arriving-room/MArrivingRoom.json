@@ -306,7 +306,6 @@
         "Refuses": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
         "Rest": "some client sends for ever; tested in repaired-small-packets",
         "Takes": "nobody sends messages to a client that does not read; tested in repaired-unread-messages",
-        "TooMuch": "the two packets of a turn are enough here; tested in repaired-more-under-way-than-places",
         "Lateness": "the time of a turn is left out; tested in repaired-a-turn-has-one-time"
       }
     },
