@@ -4724,7 +4724,13 @@
         "verdict": "sound",
         "source": "audit:certify-wave22-drift (cb04a51e)"
       },
-      "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe."
+      "excludes": "Excludes publishing a Will when the Will-Flag-0 connection is lost, including a Will on a $ topic that the # subscriber cannot observe.",
+      "reviewed": {
+        "by": "independent review, no Will after the journal says the end",
+        "at": "70d22770",
+        "witness": "171ea7ce31bf82d3bac5540e5a625a8d5f5bbe8f7b59fdcabcbbef3abe3f0362",
+        "mutant": "9fa1562284bd7d600bd9a388a845e30e3c92b79979495208bb1b58a10fba61d2"
+      }
     },
     {
       "version": "5.0",
@@ -9170,7 +9176,17 @@
         "runtime": "websocket-text-read"
       },
       "mutant_does": "A WebSocket text frame is read as a binary one",
-      "excludes": "Excludes a broker that takes the packet of a WebSocket text frame on an MQTT 5 connection, valid UTF-8 or not, or that ends the connection only when the text is not UTF-8."
+      "excludes": "Excludes a broker that takes the packet of a WebSocket text frame on an MQTT 5 connection, valid UTF-8 or not, or that ends the connection only when the text is not UTF-8.",
+      "reviewed": {
+        "by": "independent review, a text frame alone",
+        "at": "70d22770",
+        "witness": "40c3bcb9a0f145286347e41f95d218b8f153967c5d9f896f8cda902a5b4d10a3",
+        "mutant": "43f9e1171b38e57500d951f2540655266b8247c1bf3ff07b0c46bfbc1ff62c63"
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, a text frame alone"
+      }
     },
     {
       "version": "3.1.1",
@@ -9188,7 +9204,17 @@
         "runtime": "legacy-websocket-text-skipped"
       },
       "mutant_does": "A WebSocket text frame is answered with a Pong, its packet passed over, and the connection goes on",
-      "excludes": "Excludes a broker that passes over a WebSocket text frame on an MQTT 3.1.1 connection and keeps it open, valid UTF-8 or not, or that ends the connection only when the text is not UTF-8."
+      "excludes": "Excludes a broker that passes over a WebSocket text frame on an MQTT 3.1.1 connection and keeps it open, valid UTF-8 or not, or that ends the connection only when the text is not UTF-8.",
+      "reviewed": {
+        "by": "independent review, a text frame alone",
+        "at": "70d22770",
+        "witness": "d9b1c7bba35c5aa3fdbba4f5cda0a5d0d863f1d75cae1ab970a4287a373f3708",
+        "mutant": "20855286016b9ec4d7f8ddf813cb47c60008bc2405e57550e7ec8e6b8c8b485b"
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "independent review, a text frame alone"
+      }
     },
     {
       "version": "5.0",
