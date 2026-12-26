@@ -85,6 +85,7 @@ const BOUNDS: Bounds = Bounds {
     max_topic: crate::writer::MAX_TOPIC,
     max_filters: mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS,
     max_payload: crate::writer::MAX_PAYLOAD,
+    bridge: false,
 };
 
 /// Cache-line-isolated lock-free lease slot shared between Coordinator (owner
@@ -327,6 +328,7 @@ pub(crate) enum CoordToShard {
         receive_maximum: u16,
         maximum_packet_size: u32,
         version: Version,
+        bridge: bool,
         outgoing: OutgoingHandle,
         lease: SyncArc<InlineClaimLease>,
         dirty_seq: u64,
@@ -1385,6 +1387,7 @@ impl ShardPool {
         receive_maximum: u16,
         maximum_packet_size: u32,
         version: Version,
+        bridge: bool,
         outgoing: OutgoingHandle,
         pending_inline_count: usize,
         awaits_qos0: bool,
@@ -1412,6 +1415,7 @@ impl ShardPool {
                 receive_maximum,
                 maximum_packet_size,
                 version,
+                bridge,
                 outgoing,
                 lease,
                 dirty_seq,
@@ -2166,6 +2170,8 @@ impl Outputs for SegmentedMap<SessionId, ShardSession> {
 struct ShardSession {
     generation: ConnectionGeneration,
     version: Version,
+    /// `Peer::bridge`.
+    bridge: bool,
     max_packet: u32,
     receive_maximum: u16,
     outgoing: OutgoingHandle,
@@ -3550,6 +3556,7 @@ impl DeliveryShardWorker {
                 receive_maximum,
                 maximum_packet_size,
                 version,
+                bridge,
                 outgoing,
                 lease,
                 dirty_seq,
@@ -3595,6 +3602,7 @@ impl DeliveryShardWorker {
                     ShardSession {
                         generation,
                         version,
+                        bridge,
                         max_packet: maximum_packet_size,
                         receive_maximum,
                         outgoing,
@@ -5016,6 +5024,7 @@ impl EffectSink for ShardSink<'_> {
                 let version = sess.version;
                 let retain = retain
                     && (version == Version::V5
+                        || sess.bridge
                         || *cause == DeliveryCause::RetainedReplay
                         || codec::legacy_live_retain_kept());
                 let expiry_val = expiry.as_deref().copied();
@@ -5343,6 +5352,7 @@ impl EffectSink for ShardSink<'_> {
                         payload,
                         *retain
                             && (version == Version::V5
+                                || sess.bridge
                                 || cause == DeliveryCause::RetainedReplay
                                 || codec::legacy_live_retain_kept()),
                         expiry_val.map(|v| v.interval),

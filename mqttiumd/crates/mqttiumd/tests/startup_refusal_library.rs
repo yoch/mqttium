@@ -22,6 +22,7 @@ fn config(dir: &Path, name: &str, storage_mode: StorageMode) -> Config {
                 allow_anonymous: Some(true),
                 ..mqttiumd::config::SecurityScope::default()
             },
+            versions: mqttiumd::codec::Versions::default(),
             max_connections: None,
             websocket: None,
         }],

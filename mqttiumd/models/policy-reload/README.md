@@ -1,16 +1,16 @@
 # The configuration reload event
 
 `MPolicyReload` models the event a SIGHUP begins when the access
-configuration is read again (`runtime/reload.rs`): the request flag of the
-signal thread and the counters of requests and generations, the
-coordinator's pass and its wait, the writer's ordinary lane and its
-answers, the paged purge of the copies a subscriber may no longer read
-with the store's claim fence, the deferral of a page and its retry
-instant, the purged deliveries handed to a core that may have no room,
-the session of a principal the reload removes and the lifecycle's room
-for its revocation, the CONNECT of a principal it touches, the Wills
-gated during the event, an unread frame in the outbox, and the
-message-expiry sweep whose input slot the purge once shared.
+configuration is read again (`runtime/reload.rs`): the request flag and
+the counters of requests and generations, the coordinator's pass and its
+wait, the writer's ordinary lane and its answers, the paged purge of the
+copies a subscriber may no longer read with the store's claim fence, the
+deferral of a page and its retry instant, the purged deliveries handed
+to a core that may have no room, the session of a principal the reload
+removes and the lifecycle's room for its revocation, the CONNECT of a
+principal it touches, the Wills gated during the event, an unread frame
+in the outbox, and the message-expiry sweep whose input slot the purge
+once shared.
 
 Each released configuration puts back one defect as it was shipped in
 December 2026, the rest of the code as on this head, and keeps its
@@ -52,6 +52,16 @@ the repaired configurations are the code on this head.
   (`QuietProgress`)
 
 ## Scope and abstractions
+
+**A SIGHUP of the model is a file that has been read for one.** The signal
+thread asks the coordinator, which has another thread read the configuration
+file and the access files (`runtime/reading.rs`): `RaiseSighup` is the moment
+that thread hands over what it read, by a channel and then the coordinator's
+wake, as the signal thread does with its flag. What it read may be refused
+(`AllowReadFail`). Nothing of a reload is in force before that moment: a
+CONNECT that goes on while the file is read comes before the reload, and is
+judged with the other connections when its event begins. The channels are those
+of the standard library and are not modelled.
 
 One coordinator, one writer and its store, the signal thread, one
 narrowed live subscriber with one copy queued on each page of the purge,

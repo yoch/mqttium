@@ -1,15 +1,15 @@
-//! A SIGHUP and a SIGTERM sent to the process while the executable's main
-//! thread blocks them, before a run routes the signals, reach that run
-//! once it does: the reload is asked for and the run stops. Its own
-//! process, without the test harness, so that every thread blocks the
-//! signals as the executable's do.
+//! SIGHUP, SIGUSR1, SIGUSR2 and SIGTERM sent to the process while the
+//! executable's main thread blocks them, before a run routes the signals,
+//! reach that run once it does: each asks for what it means and the last
+//! stops the run. Its own process, without the test harness, so that every
+//! thread blocks the signals as the executable's do.
 
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use mqttiumd::signals::{ReloadRequest, block, install};
+use mqttiumd::signals::{Requests, block, install};
 use mqttiumd::wake::StopWaiter;
 
 fn send(signal: &str) {
@@ -22,24 +22,28 @@ fn send(signal: &str) {
 
 fn main() {
     block().expect("signal mask");
-    // Both signals wait, pending, before anything takes them.
-    send("-HUP");
-    send("-TERM");
+    // The signals wait, pending, before anything takes them.
+    for signal in ["-HUP", "-USR1", "-USR2", "-TERM"] {
+        send(signal);
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let stop = StopWaiter::default();
-    let reload = ReloadRequest::default();
-    let _routed = install(&cancel, &stop, &reload).expect("routed");
+    let asked = Requests::default();
+    let _routed = install(&cancel, &stop, &asked).expect("routed");
+    let taken = || {
+        [
+            ("SIGHUP", asked.reload.raised()),
+            ("SIGUSR1", asked.save.raised()),
+            ("SIGUSR2", asked.tree.raised()),
+            ("SIGTERM", cancel.load(Ordering::SeqCst)),
+        ]
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !(cancel.load(Ordering::SeqCst) && reload.raised()) && Instant::now() < deadline {
+    while !taken().iter().all(|(_, taken)| *taken) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        reload.raised(),
-        "a SIGHUP pending before the route was lost"
-    );
-    assert!(
-        cancel.load(Ordering::SeqCst),
-        "a SIGTERM pending before the route was lost"
-    );
+    for (signal, taken) in taken() {
+        assert!(taken, "a {signal} pending before the route was lost");
+    }
     println!("early_signal: ok");
 }

@@ -10,13 +10,13 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::codec::ANNOUNCED_PACKET_BYTES;
+use crate::codec::{ANNOUNCED_PACKET_BYTES, Versions};
 
 /// The largest payload this version carries (a fixed limit).
 const MAX_PAYLOAD_BYTES: u32 = crate::writer::MAX_PAYLOAD as u32;
@@ -100,6 +100,17 @@ pub struct ConfigReport {
 }
 
 impl ConfigReport {
+    /// Adds what the start would refuse and warn of in the files of the TLS
+    /// listeners of `parsed`, which it loads as the start does. A reload does
+    /// not ask: a pair that cannot be taken leaves the rest of the file valid.
+    pub fn try_certificates(&mut self, parsed: &ParsedConfig) {
+        let (refusals, warnings) =
+            crate::security::try_listeners(&parsed.listeners, &parsed.settings);
+        self.ok &= refusals.is_empty();
+        self.errors.extend(refusals);
+        self.warnings.extend(warnings);
+    }
+
     #[must_use]
     pub fn to_json(&self) -> Value {
         let directives: Vec<Value> = self
@@ -165,6 +176,8 @@ pub struct ParsedListener {
     /// `per_listener_settings true`, the broker's otherwise, defaults
     /// applied (every field is `Some`).
     pub security: SecurityScope,
+    /// `accept_protocol_versions` of this listener.
+    pub versions: Versions,
     /// `max_connections` of this listener; `None`: the broker's bound only.
     pub max_connections: Option<usize>,
     /// What it asks of its clients, which speak MQTT over WebSocket
@@ -185,6 +198,29 @@ pub struct WebSocket {
 /// The bytes of such a request without `packet_buffer_size`, as in Mosquitto.
 const REQUEST_BYTES: usize = 4_096;
 
+/// `socket_domain`: the one family of addresses a listener binds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Family {
+    Ipv4,
+    Ipv6,
+}
+
+impl Family {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "IPv4",
+            Self::Ipv6 => "IPv6",
+        }
+    }
+
+    /// Whether `address` is of this family.
+    #[must_use]
+    pub const fn has(self, address: IpAddr) -> bool {
+        address.is_ipv6() == matches!(self, Self::Ipv6)
+    }
+}
+
 /// Where a listener binds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BindTo {
@@ -193,8 +229,9 @@ pub enum BindTo {
     Every,
     /// A literal address.
     Address(IpAddr),
-    /// A host name, resolved at start-up: every address it resolves to.
-    Host(String),
+    /// A host name, resolved at start-up: every address it resolves to, or
+    /// those of one family (`socket_domain`).
+    Host(String, Option<Family>),
     /// Mosquitto's local-only mode (no listener configured): the loopback
     /// addresses 127.0.0.1 and ::1.
     Loopback,
@@ -207,8 +244,29 @@ impl BindTo {
         match self {
             Self::Every => "every interface (IPv4 and IPv6)".to_owned(),
             Self::Address(ip) => format!("address {ip}"),
-            Self::Host(host) => format!("every address of `{host}` (resolved at start-up)"),
+            Self::Host(host, None) => {
+                format!("every address of `{host}` (resolved at start-up)")
+            }
+            Self::Host(host, Some(family)) => format!(
+                "every {} address of `{host}` (resolved at start-up)",
+                family.name()
+            ),
             Self::Loopback => "the loopback addresses 127.0.0.1 and ::1".to_owned(),
+        }
+    }
+
+    /// The addresses of one family among these, for a listener that a line
+    /// names.
+    fn only(self, family: Family) -> Result<Self, String> {
+        match (self, family) {
+            (Self::Every, Family::Ipv4) => Ok(Self::Address(Ipv4Addr::UNSPECIFIED.into())),
+            (Self::Every, Family::Ipv6) => Ok(Self::Address(Ipv6Addr::UNSPECIFIED.into())),
+            (Self::Host(host, _), _) => Ok(Self::Host(host, Some(family))),
+            (Self::Address(ip), _) if !family.has(ip) => Err(format!(
+                "`socket_domain` asks for {} and its address is {ip}",
+                family.name()
+            )),
+            (own, _) => Ok(own),
         }
     }
 }
@@ -244,6 +302,17 @@ pub enum ListenerTransport {
     },
     /// TLS 1.3 with pinned client certificates (records 0035, 0036).
     Pinned(TlsFiles),
+}
+
+impl ListenerTransport {
+    /// The files of the server's certificate and key.
+    pub(crate) fn pair(&self) -> Option<(&Path, &Path)> {
+        match self {
+            Self::Plain => None,
+            Self::ServerOnly { cert, key, .. } => Some((cert, key)),
+            Self::Pinned(files) => Some((&files.cert, &files.key)),
+        }
+    }
 }
 
 /// The prefix of an assigned ClientID when `auto_id_prefix` is not given.
@@ -351,11 +420,16 @@ struct ListenerAcc {
     origin: String,
     port: Option<u16>,
     bind: Option<BindTo>,
+    /// `socket_domain`.
+    family: Option<Family>,
     certfile: Option<PathBuf>,
     keyfile: Option<PathBuf>,
     cafile: Option<PathBuf>,
     require_certificate: Option<bool>,
     identities: Option<PathBuf>,
+    /// The `crlfile` and `capath` lines, which only serve to check client
+    /// certificates.
+    client_ca_lines: Vec<&'static str>,
     /// The floor, and the index of its report (restated when the
     /// listener turns out to require client certificates).
     tls_version: Option<(TlsFloor, usize)>,
@@ -365,6 +439,11 @@ struct ListenerAcc {
     /// This listener's security settings, in force with
     /// `per_listener_settings true`.
     security: SecurityScope,
+    /// `listener_allow_anonymous` of this listener, whatever
+    /// `per_listener_settings` says.
+    allow_anonymous: Option<bool>,
+    /// `accept_protocol_versions` of this listener.
+    versions: Versions,
     /// `max_connections` of this listener (a listener setting in
     /// Mosquitto, whatever `per_listener_settings` says).
     max_connections: Option<usize>,
@@ -412,8 +491,8 @@ struct Accumulator {
     /// `per_listener_settings`: the security settings belong to the
     /// listener they follow, not to the broker.
     per_listener_settings: bool,
-    /// Whether a security setting was read: `per_listener_settings` must
-    /// precede them, or their scope would change after they were read.
+    /// Whether a security setting was read: `per_listener_settings true`
+    /// must precede them, or their scope would change after they were read.
     security_set: bool,
     /// The broker's security settings, in force with
     /// `per_listener_settings false`.
@@ -434,13 +513,15 @@ struct Accumulator {
     event_level: Option<Level>,
     io_threads: Option<usize>,
     delivery_shards: Option<usize>,
-    /// `packet_buffer_size`, or its other name `websockets_headers_size`.
-    request_bytes: Option<usize>,
+    /// `packet_buffer_size`, or its other name `websockets_headers_size`: its
+    /// value and its line.
+    request_bytes: Option<(usize, String)>,
     reports: Vec<DirectiveReport>,
-    /// Each `allow_anonymous false` line: its report, and the listener it
-    /// follows under `per_listener_settings true` (`None`: the broker's
-    /// scope). Its reason says who can connect once the listeners are
-    /// resolved (`resolve_listeners`).
+    /// Each `allow_anonymous false` and `listener_allow_anonymous false`
+    /// line: its report, and the listener it is about (`None`: the broker's
+    /// scope, for the listeners without a line of their own). Its reason
+    /// says who can connect once the listeners are resolved
+    /// (`resolve_listeners`).
     anonymous_off: Vec<(usize, Option<usize>)>,
     errors: Vec<String>,
     total_lines: usize,
@@ -483,12 +564,34 @@ impl Accumulator {
         }
     }
 
-    /// The security settings in force on the listener `index`.
-    fn effective_scope(&self, index: usize) -> &SecurityScope {
-        match self.listeners.get(index) {
-            Some(listener) if self.per_listener_settings => &listener.security,
-            _ => &self.security,
+    /// The security settings in force on the listener `index`. Its own
+    /// `listener_allow_anonymous` goes before the `allow_anonymous` that
+    /// covers it.
+    fn effective_scope(&self, index: usize) -> SecurityScope {
+        let Some(listener) = self.listeners.get(index) else {
+            return self.security.clone();
+        };
+        let mut scope = if self.per_listener_settings {
+            listener.security.clone()
+        } else {
+            self.security.clone()
+        };
+        if let Some(own) = listener.allow_anonymous {
+            scope.allow_anonymous = Some(own && !self.contradicts_itself(listener));
         }
+        scope
+    }
+
+    /// With `per_listener_settings true`, `allow_anonymous` and
+    /// `listener_allow_anonymous` are two names of one setting: whether
+    /// `listener` has both, one true and the other false. Mosquitto keeps the
+    /// last one; here the start is refused (`resolve_listeners`).
+    fn contradicts_itself(&self, listener: &ListenerAcc) -> bool {
+        self.per_listener_settings
+            && matches!(
+                (listener.allow_anonymous, listener.security.allow_anonymous),
+                (Some(own), Some(other)) if own != other
+            )
     }
 
     fn record(
@@ -506,6 +609,26 @@ impl Accumulator {
             status,
             reason: reason.into(),
         });
+    }
+
+    /// A `log_type` line that asks for no more than the `ops` level.
+    fn at_least_ops(&mut self) {
+        self.event_level.get_or_insert(Level::Ops);
+        self.settings.log_type_none = false;
+    }
+
+    /// `line` is accepted and changes nothing here, though it asks for
+    /// something: `why` is in the report, and said at the start.
+    fn without_effect(&mut self, line: &Line<'_>, why: &str) {
+        self.warnings
+            .push(format!("{} {}: {why}", line.directive, line.rest));
+        self.record(
+            line.path,
+            line.line_no,
+            line.directive,
+            DirectiveStatus::Translated,
+            why,
+        );
     }
 
     fn has_blocking(&self) -> bool {
@@ -526,10 +649,11 @@ fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
     }
 }
 
+/// `true` or `false`, or `1` or `0`, as Mosquitto reads them.
 fn parse_bool(raw: &str) -> Option<bool> {
     match raw {
-        "true" => Some(true),
-        "false" => Some(false),
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
         _ => None,
     }
 }
@@ -605,7 +729,7 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
         }
         let mut parts = trimmed.splitn(2, char::is_whitespace);
         let directive = parts.next().unwrap_or("");
-        let rest = parts.next().map(str::trim).unwrap_or("");
+        let rest = without_comment(directive, parts.next().map(str::trim).unwrap_or(""));
         if rest.is_empty() {
             acc.record(
                 path,
@@ -736,6 +860,7 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                 }
                 let known = directive_listener(acc, &line)
                     || directive_websocket(acc, &line)
+                    || directive_without_setting(acc, &line)
                     || directive_plugin(acc, &line)
                     || directive_auth(acc, &line)
                     || directive_acl(acc, &line)
@@ -760,6 +885,74 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
     Ok(())
 }
 
+/// The directives whose value Mosquitto reads word by word (`listener` two
+/// words, the others one) and whose line it reads no further: files carry a
+/// comment there. The value of any other directive is its whole line, in
+/// which `#` is a character like another, as in a password or a path. One
+/// missing here is refused with its comment, never read otherwise.
+const COMMENT_ALLOWED: [&str; 49] = [
+    "allow_anonymous",
+    "allow_duplicate_messages",
+    "allow_zero_length_clientid",
+    "autosave_interval",
+    "autosave_on_changes",
+    "check_retain_source",
+    "connection_messages",
+    "disable_client_cert_date_checks",
+    "enable_control_api",
+    "global_max_clients",
+    "global_max_connections",
+    "listener",
+    "listener_allow_anonymous",
+    "log_dest",
+    "log_facility",
+    "log_timestamp",
+    "log_type",
+    "max_connections",
+    "max_inflight_bytes",
+    "max_inflight_messages",
+    "max_keepalive",
+    "max_packet_size",
+    "max_qos",
+    "max_queued_bytes",
+    "max_queued_messages",
+    "max_topic_alias",
+    "max_topic_alias_broker",
+    "memory_limit",
+    "message_size_limit",
+    "packet_buffer_size",
+    "per_listener_settings",
+    "persistence",
+    "persistent_client_expiration",
+    "port",
+    "protocol",
+    "proxy_protocol_v2_require_tls",
+    "queue_qos0_messages",
+    "require_certificate",
+    "retain_available",
+    "retained_persistence",
+    "set_tcp_nodelay",
+    "socket_domain",
+    "sys_interval",
+    "upgrade_outgoing_qos",
+    "use_identity_as_username",
+    "use_subject_as_username",
+    "use_username_as_clientid",
+    "websockets_headers_size",
+    "websockets_log_level",
+];
+
+/// The value `rest` of `directive` without the comment that follows it, where
+/// Mosquitto does not read it: a word that begins with `#`, after a space.
+fn without_comment<'a>(directive: &str, rest: &'a str) -> &'a str {
+    // The path of a journal is the rest of its line.
+    let whole = directive == "log_dest" && rest.starts_with("file ");
+    match rest.find(" #") {
+        Some(end) if !whole && COMMENT_ALLOWED.contains(&directive) => rest[..end].trim_end(),
+        _ => rest,
+    }
+}
+
 /// One directive line of a configuration file, as the family functions
 /// read it.
 #[derive(Clone, Copy)]
@@ -769,6 +962,192 @@ struct Line<'a> {
     line_no: usize,
     directive: &'a str,
     rest: &'a str,
+}
+
+/// What becomes of the value of a directive that asks for something else than
+/// what the broker does.
+enum Other {
+    /// The line is accepted and changes nothing: the text says what the
+    /// broker does.
+    NoEffect(&'static str),
+    /// It asks for what this version does not do.
+    Refused(&'static str),
+}
+
+/// Boolean directives that no setting stands behind: the value that asks for
+/// what the broker does, what that is, and what becomes of the other value.
+const FIXED_BOOLEANS: [(&str, bool, &str, Other); 9] = [
+    (
+        "set_tcp_nodelay",
+        true,
+        "TCP_NODELAY is set on every connection",
+        Other::NoEffect(
+            "TCP_NODELAY is set on every connection all the same: a small packet leaves at once",
+        ),
+    ),
+    (
+        "queue_qos0_messages",
+        false,
+        "a QoS 0 message is not kept for a session without a connection",
+        Other::Refused(
+            "this version keeps no QoS 0 message for a session without a connection; set false or remove the line, and publish at QoS 1 what an absent client must receive",
+        ),
+    ),
+    // `true` allows several copies and asks for none.
+    (
+        "allow_duplicate_messages",
+        false,
+        "a client gets one copy of a message, however many of its subscriptions match",
+        Other::NoEffect(
+            "a client gets one copy of a message all the same, however many of its subscriptions match, at the highest QoS granted",
+        ),
+    ),
+    (
+        "upgrade_outgoing_qos",
+        false,
+        "a message is sent at the lower of its QoS and the QoS of the subscription",
+        Other::Refused(
+            "this version sends a message at the lower of its QoS and the QoS of the subscription; set false or remove the line, and publish at the QoS that the subscribers must have",
+        ),
+    ),
+    (
+        "use_username_as_clientid",
+        false,
+        "a client is known by the ClientID that it sends",
+        Other::Refused(
+            "this version knows a client by the ClientID that it sends, not by its User Name; set false or remove the line",
+        ),
+    ),
+    (
+        "autosave_on_changes",
+        false,
+        "changes are not counted",
+        Other::NoEffect(
+            "changes are not counted: with `persistence true` each one is stored before it is acknowledged",
+        ),
+    ),
+    (
+        "disable_client_cert_date_checks",
+        false,
+        "the dates of a client certificate are checked",
+        Other::Refused(
+            "this version always checks the dates of a client certificate; set false or remove the line",
+        ),
+    ),
+    (
+        "enable_control_api",
+        false,
+        "there is no `$CONTROL` interface",
+        Other::Refused("this version has no `$CONTROL` interface; set false or remove the line"),
+    ),
+    (
+        "proxy_protocol_v2_require_tls",
+        false,
+        "no listener reads the PROXY protocol",
+        Other::Refused(
+            "this version does not read the PROXY protocol; set false or remove the line",
+        ),
+    ),
+];
+
+/// Directives of an ordinary file that no setting stands behind: the broker
+/// does what the line asks for, or the line has no effect on it, and then the
+/// start says so. One that asks for what this version does not do is refused.
+/// Whether `directive` belongs to this family.
+fn directive_without_setting(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    use DirectiveStatus::{Blocking, Equivalent, Translated};
+    let Line {
+        path,
+        line_no,
+        directive,
+        rest,
+        ..
+    } = *line;
+    if let Some((_, same, does, other)) = FIXED_BOOLEANS.iter().find(|row| row.0 == directive) {
+        match (parse_bool(rest), other) {
+            (Some(value), _) if value == *same => {
+                acc.record(path, line_no, directive, Equivalent, *does);
+            }
+            (Some(_), Other::NoEffect(why)) => acc.without_effect(line, why),
+            (Some(value), Other::Refused(why)) => acc.record(
+                path,
+                line_no,
+                directive,
+                Blocking,
+                format!("{directive} {value}: {why}"),
+            ),
+            (None, _) => acc.record(
+                path,
+                line_no,
+                directive,
+                Blocking,
+                format!("{directive} expects `true` or `false`"),
+            ),
+        }
+        return true;
+    }
+    match directive {
+        // 0 is Mosquitto's default: no such bound.
+        "max_inflight_bytes" | "memory_limit" => {
+            let (status, reason) = match rest.parse::<u64>() {
+                Ok(0) => (Equivalent, "no such bound"),
+                Ok(_) if directive == "memory_limit" => (
+                    Blocking,
+                    "this version has no bound on its whole memory; set 0 or remove the line, and bound the connections and the messages (`max_connections`, `max_queued_messages`, `message_size_limit`)",
+                ),
+                Ok(_) => (
+                    Blocking,
+                    "this version bounds the messages being sent to a client by their number; set 0 or remove the line, and use `max_inflight_messages` and `message_size_limit`",
+                ),
+                Err(_) => (Blocking, "a number of bytes is expected"),
+            };
+            acc.record(path, line_no, directive, status, reason);
+        }
+        "max_topic_alias" | "max_topic_alias_broker" => {
+            let why = match directive {
+                "max_topic_alias" => {
+                    "a client may use no topic alias: the maximum announced to it is 0"
+                }
+                _ => "the broker sends every topic whole, without an alias",
+            };
+            match rest.parse::<u16>() {
+                Ok(0) => {
+                    acc.record(path, line_no, directive, Equivalent, why);
+                }
+                Ok(_) => acc.without_effect(line, why),
+                Err(_) => acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    Blocking,
+                    format!("{directive} expects 0..=65535"),
+                ),
+            }
+        }
+        "retry_interval" | "dhparamfile" => {
+            acc.without_effect(line, "it has no effect, as in Mosquitto 2.1");
+        }
+        // They serve to check client certificates, which only one kind of
+        // listener asks for: known once the file is read
+        // (`resolve_transport`).
+        "crlfile" | "capath" => {
+            let name = if directive == "crlfile" {
+                "crlfile"
+            } else {
+                "capath"
+            };
+            acc.listener().client_ca_lines.push(name);
+            acc.record(
+                path,
+                line_no,
+                directive,
+                Translated,
+                "it has no effect on a listener that asks for no client certificate",
+            );
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Listener, transport security and process directives. Whether `directive` belongs to this family.
@@ -782,12 +1161,12 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     } = *line;
     match directive {
         "per_listener_settings" => match parse_bool(rest) {
-            Some(_) if acc.security_set => acc.record(
+            Some(true) if acc.security_set => acc.record(
                 path,
                 line_no,
                 directive,
                 DirectiveStatus::Blocking,
-                "per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, plugin, allow_zero_length_clientid, auto_id_prefix)",
+                "per_listener_settings true must precede every security setting (allow_anonymous, password_file, acl_file, plugin, allow_zero_length_clientid, auto_id_prefix)",
             ),
             Some(false) if acc.per_listener_settings => acc.record(
                 path,
@@ -900,6 +1279,31 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             }
             Err(reason) => acc.record(path, line_no, directive, DirectiveStatus::Blocking, reason),
         },
+        "socket_domain" => {
+            let family = match rest {
+                "ipv4" => Some(Family::Ipv4),
+                "ipv6" => Some(Family::Ipv6),
+                _ => None,
+            };
+            let Some(family) = family else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "socket_domain expects `ipv4` or `ipv6`",
+                );
+                return true;
+            };
+            acc.listener().family = Some(family);
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("this listener binds its {} addresses alone", family.name()),
+            );
+        }
         "protocol" => {
             let (status, reason) = match rest {
                 "mqtt" => (
@@ -917,6 +1321,45 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             };
             acc.listener().websocket = rest == "websockets";
             acc.record(path, line_no, directive, status, reason);
+        }
+        "accept_protocol_versions" => {
+            let levels: Vec<&str> = rest
+                .split([',', ' ', '\t'])
+                .filter(|level| !level.is_empty())
+                .collect();
+            let versions = Versions {
+                v311: levels.contains(&"4"),
+                v5: levels.contains(&"5"),
+            };
+            let refusal = if acc.current.is_none() {
+                Some("accept_protocol_versions follows the `listener` line that it belongs to")
+            } else if levels.is_empty() || levels.iter().any(|v| !["3", "4", "5"].contains(v)) {
+                Some(
+                    "accept_protocol_versions expects a list of 3 (MQTT 3.1), 4 (MQTT 3.1.1) and 5",
+                )
+            } else if !versions.v311 && !versions.v5 {
+                Some(
+                    "accept_protocol_versions 3: this version does not serve MQTT 3.1, and nobody could connect to the listener; add 4 (MQTT 3.1.1) or 5",
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                acc.record(path, line_no, directive, DirectiveStatus::Blocking, reason);
+                return true;
+            }
+            acc.listener().versions = versions;
+            if levels.contains(&"3") {
+                acc.without_effect(line, "MQTT 3.1 (3) is not served in this version");
+            } else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Equivalent,
+                    "a CONNECT of another version is refused (return code 1, or 0x84 in MQTT 5)",
+                );
+            }
         }
         "certfile" => {
             let p = resolve_path(base_dir, rest);
@@ -1077,7 +1520,7 @@ fn parse_bind(raw: &str) -> Result<BindTo, String> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
     if host_name {
-        Ok(BindTo::Host(raw.to_owned()))
+        Ok(BindTo::Host(raw.to_owned(), None))
     } else {
         Err(format!(
             "`{raw}` is neither an IPv4 or IPv6 address nor a host name"
@@ -1100,7 +1543,7 @@ fn directive_websocket(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         "websockets_origin" => (DirectiveStatus::Blocking, "no origin".to_owned()),
         "packet_buffer_size" | "websockets_headers_size" => match line.rest.parse::<usize>() {
             Ok(bytes @ 256..=65_535) => {
-                acc.request_bytes = Some(bytes);
+                acc.request_bytes = Some((bytes, format!("{} {bytes}", line.directive)));
                 (
                     DirectiveStatus::Translated,
                     format!(
@@ -1113,10 +1556,10 @@ fn directive_websocket(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 format!("{} must be 256..=65535", line.directive),
             ),
         },
-        "websockets_log_level" => (
-            DirectiveStatus::Translated,
-            "no effect: `log_type` says what is written".to_owned(),
-        ),
+        "websockets_log_level" => {
+            acc.without_effect(line, "`log_type` says what is written");
+            return true;
+        }
         "http_dir" => (
             DirectiveStatus::Blocking,
             "this broker gives no files over HTTP: a web server does".to_owned(),
@@ -1164,6 +1607,49 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "allow_anonymous expects `true` or `false`",
             ),
         },
+        "listener_allow_anonymous" => {
+            let value = parse_bool(rest);
+            let refusal = if value.is_none() {
+                Some("listener_allow_anonymous expects `true` or `false`")
+            } else if acc.current.is_none() {
+                Some("listener_allow_anonymous follows the `listener` line that it belongs to")
+            } else if acc
+                .listener()
+                .allow_anonymous
+                .is_some_and(|own| Some(own) != value)
+            {
+                Some(
+                    "this listener has a `listener_allow_anonymous` line that says the contrary: keep one",
+                )
+            } else {
+                None
+            };
+            let (Some(value), None) = (value, refusal) else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    refusal.unwrap_or_default(),
+                );
+                return true;
+            };
+            acc.listener().allow_anonymous = Some(value);
+            if !value {
+                acc.anonymous_off.push((acc.reports.len(), acc.current));
+            }
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                if value {
+                    "anonymous clients (a CONNECT without a User Name) accepted on this listener, whatever `allow_anonymous` says, plain TCP and TLS alike"
+                } else {
+                    "anonymous clients refused"
+                },
+            );
+        }
         // Explicitly diagnosed security/routing/bridge directives (CFG-002 / SEC-005):
         "password_file" => {
             if rest.is_empty() {
@@ -1800,12 +2286,9 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "log_timestamp expects `true` or `false`",
             ),
         },
-        "log_timestamp_format" => acc.record(
-            path,
-            line_no,
-            directive,
-            DirectiveStatus::Translated,
-            "accepted, not applied: the journal's `time` is always RFC 3339 UTC with microseconds",
+        "log_timestamp_format" => acc.without_effect(
+            line,
+            "not applied: the journal's `time` is always RFC 3339 UTC with microseconds",
         ),
         "connection_messages" => match parse_bool(rest) {
             Some(value) => {
@@ -1867,11 +2350,22 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             );
         }
+        // As Mosquitto: it takes back what the lines above it ask for, and
+        // one below it asks again.
+        "log_type" if rest == "none" => {
+            acc.event_level = None;
+            acc.settings.log_type_none = true;
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                "no journal, unless a `log_type` line below asks for one",
+            );
+        }
         "log_type" => match rest {
             "error" | "warning" | "notice" | "information" => {
-                if acc.event_level != Some(Level::Audit) {
-                    acc.event_level = Some(Level::Ops);
-                }
+                acc.at_least_ops();
                 acc.record(
                     path,
                     line_no,
@@ -1882,12 +2376,24 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             }
             "debug" | "all" => {
                 acc.event_level = Some(Level::Audit);
+                acc.settings.log_type_none = false;
                 acc.record(
                     path,
                     line_no,
                     directive,
                     DirectiveStatus::Translated,
                     "mapped to JSONL event level `audit`",
+                );
+            }
+            "subscribe" | "unsubscribe" | "websockets" => {
+                acc.at_least_ops();
+                acc.without_effect(
+                    line,
+                    if rest == "websockets" {
+                        "this version has no WebSocket listener"
+                    } else {
+                        "no journal record names a subscription in this version"
+                    },
                 );
             }
             _ => acc.record(
@@ -1953,7 +2459,8 @@ fn directive_storage(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     } = *line;
     let _ = (path, base_dir, line_no, rest);
     match directive {
-        "persistence" => match parse_bool(rest) {
+        // Two names of one setting, as in Mosquitto.
+        "persistence" | "retained_persistence" => match parse_bool(rest) {
             Some(true) => {
                 acc.persistence = Some(true);
                 acc.record(
@@ -1979,7 +2486,7 @@ fn directive_storage(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 line_no,
                 directive,
                 DirectiveStatus::Blocking,
-                "persistence expects `true` or `false`",
+                format!("{directive} expects `true` or `false`"),
             ),
         },
         "persistence_location" => {
@@ -2243,6 +2750,8 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             ("require_certificate", default.require_certificate.is_some()),
             ("tls_version", default.tls_version.is_some()),
             ("mqttiumd_identities", default.identities.is_some()),
+            ("crlfile", default.client_ca_lines.contains(&"crlfile")),
+            ("capath", default.client_ca_lines.contains(&"capath")),
             (
                 "use_identity_as_username",
                 default
@@ -2260,6 +2769,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             ("max_connections", default.max_connections.is_some()),
             ("protocol websockets", default.websocket),
             ("websockets_origin", !default.origins.is_empty()),
+            ("socket_domain", default.family.is_some()),
         ];
         for (name, set) in stray {
             if set {
@@ -2289,10 +2799,29 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         } else {
             format!("listener {port} ({})", listener.origin)
         };
+        let bind = match listener.family {
+            Some(family) if local_only => {
+                acc.warnings.push(format!(
+                    "socket_domain has no effect ({}): no line names a listener, and the broker serves 127.0.0.1 and ::1",
+                    family.name()
+                ));
+                bind
+            }
+            Some(family) => bind.only(family).unwrap_or_else(|why| {
+                acc.errors.push(format!("{name}: {why}"));
+                BindTo::Every
+            }),
+            None => bind,
+        };
         let transport = resolve_transport(acc, index, &name);
         resolve_identity_options(acc, index, &name, &transport);
         let websocket = resolve_websocket(acc, index);
-        let mut security = acc.effective_scope(index).clone();
+        if acc.contradicts_itself(&acc.listeners[index]) {
+            acc.errors.push(format!(
+                "{name}: `allow_anonymous` and `listener_allow_anonymous` contradict each other (with `per_listener_settings true` both are about this listener): keep one"
+            ));
+        }
+        let mut security = acc.effective_scope(index);
         security.allow_anonymous.get_or_insert(local_only);
         security.allow_zero_length_clientid.get_or_insert(true);
         security
@@ -2311,21 +2840,32 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             bind,
             transport,
             security,
+            versions: acc.listeners[index].versions,
             max_connections: acc.listeners[index].max_connections,
             websocket,
         });
+    }
+    if let Some((_, line)) = &acc.request_bytes
+        && parsed.iter().all(|listener| listener.websocket.is_none())
+    {
+        acc.warnings.push(format!(
+            "{line}: no listener has `protocol websockets`, and the broker chooses the size of its other buffers"
+        ));
     }
     // Who an `allow_anonymous false` leaves able to connect, on the
     // listeners its scope covers.
     for (report, listener) in std::mem::take(&mut acc.anonymous_off) {
         let mut cases: Vec<&str> = Vec::new();
-        for (_, admitted) in admitted_by
-            .iter()
-            .filter(|(index, _)| listener.is_none_or(|l| l == *index))
-        {
+        for (_, admitted) in admitted_by.iter().filter(|(index, _)| match listener {
+            Some(listener) => listener == *index,
+            None => acc.listeners[*index].allow_anonymous.is_none(),
+        }) {
             if !cases.contains(admitted) {
                 cases.push(admitted);
             }
+        }
+        if cases.is_empty() && listener.is_none() {
+            cases.push("each listener has its own `listener_allow_anonymous`, which goes before");
         }
         if let Some(report) = acc.reports.get_mut(report)
             && !cases.is_empty()
@@ -2354,15 +2894,17 @@ fn resolve_websocket(acc: &mut Accumulator, index: usize) -> Option<WebSocket> {
     let origins = std::mem::take(&mut listener.origins);
     if listener.websocket {
         return Some(WebSocket {
-            request_bytes: acc.request_bytes.unwrap_or(REQUEST_BYTES),
+            request_bytes: (acc.request_bytes.as_ref()).map_or(REQUEST_BYTES, |&(bytes, _)| bytes),
             origins: origins.into_iter().map(|(origin, _)| origin).collect(),
         });
     }
-    for (_, report) in origins {
+    for (origin, report) in origins {
+        let why = "no effect on a listener without `protocol websockets`, as in Mosquitto";
+        acc.warnings
+            .push(format!("websockets_origin {origin}: {why}"));
         if let Some(report) = acc.reports.get_mut(report) {
             report.status = DirectiveStatus::Translated;
-            "no effect on a listener without `protocol websockets`, as in Mosquitto"
-                .clone_into(&mut report.reason);
+            why.clone_into(&mut report.reason);
         }
     }
     None
@@ -2432,12 +2974,24 @@ fn resolve_identity_options(
 /// The transport of the listener `index`: plain TCP, TLS without client
 /// certificate, or TLS with pinned client certificates.
 fn resolve_transport(acc: &mut Accumulator, index: usize, name: &str) -> ListenerTransport {
+    let client_certificates = acc.listeners[index].require_certificate == Some(true);
+    for line in std::mem::take(&mut acc.listeners[index].client_ca_lines) {
+        if client_certificates {
+            acc.errors.push(format!(
+                "{name}: `{line}` is not read: client certificates are checked with `cafile` and `mqttiumd_identities`"
+            ));
+        } else {
+            acc.warnings.push(format!(
+                "{name}: `{line}` has no effect: the listener asks for no client certificate"
+            ));
+        }
+    }
     let listener = &acc.listeners[index];
     let any_tls = listener.certfile.is_some()
         || listener.keyfile.is_some()
         || listener.cafile.is_some()
         || listener.identities.is_some()
-        || listener.require_certificate.is_some()
+        || listener.require_certificate == Some(true)
         || listener.tls_version.is_some();
     if !any_tls {
         return ListenerTransport::Plain;
@@ -2967,7 +3521,19 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     if let Err(err) = parse_file(&mut acc, path, 0) {
         acc.errors.push(err);
     }
+    Ok(resolve(acc))
+}
 
+/// The configuration of a broker without a file: that of an empty one, as
+/// for Mosquitto. Anonymous clients of this machine on port 1883, the store
+/// in memory, the journal on standard error.
+#[must_use]
+pub fn without_a_file() -> Option<ParsedConfig> {
+    resolve(Accumulator::default()).1
+}
+
+/// The configuration that the lines read say.
+fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
     let listeners = resolve_listeners(&mut acc);
     resolve_security(&mut acc, &listeners);
     let storage_by_persistence = acc.explicit_storage_mode.is_none()
@@ -3029,7 +3595,7 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     if let Some(parsed) = &parsed {
         report.launch_requires = parsed.launch_requires();
     }
-    Ok((report, parsed))
+    (report, parsed)
 }
 
 #[cfg(test)]
@@ -3290,7 +3856,7 @@ log_dest file ./events.jsonl
 
     /// `log_timestamp` decides whether journal records carry `time` (on
     /// without it, as in Mosquitto); `log_timestamp_format` is accepted and
-    /// not applied, and its report says the time stays RFC 3339 UTC.
+    /// not applied, and the start says that the time stays RFC 3339 UTC.
     #[test]
     fn log_timestamp_is_applied_and_its_format_is_not() {
         let dir = temp_dir("log-timestamp");
@@ -3318,6 +3884,7 @@ log_dest file ./events.jsonl
                 .find(|r| r.directive == "log_timestamp_format")
                 .unwrap();
             assert_eq!(format.status, DirectiveStatus::Translated);
+            assert!(report.warnings.iter().any(|w| w.contains("not applied")));
             assert!(
                 format.reason.contains("not applied") && format.reason.contains("RFC 3339 UTC"),
                 "{}",
@@ -3385,6 +3952,264 @@ log_dest file ./events.jsonl
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A line of an ordinary file that asks for what this broker does starts
+    /// it. One that changes nothing though it asks for something is said at
+    /// the start; one that asks for what the broker does not do is refused
+    /// with its reason.
+    #[test]
+    fn a_line_that_asks_for_what_the_broker_does_is_accepted() {
+        use DirectiveStatus::{Blocking, Equivalent, Translated};
+        let dir = temp_dir("lines-already-true");
+        for (line, status, reason) in [
+            ("set_tcp_nodelay true", Equivalent, "on every connection"),
+            ("set_tcp_nodelay 1", Equivalent, "on every connection"),
+            ("set_tcp_nodelay false", Translated, "all the same"),
+            ("set_tcp_nodelay yes", Blocking, "`true` or `false`"),
+            ("queue_qos0_messages false", Equivalent, "is not kept"),
+            (
+                "queue_qos0_messages true",
+                Blocking,
+                "keeps no QoS 0 message",
+            ),
+            ("queue_qos0_messages 1", Blocking, "keeps no QoS 0 message"),
+            ("allow_duplicate_messages 0", Equivalent, "one copy"),
+            ("allow_duplicate_messages true", Translated, "all the same"),
+            ("upgrade_outgoing_qos false", Equivalent, "the lower of"),
+            ("upgrade_outgoing_qos true", Blocking, "the lower of"),
+            ("use_username_as_clientid false", Equivalent, "ClientID"),
+            ("use_username_as_clientid true", Blocking, "ClientID"),
+            ("autosave_on_changes false", Equivalent, "not counted"),
+            (
+                "autosave_on_changes true",
+                Translated,
+                "before it is acknowledged",
+            ),
+            (
+                "disable_client_cert_date_checks false",
+                Equivalent,
+                "are checked",
+            ),
+            (
+                "disable_client_cert_date_checks true",
+                Blocking,
+                "always checks",
+            ),
+            ("enable_control_api false", Equivalent, "no `$CONTROL`"),
+            ("enable_control_api true", Blocking, "no `$CONTROL`"),
+            ("proxy_protocol_v2_require_tls false", Equivalent, "PROXY"),
+            ("proxy_protocol_v2_require_tls true", Blocking, "PROXY"),
+            ("max_inflight_bytes 0", Equivalent, "no such bound"),
+            (
+                "max_inflight_bytes 1000",
+                Blocking,
+                "`max_inflight_messages`",
+            ),
+            ("max_inflight_bytes many", Blocking, "number of bytes"),
+            ("memory_limit 0", Equivalent, "no such bound"),
+            ("memory_limit 1000000", Blocking, "whole memory"),
+            ("max_topic_alias 0", Equivalent, "announced to it is 0"),
+            ("max_topic_alias 10", Translated, "announced to it is 0"),
+            ("max_topic_alias 65536", Blocking, "0..=65535"),
+            ("max_topic_alias_broker 0", Equivalent, "without an alias"),
+            ("max_topic_alias_broker 10", Translated, "without an alias"),
+            ("packet_buffer_size 4096", Translated, "4096 bytes"),
+            ("packet_buffer_size 255", Blocking, "256..=65535"),
+            ("websockets_log_level 0", Translated, "`log_type`"),
+            ("retry_interval 20", Translated, "as in Mosquitto 2.1"),
+            ("dhparamfile dh.pem", Translated, "as in Mosquitto 2.1"),
+            ("crlfile crl.pem", Translated, "no client certificate"),
+            ("capath certs", Translated, "no client certificate"),
+            (
+                "require_certificate false",
+                Equivalent,
+                "no client certificate",
+            ),
+            ("log_type subscribe", Translated, "names a subscription"),
+            ("log_type unsubscribe", Translated, "names a subscription"),
+            ("log_type websockets", Translated, "no WebSocket listener"),
+            ("log_type none", Equivalent, "no journal"),
+            ("log_type internal", Blocking, "unsupported log_type"),
+            (
+                "retained_persistence maybe",
+                Blocking,
+                "retained_persistence expects",
+            ),
+        ] {
+            let (report, parsed) = check(
+                &dir,
+                "m.conf",
+                &format!("listener 1883 127.0.0.1\nallow_anonymous true\n{line}\n"),
+            );
+            assert_eq!(report.ok, status != Blocking, "{line}: {:?}", report.errors);
+            assert_eq!(parsed.is_some(), report.ok, "{line}");
+            let name = line.split(' ').next().unwrap();
+            let got = report.reports.iter().find(|r| r.directive == name).unwrap();
+            assert_eq!(got.status, status, "{line}: {}", got.reason);
+            assert!(got.reason.contains(reason), "{line}: {}", got.reason);
+            assert_eq!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(name) || w.contains(line)),
+                status == Translated,
+                "{line}: {:?}",
+                report.warnings
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `crlfile` and `capath` serve to check client certificates: a listener
+    /// that asks for them would lose their effect, and is refused.
+    #[test]
+    fn a_list_of_revoked_certificates_is_never_passed_over() {
+        let dir = temp_dir("revoked-certificates");
+        for line in ["crlfile crl.pem", "capath certs"] {
+            let name = line.split(' ').next().unwrap();
+            let named = |texts: &[String]| texts.iter().any(|text| text.contains(name));
+            let tls =
+                "listener 8883 127.0.0.1\nallow_anonymous true\ncertfile s.pem\nkeyfile k.pem\n";
+            let (report, _) = check(&dir, "m.conf", &format!("{tls}{line}\n"));
+            assert!(report.ok && named(&report.warnings), "{:?}", report.errors);
+            let pinned = "listener 8883 127.0.0.1\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate true\nmqttiumd_identities ids.json\n";
+            for body in [
+                format!("{pinned}{line}\n"),
+                pinned.replace("certfile", &format!("{line}\ncertfile")),
+                // It would belong to no listener.
+                format!("{line}\nlistener 1883 127.0.0.1\n"),
+            ] {
+                let (report, parsed) = check(&dir, "m.conf", &body);
+                assert!(parsed.is_none() && named(&report.errors), "{body}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `log_type none` takes back what the lines above it ask for; one below
+    /// it asks again. The destinations are left as written.
+    #[test]
+    fn log_type_none_takes_back_the_lines_above_it() {
+        let own = "listener 1883\nlog_dest stdout\n";
+        for (lines, none, level) in [
+            ("log_type none\n", true, None),
+            ("log_type all\nlog_type none\n", true, None),
+            (
+                "log_type all\nlog_type none\nlog_type error\n",
+                false,
+                Some(Level::Ops),
+            ),
+            (
+                "log_type none\nlog_type subscribe\n",
+                false,
+                Some(Level::Ops),
+            ),
+            ("log_type none\nlog_type debug\n", false, Some(Level::Audit)),
+        ] {
+            let parsed = accepted("log-type-none", &format!("{own}{lines}"));
+            assert_eq!(parsed.settings.log_type_none, none, "{lines}");
+            assert_eq!(parsed.sinks, [Target::Stdout], "{lines}");
+            if let Some(level) = level {
+                assert_eq!(parsed.event_level, level, "{lines}");
+            }
+        }
+    }
+
+    /// `socket_domain` leaves a listener the addresses of one family. An
+    /// address of the other one is refused, as is a line that no listener
+    /// started here would read; a broker without a listener of its own serves
+    /// both loopback addresses all the same, as Mosquitto does.
+    #[test]
+    fn a_listener_binds_one_family() {
+        let bind = |lines: &str| accepted("family", lines).listeners[0].bind.clone();
+        let at = |ip: &str| BindTo::Address(ip.parse().unwrap());
+        let host = |family| BindTo::Host("localhost".to_owned(), Some(family));
+        assert_eq!(bind("listener 1884\nsocket_domain ipv4\n"), at("0.0.0.0"));
+        assert_eq!(bind("listener 1884\nsocket_domain ipv6\n"), at("::"));
+        assert_eq!(bind("socket_domain ipv6\nport 1884\n"), at("::"));
+        assert_eq!(
+            bind("listener 1884 localhost\nsocket_domain ipv4\n"),
+            host(Family::Ipv4)
+        );
+        assert_eq!(
+            bind("listener 1884 127.0.0.1\nsocket_domain ipv4\n"),
+            at("127.0.0.1")
+        );
+        let (report, parsed) = parse("family-local", "socket_domain ipv4\n");
+        assert_eq!(parsed.unwrap().listeners[0].bind, BindTo::Loopback);
+        assert!(
+            report.warnings[0].contains("no effect"),
+            "{:?}",
+            report.warnings
+        );
+        for (lines, why) in [
+            (
+                "listener 1884 127.0.0.1\nsocket_domain ipv6\n",
+                "its address is",
+            ),
+            (
+                "socket_domain ipv4\nlistener 1884\n",
+                "applies to no listener",
+            ),
+        ] {
+            let report = refused("family-refused", lines);
+            assert!(
+                report.errors.iter().any(|e| e.contains(why)),
+                "{:?}",
+                report.errors
+            );
+        }
+        refused("family-unknown", "listener 1884\nsocket_domain unix\n");
+    }
+
+    /// `log_type subscribe` keeps the level that another line asks for,
+    /// before it or after it.
+    #[test]
+    fn log_type_subscribe_lowers_no_level() {
+        let dir = temp_dir("log-type-subscribe");
+        for (lines, level) in [
+            ("log_type subscribe\n", Level::Ops),
+            ("log_type debug\nlog_type subscribe\n", Level::Audit),
+            ("log_type unsubscribe\nlog_type all\n", Level::Audit),
+        ] {
+            let (_, parsed) = check(
+                &dir,
+                "m.conf",
+                &format!("listener 1883 127.0.0.1\nallow_anonymous true\n{lines}"),
+            );
+            assert_eq!(parsed.unwrap().event_level, level, "{lines:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `retained_persistence` is another name of `persistence`: the last of
+    /// the two lines decides.
+    #[test]
+    fn retained_persistence_is_persistence() {
+        let dir = temp_dir("retained-persistence");
+        for (lines, durable) in [
+            ("retained_persistence true\n", true),
+            ("retained_persistence false\n", false),
+            ("persistence false\nretained_persistence true\n", true),
+            ("retained_persistence true\npersistence false\n", false),
+        ] {
+            let (report, parsed) = check(
+                &dir,
+                "m.conf",
+                &format!(
+                    "listener 1883 127.0.0.1\nallow_anonymous true\npersistence_location {}\n{lines}",
+                    dir.display()
+                ),
+            );
+            assert!(report.ok, "{lines:?}: {:?}", report.errors);
+            assert_eq!(
+                parsed.unwrap().storage_mode == StorageMode::Durable,
+                durable,
+                "{lines:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// `max_connections` belongs to the listener it follows (a listener
     /// setting in Mosquitto); the broker's bound is their sum.
     #[test]
@@ -3419,7 +4244,7 @@ log_dest file ./events.jsonl
             assert!(report.ok, "{lines}: {:?}", statuses(&report));
             let listeners = parsed.unwrap().listeners;
             let asked = listeners.into_iter().map(|listener| listener.websocket);
-            (asked.collect::<Vec<_>>(), report.reports)
+            (asked.collect::<Vec<_>>(), report)
         };
         let asks = |request_bytes, origins: &[&str]| {
             Some(WebSocket {
@@ -3437,10 +4262,22 @@ log_dest file ./events.jsonl
         );
         let both = asks(65_535, &["https://a", "https://b:8443"]);
         assert_eq!(asked, [both, asks(65_535, &[]), None]);
-        let (asked, reports) = websocket("websockets_origin https://a\npacket_buffer_size 256\n");
+        assert_eq!(
+            websocket("protocol websockets\npacket_buffer_size 256\n")
+                .1
+                .warnings,
+            [""; 0]
+        );
+        let (asked, report) = websocket("websockets_origin https://a\npacket_buffer_size 256\n");
         assert_eq!(asked, [None]);
-        let origin = reports.iter().find(|r| r.directive == "websockets_origin");
+        let mut lines = report.reports.iter();
+        let origin = lines.find(|r| r.directive == "websockets_origin");
         assert!(origin.unwrap().reason.contains("no effect"), "{origin:?}");
+        let [origin, size] = &report.warnings[..] else {
+            panic!("{:?}", report.warnings);
+        };
+        assert!(origin.starts_with("websockets_origin https://a: no effect"));
+        assert!(size.starts_with("packet_buffer_size 256: no listener"));
         for (line, why) in [
             ("protocol http_api", "`mqtt` or `websockets`"),
             ("packet_buffer_size 255", "256..=65535"),
@@ -4163,6 +5000,128 @@ log_dest file ./events.jsonl
         report
     }
 
+    /// A comment after a value changes nothing where Mosquitto does not read
+    /// it: the line has the status and the reason of the bare one, served or
+    /// refused.
+    #[test]
+    fn a_comment_after_a_value_changes_nothing() {
+        let lines = [
+            "allow_anonymous true",
+            "allow_duplicate_messages true",
+            "allow_zero_length_clientid true",
+            "autosave_interval 30",
+            "autosave_on_changes false",
+            "check_retain_source true",
+            "connection_messages true",
+            "disable_client_cert_date_checks true",
+            "enable_control_api false",
+            "global_max_clients 100",
+            "global_max_connections 100",
+            "listener 1884",
+            "listener 1884 127.0.0.1",
+            "listener_allow_anonymous true",
+            "log_dest stdout",
+            "log_facility 5",
+            "log_timestamp true",
+            "log_type error",
+            "max_connections 10",
+            "max_inflight_bytes 0",
+            "max_inflight_messages 20",
+            "max_keepalive 120",
+            "max_packet_size 1000",
+            "max_qos 1",
+            "max_queued_bytes 0",
+            "max_queued_messages 1000",
+            "max_topic_alias 10",
+            "max_topic_alias_broker 10",
+            "memory_limit 0",
+            "message_size_limit 1000",
+            "packet_buffer_size 4096",
+            "per_listener_settings true",
+            "persistence false",
+            "persistent_client_expiration 1d",
+            "port 1884",
+            "protocol mqtt",
+            "proxy_protocol_v2_require_tls false",
+            "queue_qos0_messages true",
+            "require_certificate false",
+            "retain_available false",
+            "retained_persistence false",
+            "set_tcp_nodelay true",
+            "socket_domain ipv4",
+            "sys_interval 0",
+            "upgrade_outgoing_qos false",
+            "use_identity_as_username false",
+            "use_subject_as_username false",
+            "use_username_as_clientid false",
+            "websockets_headers_size 4096",
+            "websockets_log_level 0",
+        ];
+        for name in COMMENT_ALLOWED {
+            assert!(
+                lines.iter().any(|l| l.split(' ').next() == Some(name)),
+                "{name} is not played"
+            );
+        }
+        let said = |line: &str| {
+            let (report, _) = parse("comment", &format!("listener 1883\n{line}\n"));
+            let of_line: Vec<_> = report
+                .reports
+                .into_iter()
+                .filter(|r| r.line == 2)
+                .map(|r| (r.status, r.reason))
+                .collect();
+            assert!(!of_line.is_empty(), "{line}");
+            (of_line, report.warnings)
+        };
+        for line in lines {
+            for comment in [" # why", "   #why", " #", " # one # two"] {
+                assert_eq!(
+                    said(&format!("{line}{comment}")),
+                    said(line),
+                    "{line}{comment}"
+                );
+            }
+        }
+    }
+
+    /// Where Mosquitto reads the line to its end, `#` is a character of the
+    /// value; and it is one inside a word.
+    #[test]
+    fn a_comment_is_part_of_a_value_that_is_a_whole_line() {
+        let open = "listener 1884\nallow_anonymous true\n";
+        let dir = temp_dir("comment-kept");
+        let journal = dir.join("a # b.log");
+        let parsed = accepted(
+            "comment-path",
+            &format!(
+                "{open}persistence true\npersistence_location data # 1/\nlog_dest file {}\n",
+                journal.display()
+            ),
+        );
+        assert_eq!(parsed.events.unwrap(), journal);
+        assert!(
+            parsed
+                .db
+                .as_ref()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("data # 1"),
+            "{:?}",
+            parsed.db
+        );
+        for line in [
+            "allow_anonymous # true",
+            "allow_anonymous true# why",
+            "allow_anonymous true yes # why",
+            "accept_protocol_versions 4 # not 3",
+            "mqttiumd_io_threads 2 # why",
+        ] {
+            refused("comment-refused", &format!("listener 1884\n{line}\n"));
+        }
+    }
+
     /// With `per_listener_settings true`, a rule belongs to the listener that
     /// its own file names last, by `listener`, `port` or `bind_address`, as in
     /// Mosquitto 2.1.4 on the same files. A rule of no listener is refused, as
@@ -4170,11 +5129,17 @@ log_dest file ./events.jsonl
     /// does not follow.
     #[test]
     fn a_rule_belongs_to_the_listener_that_its_file_names_last() {
+        for open in ["allow_anonymous true\n", "listener_allow_anonymous true\n"] {
+            entered_by_a_rule_of_its_listener(open);
+        }
+    }
+
+    /// Who enters with the line `open` at each place of a file.
+    fn entered_by_a_rule_of_its_listener(open: &str) {
         let own = "per_listener_settings true\n";
         let a = "listener 1884 127.0.0.1\n";
         let b = "listener 1885 127.0.0.1\n";
         let default = "port 1885\nbind_address 127.0.0.1\n";
-        let open = "allow_anonymous true\n";
         let files: [&[&str]; 4] = [&[], &[open], &[a, open], &[b]];
         // The main file, the included ones, and the ports that anonymous
         // clients enter: none of them, where the start is refused.
@@ -4322,7 +5287,7 @@ log_dest file ./events.jsonl
                 ),
                 (8884, BindTo::Every, Some(TlsFloor::Tls12)),
                 (8885, BindTo::Every, Some(TlsFloor::Tls13)),
-                (1884, BindTo::Host("localhost".to_owned()), None),
+                (1884, BindTo::Host("localhost".to_owned(), None), None),
             ]
         );
         // `allow_anonymous` is the broker's without per_listener_settings.
@@ -4418,6 +5383,218 @@ log_dest file ./events.jsonl
         assert!(late.reports.iter().any(
             |r| r.directive == "per_listener_settings" && r.status == DirectiveStatus::Blocking
         ));
+        // `false` changes no scope, wherever it is.
+        accepted(
+            "late-false",
+            "allow_anonymous true\nper_listener_settings false\nlistener 1883\n",
+        );
+    }
+
+    /// Every mix of `per_listener_settings`, `allow_anonymous` before and
+    /// after the listeners, and `listener_allow_anonymous`: who gets in
+    /// without a User Name, as Mosquitto 2.1.4 decides it on the same files.
+    /// A listener's own line goes before the broker's; without a line it is
+    /// closed. Two lines about one listener that contradict each other are
+    /// refused, where Mosquitto keeps the last.
+    #[test]
+    fn a_listener_of_its_own_mind_on_anonymous_clients() {
+        const VALUES: [Option<bool>; 3] = [None, Some(false), Some(true)];
+        let line = |name: &str, value: Option<bool>| {
+            value.map_or_else(String::new, |value| format!("{name} {value}\n"))
+        };
+        let contradict = |a: Option<bool>, b: Option<bool>| a.is_some() && b.is_some() && a != b;
+        let dir = temp_dir("own-anonymous");
+        let mut started = 0;
+        for mix in 0..3_usize.pow(6) {
+            let value = |place: u32| VALUES[mix / 3_usize.pow(place) % 3];
+            let (scoped, before) = (value(0), value(1));
+            let (first, after_first) = (value(2), value(3));
+            let (second, after_second) = (value(4), value(5));
+            let body = [
+                line("per_listener_settings", scoped),
+                line("allow_anonymous", before),
+                "listener 1883 127.0.0.1\n".to_owned(),
+                line("listener_allow_anonymous", first),
+                line("allow_anonymous", after_first),
+                "listener 1884 127.0.0.1\n".to_owned(),
+                line("listener_allow_anonymous", second),
+                line("allow_anonymous", after_second),
+            ]
+            .concat();
+            let expected = if scoped == Some(true) {
+                (before.is_none()
+                    && !contradict(first, after_first)
+                    && !contradict(second, after_second))
+                .then(|| [first.or(after_first), second.or(after_second)])
+            } else {
+                let broker = after_second.or(after_first).or(before);
+                Some([first.or(broker), second.or(broker)])
+            }
+            .map(|listeners| listeners.map(|value| value == Some(true)));
+            let (report, parsed) = check(&dir, "m.conf", &body);
+            let got = parsed.map(|parsed| {
+                assert_eq!(parsed.auth.len(), 2);
+                [0, 1].map(|index| {
+                    let open = parsed.auth[index].allow_anonymous;
+                    assert_eq!(parsed.listeners[index].security.allow_anonymous, Some(open));
+                    open
+                })
+            });
+            assert_eq!(got, expected, "{body}{:?}", report.errors);
+            started += usize::from(got.is_some());
+        }
+        // 486 without `per_listener_settings true`, and 7 mixes of 9 on each
+        // of two listeners with it.
+        assert_eq!(started, 486 + 49);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `listener_allow_anonymous` belongs to the listener that it follows:
+    /// refused without one, or when two lines of a listener contradict each
+    /// other. The report of an `allow_anonymous false` speaks of the
+    /// listeners that it decides for.
+    #[test]
+    fn listener_allow_anonymous_needs_its_listener() {
+        for (body, reason) in [
+            ("listener_allow_anonymous true\n", "follows the `listener`"),
+            (
+                "listener_allow_anonymous true\nlistener 1883\n",
+                "follows the `listener`",
+            ),
+            (
+                "listener_allow_anonymous false\nport 1883\n",
+                "follows the `listener`",
+            ),
+            (
+                "listener 1883\nlistener_allow_anonymous yes\n",
+                "`true` or `false`",
+            ),
+            (
+                "listener 1883\nlistener_allow_anonymous false\nlistener_allow_anonymous true\n",
+                "says the contrary",
+            ),
+            (
+                "listener 1883\nlistener_allow_anonymous true\nlistener_allow_anonymous false\n",
+                "says the contrary",
+            ),
+        ] {
+            let report = refused("own-anonymous-refused", body);
+            assert!(
+                report.reports.iter().any(|r| {
+                    r.directive == "listener_allow_anonymous"
+                        && r.status == DirectiveStatus::Blocking
+                        && r.reason.contains(reason)
+                }),
+                "{body}: {:?}",
+                report.reports
+            );
+        }
+        let port = accepted(
+            "own-anonymous-port",
+            "port 1883\nlistener_allow_anonymous 1\n",
+        );
+        assert_eq!(port.listeners[0].security.allow_anonymous, Some(true));
+
+        let said = |body: &str| -> Vec<String> {
+            accepted("own-anonymous-said", body)
+                .reports
+                .into_iter()
+                .filter(|r| r.directive.ends_with("allow_anonymous"))
+                .map(|r| r.reason)
+                .collect()
+        };
+        let open = "listener 1883\nlistener_allow_anonymous true\n";
+        let one = said(&format!("allow_anonymous false\n{open}"));
+        assert!(one[0].contains("each listener has its own"), "{one:?}");
+        assert!(one[1].contains("accepted on this listener"), "{one:?}");
+        let two = said(&format!("allow_anonymous false\n{open}listener 1884\n"));
+        assert!(two[0].contains("no client can connect"), "{two:?}");
+        let closed = said("allow_anonymous true\nlistener 1883\nlistener_allow_anonymous false\n");
+        assert!(closed[1].contains("no client can connect"), "{closed:?}");
+    }
+
+    /// A pinned-certificate listener takes no anonymous client: its own line
+    /// decides, not the broker's.
+    #[test]
+    fn a_pinned_listener_reads_its_own_anonymous_line() {
+        let pinned = "listener 8883\ncertfile s.pem\nkeyfile k.pem\ncafile ca.pem\nrequire_certificate true\nmqttiumd_identities ids.json\n";
+        accepted(
+            "pinned-own-false",
+            &format!("allow_anonymous true\n{pinned}listener_allow_anonymous false\n"),
+        );
+        let report = refused(
+            "pinned-own-true",
+            &format!("allow_anonymous false\n{pinned}listener_allow_anonymous true\n"),
+        );
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("cannot be combined with pinned client certificates")),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    /// `accept_protocol_versions`: each list of Mosquitto's own test that
+    /// leaves a version this broker serves starts it, whatever the order and
+    /// the blanks, and says that MQTT 3.1 is not served when it is asked for.
+    #[test]
+    fn the_versions_that_a_listener_accepts() {
+        for (list, v311, v5) in [
+            ("3,4,5", true, true),
+            ("5,4,3", true, true),
+            ("3 ,4, 5", true, true),
+            (",   3   ,    4  ,   5    ", true, true),
+            ("4", true, false),
+            ("5", false, true),
+            ("3,4", true, false),
+            ("3,5", false, true),
+            ("4\t5", true, true),
+        ] {
+            let (report, parsed) = parse(
+                "versions",
+                &format!(
+                    "listener 1883\nallow_anonymous true\naccept_protocol_versions {list}\nlistener 1884\n"
+                ),
+            );
+            let parsed = parsed.unwrap_or_else(|| panic!("{list}: {:?}", report.reports));
+            assert_eq!(
+                parsed
+                    .listeners
+                    .iter()
+                    .map(|l| l.versions)
+                    .collect::<Vec<_>>(),
+                [Versions { v311, v5 }, Versions::default()],
+                "{list}"
+            );
+            assert_eq!(
+                report.warnings.iter().any(|w| w.contains("MQTT 3.1 (3)")),
+                list.contains('3'),
+                "{list}: {:?}",
+                report.warnings
+            );
+        }
+        for (body, reason) in [
+            ("listener 1883\naccept_protocol_versions 3\n", "nobody"),
+            ("listener 1883\naccept_protocol_versions ,\n", "a list of"),
+            ("listener 1883\naccept_protocol_versions 4,6\n", "a list of"),
+            ("listener 1883\naccept_protocol_versions 45\n", "a list of"),
+            (
+                "accept_protocol_versions 4\nlistener 1883\n",
+                "follows the `listener`",
+            ),
+        ] {
+            let report = refused("versions-refused", body);
+            assert!(
+                report
+                    .reports
+                    .iter()
+                    .any(|r| r.status == DirectiveStatus::Blocking && r.reason.contains(reason)),
+                "{body}: {:?}",
+                report.reports
+            );
+        }
     }
 
     /// TLS: the floor values, the pinned-certificate listener alone, TLS

@@ -945,6 +945,7 @@ fn peer_with_budget(
             window: runtime.limits.settings.window(),
             keep_alive: 0,
             version: None,
+            bridge: false,
             connected: false,
             pending: false,
             will_managed: false,
@@ -13111,6 +13112,9 @@ mod release_requested;
 mod reload_held_gone;
 #[path = "runtime_tests/reload_progress.rs"]
 mod reload_progress;
+#[cfg(not(loom))]
+#[path = "runtime_tests/reload_reading.rs"]
+mod reload_reading;
 #[path = "runtime_tests/reload_replays.rs"]
 mod reload_replays;
 #[cfg(not(loom))]

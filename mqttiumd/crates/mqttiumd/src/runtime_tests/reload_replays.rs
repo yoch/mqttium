@@ -254,7 +254,10 @@ fn a_held_connect_is_carried_into_the_next_event(second: SecondFile) {
         write_config_of(directory, lines, Some("user alice\ntopic read nothing/x\n"));
         runtime.reload.request.raise();
         runtime.turn_at(Instant::now()).unwrap();
-        assert!(runtime.reload.pending, "the second SIGHUP was not kept");
+        assert!(
+            runtime.reload.pending.is_some(),
+            "the second SIGHUP was not kept"
+        );
         let first = runtime.reload.generation + 1;
         let admitted = |r: &Runtime<'_>| {
             r.session_requests
@@ -281,7 +284,7 @@ fn a_held_connect_is_carried_into_the_next_event(second: SecondFile) {
         // The pass that ended the first event began the second.
         runtime.reload.test_deferrals = u32::MAX;
         assert!(
-            runtime.reload.event.is_some() && !runtime.reload.pending,
+            runtime.reload.event.is_some() && runtime.reload.pending.is_none(),
             "the second event did not begin with the first's end"
         );
         let refused = !records(directory, "credentials_refused").is_empty();
@@ -940,7 +943,7 @@ fn a_will_due_during_an_event_is_published_once_the_event_ends() {
         // The store answers: the event ends, no other request comes.
         runtime.reload.test_deferrals = 0;
         turns_until(runtime, Instant::now, |r| r.reload.event.is_none());
-        assert!(!runtime.reload.pending);
+        assert!(runtime.reload.pending.is_none());
         assert!(
             !quiet_for(runtime, &mut watcher, Duration::from_secs(3)),
             "the Will was not published once the event ended"
@@ -1073,7 +1076,10 @@ fn a_second_sighup_pending_at_the_first_events_end_completes_as_generation_two()
             "a read failed"
         );
         assert_eq!(runtime.reload.generation, 2);
-        assert!(!runtime.reload.pending, "a request is still pending");
+        assert!(
+            runtime.reload.pending.is_none(),
+            "a request is still pending"
+        );
         assert!(runtime.reload.event.is_none());
     });
 }

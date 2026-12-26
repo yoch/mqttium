@@ -24,6 +24,7 @@ pub(crate) use line::Line;
 pub(crate) use shorten::insert_text;
 use sink::{Sink, Target};
 use suspension::{Attendant, Repair, Suspension};
+pub(crate) use wall_time::day;
 
 /// The mode of a journal file: the broker's records are its own.
 const FILE_MODE: u32 = 0o600;
@@ -130,6 +131,8 @@ const OPS_KINDS: &[&str] = &[
     "authorization_refused",
     "barrier_hit",
     "barrier_released",
+    "certificate_reload_failed",
+    "certificate_reloaded",
     "closed_receipts_collected",
     "connect_busy",
     "connect_validated",
@@ -161,6 +164,7 @@ const OPS_KINDS: &[&str] = &[
     "receipt_policy",
     "receipt_window_pressure",
     "restart_required",
+    "save_without_effect",
     "session_changed",
     "session_clock_anchor",
     "session_clock_checkpoint",
@@ -175,6 +179,7 @@ const OPS_KINDS: &[&str] = &[
     "shutdown_incomplete",
     "shutdown_progress",
     "shutdown_step",
+    "signal_not_served",
     "sqlite_configuration",
     "starting",
     "startup_or_runtime_refused",

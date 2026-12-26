@@ -7,6 +7,8 @@
 //! Users and passwords are made up for the tests.
 #[path = "support/journal.rs"]
 mod journal;
+#[path = "support/passwords.rs"]
+mod passwords;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -15,7 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use mqttiumd::auth::passwd::pbkdf2_sha512;
+use passwords::passwd_line;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -35,32 +37,6 @@ impl Drop for Broker {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-/// A `$7$` line as `mosquitto_passwd` writes it; `salt` varies the line of
-/// one password.
-fn passwd_line(user: &str, password: &str, salt: u8) -> String {
-    let salt: Vec<u8> = (0..64u8)
-        .map(|i| i.wrapping_mul(7).wrapping_add(salt))
-        .collect();
-    let digest = pbkdf2_sha512(password.as_bytes(), &salt, 1_000);
-    format!("{user}:$7$1000${}${}", base64(&salt), base64(&digest[..]))
 }
 
 impl Broker {
@@ -445,6 +421,33 @@ fn anonymous_off_closes_without_will() {
     assert!(done.contains("\"closed_sessions\":1"), "{done}");
     let (_, ack) = open(broker.addr, &connect("n", false, None, None));
     assert_eq!(ack, NOT_AUTHORIZED);
+}
+
+/// `listener_allow_anonymous` turned off closes the anonymous connections of
+/// its listener, whatever `allow_anonymous` says; a file whose two lines
+/// contradict each other opens nothing: the rules in force stay.
+#[test]
+fn a_listener_closed_to_anonymous_clients_closes_them() {
+    let users = [("watch", "w-pw", 2)];
+    let open_to_all = "allow_anonymous true\npassword_file @PASSWD@\n";
+    let broker = Broker::start(open_to_all, &users);
+    let (mut anon, ack) = open(broker.addr, &connect("n", true, None, None));
+    assert_eq!(ack, ACCEPTED);
+    broker.write_conf(0, &format!("listener_allow_anonymous false\n{open_to_all}"));
+    let done = broker.hup_until("policy_reload_completed", 1);
+    assert!(
+        closed_within(&mut anon, Duration::from_secs(2)),
+        "anonymous still connected"
+    );
+    assert!(done.contains("\"closed_sessions\":1"), "{done}");
+    let refused = || open(broker.addr, &connect("n", true, None, None)).1;
+    assert_eq!(refused(), NOT_AUTHORIZED);
+    broker.write_conf(
+        0,
+        &format!("listener_allow_anonymous false\nlistener_allow_anonymous true\n{open_to_all}"),
+    );
+    broker.hup_until("policy_reload_failed", 1);
+    assert_eq!(refused(), NOT_AUTHORIZED);
 }
 
 /// A user added to the password file connects after SIGHUP.

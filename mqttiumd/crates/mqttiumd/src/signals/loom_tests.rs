@@ -21,17 +21,17 @@ fn registry() -> Arc<Registry> {
     })
 }
 
-/// One run's ends of a route: its cancel flag and its reload request.
+/// One run's ends of a route: its cancel flag and its requests.
 struct Run {
     cancel: Cancel,
-    reload: ReloadRequest,
+    asked: Requests,
 }
 
 impl Run {
     fn new() -> Self {
         Self {
             cancel: Cancel::default(),
-            reload: ReloadRequest::default(),
+            asked: Requests::default(),
         }
     }
 
@@ -41,7 +41,7 @@ impl Run {
         Route {
             cancel: self.cancel.clone(),
             stop: StopWaiter::default(),
-            reload: self.reload.clone(),
+            asked: self.asked.clone(),
         }
     }
 
@@ -52,7 +52,7 @@ impl Run {
     /// Takes what reached the run: (reload asked, stopped).
     fn take(&self) -> (bool, bool) {
         (
-            self.reload.take(),
+            self.asked.reload.take(),
             self.cancel.swap(false, Ordering::SeqCst),
         )
     }
@@ -69,7 +69,7 @@ fn deliver_both(registry: &Registry, first_only: bool) {
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some((_, route)) = routes.first() {
                 if signal == Signal::SIGHUP {
-                    route.reload.raise();
+                    route.asked.reload.raise();
                 } else {
                     route.stop.stop(&route.cancel);
                 }
@@ -101,10 +101,10 @@ fn pending_signals(spawn_first: bool) {
             let number = registry.register(run.route());
             (number, spawn(&registry))
         };
-        run.reload.install(&wake);
+        run.asked.install(&wake);
         waiter.join().unwrap();
         assert!(
-            run.reload.raised() && run.stopped(),
+            run.asked.reload.raised() && run.stopped(),
             "pending signal lost: the run was not registered when it was taken"
         );
         registry.remove(number);
