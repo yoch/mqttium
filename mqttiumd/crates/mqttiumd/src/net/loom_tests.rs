@@ -23,7 +23,7 @@
 
 use super::*;
 use crate::delivery_shard::loom_tests::model;
-use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex};
+use crate::sync::{Arc, AtomicBool, AtomicU32, AtomicU64, Mutex};
 
 use Ordering::{Acquire, Relaxed, Release, SeqCst};
 
@@ -70,6 +70,8 @@ struct Conn {
     socket: Mutex<u32>,
     reading: AtomicBool,
     heard: AtomicU64,
+    /// Touched by both threads (`Conn::step`).
+    steps: AtomicU32,
 }
 
 impl Conn {
@@ -78,11 +80,22 @@ impl Conn {
             socket: Mutex::new(packets),
             reading: AtomicBool::new(false),
             heard: AtomicU64::new(heard),
+            steps: AtomicU32::new(0),
         })
+    }
+
+    /// Before a judgment, and before each step of a turn: Loom then begins the
+    /// judgment between any two of these steps. It would not otherwise: it
+    /// keeps the last access of an atomic alone, and the load that the record
+    /// begins with hides the mark that was read before it. `Relaxed`, it orders
+    /// nothing else.
+    fn step(&self) {
+        self.steps.fetch_add(1, Relaxed);
     }
 
     /// A read: takes one packet if the socket holds one.
     fn take(&self) -> bool {
+        self.step();
         let mut held = self.socket.lock().unwrap();
         let took = *held > 0;
         if took {
@@ -97,8 +110,14 @@ impl Conn {
         }
     }
 
+    fn clear_reading(&self, o: Orderings) {
+        self.step();
+        self.reading.store(false, o.clear);
+    }
+
     /// Records the packet heard, as `heard` value `value`.
     fn record(&self, o: Orderings, value: u64) {
+        self.step();
         match o.record {
             None => store_heard(&self.heard, value - 1),
             Some(order) => self.heard.store(value, order),
@@ -112,11 +131,12 @@ impl Conn {
         if self.take() {
             self.record(o, value);
         }
-        self.reading.store(false, o.clear);
+        self.clear_reading(o);
     }
 
     /// The coordinator: the mark, then `may_have_heard_since(mark)`.
     fn judge(&self, o: Orderings) -> (u64, bool) {
+        self.step();
         let mark = self.heard.load(o.mark);
         if *self.socket.lock().unwrap() > 0 {
             return (mark, true);
@@ -135,6 +155,7 @@ impl Conn {
     /// ("would block" when it is empty). `released`: the answer of the
     /// released code, which took a failed peek for an empty socket.
     fn judge_peeking(&self, interrupted: u32, released: bool) -> (u64, bool) {
+        self.step();
         let mark = self.heard.load(PRODUCT.mark);
         let mut left = interrupted;
         let mut peek = || -> io::Result<usize> {
@@ -181,7 +202,7 @@ fn takeover_look(turns: u32, room: u32, ends: Ends) {
             let (conn, lane) = (Arc::clone(&conn), Arc::clone(&lane));
             let stopped = Arc::clone(&stopped);
             loom::thread::spawn(move || {
-                let clear = || conn.reading.store(false, PRODUCT.clear);
+                let clear = || conn.clear_reading(PRODUCT);
                 for turn in 0..turns {
                     conn.set_reading(PRODUCT);
                     assert!(conn.take());
@@ -189,6 +210,7 @@ fn takeover_look(turns: u32, room: u32, ends: Ends) {
                     if ends == Ends::ClearsBeforeTheLane {
                         clear();
                     }
+                    conn.step();
                     let full = {
                         let mut lane = lane.lock().unwrap();
                         let full = *lane == room;
@@ -199,6 +221,7 @@ fn takeover_look(turns: u32, room: u32, ends: Ends) {
                         clear();
                     }
                     if full {
+                        conn.step();
                         stopped.store(true, Release);
                     }
                     clear();
