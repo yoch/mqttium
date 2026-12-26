@@ -1436,7 +1436,11 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         old.events != new.events || old.sinks != new.sinks || log_dest_none,
         "log_dest",
     );
-    check(old.event_level != new.event_level, "log_type");
+    let log_type_none = old.settings.log_type_none != new.settings.log_type_none;
+    check(
+        old.event_level != new.event_level || log_type_none,
+        "log_type",
+    );
     // The broker's bound follows from these and from its sessions, which
     // have their own directive.
     check(
@@ -1465,8 +1469,8 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
     );
     check(old.user != new.user, "user");
     let (s, t) = (&old.settings, &new.settings);
-    // `log_dest none` is a setting named with `log_dest` above.
-    let mut named = log_dest_none;
+    // These two settings are named above, with the lines they come from.
+    let mut named = log_dest_none || log_type_none;
     named |= check(
         s.applied().window() != t.applied().window(),
         "max_inflight_messages",

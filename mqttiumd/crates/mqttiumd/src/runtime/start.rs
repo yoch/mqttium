@@ -384,11 +384,12 @@ fn prepare_listeners(
                 true,
             ),
             BindTo::Address(ip) => (vec![SocketAddr::new(*ip, port)], false),
-            BindTo::Host(host) => {
+            BindTo::Host(host, family) => {
                 let mut addresses: Vec<SocketAddr> = (host.as_str(), port)
                     .to_socket_addrs()
                     .map(Iterator::collect)
                     .unwrap_or_default();
+                addresses.retain(|address| family.is_none_or(|only| only.has(address.ip())));
                 // IPv4 first, then IPv6, each once.
                 addresses.sort_by_key(|address| (matches!(address.ip(), IpAddr::V6(_)), *address));
                 addresses.dedup();
@@ -656,7 +657,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         .limits
         .with_settings(settings)
         .within_sessions(&settings.capacities);
-    let quiet = config.settings.quiet;
+    let quiet = config.settings.log_type_none;
     let journal = crate::events::Journal {
         file: config.events.clone().filter(|_| !quiet),
         sinks: if quiet {

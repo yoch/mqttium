@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -171,6 +171,29 @@ pub struct ParsedListener {
     pub max_connections: Option<usize>,
 }
 
+/// `socket_domain`: the one family of addresses a listener binds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Family {
+    Ipv4,
+    Ipv6,
+}
+
+impl Family {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "IPv4",
+            Self::Ipv6 => "IPv6",
+        }
+    }
+
+    /// Whether `address` is of this family.
+    #[must_use]
+    pub const fn has(self, address: IpAddr) -> bool {
+        address.is_ipv6() == matches!(self, Self::Ipv6)
+    }
+}
+
 /// Where a listener binds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BindTo {
@@ -179,8 +202,9 @@ pub enum BindTo {
     Every,
     /// A literal address.
     Address(IpAddr),
-    /// A host name, resolved at start-up: every address it resolves to.
-    Host(String),
+    /// A host name, resolved at start-up: every address it resolves to, or
+    /// those of one family (`socket_domain`).
+    Host(String, Option<Family>),
     /// Mosquitto's local-only mode (no listener configured): the loopback
     /// addresses 127.0.0.1 and ::1.
     Loopback,
@@ -193,8 +217,29 @@ impl BindTo {
         match self {
             Self::Every => "every interface (IPv4 and IPv6)".to_owned(),
             Self::Address(ip) => format!("address {ip}"),
-            Self::Host(host) => format!("every address of `{host}` (resolved at start-up)"),
+            Self::Host(host, None) => {
+                format!("every address of `{host}` (resolved at start-up)")
+            }
+            Self::Host(host, Some(family)) => format!(
+                "every {} address of `{host}` (resolved at start-up)",
+                family.name()
+            ),
             Self::Loopback => "the loopback addresses 127.0.0.1 and ::1".to_owned(),
+        }
+    }
+
+    /// The addresses of one family among these, for a listener that a line
+    /// names.
+    fn only(self, family: Family) -> Result<Self, String> {
+        match (self, family) {
+            (Self::Every, Family::Ipv4) => Ok(Self::Address(Ipv4Addr::UNSPECIFIED.into())),
+            (Self::Every, Family::Ipv6) => Ok(Self::Address(Ipv6Addr::UNSPECIFIED.into())),
+            (Self::Host(host, _), _) => Ok(Self::Host(host, Some(family))),
+            (Self::Address(ip), _) if !family.has(ip) => Err(format!(
+                "`socket_domain` asks for {} and its address is {ip}",
+                family.name()
+            )),
+            (own, _) => Ok(own),
         }
     }
 }
@@ -337,6 +382,8 @@ struct ListenerAcc {
     origin: String,
     port: Option<u16>,
     bind: Option<BindTo>,
+    /// `socket_domain`.
+    family: Option<Family>,
     certfile: Option<PathBuf>,
     keyfile: Option<PathBuf>,
     cafile: Option<PathBuf>,
@@ -402,8 +449,8 @@ struct Accumulator {
     /// `per_listener_settings`: the security settings belong to the
     /// listener they follow, not to the broker.
     per_listener_settings: bool,
-    /// Whether a security setting was read: `per_listener_settings` must
-    /// precede them, or their scope would change after they were read.
+    /// Whether a security setting was read: `per_listener_settings true`
+    /// must precede them, or their scope would change after they were read.
     security_set: bool,
     /// The broker's security settings, in force with
     /// `per_listener_settings false`.
@@ -517,6 +564,12 @@ impl Accumulator {
             status,
             reason: reason.into(),
         });
+    }
+
+    /// A `log_type` line that asks for no more than the `ops` level.
+    fn at_least_ops(&mut self) {
+        self.event_level.get_or_insert(Level::Ops);
+        self.settings.log_type_none = false;
     }
 
     /// `line` is accepted and changes nothing here, though it asks for
@@ -791,7 +844,7 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
 /// comment there. The value of any other directive is its whole line, in
 /// which `#` is a character like another, as in a password or a path. One
 /// missing here is refused with its comment, never read otherwise.
-const COMMENT_ALLOWED: [&str; 46] = [
+const COMMENT_ALLOWED: [&str; 47] = [
     "allow_anonymous",
     "allow_duplicate_messages",
     "allow_zero_length_clientid",
@@ -833,6 +886,7 @@ const COMMENT_ALLOWED: [&str; 46] = [
     "retain_available",
     "retained_persistence",
     "set_tcp_nodelay",
+    "socket_domain",
     "sys_interval",
     "upgrade_outgoing_qos",
     "use_identity_as_username",
@@ -1060,12 +1114,12 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     } = *line;
     match directive {
         "per_listener_settings" => match parse_bool(rest) {
-            Some(_) if acc.security_set => acc.record(
+            Some(true) if acc.security_set => acc.record(
                 path,
                 line_no,
                 directive,
                 DirectiveStatus::Blocking,
-                "per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, plugin, allow_zero_length_clientid, auto_id_prefix)",
+                "per_listener_settings true must precede every security setting (allow_anonymous, password_file, acl_file, plugin, allow_zero_length_clientid, auto_id_prefix)",
             ),
             Some(false) if acc.per_listener_settings => acc.record(
                 path,
@@ -1178,6 +1232,31 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             }
             Err(reason) => acc.record(path, line_no, directive, DirectiveStatus::Blocking, reason),
         },
+        "socket_domain" => {
+            let family = match rest {
+                "ipv4" => Some(Family::Ipv4),
+                "ipv6" => Some(Family::Ipv6),
+                _ => None,
+            };
+            let Some(family) = family else {
+                acc.record(
+                    path,
+                    line_no,
+                    directive,
+                    DirectiveStatus::Blocking,
+                    "socket_domain expects `ipv4` or `ipv6`",
+                );
+                return true;
+            };
+            acc.listener().family = Some(family);
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                format!("this listener binds its {} addresses alone", family.name()),
+            );
+        }
         "protocol" => {
             if rest == "mqtt" {
                 acc.record(
@@ -1395,7 +1474,7 @@ fn parse_bind(raw: &str) -> Result<BindTo, String> {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
     if host_name {
-        Ok(BindTo::Host(raw.to_owned()))
+        Ok(BindTo::Host(raw.to_owned(), None))
     } else {
         Err(format!(
             "`{raw}` is neither an IPv4 or IPv6 address nor a host name"
@@ -2120,12 +2199,9 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "log_timestamp expects `true` or `false`",
             ),
         },
-        "log_timestamp_format" => acc.record(
-            path,
-            line_no,
-            directive,
-            DirectiveStatus::Translated,
-            "accepted, not applied: the journal's `time` is always RFC 3339 UTC with microseconds",
+        "log_timestamp_format" => acc.without_effect(
+            line,
+            "not applied: the journal's `time` is always RFC 3339 UTC with microseconds",
         ),
         "connection_messages" => match parse_bool(rest) {
             Some(value) => {
@@ -2187,11 +2263,22 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             );
         }
+        // As Mosquitto: it takes back what the lines above it ask for, and
+        // one below it asks again.
+        "log_type" if rest == "none" => {
+            acc.event_level = None;
+            acc.settings.log_type_none = true;
+            acc.record(
+                path,
+                line_no,
+                directive,
+                DirectiveStatus::Equivalent,
+                "no journal, unless a `log_type` line below asks for one",
+            );
+        }
         "log_type" => match rest {
             "error" | "warning" | "notice" | "information" => {
-                if acc.event_level != Some(Level::Audit) {
-                    acc.event_level = Some(Level::Ops);
-                }
+                acc.at_least_ops();
                 acc.record(
                     path,
                     line_no,
@@ -2202,6 +2289,7 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             }
             "debug" | "all" => {
                 acc.event_level = Some(Level::Audit);
+                acc.settings.log_type_none = false;
                 acc.record(
                     path,
                     line_no,
@@ -2211,9 +2299,7 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 );
             }
             "subscribe" | "unsubscribe" | "websockets" => {
-                if acc.event_level != Some(Level::Audit) {
-                    acc.event_level = Some(Level::Ops);
-                }
+                acc.at_least_ops();
                 acc.without_effect(
                     line,
                     if rest == "websockets" {
@@ -2594,6 +2680,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
                     .any(|&(option, ..)| option == IdentityOption::Subject),
             ),
             ("max_connections", default.max_connections.is_some()),
+            ("socket_domain", default.family.is_some()),
         ];
         for (name, set) in stray {
             if set {
@@ -2622,6 +2709,20 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             format!("default listener (port {port})")
         } else {
             format!("listener {port} ({})", listener.origin)
+        };
+        let bind = match listener.family {
+            Some(family) if local_only => {
+                acc.warnings.push(format!(
+                    "socket_domain has no effect ({}): no line names a listener, and the broker serves 127.0.0.1 and ::1",
+                    family.name()
+                ));
+                bind
+            }
+            Some(family) => bind.only(family).unwrap_or_else(|why| {
+                acc.errors.push(format!("{name}: {why}"));
+                BindTo::Every
+            }),
+            None => bind,
         };
         let transport = resolve_transport(acc, index, &name);
         resolve_identity_options(acc, index, &name, &transport);
@@ -3633,7 +3734,7 @@ log_dest file ./events.jsonl
 
     /// `log_timestamp` decides whether journal records carry `time` (on
     /// without it, as in Mosquitto); `log_timestamp_format` is accepted and
-    /// not applied, and its report says the time stays RFC 3339 UTC.
+    /// not applied, and the start says that the time stays RFC 3339 UTC.
     #[test]
     fn log_timestamp_is_applied_and_its_format_is_not() {
         let dir = temp_dir("log-timestamp");
@@ -3661,6 +3762,7 @@ log_dest file ./events.jsonl
                 .find(|r| r.directive == "log_timestamp_format")
                 .unwrap();
             assert_eq!(format.status, DirectiveStatus::Translated);
+            assert!(report.warnings.iter().any(|w| w.contains("not applied")));
             assert!(
                 format.reason.contains("not applied") && format.reason.contains("RFC 3339 UTC"),
                 "{}",
@@ -3802,7 +3904,8 @@ log_dest file ./events.jsonl
             ("log_type subscribe", Translated, "names a subscription"),
             ("log_type unsubscribe", Translated, "names a subscription"),
             ("log_type websockets", Translated, "no WebSocket listener"),
-            ("log_type none", Blocking, "unsupported log_type"),
+            ("log_type none", Equivalent, "no journal"),
+            ("log_type internal", Blocking, "unsupported log_type"),
             (
                 "retained_persistence maybe",
                 Blocking,
@@ -3857,6 +3960,82 @@ log_dest file ./events.jsonl
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `log_type none` takes back what the lines above it ask for; one below
+    /// it asks again. The destinations are left as written.
+    #[test]
+    fn log_type_none_takes_back_the_lines_above_it() {
+        let own = "listener 1883\nlog_dest stdout\n";
+        for (lines, none, level) in [
+            ("log_type none\n", true, None),
+            ("log_type all\nlog_type none\n", true, None),
+            (
+                "log_type all\nlog_type none\nlog_type error\n",
+                false,
+                Some(Level::Ops),
+            ),
+            (
+                "log_type none\nlog_type subscribe\n",
+                false,
+                Some(Level::Ops),
+            ),
+            ("log_type none\nlog_type debug\n", false, Some(Level::Audit)),
+        ] {
+            let parsed = accepted("log-type-none", &format!("{own}{lines}"));
+            assert_eq!(parsed.settings.log_type_none, none, "{lines}");
+            assert_eq!(parsed.sinks, [Target::Stdout], "{lines}");
+            if let Some(level) = level {
+                assert_eq!(parsed.event_level, level, "{lines}");
+            }
+        }
+    }
+
+    /// `socket_domain` leaves a listener the addresses of one family. An
+    /// address of the other one is refused, as is a line that no listener
+    /// started here would read; a broker without a listener of its own serves
+    /// both loopback addresses all the same, as Mosquitto does.
+    #[test]
+    fn a_listener_binds_one_family() {
+        let bind = |lines: &str| accepted("family", lines).listeners[0].bind.clone();
+        let at = |ip: &str| BindTo::Address(ip.parse().unwrap());
+        let host = |family| BindTo::Host("localhost".to_owned(), Some(family));
+        assert_eq!(bind("listener 1884\nsocket_domain ipv4\n"), at("0.0.0.0"));
+        assert_eq!(bind("listener 1884\nsocket_domain ipv6\n"), at("::"));
+        assert_eq!(bind("socket_domain ipv6\nport 1884\n"), at("::"));
+        assert_eq!(
+            bind("listener 1884 localhost\nsocket_domain ipv4\n"),
+            host(Family::Ipv4)
+        );
+        assert_eq!(
+            bind("listener 1884 127.0.0.1\nsocket_domain ipv4\n"),
+            at("127.0.0.1")
+        );
+        let (report, parsed) = parse("family-local", "socket_domain ipv4\n");
+        assert_eq!(parsed.unwrap().listeners[0].bind, BindTo::Loopback);
+        assert!(
+            report.warnings[0].contains("no effect"),
+            "{:?}",
+            report.warnings
+        );
+        for (lines, why) in [
+            (
+                "listener 1884 127.0.0.1\nsocket_domain ipv6\n",
+                "its address is",
+            ),
+            (
+                "socket_domain ipv4\nlistener 1884\n",
+                "applies to no listener",
+            ),
+        ] {
+            let report = refused("family-refused", lines);
+            assert!(
+                report.errors.iter().any(|e| e.contains(why)),
+                "{:?}",
+                report.errors
+            );
+        }
+        refused("family-unknown", "listener 1884\nsocket_domain unix\n");
     }
 
     /// `log_type subscribe` keeps the level that another line asks for,
@@ -4683,6 +4862,7 @@ log_dest file ./events.jsonl
             "retain_available false",
             "retained_persistence false",
             "set_tcp_nodelay true",
+            "socket_domain ipv4",
             "sys_interval 0",
             "upgrade_outgoing_qos false",
             "use_identity_as_username false",
@@ -4919,7 +5099,7 @@ log_dest file ./events.jsonl
                 ),
                 (8884, BindTo::Every, Some(TlsFloor::Tls12)),
                 (8885, BindTo::Every, Some(TlsFloor::Tls13)),
-                (1884, BindTo::Host("localhost".to_owned()), None),
+                (1884, BindTo::Host("localhost".to_owned(), None), None),
             ]
         );
         // `allow_anonymous` is the broker's without per_listener_settings.
@@ -5015,6 +5195,11 @@ log_dest file ./events.jsonl
         assert!(late.reports.iter().any(
             |r| r.directive == "per_listener_settings" && r.status == DirectiveStatus::Blocking
         ));
+        // `false` changes no scope, wherever it is.
+        accepted(
+            "late-false",
+            "allow_anonymous true\nper_listener_settings false\nlistener 1883\n",
+        );
     }
 
     /// Every mix of `per_listener_settings`, `allow_anonymous` before and

@@ -258,8 +258,9 @@ fn configuration(options: Vec<String>, flags: Flags) -> Result<Config, Refusal> 
     let mut config = from_arguments(options, config_path, loaded).map_err(Refusal::Usage)?;
     if flags.verbose {
         config.event_level = mqttiumd::events::Level::Audit;
+        config.settings.log_type_none = false;
     }
-    config.settings.quiet = flags.quiet;
+    config.settings.log_type_none |= flags.quiet;
     Ok(config)
 }
 
@@ -270,7 +271,7 @@ fn configuration(options: Vec<String>, flags: Flags) -> Result<Config, Refusal> 
 fn to_the_background(config: &Config) -> Result<(), String> {
     use mqttiumd::events::sink::Target;
     let streams = |target: &Target| matches!(target, Target::Stdout | Target::Stderr);
-    let quiet = config.settings.quiet || config.settings.log_dest_none;
+    let quiet = config.settings.log_type_none || config.settings.log_dest_none;
     if config.events.is_none() && config.sinks.iter().all(streams) && !quiet {
         mqttiumd::console::err(format_args!(
             "mqttiumd: warning: -d closes standard output and standard error, where the journal goes: name a `log_dest file PATH` or `log_dest syslog` to keep it"
@@ -962,13 +963,13 @@ mod tests {
         assert_eq!(served(&bare), [here(1883)]);
         assert_eq!(bare.storage_mode, volatile);
         assert_eq!(bare.listeners[0].security.allow_anonymous, Some(true));
-        assert!(bare.events.is_none() && !bare.settings.quiet);
+        assert!(bare.events.is_none() && !bare.settings.log_type_none);
 
         let two = read(&["-v", "-p", "1884", "-d", "--port", "1885"]).unwrap();
         assert_eq!(served(&two), [here(1884), here(1885)]);
         assert_eq!(two.auth.len(), 2);
         assert_eq!(two.event_level, mqttiumd::events::Level::Audit);
-        assert!(read(&["-q", "-v"]).unwrap().settings.quiet);
+        assert!(read(&["-q", "-v"]).unwrap().settings.log_type_none);
 
         // A store that the command line names stays the durable one.
         let own = read(&["--db", "unused.sqlite", "-p", "1884"]).unwrap();
