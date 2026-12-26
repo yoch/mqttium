@@ -185,6 +185,19 @@ pub struct ParsedListener {
     pub websocket: Option<WebSocket>,
 }
 
+/// What a listener asks of the HTTP request that opens a connection of MQTT
+/// over WebSocket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebSocket {
+    /// The most bytes it may have.
+    pub request_bytes: usize,
+    /// The origins it may come from; without any, all may.
+    pub origins: Vec<String>,
+}
+
+/// The bytes of such a request without `packet_buffer_size`, as in Mosquitto.
+const REQUEST_BYTES: usize = 4_096;
+
 /// `socket_domain`: the one family of addresses a listener binds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Family {
@@ -207,19 +220,6 @@ impl Family {
         address.is_ipv6() == matches!(self, Self::Ipv6)
     }
 }
-
-/// What a listener asks of the HTTP request that opens a connection of MQTT
-/// over WebSocket.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WebSocket {
-    /// The most bytes it may have.
-    pub request_bytes: usize,
-    /// The origins it may come from; without any, all may.
-    pub origins: Vec<String>,
-}
-
-/// The bytes of such a request without `packet_buffer_size`, as in Mosquitto.
-const REQUEST_BYTES: usize = 4_096;
 
 /// Where a listener binds.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -513,8 +513,9 @@ struct Accumulator {
     event_level: Option<Level>,
     io_threads: Option<usize>,
     delivery_shards: Option<usize>,
-    /// `packet_buffer_size`, or its other name `websockets_headers_size`.
-    request_bytes: Option<usize>,
+    /// `packet_buffer_size`, or its other name `websockets_headers_size`: its
+    /// value and its line.
+    request_bytes: Option<(usize, String)>,
     reports: Vec<DirectiveReport>,
     /// Each `allow_anonymous false` and `listener_allow_anonymous false`
     /// line: its report, and the listener it is about (`None`: the broker's
@@ -858,8 +859,8 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                     continue;
                 }
                 let known = directive_listener(acc, &line)
-                    || directive_without_setting(acc, &line)
                     || directive_websocket(acc, &line)
+                    || directive_without_setting(acc, &line)
                     || directive_plugin(acc, &line)
                     || directive_auth(acc, &line)
                     || directive_acl(acc, &line)
@@ -1103,13 +1104,16 @@ fn directive_without_setting(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             acc.record(path, line_no, directive, status, reason);
         }
         "max_topic_alias" | "max_topic_alias_broker" => {
-            let why = if directive == "max_topic_alias" {
-                "a client may use no topic alias: the maximum announced to it is 0"
-            } else {
-                "the broker sends every topic whole, without an alias"
+            let why = match directive {
+                "max_topic_alias" => {
+                    "a client may use no topic alias: the maximum announced to it is 0"
+                }
+                _ => "the broker sends every topic whole, without an alias",
             };
             match rest.parse::<u16>() {
-                Ok(0) => acc.record(path, line_no, directive, Equivalent, why),
+                Ok(0) => {
+                    acc.record(path, line_no, directive, Equivalent, why);
+                }
                 Ok(_) => acc.without_effect(line, why),
                 Err(_) => acc.record(
                     path,
@@ -1539,7 +1543,7 @@ fn directive_websocket(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         "websockets_origin" => (DirectiveStatus::Blocking, "no origin".to_owned()),
         "packet_buffer_size" | "websockets_headers_size" => match line.rest.parse::<usize>() {
             Ok(bytes @ 256..=65_535) => {
-                acc.request_bytes = Some(bytes);
+                acc.request_bytes = Some((bytes, format!("{} {bytes}", line.directive)));
                 (
                     DirectiveStatus::Translated,
                     format!(
@@ -1552,10 +1556,10 @@ fn directive_websocket(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 format!("{} must be 256..=65535", line.directive),
             ),
         },
-        "websockets_log_level" => (
-            DirectiveStatus::Translated,
-            "no effect: `log_type` says what is written".to_owned(),
-        ),
+        "websockets_log_level" => {
+            acc.without_effect(line, "`log_type` says what is written");
+            return true;
+        }
         "http_dir" => (
             DirectiveStatus::Blocking,
             "this broker gives no files over HTTP: a web server does".to_owned(),
@@ -2764,9 +2768,9 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
                     .any(|&(option, ..)| option == IdentityOption::Subject),
             ),
             ("max_connections", default.max_connections.is_some()),
-            ("socket_domain", default.family.is_some()),
             ("protocol websockets", default.websocket),
             ("websockets_origin", !default.origins.is_empty()),
+            ("socket_domain", default.family.is_some()),
         ];
         for (name, set) in stray {
             if set {
@@ -2812,12 +2816,12 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         };
         let transport = resolve_transport(acc, index, &name);
         resolve_identity_options(acc, index, &name, &transport);
+        let websocket = resolve_websocket(acc, index);
         if acc.contradicts_itself(&acc.listeners[index]) {
             acc.errors.push(format!(
                 "{name}: `allow_anonymous` and `listener_allow_anonymous` contradict each other (with `per_listener_settings true` both are about this listener): keep one"
             ));
         }
-        let websocket = resolve_websocket(acc, index);
         let mut security = acc.effective_scope(index);
         security.allow_anonymous.get_or_insert(local_only);
         security.allow_zero_length_clientid.get_or_insert(true);
@@ -2841,6 +2845,13 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             max_connections: acc.listeners[index].max_connections,
             websocket,
         });
+    }
+    if let Some((_, line)) = &acc.request_bytes
+        && parsed.iter().all(|listener| listener.websocket.is_none())
+    {
+        acc.warnings.push(format!(
+            "{line}: no listener has `protocol websockets`, and the broker chooses the size of its other buffers"
+        ));
     }
     // Who an `allow_anonymous false` leaves able to connect, on the
     // listeners its scope covers.
@@ -2884,15 +2895,17 @@ fn resolve_websocket(acc: &mut Accumulator, index: usize) -> Option<WebSocket> {
     let origins = std::mem::take(&mut listener.origins);
     if listener.websocket {
         return Some(WebSocket {
-            request_bytes: acc.request_bytes.unwrap_or(REQUEST_BYTES),
+            request_bytes: (acc.request_bytes.as_ref()).map_or(REQUEST_BYTES, |&(bytes, _)| bytes),
             origins: origins.into_iter().map(|(origin, _)| origin).collect(),
         });
     }
-    for (_, report) in origins {
+    for (origin, report) in origins {
+        let why = "no effect on a listener without `protocol websockets`, as in Mosquitto";
+        acc.warnings
+            .push(format!("websockets_origin {origin}: {why}"));
         if let Some(report) = acc.reports.get_mut(report) {
             report.status = DirectiveStatus::Translated;
-            "no effect on a listener without `protocol websockets`, as in Mosquitto"
-                .clone_into(&mut report.reason);
+            why.clone_into(&mut report.reason);
         }
     }
     None
@@ -4000,8 +4013,9 @@ log_dest file ./events.jsonl
             ("max_topic_alias 65536", Blocking, "0..=65535"),
             ("max_topic_alias_broker 0", Equivalent, "without an alias"),
             ("max_topic_alias_broker 10", Translated, "without an alias"),
-            ("packet_buffer_size 4096", Translated, "their own sizes"),
-            ("packet_buffer_size -1", Blocking, "256..=65535"),
+            ("packet_buffer_size 4096", Translated, "4096 bytes"),
+            ("packet_buffer_size 255", Blocking, "256..=65535"),
+            ("websockets_log_level 0", Translated, "`log_type`"),
             ("retry_interval 20", Translated, "as in Mosquitto 2.1"),
             ("dhparamfile dh.pem", Translated, "as in Mosquitto 2.1"),
             ("crlfile crl.pem", Translated, "no client certificate"),
@@ -4231,7 +4245,7 @@ log_dest file ./events.jsonl
             assert!(report.ok, "{lines}: {:?}", statuses(&report));
             let listeners = parsed.unwrap().listeners;
             let asked = listeners.into_iter().map(|listener| listener.websocket);
-            (asked.collect::<Vec<_>>(), report.reports)
+            (asked.collect::<Vec<_>>(), report)
         };
         let asks = |request_bytes, origins: &[&str]| {
             Some(WebSocket {
@@ -4249,10 +4263,22 @@ log_dest file ./events.jsonl
         );
         let both = asks(65_535, &["https://a", "https://b:8443"]);
         assert_eq!(asked, [both, asks(65_535, &[]), None]);
-        let (asked, reports) = websocket("websockets_origin https://a\npacket_buffer_size 256\n");
+        assert_eq!(
+            websocket("protocol websockets\npacket_buffer_size 256\n")
+                .1
+                .warnings,
+            [""; 0]
+        );
+        let (asked, report) = websocket("websockets_origin https://a\npacket_buffer_size 256\n");
         assert_eq!(asked, [None]);
-        let origin = reports.iter().find(|r| r.directive == "websockets_origin");
+        let mut lines = report.reports.iter();
+        let origin = lines.find(|r| r.directive == "websockets_origin");
         assert!(origin.unwrap().reason.contains("no effect"), "{origin:?}");
+        let [origin, size] = &report.warnings[..] else {
+            panic!("{:?}", report.warnings);
+        };
+        assert!(origin.starts_with("websockets_origin https://a: no effect"));
+        assert!(size.starts_with("packet_buffer_size 256: no listener"));
         for (line, why) in [
             ("protocol http_api", "`mqtt` or `websockets`"),
             ("packet_buffer_size 255", "256..=65535"),

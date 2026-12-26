@@ -2,8 +2,7 @@
 
 A broker started from a `mosquitto.conf` serves its listeners: plain TCP on
 any interface, TLS 1.2 and 1.3 without client certificate, either of them with
-[WebSocket](#mqtt-over-websocket), password files and access rules; the
-[migration guide](migration-from-mosquitto.md) states what it reads and how it differs from
+[WebSocket](#mqtt-over-websocket), password files and access rules; the [migration guide](migration-from-mosquitto.md) states what it reads and how it differs from
 Mosquitto 2.1.4. Started from its command line alone, with a store (`--db`)
 or a `--storage-mode`, it serves one anonymous plain TCP listener (`--listen`,
 127.0.0.1:1883 by default); with neither, see
