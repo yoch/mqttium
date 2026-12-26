@@ -1,0 +1,236 @@
+{
+  "module": "MSharedSubscriptions.tla",
+  "status": "specification",
+  "acceptance": 2,
+  "applies_to": "head",
+  "summary": "The member of a group of shared subscriptions that gets a message. One pass, from the one after the last member chosen, takes the first that is connected with room in its window, else in its queue, else one that is away with room in its queue. Members come, leave, end and refuse between two messages, and a client may be in both groups and subscribe for itself. A group gets one copy at most, whoever leaves or refuses it, and one if anybody can take it; the members that do as well as each other get theirs in turn; the copies of one message count together in a queue.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+    "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs"
+  ],
+  "mutant_actions": {},
+  "witnesses": {},
+  "configs": [
+    {
+      "config": "MSharedSubscriptions-repaired-one-group.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCopy",
+        "TheBestIsChosen",
+        "EachInTurn",
+        "WithinTheBound"
+      ],
+      "disabled_actions": {
+        "Changed": "the members stay the same here",
+        "Refused": "no plan is refused here"
+      }
+    },
+    {
+      "config": "MSharedSubscriptions-repaired-members-that-change.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCopy",
+        "TheBestIsChosen",
+        "EachInTurn",
+        "WithinTheBound"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MSharedSubscriptions-repaired-two-groups.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCopy",
+        "TheBestIsChosen",
+        "EachInTurn",
+        "WithinTheBound"
+      ],
+      "disabled_actions": {
+        "Changed": "the members stay the same here",
+        "Refused": "no plan is refused here"
+      }
+    },
+    {
+      "config": "MSharedSubscriptions-repaired-some-that-are-never-chosen.cfg",
+      "kind": "repaired",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "OneCopy",
+        "TheBestIsChosen",
+        "EachInTurn",
+        "WithinTheBound"
+      ],
+      "disabled_actions": {}
+    },
+    {
+      "config": "MSharedSubscriptions-mut-the-turn-does-not-pass.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EachInTurn",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+          "test": "the_members_of_a_group_get_its_messages_in_turn"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-a-refused-plan-passes-the-turn.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "EachInTurn",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+          "test": "a_group_chooses_the_first_member_that_does_best"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-a-full-member-ends-the-pass.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheBestIsChosen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+          "test": "a_group_chooses_the_first_member_that_does_best"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-one-that-is-away-is-as-good.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheBestIsChosen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+          "test": "a_group_chooses_the_first_member_that_does_best"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-a-queue-is-as-good-as-a-window.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheBestIsChosen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+          "test": "a_group_chooses_the_first_member_that_does_best"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-one-that-is-away-is-chosen-at-qos-0.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheBestIsChosen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+          "test": "a_group_chooses_the_first_member_that_does_best"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-a-session-that-ends-is-chosen.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "TheBestIsChosen",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+          "test": "a_group_chooses_the_first_member_that_does_best"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-copies-of-one-message-do-not-count.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "WithinTheBound",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd-core/src/owner/shared_subscriptions.rs",
+          "test": "the_copies_of_a_message_count_together_in_a_queue"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-a-refused-copy-goes-to-another.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneCopy",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+          "test": "a_message_refused_by_a_puback_goes_to_nobody_else"
+        },
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+          "test": "a_message_refused_by_a_pubrec_goes_to_nobody_else"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-a-copy-moves-when-its-client-leaves.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneCopy",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+          "test": "a_started_qos2_delivery_stays_with_its_member"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-mut-a-copy-moves-when-its-session-ends.cfg",
+      "kind": "guard",
+      "expect": "violation",
+      "invariant": "OneCopy",
+      "replayed_by": [
+        {
+          "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+          "test": "a_started_qos2_delivery_stays_with_its_member"
+        }
+      ]
+    },
+    {
+      "config": "MSharedSubscriptions-reach-three-copies-for-a-client.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoThreeCopiesWitness"
+    },
+    {
+      "config": "MSharedSubscriptions-reach-a-group-that-is-full.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoFullGroupWitness"
+    },
+    {
+      "config": "MSharedSubscriptions-reach-a-turn-past-the-last.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoTurnPastTheLastWitness"
+    },
+    {
+      "config": "MSharedSubscriptions-reach-a-copy-without-its-subscription.cfg",
+      "kind": "reach",
+      "expect": "violation",
+      "invariant": "NoCopyWithoutSubscriptionWitness"
+    }
+  ]
+}

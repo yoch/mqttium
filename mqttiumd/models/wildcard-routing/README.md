@@ -50,13 +50,11 @@ There is no historical rerouting to a later incarnation using the same name.
 The lifecycle and receipt models/tests retain responsibility for those guards;
 a refreshed ClientID cache is not an authority in this model.
 
-Shared subscriptions and Subscription Identifiers are outside this tranche.
+Subscription Identifiers are outside this tranche. The member of a group that
+gets a message is in `models/shared-subscriptions`.
 No Local on a shared subscription, requested QoS3, Retain Handling3 and nonzero
 reserved option bits are protocol errors. These parser rules are concrete
-codec obligations, not state variables here. The profile continues to advertise
-Retain Available0, Subscription Identifiers Available0 and Shared Subscription
-Available0. Its Wildcard Subscription Available must be1 or omitted once
-wildcards are accepted. No Local has no separate availability property.
+codec obligations, not state variables here.
 
 Retain As Published and Retain Handling do not appear in this selection model.
 The standard explicitly notes that, with Retain Available0, all their valid
@@ -94,8 +92,8 @@ Root wildcard productions use a user-root alphabet, independently excluding
 system-root values. The583 nonempty topics preserve empty levels, `$SYS`,
 `$other`, `é`, the distinct decomposed `e`+combining-acute and `温度`.
 The resulting529,947 comparisons exercise the actual public matcher.
-Malformed-placement, NUL and invalid-UTF8 cases and the separate unsupported
-shared-subscription profile are checked distinctly. The generated workload
+Malformed-placement, NUL and invalid-UTF8 cases and shared filters are checked
+distinctly. The generated workload
 stops at three levels; numeric packet/field limits and deeper bounded inputs
 remain concrete codec/store tests.
 
