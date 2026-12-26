@@ -297,7 +297,7 @@ BIND is `every interface (IPv4 and IPv6)`, `address IP`, ``every address of
   has opened its session. When the CONNECT timeout
   (`mqttiumd_connect_timeout`, 3 s by default) runs out after the broker
   took it, a CONNECT whose open has reached the store is closed without
-  CONNACK, and one whose open has not is answered Server busy. Up to sixteen openings of distinct clients are committed
+  CONNACK, and one whose open has not is answered Server busy. Up to thirty-two openings of distinct clients are committed
   together (record [0069](decisions/0069-concurrent-distinct-session-open-batching.md)).
 - **`mosquitto_pub -l` at QoS 1.** This is a limit of the Mosquitto client,
   not of a broker. `mosquitto_pub -l -q 1` (2.1.4) stops sending the lines

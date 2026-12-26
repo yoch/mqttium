@@ -21,14 +21,16 @@ pub struct SessionStatus {
 }
 
 /// The session commands under way at once, and the ends that a refused
-/// attempt left to be issued again.
-pub const MAX_CONCURRENT_SESSION_OPENS: usize = 16;
+/// attempt left to be issued again. A place is given back with the answer of
+/// the store: they serve the commit under way and the one that forms behind
+/// it, sixteen commands for each.
+pub const MAX_CONCURRENT_SESSION_OPENS: usize = 32;
 
 /// Places of the live lifecycle flights kept for session opens (ADR 0069):
 /// detachments, closes, Will ends and expiries take at most
 /// `MAX_CONCURRENT_SESSION_OPENS - LIFECYCLE_OPEN_RESERVE` of them, so that
 /// a mass expiry leaves an unrelated CONNECT a place in its next group.
-pub const LIFECYCLE_OPEN_RESERVE: usize = 4;
+pub const LIFECYCLE_OPEN_RESERVE: usize = 8;
 
 /// Prompt resolutions of session opens that may be unanswered at a time
 /// (ADR 0071). A failed group of opens would otherwise ask the store for as

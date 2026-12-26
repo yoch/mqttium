@@ -65,8 +65,8 @@ and, the rule chosen for progress (below):
 | - | - | - |
 | `BarrierOnRoute` | `Runtime::route_admission_deferred`, passed to `Owner::set_lifecycle_barrier` before each lifecycle step (`LifecycleBarrier::RouteChanges`) | yes |
 | `WholeGroup` | `LifecycleQueue::decide`, whose set does not end at the barrier; the owner's barrier is raised only for an operation that joins without a plan, a fenced end issued again | yes |
-| `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (4 of 16) in `Owner::lifecycle_joins`, and in the set the runtime's lifecycle choice forms (`LifecycleQueue::decide`) | yes |
-| `ExpiryPerPass` | none since the lifecycle choice: no budget of expiries is offered per pass. `SESSION_EXPIRY_PER_TURN` (16) now bounds only how many due expiries `Runtime::expire_sessions` queues per pass; they are admitted by the choice (below) | no |
+| `OpenReserve` | `LIFECYCLE_OPEN_RESERVE` (8 of 32) in `Owner::lifecycle_joins`, and in the set the runtime's lifecycle choice forms (`LifecycleQueue::decide`) | yes |
+| `ExpiryPerPass` | none since the lifecycle choice: no budget of expiries is offered per pass. `SESSION_EXPIRY_PER_TURN` (32) now bounds only how many due expiries `Runtime::expire_sessions` queues per pass; they are admitted by the choice (below) | no |
 | `BarrierOnOpen` | none: a waiting open raising the barrier, explored and not kept | no |
 
 The owner applies the answers it has in any order, merges the route
@@ -163,12 +163,12 @@ the open but not the PUBLISH.
 
 Barrier and reserve only add conditions to an admission, so every safety
 configuration covers them. In the product: `LIFECYCLE_OPEN_RESERVE = 8` of
-the 16 places; expiries, detachments, closes and Will ends take at most 12 per
+the 32 places; expiries, detachments, closes and Will ends take at most 24 per
 group, so 4 095 simultaneous expiries need 171 group commits instead of
 128 (one per expiry in the released design). The barrier costs one drain
 per wave of held route admissions: while one waits, no end joins a live
 group. A held route admission waits for one group commit, whatever the size
-of the group: up to 12 ends of sessions with subscriptions.
+of the group: up to 24 ends of sessions with subscriptions.
 
 The sidecar lists the same tests under `counterexample_tests` and `replays`;
 the core tests are in `crates/mqttiumd-core/src/owner/sessions/lifecycle_batch.rs`,

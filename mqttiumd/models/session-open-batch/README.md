@@ -110,7 +110,7 @@ planted defect) and to get its verdict (`accepted`, `accepted`,
 
 **Scope and initial state.** Two clients (`r1-a`, `r1-b`), the product's
 capacity (`Capacities::sessions`, 4096 by default) and the owner's
-`MAX_CONCURRENT_SESSION_OPENS` (16), SQLite, from the replay's
+`MAX_CONCURRENT_SESSION_OPENS` (32), SQLite, from the replay's
 `trace-begin` (the coordinator listening, the store fresh: `Init`) to its
 `trace-settled` (no open left undecided, read before the stop). TLC runs
 with `Faults = TRUE` and no mutation. The header names the run (`replay`,

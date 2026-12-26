@@ -728,7 +728,7 @@ SESSION_OPEN_BATCH = Family(
         "clients": ["r1-a", "r1-b"],
         "owner": 0,
         "capacity": 4096,
-        "max_concurrent": 16,
+        "max_concurrent": 32,
         "store": "sqlite",
         "fault_client": "r1-a",
         "from": "the coordinator listening, the store fresh",

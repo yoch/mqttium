@@ -971,9 +971,9 @@ listening socket itself ends the run (`accept_failed`).
 Timers, ordinary inputs and the effect box are multiplied for every further
 sixteen connections of the limit; the effect box stops at 4,096 and the commands in flight at 512. A full input queue slows its peer through
 TCP and closes nothing; the store worker commits the commands waiting in
-its queue as one transaction (record 0045). Maintenance and up to sixteen
+its queue as one transaction (record 0045). Maintenance and up to thirty-two
 session lifecycle operations in flight share the writer's reserved control
-lanes of 32 places; the lifecycle commands that wait are committed with those
+lanes of 64 places; the lifecycle commands that wait are committed with those
 commands, in one transaction of which they are the first and take at most half
 (record 0069). The question of a CONNECT about the Will of its client does not
 divide it: it is answered after the commit. When the store cannot commit such a
@@ -992,7 +992,7 @@ CONNECT or intent arrived, the expiries in the order they fell due. The
 coordinator admits a set of them when none is in flight, the kind that
 leads it first: while both kinds wait, a set led by the connections'
 operations is followed by one led by the expiries, and the reverse.
-Operations other than opens take at most twelve of the sixteen places,
+Operations other than opens take at most twenty-four of the thirty-two places,
 and the kind that leads leaves one of these to the other. While a set is in
 flight, nothing joins it if an operation of the other kind could be admitted:
 a CONNECT waits for the end of a set of expiries, and no longer. No two operations of one Client Identifier,
@@ -2221,7 +2221,7 @@ with its `cause` (`timer_unavailable`, `arm_failed`, `timer_ended`,
 `not_armed`), then `left` when a timer is armed again or nothing is owed. Each
 detached session with a finite deadline has one entry in the session expiry
 timer map, bounded by the live sessions (`global_max_clients`). Each reactor turn queues at
-most sixteen due sessions, as many as the lifecycle has places (record 0069), and marks them queued to avoid duplicate expiry
+most thirty-two due sessions, as many as the lifecycle has places (record 0069), and marks them queued to avoid duplicate expiry
 inputs; the rest wait for the next turn. A queued expiry is admitted from
 the one queue of waiting lifecycle operations, not by a budget of its own:
 see [Bounds and transport](#bounds-and-transport). The separate message

@@ -101,7 +101,7 @@ and the messages that came meanwhile wait for it.
 - **What a command does in the store**, and what a client waits for itself:
   `models/lifecycle-batch/` and `models/who-waits/`.
 - **The number of places.** Three or six here, two or four of them for commands
-  other than openings; 16 and 12 in the broker.
+  other than openings; 32 and 24 in the broker.
 - **More than one message at a time.** `Behind` stands for the others: the
   commits before the one that holds the message.
 - **An outcome that stays unknown.** The place stays taken as long as it lasts.

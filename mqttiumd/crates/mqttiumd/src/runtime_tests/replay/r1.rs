@@ -855,7 +855,7 @@ fn trace_header(scenario: &str, fault: &str, planted: &str) -> String {
             "owner": 0,
             "capacity": Capacities::DEFAULT.sessions(),
             // The owner's MAX_CONCURRENT_SESSION_OPENS.
-            "max_concurrent": 16,
+            "max_concurrent": 32,
             "store": "sqlite",
             "replay": scenario,
             "fault": fault,
