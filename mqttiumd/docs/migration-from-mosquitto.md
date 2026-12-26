@@ -134,7 +134,10 @@ joined by `; `, followed by the file-level errors. The reasons:
 | A Unix socket or an invalid bind | `Unix socket listeners are not supported`; `` `VALUE` is neither an IPv4 or IPv6 address nor a host name`` |
 | A security setting whose file names no listener above it, with `per_listener_settings true` | ``with `per_listener_settings true`, this line requires a `listener`, `port` or `bind_address` above it in the same file`` |
 | `per_listener_settings false` after `true` | `` per_listener_settings is `true` by an earlier line, and stays so in Mosquitto: keep one of the two lines `` |
-| `per_listener_settings` after a security setting | `per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, allow_zero_length_clientid, auto_id_prefix)` |
+| `plugin_opt_password_file` or `plugin_opt_acl_file` that does not follow its own `plugin` line in the same file and under the same listener, or a `plugin` line without its option | ``requires `plugin_opt_NAME` below it, in the same file and under the same listener`` on the `plugin` line; ``requires above it, in the same file and under the same listener, a `plugin` line of `mosquitto_NAME.so` that has no file yet`` on the option |
+| `global_plugin` with `per_listener_settings true` | ``with `per_listener_settings true`, a `global_plugin` is about every listener, which is not supported: write `NAME` under each `listener` instead`` |
+| A password or access file from a plugin beside another one for the same listener | `` `NAME` is given twice, once by a plugin: keep one `` |
+| `per_listener_settings` after a security setting | `per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, plugin, allow_zero_length_clientid, auto_id_prefix)` |
 | An access file it cannot read or parse | `acl_file PATH: line N: WHAT`, WHAT one of: `a NUL byte`; ``a line that is not `topic`, `pattern`, `user` or a comment``; ``an access that is not `read`, `write`, `readwrite` or `deny` ``; `an invalid topic filter`; ``` `user` without a name ```; ``` `topic` or `pattern` without a topic ``` |
 | `include_dir` | `nested include_dir exceeds maximum depth (1)`; `include_dir exceeds max included files (64)`; `include_dir PATH must be a regular directory` |
 
@@ -182,6 +185,9 @@ removed user included**: that user still connects. This refusal is all or
 nothing; Mosquitto stops reading at the line of a listener that it does not
 run, and may keep what the file says above that line. It does not notice a
 removed block.
+
+A file that a `plugin_opt_…` line names is read at a reload as at the start:
+another path is in force at once, where Mosquitto takes it at a restart.
 
 The first `password_file` counts even when it is that of an added listener:
 names are verified from then on, as after [any reload that makes names
