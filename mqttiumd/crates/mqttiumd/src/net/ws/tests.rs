@@ -11,14 +11,14 @@ use super::handshake::tests::{ANSWER, EXAMPLE};
 use super::{Framed, HEADER_BYTES, Stage, WebSocket};
 use crate::session_time::testing::{FakeClock, system, ticks_of};
 
-const PATIENCE: Duration = Duration::from_secs(10);
+pub(super) const PATIENCE: Duration = Duration::from_secs(10);
 
-const BINARY: u8 = 0x82;
-const PING: u8 = 0x89;
-const PONG: u8 = 0x8a;
-const CLOSE: u8 = 0x88;
+pub(super) const BINARY: u8 = 0x82;
+pub(super) const PING: u8 = 0x89;
+pub(super) const PONG: u8 = 0x8a;
+pub(super) const CLOSE: u8 = 0x88;
 
-fn settings() -> Arc<WebSocket> {
+pub(super) fn settings() -> Arc<WebSocket> {
     Arc::new(WebSocket {
         request_bytes: 4_096,
         origins: Vec::new(),
@@ -153,7 +153,7 @@ fn given(connection: &Connection) -> Vec<String> {
     incoming.into_iter().map(text).collect()
 }
 
-fn write(bytes: FrameBytes, payload: Option<&[u8]>) -> Write {
+pub(super) fn write(bytes: FrameBytes, payload: Option<&[u8]>) -> Write {
     Write {
         correlation: None,
         bytes,
@@ -165,7 +165,7 @@ fn write(bytes: FrameBytes, payload: Option<&[u8]>) -> Write {
 }
 
 /// A packet with a body of `length` bytes, each other than its neighbours.
-fn packet(first: u8, length: usize) -> Vec<u8> {
+pub(super) fn packet(first: u8, length: usize) -> Vec<u8> {
     let mut packet = vec![first];
     let mut rest = length;
     while {
@@ -179,7 +179,7 @@ fn packet(first: u8, length: usize) -> Vec<u8> {
 }
 
 /// The frames of a server: the first byte and the payload of each.
-fn frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+pub(super) fn frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let mut frames = Vec::new();
     while let [first, length, rest @ ..] = bytes {
         let (length, rest) = match *length {
@@ -203,7 +203,7 @@ fn frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
 
 /// `data` in frames of these lengths, in turn: messages of three frames, with
 /// a Ping between two of them.
-fn in_frames(data: &[u8], lengths: &[usize]) -> Vec<u8> {
+pub(super) fn in_frames(data: &[u8], lengths: &[usize]) -> Vec<u8> {
     let (mut rest, mut bytes) = (data, Vec::new());
     for (at, length) in lengths.iter().cycle().enumerate() {
         let (part, after) = rest.split_at(rest.len().min(*length));

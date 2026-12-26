@@ -5653,6 +5653,7 @@ impl Runtime<'_> {
                 .map(|security| security.policy.clone()),
             min_version: on.min_tls_version,
             places: Arc::clone(&on.places),
+            websocket: on.websocket.clone(),
             handshake_timeout: self.limits.settings.bounds.tls_handshake,
             limits: self.transport_limits(),
             clock: self.clock.clone(),

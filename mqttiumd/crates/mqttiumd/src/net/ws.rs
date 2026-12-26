@@ -1,11 +1,12 @@
 //! MQTT over WebSocket (MQTT 5.0 and 3.1.1, section 6): the request that
 //! opens the connection, then the packets in binary frames.
 //!
-//! `Framed` is the framing of such a connection (`Framing`). The rest of the
-//! task is that of MQTT on plain TCP: the parser takes the packets out of the
-//! data of the frames, wherever they are cut, and the limits on what a client
-//! sends, and on its time, are those of its packets. A frame that is no data
-//! is not a packet: a Ping does not keep a silent client (MQTT-3.1.2-22).
+//! `Framed` is the framing of such a connection (`Framing`), on plain TCP and
+//! on TLS. The rest of the task is that of MQTT alone: the parser takes the
+//! packets out of the data of the frames, wherever they are cut, and the limits
+//! on what a client sends, and on its time, are those of its packets. A frame
+//! that is no data is not a packet: a Ping does not keep a silent client
+//! (MQTT-3.1.2-22).
 
 mod frame;
 mod handshake;
@@ -13,12 +14,13 @@ mod handshake;
 use super::framing::Framing;
 use super::{
     COALESCE_BYTES, ConnCore, FrameBytes, FrameObservation, READ_BUFFER, ScratchSource,
-    Source as _, Wire, Write, WriteReport, grow_body,
+    Source as _, Wire, Write, WriteReport, grow_body, tls,
 };
 use crate::codec;
 pub(super) use frame::HEADER_BYTES;
 use frame::{Control, Event, Header, Reader};
 use handshake::Request;
+use std::ops::Range;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -129,23 +131,37 @@ impl Framed {
 }
 
 impl Framing for Framed {
+    const HEADER: usize = HEADER_BYTES;
     const WIRE: Wire = Wire::WebSocket;
 
-    type Source<'a> = Source<'a>;
+    type Source<'a> = Source<'a, ScratchSource<'a>>;
 
-    fn source<'a>(&'a mut self, socket: ScratchSource<'a>) -> Source<'a> {
-        Source {
-            socket,
-            framed: self,
-            moved: false,
+    type Opened<'a> = Source<'a, tls::Copied<'a>>;
+
+    fn source<'a>(&'a mut self, socket: ScratchSource<'a>) -> Self::Source<'a> {
+        Source::new(self, socket)
+    }
+
+    fn opened<'a>(
+        &'a mut self,
+        plain: tls::Plaintext<'a>,
+        copy: &'a mut [u8],
+        at: &'a mut Range<usize>,
+    ) -> Self::Opened<'a> {
+        Source::new(self, tls::Copied { plain, copy, at })
+    }
+
+    fn rest(&mut self) {
+        if let Stage::Open(reader) = &mut self.stage {
+            reader.come_again(std::mem::take(&mut self.data));
         }
     }
 
-    fn socket<'s, 'a>(source: &'s mut Source<'a>) -> &'s mut ScratchSource<'a> {
-        &mut source.socket
+    fn socket<'s, 'a>(source: &'s mut Self::Source<'a>) -> &'s mut ScratchSource<'a> {
+        &mut source.bytes
     }
 
-    fn moved(source: &Source<'_>) -> bool {
+    fn moved(source: &Self::Source<'_>) -> bool {
         source.moved
     }
 
@@ -226,85 +242,140 @@ impl Framing for Framed {
     }
 }
 
-/// The data of the frames, for one turn.
-pub(super) struct Source<'a> {
-    socket: ScratchSource<'a>,
+/// The bytes of the client, as its frames need them.
+pub(super) trait Bytes {
+    /// Those at hand, which may be changed where they stand.
+    fn at_hand(&mut self) -> &mut [u8];
+
+    /// Asks for more once none is at hand; how many came.
+    fn refill(&mut self, partial: bool) -> Result<usize, &'static str>;
+
+    /// Takes `count` of those at hand.
+    fn take(&mut self, count: usize);
+
+    /// Reads straight into `into` once none is at hand.
+    fn read_into(&mut self, partial: bool, into: &mut [u8]) -> Result<usize, &'static str>;
+
+    /// `Allowance::room_for`, `came` bytes of the packet having been taken: those
+    /// at hand count too.
+    fn room_for(&mut self, header: codec::Header, came: usize) -> Option<usize>;
+
+    /// `net::Source::turn_ends`.
+    fn all_read(&self) -> bool;
+}
+
+impl Bytes for ScratchSource<'_> {
+    fn at_hand(&mut self) -> &mut [u8] {
+        self.in_scratch()
+    }
+
+    fn refill(&mut self, partial: bool) -> Result<usize, &'static str> {
+        self.refill_scratch(partial)
+    }
+
+    fn take(&mut self, count: usize) {
+        self.pass(count);
+    }
+
+    fn read_into(&mut self, partial: bool, into: &mut [u8]) -> Result<usize, &'static str> {
+        self.read(partial, Some(into))
+    }
+
+    fn room_for(&mut self, header: codec::Header, came: usize) -> Option<usize> {
+        let buffered = self.buffered();
+        self.allowed.room_for(header, came + buffered)
+    }
+
+    fn all_read(&self) -> bool {
+        self.turn_ends()
+    }
+}
+
+/// The data of the frames among `bytes`.
+pub(super) struct Source<'a, B> {
+    bytes: B,
     framed: &'a mut Framed,
     /// Bytes were taken that belong to no packet.
     moved: bool,
 }
 
-impl Source<'_> {
-    /// Reads until data is at hand, or no more bytes come now; whether the
-    /// socket gave some.
+impl<'a, B: Bytes> Source<'a, B> {
+    fn new(framed: &'a mut Framed, bytes: B) -> Self {
+        Self {
+            bytes,
+            framed,
+            moved: false,
+        }
+    }
+
+    /// Reads until data is at hand, or no more bytes come now; whether some
+    /// came.
     fn fill(&mut self, partial: bool) -> Result<bool, &'static str> {
         let mut came = false;
         while self.framed.data == 0 {
-            if self.socket.at_hand().is_empty() {
-                if self.socket.refill_scratch(partial)? == 0 {
+            if self.bytes.at_hand().is_empty() {
+                if self.bytes.refill(partial)? == 0 {
                     break;
                 }
                 came = true;
             }
-            let read = self.framed.read(self.socket.at_hand());
+            let read = self.framed.read(self.bytes.at_hand());
             let taken = read.map_err(|code| match code {
                 "ws_close" if partial => "truncated_packet",
                 _ => code,
             })?;
-            self.socket.pass(taken);
+            self.bytes.take(taken);
             self.moved = true;
         }
         Ok(came)
     }
 
-    /// How many of the next `most` bytes of the socket are data, if none of
-    /// its bytes is at hand.
+    /// How many of the next `most` bytes that come are data, if none is at
+    /// hand.
     fn data_ahead(&mut self, most: usize) -> usize {
         match &self.framed.stage {
-            Stage::Open(reader) if self.socket.at_hand().is_empty() => reader.data_ahead(most),
+            Stage::Open(reader) if self.bytes.at_hand().is_empty() => reader.data_ahead(most),
             _ => 0,
         }
     }
 }
 
-impl super::Source for Source<'_> {
+impl<B: Bytes> super::Source for Source<'_, B> {
     fn ahead(&mut self, observed: &mut Option<FrameObservation>) -> Result<&[u8], &'static str> {
         if self.fill(false)? {
             *observed = None;
         }
-        Ok(&self.socket.at_hand()[..self.framed.data])
+        Ok(&self.bytes.at_hand()[..self.framed.data])
     }
 
     fn pass(&mut self, count: usize) {
         self.framed.data -= count;
-        self.socket.pass(count);
+        self.bytes.take(count);
     }
 
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
         self.fill(partial)?;
         let count = self.framed.data.min(into.len());
-        into[..count].copy_from_slice(&self.socket.at_hand()[..count]);
+        into[..count].copy_from_slice(&self.bytes.at_hand()[..count]);
         self.pass(count);
         Ok(count)
     }
 
     fn turn_ends(&self) -> bool {
-        self.socket.turn_ends()
+        self.bytes.all_read()
     }
 
-    /// As on plain TCP. What is at hand counts with the headers of its frames,
-    /// for they take the same memory: a client that cuts its packets into small
-    /// frames asks for room sooner, not later.
+    /// What is at hand counts with the headers of its frames, for they take the
+    /// same memory: a client that cuts its packets into small frames asks for
+    /// room sooner, not later.
     fn room_for(&mut self, header: codec::Header, arrived: usize) -> Option<usize> {
         if header.remaining - arrived <= self.framed.data {
             return Some(header.remaining);
         }
-        let buffered = self.socket.buffered();
-        let arrived = header.encoded_len + arrived + buffered;
-        self.socket.allowed.room_for(header, arrived)
+        self.bytes.room_for(header, header.encoded_len + arrived)
     }
 
-    /// As on plain TCP, the bytes at hand are appended to the body, and a
+    /// As for MQTT alone, the bytes at hand are appended to the body, and a
     /// large one is read straight into its packet, where it is unmasked.
     fn pull_body(
         &mut self,
@@ -321,7 +392,7 @@ impl super::Source for Source<'_> {
             }
             let into = &mut body[filled..];
             let most = into.len().min(ahead);
-            let count = self.socket.read(partial, Some(&mut into[..most]))?;
+            let count = self.bytes.read_into(partial, &mut into[..most])?;
             if let Stage::Open(reader) = &mut self.framed.stage {
                 reader.unmask(&mut into[..count]);
             }
@@ -334,7 +405,7 @@ impl super::Source for Source<'_> {
         let count = self.framed.data.min(total - filled);
         if count > 0 {
             grow_body(body, filled + count, total)?;
-            body.extend_from_slice(&self.socket.at_hand()[..count]);
+            body.extend_from_slice(&self.bytes.at_hand()[..count]);
             self.pass(count);
         }
         Ok(count)
@@ -343,3 +414,5 @@ impl super::Source for Source<'_> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tls_tests;

@@ -6,6 +6,7 @@ use super::*;
 use crate::security::{HANDSHAKE_BYTES, HANDSHAKE_TIMEOUT};
 use rustls::{CertificateError, Error, ProtocolVersion, ServerConnection};
 use std::io::BufRead as _;
+use std::ops::Range;
 
 const READ_CHUNK: usize = 16 * 1024;
 /// What rustls reads at a time, and all its buffer holds between two records.
@@ -28,9 +29,10 @@ const RECORD_OVERHEAD: usize = 22;
 // taken the one before.
 const RECORD_BODY: usize = 16 * 1024;
 
-pub(super) struct Task {
+pub(super) struct Task<F = Plain> {
     pub core: Arc<ConnCore>,
     pub state: ServerConnection,
+    pub framing: F,
     pub clock: Arc<BrokerClock>,
     /// The pinned-certificate policy that names the principal; None on a
     /// listener without client certificates (no principal).
@@ -182,7 +184,7 @@ impl Machine {
 }
 
 /// The plaintext rustls already decrypted.
-struct Plaintext<'a> {
+pub(super) struct Plaintext<'a> {
     tls: &'a mut ServerConnection,
     allowed: &'a mut Allowance,
 }
@@ -252,6 +254,51 @@ impl Source for Plaintext<'_> {
         body.extend_from_slice(&held[..count]);
         reader.consume(count);
         plain_ended(Ok(count), partial)
+    }
+}
+
+/// The same, for a framing that changes it: rustls only lends it to be read.
+/// `at` says where the first of what it still holds stands in `copy`.
+pub(super) struct Copied<'a> {
+    pub plain: Plaintext<'a>,
+    pub copy: &'a mut [u8],
+    pub at: &'a mut Range<usize>,
+}
+
+impl super::ws::Bytes for Copied<'_> {
+    fn at_hand(&mut self) -> &mut [u8] {
+        &mut self.copy[self.at.clone()]
+    }
+
+    fn refill(&mut self, partial: bool) -> Result<usize, &'static str> {
+        let mut reader = self.plain.tls.reader();
+        let count = reader.fill_buf().map(|held| {
+            let count = held.len().min(self.copy.len());
+            self.copy[..count].copy_from_slice(&held[..count]);
+            count
+        });
+        let count = plain_ended(count, partial)?;
+        *self.at = 0..count;
+        Ok(count)
+    }
+
+    fn take(&mut self, count: usize) {
+        self.plain.tls.reader().consume(count);
+        self.at.start += count;
+    }
+
+    fn read_into(&mut self, partial: bool, into: &mut [u8]) -> Result<usize, &'static str> {
+        read_plain(self.plain.tls, into, partial)
+    }
+
+    fn room_for(&mut self, header: codec::Header, came: usize) -> Option<usize> {
+        let held = held(self.plain.tls);
+        self.plain.allowed.room_for(header, came + held)
+    }
+
+    /// As for `Plaintext`: the reads of the socket end a turn, not these.
+    fn all_read(&self) -> bool {
+        false
     }
 }
 
@@ -634,7 +681,7 @@ fn seal_next(
     ciphertext: &mut Vec<u8>,
 ) -> Result<usize, &'static str> {
     let total = frame.total_len();
-    if total > MAX_PACKET_BYTES {
+    if total > MAX_WRITE_BYTES {
         return Err("tls_application_boundary");
     }
     let end = total.min(sealed + RECORD_BODY);
@@ -724,7 +771,7 @@ impl io::Write for BoundedCiphertext<'_> {
     }
 }
 
-impl Task {
+impl<F: Framing> Task<F> {
     #[cfg(feature = "test-hooks")]
     fn armed(&self, name: &str) -> bool {
         self.trace
@@ -895,18 +942,17 @@ impl Task {
     /// poisoned), or a control record past its limit: the peer then sees a
     /// truncated stream. The attempts never wait, and each first checks that
     /// limit: a peer that does not read gets the end of the transport alone.
-    fn close_notify(&mut self, code: &'static str) {
+    /// The framing may have `said` its own end, whatever the reason
+    /// (`last_words`): the alert then follows it, unless it was cut.
+    fn close_notify(&mut self, code: &'static str, said: Option<bool>) {
         let control_expired = |machine: &Machine| {
             machine
                 .control_pending
                 .is_some_and(|advanced| advanced.elapsed() >= SHORT_WRITE_TIMEOUT)
         };
-        if !matches!(self.machine.phase, Phase::Active)
-            || code != "cancelled"
-            || self.machine.tls_failed
-            || self.machine.output.is_some()
-            || !self.machine.unsealed.is_empty()
-            || !self.core.outgoing_is_empty()
+        let all_said = said.unwrap_or(code == "cancelled" && self.core.outgoing_is_empty());
+        if !all_said
+            || !self.between_records()
             || (self.state.wants_write() && control_expired(&self.machine))
         {
             return;
@@ -923,6 +969,40 @@ impl Task {
                 break;
             }
         }
+    }
+
+    /// Whether what follows can be read: the handshake is over, no error ended
+    /// the TLS state, and every record sealed has left whole.
+    fn between_records(&self) -> bool {
+        matches!(self.machine.phase, Phase::Active)
+            && !self.machine.tls_failed
+            && self.machine.output.is_none()
+            && self.machine.unsealed.is_empty()
+    }
+
+    /// The last bytes of the framing, in a record of their own: one attempt,
+    /// which never waits. `None` when it has none to send, or no room is left;
+    /// otherwise whether they all left.
+    fn last_words(&mut self, code: &'static str) -> Option<bool> {
+        if !self.between_records() {
+            return None;
+        }
+        let last = self.framing.end(&self.core, code)?;
+        // The answer to a key update leaves before a record is sealed.
+        let _ = self.state.writer().write(&[]);
+        if self.state.wants_write() {
+            let _ = self.send_control();
+            if self.state.wants_write() {
+                return None;
+            }
+        }
+        let mut record = Vec::new();
+        let sealed = seal_record(&mut self.state, &last, &[], &mut record);
+        let sent = sealed.is_ok() && {
+            let sent = self.core.write_socket(&record, &[]);
+            matches!(sent, Ok(count) if count == record.len())
+        };
+        Some(sent)
     }
 
     /// One turn of the handshake. Its reads may take the client's last
@@ -1065,31 +1145,41 @@ impl Task {
         if self.state.wants_write() {
             return Ok(Next::Idle(self.flush_control()? != Flush::Sent(0)));
         }
-        if self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty()) {
-            return Ok(Next::Idle(false));
+        let own = self.framing.own();
+        let of_framing = own.is_some();
+        scratch.write_batch.extend(own);
+        if !of_framing {
+            if self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty()) {
+                return Ok(Next::Idle(false));
+            }
+            self.core
+                .pop_outgoing_batch(
+                    &mut scratch.write_batch,
+                    true,
+                    const { RECORD_BODY - F::HEADER },
+                    MAX_COALESCE_FRAMES,
+                )
+                .map_err(|()| "output_producer_closed")?;
+            if scratch.write_batch.is_empty() {
+                return Ok(Next::Idle(false));
+            }
+            self.machine.watermark.took(scratch.write_batch.len());
         }
-        self.core
-            .pop_outgoing_batch(
-                &mut scratch.write_batch,
-                true,
-                RECORD_BODY,
-                MAX_COALESCE_FRAMES,
-            )
-            .map_err(|()| "output_producer_closed")?;
-        if scratch.write_batch.is_empty() {
-            return Ok(Next::Idle(false));
-        }
-        self.machine.watermark.took(scratch.write_batch.len());
         // A coalesced batch, or one frame without expiry within one record:
         // sealed into the scratch, with no box unless its first write leaves
         // some of it (`write_sealed`). The time of its write starts here,
         // before sealing, as a boxed frame's does.
         if scratch.write_batch.len() > 1
             || (scratch.write_batch[0].expiry.is_none()
-                && scratch.write_batch[0].total_len() <= RECORD_BODY)
+                && scratch.write_batch[0].total_len() <= const { RECORD_BODY - F::HEADER })
         {
             let time = self.core.write_now();
-            let sealed = if let [frame] = scratch.write_batch.as_slice() {
+            let sealed = if let [frame] = scratch.write_batch.as_mut_slice()
+                && (of_framing || !F::copies(frame))
+            {
+                if !of_framing {
+                    F::wrap(frame);
+                }
                 seal_record(
                     &mut self.state,
                     &frame.bytes,
@@ -1101,6 +1191,7 @@ impl Task {
                 )
             } else {
                 scratch.coalesce_bytes.clear();
+                F::begin(&scratch.write_batch, &mut scratch.coalesce_bytes);
                 for f in &scratch.write_batch {
                     f.append_to_vec(&mut scratch.coalesce_bytes);
                 }
@@ -1120,7 +1211,8 @@ impl Task {
             return Ok(Next::Sealed(time));
         }
         let time = self.core.write_now();
-        let frame = scratch.write_batch.pop().expect("len == 1");
+        let mut frame = scratch.write_batch.pop().expect("len == 1");
+        F::wrap(&mut frame);
         let mut ciphertext = Vec::new();
         let sealed = if frame.expiry.is_some() {
             0
@@ -1422,13 +1514,19 @@ impl Task {
         let mut late = None;
         let mut allowed = self.core.allowance(&self.machine.parser);
         allowed.records = RECORD_ROOM;
+        let mut at = 0..0;
         while scratch.incoming_batch.len() < limit {
             late = None;
+            let framing = &mut self.framing;
             let parsed = self.machine.parser.packet(
-                &mut Plaintext {
-                    tls: &mut self.state,
-                    allowed: &mut allowed,
-                },
+                &mut framing.opened(
+                    Plaintext {
+                        tls: &mut self.state,
+                        allowed: &mut allowed,
+                    },
+                    &mut scratch.read_buf,
+                    &mut at,
+                ),
                 self.clock.as_ref(),
                 &mut observed,
             );
@@ -1514,6 +1612,7 @@ impl Task {
             self.machine.eof_reported = true;
             progressed = true;
         }
+        self.framing.rest();
         if reading && !self.machine.read_owed && parse_err.is_none() {
             parse_err = self.machine.waited(late);
         }
@@ -1547,7 +1646,8 @@ impl Task {
         let mut behind = Behind::default();
         if !ended {
             behind.held = memory(&mut self.state, self.machine.records.longest)
-                + self.machine.buffer.saturating_sub(BUFFER_OWN);
+                + self.machine.buffer.saturating_sub(BUFFER_OWN)
+                + self.framing.holds();
             behind.record = self.machine.records.came();
         }
         progressed |= self
@@ -1609,11 +1709,10 @@ impl Task {
         // A frame in progress stays visible to the terminal facts.
         self.machine.output = output;
         written?;
-        let in_progress = self
-            .machine
-            .output
-            .as_ref()
-            .map_or(0, |encoded| encoded.frame_count());
+        let in_progress = match &self.machine.output {
+            Some(encoded) if !self.framing.writes_own() => encoded.frame_count(),
+            _ => 0,
+        };
         let held = self.stalled.as_ref().is_some_and(|s| !s.reports.is_empty());
         self.machine
             .watermark
@@ -1631,7 +1730,10 @@ impl Task {
         if waits && !held {
             self.core.give_room()?;
         }
+        let owed = self.framing.owes();
         progress |= self.input_turn(scratch)?;
+        // What the framing now has to send leaves with the next turn.
+        progress |= !owed && self.framing.owes();
         // Nothing a follow-up turn could act on without an event: the read
         // debt is paid (EAGAIN or a short rest), the TLS state holds no
         // plaintext (`wants_read`, checked whatever ended the turn), no frame or control record is pending, no lane is
@@ -1648,6 +1750,7 @@ impl Task {
             && self.machine.control_pending.is_none()
             && self.stalled.is_none()
             && self.machine.parser.is_idle()
+            && !self.framing.owes()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
         if settled {
             // A key update the peer asked for in what was just read waits
@@ -1699,7 +1802,7 @@ impl Task {
     }
 }
 
-impl Driven for Task {
+impl<F: Framing> Driven for Task<F> {
     fn descriptor(&self) -> RawFd {
         self.core.stream.as_raw_fd()
     }
@@ -1749,16 +1852,19 @@ impl Driven for Task {
         let mut task = *self;
         #[cfg(feature = "test-hooks")]
         task.hold_finish();
-        task.close_notify(code);
+        let said = task.last_words(code);
+        task.close_notify(code, said);
         task.core.stop(code);
         task.core.end_reading(&mut task.machine.parser.reading);
+        let of_framing = task.framing.writes_own();
         let active = task
             .machine
             .output
             .map(|e| e.into_kept())
             .unwrap_or_default()
             .into_iter()
-            .chain(task.machine.unsealed);
+            .chain(task.machine.unsealed)
+            .filter(|_| !of_framing);
         task.core.finish_task(task.stalled, code, active);
     }
 }
@@ -1878,6 +1984,7 @@ pub(super) mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock,
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -2623,6 +2730,7 @@ pub(super) mod tests {
         let mut tls_task = Task {
             core: Arc::clone(&core2),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -2687,6 +2795,7 @@ pub(super) mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -3204,6 +3313,7 @@ pub(super) mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -3331,6 +3441,7 @@ pub(super) mod tests {
         let mut task = Task {
             core,
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,
@@ -4484,6 +4595,7 @@ pub(super) mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
+            framing: Plain,
             clock: shared_clock(),
             policy: Some(security.policy),
             min_version: ProtocolVersion::TLSv1_3,

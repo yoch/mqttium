@@ -150,6 +150,13 @@ impl Reader {
         self.left -= bytes.len() as u64;
     }
 
+    /// The last `count` bytes unmasked, all of one frame, will come again as
+    /// the client sent them.
+    pub(crate) fn come_again(&mut self, count: usize) {
+        self.mask.rotate_right(count % 4);
+        self.left += count as u64;
+    }
+
     fn of_payload(&self, most: usize) -> usize {
         usize::try_from(self.left).map_or(most, |left| left.min(most))
     }

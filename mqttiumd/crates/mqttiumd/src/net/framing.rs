@@ -1,18 +1,25 @@
-//! How MQTT packets stand on the socket of a connection without TLS: as they
-//! are (`Plain`), or in the frames of another protocol (`ws::Framed`).
+//! How MQTT packets stand on a connection: as they are (`Plain`), or in the
+//! frames of another protocol (`ws::Framed`).
 //!
-//! `net::Task` is compiled for each: a connection has no field and makes no
-//! test for a framing that is not its own.
+//! `net::Task` and `tls::Task` are compiled for each: a connection has no
+//! field and makes no test for a framing that is not its own.
 
-use super::{ConnCore, FrameBytes, ScratchSource, Source, Wire, Write};
+use super::{ConnCore, FrameBytes, ScratchSource, Source, Wire, Write, tls};
+use std::ops::Range;
 
 /// What the task of a connection asks of the framing of its packets.
 pub(super) trait Framing: Send + 'static {
+    /// The most bytes that `wrap` or `begin` puts before packets.
+    const HEADER: usize;
+
     /// What a connection has with it on plain TCP.
     const WIRE: Wire;
 
     /// Where the parser takes the bytes of the packets.
     type Source<'a>: Source;
+
+    /// The same on a TLS connection.
+    type Opened<'a>: Source;
 
     /// The bytes of the packets among those of `socket`, for one turn.
     fn source<'a>(&'a mut self, socket: ScratchSource<'a>) -> Self::Source<'a>;
@@ -26,6 +33,20 @@ pub(super) trait Framing: Send + 'static {
     /// The memory of the bytes that the framing itself keeps of what has come:
     /// it counts as that of the packet that they come before.
     fn holds(&self) -> usize;
+
+    /// The bytes of the packets among those of `plain`, which the TLS state keeps
+    /// until they are taken. A framing that changes them does it in
+    /// `copy`, where those `at` hold until the turn ends, with `rest`.
+    fn opened<'a>(
+        &'a mut self,
+        plain: tls::Plaintext<'a>,
+        copy: &'a mut [u8],
+        at: &'a mut Range<usize>,
+    ) -> Self::Opened<'a>;
+
+    /// Nothing holds in the copy any more: what was not taken will be read
+    /// again.
+    fn rest(&mut self);
 
     /// The next bytes that the framing itself has to send, taken when no
     /// write is in progress: they go out before the next packet.
@@ -58,9 +79,12 @@ pub(super) trait Framing: Send + 'static {
 pub(super) struct Plain;
 
 impl Framing for Plain {
+    const HEADER: usize = 0;
     const WIRE: Wire = Wire::Tcp;
 
     type Source<'a> = ScratchSource<'a>;
+
+    type Opened<'a> = tls::Plaintext<'a>;
 
     #[inline(always)]
     fn source<'a>(&'a mut self, socket: ScratchSource<'a>) -> ScratchSource<'a> {
@@ -81,6 +105,19 @@ impl Framing for Plain {
     fn holds(&self) -> usize {
         0
     }
+
+    #[inline(always)]
+    fn opened<'a>(
+        &'a mut self,
+        plain: tls::Plaintext<'a>,
+        _: &'a mut [u8],
+        _: &'a mut Range<usize>,
+    ) -> tls::Plaintext<'a> {
+        plain
+    }
+
+    #[inline(always)]
+    fn rest(&mut self) {}
 
     #[inline(always)]
     fn own(&mut self) -> Option<Write> {

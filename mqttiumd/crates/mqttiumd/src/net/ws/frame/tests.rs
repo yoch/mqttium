@@ -320,3 +320,34 @@ fn the_server_writes_its_frames_as_the_rfc_has_them() {
         assert_eq!(fault.status(), status);
     }
 }
+
+/// Bytes unmasked and not taken are the same when they come again, wherever
+/// the reader stops in them.
+#[test]
+fn what_is_not_taken_comes_again() {
+    let payload: Vec<u8> = (0..40).collect();
+    let bytes = frame(0x82, &payload);
+    let header = bytes.len() - payload.len();
+    for taken in 0..=payload.len() {
+        for end in taken..=payload.len() {
+            let mut reader = Reader::default();
+            let mut first = bytes[..header + end].to_vec();
+            if end > 0 {
+                let (count, event) = reader.read(&mut first).unwrap();
+                assert!(matches!(event, Event::Data(count) if count == end));
+                assert_eq!(count, header + end);
+                assert_eq!(first[header..], payload[..end]);
+                reader.come_again(end - taken);
+            } else {
+                assert!(matches!(reader.read(&mut first), Ok((_, Event::More))));
+            }
+            let mut second = bytes[header + taken..].to_vec();
+            if second.is_empty() {
+                continue;
+            }
+            let (count, event) = reader.read(&mut second).unwrap();
+            assert!(matches!(event, Event::Data(left) if left == count));
+            assert_eq!(second, payload[taken..], "{taken} of {end}");
+        }
+    }
+}

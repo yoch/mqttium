@@ -7,6 +7,7 @@
 //! - who has the next place, in the order in which the I/O threads find the
 //!   records whole, and whose room a newcomer can take: `Places`.
 
+use super::framing::Framing;
 use super::reactor::{Driven, Turn};
 use super::{ConnCore, ReactorScratch, retryable, tls};
 use crate::security::Policy;
@@ -264,6 +265,9 @@ pub(crate) struct Listener {
     pub policy: Option<Arc<Policy>>,
     pub min_version: rustls::ProtocolVersion,
     pub places: Arc<Places>,
+    /// What it asks of a client that speaks MQTT over WebSocket; `None` for
+    /// MQTT alone.
+    pub websocket: Option<Arc<super::WebSocket>>,
     pub handshake_timeout: Duration,
     pub limits: super::TransportLimits,
     pub clock: Arc<BrokerClock>,
@@ -272,15 +276,26 @@ pub(crate) struct Listener {
 }
 
 /// The transport of a TLS connection.
-pub(super) enum Secure {
-    Arriving(Box<Arrival>),
-    Running(Box<tls::Task>),
+pub(super) enum Secure<F> {
+    Arriving(Box<Arrival<F>>),
+    Running(Box<tls::Task<F>>),
+}
+
+/// The transport of a connection that `listener` accepted.
+pub(super) fn driven(
+    core: Arc<ConnCore>,
+    listener: Listener,
+    framing: impl Framing,
+) -> Box<dyn Driven> {
+    Box::new(Secure::Arriving(Arrival::new(core, listener, framing)))
 }
 
 /// A connection that waits for its client, or for a place.
-pub(super) struct Arrival {
+pub(super) struct Arrival<F> {
     core: Arc<ConnCore>,
     listener: Listener,
+    /// That of its packets, until its task takes it.
+    framing: Option<F>,
     accepted: Instant,
     /// The socket may hold more than at the last look. The bytes stay in it:
     /// only the poll says that others have come.
@@ -293,11 +308,12 @@ pub(super) struct Arrival {
     must_drain: bool,
 }
 
-impl Arrival {
-    pub(super) fn new(core: Arc<ConnCore>, listener: Listener) -> Box<Self> {
+impl<F: Framing> Arrival<F> {
+    fn new(core: Arc<ConnCore>, listener: Listener, framing: F) -> Box<Self> {
         Box::new(Self {
             core,
             listener,
+            framing: Some(framing),
             accepted: Instant::now(),
             look: true,
             heard: false,
@@ -358,7 +374,8 @@ impl Arrival {
 
     /// The handshake of this connection, which has a place: its time counts
     /// from now.
-    fn start(&mut self) -> Result<tls::Task, &'static str> {
+    fn start(&mut self) -> Result<tls::Task<F>, &'static str> {
+        let framing = self.framing.take().ok_or("tls_handshake_state")?;
         let listener = &self.listener;
         let mut state = rustls::ServerConnection::new(Arc::clone(&listener.config))
             .map_err(|_| "tls_handshake_state")?;
@@ -366,6 +383,7 @@ impl Arrival {
         Ok(tls::Task {
             core: Arc::clone(&self.core),
             state,
+            framing,
             clock: Arc::clone(&listener.clock),
             policy: listener.policy.clone(),
             min_version: listener.min_version,
@@ -380,7 +398,7 @@ impl Arrival {
     }
 }
 
-impl Driven for Secure {
+impl<F: Framing> Driven for Secure<F> {
     fn descriptor(&self) -> RawFd {
         match self {
             Self::Arriving(arrival) => std::os::fd::AsRawFd::as_raw_fd(&arrival.core.stream),
@@ -460,4 +478,4 @@ impl Driven for Secure {
 mod loom_tests;
 #[cfg(test)]
 #[path = "arrival_tests.rs"]
-mod tests;
+pub(super) mod tests;

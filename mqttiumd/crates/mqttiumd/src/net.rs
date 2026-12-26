@@ -4827,8 +4827,11 @@ pub(crate) fn spawn_tls_on(
     ready: Option<(Arc<ReadyQueue>, u64)>,
 ) -> io::Result<Connection> {
     let (core, connection) = open_with(pool, stream, wake, ready, Wire::Tls, &listener.limits)?;
-    let task = arrival::Secure::Arriving(arrival::Arrival::new(core.clone(), listener));
-    pool.register(&core.link, Box::new(task));
+    let task: Box<dyn Driven> = match listener.websocket.clone() {
+        Some(settings) => arrival::driven(core.clone(), listener, ws::Framed::new(settings)),
+        None => arrival::driven(core.clone(), listener, Plain),
+    };
+    pool.register(&core.link, task);
     Ok(connection)
 }
 
@@ -5988,7 +5991,7 @@ impl ScratchSource<'_> {
 
     /// The bytes at hand, which may be changed where they stand.
     #[inline]
-    fn at_hand(&mut self) -> &mut [u8] {
+    fn in_scratch(&mut self) -> &mut [u8] {
         match self.leftover.as_deref_mut() {
             Some(left) => &mut left.bytes[left.start..],
             None => &mut self.scratch[self.scratch_start..self.scratch_end],
