@@ -1,7 +1,7 @@
 //! The journal's file, one segment of it at a time: the calls on it, and
 //! what brings it back to whole lines after one it refused.
-use std::fs::{File, OpenOptions};
-use std::io::{self, Seek as _, SeekFrom, Write as _};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,7 @@ pub(crate) mod faults;
 
 /// The mode of a journal file: the broker's records are its own.
 const FILE_MODE: u32 = 0o600;
+const NOT_REGULAR: &str = "event path is not a regular file";
 /// The least room a try reserves past the file's lines: without it, a disk
 /// still full could take a line in what is left of the file's last block,
 /// and refuse the next.
@@ -34,12 +35,12 @@ fn locked_elsewhere(_: std::fs::TryLockError) -> io::Error {
     )
 }
 
-/// Whether `path` names a file, which must then be a regular one.
-fn is_there(path: &Path, refusal: &'static str) -> io::Result<bool> {
+/// The file that `path` names, which must be a regular one, if it names any.
+fn regular(path: &Path, refusal: &'static str) -> io::Result<Option<Metadata>> {
     match std::fs::symlink_metadata(path) {
-        Ok(there) if there.file_type().is_file() => Ok(true),
+        Ok(there) if there.file_type().is_file() => Ok(Some(there)),
         Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, refusal)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -51,11 +52,11 @@ impl Segment {
         let mut name = path.as_os_str().to_owned();
         name.push(".previous");
         let previous = PathBuf::from(name);
-        is_there(&previous, "previous event path is not a regular file")?;
+        regular(&previous, "previous event path is not a regular file")?;
         // The exclusive lock of the prior file comes first: the journal of a
         // live broker is never displaced. It is held until the new file has
         // its own.
-        let held_prior = if is_there(path, "event path is not a regular file")? {
+        let held_prior = if regular(path, NOT_REGULAR)?.is_some() {
             let existing = OpenOptions::new().write(true).open(path)?;
             existing.try_lock().map_err(locked_elsewhere)?;
             std::fs::rename(path, &previous)?;
@@ -90,7 +91,7 @@ impl Segment {
 
     fn new_file(path: &Path) -> io::Result<File> {
         let file = OpenOptions::new()
-            .write(true)
+            .append(true)
             .create_new(true)
             .mode(FILE_MODE)
             .open(path)?;
@@ -130,27 +131,50 @@ impl Segment {
         self.file.sync_data()
     }
 
-    /// Makes this file the previous segment, and opens the next one at its
-    /// path.
+    /// Opens the next segment at the path. This file becomes the previous
+    /// one, unless the path leads elsewhere already.
     pub(super) fn rotate(&mut self) -> io::Result<()> {
-        self.rename()?;
-        self.create()
-    }
-
-    /// Opens the next segment, whatever the path names becoming the previous
-    /// one. It can name nothing: someone removed the file, or a change of
-    /// segment stopped after its first step.
-    pub(super) fn renew(&mut self) -> io::Result<()> {
-        match self.rename() {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => self.create(),
+        if !self.reopen()? {
+            self.set_aside()?;
+            self.create()?;
         }
+        Ok(())
     }
 
-    fn rename(&self) -> io::Result<()> {
+    /// Opens the path again when it no longer leads to the open file: a
+    /// program that rotates logs moved it, or a change of segment stopped
+    /// halfway. Whether it did. An empty file there is used as it is, with
+    /// the owner and the mode that program gave it; any other becomes the
+    /// previous segment, as at the start of a run. After an error the open
+    /// file is still in use.
+    pub(super) fn reopen(&mut self) -> io::Result<bool> {
+        if self.is_at_its_path()? {
+            return Ok(false);
+        }
+        match regular(&self.path, NOT_REGULAR)? {
+            Some(there) if there.len() == 0 => {
+                let file = OpenOptions::new().append(true).open(&self.path)?;
+                file.try_lock().map_err(locked_elsewhere)?;
+                self.file = file;
+                self.bytes = 0;
+                return Ok(true);
+            }
+            Some(_) => self.set_aside()?,
+            None => {}
+        }
+        self.create()?;
+        Ok(true)
+    }
+
+    /// The file at the path becomes the previous segment, if one is still
+    /// there.
+    fn set_aside(&self) -> io::Result<()> {
         #[cfg(test)]
         faults::injected(&self.faults, faults::Call::Rename)?;
-        std::fs::rename(&self.path, &self.previous)
+        match std::fs::rename(&self.path, &self.previous) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            renamed => renamed,
+        }
     }
 
     fn create(&mut self) -> io::Result<()> {
@@ -165,9 +189,10 @@ impl Segment {
     /// Whether it is a new one: the path no longer named the open file, or
     /// someone shortened it.
     pub(super) fn make_ready(&mut self, lines: usize) -> io::Result<bool> {
-        let renewed = !(self.is_at_its_path()? && self.holds_its_lines()?);
-        if renewed {
-            self.renew()?;
+        let mut renewed = self.reopen()?;
+        if !self.holds_its_lines()? {
+            self.rotate()?;
+            renewed = true;
         }
         self.cut()?;
         self.reserve(lines)?;
@@ -202,8 +227,7 @@ impl Segment {
         #[cfg(test)]
         faults::injected(&self.faults, faults::Call::Cut)?;
         let end = u64::try_from(self.bytes).unwrap_or(u64::MAX);
-        self.file.set_len(end)?;
-        self.file.seek(SeekFrom::Start(end)).map(drop)
+        self.file.set_len(end)
     }
 
     /// Reserves room for `lines` bytes past the last line, [`ROOM`] at

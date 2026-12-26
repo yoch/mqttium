@@ -51,6 +51,8 @@ HARNESSES: tuple[tuple[str, bool], ...] = (
     ("events::queue::loom_tests::loom_queue_two_records_race_the_exchange", False),
     ("events::queue::loom_tests::loom_queue_late_clear_mutant_fails", True),
     ("events::queue::loom_tests::loom_queue_the_segment_changes_among_the_lines", False),
+    ("events::queue::loom_tests::loom_queue_a_moved_file_is_left", False),
+    ("events::queue::loom_tests::loom_queue_late_reopen_mutant_fails", True),
     ("events::queue::loom_tests::loom_queue_a_full_queue_and_its_return", False),
     ("events::queue::loom_tests::loom_queue_early_count_mutant_fails", True),
     ("events::queue::loom_tests::loom_queue_a_record_is_waited_for", False),

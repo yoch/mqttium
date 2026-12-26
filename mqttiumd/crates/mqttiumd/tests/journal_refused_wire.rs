@@ -1,8 +1,8 @@
-//! A journal file that refuses its writes while the broker serves, read
-//! from outside: the executable, its journal file, its standard error and
-//! two clients.
+//! A journal file that refuses its writes, or that a program which rotates
+//! logs moves away, while the broker serves, read from outside: the
+//! executable, its journal file, its standard error and its clients.
 //!
-//! The kernel refuses the writes: the running broker is given a file size
+//! The refusals are the kernel's: the running broker is given a file size
 //! limit (`RLIMIT_FSIZE`) a few bytes past what its journal holds, so the
 //! next record is cut in its middle and every later one is refused, as on a
 //! full disk. The store is in memory: the journal is the only file the
@@ -11,6 +11,7 @@
 #[path = "support/journal.rs"]
 mod journal;
 
+use nix::sys::signal::Signal;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -130,9 +131,13 @@ impl Broker {
         }
     }
 
-    fn stop(&mut self) -> ExitStatus {
+    fn signal(&self, signal: Signal) {
         let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).unwrap());
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        nix::sys::signal::kill(pid, signal).unwrap();
+    }
+
+    fn stop(&mut self) -> ExitStatus {
+        self.signal(Signal::SIGINT);
         self.ended()
     }
 }
@@ -409,4 +414,76 @@ fn at_audit_a_full_journal_ends_the_run() {
             .contains("mqttiumd refused: {\"details\":{\"code\":\"events_unavailable\"}}")
     });
     assert!(broker.filed().iter().all(|row| row["kind"] != "stopped"));
+}
+
+/// `logrotate` with the lines of a Mosquitto package: it moves the file, or
+/// a person removes it, and SIGHUP follows. The next records are in a new
+/// file, the moved one is not touched any more, and no record is missing.
+#[test]
+fn a_journal_moved_away_is_left_at_the_next_sighup() {
+    for (log, kept) in [
+        ("log_type warning\n", true),
+        ("log_type all\n", true),
+        ("log_type all\n", false),
+    ] {
+        let mut broker = Broker::start("moved", log);
+        drop(Client::connect(broker.address, "before"));
+        until("the client in the journal", || {
+            let filed = broker.filed();
+            filed.iter().any(|row| row["kind"] == "connection_closed")
+        });
+        let moved = broker.directory.join("journal.jsonl.1");
+        if kept {
+            std::fs::rename(broker.journal(), &moved).unwrap();
+        } else {
+            std::fs::remove_file(broker.journal()).unwrap();
+        }
+        broker.signal(Signal::SIGHUP);
+        until("the reload in a file at the path", || {
+            let filed = std::fs::read_to_string(broker.journal()).unwrap_or_default();
+            filed.contains("policy_reload_completed")
+        });
+        let before = std::fs::read_to_string(&moved).unwrap_or_default();
+        drop(Client::connect(broker.address, "after"));
+        assert!(broker.stop().success(), "{}", broker.stderr.lock().unwrap());
+
+        let filed = broker.filed();
+        assert_eq!(filed.last().unwrap()["kind"], "stopped");
+        assert!(!broker.directory.join("journal.jsonl.previous").exists());
+        let first = if kept {
+            assert!(before.ends_with('\n'), "the moved file ends within a line");
+            assert_eq!(std::fs::read_to_string(&moved).unwrap(), before);
+            1
+        } else {
+            seq(&filed[0])
+        };
+        for (row, expected) in rows(&before).iter().chain(&filed).zip(first..) {
+            assert_eq!(seq(row), expected, "{row}");
+        }
+    }
+}
+
+/// The file moved away and no signal sent: at its size limit the journal
+/// goes on in a new file, and the broker serves.
+#[test]
+fn a_journal_moved_away_without_a_signal_ends_nothing() {
+    for log in ["log_type all\n", "mqttiumd_event_level audit\n"] {
+        let log = format!("{log}mqttiumd_events_max_bytes 1048576\n");
+        let mut broker = Broker::start("moved-unsaid", &log);
+        let moved = broker.directory.join("journal.jsonl.1");
+        std::fs::rename(broker.journal(), &moved).unwrap();
+        until("a new file at the path", || {
+            drop(Client::connect(broker.address, "passing"));
+            broker.journal().exists()
+        });
+        drop(Client::connect(broker.address, "after"));
+        assert!(broker.stop().success(), "{}", broker.stderr.lock().unwrap());
+        let filed = broker.filed();
+        assert_eq!(filed[0]["kind"], "log_rotated");
+        assert!(dropped(&filed, "suspended").is_empty());
+        let all = [rows(&std::fs::read_to_string(&moved).unwrap()), filed].concat();
+        for (row, expected) in all.iter().zip(1..) {
+            assert_eq!(seq(row), expected, "{row}");
+        }
+    }
 }

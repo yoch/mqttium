@@ -19,9 +19,16 @@
 //! how many are missing. The numbers a file lacks are therefore exactly
 //! those it says it lacks. The other destinations receive every record, and
 //! are told when a suspension begins and when it ends.
+//!
+//! A program that rotates logs moves the file, then asks for its path to be
+//! opened again. The thread does it before it writes the lines that wait:
+//! no line added after that goes to the file that was moved.
 use super::segment::Segment;
 use super::sink::{self, CLOSE_WAIT};
-use super::{JournalFile, Line, Log, MAX_TIMED_RECORD, Outputs, event_bytes, offer};
+use super::{
+    JournalFile, Line, Log, MAX_TIMED_RECORD, Outputs, REOPEN_FAILED, cause_of, event_bytes, offer,
+    reopen_failed,
+};
 use crate::sync::MutexGuard;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -60,6 +67,8 @@ struct Lines {
     turn: Option<usize>,
     /// Whether the file is synced once it has them.
     sync: bool,
+    /// Whether the file's path is opened again before them.
+    reopen: bool,
 }
 
 impl Lines {
@@ -69,6 +78,7 @@ impl Lines {
             count: 0,
             turn: None,
             sync: false,
+            reopen: false,
         }
     }
 
@@ -80,6 +90,7 @@ impl Lines {
         self.count = 0;
         self.turn = None;
         self.sync = false;
+        self.reopen = false;
     }
 }
 
@@ -164,6 +175,12 @@ impl Queue {
         self.waiting.sync = true;
     }
 
+    /// Opens the file's path again before the lines that wait
+    /// ([`Segment::reopen`]).
+    pub(super) fn reopen(&mut self) {
+        self.waiting.reopen = true;
+    }
+
     /// The lines the file does not have yet.
     fn lines(&self) -> u64 {
         self.waiting.count + self.taken.1
@@ -200,11 +217,7 @@ impl Suspension {
     }
 
     fn refused(step: &'static str, error: &io::Error) -> Box<Self> {
-        let cause = error.raw_os_error().map_or_else(
-            || format!("{:?}", error.kind()),
-            |code| format!("{:?}", nix::errno::Errno::from_raw(code)),
-        );
-        Self::new(cause, step)
+        Self::new(cause_of(error), step)
     }
 }
 
@@ -544,7 +557,8 @@ impl Writer {
         while self.take() && self.write() {}
     }
 
-    /// Takes every line that waits, once there is one. False at the end.
+    /// Takes every line that waits, once there is one or the path is to be
+    /// opened again. False at the end.
     fn take(&mut self) -> bool {
         let Ok(mut log) = self.journal.lock() else {
             return false;
@@ -554,7 +568,7 @@ impl Writer {
                 return false;
             };
             queue.idle = false;
-            if queue.waiting.count != 0 {
+            if queue.waiting.count != 0 || queue.waiting.reopen {
                 std::mem::swap(&mut self.lines, &mut queue.waiting);
                 queue.taken = (self.lines.bytes.len(), self.lines.count);
                 self.done = 0;
@@ -606,6 +620,13 @@ impl Writer {
     /// changes the segment where they say so.
     fn attempt(&mut self) -> Result<(), (&'static str, io::Error)> {
         let append = |error| (APPEND, error);
+        if std::mem::take(&mut self.lines.reopen) {
+            match self.segment.reopen() {
+                Ok(true) => self.renewed(),
+                Ok(false) => {}
+                Err(error) => self.tell_reopen_failed(&error),
+            }
+        }
         if self.refused {
             // A change of segment leaves the file it ends as it is.
             if self.lines.turn != Some(self.done) {
@@ -618,7 +639,7 @@ impl Writer {
         }
         if let Some(turn) = self.lines.turn {
             self.append(turn).map_err(append)?;
-            self.segment.renew().map_err(|error| (ROTATION, error))?;
+            self.segment.rotate().map_err(|error| (ROTATION, error))?;
             self.lines.turn = None;
         }
         self.append(self.lines.bytes.len()).map_err(append)?;
@@ -688,9 +709,24 @@ impl Writer {
         }
     }
 
-    /// A new file was opened at the path because the open one was removed,
-    /// replaced or shortened: the segment begins at the next line it is
-    /// given, as the marker of the segment after it will say.
+    /// The path could not be opened again: the open file has the record of
+    /// it, and the next lines.
+    fn tell_reopen_failed(&self, error: &io::Error) {
+        // Dropped after the lock's guard: it can be the last.
+        let out = self.out.upgrade();
+        if let Some(out) = &out
+            && let Ok(mut log) = self.journal.lock()
+        {
+            let (kind, fields) = (REOPEN_FAILED, reopen_failed(error));
+            let (mut line, others) = (Vec::new(), Others::OrStderr);
+            // No number is left: the records themselves fail and say so.
+            let _ = out.add(&mut log, &mut line, out.time(), kind, &fields, others);
+        }
+    }
+
+    /// Another file was opened at the path because the open one was moved,
+    /// removed, replaced or shortened: the segment begins at the next line
+    /// it is given, as the marker of the segment after it will say.
     fn renewed(&self) {
         let Ok(mut log) = self.journal.lock() else {
             return;
@@ -703,14 +739,13 @@ impl Writer {
             // That marker is written already.
             return;
         }
-        let first = [
+        let lines = [
             &self.lines.bytes[self.done..],
             queue.waiting.bytes.as_slice(),
-        ]
-        .into_iter()
-        .find_map(number_of_first)
-        .unwrap_or(next);
-        log.first_seq = first;
+        ];
+        let bytes = lines.iter().map(|lines| lines.len()).sum();
+        let first = lines.into_iter().find_map(number_of_first);
+        log.begins(first.unwrap_or(next), bytes);
     }
 }
 

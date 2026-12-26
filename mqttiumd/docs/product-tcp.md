@@ -1630,7 +1630,8 @@ claims, checked causal identities and storage budgets remain finite.
 ### Stopping the broker
 
 SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
-the writer; SIGHUP reloads the configuration (see the migration guide). At the
+the writer; SIGHUP reloads the configuration (see the migration guide), and
+opens the journal's file again if it was moved. At the
 stop, before the first connection is closed, every taken CONNECT not yet
 answered, past its budget or not, is closed `shutdown` with the stop's own
 facts, unless a packet the transport decoded behind it decides the close (a
@@ -1876,13 +1877,23 @@ while: a disk that stalls. What follows depends on the event level.
   clean stop and with `events_unavailable`, unless an earlier refusal is
   already the run's result: a `stopped` the file failed to take reaches no
   destination, and the destinations still accepting lines receive the refusal
-  (`startup_or_runtime_refused`) instead; the file itself receives neither. A
-  file that someone removed is a refusal too, at the next change of segment.
+  (`startup_or_runtime_refused`) instead; the file itself receives neither.
 
   Only `mqttiumd_event_level audit` and `--event-level audit` ask for it;
   `log_type` never does.
 
 At every level a journal file that cannot be opened refuses the start.
+
+A program that rotates logs, such as `logrotate`, moves the file, then sends
+SIGHUP. If the path no longer leads to the file in use, the broker leaves
+that file, whose last line is whole, and opens the path again: every record
+that follows the signal is in the new file, and the sequence goes on. An empty
+file which that program put there is used as it is, with its owner and its
+mode; any other becomes the `.previous` segment, as at a start. When the path
+cannot be opened, the file in use stays in use, and a `log_reopen_failed`
+record gives the `cause`; the next SIGHUP tries again. Without a signal the
+broker writes to the moved file until its next change of segment, which opens
+a new one at the path.
 
 A record's line is at most 2,048 bytes, 2,085 with `time`. A text that
 comes from outside the broker (a ClientID, a path, the error of a

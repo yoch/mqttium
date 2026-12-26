@@ -7,6 +7,7 @@ use super::*;
 use nix::errno::Errno;
 use serde_json::{Map, Value, json};
 use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -15,6 +16,7 @@ use std::thread::JoinHandle;
 const PATIENCE: Duration = Duration::from_secs(60);
 /// The bytes of a segment.
 const SEGMENT: usize = 256 * 1024;
+const LEVELS: [Level; 3] = [Level::Audit, Level::Ops, Level::Detail];
 /// The levels whose file has a queue.
 const QUEUED: [Level; 2] = [Level::Ops, Level::Detail];
 /// The name of the thread that writes the file.
@@ -505,29 +507,27 @@ fn the_segment_changes_among_the_lines_written_together() {
     assert_complete(&ended.received);
 }
 
-/// The file removed by someone else while it is open: its writes go on
-/// unseen, and the change of segment finds nothing to rename.
+/// The file moved away while it is open, and nobody says so: its writes go
+/// on there, and the change of segment, which finds nothing to rename, opens
+/// the next one at the path.
 #[test]
-fn a_removed_file_is_opened_again_and_ends_the_run_at_audit() {
-    let bench = Bench::open(Level::Audit);
-    std::fs::remove_file(bench.path()).unwrap();
-    bench.emit("starting").unwrap();
-    bench.fill_the_segment();
-    assert!(bench.emit("ready").is_err());
-    bench.end();
-
-    let bench = Bench::open(Level::Ops);
-    bench.emit("starting").unwrap();
-    // The removed file has the line.
-    bench.file().written_for_test();
-    std::fs::remove_file(bench.path()).unwrap();
-    bench.fill_the_segment();
-    bench.emit("ready").unwrap();
-    bench.stop().unwrap();
-    let ended = bench.end();
-    assert!(ended.previous.is_empty());
-    assert_eq!(kinds(&ended.file), ["log_rotated", "ready", "stopped"]);
-    assert_complete(&ended.received);
+fn a_file_moved_away_is_left_at_the_change_of_segment() {
+    for level in LEVELS {
+        let bench = Bench::open(level);
+        bench.emit("starting").unwrap();
+        bench.file().written_for_test();
+        let moved = bench.directory.join("events.jsonl.1");
+        std::fs::rename(bench.path(), &moved).unwrap();
+        bench.fill_the_segment();
+        bench.emit("ready").unwrap();
+        bench.stop().unwrap();
+        let before = lines(&moved);
+        let ended = bench.end();
+        assert!(ended.previous.is_empty());
+        assert_eq!(kinds(&ended.file), ["log_rotated", "ready", "stopped"]);
+        assert_eq!([before, ended.file].concat(), ended.received);
+        assert_complete(&ended.received);
+    }
 }
 
 /// A file removed, replaced or emptied while it refuses its lines, as an
@@ -569,6 +569,129 @@ fn a_file_changed_by_someone_else_while_it_refuses_is_opened_again() {
         assert_eq!(kinds(&ended.file), ["log_rotated", "stopped"]);
         assert_eq!(ended.file[0]["details"]["retained_from"], "2");
         assert_complete(&ended.received);
+    }
+}
+
+/// A program that rotates logs moves the file or removes it, or puts an
+/// empty one in its place, then asks for the path to be opened again. The
+/// records before that are in the file it moved, on whole lines, the others
+/// in the one at the path, and every number is in one of them, once. The
+/// file moved is not touched any more, and does not become the previous
+/// segment.
+#[test]
+fn a_file_moved_away_is_left_when_its_path_is_opened_again() {
+    for level in LEVELS {
+        for (kept, replaced) in [(true, false), (false, false), (true, true)] {
+            let bench = Bench::open(level);
+            bench.emit("starting").unwrap();
+            bench.file().written_for_test();
+            let moved = bench.directory.join("events.jsonl.1");
+            if kept {
+                std::fs::rename(bench.path(), &moved).unwrap();
+            } else {
+                std::fs::remove_file(bench.path()).unwrap();
+            }
+            if replaced {
+                std::fs::write(bench.path(), "").unwrap();
+                let mode = std::fs::Permissions::from_mode(0o640);
+                std::fs::set_permissions(bench.path(), mode).unwrap();
+            }
+            bench.emit("connection_opened").unwrap();
+            bench.file().written_for_test();
+            bench.events.reopen_file().unwrap();
+            until("a file at the path, without a record more", || {
+                bench.path().exists()
+            });
+            bench.emit("ready").unwrap();
+            bench.file().written_for_test();
+            let mode = std::fs::metadata(bench.path()).unwrap().permissions();
+            let expected = if replaced { 0o640 } else { 0o600 };
+            assert_eq!(mode.mode() & 0o777, expected);
+            // The marker of the next segment says where this one began.
+            bench.fill_the_segment();
+            bench.stop().unwrap();
+            let before = lines(&moved);
+            let ended = bench.end();
+            if kept {
+                assert_eq!(kinds(&before), ["starting", "connection_opened"]);
+            }
+            assert_eq!(kinds(&ended.previous), ["ready"]);
+            assert_eq!(kinds(&ended.file), ["log_rotated", "stopped"]);
+            assert_eq!(
+                ended.file[0]["details"],
+                json!({"discarded_through": "2", "previous_last_seq": "3", "retained_from": "3"})
+            );
+            assert_complete(&ended.received);
+            assert_eq!(
+                ended.received[2..],
+                [ended.previous, ended.file].concat()[..]
+            );
+        }
+    }
+}
+
+/// The path still leads to the file: nothing is opened, and nothing written.
+#[test]
+fn a_file_that_nobody_moved_stays_in_use() {
+    for level in LEVELS {
+        let bench = Bench::open(level);
+        bench.emit("starting").unwrap();
+        bench.file().written_for_test();
+        bench.calls();
+        bench.events.reopen_file().unwrap();
+        bench.emit("ready").unwrap();
+        bench.file().written_for_test();
+        let calls: Vec<Call> = bench.calls().into_iter().map(|(call, _)| call).collect();
+        assert_eq!(calls, [Call::Append]);
+        assert_eq!(kinds(&lines(&bench.path())), ["starting", "ready"]);
+        bench.end();
+    }
+}
+
+/// A path that cannot be opened: the file moved away stays in use, no record
+/// is lost or fails, and one says so.
+#[test]
+fn a_path_that_cannot_be_opened_again_leaves_the_file_in_use() {
+    for level in LEVELS {
+        let bench = Bench::open(level);
+        bench.emit("starting").unwrap();
+        bench.file().written_for_test();
+        let moved = bench.directory.join("events.jsonl.1");
+        std::fs::rename(bench.path(), &moved).unwrap();
+        bench.refuse(&[Call::Create], Errno::EACCES, 0);
+        bench.events.reopen_file().unwrap();
+        until("the failure is told", || lines(&moved).len() == 2);
+        bench.emit("ready").unwrap();
+        bench.stop().unwrap();
+        assert!(!bench.events.lost_records());
+        let file = lines(&moved);
+        let ended = bench.end();
+        assert_eq!(
+            kinds(&file),
+            ["starting", "log_reopen_failed", "ready", "stopped"]
+        );
+        assert_eq!(
+            file[1]["details"],
+            json!({"cause": "EACCES", "sink": "file"})
+        );
+        assert_eq!(file, ended.received);
+        assert!(ended.file.is_empty());
+    }
+}
+
+/// A program that copies the file and empties it in place, without asking
+/// for anything: the next record is the first of the file.
+#[test]
+fn a_file_emptied_in_place_has_the_next_record_first() {
+    for level in LEVELS {
+        let bench = Bench::open(level);
+        bench.emit("starting").unwrap();
+        bench.file().written_for_test();
+        drop(std::fs::File::create(bench.path()).unwrap());
+        bench.emit("ready").unwrap();
+        bench.file().written_for_test();
+        assert_eq!(kinds(&lines(&bench.path())), ["ready"]);
+        bench.end();
     }
 }
 

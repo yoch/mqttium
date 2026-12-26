@@ -253,17 +253,20 @@ type Held = (ConnectionGeneration, crate::codec::Connect);
 const PAGE_RETRY: Duration = Duration::from_millis(50);
 
 impl Runtime<'_> {
-    /// Reads a SIGHUP raised since the last turn: the configuration file is
-    /// read again. A file that cannot be read or parsed, or that does not
-    /// say what the rules of each running listener are, changes nothing and
-    /// is journalled (`policy_reload_failed`); a changed directive that
-    /// cannot be reloaded is left as it was and named (`restart_required`).
-    /// A broker started from its command line has no file to read again.
-    /// During an event, a SIGHUP is kept for its end.
+    /// Reads a SIGHUP raised since the last turn: the path of the journal's
+    /// file is opened again if it leads elsewhere, and the configuration
+    /// file is read again. A configuration that cannot be read or parsed, or
+    /// that does not say what the rules of each running listener are,
+    /// changes nothing and is journalled (`policy_reload_failed`); a changed
+    /// directive that cannot be reloaded is left as it was and named
+    /// (`restart_required`).
+    /// A broker started from its command line has none to read again.
+    /// During an event, it is read again at its end.
     pub(super) fn reload_if_asked(&mut self) -> Result<(), Failure> {
         if !self.reload.request.take() {
             return Ok(());
         }
+        self.events.reopen_file().map_err(event_failure)?;
         if self.reload.event.is_some() {
             self.reload.pending = true;
             return Ok(());

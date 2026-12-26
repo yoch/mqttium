@@ -2,7 +2,7 @@
 //! the one that writes the file, and the end of the run. The file is a real
 //! one; the journal's lock and its signal are Loom's.
 //! Bounds: two threads that emit, up to three records, one of them refused
-//! at most, and one change of segment. A Loom condvar wait never times out:
+//! at most, and one change of file. A Loom condvar wait never times out:
 //! a line nobody writes, a try nobody makes or an end nobody sees is a
 //! deadlock, which Loom reports.
 use super::super::segment::faults::FULL_DISK;
@@ -12,7 +12,7 @@ use crate::delivery_shard::loom_tests::model;
 use crate::wake::loom_tests::lost_signal;
 use nix::errno::Errno;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The files of a harness's journal, removed at its end.
 struct Files {
@@ -33,13 +33,16 @@ impl Files {
         let _ = std::fs::remove_file(&self.previous);
     }
 
-    /// The records of both segments, in order.
+    /// The records of both files, in order.
     fn rows(&self) -> Vec<Value> {
-        let text = |path| std::fs::read_to_string(path).unwrap_or_default();
-        let text = text(&self.previous) + &text(&self.current);
-        let rows = text.lines().map(serde_json::from_str);
-        rows.collect::<Result<_, _>>().unwrap()
+        [records(&self.previous), records(&self.current)].concat()
     }
+}
+
+fn records(path: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let rows = text.lines().map(serde_json::from_str);
+    rows.collect::<Result<_, _>>().unwrap()
 }
 
 impl Drop for Files {
@@ -57,6 +60,8 @@ enum Planted {
     /// The lines that the file lacks are counted before the write that ends
     /// its suspension.
     EarlyCount,
+    /// The path is opened again after the lines that wait.
+    LateReopen,
     /// A line, or a stop, that wakes nobody.
     Silent,
 }
@@ -74,6 +79,14 @@ fn run(mut writer: Writer, planted: Planted) {
                 let mut log = writer.journal.lock().unwrap();
                 log.queue().unwrap().waiting.clear();
                 drop(log);
+                writer.write();
+            }
+        }
+        Planted::LateReopen => {
+            while writer.take() {
+                let reopen = std::mem::take(&mut writer.lines.reopen);
+                assert!(writer.attempt().is_ok());
+                writer.lines.reopen = reopen;
                 writer.write();
             }
         }
@@ -180,6 +193,39 @@ fn loom_queue_the_segment_changes_among_the_lines() {
         );
         assert!(files.previous.exists());
     });
+}
+
+/// The file is moved and its path opened again while another thread emits:
+/// the record after that is in the new file, and no number is missing.
+fn a_moved_file_is_left(name: &str, planted: Planted) {
+    let files = Files::new(name);
+    model(move || {
+        let (events, writing) = journal(&files, planted);
+        let other = events.clone();
+        let emitter = loom::thread::spawn(move || other.emit("starting", json!({})).unwrap());
+        std::fs::rename(&files.current, &files.previous).unwrap();
+        events.reopen_file().unwrap();
+        events.emit("ready", json!({})).unwrap();
+        emitter.join().unwrap();
+        assert_every_number_told(&files, &events, writing);
+        assert!(
+            records(&files.current)
+                .iter()
+                .any(|row| row["kind"] == "ready"),
+            "a record after the reopening is in the moved file"
+        );
+    });
+}
+
+#[test]
+fn loom_queue_a_moved_file_is_left() {
+    a_moved_file_is_left("moved", Planted::Nothing);
+}
+
+#[test]
+#[should_panic(expected = "a record after the reopening is in the moved file")]
+fn loom_queue_late_reopen_mutant_fails() {
+    a_moved_file_is_left("late-reopen", Planted::LateReopen);
 }
 
 /// The queue has room for one record: those that find none are counted while

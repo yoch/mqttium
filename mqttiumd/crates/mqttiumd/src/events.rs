@@ -159,6 +159,7 @@ const OPS_KINDS: &[&str] = &[
     "log_checkpoint_failed",
     "log_checkpoint_saved",
     "log_checkpoint_stalled",
+    REOPEN_FAILED,
     "log_rotated",
     "log_store_leftovers",
     "log_store_stalled",
@@ -644,6 +645,8 @@ impl Drop for UntilTheEnd {
 const BARRIER: &str = "barrier_hit";
 /// The member of `stopped` that says how many lines the file lacks.
 const EVENTS_LOST: &str = "events_lost";
+/// The record of a file whose path could not be opened again.
+const REOPEN_FAILED: &str = "log_reopen_failed";
 
 /// The records `connection_messages false` counts instead of writing.
 const CONNECTION_KINDS: [&str; 2] = ["connection_closed", "connection_opened"];
@@ -907,8 +910,22 @@ impl Log {
     /// A segment begins with its marker, of `bytes`, at `seq`.
     fn begin_segment(&mut self, seq: u64, bytes: usize) {
         self.seq = seq;
-        self.first_seq = seq;
+        self.begins(seq, bytes);
+    }
+
+    /// The first of the segment's records is `first`; it has `bytes` so far.
+    fn begins(&mut self, first: u64, bytes: usize) {
+        self.first_seq = first;
         self.bytes = bytes;
+    }
+
+    /// Opens the path of a file that the emitting threads write again
+    /// ([`Segment::reopen`]).
+    fn reopen(&mut self) -> io::Result<()> {
+        if self.segment()?.reopen()? {
+            self.begins(self.next_seq()?, 0);
+        }
+        Ok(())
     }
 }
 
@@ -1421,6 +1438,26 @@ impl Events {
         }
     }
 
+    /// Opens the path of the journal's file again if it no longer leads to
+    /// the file in use, as once a program that rotates logs moved it: every
+    /// record emitted after this call is in the file at the path. The thread
+    /// that writes the file does it. When it cannot, the file stays in use
+    /// and has a `log_reopen_failed` record.
+    pub(crate) fn reopen_file(&self) -> io::Result<()> {
+        let Some(file) = &self.out.file else {
+            return Ok(());
+        };
+        let mut log = file.lock().map_err(|_| io::Error::other("event lock"))?;
+        if let Some(queue) = log.queue_mut() {
+            queue.reopen();
+            file.changed.notify_all();
+            return Ok(());
+        }
+        let reopened = log.reopen();
+        drop(log);
+        reopened.or_else(|error| self.emit_fields(REOPEN_FAILED, reopen_failed(&error)))
+    }
+
     /// Waits until the file has every line emitted so far, or refuses one:
     /// a moment at most, for a medium that does neither.
     pub(crate) fn wait_for_the_file(&self) {
@@ -1738,6 +1775,25 @@ fn summaries(
         }
         (!counted.is_empty()).then(|| object("details", object("counts", counted)))
     })
+}
+
+/// The members of the record of a file whose path could not be opened again.
+fn reopen_failed(error: &io::Error) -> impl Fn(&mut Line<'_>) + use<> {
+    let cause = cause_of(error);
+    move |line| {
+        line.object("details", |details| {
+            details.str("cause", &cause);
+            details.str("sink", "file");
+        });
+    }
+}
+
+/// The name of a refusal of the system, or of its kind.
+fn cause_of(error: &io::Error) -> String {
+    error.raw_os_error().map_or_else(
+        || format!("{:?}", error.kind()),
+        |code| format!("{:?}", nix::errno::Errno::from_raw(code)),
+    )
 }
 
 /// Hands a copy of a record to every sink.
