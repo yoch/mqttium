@@ -1272,8 +1272,9 @@ be longer:
   many before them that may take longer than its CONNECT may wait
   (`mqttiumd_connect_timeout`), and it has to connect again.
 - In the mode `volatile` the broker does nothing else during such a commit. The
-  others then come first, for as long as it took at most: if what they sent
-  takes longer to serve, some of them wait for one more.
+  others then come first, for as long as it took at most. If what they sent
+  takes longer to serve, some of them wait for several of these commits: the two
+  then share the time of the broker, about half each.
 
 ARC-025's non-retained initially QoS 0 path creates no publication Persist,
 durable receipt, claim or AwaitPuback state. Initial session and subscription

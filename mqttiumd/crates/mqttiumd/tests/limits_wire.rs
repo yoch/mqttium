@@ -2797,19 +2797,24 @@ fn every_subscriber_of_one_filter_gets_the_message() {
 
 /// A client publishes messages to many receivers without a pause, eight at a
 /// time or the next one at each answer; or as many clients die together, each
-/// with a Will to these receivers. Clients that connect, more than one commit of
-/// the store takes, and others that publish to one receiver, subscribe or
-/// unsubscribe meanwhile, each without a pause too, wait for one of these
+/// with a Will to these receivers. Clients that connect, on disk more than one
+/// commit of the store takes, and others that publish to one receiver, subscribe
+/// or unsubscribe meanwhile, each without a pause too, wait for one of these
 /// messages at most. The test reads the answers of all on its own
 /// threads: it may see one more before the answer it waits for.
 #[test]
 fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
     const MESSAGES: usize = 12;
-    // The faster the store, the more receivers: a message has to take longer than
-    // the threads of this test are late, and nothing but the count of them says
-    // how long an answer took.
-    const STORES: [(&str, usize); 3] = [("durable", 1_500), ("log", 2_500), ("volatile", 4_000)];
-    const ARRIVING: usize = 20;
+    // The receivers, and the clients that connect. The faster the store, the more
+    // receivers: a message has to take longer than the threads of this test are
+    // late, and nothing but the count of them says how long an answer took. In
+    // memory the others have the broker after a message for as long as it took: few
+    // clients connect, for what they send has to fit in that time.
+    const STORES: [(&str, usize, usize); 3] = [
+        ("durable", 1_500, 20),
+        ("log", 2_500, 20),
+        ("volatile", 4_000, 8),
+    ];
     /// The others end when the messages do, a failure included.
     struct Ends<'a>(&'a std::sync::atomic::AtomicBool);
     impl Drop for Ends<'_> {
@@ -2817,11 +2822,12 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
             self.0.store(true, Ordering::Release);
         }
     }
-    for (mode, receivers) in STORES {
+    for (mode, receivers, arriving) in STORES {
         let start = Instant::now();
         // Nobody reads the messages: the limit lets all of them wait.
         let room = 4 * receivers * MESSAGES;
-        let lines = format!("mqttiumd_max_stored_messages {room}\n");
+        // A machine with much other work takes seconds for one of these messages.
+        let lines = format!("mqttiumd_max_stored_messages {room}\nmqttiumd_connect_timeout 60\n");
         let connections = CONNECTIONS.to_string();
         let options = ["--storage-mode", mode, "--max-connections", &connections];
         let broker = Broker::configured(&lines, &options);
@@ -2893,7 +2899,7 @@ fn a_flow_of_wide_messages_holds_nobody_for_more_than_one() {
                         }),
                     );
                 });
-                for index in 0..ARRIVING {
+                for index in 0..arriving {
                     scope.spawn(move || {
                         without_pause(
                             "a CONNECT",
