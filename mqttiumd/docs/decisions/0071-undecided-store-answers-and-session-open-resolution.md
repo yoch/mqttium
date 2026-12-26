@@ -1,6 +1,6 @@
 # 0071 — Undecided store answers (`Applied`, `UnknownCause`) and session open resolution
 
-Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Amended 21 December 2026, by the project owner (the outcomes at the CONNECT budget, by what the CONNECT reached). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
+Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Amended 21 December 2026, by the project owner (the outcomes at the CONNECT budget, by what the CONNECT reached). Amended 26 December 2026, by the project owner (a Will without a final answer, one that finds no receipt, and the code of a CONNECT refused for its Will). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
 
 ## Context
 
@@ -148,7 +148,9 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     explicitly pinned in `codec::legacy_connack_refusal`), `Session Present = 0`,
     followed by connection close.
   - Other recorded rejections preserve their own reason (`0x97` / `0x03` for
-    session capacity; `0x80` / `0x03` for other lifecycle rejections).
+    session capacity and for a Will without room, `0x89` / `0x03` for a
+    missing receipt, `0x80` / `0x03` for the lifecycle rejections that have no
+    reason of their own).
   - Still undecided, or the CONNECT budget expires on a serving turn before
     `CONNACK` (success or refusal) enters the connection's output ->
     **silent close** (fallback I) while the core finishes background
@@ -247,7 +249,11 @@ operation was for. The rule implemented since:
   another client publishes between the refusal and the retry is therefore
   replaced by the Will when the retry commits (5 December 2026): the
   retained state follows the order of the messages delivered live, and MQTT
-  gives a failed store attempt no place in the publication order.
+  gives a failed store attempt no place in the publication order. The same
+  holds between two Wills of one topic, and for a Will whose answer was lost
+  and that the store does not have: the next Wills do not wait for it. While
+  its outcome is unknown a Will holds its own client, and the later messages
+  at QoS 1 or 2 of the readers that its command had claimed it for.
 
 The four-preparation bound of a fenced inbound release (record
 [0013](0013-broker-behaviours-left-open.md), behaviour 4) is removed by that
@@ -328,7 +334,7 @@ the capacity had come back at once.
 | Cause of the refusal | Decided by | Release the owner observes |
 | - | - | - |
 | Destinations beyond one admission (`Fanout`) | the owner, on the page | a subscription change that removes or replaces a route |
-| The owner's receipt window full (`ReceiptCapacity`) | the owner, on the page | a collection of receipts confirmed |
+| The owner's receipt window full (`ReceiptCapacity`) | the owner, on the page | a collection of receipts confirmed: the Will is not put off, it stays the next one, and the reads go on from it |
 | Receipt slots (`CapacityExceeded(ReceiptSlots)`) | the store | a collection of receipts confirmed |
 | Message references or payload bytes (`CapacityExceeded(References)`, `CapacityExceeded(PayloadBytes)`), of the store's accounts or of its retained inventory (topics, bytes): the refusal does not say which | the store | a stored delivery that ends (finished, discarded or expired, also by the expiry sweep, or a stored QoS 0 delivery consumed); a retained value cleared or replaced, at QoS 0, 1 or 2 or by a retained Will; a session that ends, which already owed a read |
 | A topic or payload beyond the run's limits (`PayloadLimit`) | the owner, on the page | none: read again after a restart, unchanged |

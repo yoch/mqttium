@@ -6,6 +6,9 @@ Applied by lots L1 (transitions), L3 (registry rows, oracle) and L4
 
 Amended by 0015 (record 0047): step 3 of scenario P1-02b is corrected there.
 
+Amended 26 December 2026, by the project owner (the connection that gets
+an answer; what keeps `ArmDeadline` behind its `Persist`).
+
 ## Context
 
 P1-02 as written in DEM-017 drops the commit result and crashes the broker
@@ -53,9 +56,11 @@ never regressed, every injection reached.
 
 The delay of resolution starts when the adapter accepts `Persist`, not when
 the core publishes it. The transition publishes `Persist` and then
-`ArmDeadline` into the owner's effect box. The box dispatches in order and
-stops at the first refusal, so the timer adapter receives `ArmDeadline`
-only after the store adapter accepted `Persist`. `ArmDeadline` carries a
+`ArmDeadline` into the owner's effect box. The box dispatches in order. When
+the store adapter refuses an effect, the later ones that wait for the store
+stay behind it, and `ArmDeadline` is one of them; the others may leave. So
+the timer adapter receives `ArmDeadline` only after the store adapter
+accepted `Persist`. `ArmDeadline` carries a
 delay, counted by the timer adapter from its own acceptance. A `Persist`
 that is still in the box has no deadline running: nothing about it is
 unknown yet.
@@ -68,9 +73,10 @@ unknown yet.
 - A result of `ResolveAndFence` is matched to its operation through the
   `EffectId` the core issued.
 - PUBREC is emitted only when the exchange generation recorded with the
-  operation is still the generation of the slot, and on the connection
-  generation that is current at that moment. The commit is reconciled even
-  when neither holds.
+  operation is still the generation of the slot, and only on the connection
+  that carried the last copy of the PUBLISH, while it is the current one.
+  PUBCOMP follows the last copy of the PUBREL in the same way. The commit is
+  reconciled even when no answer leaves.
 
 ### Replayed PUBLISH
 
@@ -79,6 +85,12 @@ unknown creates no command and no acknowledgement; the pending resolution
 continues, and PUBREC goes to the new connection once it completes. The
 oracle role writes this row, and the row for the same packet on a live
 connection, into `contracts/v1/p1.transitions.json`.
+
+When the outcome is known before that copy arrives, no answer leaves. The
+client owes the copy (MQTT-4.4.0-1), and the copy is answered when it
+arrives. An answer sent earlier would free the Packet Identifier while the
+copy is on its way, and the next message under it could be taken for a copy:
+acknowledged, and never stored.
 
 ## Consequences
 

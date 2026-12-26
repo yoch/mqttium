@@ -3,6 +3,9 @@
 Status: **Accepted** (21 November 2026, by the repository owner). It does not
 qualify the product as a complete MQTT broker.
 
+Amended 26 December 2026, by the project owner (the connection that gets
+the PUBACK).
+
 ## One admission, one occurrence
 
 An incoming non-retained QoS 1 PUBLISH uses the existing owner admission
@@ -38,17 +41,21 @@ identities and its own lease, including when DUP is set or bytes are equal
 (MQTT 5 section 4.3.2, MQTT-4.3.2-5). A duplicate before the ACK becomes
 eligible still belongs to the unresolved admission. An active identifier
 cannot change QoS. This is not permanent MQTT-level QoS 1 deduplication:
-retransmission after an acknowledgement is lost or after broker restart
-can admit another occurrence. Repeating an internal OperationId remains
-idempotent.
+retransmission after an acknowledgement is lost, after an outcome that came
+before the copy, or after broker restart can admit another occurrence.
+Repeating an internal OperationId remains idempotent.
 
 EmitFrame carries an optional `publish_order`, frozen in core planning,
 alongside its connection generation. Retransmissions of an active PUBLISH
 refresh its correlation through plan/apply. A retained effect must not look
 up the current identifier's occurrence when a socket queue later accepts
 it. Recovery has no invented ingress order. A result after close is still
-reconciled; emission uses only the live current generation, with no receive
-credit correlation if its PUBLISH came from a previous generation.
+reconciled. The PUBACK goes only to the connection that carried the last copy
+of the PUBLISH, while it is the current one. Otherwise the occurrence ends
+without a PUBACK, and the copy that the client owes on its new connection
+(MQTT-4.4.0-1) is a new admission. A PUBACK sent before that copy arrives
+would free the identifier while the copy is on its way, and the next message
+under it would be taken for the copy: acknowledged, and never stored.
 
 The runtime Receive Maximum window validates both occurrence and terminal
 packet kind: PUBACK completes QoS 1, PUBCOMP or negative PUBREC completes

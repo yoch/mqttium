@@ -22,6 +22,9 @@ Amended 26 December 2026, by the project owner (a connected recipient
 at QoS 0 is served from memory, whatever the QoS of the publication, and in
 which order).
 
+Amended 26 December 2026, by the project owner (the order holds for a
+Will at QoS 1 or 2 too).
+
 Amended by 0041 (record 0047): a QoS 2 request is granted QoS 2; "QoS 2
 requests grant 1" below no longer holds.
 
@@ -70,7 +73,7 @@ recipient granted QoS 1 or 2 gets the messages of these QoS from its session
 and the others from memory, in the same two orders. This holds for a recipient
 that keeps up: its session is up to date, and there is room in its window and
 in its connection. It does not hold for one that is behind, nor when the store
-is near its limit or its answer is lost. A Will at QoS 1 or 2 is outside it.
+is near its limit or its answer is lost.
 
 QoS 0 obligations survive an absent recipient as a bounded profile choice.
 Online work loads their bytes into bounded RAM, then ConsumeDelivery commits

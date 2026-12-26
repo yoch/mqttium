@@ -12,6 +12,9 @@ exposes the wire generation of an effect so the adapters can preserve its
 order. The packet format, durable representation and QoS 0 handshake are
 unchanged. The requirement register includes this decision.
 
+Amended 26 December 2026, by the project owner (the owner asks how far the output
+has gone, and no report says that a live message has left).
+
 ## Context
 
 The output queue of a connection held 64 frames. An acknowledgement or a
@@ -56,10 +59,16 @@ be several times what a turn adds.
 - A delivery whose connection has its window full **waits**, in a queue of
   that connection. Once one waits, every later delivery of the connection
   waits behind it: a subscriber receives the publications in their order.
-- The end of a frame (`FrameResult`, or the refusal of its emission)
-  returns a place. If a delivery waited for it, the connection is served
-  by the continuation: the one that runs, or a new one. Nothing runs while
-  every connection that has deliveries waiting has its window in flight.
+- No report says that a live message has left. When a delivery has to
+  wait, the owner asks to be told once half of what the connection is being
+  written has left, in messages and in bytes, or at once if it already has
+  (`AwaitOutput`, `OutputGone`). When so many wait that the places it does
+  not know of could cost one, it asks for the first place instead. It never
+  replaces a point it asked for by a farther one. The connection is then
+  served by the continuation: the one that runs, or a new one. Nothing runs
+  while every connection that has deliveries waiting has its window in
+  flight. A live message that is lost after its emission still has its own
+  record.
 - Connections that can be served are served one delivery in their turn. A
   connection that waits costs the others nothing.
 
@@ -120,8 +129,6 @@ the output of a subscriber, up to a bound).
 - **A window of fifty-six on the queue of sixty-four**, which leaves the
   runtime unchanged. Measured: about what the broker did before with one
   subscriber, less with eight (94.5 % received against 98.5 %).
-- **A new input by which the runtime reports room.** The end of a write is
-  already reported.
 
 ## Implementation amendment
 

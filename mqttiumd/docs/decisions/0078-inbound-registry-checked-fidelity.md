@@ -10,6 +10,9 @@ registry checker of `mqttiumd-lab`. The owner of the core
 (`mqttiumd-core`) is unchanged: one data-only field is added to a hidden
 probe the checker reads.
 
+Amended 26 December 2026, by the project owner (the line Detached: a
+connection that has not carried the packet gets no answer).
+
 ## Context
 
 The registry P1 was `complete` in one sense only: every guard point of every
@@ -44,7 +47,7 @@ owner's behaviour; no owner behaviour changes.
 | Correlation | A result that names an effect the operation never answered is absorbed; a commit whose facts are not the recipe's is a fault (ADR 0001, DEM-010) | `correlation` (`answered`, `unanswered`), verbatim from record 0074; `.unanswered` (IGNORE_STALE) before every other rule of a result |
 | Held answer | The answer of an admission behind an earlier unanswered PUBLISH of the connection is held, with nothing emitted (record 0050) | `answer_order` (`first`, `preceded`), verbatim from record 0074, on AdmissionResult too; the state classes AnswerHeldAccept and AnswerHeldRefusal; `.committed.hold`, `.rejected.hold` and their DEFER rows |
 | Held resend | The PUBREC sent again at AwaitPubrel behind such a PUBLISH is held; the exchange keeps its right to PUBREL (record 0050) | the state class AnswerHeldResent; `.await_pubrel.publish.replay_held` goes there and needs no place of the box |
-| Detached | With no current connection a finished admission or release is reconciled with no frame and no place of the box (ADR 0001) | `session_connection` (`attached`, `detached`); `.committed.detached`, `.rejected.detached` at AdmissionPending, `.committed.detached` at ReleasePending |
+| Detached | With no current connection, or a current one that has not carried the packet to answer, a finished admission or release is reconciled with no frame and no place of the box (ADR 0001) | `session_connection` (`attached`, `detached`); `.committed.detached`, `.rejected.detached` at AdmissionPending, `.committed.detached` at ReleasePending |
 | Admission limits | A fresh PUBLISH is closed for a limit it can never meet and handed back for one that comes back, whatever the box (record 0061, DEM-006, V3-007) | `admission_limits` (`ok`, `temporary`, `permanent`); `.absent.publish.limit_defer`, `.limit_close`, `.limit_close_defer` |
 | Bystander room | A step that releases the held answer of another exchange needs a place for it too, or is handed back whole (record 0050, DEM-006) | the clause of record 0074 in `effect_capacity: sufficient`, verbatim; `.admission_pending.publish.defer`, verbatim |
 | Kept fenced release | A further result of a release refused as fenced is judged as a late answer of a finished operation (record 0013, line 4; record 0071) | `terminal_answer` (`awaited`, `retained`) and its rows, verbatim from record 0074 |

@@ -6,6 +6,9 @@ ARC-019 within ARC-021, without hot epoch rotation or a global broker proof.
 Amended 22 December 2026, by the project owner (the budget of the
 compatibility reading, the sweep at start).
 
+Amended 26 December 2026, by the project owner (when the receipts are
+collected).
+
 Amended by 0029 and 0030 (record 0047): the business threshold of the
 receipt window is 640, then 512, where this record says 768.
 
@@ -53,8 +56,11 @@ uses the existing operation identity. The unchanged 8192 receipt budget reserves
 512 rows from new business for terminations/fences, exceeding these 256 live
 continuations plus bounded writer/unknown requests. Maintenance itself needs no
 receipt slot. At most 64 compact origin rows exist; live work is separate.
-Collection normally triggers after 64 consumed operations and continues bounded
-sweeps when physical rows remain. Empty or hole-blocked producers do not spin.
+Collection normally triggers after 512 consumed operations, as many as one
+collection takes, and continues bounded sweeps when physical rows remain. It
+triggers sooner when one kind of operation has no room left. A collection has a
+transaction of its own, whose flush the commands behind it wait for, and no
+client waits for it. Empty or hole-blocked producers do not spin.
 
 Maintenance has a reserved writer request/reply lane. Its explicit Outbox
 controls may bypass blocked network effects, without reordering business store

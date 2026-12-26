@@ -9,6 +9,9 @@ Amended by 0058 (accepted): every client DISCONNECT whose reason code is not
 0x00 leads to Pending publication, not only DISCONNECT4.
 Amended 23 December 2026, by the project owner (the message of a Will takes
 the place its Will had; see "Capacity and progress").
+Amended 26 December 2026, by the project owner (a Will goes to the store with the
+publications, and one of unknown outcome holds its own client and
+the readers it was claimed for; see "Capacity and progress").
 Amended by 0037. The zero-delay QoS 1 Will supports both Retain values. Size
 durable intentions and their payloads independently of the number of
 connected transports. Record 0048 states the capacities of the runtime and
@@ -72,9 +75,13 @@ session-associated slots plus128 pending occurrences. Product connections remain
 limited to16. Full Will storage refuses a new Will CONNECT before success; no
 existing intention is evicted. Temporary message-capacity or fanout failure
 keeps Pending state, with observable deferral and bounded fair rediscovery.
-One Will read/admission flight uses the existing control receipt reserve.
-Maintenance reads one intention per pass; notifications only accelerate a
-periodic bounded scan. There is no permanent row per historical client.
+The last free receipt is kept for a Will. A Will goes to the store as a
+PUBLISH does, behind the publications that wait before it, and may share its
+commit with them. The owner reads the next intention once the store has said
+something of the last one: that it is stored, that it is refused, or that the
+outcome is not known. A deadline that passes is no such answer. The owner
+keeps at most 64 Wills without a final answer; past that the next ones wait in
+the store, and none is lost. There is no permanent row per historical client.
 
 Canonical Will-aware Open receipts also have a separate8MiB aggregate ceiling.
 Exhausting it returns Unknown before any receipt or session mutation. A small
@@ -123,15 +130,34 @@ The Will of a client whose own queue fills the store is therefore published at
 once: its CONNECT has nothing to wait for, and record 0037 stands unchanged.
 Its message is a stored message like any other from then on.
 
+**Amendment (26 December 2026): what a Will holds back, and in what order it
+comes.** One Will at a time was with the store, and one of unknown outcome
+stopped all the others.
+
+- A Will of unknown outcome holds its own client. A reader at QoS 1 or 2 that
+  its command had claimed it for gets no later message at these QoS before it.
+  Nobody else waits. Its receipt is asked for one `resolution_delay` after its
+  command. Its final answer frees
+  the client whatever it says.
+- A CONNECT waits until the store has no Will of its client and the owner holds
+  none. What a client publishes once it is back therefore comes after its Will,
+  which never replaces it.
+- Between a Will and what other clients publish on its topic, their Wills
+  included, no order is promised if the store refused or lost the Will: it is
+  published again, after them, and a retained value is then its own. MQTT gives
+  no order to the messages of two clients.
+- A CONNECT for whose Will there is no room is refused with 0x97 (Quota
+  exceeded), and with 0x89 (Server busy) if only a receipt is missing, which
+  comes back with the next collection. MQTT 3.1.1 has return code 3 for both.
+
 What follows from it:
 - The number of Wills a store keeps, armed or pending, has a limit of its own
   (1,024 today), beside their eighth of the bytes and their eighth of the
   number of messages. The lowest of the three decides.
 - While the store stays full, the messages of Wills that no receiver has
   acknowledged use the last eighth. Once it is used up, a CONNECT with a Will
-  is refused with 0x80 (return code 3 in MQTT 3.1.1), not 0x97: record 0071. A
-  CONNECT without a Will is accepted, and the client that returns so empties
-  its queue.
+  is refused as said above. A CONNECT without a Will is accepted, and the
+  client that returns so empties its queue.
 - A CONNECT still waits behind its Will in three cases: the retained inventory
   has no room for it; it has more than 1,024 receivers; or it has several
   absent receivers and the last eighth has no room for the 256 bytes, and the
