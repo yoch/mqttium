@@ -713,7 +713,9 @@ impl DurableStore for StoreBackend {
 }
 
 pub const QUEUE: usize = 1024;
-pub const CONTROL_QUEUE: usize = 32;
+/// The session commands under way fill half of the lane at most: the rest is
+/// for the questions about Wills, the resolutions and the maintenance.
+pub const CONTROL_QUEUE: usize = 2 * mqttiumd_core::owner::MAX_CONCURRENT_SESSION_OPENS;
 
 /// What an owner sends the worker on: its business lane and its control
 /// lane, of `slots` and `control_slots` places. The worker waits on
@@ -1373,6 +1375,28 @@ struct OwnerLane {
     closed: bool,
 }
 
+impl OwnerLane {
+    fn new(
+        rx: crate::wake::LaneReceiver<Request>,
+        rtx: crate::wake::LaneSender<Response>,
+        crx: crate::wake::LaneReceiver<ControlRequest>,
+        cctx: crate::wake::LaneSender<ControlResponse>,
+        wake: crate::wake::Wake,
+    ) -> Self {
+        Self {
+            rx,
+            rtx,
+            crx,
+            cctx,
+            wake,
+            pending: VecDeque::new(),
+            pending_control: VecDeque::new(),
+            staged_control: None,
+            closed: false,
+        }
+    }
+}
+
 pub struct Writer {
     pub sender: crate::wake::Signalled<Request>,
     pub receiver: crate::wake::LaneReceiver<Response>,
@@ -1806,17 +1830,7 @@ impl Writer {
         let worker_entered = Arc::clone(&entered);
 
         let mut lanes = Vec::with_capacity(1 + extra_owners);
-        lanes.push(OwnerLane {
-            rx,
-            rtx,
-            crx,
-            cctx,
-            wake: wake.clone(),
-            pending: VecDeque::new(),
-            pending_control: VecDeque::new(),
-            staged_control: None,
-            closed: false,
-        });
+        lanes.push(OwnerLane::new(rx, rtx, crx, cctx, wake.clone()));
         let mut shard_handles = Vec::with_capacity(extra_owners);
         let mut shard_closers = Vec::with_capacity(extra_owners);
         for _ in 0..extra_owners {
@@ -1829,17 +1843,7 @@ impl Writer {
                 controls: scrx.closer(),
             });
             let (scctx, sccrx) = crate::wake::bounded_with_space(CONTROL_QUEUE, &requests);
-            lanes.push(OwnerLane {
-                rx: srx,
-                rtx: srtx,
-                crx: scrx,
-                cctx: scctx,
-                wake: swake.clone(),
-                pending: VecDeque::new(),
-                pending_control: VecDeque::new(),
-                staged_control: None,
-                closed: false,
-            });
+            lanes.push(OwnerLane::new(srx, srtx, scrx, scctx, swake.clone()));
             shard_handles.push(ShardStoreHandle {
                 sender: stx,
                 receiver: srrx,
@@ -2375,47 +2379,38 @@ impl WriterLoop {
         // A budget of this pass ended with work perhaps still queued:
         // its signal may be spent, so another pass follows, never a wait.
         let mut more = false;
-        let mut idle_turn = true;
         // An answer left: from the stop on, a step of the store, whether it
         // is a commit or a refusal (`Writer::ending`).
         let mut answered = false;
         for (idx, lane) in lanes.iter_mut().enumerate() {
-            let mut woke = false;
             // Tests: the effects whose answers this flush transferred.
             #[cfg(test)]
-            let mut answers = Vec::new();
-            while let Some(reply) = lane.pending_control.pop_front() {
-                #[cfg(feature = "model-trace")]
-                let traced = trace_transfer(idx, &reply);
-                #[cfg(test)]
-                let answer = control_answer_for_test(&reply);
-                match lane.cctx.try_send(reply) {
-                    Ok(()) => {
-                        #[cfg(feature = "model-trace")]
-                        crate::model_trace::emit(|| traced);
-                        #[cfg(test)]
-                        answers.extend(answer);
-                        woke = true;
-                    }
-                    Err(TrySendError::Full(reply)) => {
-                        stalled = true;
-                        lane.pending_control.push_front(reply);
-                        break;
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        if idx == 0 {
-                            return WriterTurn::Exit(if *stopping {
-                                std::mem::replace(stop_result, Ok(()))
-                            } else {
-                                store.last_image(events, ending)
-                            });
-                        }
-                        lane.closed = true;
-                        lane.pending_control.clear();
-                        break;
-                    }
+            let mut answers: Vec<_> = lane
+                .pending_control
+                .iter()
+                .map(control_answer_for_test)
+                .collect();
+            let mut woke = match hand_over_control(idx, lane) {
+                Ok(woke) => woke,
+                Err(OwnerGone) if idx == 0 => {
+                    return WriterTurn::Exit(if *stopping {
+                        std::mem::replace(stop_result, Ok(()))
+                    } else {
+                        store.last_image(events, ending)
+                    });
                 }
-            }
+                Err(OwnerGone) => {
+                    lane.closed = true;
+                    lane.pending_control.clear();
+                    false
+                }
+            };
+            stalled |= !lane.pending_control.is_empty();
+            #[cfg(test)]
+            let mut answers: Vec<_> = {
+                answers.truncate(answers.len() - lane.pending_control.len());
+                answers.into_iter().flatten().collect()
+            };
             // Replies leave in the order of their owner's requests,
             // transferred in one batch lock per owner.
             if !lane.pending.is_empty() {
@@ -2477,16 +2472,15 @@ impl WriterLoop {
         }
         // The reserved lane does not wait for the business lane:
         // every control request queued now is served in this pass
-        // and its answer handed over at once. Consecutive
-        // ControlRequest::Lifecycle(Persist) items on owner 0
-        // batch into one atomic store.apply_group transaction
-        // (reserve R4 / MSessionOpenBatch). The question whether a client
-        // still has a Will, asked by each CONNECT, does not end a batch:
-        // it is answered after its commit. An answer the owner
+        // and its answer handed over at once. The session commands that
+        // follow each other on owner 0 are committed together, with the
+        // ordinary commands of the pass (`commit_pass`); the requests
+        // behind them are served in the next pass. An answer the owner
         // has no room for waits in `pending_control` and stops the
         // lane until the next pass. A lane that spends its budget asks
         // for another pass: what it left queued may have spent its
         // signal before this pass.
+        let mut session = SessionCommands::default();
         for (idx, lane) in lanes.iter_mut().enumerate() {
             let mut budget = CONTROL_QUEUE;
             loop {
@@ -2508,124 +2502,9 @@ impl WriterLoop {
                     Ok(ControlRequest::Lifecycle(effect, permit))
                         if idx == 0 && group > 1 && joins_a_group(effect.effect()) =>
                     {
-                        let mut lc_batch: Vec<(EffectId, mqttiumd_contract::command::Command)> =
-                            Vec::new();
-                        // Each member's permit, moved into its own answer.
-                        let mut lc_permits: Vec<(EffectId, ReplyPermit)> = Vec::new();
-                        if let (eid, Effect::Persist { command }) = effect.into_parts() {
-                            lc_batch.push((eid, command));
-                            lc_permits.push((eid, permit));
-                        }
-                        let first_answer = lane.pending_control.len();
-                        // Asked behind a member of this batch, which may
-                        // install or remove the Will that it is about. The
-                        // answer may be newer than the question: a member
-                        // behind it may have removed the Will. None can
-                        // install one, because an open of the client waits
-                        // for the answer.
-                        let mut will_questions = Vec::new();
-                        while lc_batch.len() < group.min(CONTROL_QUEUE)
-                            && will_questions.len() < CONTROL_QUEUE
-                        {
-                            match lane.crx.try_recv() {
-                                Ok(question @ ControlRequest::WillBarrier { .. }) => {
-                                    will_questions.push(question);
-                                }
-                                Ok(ControlRequest::Lifecycle(more, permit))
-                                    if joins_a_group(more.effect()) =>
-                                {
-                                    if let (eid, Effect::Persist { command }) = more.into_parts() {
-                                        lc_batch.push((eid, command));
-                                        lc_permits.push((eid, permit));
-                                    }
-                                }
-                                Ok(other_req) => {
-                                    lane.staged_control = Some(other_req);
-                                    break;
-                                }
-                                Err(TryRecvError::Empty) => break,
-                                Err(TryRecvError::Disconnected) => break,
-                            }
-                        }
-                        #[cfg(feature = "model-trace")]
-                        crate::model_trace::emit(|| {
-                            Some(trace_group_taken(lc_batch.iter().map(|(_, command)| {
-                                let recipe = command.recipe.get();
-                                (recipe.operation(), trace_is_open(recipe))
-                            })))
-                        });
-                        #[cfg(test)]
-                        let withheld = lifecycle_withheld(&mut lc_batch);
-                        #[cfg(test)]
-                        let (fault_withheld, fault_lost) = store_fault_lifecycle(&mut lc_batch);
-                        // A batch whose only command a test withheld is
-                        // not applied.
-                        if cfg!(not(test)) || !lc_batch.is_empty() {
-                            lifecycle_group_responses_into(
-                                store,
-                                &mut state.refusals,
-                                &lc_batch,
-                                events,
-                                cancel,
-                                &mut lane.pending_control,
-                            );
-                        }
-                        #[cfg(test)]
-                        lifecycle_answered(
-                            store,
-                            &lc_batch,
-                            withheld,
-                            &mut lane.pending_control,
-                            events,
-                            cancel,
-                        );
-                        #[cfg(test)]
-                        store_fault_answered(
-                            &lc_batch,
-                            fault_withheld,
-                            fault_lost,
-                            &mut lane.pending_control,
-                            events,
-                            cancel,
-                        );
-                        #[cfg(test)]
-                        lost_open_answers(&lc_batch, &mut lane.pending_control);
-                        move_permits(&mut lc_permits, &mut lane.pending_control, first_answer);
-                        for question in will_questions {
-                            let answer =
-                                control_response(store, question, events, hooks, cancel, state);
-                            lane.pending_control.push_back(answer);
-                        }
-                        worker_has_expiring
-                            .store(store.has_expiring_publications(), Ordering::Release);
-                        let mut woke = false;
-                        while let Some(reply) = lane.pending_control.pop_front() {
-                            #[cfg(feature = "model-trace")]
-                            let traced = trace_transfer(idx, &reply);
-                            match lane.cctx.try_send(reply) {
-                                Ok(()) => {
-                                    #[cfg(feature = "model-trace")]
-                                    crate::model_trace::emit(|| traced);
-                                    woke = true;
-                                }
-                                Err(TrySendError::Full(reply)) => {
-                                    lane.pending_control.push_front(reply);
-                                    any_control_pending = true;
-                                    break;
-                                }
-                                Err(TrySendError::Disconnected(_)) => {
-                                    return WriterTurn::Exit(if *stopping {
-                                        std::mem::replace(stop_result, Ok(()))
-                                    } else {
-                                        store.last_image(events, ending)
-                                    });
-                                }
-                            }
-                        }
-                        answered |= woke;
-                        if woke {
-                            lane.wake.wake();
-                        }
+                        // The ordinary commands keep half of each commit.
+                        more |= session.take(effect, permit, lane, group / 2);
+                        break;
                     }
                     Ok(request) => {
                         let _resolve_done = (idx == 0
@@ -2730,38 +2609,44 @@ impl WriterLoop {
         if answered && cancel.load(Ordering::Relaxed) {
             ending.completed();
         }
+        members.clear();
+        type NonGroupItem = (usize, Result<(EffectId, Effect), Request>);
+        let mut other: Option<NonGroupItem> = None;
+        let mut wide = None;
+        let mut coord_closed = false;
         let mut waits = false;
-        if !*stopping && (lanes.len() > 1 || lanes[0].pending.is_empty()) {
+        // Answers that the coordinator does not read, and a stop, hold the
+        // ordinary commands only.
+        let ordinary = !*stopping && (lanes.len() > 1 || lanes[0].pending.is_empty());
+        if ordinary {
             // Consecutive Persist commands across all owners commit
-            // as one group transaction. Read-only LoadWork requests
+            // as one group transaction, behind the session commands of the
+            // pass. Read-only LoadWork requests
             // run immediately after the group commit so they see all
             // newly committed rows without shattering the batch.
-            members.clear();
-            type NonGroupItem = (usize, Result<(EffectId, Effect), Request>);
-            let mut other: Option<NonGroupItem> = None;
-            let mut wide = None;
-            let mut coord_closed = false;
+            let room = group - session.commands.len();
             let lane_count = lanes.len();
             if lanes[0].pending.is_empty()
                 && let Some(Request::Effect(effect)) =
                     rx_buf.pop_front_if(|request| is_wide_request(request))
             {
                 // Found behind others in the last pass, whose answers have
-                // left since. It is the commit of this pass, as a group is of
-                // another: the pages not read yet come after it.
+                // left since. It is the commit of this pass, behind that of the
+                // session commands, as a group is of another: the pages not
+                // read yet come after it.
                 wide = Some(effect.into_parts());
             } else if lane_count == 1 {
-                if rx_buf.len() < group {
-                    let want = group - rx_buf.len();
+                if rx_buf.len() < room {
+                    let want = room - rx_buf.len();
                     let (_, disconnected) = lanes[0].rx.drain_into_deque(rx_buf, want);
                     if disconnected && rx_buf.is_empty() {
                         coord_closed = true;
                     }
                 }
-                while members.len() < group && deferred_reads.len() < QUEUE {
+                while members.len() < room && deferred_reads.len() < QUEUE {
                     let Some(request) = rx_buf.pop_front() else {
                         let (taken, disconnected) =
-                            lanes[0].rx.drain_into_deque(rx_buf, group - members.len());
+                            lanes[0].rx.drain_into_deque(rx_buf, room - members.len());
                         if taken == 0 {
                             if disconnected {
                                 coord_closed = true;
@@ -2811,8 +2696,8 @@ impl WriterLoop {
                 // publishers never starve, then backfill any unused
                 // slots from shards.
                 let shard_count = lane_count - 1;
-                let coord_reserve = (group / 8).clamp(8, 64).min(group);
-                let shard_budget = group.saturating_sub(coord_reserve);
+                let coord_reserve = (room / 8).clamp(8, 64).min(room);
+                let shard_budget = room - coord_reserve;
                 let drain_shards = |lanes: &mut [OwnerLane],
                                     members: &mut Vec<Member>,
                                     deferred_reads: &mut VecDeque<(usize, EffectId, Effect)>,
@@ -2877,7 +2762,7 @@ impl WriterLoop {
                     *shard_rr,
                 );
                 while lanes[0].pending.is_empty()
-                    && members.len() < group
+                    && members.len() < room
                     && deferred_reads.len() < QUEUE
                     && other.is_none()
                 {
@@ -2918,8 +2803,8 @@ impl WriterLoop {
                         }
                     }
                 }
-                if !coord_closed && members.len() < group && other.is_none() {
-                    drain_shards(lanes, members, deferred_reads, &mut other, group, *shard_rr);
+                if !coord_closed && members.len() < room && other.is_none() {
+                    drain_shards(lanes, members, deferred_reads, &mut other, room, *shard_rr);
                 }
                 *shard_rr = (*shard_rr + 1) % shard_count;
             }
@@ -2931,10 +2816,6 @@ impl WriterLoop {
             {
                 hold_ordinary(hooks);
             }
-            idle_turn = members.is_empty()
-                && deferred_reads.is_empty()
-                && wide.is_none()
-                && other.is_none();
             #[cfg(test)]
             if STOP_BEFORE_COMMIT.with(std::cell::Cell::get)
                 && !members.is_empty()
@@ -2949,37 +2830,71 @@ impl WriterLoop {
                 crate::model_trace::emit(|| Some(trace_stop_taken()));
                 writer_step(WriterStep::StopTaken);
             }
-            if !members.is_empty() || wide.is_some() {
-                let commit_start = crate::mono::now();
-                if let Some((effect, work)) = wide {
-                    let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-                    lanes[0].pending.push_back(resp);
-                } else {
-                    #[cfg(feature = "bench-stats")]
-                    let (bench_len, bench_wal_before) = (members.len(), store.log_wal_len());
-                    group_responses_into(
-                        store,
-                        &mut state.refusals,
-                        members,
-                        events,
-                        cancel,
-                        lanes,
-                    );
-                    #[cfg(feature = "bench-stats")]
-                    bench_stats.record_group(
-                        bench_len,
-                        crate::mono::since(commit_start),
-                        bench_wal_before,
-                        store.log_wal_len(),
-                    );
-                    members.clear();
-                }
-                let took = crate::mono::since(commit_start);
-                #[cfg(test)]
-                let took = COMMIT_TAKES.with(std::cell::Cell::get).unwrap_or(took);
-                *pages_time = took.min(PAGES_MOST);
-                worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+        }
+        // The answers of the session commands leave in this pass.
+        let idle_turn = !ordinary
+            || members.is_empty() && deferred_reads.is_empty() && wide.is_none() && other.is_none();
+        let to_group = !session.commands.is_empty() || !members.is_empty();
+        let commit_start = (to_group || wide.is_some()).then(crate::mono::now);
+        if to_group {
+            #[cfg(feature = "bench-stats")]
+            let (bench_len, bench_wal_before) =
+                (session.commands.len() + members.len(), store.log_wal_len());
+            commit_pass(
+                store,
+                &mut state.refusals,
+                &mut session,
+                members,
+                events,
+                cancel,
+                lanes,
+            );
+            #[cfg(feature = "bench-stats")]
+            bench_stats.record_group(
+                bench_len,
+                commit_start.map_or(Duration::ZERO, crate::mono::since),
+                bench_wal_before,
+                store.log_wal_len(),
+            );
+            members.clear();
+            for question in session.questions.drain(..) {
+                let answer = control_response(store, question, events, hooks, cancel, state);
+                lanes[0].pending_control.push_back(answer);
             }
+            worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+            // The answers of the session commands do not wait for the reads
+            // behind the group.
+            match hand_over_control(0, &mut lanes[0]) {
+                Ok(woke) => {
+                    if woke {
+                        lanes[0].wake.wake();
+                        if cancel.load(Ordering::Relaxed) {
+                            ending.completed();
+                        }
+                    }
+                    any_control_pending |= !lanes[0].pending_control.is_empty();
+                }
+                Err(OwnerGone) => {
+                    return WriterTurn::Exit(if *stopping {
+                        std::mem::replace(stop_result, Ok(()))
+                    } else {
+                        store.last_image(events, ending)
+                    });
+                }
+            }
+        }
+        if let Some((effect, work)) = wide {
+            let resp = effect_response(store, effect, work, events, hooks, cancel, state);
+            lanes[0].pending.push_back(resp);
+            worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+        }
+        if let Some(start) = commit_start {
+            let took = crate::mono::since(start);
+            #[cfg(test)]
+            let took = COMMIT_TAKES.with(std::cell::Cell::get).unwrap_or(took);
+            *pages_time = took.min(PAGES_MOST);
+        }
+        if ordinary {
             // One page at least, then others for as long as the last commit
             // took: the commands that came meanwhile wait no longer. A request
             // that no group takes comes after the pages asked for before it.
@@ -3022,7 +2937,7 @@ impl WriterLoop {
             }
             // All request lanes signal `requests`. Any reply produced
             // in this turn is published on the next loop pass before waiting.
-            waits = idle_turn && !coord_closed && !any_control_pending && !stalled;
+            waits = idle_turn && !more && !coord_closed && !any_control_pending && !stalled;
         }
         // The snapshot is scheduled whether or not the ordinary lanes
         // were served: a parked answer does not postpone it.
@@ -4036,13 +3951,17 @@ fn record_undecided(
 
 #[cfg(test)]
 thread_local! {
-    /// What a test does in `group_responses_into` of its thread at the last
+    /// What a test does in `commit_pass` of its thread at the last
     /// point before the group's store call, given the group's members.
     pub(crate) static BEFORE_GROUP_COMMIT: std::cell::RefCell<Option<GroupCommitSeam>> =
         const { std::cell::RefCell::new(None) };
     /// How long a commit of the writer of its thread takes, for the pages that
     /// follow it, instead of the time it took.
     pub(crate) static COMMIT_TAKES: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+    /// A command that the medium of this thread's durable store never takes:
+    /// no commit that holds it succeeds.
+    pub(crate) static UNWRITABLE: std::cell::Cell<Option<OperationId>> =
         const { std::cell::Cell::new(None) };
     /// A defect a test plants in the writer of its thread.
     pub(crate) static WRITER_MUTANT: std::cell::Cell<Option<WriterMutant>> =
@@ -4611,6 +4530,101 @@ fn lifecycle_answered(
     }
 }
 
+/// The session commands of one pass, taken from the coordinator's control
+/// lane: they are committed first in the group of the pass.
+#[derive(Default)]
+struct SessionCommands {
+    commands: Vec<(EffectId, mqttiumd_contract::command::Command)>,
+    /// Each command's permit, moved into its own answer.
+    permits: Vec<(EffectId, ReplyPermit)>,
+    /// Whether a client still has a Will, asked by each CONNECT, behind a
+    /// command that may install or remove that Will: answered after the
+    /// commit. The answer may be newer than the question: a command behind
+    /// it may have removed the Will. None can install one, because an open
+    /// of the client waits for the answer.
+    questions: Vec<ControlRequest>,
+}
+
+impl SessionCommands {
+    /// Takes `effect`, a session command, and what follows it in its lane
+    /// until another kind of request, which stays staged there. Whether the
+    /// lane was not seen empty.
+    fn take(
+        &mut self,
+        effect: OwnedEffect,
+        permit: ReplyPermit,
+        lane: &mut OwnerLane,
+        limit: usize,
+    ) -> bool {
+        let mut left = false;
+        let mut next = Some(ControlRequest::Lifecycle(effect, permit));
+        while let Some(request) = next {
+            match request {
+                question @ ControlRequest::WillBarrier { .. } => self.questions.push(question),
+                ControlRequest::Lifecycle(effect, permit) if joins_a_group(effect.effect()) => {
+                    if let (effect, Effect::Persist { command }) = effect.into_parts() {
+                        self.commands.push((effect, command));
+                        self.permits.push((effect, permit));
+                    }
+                }
+                other => {
+                    lane.staged_control = Some(other);
+                    left = true;
+                    break;
+                }
+            }
+            if self.commands.len() == limit || self.questions.len() == CONTROL_QUEUE {
+                left = true;
+                break;
+            }
+            next = match lane.crx.try_recv() {
+                Ok(request) => Some(request),
+                Err(ended) => {
+                    left = matches!(ended, TryRecvError::Disconnected);
+                    None
+                }
+            };
+        }
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit(|| {
+            Some(trace_group_taken(self.commands.iter().map(
+                |(_, command)| {
+                    let recipe = command.recipe.get();
+                    (recipe.operation(), trace_is_open(recipe))
+                },
+            )))
+        });
+        left
+    }
+}
+
+/// The owner no longer reads its answers.
+struct OwnerGone;
+
+/// Hands its control answers to the owner of lane `idx`, as many as the lane
+/// has room for; the others stay in `pending_control`. Whether one left.
+#[cfg_attr(not(feature = "model-trace"), allow(unused_variables))]
+fn hand_over_control(idx: usize, lane: &mut OwnerLane) -> Result<bool, OwnerGone> {
+    let mut left = false;
+    while let Some(reply) = lane.pending_control.pop_front() {
+        #[cfg(feature = "model-trace")]
+        let traced = trace_transfer(idx, &reply);
+        match lane.cctx.try_send(reply) {
+            Ok(()) => {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit(|| traced);
+                left = true;
+            }
+            Err(TrySendError::Full(reply)) => {
+                lane.pending_control.push_front(reply);
+                break;
+            }
+            Err(TrySendError::Disconnected(_)) => return Err(OwnerGone),
+        }
+    }
+    Ok(left)
+}
+
 /// One command of a group, the owner lane that submitted it, and the effect
 /// carrying it.
 pub(crate) struct Member {
@@ -4641,66 +4655,162 @@ impl Member {
     }
 }
 
-/// Applies the commands in one transaction (record 0045) and routes each
-/// answer in order into its submitting owner's pending reply queue. No answer
-/// exists before the commit returned.
-fn group_responses_into(
+/// Applies `commands` in one commit (record 0045), and whether it did: the
+/// caller bounds a group, and an oversized one is applied one by one.
+fn apply_together(
+    store: &mut StoreBackend,
+    commands: &[&mqttiumd_contract::command::Command],
+) -> (Vec<mqttiumd_store_api::Applied>, bool) {
+    if commands.is_empty() {
+        return (Vec::new(), true);
+    }
+    #[cfg(test)]
+    let unwritable = UNWRITABLE.with(std::cell::Cell::get).is_some_and(|wanted| {
+        commands
+            .iter()
+            .any(|command| command.recipe.get().operation() == wanted)
+    });
+    #[cfg(test)]
+    if unwritable {
+        store.refuse_writes(true);
+    }
+    let applied = match store.apply_group(commands) {
+        Ok(applied) => (applied, true),
+        Err(_) => (
+            commands
+                .iter()
+                .map(|command| store.apply(command))
+                .collect(),
+            false,
+        ),
+    };
+    #[cfg(test)]
+    if unwritable {
+        store.refuse_writes(false);
+    }
+    applied
+}
+
+/// Commits the session commands of a pass and its ordinary commands together,
+/// the session commands first, and queues each answer for its owner. No
+/// answer exists before the commit returned.
+///
+/// A group that is not committed is presented again at once, the session
+/// commands alone and then the others: a message that the store cannot write
+/// does not hold the end of a session, which gives room back. A command that
+/// was committed all the same is recognised by its identity.
+fn commit_pass(
     store: &mut StoreBackend,
     refusals: &mut Refusals,
+    session: &mut SessionCommands,
     members: &[Member],
     events: &Events,
     cancel: &AtomicBool,
     lanes: &mut [OwnerLane],
 ) {
-    #[cfg_attr(not(test), allow(unused_mut))]
-    let mut commands: Vec<_> = members.iter().map(|member| &member.command).collect();
+    #[cfg(test)]
+    let withheld = lifecycle_withheld(&mut session.commands);
+    #[cfg(test)]
+    let (fault_withheld, fault_lost) = store_fault_lifecycle(&mut session.commands);
     // A test's planted fault: the member it withholds is not executed, the
     // one whose answer it loses is, both answered `PendingOrUnknown`.
     #[cfg(test)]
     let fault = store_fault_in(members.iter().map(|member| member.command.recipe.get()));
+    let of_sessions = session.commands.len();
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut commands: Vec<_> = session
+        .commands
+        .iter()
+        .map(|(_, command)| command)
+        .chain(members.iter().map(|member| &member.command))
+        .collect();
     #[cfg(test)]
     if let Some((index, LifecycleFault::Withhold)) = fault {
-        commands.remove(index);
+        commands.remove(of_sessions + index);
     }
     let count = commands.len();
-    if events
-        .emit_with("store_group", || json!({"details":{"commands":count}}))
-        .is_err()
+    if (count > 1 || !members.is_empty())
+        && events
+            .emit_with("store_group", || json!({"details":{"commands":count}}))
+            .is_err()
     {
         cancel.store(true, Ordering::Relaxed);
     }
-    #[cfg(feature = "model-trace")]
-    crate::model_trace::emit(|| trace_group_formed(members));
-    before_group_commit(members, lanes);
-    #[cfg(feature = "model-trace")]
-    crate::model_trace::emit(|| trace_group_call("StoreCall"));
-    let grouped = if cfg!(test) && commands.is_empty() {
-        Ok(Vec::new())
-    } else {
-        store.apply_group(&commands)
-    };
-    let (applied, group) = match grouped {
-        Ok(applied) => {
+    if !members.is_empty() {
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit(|| trace_group_formed(members));
+        before_group_commit(members, lanes);
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit(|| trace_group_call("StoreCall"));
+    }
+    let (mut applied, mut together) = apply_together(store, &commands);
+    if of_sessions > 0
+        && count > of_sessions
+        && applied
+            .iter()
+            .all(|applied| applied.unknown_cause().is_some())
+    {
+        let (alone, others) = commands.split_at(of_sessions);
+        let (first, first_together) = apply_together(store, alone);
+        let (second, second_together) = apply_together(store, others);
+        applied = first;
+        applied.extend(second);
+        together = first_together && second_together;
+    }
+    let ordinary = applied.split_off(of_sessions);
+    if !members.is_empty() {
+        if together {
             #[cfg(feature = "model-trace")]
-            crate::model_trace::emit(|| trace_group_returned(store, members, &applied));
+            crate::model_trace::emit(|| trace_group_returned(store, members, &ordinary));
             writer_step(WriterStep::Committed(members));
-            (applied, count > 1)
-        }
-        // The caller bounds a group; an oversized one is applied in turn.
-        Err(_) => {
+        } else {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| trace_group_call("GroupAppliedApart"));
-            (
-                commands
-                    .iter()
-                    .map(|command| store.apply(command))
-                    .collect(),
-                false,
-            )
         }
-    };
-    #[cfg_attr(not(test), allow(unused_mut))]
-    let mut applied = applied.into_iter();
+    }
+    let group = together && count > 1;
+
+    let out = &mut lanes[0].pending_control;
+    let first = out.len();
+    for ((effect, command), applied) in session.commands.iter().zip(&applied) {
+        let recipe = command.recipe.get();
+        out.push_back(ControlResponse::Lifecycle {
+            effect: *effect,
+            operation: recipe.operation(),
+            reply: record_member(store, refusals, recipe, applied, group, events, cancel),
+            // `move_permits` moves the command's own permit in.
+            permit: ReplyPermit::none(),
+        });
+    }
+    #[cfg(feature = "model-trace")]
+    if of_sessions > 0 {
+        crate::model_trace::emit(|| {
+            Some(trace_lifecycle_commit(
+                store,
+                session.commands.iter().map(|(_, command)| {
+                    let recipe = command.recipe.get();
+                    (recipe.operation(), trace_is_open(recipe))
+                }),
+                together,
+            ))
+        });
+    }
+    #[cfg(test)]
+    {
+        lifecycle_answered(store, &session.commands, withheld, out, events, cancel);
+        store_fault_answered(
+            &session.commands,
+            fault_withheld,
+            fault_lost,
+            out,
+            events,
+            cancel,
+        );
+        lost_open_answers(&session.commands, out);
+    }
+    move_permits(&mut session.permits, out, first);
+
+    let mut ordinary = ordinary.iter();
     #[cfg(test)]
     let fault = fault.map(|(index, fault)| (members[index].effect, fault));
     for member in members {
@@ -4712,7 +4822,7 @@ fn group_responses_into(
             let operation = recipe.operation();
             let kind = Some(CommandKind::of(recipe));
             if fault == LifecycleFault::LoseAnswer {
-                let _ = applied.next();
+                let _ = ordinary.next();
             }
             record_undecided(events, cancel, operation, kind, WITHHELD, group);
             lanes[member.owner_idx].pending.push_back(Response::Store {
@@ -4725,99 +4835,43 @@ fn group_responses_into(
             });
             continue;
         }
-        let Some(applied) = applied.next() else {
+        let Some(applied) = ordinary.next() else {
             break;
         };
-        record_applied(recipe, &applied, events, cancel);
-        record_result(recipe, &applied, events, cancel);
-        refusals.count(|| Adds::of(recipe), &applied, store, events, cancel);
-        if let Some(cause) = applied.unknown_cause() {
-            let (id, code) = (recipe.operation(), UndecidedCause::Store(cause));
-            record_undecided(
-                events,
-                cancel,
-                id,
-                Some(CommandKind::of(recipe)),
-                code,
-                group,
-            );
-        }
         lanes[member.owner_idx].pending.push_back(Response::Store {
             effect: member.effect,
             operation: recipe.operation(),
-            reply: applied.reply(),
+            reply: record_member(store, refusals, recipe, applied, group, events, cancel),
             targets: targets_of(recipe),
         });
     }
 }
 
-fn lifecycle_group_responses_into(
-    store: &mut StoreBackend,
+/// Records what the store answered to one command of a group, and returns
+/// that answer.
+fn record_member(
+    store: &StoreBackend,
     refusals: &mut Refusals,
-    batch: &[(EffectId, mqttiumd_contract::command::Command)],
+    recipe: &Recipe,
+    applied: &mqttiumd_store_api::Applied,
+    group: bool,
     events: &Events,
     cancel: &AtomicBool,
-    out: &mut VecDeque<ControlResponse>,
-) {
-    let commands: Vec<_> = batch.iter().map(|(_, command)| command).collect();
-    if commands.len() > 1
-        && events
-            .emit_with(
-                "store_group",
-                || json!({"details":{"commands":commands.len()}}),
-            )
-            .is_err()
-    {
-        cancel.store(true, Ordering::Relaxed);
+) -> StoreReply {
+    record_applied(recipe, applied, events, cancel);
+    record_result(recipe, applied, events, cancel);
+    refusals.count(|| Adds::of(recipe), applied, store, events, cancel);
+    if let Some(cause) = applied.unknown_cause() {
+        record_undecided(
+            events,
+            cancel,
+            recipe.operation(),
+            Some(CommandKind::of(recipe)),
+            UndecidedCause::Store(cause),
+            group,
+        );
     }
-    let grouped = store.apply_group(&commands);
-    #[cfg(feature = "model-trace")]
-    let atomic = grouped.is_ok();
-    let (applied, group) = match grouped {
-        Ok(applied) => (applied, commands.len() > 1),
-        Err(_) => (
-            commands
-                .iter()
-                .map(|command| store.apply(command))
-                .collect(),
-            false,
-        ),
-    };
-    for ((effect, command), applied) in batch.iter().zip(applied) {
-        let recipe = command.recipe.get();
-        record_applied(recipe, &applied, events, cancel);
-        record_result(recipe, &applied, events, cancel);
-        refusals.count(|| Adds::of(recipe), &applied, store, events, cancel);
-        if let Some(cause) = applied.unknown_cause() {
-            let (id, code) = (recipe.operation(), UndecidedCause::Store(cause));
-            record_undecided(
-                events,
-                cancel,
-                id,
-                Some(CommandKind::of(recipe)),
-                code,
-                group,
-            );
-        }
-        out.push_back(ControlResponse::Lifecycle {
-            effect: *effect,
-            operation: recipe.operation(),
-            reply: applied.reply(),
-            // `move_permits` moves the member's own permit in.
-            permit: ReplyPermit::none(),
-        });
-    }
-    #[cfg(feature = "model-trace")]
-    crate::model_trace::emit(|| {
-        Some(trace_lifecycle_commit(
-            store,
-            batch.iter().map(|(_, command)| {
-                let recipe = command.recipe.get();
-                (recipe.operation(), trace_is_open(recipe))
-            }),
-            atomic,
-        ))
-    });
+    applied.reply()
 }
 
 /// What the store holds of `operation`, read and nothing written
@@ -7877,19 +7931,28 @@ mod tests {
                 ..
             }
         ));
-        let batch = [
-            (effect(2), open(2, b"first")),
-            (effect(3), open(3, b"second")),
-        ];
-        let mut out = VecDeque::new();
-        lifecycle_group_responses_into(
+        let mut session = SessionCommands {
+            commands: vec![
+                (effect(2), open(2, b"first")),
+                (effect(3), open(3, b"second")),
+            ],
+            ..SessionCommands::default()
+        };
+        let wake = crate::wake::Wake::new();
+        let ((_tx, rx), (_ctx, crx)) = owner_request_lanes(1, 1, &wake, &wake);
+        let (rtx, _rrx) = crate::wake::bounded_with_space(1, &wake);
+        let (cctx, _ccrx) = crate::wake::bounded_with_space(1, &wake);
+        let mut lanes = [OwnerLane::new(rx, rtx, crx, cctx, wake)];
+        commit_pass(
             &mut store,
             &mut Refusals::default(),
-            &batch,
+            &mut session,
+            &[],
             &events,
             &cancel,
-            &mut out,
+            &mut lanes,
         );
+        let out = &lanes[0].pending_control;
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|reply| matches!(
             reply,

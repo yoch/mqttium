@@ -1679,14 +1679,127 @@ fn a_question_about_a_will_does_not_divide_the_commit_of_the_session_commands() 
             ("asked", 13, Some(false)),
         ]
     );
-    let groups: Vec<_> = std::fs::read_to_string(dir.join("events.jsonl"))
+    assert_eq!(groups(&dir), [3, 2], "one commit for each group");
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The number of commands of each commit, from the events of the writer.
+fn groups(dir: &Path) -> Vec<u64> {
+    std::fs::read_to_string(dir.join("events.jsonl"))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .filter(|row| row["kind"] == "store_group")
-        .map(|row| row["details"]["commands"].as_u64())
+        .map(|row| row["details"]["commands"].as_u64().unwrap())
+        .collect()
+}
+
+/// The commits that the store of `dir` wrote to its write-ahead log. The last
+/// frame of a commit holds the size of the database after it, the others zero;
+/// a frame of an earlier log does not carry the salts of the header.
+fn commits(dir: &Path) -> usize {
+    const HEADER: usize = 32;
+    const FRAME: usize = 24;
+    let log = std::fs::read(dir.join("store.sqlite-wal")).unwrap();
+    let page = u32::from_be_bytes(log[8..12].try_into().unwrap()) as usize;
+    (log[HEADER..].chunks_exact(FRAME + page))
+        .filter(|frame| frame[8..16] == log[16..24] && frame[4..8] != [0; 4])
+        .count()
+}
+
+/// A command of the ordinary lane, in the place of a message.
+fn ordinary(boot: &Boot, seq: u64) -> Request {
+    match lifecycle_open(boot, seq, format!("ordinary-{seq}").as_bytes()) {
+        ControlRequest::Lifecycle(effect, _) => Request::Effect(effect),
+        _ => unreachable!("a session command"),
+    }
+}
+
+/// Queues the ordinary commands `ordinaries`, then the openings `opens` and
+/// a question about the Will of the first of them.
+fn one_pass(
+    writer: &Writer,
+    boot: &Boot,
+    ordinaries: std::ops::RangeInclusive<u64>,
+    opens: std::ops::RangeInclusive<u64>,
+) {
+    let client = |seq: &u64| format!("session-{seq}");
+    let first = client(opens.start());
+    for seq in ordinaries {
+        assert!(writer.sender.try_send(ordinary(boot, seq)).is_ok());
+    }
+    for seq in opens {
+        let open = lifecycle_open(boot, seq, client(&seq).as_bytes());
+        assert!(writer.control_sender.try_send(open).is_ok());
+    }
+    let question = ControlRequest::WillBarrier {
+        connection: ConnectionGeneration::new(1),
+        client: SharedBytes::copy_from(first.as_bytes(), MAX_CLIENT).unwrap(),
+    };
+    assert!(writer.control_sender.try_send(question).is_ok());
+}
+
+/// Commands in the order of their answers, each with whether it is committed.
+type Answered = Vec<(u64, bool)>;
+
+/// The answers that the owner reads on both lanes: those to the session
+/// commands, those to the others, and the number of questions answered.
+fn both_lanes(writer: &Writer) -> (Answered, Answered, usize) {
+    let committed = |operation: OperationId, reply: StoreReply| {
+        let done = match reply {
+            StoreReply::Outcome(StoreOutcome::Committed(_)) => true,
+            StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => false,
+            other => panic!("{other:?}"),
+        };
+        (operation.sequence().get(), done)
+    };
+    let mut questions = 0;
+    let mut sessions = Vec::new();
+    for answer in writer.control_receiver.try_iter() {
+        match answer {
+            ControlResponse::Lifecycle {
+                operation, reply, ..
+            } => {
+                assert_eq!(questions, 0, "a question answered before its commit");
+                sessions.push(committed(operation, reply));
+            }
+            ControlResponse::WillBarrier { result, .. } => {
+                assert_eq!(result.ok(), Some(false));
+                questions += 1;
+            }
+            _ => panic!("an answer to none of the requests"),
+        }
+    }
+    let ordinaries = std::iter::from_fn(|| writer.receiver.try_recv().ok())
+        .map(|answer| match answer {
+            Response::Store {
+                operation, reply, ..
+            } => committed(operation, reply),
+            _ => panic!("an answer to none of the requests"),
+        })
         .collect();
-    assert_eq!(groups, [Some(3), Some(2)], "one commit for each group");
+    (sessions, ordinaries, questions)
+}
+
+/// Each of `commands` with the same answer.
+fn all(commands: std::ops::RangeInclusive<u64>, committed: bool) -> Vec<(u64, bool)> {
+    commands.map(|seq| (seq, committed)).collect()
+}
+
+/// What the owner sent on its two lanes since the last pass costs one commit.
+#[test]
+fn the_session_commands_and_the_ordinary_ones_are_in_one_commit() {
+    let dir = directory("one-commit");
+    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let before = commits(&dir);
+    one_pass(&writer, &boot, 101..=112, 1..=4);
+    let _ = until_wait(&mut writer_loop);
+    assert_eq!(
+        both_lanes(&writer),
+        (all(1..=4, true), all(101..=112, true), 1)
+    );
+    assert_eq!(commits(&dir) - before, 1);
     drop(writer_loop);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1761,6 +1874,134 @@ fn a_wide_will_waits_for_the_answers_before_it() {
     assert_eq!(groups, [2, 2]);
     drop(writer);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A message that the medium cannot take makes the common commit fail, each
+/// time it comes back. The session commands of the pass are committed all the
+/// same, and at once: among them are the ends that give room back.
+#[test]
+fn a_message_that_cannot_be_written_does_not_hold_the_session_commands() {
+    let dir = directory("unwritable");
+    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let epoch = boot.grant.epoch();
+    let incarnation = boot.grant.incarnation();
+    let owner = LogicalOwnerId::new(0);
+    for (message, opens) in [(102, 1..=3), (105, 4..=6)] {
+        let unwritable = OperationId::new(incarnation, epoch, owner, OperationSeq::new(message));
+        UNWRITABLE.with(|wanted| wanted.set(Some(unwritable)));
+        let messages = message - 1..=message + 1;
+        one_pass(&writer, &boot, messages.clone(), opens.clone());
+        let _ = until_wait(&mut writer_loop);
+        assert_eq!(
+            both_lanes(&writer),
+            (all(opens, true), all(messages, false), 1)
+        );
+    }
+    UNWRITABLE.with(|wanted| wanted.set(None));
+    // Nothing of the messages was stored: the same commands are new.
+    one_pass(&writer, &boot, 101..=103, 7..=7);
+    let _ = until_wait(&mut writer_loop);
+    assert_eq!(
+        both_lanes(&writer),
+        (all(7..=7, true), all(101..=103, true), 1)
+    );
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A medium that takes nothing: no command of either lane is answered as
+/// done, and none of them is stored.
+#[test]
+fn a_medium_that_takes_nothing_leaves_both_lanes_without_a_decision() {
+    let dir = directory("no-medium");
+    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    writer_loop.refuse_writes(true);
+    one_pass(&writer, &boot, 101..=104, 1..=2);
+    let _ = until_wait(&mut writer_loop);
+    assert_eq!(
+        both_lanes(&writer),
+        (all(1..=2, false), all(101..=104, false), 1)
+    );
+    writer_loop.refuse_writes(false);
+    for operation in [1, 2, 101, 102, 103, 104] {
+        let operation = OperationId::new(
+            boot.grant.incarnation(),
+            boot.grant.epoch(),
+            LogicalOwnerId::new(0),
+            OperationSeq::new(operation),
+        );
+        assert!(matches!(writer_loop.store.established(operation), Ok(None)));
+    }
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The owner reads none of its ordinary answers, and its lane is full. The
+/// ordinary commands wait; the session commands are committed and answered.
+#[test]
+fn answers_that_nobody_reads_do_not_hold_the_session_commands() {
+    let dir = directory("unread-ordinary");
+    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let client = SharedBytes::copy_from(b"nobody", MAX_CLIENT).unwrap();
+    let mut asked = 0;
+    while writer_loop.lanes[0].pending.is_empty() {
+        while writer
+            .sender
+            .try_send(Request::Session {
+                request: asked,
+                client: client.clone(),
+            })
+            .is_ok()
+        {
+            asked += 1;
+        }
+        let _ = until_wait(&mut writer_loop);
+    }
+    for seq in 1..=2 {
+        let open = lifecycle_open(&boot, seq, format!("session-{seq}").as_bytes());
+        assert!(writer.control_sender.try_send(open).is_ok());
+    }
+    let _ = until_wait(&mut writer_loop);
+    assert!(!writer_loop.lanes[0].pending.is_empty(), "nobody reads");
+    let opened = writer
+        .control_receiver
+        .try_iter()
+        .filter(|answer| {
+            matches!(
+                answer,
+                ControlResponse::Lifecycle {
+                    reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(opened, 2);
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With delivery shards whose lanes are full, the session commands take their
+/// places first; the coordinator keeps its part of the others.
+#[test]
+fn the_shards_share_the_places_that_the_session_commands_leave() {
+    let mut run = GroupRun::new("shared-group", None);
+    run.submit(0, 20);
+    run.submit(1, 2 * GROUP);
+    run.submit(2, 2 * GROUP);
+    for seq in 1001..=1008 {
+        let open = lifecycle_open(&run.boot, seq, format!("session-{seq}").as_bytes());
+        assert!(run.writer.control_sender.try_send(open).is_ok());
+    }
+    run.turn();
+    let formed = run.observed.borrow().formed.clone();
+    assert_eq!(formed.len(), 1);
+    assert_eq!(formed[0].len(), GROUP - 8);
+    let of_coordinator = formed[0].iter().filter(|(owner, _)| *owner == 0).count();
+    assert_eq!(of_coordinator, 8);
+    assert_eq!(groups(&run.dir), [GROUP as u64]);
+    let opened = run.writer.control_receiver.try_iter().count();
+    assert_eq!(opened, 8);
 }
 
 /// A pass that stops on its control budget with a request still queued
