@@ -236,6 +236,9 @@ fn an_end_for_room_gives_no_new_time_to_a_client_that_reads() {
     for code in ["eof", net::ROOM_NEEDED] {
         with_runtime(128, |runtime, _| {
             let (ends, mut client) = connected(runtime, b"ends", codec::Version::V311);
+            // It has ended its input and reads nothing: the limit of a write,
+            // which is short then, is never reached.
+            (runtime.peers[&ends].io).set_write_clock(&[Instant::now()]);
             fill_output(runtime, ends);
             let burst: Vec<u8> = (1..=OVER).flat_map(|id| message(1, id, 1)).collect();
             client.write_all(&burst).unwrap();
