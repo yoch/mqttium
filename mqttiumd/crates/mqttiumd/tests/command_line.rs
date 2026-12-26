@@ -3,7 +3,7 @@
 #[path = "support/journal.rs"]
 mod journal;
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -25,9 +25,13 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn stop(pid: i32) {
+fn send(pid: i32, signal: nix::sys::signal::Signal) {
     let pid = nix::unistd::Pid::from_raw(pid);
-    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("the broker lives");
+    nix::sys::signal::kill(pid, signal).expect("the broker lives");
+}
+
+fn stop(pid: i32) {
+    send(pid, nix::sys::signal::Signal::SIGTERM);
 }
 
 /// `-h` and `--version` answer on standard output and `--test-config` on
@@ -96,6 +100,61 @@ fn without_a_file_the_port_is_served_on_this_machine_and_quietly() {
     assert!(child.wait().unwrap().success(), "{said}");
     let runs = "no configuration file: only this machine is served";
     assert!(said.contains(runs) && !said.contains('{'), "{said}");
+}
+
+/// The ports of two `-p` beside a file that names no listener: a reload, of the
+/// same file or of another, leaves both with the rules of the file.
+#[test]
+fn a_reload_keeps_every_port_of_the_command_line() {
+    let dir = temp_dir("ports");
+    let (conf, log) = (dir.join("b.conf"), dir.join("b.jsonl"));
+    let write = |anonymous: bool| {
+        let journal = log.display();
+        let lines = format!("allow_anonymous {anonymous}\nlog_dest file {journal}\n");
+        std::fs::write(&conf, lines).unwrap();
+    };
+    write(true);
+    let free = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let ports = free.map(|socket| socket.local_addr().unwrap().port());
+    let [one, other] = ports.map(|port| port.to_string());
+    let args = ["-c", conf.to_str().unwrap(), "-p", &one, "-p", &other];
+    let mut child = broker(&args).stdout(Stdio::piped()).spawn().unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    // The return code that an anonymous client of MQTT 3.1.1 has.
+    let connects = |port: u16| {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("served");
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        let connect = b"\x10\x0c\x00\x04MQTT\x04\x02\x00\x3c\x00\x00";
+        client.write_all(connect).unwrap();
+        let mut answer = [0; 4];
+        client.read_exact(&mut answer).expect("a CONNACK");
+        answer[3]
+    };
+    assert_eq!(ports.map(connects), [0, 0]);
+    for (reloads, anonymous, code) in [(1, true, 0), (2, false, 5), (3, true, 0)] {
+        write(anonymous);
+        send(pid, nix::sys::signal::Signal::SIGHUP);
+        let deadline = Instant::now() + WAIT;
+        while journal::journal_file_text(&log)
+            .matches("policy_reload_completed")
+            .count()
+            < reloads
+        {
+            assert!(
+                Instant::now() < deadline,
+                "reload {reloads} is not complete"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ports.map(connects), [code, code], "reload {reloads}");
+    }
+    stop(pid);
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `-d`: the command ends at once with status 0, and the broker serves

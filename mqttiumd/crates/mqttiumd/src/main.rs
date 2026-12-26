@@ -127,25 +127,6 @@ fn command_line_listeners(
 /// refusal, and a run that fails, exits with 2.
 const WRONG_CONFIGURATION: i32 = 78;
 
-/// `-p PORT`, as Mosquitto reads it: the ports of a broker whose file names
-/// no listener, on the loopback addresses, instead of 1883.
-fn on_ports(
-    listeners: &mut Vec<config::ParsedListener>,
-    auth: &mut Vec<mqttiumd::auth::gate::ListenerAuth>,
-    ports: &[u16],
-) {
-    listeners.truncate(1);
-    let Some(one) = listeners.pop() else { return };
-    listeners.extend(ports.iter().map(|&port| config::ParsedListener {
-        port,
-        bind: config::BindTo::Loopback,
-        ..one.clone()
-    }));
-    if let Some(scope) = auth.first().cloned() {
-        auth.resize(ports.len(), scope);
-    }
-}
-
 /// The command line, as `-h` and a refusal of it print it.
 const USAGE: &str = "\
 usage: mqttiumd [-c CONFIG_PATH] [-d] [-p PORT] [-q] [-v] [OPTIONS]
@@ -372,10 +353,14 @@ fn from_arguments(
         None => (None, None),
     };
     // What SIGHUP reads again: the file, as read now.
-    let reload = config_path
+    let mut reload = config_path
         .clone()
         .zip(loaded.clone())
-        .map(|(path, loaded)| mqttiumd::runtime::reload::Source { path, loaded });
+        .map(|(path, loaded)| mqttiumd::runtime::reload::Source {
+            path,
+            loaded,
+            ports: Vec::new(),
+        });
     let mut db = loaded.as_ref().and_then(|c| c.db.clone());
     let mut require_existing_db = loaded.as_ref().is_some_and(|c| c.require_existing_db);
     let mut storage_mode_from_file = loaded.as_ref().map(|c| c.storage_mode);
@@ -594,12 +579,15 @@ fn from_arguments(
         if listen.is_some() {
             return Err("--listen and -p exclude each other".to_owned());
         }
-        if config_path.is_some() && listeners.iter().any(|l| l.bind != config::BindTo::Loopback) {
+        if config_path.is_some() && !config::names_no_listener(&listeners) {
             mqttiumd::console::err(format_args!(
                 "mqttiumd: warning: -p has no effect: the configuration file has its own listener"
             ));
         } else {
-            on_ports(&mut listeners, &mut auth, &ports);
+            config::on_ports(&mut listeners, &mut auth, &ports);
+            if let Some(source) = &mut reload {
+                source.on_ports(ports);
+            }
         }
     }
     let tls = listeners

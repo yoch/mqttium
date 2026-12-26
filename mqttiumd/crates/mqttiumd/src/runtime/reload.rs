@@ -1110,6 +1110,24 @@ impl Runtime<'_> {
 pub struct Source {
     pub path: PathBuf,
     pub loaded: ParsedConfig,
+    /// The ports that the command line (`-p`) gives a file that names no
+    /// listener; none without it.
+    pub ports: Vec<u16>,
+}
+
+impl Source {
+    /// The command line gives the file these ports, now and at each reload.
+    pub fn on_ports(&mut self, ports: Vec<u16>) {
+        completed(&mut self.loaded, &ports);
+        self.ports = ports;
+    }
+}
+
+/// Adds to what the file says, `parsed`, the `ports` of the command line.
+fn completed(parsed: &mut ParsedConfig, ports: &[u16]) {
+    if !ports.is_empty() && crate::config::names_no_listener(&parsed.listeners) {
+        crate::config::on_ports(&mut parsed.listeners, &mut parsed.auth, ports);
+    }
 }
 
 /// What a reload read of the configuration file: what the running listeners
@@ -1128,6 +1146,7 @@ pub(super) struct Accepted {
 /// The configuration file to read again, and what it is read against.
 pub(super) struct FileToRead {
     path: PathBuf,
+    ports: Vec<u16>,
     running: Arc<ParsedConfig>,
     /// The rules in force on the running listeners.
     runs: Vec<ListenerAuth>,
@@ -1139,7 +1158,8 @@ impl FileToRead {
     pub(super) fn read(&self) -> FileRead {
         let one = |error| vec![error];
         let (report, parsed) = crate::config::check_file(&self.path).map_err(one)?;
-        let parsed = parsed.ok_or(report.errors)?;
+        let mut parsed = parsed.ok_or(report.errors)?;
+        completed(&mut parsed, &self.ports);
         let parsed = for_running(&self.running, &self.runs, parsed).map_err(one)?;
         Ok(Box::new(Accepted {
             rules: rules_of(&parsed).map_err(one)?,
@@ -1159,6 +1179,7 @@ impl Runtime<'_> {
             .get_or_insert_with(|| Arc::new(source.loaded.clone()));
         Some(FileToRead {
             path: source.path.clone(),
+            ports: source.ports.clone(),
             running: Arc::clone(running),
             runs: self.auth.scopes().to_vec(),
         })

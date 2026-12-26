@@ -166,6 +166,32 @@ pub struct ParsedConfig {
     pub auth: Vec<crate::auth::gate::ListenerAuth>,
 }
 
+/// Whether the file that gives `listeners` names none: it serves the loopback
+/// addresses, and `-p` chooses the ports.
+#[must_use]
+pub fn names_no_listener(listeners: &[ParsedListener]) -> bool {
+    listeners.iter().all(|l| l.bind == BindTo::Loopback)
+}
+
+/// `-p PORT`, as Mosquitto reads it: the ports of a broker whose file names
+/// no listener, on the loopback addresses, instead of 1883.
+pub fn on_ports(
+    listeners: &mut Vec<ParsedListener>,
+    auth: &mut Vec<crate::auth::gate::ListenerAuth>,
+    ports: &[u16],
+) {
+    listeners.truncate(1);
+    let Some(one) = listeners.pop() else { return };
+    listeners.extend(ports.iter().map(|&port| ParsedListener {
+        port,
+        bind: BindTo::Loopback,
+        ..one.clone()
+    }));
+    if let Some(scope) = auth.first().cloned() {
+        auth.resize(ports.len(), scope);
+    }
+}
+
 /// One listener of a configuration.
 #[derive(Clone)]
 pub struct ParsedListener {
@@ -946,7 +972,7 @@ const COMMENT_ALLOWED: [&str; 49] = [
 /// Mosquitto does not read it: a word that begins with `#`, after a space.
 fn without_comment<'a>(directive: &str, rest: &'a str) -> &'a str {
     // The path of a journal is the rest of its line.
-    let whole = directive == "log_dest" && rest.starts_with("file ");
+    let whole = directive == "log_dest" && rest.split(char::is_whitespace).next() == Some("file");
     match rest.find(" #") {
         Some(end) if !whole && COMMENT_ALLOWED.contains(&directive) => rest[..end].trim_end(),
         _ => rest,
@@ -5126,6 +5152,8 @@ log_dest file ./events.jsonl
             assert!(!of_line.is_empty(), "{line}");
             (of_line, report.warnings)
         };
+        let off = accepted("comment-off", "listener 1883\nsys_interval 0 # none\n");
+        assert_eq!(off.settings.sys_interval, 0);
         for line in lines {
             for comment in [" # why", "   #why", " #", " # one # two"] {
                 assert_eq!(
@@ -5152,6 +5180,8 @@ log_dest file ./events.jsonl
             ),
         );
         assert_eq!(parsed.events.unwrap(), journal);
+        let tab = format!("{open}log_dest file\t{}\n", journal.display());
+        assert_eq!(accepted("comment-tab", &tab).events.unwrap(), journal);
         assert!(
             parsed
                 .db

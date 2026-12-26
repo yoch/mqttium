@@ -737,6 +737,7 @@ pub(super) fn configure(runtime: &mut Runtime<'_>, conf: &Path) {
     runtime.reload.source = Some(crate::runtime::reload::Source {
         path: conf.to_owned(),
         loaded: parsed,
+        ports: Vec::new(),
     });
     runtime.reload.no_thread = true;
 }
