@@ -761,8 +761,11 @@ impl Writer {
 
     /// Another file was opened at the path because the open one was moved,
     /// removed, replaced or shortened: the segment begins at the next line
-    /// it is given, as the marker of the segment after it will say.
-    fn renewed(&self) {
+    /// it is given, as the marker of the segment after it will say. A change
+    /// of segment that waits among the lines was that of the file left, and
+    /// is made.
+    fn renewed(&mut self) {
+        self.lines.turn = None;
         let Ok(mut log) = self.journal.lock() else {
             return;
         };
@@ -770,10 +773,7 @@ impl Writer {
         let Some(queue) = log.queue_mut() else {
             return;
         };
-        if self.lines.turn.is_some() || queue.waiting.turn.is_some() {
-            // That marker is written already.
-            return;
-        }
+        queue.waiting.turn = None;
         let lines = [
             &self.lines.bytes[self.done..],
             queue.waiting.bytes.as_slice(),

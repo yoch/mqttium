@@ -630,6 +630,52 @@ fn a_file_moved_away_is_left_when_its_path_is_opened_again() {
     }
 }
 
+/// The path is opened again while a change of segment waits among the lines,
+/// or is asked for at that moment: it is that change. The empty file put at
+/// the path stays there, and the previous segment is left as it was.
+#[test]
+fn a_path_opened_again_is_the_change_of_segment_that_waits() {
+    for asked_meanwhile in [false, true] {
+        let (bench, mut writer) = Bench::by_hand();
+        bench.emit("starting").unwrap();
+        bench.fill_the_segment();
+        bench.emit("connection_opened").unwrap();
+        assert!(writer.take() && writer.write());
+        let ready = || {
+            bench.fill_the_segment();
+            bench.emit("ready").unwrap();
+        };
+        if !asked_meanwhile {
+            ready();
+        }
+        std::fs::rename(bench.path(), bench.directory.join("events.jsonl.1")).unwrap();
+        std::fs::write(bench.path(), "").unwrap();
+        let mode = std::fs::Permissions::from_mode(0o640);
+        std::fs::set_permissions(bench.path(), mode).unwrap();
+        bench.events.reopen_file().unwrap();
+        assert!(writer.take());
+        if asked_meanwhile {
+            ready();
+        }
+        assert!(writer.write());
+        bench.emit("connection_closed").unwrap();
+        assert!(writer.take() && writer.write());
+
+        let there = std::fs::metadata(bench.path()).unwrap();
+        assert_eq!(there.permissions().mode() & 0o777, 0o640);
+        let log = bench.file().lock().unwrap();
+        assert_eq!((log.bytes as u64, log.first_seq), (there.len(), 4));
+        drop(log);
+        let ended = bench.end();
+        assert_eq!(kinds(&ended.previous), ["starting"]);
+        assert_eq!(
+            kinds(&ended.file),
+            ["log_rotated", "ready", "connection_closed"]
+        );
+        assert_complete(&ended.received);
+    }
+}
+
 /// The path still leads to the file: nothing is opened, and nothing written.
 #[test]
 fn a_file_that_nobody_moved_stays_in_use() {
