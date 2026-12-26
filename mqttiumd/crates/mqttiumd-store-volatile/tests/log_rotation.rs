@@ -3909,7 +3909,7 @@ fn a_flipped_bit_of_the_flags_is_damage_and_unknown_flags_are_a_format() {
             open_log(&path, StoreIncarnation::new(9), limits(), None, true).expect_err(case);
         if case == "unknown flags" {
             assert!(
-                matches!(error, OpenError::UnsupportedLogFormat(3)),
+                matches!(error, OpenError::UnsupportedLogFormat(4)),
                 "{case}: {error:?}"
             );
         } else {
@@ -4071,7 +4071,7 @@ fn a_single_bit_change_of_the_seal_never_hides_the_frames_after_it() {
             Err(error) => assert!(
                 matches!(
                     error,
-                    OpenError::Corrupt | OpenError::UnsupportedLogFormat(3)
+                    OpenError::Corrupt | OpenError::UnsupportedLogFormat(4)
                 ),
                 "bit {bit}: {error:?}"
             ),
