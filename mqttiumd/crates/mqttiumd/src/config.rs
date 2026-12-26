@@ -1806,9 +1806,7 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
         }
         "log_type" => match rest {
             "error" | "warning" | "notice" | "information" => {
-                if acc.event_level != Some(Level::Audit) {
-                    acc.event_level = Some(Level::Ops);
-                }
+                acc.event_level.get_or_insert(Level::Ops);
                 acc.record(
                     path,
                     line_no,
@@ -1818,13 +1816,17 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 );
             }
             "debug" | "all" => {
-                acc.event_level = Some(Level::Audit);
+                // The detail alone: only `mqttiumd_event_level audit` asks
+                // that the broker goes no further without its journal.
+                if acc.event_level != Some(Level::Audit) {
+                    acc.event_level = Some(Level::Detail);
+                }
                 acc.record(
                     path,
                     line_no,
                     directive,
                     DirectiveStatus::Translated,
-                    "mapped to JSONL event level `audit`",
+                    "every record is written; the broker goes on without a journal file that refuses them, unlike with `mqttiumd_event_level audit`",
                 );
             }
             _ => acc.record(
@@ -2894,6 +2896,9 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     if let Some(refusal) = acc.settings.bounds.tls_handshake_refusal(any_tls) {
         acc.errors.push(refusal);
     }
+    if let Some(refusal) = acc.settings.events_queue_refusal() {
+        acc.errors.push(refusal);
+    }
     acc.settings.startup_warnings = crate::settings::StartupWarnings(acc.warnings.clone());
 
     if let Some(facility) = acc.log_facility {
@@ -3111,6 +3116,33 @@ mqttiumd_delivery_shards 2
             assert!(parsed.is_none());
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `log_type` says what is written. That nothing goes on without its
+    /// record is asked by `mqttiumd_event_level audit` alone, wherever the
+    /// two stand.
+    #[test]
+    fn log_type_asks_for_the_detail_and_the_native_level_for_the_guarantee() {
+        let dir = temp_dir("log-type");
+        let conf = dir.join("mosquitto.conf");
+        for (lines, level) in [
+            ("log_type notice", Level::Ops),
+            ("log_type debug", Level::Detail),
+            ("log_type all", Level::Detail),
+            ("log_type all\nlog_type error", Level::Detail),
+            ("log_type error\nlog_type all", Level::Detail),
+            ("mqttiumd_event_level audit", Level::Audit),
+            ("mqttiumd_event_level audit\nlog_type all", Level::Audit),
+            ("log_type all\nmqttiumd_event_level audit", Level::Audit),
+            ("mqttiumd_event_level audit\nlog_type error", Level::Audit),
+        ] {
+            let text = format!("listener 1884 127.0.0.1\nallow_anonymous true\n{lines}\n");
+            fs::write(&conf, text).unwrap();
+            let (report, parsed) = check_file(&conf).unwrap();
+            assert!(report.ok, "{lines}: {report:?}");
+            assert_eq!(parsed.unwrap().event_level, level, "{lines}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1,7 +1,6 @@
 //! A file that refuses the journal of a run, or that takes no line at all:
-//! the run goes on at `ops`, and ends at `audit` when it is refused. The
-//! store is durable and its writer has a thread of its own, which records
-//! what it does too.
+//! the run goes on, unless its level is `audit`. The store is durable and
+//! its writer has a thread of its own, which records what it does too.
 use super::*;
 use crate::events::Level;
 use nix::errno::Errno;
@@ -165,14 +164,16 @@ fn assert_nothing_is_lost(ended: Ended) {
 /// meanwhile.
 #[test]
 fn a_run_serves_while_the_write_of_its_journal_is_held() {
-    let ended = a_run(Level::Ops, |run| {
-        let mut client = run.subscribed()?;
-        let held = run.events.hold_file_for_test();
-        run.during(&mut client)?;
-        held.wait_until_reached();
-        Ok(())
-    });
-    assert_nothing_is_lost(ended);
+    for level in [Level::Ops, Level::Detail] {
+        let ended = a_run(level, |run| {
+            let mut client = run.subscribed()?;
+            let held = run.events.hold_file_for_test();
+            run.during(&mut client)?;
+            held.wait_until_reached();
+            Ok(())
+        });
+        assert_nothing_is_lost(ended);
+    }
 }
 
 /// The disk is full from one message to the next, and has room again for
@@ -194,32 +195,18 @@ fn a_run_whose_disk_fills(level: Level) -> Ended {
 }
 
 #[test]
-fn a_run_serves_while_its_journal_is_refused_at_ops() {
-    let ended = a_run_whose_disk_fills(Level::Ops);
-    ended.served.unwrap();
-    assert!(ended.run.is_ok(), "{:?}", ended.run);
-    let (filed, sunk) = (ended.filed, ended.sunk);
-    let resumed = filed
-        .iter()
-        .find(|row| row["details"]["state"] == "resumed")
-        .unwrap();
-    let last = filed.last().unwrap();
-    assert_eq!(last["kind"], "stopped");
-    assert_eq!(
-        last["details"]["events_lost"],
-        resumed["details"]["dropped"]
-    );
-    // The other destination received every record, those of the writer's
-    // thread among them, in order.
-    for (index, row) in sunk.iter().enumerate() {
-        assert_eq!(row["seq"], (index + 1).to_string(), "{row}");
+fn a_run_serves_while_its_journal_is_refused_and_the_file_has_every_record() {
+    for level in [Level::Ops, Level::Detail] {
+        let ended = a_run_whose_disk_fills(level);
+        let resumed = ended
+            .filed
+            .iter()
+            .find(|row| row["details"]["state"] == "resumed")
+            .unwrap();
+        assert_eq!(resumed["details"]["dropped"], "0");
+        assert_eq!(resumed["details"]["cause"], "ENOSPC");
+        assert_nothing_is_lost(ended);
     }
-    let lost: u64 = last["details"]["events_lost"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(sunk.len() as u64, filed.len() as u64 + lost);
 }
 
 #[test]

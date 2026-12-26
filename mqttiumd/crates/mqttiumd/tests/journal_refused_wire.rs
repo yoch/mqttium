@@ -244,14 +244,33 @@ fn fill(broker: &Broker, more: u64) {
     broker.limit_files(Some(before + more));
 }
 
-/// At `ops` a full journal file ends nothing: clients come and go, messages
-/// are delivered, standard error is told once, and once there is room the
-/// file goes on, its first record saying what it lacks and since when. No
-/// line of it is cut and no record is in it twice.
+fn dropped(rows: &[Value], state: &str) -> Vec<Value> {
+    rows.iter()
+        .filter(|row| row["kind"] == "events_dropped" && row["details"]["state"] == state)
+        .cloned()
+        .collect()
+}
+
+/// The file has room again: waits until it says that it is written again.
+fn give_room(broker: &Broker) {
+    broker.limit_files(None);
+    until("the file written again", || {
+        !dropped(&broker.filed(), "resumed").is_empty()
+    });
+}
+
+/// A full journal file ends nothing, whether each message has records or
+/// not: clients come and go, messages are delivered, and standard error is
+/// told once. The records wait: once there is room the file has every one of
+/// them, once and in order, and says since when they waited.
 #[test]
-fn at_ops_the_broker_serves_while_its_journal_is_full_and_writes_again_after() {
-    for log in ["", "log_dest stderr\n"] {
-        let mut broker = Broker::start("ops", &format!("log_type information\n{log}"));
+fn the_broker_serves_while_its_journal_is_full_and_the_file_has_every_record_after() {
+    for log in [
+        "log_type information\n",
+        "log_type information\nlog_dest stderr\n",
+        "log_type all\n",
+    ] {
+        let mut broker = Broker::start("full", log);
         let (mut subscriber, mut publisher) = a_pair(&broker);
         fill(&broker, 60);
         for round in 0..20 {
@@ -260,31 +279,17 @@ fn at_ops_the_broker_serves_while_its_journal_is_full_and_writes_again_after() {
             publisher.publish(&format!("during {round}"));
             assert_eq!(subscriber.message(), format!("during {round}"));
         }
-        let suspended = |rows: &[Value]| -> Vec<Value> {
-            rows.iter()
-                .filter(|row| row["kind"] == "events_dropped")
-                .cloned()
-                .collect()
-        };
         until("a warning on standard error", || {
-            !suspended(&broker.said()).is_empty()
+            !dropped(&broker.said(), "suspended").is_empty()
         });
         // Longer than two tries of the file: neither warns again.
         std::thread::sleep(Duration::from_millis(2500));
-        let warnings = suspended(&broker.said());
+        let warnings = dropped(&broker.said(), "suspended");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0]["details"]["sink"], "file");
-        assert_eq!(warnings[0]["details"]["state"], "suspended");
         assert_eq!(warnings[0]["details"]["cause"], "EFBIG");
 
-        let last_before = seq(broker.filed().last().unwrap());
-        broker.limit_files(None);
-        until("the file written again", || {
-            broker
-                .filed()
-                .last()
-                .is_some_and(|row| seq(row) > last_before)
-        });
+        give_room(&broker);
         publisher.publish("after");
         assert_eq!(subscriber.message(), "after");
         drop(Client::connect(broker.address, "passing-after"));
@@ -294,59 +299,80 @@ fn at_ops_the_broker_serves_while_its_journal_is_full_and_writes_again_after() {
         let filed = broker.filed();
         let whole = std::fs::read_to_string(broker.journal()).unwrap();
         assert!(whole.ends_with('\n'), "the file ends within a line");
-        let resumed = filed
-            .iter()
-            .position(|row| seq(row) > last_before)
-            .expect("a record after the suspension");
-        let first = &filed[resumed];
-        assert_eq!(first["kind"], "events_dropped", "{first}");
-        assert_eq!(first["details"]["sink"], "file");
-        assert_eq!(first["details"]["state"], "resumed");
-        assert_eq!(number(&first["details"]["since_seq"]), last_before + 1);
-        assert!(first["details"]["since_ms"].as_u64().unwrap() >= 2000);
-        // The numbers the file lacks are those it says, and no others.
-        let lost = number(&first["details"]["dropped"]);
-        assert!(lost >= 40, "{first}");
-        assert_eq!(seq(first), last_before + 1 + lost);
-        for pair in filed.windows(2) {
-            let gap = if seq(&pair[1]) == seq(first) { lost } else { 0 };
-            assert_eq!(seq(&pair[1]), seq(&pair[0]) + 1 + gap, "{}", pair[1]);
+        for (index, row) in filed.iter().enumerate() {
+            assert_eq!(seq(row), index as u64 + 1, "{row}");
         }
-        let by_kind: BTreeMap<String, u64> = filed[resumed + 1]["details"]["counts"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(kind, count)| (kind.clone(), number(count)))
-            .collect();
-        assert_eq!(by_kind.values().sum::<u64>(), lost, "{by_kind:?}");
-        assert!(by_kind["connection_opened_lost"] >= 20, "{by_kind:?}");
+        assert_eq!(dropped(&filed, "suspended").len(), 1);
+        let resumed = dropped(&filed, "resumed");
+        assert_eq!(resumed.len(), 1, "{resumed:?}");
+        assert_eq!(resumed[0]["details"]["dropped"], "0");
+        assert_eq!(resumed[0]["details"]["since_seq"], resumed[0]["seq"]);
+        assert!(resumed[0]["details"]["since_ms"].as_u64().unwrap() >= 2000);
         let last = filed.last().unwrap();
         assert_eq!(last["kind"], "stopped");
-        assert_eq!(number(&last["details"]["events_lost"]), lost);
-        assert!(
-            filed[resumed..]
-                .iter()
-                .any(|row| row["kind"] == "connection_opened"),
-            "nothing recorded after the suspension"
-        );
+        assert_eq!(last["details"].get("events_lost"), None);
         // Another destination received every record, in order.
-        if !log.is_empty() {
-            let said = broker.said();
-            assert!(
-                said.windows(2)
-                    .all(|pair| seq(&pair[1]) == seq(&pair[0]) + 1),
-                "{said:?}"
-            );
-            assert_eq!(seq(said.last().unwrap()), seq(last));
+        if log.contains("stderr") {
+            until("the last record on standard error", || {
+                broker.said().last() == Some(last)
+            });
+            assert_eq!(broker.said(), filed);
         }
     }
+}
+
+/// The records that find no room in the queue of a full file
+/// (`mqttiumd_events_queue_bytes`) are counted, and the file's first record
+/// after them says how many it lacks: those numbers and no others.
+#[test]
+fn what_the_queue_of_a_full_journal_has_no_room_for_is_counted() {
+    let mut broker = Broker::start(
+        "queue",
+        "log_type information\nmqttiumd_events_queue_bytes 65536\n",
+    );
+    let pair = a_pair(&broker);
+    fill(&broker, 60);
+    // Four records at least for each, of 150 bytes at least.
+    for round in 0..200 {
+        drop(Client::connect(broker.address, &format!("passing-{round}")));
+    }
+    give_room(&broker);
+    drop(Client::connect(broker.address, "passing-after"));
+    drop(pair);
+    assert!(broker.stop().success(), "{}", broker.stderr.lock().unwrap());
+
+    let filed = broker.filed();
+    let resumed = filed
+        .iter()
+        .position(|row| row["details"]["state"] == "resumed")
+        .unwrap();
+    let details = &filed[resumed]["details"];
+    let lost = number(&details["dropped"]);
+    assert!(lost > 0, "{details}");
+    assert_eq!(details["cause"], "EFBIG");
+    assert_eq!(number(&details["since_seq"]) + lost, seq(&filed[resumed]));
+    for (index, pair) in filed.windows(2).enumerate() {
+        let gap = if index + 1 == resumed { lost } else { 0 };
+        assert_eq!(seq(&pair[1]), seq(&pair[0]) + 1 + gap, "{}", pair[1]);
+    }
+    let by_kind: BTreeMap<String, u64> = filed[resumed + 1]["details"]["counts"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(kind, count)| (kind.clone(), number(count)))
+        .collect();
+    assert_eq!(by_kind.values().sum::<u64>(), lost, "{by_kind:?}");
+    assert!(by_kind["connection_opened_lost"] > 0, "{by_kind:?}");
+    let last = filed.last().unwrap();
+    assert_eq!(last["kind"], "stopped");
+    assert_eq!(number(&last["details"]["events_lost"]), lost);
 }
 
 /// A journal still full at the stop: the run ends well, and its last
 /// record, which the file cannot take, goes to standard error with the
 /// number of lines the file lacks.
 #[test]
-fn at_ops_a_run_stopped_with_its_journal_full_says_so() {
+fn a_run_stopped_with_its_journal_full_says_so() {
     let mut broker = Broker::start("stop", "log_type information\n");
     let (subscriber, publisher) = a_pair(&broker);
     fill(&broker, 60);
@@ -366,11 +392,11 @@ fn at_ops_a_run_stopped_with_its_journal_full_says_so() {
     assert!(whole.ends_with('\n'), "the file ends within a line");
 }
 
-/// At `audit` every record is owed: the run ends at the first the file
-/// refuses, without a clean stop.
+/// At `mqttiumd_event_level audit` every record is owed: the run ends at the
+/// first the file refuses, without a clean stop.
 #[test]
 fn at_audit_a_full_journal_ends_the_run() {
-    let mut broker = Broker::start("audit", "log_type all\n");
+    let mut broker = Broker::start("audit", "mqttiumd_event_level audit\n");
     let _pair = a_pair(&broker);
     fill(&broker, 60);
     let _passing = TcpStream::connect(broker.address).unwrap();

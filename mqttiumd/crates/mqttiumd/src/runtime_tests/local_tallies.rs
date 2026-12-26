@@ -73,6 +73,8 @@ fn a_coordinator_count_unwritten_when_the_run_stops_reaches_the_last_counters_re
         stopped < counted + COUNTERS_INTERVAL,
         "the run stopped after the summary was due: the test shows nothing"
     );
+    // The file has every line of the run.
+    events.filed_for_test(&event_path);
     let records = counters_records(&directory.0);
     let written: u64 = records
         .iter()

@@ -659,12 +659,14 @@ pub fn run(config: Config) -> Result<(), Failure> {
         file: config.events.clone(),
         sinks: config.sinks.clone(),
         max_bytes: usize::try_from(config.settings.events_max_bytes).unwrap_or(usize::MAX),
+        queue_bytes: usize::try_from(config.settings.events_queue_bytes).unwrap_or(usize::MAX),
         none: config.settings.log_dest_none,
         timestamps: config.settings.log_timestamp,
     };
     let events = Events::start(&journal, config.event_level)
         .map_err(event_failure)?
         .with_connection_messages(limits.settings.connection_messages);
+    let _journal = events.until_the_end();
     // The start-up report's warnings, in the journal as well.
     for warning in config
         .settings
@@ -3034,6 +3036,9 @@ pub(super) fn run_inner_with(
             stop_acceptors(acceptors, events, stop);
             return Err(failure);
         }
+        // Whoever learns that the broker is ready finds its start in the
+        // journal.
+        events.wait_for_the_file();
         manager.ready();
         // The line names the serving mode and why it was chosen. The
         // sharded mode has no model of its own protocol yet and known open

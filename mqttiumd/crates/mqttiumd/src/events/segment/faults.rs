@@ -1,7 +1,6 @@
 //! The calls of the journal on its file, which a test makes fail and reads.
 use nix::errno::Errno;
-use std::fs::File;
-use std::io::{self, Write as _};
+use std::io;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -25,6 +24,8 @@ pub(crate) struct Faults {
     refused: Vec<(Call, i32)>,
     /// What a refused write still takes, in bytes, at each call.
     taken: usize,
+    /// The next sync fails, once.
+    pub(crate) fail_next_sync: bool,
     /// Every call made, refused or not, and the thread that made it.
     pub(crate) calls: Vec<(Call, String)>,
     /// Run once by the next call of this kind, before it.
@@ -79,19 +80,23 @@ pub(crate) fn injected(faults: &Mutex<Faults>, call: Call) -> io::Result<()> {
     if let Some((_, meanwhile)) = meanwhile {
         meanwhile();
     }
-    let held = faults.lock().unwrap();
+    let mut held = faults.lock().unwrap();
+    if call == Call::Sync && std::mem::take(&mut held.fail_next_sync) {
+        return Err(io::Error::other("injected event sync failure"));
+    }
     match held.refused.iter().find(|(refused, _)| *refused == call) {
         Some((_, errno)) => Err(io::Error::from_raw_os_error(*errno)),
         None => Ok(()),
     }
 }
 
-/// A write of `bytes`, cut short when it is refused.
-pub(crate) fn append(faults: &Mutex<Faults>, file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    if let Err(error) = injected(faults, Call::Append) {
-        let taken = faults.lock().unwrap().taken.min(bytes.len());
-        file.write_all(&bytes[..taken])?;
-        return Err(error);
-    }
-    file.write_all(bytes)
+/// What a write of `lines` still takes of them, and what it then fails with.
+pub(crate) fn append<'a>(faults: &Mutex<Faults>, lines: &'a [u8]) -> (&'a [u8], io::Result<()>) {
+    let refused = injected(faults, Call::Append);
+    let taken = if refused.is_err() {
+        faults.lock().unwrap().taken.min(lines.len())
+    } else {
+        lines.len()
+    };
+    (&lines[..taken], refused)
 }
