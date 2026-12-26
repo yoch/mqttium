@@ -5647,17 +5647,19 @@ impl Owner {
     }
 
     /// A publication that stores a delivery for each of `targets` is
-    /// committed: each target that still exists at the revision it matched
+    /// committed: each session that still exists at the revision it matched
     /// owes a scan from `publication`, and the step names it so that the
     /// runtime wakes it (`Owner::last_inline_ready_target`), whether the
-    /// commit was answered or resolved. O(targets).
+    /// commit was answered or resolved. A session comes once for each of its
+    /// copies, one after the other, and is named once. O(targets).
     pub(super) fn stored_targets_committed(
         &mut self,
         publication: PublicationId,
         targets: impl Iterator<Item = (SessionId, Revision)>,
     ) {
+        let mut last = None;
         for (session, revision) in targets {
-            if self.survives(session, revision) {
+            if last.replace(session) != Some(session) && self.survives(session, revision) {
                 self.mark_session_dirty_from(session, publication);
                 self.push_inline_ready_target(session);
                 self.last_step_may_unblock_work = true;
@@ -5685,8 +5687,9 @@ impl Owner {
     pub(super) fn stored_qos0_known(&mut self, session: SessionId, stored: bool) {
         self.hold_qos0(session, stored);
         if !stored {
-            // A command names a session once, and nothing else of the step
-            // does: a search among the names is of no use.
+            // A session has one copy at most that is stored at QoS 0, none being
+            // for a group, and nothing else of the step names it: a search among
+            // the names is of no use.
             self.push_inline_ready_target(session);
             self.last_step_may_unblock_work = true;
         }
