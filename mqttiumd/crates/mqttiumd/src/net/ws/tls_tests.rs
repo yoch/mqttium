@@ -7,6 +7,7 @@ use super::super::intake_tests::{limits, whole};
 use super::super::tests::{Driver, reading, timed_frame};
 use super::super::tls::tests::{Pki, client, pki, socket_pair};
 use super::super::*;
+use super::HEADER_BYTES;
 use super::frame::tests::frame;
 use super::handshake::tests::{ANSWER, EXAMPLE};
 use super::tests::{
@@ -176,14 +177,6 @@ fn the_client_reads_the_packets_over_tls_whatever_the_socket_takes() {
                 let head = FrameBytes::from_slice(&[0x30, 1, 2]);
                 packets.push(write(head, Some(&long[..length - 3])));
             }
-            // Two that would fill a record, were it not for the header of the
-            // frame they share.
-            for both in RECORD - 4..=RECORD {
-                for length in [9_000, both - 9_000] {
-                    let head = FrameBytes::from_slice(&[0x30, 1, 2]);
-                    packets.push(write(head, Some(&long[..length - 3])));
-                }
-            }
             // Once for each driver: it takes several seconds.
             if most == usize::MAX {
                 let head = FrameBytes::from_slice(&[0x30, 1, 2]);
@@ -231,6 +224,50 @@ fn the_client_reads_the_packets_over_tls_whatever_the_socket_takes() {
 
 /// The most plaintext that a record holds.
 const RECORD: usize = 16_384;
+
+/// The packets that wait share a frame and its record as long as the header of
+/// the frame has its room there; beyond, the last one has a frame of its own.
+#[test]
+fn packets_share_a_record_with_the_header_of_their_frame() {
+    // This one sends nothing between two packets that it is given.
+    let driver = Driver::Owner(Reactors::inline_for_test());
+    let (opened, open) = mpsc::channel();
+    let (connection, client) = with_client(
+        &driver,
+        &pki(),
+        |_| {},
+        move |mut client| {
+            opens(&mut client);
+            opened.send(()).unwrap();
+            to_the_end(&mut client)
+        },
+    );
+    told(&driver, &open, || {});
+    let (mut given, mut expected) = (0, Vec::new());
+    for all in RECORD - HEADER_BYTES - 2..=RECORD {
+        let last = all - 16_000;
+        for length in [1_000; 16].into_iter().chain([last]) {
+            let head = FrameBytes::from_slice(&[0x30, 1, 2]);
+            let packet = write(head, Some(&vec![b'x'; length - 3]));
+            connection.try_send_outgoing(packet).unwrap();
+            given += 1;
+        }
+        let left = || connection.output_progress().written == given;
+        assert!(driver.until(PATIENCE, left), "{all}: a packet has not left");
+        if all <= RECORD - HEADER_BYTES {
+            expected.push(all);
+        } else {
+            expected.extend([16_000, last]);
+        }
+    }
+    ends(&driver, &connection);
+    let (heard, clean) = client.join().unwrap();
+    assert!(clean, "the TLS session is cut");
+    let mut heard = frames(&heard);
+    assert_eq!(heard.pop(), Some((CLOSE, vec![0x03, 0xe8])));
+    let lengths: Vec<_> = heard.iter().map(|(_, data)| data.len()).collect();
+    assert_eq!(lengths, expected);
+}
 
 /// A Ping that a turn left behind its last packet is answered with no other
 /// byte from the client.
