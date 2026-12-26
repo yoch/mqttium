@@ -257,6 +257,9 @@ fn the_others_wait_for_one_wide_message() {
         let arrived: Vec<_> = (0..ARRIVING)
             .map(|n| world.arrives(&format!("arriving-{n}")))
             .collect();
+        // The answer to the first one lets a group go: the store takes no other
+        // turn unless that is not enough.
+        world.serve();
         world.turns_until("a group of them goes", |world| {
             world.stored == 1 && world.runtime.owner.lifecycle_count() > 1
         });
