@@ -271,16 +271,16 @@ fn a_close_is_answered_with_its_status() {
     let heard = |payload: &[u8]| hear_cut_at_every_place(&frame(0x88, payload));
     // Without a status, the answer has none.
     assert_eq!(heard(b"").close.unwrap(), b"\x88\x00");
-    for status in [
-        1000, 1001, 1002, 1003, 1007, 1011, 1014, 1016, 2999, 3000, 4999,
-    ] {
+    for status in [1000, 1001, 1002, 1003, 1007, 1011, 1014, 3000, 4999] {
         let status = u16::to_be_bytes(status);
         let answer = [b"\x88\x02", &status[..]].concat();
         assert_eq!(heard(&status).close.unwrap(), answer);
         let with_reason = [&status[..], "\u{e9}t\u{e9}".as_bytes()].concat();
         assert_eq!(heard(&with_reason).close.unwrap(), answer);
     }
-    for status in [0, 999, 1004, 1005, 1006, 1015, 5000, 65_535] {
+    for status in [
+        0, 999, 1004, 1005, 1006, 1015, 1016, 2000, 2999, 5000, 65_535,
+    ] {
         let heard = heard(&u16::to_be_bytes(status));
         assert_eq!(heard, fault(Fault::Protocol), "{status}");
     }

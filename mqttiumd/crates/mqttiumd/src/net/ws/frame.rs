@@ -293,9 +293,12 @@ impl Control {
     }
 }
 
-/// Whether a Close may carry this status (RFC 6455, section 7.4).
+/// Whether a Close may carry this status (RFC 6455, section 7.4): one that is
+/// defined for it, or one of the libraries and of the applications. Those from
+/// 1016 to 2999 are for later versions and for extensions, and there is none
+/// here.
 fn may_close(status: u16) -> bool {
-    matches!(status, 1000..=4999) && !matches!(status, 1004..=1006 | 1015)
+    matches!(status, 1000..=1003 | 1007..=1014 | 3000..=4999)
 }
 
 /// The longest header of a frame of the server.
