@@ -668,10 +668,10 @@
       },
       "excludes": "Excludes omitting the MQTT 5 UNSUBACK when neither requested filter matches an existing subscription.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, an UNSUBSCRIBE from nothing",
+        "at": "c34ab736",
         "witness": "20a44889d42654aaf9d7de5afb631523edb6d021694ce834224f2ffe89c5c18c",
-        "mutant": "46a8f1e25078c14c47926373a5adb45a6fc8afa2c708e31ba913081a6772aa83"
+        "mutant": "4e1cebfb1aa90f7e2dab750aa5d7b7f5ca424c189e36a70314e730720b46996e"
       }
     },
     {
@@ -689,17 +689,17 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-5-identifier.mutant"
       },
-      "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE",
+      "mutant_does": "The UNSUBACK of an UNSUBSCRIBE that deleted no subscription carries the identifier after the one of its UNSUBSCRIBE",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes answering the two-filter no-match UNSUBSCRIBE with an UNSUBACK carrying a different identifier.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, an UNSUBSCRIBE from nothing",
+        "at": "c34ab736",
         "witness": "f7bcac2090cf7677023a8fb61d6bc657df788294e77f8ae2804639140502345b",
-        "mutant": "07262f99a6c45979700fbae4da6f97043714fd8ffc30f5a69712056d5e04a409"
+        "mutant": "46a594801068ae2ad955c29fdd85043de58266831a2689ca20de071ccf9abab8"
       }
     },
     {
@@ -810,10 +810,10 @@
       },
       "excludes": "Excludes omitting the MQTT 3.1.1 UNSUBACK when neither requested filter matches an existing subscription.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, an UNSUBSCRIBE from nothing",
+        "at": "c34ab736",
         "witness": "79bbeb4b216455bf4e03d2ef135a28b8c5f5f71b27abfe2c1eab877e0c1bd551",
-        "mutant": "989c7d1b850b85a489c8ed51f47c8437ea8e3c97f77b37c87fb8d52f4b07c6d5"
+        "mutant": "d68239e3c62bee489dca72171eedc19a7f8b3342c20a3590241fa6b99f3073a6"
       }
     },
     {
@@ -831,17 +831,17 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-5-identifier.mutant"
       },
-      "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE",
+      "mutant_does": "The UNSUBACK of an UNSUBSCRIBE that deleted no subscription carries the identifier after the one of its UNSUBSCRIBE",
       "review": {
         "verdict": "sound",
         "source": "audit:L15-CLAIMS"
       },
       "excludes": "Excludes returning an identifier other than the requesting UNSUBSCRIBE\u2019s 0x1235 in the no-match UNSUBACK.",
       "reviewed": {
-        "by": "mqttium-reviewer (Codex)",
-        "at": "c0cc5918",
+        "by": "independent review, an UNSUBSCRIBE from nothing",
+        "at": "c34ab736",
         "witness": "16cdb72ad9782d384b971f9c36d25a9e8d5cbdf52d723670845bcfd2c4d94212",
-        "mutant": "59de95bef0a26b4ef97d4e5fc70247bc106078d9ea7e6fb3360f6095e4006e0d"
+        "mutant": "eba05180f798b4541adba38501286f7d00b0b5bdca5f71799f9328df08ed2046"
       }
     },
     {
