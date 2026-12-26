@@ -94,6 +94,8 @@ fn a_flow_of_retained_messages_holds_another_client_for_one_commit() {
                 runtime.set_in_flight_limit(MOST_READS);
                 let most = retained_in_flight(MOST_READS, store);
                 runtime.owner.set_retained_in_flight(most, 1 << 20);
+                let most = messages_in_flight(MOST_READS, store);
+                runtime.owner.set_messages_in_flight(most);
                 gate.close();
                 while runtime.deferred_inputs.is_empty() {
                     publish(runtime, publisher, KEPT, TOPIC, b'a');

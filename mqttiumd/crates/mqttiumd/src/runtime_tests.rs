@@ -490,6 +490,10 @@ fn with_runtime_at(
         retained_in_flight(Limits::BOUNDED.in_flight, boot.storage_mode),
         PAYLOAD_BYTES.with(std::cell::Cell::get),
     );
+    owner.set_messages_in_flight(messages_in_flight(
+        Limits::BOUNDED.in_flight,
+        boot.storage_mode,
+    ));
     if shards != 0 {
         owner.enable_inline_claims();
         owner.enable_delegated_deliveries();
@@ -7963,6 +7967,8 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
             r.session_requests.is_empty()
         });
         assert_eq!(read_frame(&mut third_client).0, 0x20);
+        // Here the messages alone take every place at the store.
+        runtime.owner.set_messages_in_flight(IN_FLIGHT + 1);
         for identifier in 1..=8 {
             runtime
                 .packet(first, 0x32, publish_body(identifier))
@@ -12375,6 +12381,7 @@ fn direct_runtime<'a>(
         retained_in_flight(limits.in_flight, boot.storage_mode),
         4 << 20,
     );
+    owner.set_messages_in_flight(messages_in_flight(limits.in_flight, boot.storage_mode));
     owner.enable_inline_claims();
     let mut runtime = Runtime {
         progress: 0,

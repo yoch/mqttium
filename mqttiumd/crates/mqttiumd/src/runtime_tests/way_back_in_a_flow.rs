@@ -3,14 +3,11 @@
 use super::page_admission::{received, subscriber};
 use super::*;
 
-/// With all their messages, more than the box of the owner takes.
-const PUBLISHERS: u8 = 58;
+/// With all their messages, more than the store and the box of the owner take.
+const PUBLISHERS: u8 = 40;
 /// The publications that each one has unanswered. With all of them, the broker
 /// still takes the packets that it is given at once.
 const UNANSWERED: usize = 8;
-/// The places of the box that a packet leaves to the maintenance: with no more
-/// than these, those of the line wait for an answer of the store.
-const MARGIN: usize = 2;
 /// The topic of the messages. A publisher subscribes to its own name, and none
 /// has this one.
 const TOPIC: u8 = b'0';
@@ -22,31 +19,75 @@ struct Publisher {
     unanswered: usize,
 }
 
-/// Whether each message given to the store after the first `read` bytes of the
-/// journal was claimed with its admission.
-fn claimed(directory: &Path, read: &mut usize) -> Vec<bool> {
-    let journal = journal_file_text(directory.join("events.jsonl"));
-    let new = &journal[*read..];
-    *read = journal.len();
-    let submitted = |line: &&str| line.contains("\"command_submitted\"");
-    (new.lines().filter(submitted))
-        .filter_map(|line| {
-            let claimed = line.contains("\"ClaimedPublication\"");
-            (claimed || line.contains("\"AdmitPublication\"")).then_some(claimed)
-        })
-        .collect()
+/// The commands that the broker gives to the store, read from its journal while
+/// it runs.
+struct Commands {
+    journal: std::fs::File,
+    unread: Vec<u8>,
+    kinds: Vec<String>,
 }
 
-/// A place that an answer of the store frees is taken by a message of the line
-/// before the client has its turn. The client answers nothing until a message is
-/// stored without its claim, and for five turns of the writer more. Then it
-/// answers at once: the claims come with the admission again, though something
-/// waits in the line before each turn of the writer. Each message arrives once,
-/// those of a publisher in their order.
+impl Commands {
+    fn of(directory: &Path) -> Self {
+        Self {
+            journal: std::fs::File::open(directory.join("events.jsonl")).unwrap(),
+            unread: Vec::new(),
+            kinds: Vec::new(),
+        }
+    }
+
+    /// Those of one kind. A `Claim` is that of a message which was admitted
+    /// without its claim.
+    fn count(&self, kind: &str) -> usize {
+        self.kinds.iter().filter(|of| *of == kind).count()
+    }
+
+    fn read(&mut self) {
+        self.journal.read_to_end(&mut self.unread).unwrap();
+        let whole = self.unread.iter().rposition(|byte| *byte == b'\n');
+        let lines: Vec<_> = self
+            .unread
+            .drain(..whole.map_or(0, |end| end + 1))
+            .collect();
+        let lines = String::from_utf8(lines).unwrap();
+        for line in lines
+            .lines()
+            .filter(|l| l.contains("\"command_submitted\""))
+        {
+            let (_, kind) = line.split_once("\"command_kind\":\"").unwrap();
+            self.kinds.push(kind.split_once('"').unwrap().0.to_owned());
+        }
+    }
+}
+
+/// The messages of the line would take each place that the answers of the store
+/// free, and a client that fell behind would get nothing as long as one waits
+/// there: what ends the work of a message has some places of its own. The
+/// client answers nothing until it has messages that were stored without their
+/// claim, and for five turns of the writer more. Then it answers at once. Each
+/// message arrives once, those of a publisher in their order.
 #[test]
-fn a_client_comes_back_to_the_direct_way_while_a_line_waits() {
+fn a_client_that_is_behind_is_served_while_a_line_waits() {
+    is_served(0, 100);
+}
+
+/// The same where the broker keeps no more answers of the store than the store
+/// takes commands, as with the default settings: none waits in the box. Of the
+/// sixteen commands, two are left to what is no message.
+#[test]
+fn a_client_is_served_while_nothing_waits_in_the_box() {
+    is_served(
+        WRITER_INPUTS - 2 * page_quota(Limits::BOUNDED.in_flight),
+        25,
+    );
+}
+
+/// `taken` places for the answers of the store are not there. The client has
+/// received `least` messages at least after fifty turns of the writer.
+fn is_served(taken: usize, least: usize) {
     const WINDOW: u16 = 32;
-    const LAST: usize = 48;
+    const TURNS: usize = 50;
+    REPLY_STORAGE_TAKEN.with(|places| places.set(taken));
     let gate = Arc::new(TurnGate::default());
     with_runtime_layout(
         1024,
@@ -68,9 +109,9 @@ fn a_client_comes_back_to_the_direct_way_while_a_line_waits() {
                 })
                 .collect();
             gate.close();
-            let mut read = 0;
-            claimed(directory, &mut read);
-            let (mut ways, mut silent, mut arrived) = (Vec::new(), 5, Vec::new());
+            let mut commands = Commands::of(directory);
+            let (mut silent, mut arrived) = (5, Vec::new());
+            let mut by_turn = Vec::new();
             let mut serve = |answers: bool, arrived: &mut Vec<(u8, u16)>, held: &mut Vec<u8>| {
                 for (kind, body) in received(&mut client) {
                     assert_eq!(kind & 0xf6, 0x32);
@@ -83,16 +124,18 @@ fn a_client_comes_back_to_the_direct_way_while_a_line_waits() {
                 }
             };
             let mut held = Vec::new();
-            for round in 0.. {
-                assert!(round < 600, "the client never came back: {ways:?}");
+            for turn in 0..TURNS {
                 // The answers that are on their way leave their places to other
-                // messages. All together, these fill the store and the box.
+                // messages. All together, these are more than the store takes.
                 let deadline = Instant::now() + PATIENCE;
+                let mut before = 0;
                 loop {
+                    let mut answered = false;
                     for (index, publisher) in (0..).zip(&mut publishers) {
                         for (kind, body) in received(&mut publisher.socket) {
                             assert_eq!(kind, 0x40, "{body:?}");
                             publisher.unanswered -= 1;
+                            answered = true;
                         }
                         if publisher.unanswered == UNANSWERED {
                             continue;
@@ -107,35 +150,21 @@ fn a_client_comes_back_to_the_direct_way_while_a_line_waits() {
                         pump(runtime);
                     }
                     let line = runtime.inputs.len() + runtime.deferred_inputs.len();
-                    if line > 0 && runtime.owner.outbox().free_slots() <= MARGIN {
+                    if line > 0 && line == before && !answered {
                         break;
                     }
-                    assert!(
-                        Instant::now() < deadline,
-                        "round {round}, no line: {} new, {} waiting, {} in the box, {} with the store",
-                        runtime.inputs.len(),
-                        runtime.deferred_inputs.len(),
-                        runtime.owner.outbox().len(),
-                        runtime.inflight.len()
-                    );
+                    before = line;
+                    assert!(Instant::now() < deadline, "turn {turn}, no line");
                     pump(runtime);
                 }
                 gate.grant();
                 pump(runtime);
-                ways.extend(claimed(directory, &mut read));
-                silent -= usize::from(silent > 0 && ways.contains(&false));
+                commands.read();
+                silent -= usize::from(silent > 0 && commands.count("Claim") > 0);
                 serve(silent == 0, &mut arrived, &mut held);
-                let last = &ways[ways.len().saturating_sub(LAST)..];
-                if silent == 0 && last.iter().all(|claimed| *claimed) {
-                    break;
-                }
+                by_turn.push(arrived.len());
             }
-            let last = ways.iter().rposition(|claimed| !claimed);
-            eprintln!(
-                "{} messages, the last kept {last:?}, {} wait",
-                ways.len(),
-                runtime.inputs.len() + runtime.deferred_inputs.len()
-            );
+            assert!(arrived.len() >= least, "{by_turn:?}");
             gate.free();
             let all: usize = publishers.iter().map(|p| usize::from(p.next)).sum();
             let deadline = Instant::now() + PATIENCE;
@@ -151,4 +180,5 @@ fn a_client_comes_back_to_the_direct_way_while_a_line_waits() {
             }
         },
     );
+    REPLY_STORAGE_TAKEN.with(|places| places.set(0));
 }

@@ -97,6 +97,13 @@ pub(super) const fn page_quota(in_flight: usize) -> usize {
 fn retained_in_flight(in_flight: usize, store: crate::writer::StorageMode) -> usize {
     crate::writer::commit_group(store).min(in_flight / 2)
 }
+/// The messages of the clients with the writer at once: as many as four
+/// commits take, since every other command is executed behind them, and all
+/// but an eighth of the writer's commands at most, the rest is for the others
+/// (`Owner::set_messages_in_flight`).
+fn messages_in_flight(in_flight: usize, store: crate::writer::StorageMode) -> usize {
+    (4 * crate::writer::commit_group(store)).min(in_flight - in_flight / 8)
+}
 const DEADLINE_INPUTS: usize = 4;
 /// The core's continuations at a time (`Reserved::Continuation`): its
 /// QoS 0 continuation and its release wake.
@@ -3789,22 +3796,23 @@ impl Runtime<'_> {
         self.writer_pending = self.writer_pending_now();
     }
 
-    /// Replaces the limits (tests): the pages' share of the reply room
-    /// follows the in-flight limit (`writer_pending`).
+    /// Replaces the limits (tests): the messages of the clients in flight
+    /// follow the in-flight limit.
     #[cfg(test)]
     pub(super) fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
-        self.business_reserve = limits.control_reserve();
-        self.writer_pending = self.writer_pending_now();
+        self.owner
+            .set_messages_in_flight(limits.in_flight - limits.in_flight / 8);
+        self.set_in_flight_limit(limits.in_flight);
     }
 
-    /// Sets the in-flight limit alone (tests, `set_limits`).
+    /// Sets the in-flight limit alone (tests): the pages' share of the reply
+    /// room follows it (`writer_pending`).
     #[cfg(test)]
     pub(super) fn set_in_flight_limit(&mut self, in_flight: usize) {
-        self.set_limits(Limits {
-            in_flight,
-            ..self.limits
-        });
+        self.limits.in_flight = in_flight;
+        self.business_reserve = self.limits.control_reserve();
+        self.writer_pending = self.writer_pending_now();
     }
 
     /// Takes the delivery shards out (`set_shards`).

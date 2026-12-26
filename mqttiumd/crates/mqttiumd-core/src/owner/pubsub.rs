@@ -2005,7 +2005,7 @@ impl Owner {
             return Self::plan_close(generation, Some(session), CloseReason::ProtocolError, draft);
         }
         let bytes = carried_bytes(topic, payload, properties.as_deref());
-        if !self.pubsub.retained.admits(bytes) {
+        if !self.pubsub.retained.admits(bytes) || !self.message_goes() {
             return Err(blocked());
         }
         let limits = self.limits.ok_or(IMPOSSIBLE)?;

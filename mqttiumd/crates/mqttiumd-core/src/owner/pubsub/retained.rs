@@ -130,6 +130,21 @@ impl Owner {
         self.pubsub.retained.most = most.min(MAX_RETAINED);
         self.pubsub.retained.room = bytes;
     }
+
+    /// Sets how many messages of the clients may be without an answer of the
+    /// store at once, those at every QoS: fewer than the commands that the
+    /// adapter submits. The others, such as an acknowledgement or the end of a
+    /// session, have the rest of the places, whatever comes in. One message
+    /// more waits with its packet.
+    pub fn set_messages_in_flight(&mut self, most: usize) {
+        self.messages_most = most;
+    }
+
+    /// Whether the store may be given one more message now. A message that
+    /// waits for its second issue keeps its place.
+    pub(in crate::owner) fn message_goes(&self) -> bool {
+        self.pending_admissions + self.pubsub.retained.commands < self.messages_most
+    }
 }
 
 impl RetainedList {

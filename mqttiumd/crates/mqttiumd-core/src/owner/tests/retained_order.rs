@@ -921,6 +921,63 @@ fn the_retained_messages_with_the_store_have_their_own_bound() {
     assert!(!flow.publish(Qos::AtMostOnce, TOPIC, b"4"));
 }
 
+/// Of the messages, at every QoS, only so many are with the store: the next one
+/// waits for the answer to one of them. What ends work goes meanwhile, and gives
+/// no place to a message.
+#[test]
+fn the_messages_leave_room_at_the_store_for_what_ends_work() {
+    let mut flow = Flow::new();
+    flow.world.owner.set_messages_in_flight(2);
+    assert!(flow.send(Qos::ExactlyOnce, false, TOPIC, b"1"));
+    flow.run();
+    let waits = |flow: &mut Flow| {
+        for (qos, retained) in [
+            (Qos::AtMostOnce, true),
+            (Qos::AtLeastOnce, false),
+            (Qos::ExactlyOnce, true),
+        ] {
+            assert!(!flow.send(qos, retained, TOPIC, b"more"), "{qos:?}");
+        }
+    };
+    assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, b"2"));
+    flow.zero(b"3");
+    waits(&mut flow);
+    assert!(flow.send(Qos::AtMostOnce, false, TOPIC, b"no store"));
+    let puback = |connection| Input::Packet {
+        connection: ConnectionGeneration::new(connection),
+        ingress_order: 1,
+        packet: InboundPacket::Puback {
+            packet_id: OutboundPacketId::new(1).unwrap(),
+            reason: 0,
+        },
+    };
+    for end in [pubrel(1), puback(11), puback(12)] {
+        let before = flow.lane.len();
+        assert!(flow.offer(end, None));
+        assert_eq!(flow.lane.len(), before + 1);
+    }
+    waits(&mut flow);
+    for (qos, retained) in [(Qos::AtMostOnce, true), (Qos::AtLeastOnce, false)] {
+        flow.commit();
+        assert!(flow.send(qos, retained, TOPIC, b"more"), "{qos:?}");
+        waits(&mut flow);
+    }
+    // One that waits for its second issue keeps its place.
+    let mut flow = Flow::new();
+    flow.world.owner.set_messages_in_flight(1);
+    let first = flow.zero(b"1");
+    let (effect, _) = flow.lane.pop_front().expect("a command");
+    flow.answer((effect, first), StoreOutcome::PendingOrUnknown);
+    waits(&mut flow);
+    flow.fire(first);
+    assert_eq!(flow.fenced, [first]);
+    waits(&mut flow);
+    flow.fire(first);
+    waits(&mut flow);
+    flow.commit();
+    flow.zero(b"2");
+}
+
 /// What they carry, their topic of 10 bytes included, is within a limit of its
 /// own: it holds no other publication back. A message longer than the limit
 /// enters beside half of it.

@@ -1666,6 +1666,9 @@ pub struct Owner {
     unanswered_slots: usize,
     /// Total slots currently in `AdmissionPending` (depend on `route_revision`).
     pending_admissions: usize,
+    /// How many messages may be with the store at once
+    /// (`Owner::set_messages_in_flight`).
+    messages_most: usize,
     /// Set when the last applied `Input::ObservedPuback` did not match a live
     /// delivery on the connection, so the runtime can emit `puback_ignored`
     /// without a redundant pre-step `puback_target` lookup.
@@ -2029,6 +2032,7 @@ impl Owner {
             held_answers: 0,
             unanswered_slots: 0,
             pending_admissions: 0,
+            messages_most: usize::MAX,
             last_observed_puback_ignored: false,
             last_step_may_unblock_work: true,
             last_step_absorbed: false,
@@ -4533,6 +4537,9 @@ impl Owner {
                 || props.check_payload(payload.as_slice()).is_err())
         {
             return Err(IMPOSSIBLE);
+        }
+        if !self.message_goes() {
+            return Err(pubsub::blocked());
         }
         let (qos, packet_id) = (*qos, *packet_id);
         let (connection, _) = publish_origin;
