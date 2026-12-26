@@ -117,8 +117,16 @@ fn reload_diff_native_listener() {
     let native = [ListenerAuth::native()];
     assert!(native[0].admits(None, true));
     assert!(!native[0].admits(A, true));
-    let out = run(&native, &native, &[(1, 0, None)], &[None]);
-    assert!(out.is_empty(), "{out:?}");
+    // Its clients enter by their certificate, whatever `allow_anonymous`
+    // says: a reload that changes nothing keeps them and their sessions.
+    let certificates = [ListenerAuth {
+        allow_anonymous: false,
+        ..ListenerAuth::native()
+    }];
+    for scopes in [&native, &certificates] {
+        let out = run(scopes, scopes, &[(1, 0, None)], &[None]);
+        assert!(out.is_empty(), "{out:?}");
+    }
 }
 
 /// Narrowed access rules leave the principal connected and name it for
@@ -150,6 +158,245 @@ fn parsed(dir: &std::path::Path, text: &str) -> ParsedConfig {
     let (report, parsed) = crate::config::check_file(&conf).unwrap();
     assert!(report.ok, "{:?}", report.errors);
     parsed.unwrap()
+}
+
+/// The rules of a running listener are those of the block with its own port
+/// and address, wherever that block stands in the file read again and
+/// however it is written; a file that has none, or two, is refused and
+/// names the listener.
+#[test]
+fn a_running_listener_takes_the_rules_of_its_own_block() {
+    let dir = std::env::temp_dir().join(format!("mqttiumd-reload-block-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("more")).unwrap();
+    for (name, line) in [("alice", ALICE), ("bob", BOB)] {
+        std::fs::write(dir.join(name), format!("{line}\n")).unwrap();
+    }
+    let block = |address: &str, rules: &str| format!("listener {address}\n{rules}\n");
+    let alice = "password_file alice";
+    let bob = "password_file bob";
+    let own = "per_listener_settings true\n";
+    let first = block("1884 127.0.0.1", alice);
+    let second = block("1885 ::1", "allow_anonymous true");
+    let start = parsed(&dir, &format!("{own}{first}{second}"));
+    // What each listener that runs lets in: anonymous clients, `alice`, `bob`.
+    let lets_in = |parsed: &ParsedConfig| -> Vec<[bool; 3]> {
+        (0..2)
+            .map(|listener| {
+                let scope = scope_of(&parsed.auth, listener);
+                [None, A, B].map(|principal| scope.admits(principal, false))
+            })
+            .collect()
+    };
+    let as_started = vec![[false, true, false], [true, false, false]];
+    assert_eq!(lets_in(&start), as_started);
+
+    std::fs::write(dir.join("more").join("a.conf"), &second).unwrap();
+    for (body, expected, named) in [
+        (format!("{own}{first}{second}"), &as_started, false),
+        (format!("{own}{second}{first}"), &as_started, false),
+        (
+            format!(
+                "{own}{}{first}{second}",
+                block("1886", "allow_anonymous true")
+            ),
+            &as_started,
+            true,
+        ),
+        (
+            format!(
+                "{own}{first}{second}{}",
+                block("1886", "allow_anonymous true")
+            ),
+            &as_started,
+            true,
+        ),
+        // The password files change places with the blocks, or without them.
+        (
+            format!(
+                "{own}{}{}",
+                block("1885 ::1", alice),
+                block("1884 127.0.0.1", bob)
+            ),
+            &vec![[false, false, true], [false, true, false]],
+            false,
+        ),
+        // The same address and port written otherwise.
+        (
+            format!("{own}{}{first}", block("1885 0:0:0:0:0:0:0:1", bob)),
+            &vec![[false, true, false], [false, false, true]],
+            false,
+        ),
+        (
+            format!("{own}include_dir more\n{first}"),
+            &as_started,
+            false,
+        ),
+        (
+            format!("{own}port 1884\nbind_address 127.0.0.1\n{alice}\n{second}"),
+            &as_started,
+            false,
+        ),
+    ] {
+        let read = for_running(&start, &start.auth, parsed(&dir, &body)).expect(&body);
+        assert_eq!(&lets_in(&read), expected, "{body}");
+        let restart = restart_required(&start, &read);
+        assert_eq!(restart.contains(&"listener"), named, "{body}: {restart:?}");
+    }
+
+    let gone = "listener port 1884 (address 127.0.0.1)";
+    for (body, listener) in [
+        (format!("{own}{second}"), gone),
+        (format!("{own}{first}"), "listener port 1885 (address ::1)"),
+        (
+            format!("{own}{}{second}", block("1887 127.0.0.1", alice)),
+            gone,
+        ),
+        (format!("{own}{}{second}", block("1884", alice)), gone),
+        (format!("{own}{}{second}", block("1884 ::1", alice)), gone),
+        (format!("{own}{first}{second}{first}"), gone),
+        (String::new(), gone),
+    ] {
+        let error = for_running(&start, &start.auth, parsed(&dir, &body))
+            .map(drop)
+            .unwrap_err();
+        assert!(error.contains(listener), "{body}: {error}");
+    }
+
+    // One rule for every listener: the order of the blocks changes nothing.
+    let shared = format!("allow_anonymous false\n{alice}\n");
+    let (one, two) = (block("1884 127.0.0.1", ""), block("1885 ::1", ""));
+    let start = parsed(&dir, &format!("{shared}{one}{two}"));
+    for body in [format!("{shared}{two}{one}"), format!("{two}{one}{shared}")] {
+        let read = for_running(&start, &start.auth, parsed(&dir, &body)).expect(&body);
+        assert_eq!(lets_in(&read), vec![[false, true, false]; 2], "{body}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The settings that who may enter relies on and that only a start applies:
+/// a file that changes one of them for a running listener is refused,
+/// whichever way, and names the listener and the setting. The others are
+/// named, and the rest of the file is taken.
+#[test]
+fn a_file_written_for_another_kind_of_listener_is_refused() {
+    let dir = std::env::temp_dir().join(format!("mqttiumd-reload-kind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["s.crt", "s.key", "ca.crt", "ids.json", "other"] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+    std::fs::write(dir.join("alice"), format!("{ALICE}\n")).unwrap();
+    let plain = "listener 1884 127.0.0.1\n".to_owned();
+    let tls = format!("{plain}certfile s.crt\nkeyfile s.key\n");
+    let certificates =
+        format!("{tls}cafile ca.crt\nrequire_certificate true\nmqttiumd_identities ids.json\n");
+    let taken = |from: &str, to: &str| {
+        let start = parsed(&dir, from);
+        for_running(&start, &start.auth, parsed(&dir, to))
+            .map(|read| restart_required(&start, &read))
+    };
+    for (one, other, settings) in [
+        (&plain, tls.clone(), &["certfile"][..]),
+        (
+            &plain,
+            certificates.clone(),
+            &[
+                "certfile",
+                "require_certificate",
+                "cafile",
+                "mqttiumd_identities",
+            ][..],
+        ),
+        (
+            &tls,
+            certificates.clone(),
+            &["require_certificate", "cafile", "mqttiumd_identities"][..],
+        ),
+        (
+            &certificates,
+            certificates.replace("ca.crt", "other"),
+            &["cafile"][..],
+        ),
+        (
+            &certificates,
+            certificates.replace("ids.json", "other"),
+            &["mqttiumd_identities"][..],
+        ),
+    ] {
+        for (from, to) in [(one, &other), (&other, one)] {
+            assert_eq!(taken(from, from), Ok(vec![]), "{from}");
+            let error = taken(from, to).expect_err(to);
+            assert!(error.contains("listener port 1884"), "{error}");
+            assert!(
+                error.contains(&format!("`{}`", settings.join("`, `"))),
+                "{from}{to}{error}"
+            );
+        }
+    }
+    for (from, to, named) in [
+        (&tls, tls.replace("s.crt", "other"), "certfile"),
+        (&tls, tls.replace("s.key", "other"), "keyfile"),
+        (&tls, format!("{tls}tls_version tlsv1.3\n"), "tls_version"),
+        (
+            &certificates,
+            certificates.replace("s.crt", "other"),
+            "certfile",
+        ),
+        (
+            &plain,
+            format!("{plain}max_connections 5\n"),
+            "max_connections",
+        ),
+        (
+            &plain,
+            format!("{plain}allow_zero_length_clientid false\n"),
+            "allow_zero_length_clientid",
+        ),
+        (
+            &plain,
+            format!("{plain}auto_id_prefix p-\n"),
+            "auto_id_prefix",
+        ),
+    ] {
+        for (from, to) in [(from, &to), (&to, from)] {
+            assert_eq!(taken(from, to), Ok(vec![named]), "{from}{to}");
+        }
+    }
+
+    // Certificates asked for by the command line: the file says nothing of
+    // them, and gives the listener no other way in, as at the start.
+    let start = parsed(&dir, &plain);
+    let runs = [ListenerAuth {
+        offered: false,
+        ..start.auth[0].clone()
+    }];
+    let read = for_running(&start, &runs, parsed(&dir, &plain)).unwrap();
+    assert!(!read.auth[0].offered && read.auth[0].admits(None, false));
+    for line in [
+        "allow_anonymous true",
+        "password_file alice",
+        "acl_file other",
+    ] {
+        let body = format!("{plain}{line}\n");
+        let error = for_running(&start, &runs, parsed(&dir, &body))
+            .map(drop)
+            .expect_err(line);
+        assert!(error.contains("by their certificate alone"), "{error}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A listener without rules of its own among others that have some lets
+/// nobody in; without any, it is the one of a broker started from its
+/// command line.
+#[test]
+fn a_listener_without_rules_is_closed() {
+    let open = [scope(true, None)];
+    let none = scope_of(&open, 1);
+    for principal in [None, A] {
+        assert!(!none.admits(principal, true));
+        assert!(scope_of(&open, 0).admits(principal, true));
+    }
+    assert!(scope_of(&[], 1).admits(None, true));
 }
 
 /// `user` and a listener's own `max_connections` are not applied by a

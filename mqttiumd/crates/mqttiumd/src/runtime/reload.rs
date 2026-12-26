@@ -254,7 +254,8 @@ const PAGE_RETRY: Duration = Duration::from_millis(50);
 
 impl Runtime<'_> {
     /// Reads a SIGHUP raised since the last turn: the configuration file is
-    /// read again. A file that cannot be read or parsed changes nothing and
+    /// read again. A file that cannot be read or parsed, or that does not
+    /// say what the rules of each running listener are, changes nothing and
     /// is journalled (`policy_reload_failed`); a changed directive that
     /// cannot be reloaded is left as it was and named (`restart_required`).
     /// A broker started from its command line has no file to read again.
@@ -297,6 +298,13 @@ impl Runtime<'_> {
             .reload
             .running
             .get_or_insert_with(|| source.loaded.clone());
+        let parsed = match for_running(running, self.auth.scopes(), parsed) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.reload_failed(generation, 1, Some(&error))?;
+                return Ok(carried);
+            }
+        };
         let restart = restart_required(running, &parsed);
         if !restart.is_empty() {
             self.events
@@ -324,7 +332,7 @@ impl Runtime<'_> {
                     "generation": generation,
                     "errors": errors,
                     "first": first,
-                    "effect": "the configuration in force is kept",
+                    "effect": "the configuration in force is kept whole: nothing of the new file applies, a removed user included, until it is corrected and read again, or the broker restarted",
                 }}),
             )
             .map_err(event_failure)
@@ -1126,14 +1134,89 @@ type Live = (ConnectionGeneration, usize, Option<Box<[u8]>>);
 /// A principal: a user name, or None for the shared anonymous one.
 pub(crate) type Principal = Option<Box<[u8]>>;
 
-/// The scope of `listener` in `scopes`, as `AuthState::scope` reads it: a
-/// listener without its own takes the first; none at all, the native one.
+/// `parsed` as the listeners that run take it: its blocks in their order
+/// (`running`: the file as read at the start; `runs`: their rules in force),
+/// the blocks of listeners that do not run after them.
+///
+/// The access rules of a file are taken only if every running listener is,
+/// as it runs, the listener that they were written for: the block with its
+/// own port and address, wherever it stands, which gives it the same
+/// settings among those that who may enter relies on and that only a start
+/// applies (`Admission`).
+///
+/// # Errors
+/// A running listener has no such block, or several, or its block changes
+/// one of these settings: the rules written there would be applied to
+/// another listener than the one meant, and could open it.
+fn for_running(
+    running: &ParsedConfig,
+    runs: &[ListenerAuth],
+    mut parsed: ParsedConfig,
+) -> Result<ParsedConfig, String> {
+    let mut order = Vec::with_capacity(parsed.listeners.len());
+    for (index, listener) in running.listeners.iter().enumerate() {
+        let scope = crate::auth::gate::scope_in(runs, index);
+        let refused = |why: String| {
+            let bind = listener.bind.describe();
+            Err(format!(
+                "the file's listener port {} ({bind}) {why}",
+                listener.port
+            ))
+        };
+        let mut own = (0..parsed.listeners.len()).filter(|&index| {
+            let block = &parsed.listeners[index];
+            block.port == listener.port && block.bind == listener.bind
+        });
+        let (Some(index), None) = (own.next(), own.next()) else {
+            return refused(
+                "is running, and the file must have it once, with this port and this address: a listener is moved or removed by a restart"
+                    .to_owned(),
+            );
+        };
+        let block = &parsed.listeners[index];
+        let changed = |(name, admission, field): &(&'static str, Admission, TlsField)| {
+            let (runs, new) = (field(&listener.transport), field(&block.transport));
+            match admission {
+                Admission::No => false,
+                Admission::Presence => runs.is_some() != new.is_some(),
+                Admission::Value => runs != new,
+            }
+            .then_some(*name)
+        };
+        let changed: Vec<&str> = TLS_DIRECTIVES.iter().filter_map(changed).collect();
+        if !changed.is_empty() {
+            return refused(format!(
+                "is running without this change of `{}`, and who may enter relies on it: a restart applies it",
+                changed.join("`, `")
+            ));
+        }
+        // Clients enter by their certificate alone, asked for by the file or
+        // by the command line: the listener keeps its rules.
+        if !scope.offered {
+            let rules = &block.security;
+            if rules.allow_anonymous == Some(true)
+                || rules.password_file.is_some()
+                || rules.acl_file.is_some()
+            {
+                return refused(
+                    "takes clients by their certificate alone (the TLS options of the command line): the file cannot give it `allow_anonymous true`, `password_file` or `acl_file`"
+                        .to_owned(),
+                );
+            }
+            parsed.auth[index] = scope.clone();
+        }
+        order.push(index);
+    }
+    let added = (0..parsed.listeners.len()).filter(|index| !order.contains(index));
+    let order: Vec<usize> = order.iter().copied().chain(added).collect();
+    parsed.listeners = order.iter().map(|&i| parsed.listeners[i].clone()).collect();
+    parsed.auth = order.iter().map(|&i| parsed.auth[i].clone()).collect();
+    Ok(parsed)
+}
+
+/// The scope of `listener` in `scopes`, as `AuthState::scope` reads it.
 fn scope_of(scopes: &[ListenerAuth], listener: usize) -> ListenerAuth {
-    scopes
-        .get(listener)
-        .or_else(|| scopes.first())
-        .cloned()
-        .unwrap_or_else(ListenerAuth::native)
+    crate::auth::gate::scope_in(scopes, listener).clone()
 }
 
 /// Whether a connection of `principal` on `listener`, admitted under `old`,
@@ -1233,33 +1316,43 @@ enum TlsValue<'a> {
     Flag(bool),
 }
 
-/// The TLS directives, each with what it gives a listener's transport:
-/// TLS itself and its certificate (`certfile`), its key, its lowest
-/// version, client certificates required, their authority and their
-/// pinned identities.
-const TLS_DIRECTIVES: [(&str, TlsField); 6] = [
-    ("certfile", |t| match t {
+/// What a change of a directive that only a start applies does to who may
+/// enter: a reload refuses the file whose change does something
+/// (`for_running`), and names the others (`restart_required`).
+enum Admission {
+    No,
+    /// Its presence decides: whether the listener speaks TLS at all.
+    Presence,
+    Value,
+}
+
+/// The TLS directives, each with what it does to who may enter, and what it
+/// gives a listener's transport: TLS itself and its certificate
+/// (`certfile`), its key, its lowest version, client certificates required,
+/// their authority and their pinned identities.
+const TLS_DIRECTIVES: [(&str, Admission, TlsField); 6] = [
+    ("certfile", Admission::Presence, |t| match t {
         ListenerTransport::Plain => None,
         ListenerTransport::ServerOnly { cert, .. } => Some(TlsValue::Path(cert.as_path())),
         ListenerTransport::Pinned(files) => Some(TlsValue::Path(&files.cert)),
     }),
-    ("keyfile", |t| match t {
+    ("keyfile", Admission::No, |t| match t {
         ListenerTransport::Plain => None,
         ListenerTransport::ServerOnly { key, .. } => Some(TlsValue::Path(key.as_path())),
         ListenerTransport::Pinned(files) => Some(TlsValue::Path(&files.key)),
     }),
-    ("tls_version", |t| match t {
+    ("tls_version", Admission::No, |t| match t {
         ListenerTransport::ServerOnly { floor, .. } => Some(TlsValue::Floor(*floor)),
         _ => None,
     }),
-    ("require_certificate", |t| {
+    ("require_certificate", Admission::Value, |t| {
         Some(TlsValue::Flag(matches!(t, ListenerTransport::Pinned(_))))
     }),
-    ("cafile", |t| match t {
+    ("cafile", Admission::Value, |t| match t {
         ListenerTransport::Pinned(files) => Some(TlsValue::Path(&files.client_ca)),
         _ => None,
     }),
-    ("mqttiumd_identities", |t| match t {
+    ("mqttiumd_identities", Admission::Value, |t| match t {
         ListenerTransport::Pinned(files) => Some(TlsValue::Path(&files.identities)),
         _ => None,
     }),
@@ -1291,7 +1384,7 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         &crate::config::ParsedListener,
     ) -> bool| { pairs().any(|(a, b)| differs(a, b)) };
     check(listeners_differ, "listener");
-    for (name, field) in TLS_DIRECTIVES {
+    for (name, _, field) in TLS_DIRECTIVES {
         check(
             any(&|a, b| field(&a.transport) != field(&b.transport)),
             name,
