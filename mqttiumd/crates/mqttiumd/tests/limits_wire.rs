@@ -913,7 +913,7 @@ fn the_announced_limits_are_the_production_constants() {
     expect("max_sessions", SESSIONS);
     expect("receipt_slots", RECEIPT_SLOTS);
     expect("retained_topics", 100_000);
-    expect("max_targets", SESSIONS);
+    expect("max_targets", 5 * SESSIONS);
     expect("output_slots", OUTPUT_SLOTS);
     expect("max_connections", CONNECTIONS);
 }
@@ -1943,6 +1943,28 @@ fn a_small_limit_of_receivers() {
         assert_eq!(source.publish1("a/b", false, 2, None, b"to two"), 0);
         for client in &mut clients[..2] {
             assert_eq!(client.next_message().payload, b"to two");
+        }
+    });
+}
+
+/// `global_max_clients` 3: a message for two clients and two groups has more
+/// receivers than there are clients, and not too many.
+#[test]
+fn a_message_for_more_groups_than_clients_are_left() {
+    small("global_max_clients 3\n", |broker| {
+        let addr = broker.addr;
+        let filters = [("one", "$share/g/a"), ("two", "$share/h/+")];
+        let mut clients = filters.map(|(name, group)| {
+            let (mut client, _) = Client::session(addr, name, true, 0);
+            assert_eq!(client.subscribe(1, &[("#", 1), (group, 1)]), vec![1, 1]);
+            client
+        });
+        let (mut source, _) = Client::session(addr, "source", true, 0);
+        assert_eq!(source.publish1("a", false, 1, None, b"to four"), 0);
+        for client in &mut clients {
+            for _ in 0..2 {
+                assert_eq!(client.next_message().payload, b"to four");
+            }
         }
     });
 }

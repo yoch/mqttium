@@ -23,7 +23,8 @@ pub struct Capacities {
     pub retained_messages: u32,
     /// Wills, those of connected clients included.
     pub wills: u32,
-    /// Receivers of one message.
+    /// Receivers of one message: a client is one for its own subscriptions, and
+    /// one for each group that chose it.
     pub receivers: u32,
 }
 
@@ -52,7 +53,7 @@ impl Capacities {
         stored_messages: 180_000,
         retained_messages: 100_000,
         wills: 4_096,
-        receivers: 4_096,
+        receivers: SUBSCRIPTIONS_PER_SESSION * 4_096,
     };
 
     /// The most sessions.
@@ -198,8 +199,11 @@ impl Written {
                 stored - wills,
             ),
             wills: or(self.wills, default.wills.max(sessions), wills),
-            // Left out, no message has too many.
-            receivers: self.receivers.unwrap_or(sessions),
+            // Left out, no message has too many for its command to name: each
+            // copy is for a subscription that no other one is for.
+            receivers: self
+                .receivers
+                .unwrap_or(subscriptions.min(Capacities::MOST_RECEIVERS)),
         }
     }
 
@@ -271,7 +275,12 @@ impl Written {
                 0,
             ),
             of("mqttiumd_max_wills", self.wills, run.wills, 1),
-            of("mqttiumd_max_receivers", self.receivers, run.receivers, 1),
+            of(
+                "mqttiumd_max_receivers",
+                self.receivers,
+                run.receivers,
+                SUBSCRIPTIONS_PER_SESSION,
+            ),
         ]
         .join(", ")
     }
@@ -459,7 +468,7 @@ mod tests {
                 run.wills,
                 run.receivers
             ),
-            (500_000, 1_000_000, 100_000, 100_000)
+            (500_000, 1_000_000, 100_000, 500_000)
         );
         assert_eq!(
             many.line(),
@@ -470,7 +479,7 @@ mod tests {
              mqttiumd_max_stored_messages 1000000 (10 per client), \
              mqttiumd_max_retained_messages 100000, \
              mqttiumd_max_wills 100000 (1 per client), \
-             mqttiumd_max_receivers 100000 (1 per client)"
+             mqttiumd_max_receivers 500000 (5 per client)"
         );
         let few = Written {
             stored_messages: Some(800),
@@ -513,7 +522,6 @@ mod tests {
             one.capacities(),
             Capacities {
                 sessions: 1,
-                receivers: 1,
                 ..Capacities::DEFAULT
             }
         );
