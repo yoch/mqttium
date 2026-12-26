@@ -121,6 +121,12 @@ fn command_line_listeners(
     Ok(listeners)
 }
 
+/// The exit status of a command line or a configuration file that starts no
+/// broker (`EX_CONFIG` of `sysexits.h`): the same start would be refused
+/// again, so whoever supervises the broker has nothing to try. Every other
+/// refusal, and a run that fails, exits with 2.
+const WRONG_CONFIGURATION: i32 = 78;
+
 /// `-p PORT`, as Mosquitto reads it: the ports of a broker whose file names
 /// no listener, on the loopback addresses, instead of 1883.
 fn on_ports(
@@ -829,11 +835,11 @@ fn main() {
         Ok(c) => c,
         Err(Refusal::Configuration(e)) => {
             mqttiumd::console::err(format_args!("mqttiumd: {e}"));
-            std::process::exit(2);
+            std::process::exit(WRONG_CONFIGURATION);
         }
         Err(Refusal::Usage(e)) => {
             mqttiumd::console::err(format_args!("mqttiumd: {e}\n{USAGE}"));
-            std::process::exit(2);
+            std::process::exit(WRONG_CONFIGURATION);
         }
     };
     if flags.test_config {

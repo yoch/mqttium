@@ -134,6 +134,7 @@ impl Runtime<'_> {
             DeadlineSource::CoreTimers
             | DeadlineSource::PeerDeadlines
             | DeadlineSource::CountersSummary
+            | DeadlineSource::Watchdog
             | DeadlineSource::QueueDropped
             | DeadlineSource::SessionExpiry
             | DeadlineSource::Tick

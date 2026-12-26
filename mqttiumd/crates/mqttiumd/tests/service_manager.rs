@@ -1,5 +1,6 @@
 //! What the executable tells the service manager that started it (systemd,
-//! a unit of `Type=notify`), and what a second signal changes to its stop.
+//! a unit of `Type=notify`), and its watchdog, and what a second signal
+//! changes to its stop.
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
@@ -14,15 +15,39 @@ use nix::sys::signal::Signal;
 
 const WAIT: Duration = Duration::from_secs(20);
 
+/// What a watchdog hears.
+const ALIVE: &str = "WATCHDOG=1";
+
+/// The messages that wait in `manager`.
+fn received(manager: &UnixDatagram) -> Vec<String> {
+    manager.set_nonblocking(true).unwrap();
+    let mut messages = Vec::new();
+    let mut buffer = [0; 256];
+    while let Ok(length) = manager.recv(&mut buffer) {
+        messages.push(String::from_utf8(buffer[..length].to_vec()).unwrap());
+    }
+    messages
+}
+
 /// Starts the broker with `NOTIFY_SOCKET=name`, sends it two SIGTERM once it
-/// is ready, and returns what `manager` received.
-fn started_and_stopped(label: &str, name: &str, manager: &UnixDatagram) -> Vec<String> {
+/// is ready and has said `alive` times that it is alive to a watchdog of
+/// 200 ms (none for 0), and returns what `manager` received.
+fn started_and_stopped(
+    label: &str,
+    name: &str,
+    manager: &UnixDatagram,
+    alive: usize,
+) -> Vec<String> {
     let directory =
         std::env::temp_dir().join(format!("mqttiumd-manager-{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let events = directory.join("events.jsonl");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+    if alive > 0 {
+        command.env("WATCHDOG_USEC", "200000");
+    }
+    let mut child = command
         .env("NOTIFY_SOCKET", name)
         .arg("--db")
         .arg(directory.join("store.sqlite"))
@@ -36,6 +61,13 @@ fn started_and_stopped(label: &str, name: &str, manager: &UnixDatagram) -> Vec<S
         .read_line(&mut ready)
         .unwrap();
     assert!(ready.starts_with("mqttiumd ready "), "{ready:?}");
+    let mut messages = Vec::new();
+    let late = Instant::now() + WAIT;
+    while messages.iter().filter(|said| *said == ALIVE).count() < alive {
+        assert!(Instant::now() < late, "{messages:?}");
+        std::thread::sleep(Duration::from_millis(5));
+        messages.extend(received(manager));
+    }
     let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
     for _ in 0..2 {
         nix::sys::signal::kill(pid, Signal::SIGTERM).unwrap();
@@ -59,12 +91,7 @@ fn started_and_stopped(label: &str, name: &str, manager: &UnixDatagram) -> Vec<S
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
         .unwrap();
     assert_eq!(last["kind"], "stopped");
-    manager.set_nonblocking(true).unwrap();
-    let mut messages = Vec::new();
-    let mut buffer = [0; 256];
-    while let Ok(length) = manager.recv(&mut buffer) {
-        messages.push(String::from_utf8(buffer[..length].to_vec()).unwrap());
-    }
+    messages.extend(received(manager));
     std::fs::remove_dir_all(&directory).unwrap();
     messages
 }
@@ -86,7 +113,7 @@ fn the_manager_is_told_of_the_start_and_of_the_stop_at_a_path() {
     let path = std::env::temp_dir().join(format!("mqttiumd-notify-exe-{}", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let manager = UnixDatagram::bind(&path).unwrap();
-    let messages = started_and_stopped("path", path.to_str().unwrap(), &manager);
+    let messages = started_and_stopped("path", path.to_str().unwrap(), &manager, 0);
     std::fs::remove_file(&path).unwrap();
     says_all(&messages);
 }
@@ -99,5 +126,18 @@ fn the_manager_is_told_at_an_abstract_address() {
         "abstract",
         &format!("@{name}"),
         &manager,
+        0,
     ));
+}
+
+/// Without a client and without a message, from the readiness on.
+#[test]
+fn an_idle_broker_tells_the_watchdog_that_it_is_alive() {
+    let name = format!("mqttiumd-watchdog-exe-{}", std::process::id());
+    let manager = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+    let mut messages = started_and_stopped("watchdog", &format!("@{name}"), &manager, 5);
+    let at = |what: &str| messages.iter().position(|message| message == what).unwrap();
+    assert!(at("READY=1") < at(ALIVE), "{messages:?}");
+    messages.retain(|message| message != ALIVE);
+    says_all(&messages);
 }

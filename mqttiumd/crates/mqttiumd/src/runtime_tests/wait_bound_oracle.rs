@@ -144,6 +144,23 @@ fn a_counters_summary_read_stale_is_caught() {
 }
 
 #[test]
+fn a_word_to_the_watchdog_read_stale_is_caught() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        caught(
+            runtime,
+            &clock,
+            Planted::Stale(DeadlineSource::Watchdog),
+            |r, now| {
+                r.alive_due.set(Some(now + Duration::from_millis(5)));
+            },
+        );
+    });
+}
+
+#[test]
 fn a_session_deadline_read_stale_is_caught() {
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
@@ -483,6 +500,7 @@ pub(super) fn stale_witness(source: DeadlineSource) -> fn() {
         DeadlineSource::CoreTimers => a_core_timer_read_stale_is_caught,
         DeadlineSource::PeerDeadlines => a_connection_deadline_read_stale_is_caught,
         DeadlineSource::CountersSummary => a_counters_summary_read_stale_is_caught,
+        DeadlineSource::Watchdog => a_word_to_the_watchdog_read_stale_is_caught,
         DeadlineSource::QueueDropped => a_dropped_copies_record_read_stale_is_caught,
         DeadlineSource::SessionExpiry => a_session_deadline_read_stale_is_caught,
         DeadlineSource::Tick => the_tick_read_stale_is_caught,

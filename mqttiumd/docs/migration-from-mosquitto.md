@@ -131,9 +131,12 @@ behind it. Each refusal is quoted under [refusals to start](#refusals-to-start).
 
 ## Refusals to start
 
-A refusal exits with status 2 and prints its message on standard error,
-without the command line's usage text (that follows only an error of the
-command line itself).
+A refusal prints its message on standard error, without the command line's
+usage text (that follows only an error of the command line itself). It exits
+with status 78 when the configuration file or the command line is wrong: the
+same start would be refused again. It exits with status 2 for the rest, such as
+an address that is not there yet or a store that another process holds: a later
+start may succeed.
 
 A refused directive is printed as
 `mqttiumd: configuration refused: FILE:LINE: \`DIRECTIVE\`: REASON`, several

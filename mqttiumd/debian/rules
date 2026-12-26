@@ -1,0 +1,25 @@
+#!/usr/bin/make -f
+# debhelper gives the steps another HOME: name rustup's folders before.
+export CARGO_HOME ?= $(HOME)/.cargo
+export RUSTUP_HOME ?= $(HOME)/.rustup
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked --target-dir target -p mqttiumd --bin mqttiumd
+	python3 debian/third-party-licences.py > target/third-party-licences.txt
+
+# The tests are played by the project's own workflow.
+override_dh_auto_test:
+
+override_dh_auto_clean:
+	rm -rf target
+
+# Debug information goes to the package of its own (dh_strip) as it is.
+override_dh_dwz:
+
+# An installation starts nothing: the port may be another broker's. An upgrade
+# starts again a broker that was running.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
