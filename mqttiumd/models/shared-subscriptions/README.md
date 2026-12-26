@@ -41,7 +41,7 @@ the broker makes it for a message while nothing else changes.
 | `Publishes` | `Owner::choose_receivers`, then `Owner::apply_draft` | `a_group_chooses_the_first_member_that_does_best` (`mut-a-full-member-ends-the-pass`, `mut-one-that-is-away-is-as-good`, `mut-a-queue-is-as-good-as-a-window`, `mut-one-that-is-away-is-chosen-at-qos-0`, `mut-a-session-that-ends-is-chosen`); `the_members_of_a_group_get_its_messages_in_turn` (`mut-the-turn-does-not-pass`); `the_copies_of_a_message_count_together_in_a_queue` (`mut-copies-of-one-message-do-not-count`) |
 | `Refused` | a plan that is given up: its draft is not applied | `a_group_chooses_the_first_member_that_does_best` (`mut-a-refused-plan-passes-the-turn`) |
 | `Refuses` | PUBACK or PUBREC with 0x80 or more | `a_message_refused_by_a_puback_goes_to_nobody_else`, `a_message_refused_by_a_pubrec_goes_to_nobody_else` (`mut-a-refused-copy-goes-to-another`) |
-| `Closes`, `Ends` | the connection closes; the session ends, and its messages with it | `a_started_qos2_delivery_stays_with_its_member` (`mut-a-copy-moves-when-its-client-leaves`, `mut-a-copy-moves-when-its-session-ends`) |
+| `Closes`, `Ends` | the connection closes; the session ends, and its messages with it | `a_member_that_is_back_is_sent_its_qos2_message_again` (`mut-a-copy-moves-when-its-client-leaves`), `a_qos2_message_ends_with_the_session_of_its_member` (`mut-a-copy-moves-when-its-session-ends`) |
 | `Answers`, `ComesBack` | an acknowledgement; the client comes back to its session | none |
 | `Changed` | `Groups::edit`, for a SUBSCRIBE or an UNSUBSCRIBE | none |
 | `Done` | none: every message is published | none |
@@ -52,8 +52,6 @@ are among what it tells apart.
 
 ## What is not here
 
-- The messages that a delivery thread has finished and that the broker still
-  counts: the choice asks for them when a queue looks full.
 - A client that takes over a connection, and the commit of a message in the
   store: the other models have them.
 - The messages of a session that ends could go to other members, except those at

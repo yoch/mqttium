@@ -1,0 +1,19 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index c105f85be..fe2263f36 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -4341,6 +4341,14 @@ impl Owner {
+             session: delivery.target,
+             generation,
+         };
++        // MUTANT MQTT-4.8.2-4: a QoS 2 delivery that had begun is dropped, not
++        // completed, on the next connection of its client.
++        if delivery.qos == Qos::ExactlyOnce
++            && delivery.may_have_started
++            && delivery.window != Some(generation)
++        {
++            return Ok(Emission::TooLarge);
++        }
+         if claim.await_pubcomp {
+             let effect = draft.emit(|| Effect::EmitFrame {
+                 connection,

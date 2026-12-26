@@ -1,0 +1,81 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs b/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
+index db9b52ce2..de7911003 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
+@@ -1472,9 +1472,7 @@ impl Deliveries {
+     /// content goes: a connection is never sent a PUBLISH twice, and the next
+     /// one reads it from the store.
+     pub(super) fn mark_written(&mut self, index: usize, complete: bool) {
+-        if complete {
+-            self.drop_content(index);
+-        }
++        // MUTANT MQTT-4.8.2-6: the content stays, for the other subscriber.
+         let d = &mut self.rows[index];
+         if d.expiry.is_none() {
+             d.local_write_completed |= complete;
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index c105f85be..e5d71a74c 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -3340,6 +3340,43 @@ impl Owner {
+         Ok(changed(Change::Finish { slot, in_flight }))
+     }
+ 
++    /// MUTANT MQTT-4.8.2-6: a message that a client refused goes to another subscriber.
++    pub(super) fn to_another_subscriber(
++        &self,
++        delivery: &Delivery,
++        draft: &mut Draft,
++    ) -> Result<(), Stop> {
++        let mut others = self.routes.as_slice().iter().map(|route| route.target);
++        let other = others.find_map(|session| {
++            let generation = self.connection_of(session)?;
++            (session != delivery.target).then_some(ConnectionKey {
++                session,
++                generation,
++            })
++        });
++        if let (Some(connection), Some(topic), Some(payload)) =
++            (other, &delivery.topic, &delivery.payload)
++        {
++            draft.emit(|| Effect::EmitQos0 {
++                connection,
++                frame: Qos0Frame::Live(LiveFrame::Whole {
++                    publication: crate::contract::pubsub::VolatilePublicationId {
++                        source: connection,
++                        ingress_order: 0,
++                    },
++                    bytes: RECEIVER_BYTES,
++                }),
++                cause: DeliveryCause::LiveExact,
++                retain: false,
++                topic: topic.clone(),
++                payload: payload.clone(),
++                expiry: None,
++                properties: None,
++            })?;
++        }
++        Ok(())
++    }
++
+     fn after_pubrec(
+         &self,
+         slot: usize,
+@@ -3351,6 +3388,7 @@ impl Owner {
+         let guarded = self.finish_recipe(delivery, operation)?;
+         // A negative PUBREC terminates the exchange without sending PUBREL.
+         if reason >= 0x80 {
++            self.to_another_subscriber(delivery, draft)?;
+             let in_flight =
+                 self.plan_submission(operation, Recipe::FinishDelivery(guarded), None, draft)?;
+             return Ok(Change::Finish { slot, in_flight });
+@@ -3399,6 +3437,9 @@ impl Owner {
+             return Ok(super::Change::Nothing);
+         }
+         let delivery = self.pubsub.deliveries.row(slot);
++        if reason >= 0x80 {
++            self.to_another_subscriber(delivery, draft)?;
++        }
+         let operation = self.operation(draft)?;
+         let recipe = Recipe::FinishDelivery(FinishDelivery {
+             operation,

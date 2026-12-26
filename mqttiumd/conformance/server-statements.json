@@ -4330,7 +4330,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_message_is_added_to_an_offline_matching_session`): a session (expiry 300 s) subscribed at QoS 1 and left by DISCONNECT 0x00; a QoS 1 publication taken meanwhile (PUBACK) is delivered after the Clean Start 0 reconnection, within 40 marker rounds (`offline-session-gets-message`). Core diff mutant `MQTT-4.5.0-1.mutant` (route selection skips a session without a connection, at both selection sites). The connected case is every live-delivery witness. Previous note: A QoS 1 publication is stored for the matching offline session before its PUBACK and delivered at reconnection."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_message_is_added_to_an_offline_matching_session`): a session (expiry 300 s) subscribed at QoS 1 and left by DISCONNECT 0x00; a QoS 1 publication taken meanwhile (PUBACK) is delivered after the Clean Start 0 reconnection, within 40 marker rounds (`offline-session-gets-message`). Core diff mutant `MQTT-4.5.0-1.mutant` (route selection skips a session without a connection, at both selection sites). The connected case is every live-delivery witness. Previous note: A QoS 1 publication is stored for the matching offline session before its PUBACK and delivered at reconnection. The member of a shared subscription is chosen elsewhere, so this mutant does not touch it: `crates/mqttiumd/tests/subscription_wire.rs::a_connected_member_goes_first` shows the copy for a member that is away, without a claim."
       },
       {
         "id": "MQTT-4.5.0-2",
@@ -4643,13 +4643,17 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_started_qos2_delivery_stays_with_its_member"
+            "test": "a_member_that_is_back_is_sent_its_qos2_message_again"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+            "test": "a_member_that_is_back_is_sent_its_pubrel_again"
           }
         ],
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "A member closes after the PUBLISH of a QoS 2 delivery, or after its PUBREC. When it is back it gets that PUBLISH again, or its PUBREL, with the same Packet Identifier (`qos2-delivery-completed`), and the other member, connected all along, gets nothing. Diff mutant `MQTT-4.4.0-1`. The claim waits for an independent reading.",
+        "note": "A member closes after the PUBLISH of a QoS 2 delivery, or after its PUBREL. The first packet that it gets when it is back is that PUBLISH again (`qos2-publish-sent-again`), or its PUBREL (`qos2-pubrel-sent-again`), with the same Packet Identifier and ahead of a message published since. It gets the message once, and the other member, connected all along, gets nothing. Diff mutant `MQTT-4.8.2-4`. The claim waits for an independent reading.",
         "evidence_kind": "direct"
       },
       {
@@ -4660,14 +4664,14 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-            "test": "a_started_qos2_delivery_stays_with_its_member"
+            "test": "a_qos2_message_ends_with_the_session_of_its_member"
           }
         ],
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "A member closes after the PUBLISH of a QoS 2 delivery and comes back with Clean Start 1: its session ends, and neither it nor the other member gets the message (`qos2-message-of-another-member`). The messages of a session go with it, whatever their QoS: nothing sends them elsewhere. No claim.",
-        "evidence_kind": "partial"
+        "note": "A member closes after the PUBLISH of a QoS 2 delivery, or after its PUBREL, and comes back with Clean Start 1: its session ends, and the other member, connected all along, does not get the message (`qos2-message-of-another-member`); so it is for a session that ends with its connection. Diff mutant `MQTT-4.8.2-5`, before the PUBREC: the case after the PUBREL is looked at without a planted defect. The claim waits for an independent reading. The messages of a session go with it, whatever their QoS: at QoS 1 the standard says that the message SHOULD go to another member then (section 4.8.2), and the broker does not send it.",
+        "evidence_kind": "direct"
       },
       {
         "id": "MQTT-4.8.2-6",
@@ -4687,7 +4691,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/groups.rs:choose_receivers"
         ],
-        "note": "A member answers a PUBLISH with PUBACK or PUBREC 0x80: the other member, connected all along, gets nothing, nor does this one when it is back (`refused-by-puback-discarded`, `refused-by-pubrec-discarded`). Diff mutants `MQTT-4.4.0-2-puback` and `MQTT-4.4.0-2-pubrec`. The claim waits for an independent reading.",
+        "note": "A member answers a PUBLISH with PUBACK or PUBREC 0x80: the other member, connected all along, gets nothing, nor does this one when it is back (`refused-by-puback-discarded`, `refused-by-pubrec-discarded`), whether their sessions are stored or end with their connection. Diff mutant `MQTT-4.8.2-6`: the message goes to another subscriber. One that stays with the member that refused it is the mutant of MQTT-4.4.0-2. The claim waits for an independent reading.",
         "evidence_kind": "direct"
       },
       {

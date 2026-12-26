@@ -830,7 +830,9 @@ as is one that is away for a copy at QoS 0. If nobody can take the message, the
 group does not get it; if that is for a full queue, it is counted as any other
 that a full queue refused. A member gets its copies at the QoS that it was granted, and
 they are its own from then on: they wait for it while it is away, and nobody else
-gets them if it refuses them, if it unsubscribes or if its session ends. A shared
+gets them if it refuses them, if it unsubscribes or if its session ends. In this
+last case the standard says that a message sent at QoS 1 and not acknowledged
+SHOULD go to another member (MQTT 5 §4.8.2): the broker departs from it. A shared
 subscription is given no retained message, and it has no No Local: a member may
 get what it publishes. A group ends with its last member.
 

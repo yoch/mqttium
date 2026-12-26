@@ -1,14 +1,13 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/groups.rs b/mqttiumd/crates/mqttiumd-core/src/owner/groups.rs
-index 67d360e..4288223 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/groups.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/groups.rs
-@@ -300,7 +300,8 @@ impl Choosing<'_, '_> {
-             queue.skipped.extend(full);
+@@ -313,7 +313,8 @@ impl Choosing<'_, '_> {
+             }
              return Ok(());
          };
 -        let qos = route.max_qos.min(self.message.qos);
 +        // MUTANT MQTT-4.8.2-3: the member gets its copy at the QoS of the message.
 +        let qos = self.message.qos;
-         if qos != Qos::AtMostOnce && owner.queue_bounded() {
+         if qos != Qos::AtMostOnce && !in_memory && owner.queue_bounded() {
              queue.counted.push(route.target);
-             if done > 0 && !queue.drained.iter().any(|(of, _)| *of == route.target) {
+         }

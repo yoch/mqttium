@@ -1,0 +1,92 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -4196,6 +4196,10 @@ impl Owner {
+             return Ok(Change::Nothing);
+         }
+         draft.end(connection)?;
++        // MUTANT MQTT-4.8.2-5
++        if let Some(session) = self.session_of(connection) {
++            self.to_another_subscriber(self.sessions.as_slice()[session].id, draft)?;
++        }
+         Ok(self
+             .session_of(connection)
+             .map_or(Change::Nothing, |session| Change::Unbind { session }))
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs b/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/deliveries.rs
+@@ -1456,9 +1456,7 @@ impl Deliveries {
+     /// content goes: a connection is never sent a PUBLISH twice, and the next
+     /// one reads it from the store.
+     pub(super) fn mark_written(&mut self, index: usize, complete: bool) {
+-        if complete {
+-            self.drop_content(index);
+-        }
++        // MUTANT MQTT-4.8.2-5: the content stays, for the other subscriber.
+         let d = &mut self.rows[index];
+         if d.expiry.is_none() {
+             d.local_write_completed |= complete;
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -3274,6 +3274,48 @@ impl Owner {
+         Ok(changed(Change::Finish { slot, in_flight }))
+     }
+ 
++    /// MUTANT MQTT-4.8.2-5: the QoS 2 message of a client that is lost goes to another subscriber.
++    pub(super) fn to_another_subscriber(
++        &self,
++        lost: SessionId,
++        draft: &mut Draft,
++    ) -> Result<(), Stop> {
++        let rows = self.pubsub.deliveries.session(lost).into_iter();
++        let mut rows = rows.flat_map(|held| held.all.iter().map(|row| self.pubsub.deliveries.row(row)));
++        let Some(delivery) = rows.find(|d| d.qos == Qos::ExactlyOnce && d.may_have_started) else {
++            return Ok(());
++        };
++        let mut others = self.routes.as_slice().iter().map(|route| route.target);
++        let other = others.find_map(|session| {
++            let generation = self.connection_of(session)?;
++            (session != delivery.target).then_some(ConnectionKey {
++                session,
++                generation,
++            })
++        });
++        if let (Some(connection), Some(topic), Some(payload)) =
++            (other, &delivery.topic, &delivery.payload)
++        {
++            draft.emit(|| Effect::EmitQos0 {
++                connection,
++                frame: Qos0Frame::Live(LiveFrame::Whole {
++                    publication: crate::contract::pubsub::VolatilePublicationId {
++                        source: connection,
++                        ingress_order: 0,
++                    },
++                    bytes: RECEIVER_BYTES,
++                }),
++                cause: DeliveryCause::LiveExact,
++                retain: false,
++                topic: topic.clone(),
++                payload: payload.clone(),
++                expiry: None,
++                properties: None,
++            })?;
++        }
++        Ok(())
++    }
++
+     fn after_pubrec(
+         &self,
+         slot: usize,
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
+@@ -1380,6 +1380,8 @@ impl Owner {
+             draft,
+         )?;
+         draft.end(connection.generation)?;
++        // MUTANT MQTT-4.8.2-5
++        self.to_another_subscriber(session.id, draft)?;
+         let flight = self.session_flight(
+             SessionAction::Close {
+                 guard: SessionGuard {

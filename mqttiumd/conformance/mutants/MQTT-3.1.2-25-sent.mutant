@@ -1,20 +1,20 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
-@@ -509,7 +509,8 @@ impl Owner {
+@@ -533,7 +533,8 @@ impl Owner {
              let Some((generation, line)) = row.connection.and_then(line) else {
                  return false;
              };
--            if size(session).is_none_or(|size| size > line.maximum_packet_size) {
+-            if size(target).is_none_or(|size| size > line.maximum_packet_size) {
 +            // MUTANT MQTT-3.1.2-25 (sent): the same for a message in memory.
-+            if size(session).is_none() {
++            if size(target).is_none() {
                  let reason = DeliveryDiscardReason::PacketTooLarge;
                  lose(draft, session, LineLoss::Discarded(reason));
-             } else if line.is_full() {
+             } else if line.is_full_with(copies_of(&targets, session)) {
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -4340,7 +4340,8 @@ impl Owner {
+@@ -4341,7 +4341,8 @@ impl Owner {
                  .map_or(0, crate::contract::properties::PublishProperties::wire_len),
          )
          .ok_or(IMPOSSIBLE)?;

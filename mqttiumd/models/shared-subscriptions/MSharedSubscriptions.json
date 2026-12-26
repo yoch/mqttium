@@ -192,7 +192,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-          "test": "a_started_qos2_delivery_stays_with_its_member"
+          "test": "a_member_that_is_back_is_sent_its_qos2_message_again"
         }
       ]
     },
@@ -204,7 +204,7 @@
       "replayed_by": [
         {
           "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-          "test": "a_started_qos2_delivery_stays_with_its_member"
+          "test": "a_qos2_message_ends_with_the_session_of_its_member"
         }
       ]
     },

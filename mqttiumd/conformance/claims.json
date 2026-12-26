@@ -9380,7 +9380,7 @@
         "runtime": "subscription-identifiers-left-out"
       },
       "mutant_does": "An outgoing PUBLISH has none of its Subscription Identifiers",
-      "excludes": "Excludes a copy without the Subscription Identifiers of the subscriptions that match, at QoS 0, 1 and 2, whether the session is stored or ends with its connection."
+      "excludes": "Excludes a copy without the Subscription Identifiers of the subscriptions that match, each at its own QoS, for a message at QoS 0, 1 and 2, whether the session is stored or ends with its connection."
     },
     {
       "version": "5.0",
@@ -9398,7 +9398,7 @@
         "runtime": "first-subscription-identifier-only"
       },
       "mutant_does": "An outgoing PUBLISH has the first of its Subscription Identifiers only",
-      "excludes": "Excludes a single copy with some only of the Subscription Identifiers of the subscriptions that match, with another one, or with two equal ones once."
+      "excludes": "Excludes a single copy with some only of the Subscription Identifiers of the subscriptions that match, as those of the highest QoS, with another one, or with two equal ones once."
     },
     {
       "version": "5.0",
@@ -9416,7 +9416,7 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-4.8.2-3.mutant"
       },
       "mutant_does": "The member chosen gets its copy at the QoS of the message",
-      "excludes": "Excludes a copy at the QoS of the message, or of another member, for a member granted QoS 0, 1 or 2 and a message at each QoS."
+      "excludes": "Excludes a copy at the QoS of the message, or of another member, for a member granted QoS 0, 1 or 2 and a message at each QoS, whether the session is stored or ends with its connection."
     },
     {
       "version": "5.0",
@@ -9424,17 +9424,53 @@
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
-        "test": "a_started_qos2_delivery_stays_with_its_member",
+        "test": "a_member_that_is_back_is_sent_its_qos2_message_again",
         "package": "mqttiumd",
         "target": "subscription_wire",
-        "path": "a_started_qos2_delivery_stays_with_its_member"
+        "path": "a_member_that_is_back_is_sent_its_qos2_message_again"
       },
-      "assertion": "qos2-delivery-completed",
+      "assertion": "qos2-publish-sent-again",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-1.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.8.2-4.mutant"
       },
-      "mutant_does": "A PUBLISH sent again takes a new Packet Identifier",
-      "excludes": "Excludes a member that comes back and does not get the rest of a QoS 2 delivery, from its PUBLISH or from its PUBREL, with the Packet Identifier it began with."
+      "mutant_does": "A QoS 2 delivery that had begun is dropped, not completed, on the next connection of its client",
+      "excludes": "Excludes a member that closed before its PUBREC, and is not sent the PUBLISH again before anything else when it is back, with its Packet Identifier and its payload."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.8.2-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+        "test": "a_member_that_is_back_is_sent_its_pubrel_again",
+        "package": "mqttiumd",
+        "target": "subscription_wire",
+        "path": "a_member_that_is_back_is_sent_its_pubrel_again"
+      },
+      "assertion": "qos2-pubrel-sent-again",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.8.2-4.mutant"
+      },
+      "mutant_does": "A QoS 2 delivery that had begun is dropped, not completed, on the next connection of its client",
+      "excludes": "Excludes a member that closed after the PUBREL, and is not sent it again before anything else when it is back."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.8.2-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/subscription_wire.rs",
+        "test": "a_qos2_message_ends_with_the_session_of_its_member",
+        "package": "mqttiumd",
+        "target": "subscription_wire",
+        "path": "a_qos2_message_ends_with_the_session_of_its_member"
+      },
+      "assertion": "qos2-message-of-another-member",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.8.2-5.mutant"
+      },
+      "mutant_does": "The QoS 2 message of a client whose connection is lost goes to another subscriber",
+      "excludes": "Excludes a message sent at QoS 2 to a member that has not answered it, and whose session then ends, that goes to another member, connected all along."
     },
     {
       "version": "5.0",
@@ -9449,9 +9485,9 @@
       },
       "assertion": "refused-by-puback-discarded",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-puback.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.8.2-6.mutant"
       },
-      "mutant_does": "A PUBACK with a Reason Code of 0x80 or more is ignored",
+      "mutant_does": "A message that a client refuses with a Reason Code of 0x80 or more goes to another subscriber",
       "excludes": "Excludes a message refused by a PUBACK of 0x80 that goes to another member, at once or when the first one comes back, or to this one again."
     },
     {
@@ -9467,9 +9503,9 @@
       },
       "assertion": "refused-by-pubrec-discarded",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-pubrec.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.8.2-6.mutant"
       },
-      "mutant_does": "A PUBREC with a Reason Code of 0x80 or more is ignored",
+      "mutant_does": "A message that a client refuses with a Reason Code of 0x80 or more goes to another subscriber",
       "excludes": "Excludes a message refused by a PUBREC of 0x80 that goes to another member, at once or when the first one comes back, or to this one again."
     },
     {
@@ -9488,7 +9524,7 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-5.mutant"
       },
       "mutant_does": "The copy of a group lacks the identifier of its subscription",
-      "excludes": "Excludes three copies of a message for one client that do not each have the identifier of the subscription that asked for it, or none for that without one, at QoS 0, 1 and 2, with delivery threads and without."
+      "excludes": "Excludes three copies of a message for one client that do not each have the identifier of the subscription that asked for it, or none for that without one, at QoS 0, 1 and 2, whether the session is stored or ends with its connection."
     }
   ]
 }

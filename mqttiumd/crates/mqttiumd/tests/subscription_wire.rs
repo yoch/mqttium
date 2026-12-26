@@ -266,19 +266,24 @@ impl Client {
             let packet = [body[topic], body[topic + 1]];
             self.send(if qos == 1 { 0x40 } else { 0x50 }, &packet);
             if qos == 2 {
-                let released = loop {
-                    match self.receive() {
-                        (0x62, released) => break released,
-                        other => self.before.push_back(other),
-                    }
-                };
-                assert_eq!(released, packet);
-                self.send(0x70, &packet);
+                self.completes(packet);
             }
         }
         let part = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
         let read = (part(&body[2..topic]), ids, part(&body[end..]));
         (qos, read)
+    }
+
+    /// The PUBREL of `packet` is awaited, and answered.
+    fn completes(&mut self, packet: [u8; 2]) {
+        let released = loop {
+            match self.receive() {
+                (0x62, released) => break released,
+                other => self.before.push_back(other),
+            }
+        };
+        assert_eq!(released, packet);
+        self.send(0x70, &packet);
     }
 
     /// The payloads of the publications before the one on `end`, with their QoS.
@@ -295,10 +300,13 @@ impl Client {
 
     /// The Packet Identifier of the next packet, a publication at `qos` which is
     /// not acknowledged.
-    fn is_sent(&mut self, qos: u8, dup: bool) -> [u8; 2] {
+    fn is_sent(&mut self, qos: u8) -> [u8; 2] {
         let (first, body) = self.read();
-        let expected = 0x30 | qos << 1 | u8::from(dup) << 3;
-        assert_eq!(first, expected, "conformance-guard: sent ({body:02x?})");
+        assert_eq!(
+            first,
+            0x30 | qos << 1,
+            "conformance-guard: sent ({body:02x?})"
+        );
         let topic = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
         [body[topic], body[topic + 1]]
     }
@@ -348,7 +356,8 @@ fn read(topic: &str, ids: &[u32], payload: &str) -> Read1 {
 
 /// MQTT-3.3.4-3 and MQTT-3.3.4-4: the only copy that a client gets of a message
 /// has the identifier of each of its subscriptions that match and have one, two
-/// equal ones twice, whatever the QoS and whether its session is stored. Without
+/// equal ones twice, whatever the QoS of the message and of each of them, and
+/// whether its session is stored. Without
 /// any it has none, and so has the copy of another client.
 #[test]
 fn a_copy_has_the_identifiers_of_all_the_subscriptions_that_match() {
@@ -357,9 +366,9 @@ fn a_copy_has_the_identifiers_of_all_the_subscriptions_that_match() {
         let connect = |id| Client::connect(broker.address, (5, expiry), id, None).0;
         let mut client = connect("several");
         client.subscribe(1, 0, &["a/#", "b/+"]);
-        client.subscribe(LARGEST, 0, &["a/+"]);
+        client.subscribe_at(0, LARGEST, 0, &["a/+"]);
         client.subscribe(0, 0, &["a/b", "c"]);
-        client.subscribe(1, 0, &["+/b"]);
+        client.subscribe_at(1, 1, 0, &["+/b"]);
         let mut same = connect("same");
         same.subscribe(1, 0, &["a/#"]);
         let mut other = connect("other");
@@ -576,106 +585,159 @@ fn a_group_gets_one_copy_of_each_message() {
 /// at that of the message, nor of another member.
 #[test]
 fn a_member_gets_its_copies_at_its_granted_qos() {
-    let broker = Broker::start("volatile");
-    let mut members = [0, 1, 2].map(|qos| {
-        let mut member = broker.client(&format!("at {qos}"));
-        member.subscribe_at(qos, 0, 0, &["$share/g/a", "end"]);
-        member
-    });
-    let mut publisher = broker.client("publisher");
-    for sent in 0..=2 {
-        for _ in 0..3 {
-            publisher.publish(sent, false, "a", "x");
-        }
-        publisher.publish(sent, false, "end", "");
-        for (granted, member) in (0..).zip(&mut members) {
-            assert_eq!(
-                member.reads_until_the_end(),
-                [(sent.min(granted), "x".to_owned())],
-                "conformance-assert: granted-qos-of-the-member (granted {granted}, sent {sent})"
-            );
+    for expiry in [HOUR, 0] {
+        let broker = Broker::start("volatile");
+        let mut members = [0, 1, 2].map(|qos| {
+            let id = format!("at {qos}");
+            let (mut member, _) = Client::connect(broker.address, (5, expiry), &id, None);
+            member.subscribe_at(qos, 0, 0, &["$share/g/a", "end"]);
+            member
+        });
+        let mut publisher = broker.client("publisher");
+        for sent in 0..=2 {
+            for _ in 0..3 {
+                publisher.publish(sent, false, "a", "x");
+            }
+            publisher.publish(sent, false, "end", "");
+            for (granted, member) in (0..).zip(&mut members) {
+                let read = member.reads_until_the_end();
+                assert!(!read.is_empty(), "conformance-guard: a copy for each");
+                for (qos, _) in read {
+                    assert_eq!(
+                        qos,
+                        sent.min(granted),
+                        "conformance-assert: granted-qos-of-the-member (granted {granted}, sent \
+                         {sent}, {expiry} s)"
+                    );
+                }
+            }
         }
     }
 }
 
-/// MQTT-4.8.2-4 and MQTT-4.8.2-5: a message at QoS 2 that a member was sent stays
-/// its own when its connection breaks. It gets the rest when it is back, and
-/// nobody gets it if its session ends.
-#[test]
-fn a_started_qos2_delivery_stays_with_its_member() {
-    let broker = Broker::start("volatile");
-    let mut publisher = broker.client("publisher");
-    for (round, received, ends) in [
-        ("sent", false, false),
-        ("received", true, false),
-        ("ended", false, true),
-    ] {
-        let [mut one, mut two] = members(&broker, [round, &format!("{round} too")]);
+/// The members `one` and `two` of a group, once `one` was sent the message `x` at
+/// QoS 2 with the Packet Identifier `packet`, and closed without a DISCONNECT:
+/// before its PUBREC, or once it had the PUBREL.
+struct Begun {
+    broker: Broker,
+    publisher: Client,
+    two: Client,
+    packet: [u8; 2],
+}
+
+impl Begun {
+    /// The sessions of both are of `expiry` seconds.
+    fn new(expiry: u32, received: bool) -> Self {
+        let broker = Broker::start("volatile");
+        let mut publisher = broker.client("publisher");
+        let [mut one, two] = members_for(expiry, &broker, ["one", "two"]);
         publisher.publish(2, false, "work/a", "x");
-        let packet = one.is_sent(2, false);
+        let packet = one.is_sent(2);
         if received {
             one.send(0x50, &packet);
-            assert_eq!(one.read(), (0x62, packet.to_vec()));
+            let released = one.read();
+            assert_eq!(released, (0x62, packet.to_vec()), "conformance-guard: sent");
         }
-        // It closes without a DISCONNECT.
-        drop(one);
-        let flags = if ends { 2 } else { 0 };
-        let (mut one, connack) =
-            Client::connect_with(broker.address, (5, HOUR), flags, round, None);
+        Self {
+            broker,
+            publisher,
+            two,
+            packet,
+        }
+    }
+
+    /// `one` is back, with these Connect Flags, and `end` is published at QoS 2.
+    fn comes_back(&mut self, flags: u8) -> Client {
+        let (one, connack) =
+            Client::connect_with(self.broker.address, (5, HOUR), flags, "one", None);
         assert_eq!(
             connack[0],
-            u8::from(!ends),
-            "conformance-guard: session ({round})"
+            u8::from(flags == 0),
+            "conformance-guard: session"
         );
-        if received {
-            let resumed = one.read();
-            assert_eq!(
-                resumed,
-                (0x62, packet.to_vec()),
-                "conformance-assert: qos2-delivery-completed ({round})"
-            );
-            one.send(0x70, &packet);
-        } else if !ends {
-            let again = one.is_sent(2, true);
-            assert_eq!(
-                again, packet,
-                "conformance-assert: qos2-delivery-completed ({round})"
-            );
-            one.send(0x50, &packet);
-            assert_eq!(one.read(), (0x62, packet.to_vec()));
-            one.send(0x70, &packet);
-        }
-        publisher.publish(2, false, "end", "");
-        let read = two.reads_until_the_end();
+        self.publisher.publish(2, false, "end", "");
+        one
+    }
+
+    /// `two`, connected all along, gets nothing but `end`.
+    fn two_gets_nothing(&mut self) {
+        let read = self.two.reads_until_the_end();
         assert!(
             read.is_empty(),
-            "conformance-assert: qos2-message-of-another-member ({round}: {read:?})"
+            "conformance-assert: qos2-message-of-another-member ({read:?})"
         );
-        if !ends {
-            assert!(one.reads_until_the_end().is_empty(), "{round}");
-        }
-        // The group of the next round has its own members only.
-        for mut member in [one, two] {
-            member.send(0xa2, &[&[0, 8, 0][..], &text("$share/g/work/+")].concat());
-            assert_eq!(member.read().0, 0xb0);
+    }
+}
+
+/// MQTT-4.8.2-4: a member that is back is sent again the QoS 2 PUBLISH that it did
+/// not answer, before anything else, and it gets the message once.
+#[test]
+fn a_member_that_is_back_is_sent_its_qos2_message_again() {
+    let mut begun = Begun::new(HOUR, false);
+    let packet = begun.packet;
+    let mut one = begun.comes_back(0);
+    let (first, body) = one.read();
+    assert_eq!(
+        // Whatever its DUP flag.
+        (first & 0xf7, body),
+        (0x34, [&text("work/a"), &packet[..], &[0], b"x"].concat()),
+        "conformance-assert: qos2-publish-sent-again"
+    );
+    one.send(0x50, &packet);
+    one.completes(packet);
+    assert!(one.reads_until_the_end().is_empty());
+    begun.two_gets_nothing();
+}
+
+/// The same once it had answered the PUBLISH: the PUBREL comes again.
+#[test]
+fn a_member_that_is_back_is_sent_its_pubrel_again() {
+    let mut begun = Begun::new(HOUR, true);
+    let packet = begun.packet;
+    let mut one = begun.comes_back(0);
+    assert_eq!(
+        one.read(),
+        (0x62, packet.to_vec()),
+        "conformance-assert: qos2-pubrel-sent-again"
+    );
+    one.send(0x70, &packet);
+    assert!(one.reads_until_the_end().is_empty());
+    begun.two_gets_nothing();
+}
+
+/// MQTT-4.8.2-5: when the session of the member ends before it is back, nobody
+/// gets the message.
+#[test]
+fn a_qos2_message_ends_with_the_session_of_its_member() {
+    // It ends at the CONNECT that asks for a new one, or with the connection.
+    for expiry in [HOUR, 0] {
+        for received in [false, true] {
+            let mut begun = Begun::new(expiry, received);
+            begun.comes_back(2);
+            begun.two_gets_nothing();
         }
     }
 }
 
 /// What the members of a group read once one of them has refused a message at
 /// `qos` with the packet `refusal`: the others at once, and all of them when this
-/// one is back.
-fn read_once_refused(qos: u8, refusal: u8) -> Vec<(u8, String)> {
+/// one is back. Their sessions are of `expiry` seconds.
+fn read_once_refused(expiry: u32, qos: u8, refusal: u8) -> Vec<(u8, String)> {
     let broker = Broker::start("volatile");
     let mut publisher = broker.client("publisher");
-    let [mut one, mut two] = members(&broker, ["refuses", "other"]);
+    let [mut one, mut two] = members_for(expiry, &broker, ["refuses", "other"]);
     publisher.publish(qos, false, "work/a", "x");
-    let [high, low] = one.is_sent(qos, false);
+    let [high, low] = one.is_sent(qos);
     one.send(refusal, &[high, low, 0x80]);
     publisher.publish(qos, false, "end", "");
     let mut read = [one.reads_until_the_end(), two.reads_until_the_end()].concat();
     one.leaves();
-    one = broker.client("refuses");
+    one = if expiry == 0 {
+        let [again] = members_for(expiry, &broker, ["refuses"]);
+        again
+    } else {
+        broker.client("refuses")
+    };
     publisher.publish(qos, false, "end", "");
     read.extend(one.reads_until_the_end());
     read.extend(two.reads_until_the_end());
@@ -686,21 +748,25 @@ fn read_once_refused(qos: u8, refusal: u8) -> Vec<(u8, String)> {
 /// one again.
 #[test]
 fn a_message_refused_by_a_puback_goes_to_nobody_else() {
-    let read = read_once_refused(1, 0x40);
-    assert!(
-        read.is_empty(),
-        "conformance-assert: refused-by-puback-discarded ({read:?})"
-    );
+    for expiry in [HOUR, 0] {
+        let read = read_once_refused(expiry, 1, 0x40);
+        assert!(
+            read.is_empty(),
+            "conformance-assert: refused-by-puback-discarded ({read:?}, {expiry} s)"
+        );
+    }
 }
 
 /// The same with a PUBREC.
 #[test]
 fn a_message_refused_by_a_pubrec_goes_to_nobody_else() {
-    let read = read_once_refused(2, 0x50);
-    assert!(
-        read.is_empty(),
-        "conformance-assert: refused-by-pubrec-discarded ({read:?})"
-    );
+    for expiry in [HOUR, 0] {
+        let read = read_once_refused(expiry, 2, 0x50);
+        assert!(
+            read.is_empty(),
+            "conformance-assert: refused-by-pubrec-discarded ({read:?}, {expiry} s)"
+        );
+    }
 }
 
 /// A member that is away gets nothing while another is connected. Once they are

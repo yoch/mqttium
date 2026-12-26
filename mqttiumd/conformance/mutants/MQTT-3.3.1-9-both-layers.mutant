@@ -1,22 +1,20 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
-index f1fe860bc2d4577b3dc21e558bc2c393158a8d7e..ba6bf81f3191f45ded077df18559c339e02d6724 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/lines.rs
-@@ -525,7 +525,8 @@ impl Owner {
+@@ -545,7 +545,8 @@ impl Owner {
                          generation,
                      },
                      qos: target.qos,
 -                    retain: retain && target.rap,
 +                    // MUTANT MQTT-3.3.1-9 (with the writer): the same for a message in memory.
 +                    retain: retain,
+                     group: target.group,
                  });
              }
-             false
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index f609d6529..eba6027b5 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -1043,7 +1043,8 @@ impl InlineClaimPlan {
+@@ -1179,7 +1179,8 @@ impl InlineClaimPlan {
              target: selected.session,
              target_revision: selected.revision,
              qos: selected.qos,
@@ -27,10 +25,9 @@ index f609d6529..eba6027b5 100644
              generation,
          }
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs b/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
-index 0648c1ba2..6401019ad 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/receivers.rs
-@@ -27,7 +27,8 @@ pub(super) fn flags<'a>(
+@@ -30,7 +30,8 @@ pub(super) fn flags<'a>(
      count: usize,
      mut selected: impl Iterator<Item = &'a Selected>,
  ) -> Result<RetainMask, Stop> {
@@ -41,10 +38,9 @@ index 0648c1ba2..6401019ad 100644
  }
  
 diff --git a/mqttiumd/crates/mqttiumd-wire/src/codec.rs b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-index b96433736..6772bb28d 100644
 --- a/mqttiumd/crates/mqttiumd-wire/src/codec.rs
 +++ b/mqttiumd/crates/mqttiumd-wire/src/codec.rs
-@@ -3171,7 +3171,8 @@ pub(crate) fn legacy_live_retain_kept() -> bool {
+@@ -3351,7 +3351,8 @@ pub fn legacy_live_retain_kept() -> bool {
      }
      #[cfg(not(feature = "mutants"))]
      {
