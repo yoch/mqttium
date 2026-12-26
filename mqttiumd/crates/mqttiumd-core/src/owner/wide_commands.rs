@@ -11,7 +11,6 @@ use crate::contract::pubsub::SubscriptionOptions;
 use crate::contract::session::SessionExpiry;
 use crate::contract::wide::{MIN_WIDE_TARGETS, Wide, WideTarget};
 use crate::contract::will::{WillIntent, WillSpec, WillState};
-use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -511,94 +510,6 @@ fn an_unknown_wide_keeps_its_reservations() {
     assert_eq!(owner.wide_admissions, 0);
     assert!(sessions().all(|session| owner.session_claimable(session)));
     assert!(sessions().all(|session| owner.queued_count(session) == Some(1)));
-}
-
-/// The leases of the shards: a claim is given to the sessions that have one.
-struct Leases(BTreeSet<SessionId>);
-
-impl InlineClaimOracle for Leases {
-    fn try_reserve(
-        &mut self,
-        session: SessionId,
-        _: Qos,
-        _: u64,
-        _: bool,
-    ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
-        let connection = ConnectionGeneration::new(CONN + session.get());
-        let packet_id = OutboundPacketId::new(1)?;
-        self.0.contains(&session).then_some((connection, packet_id))
-    }
-
-    fn mark_ineligible(&mut self, session: SessionId) {
-        self.0.remove(&session);
-    }
-
-    fn rollback(&mut self, _: SessionId, _: OutboundPacketId) {}
-
-    fn hold_qos0(&mut self, _: SessionId, _: bool, _: bool) {}
-}
-
-/// With delivery shards, the next message of a receiver would go by its lease
-/// before its copy of the wide one, which its shard has not read. The command
-/// takes the lease back; the shard may give it again before the commit, with
-/// nothing to read: no claim is given while the command is in flight, and its
-/// answer takes the lease back once more, until the shard has read the store.
-#[test]
-fn no_lease_survives_a_wide_commit() {
-    let mut owner = world(MIN_WIDE_TARGETS);
-    owner.enable_delegated_deliveries();
-    connect(&mut owner, 2);
-    let receiver = SessionId::new(2);
-    let mut leases = Leases(BTreeSet::from([receiver]));
-    let mut stepped = |leases: &mut Leases, input| {
-        let outcome = owner.step_with_oracle(input, UNBOUNDED, leases);
-        assert!(
-            matches!(outcome, StepOutcome::Applied { .. }),
-            "{outcome:?}"
-        );
-        let mut sink = Taking(Vec::new());
-        let _ = owner.dispatch(&mut sink);
-        let effects: Vec<_> = sink.0.into_iter().map(OwnedEffect::into_parts).collect();
-        (effects, owner.session_claimable(receiver))
-    };
-    let (wide, claimable) = stepped(&mut leases, publish(1, Qos::AtLeastOnce, false, None));
-    assert!(!claimable, "a claim while the command is in flight");
-    assert!(leases.0.is_empty());
-    leases.0.insert(receiver);
-    let (_, claimable) = stepped(&mut leases, reply(&wide, false));
-    assert!(claimable, "nothing is in flight any more");
-
-    // The first is stored behind the copy; the second, published once the
-    // shard has given the lease again, is claimed.
-    for (order, again) in [(2, false), (3, true)] {
-        if again {
-            leases.0.insert(receiver);
-        }
-        let mut input = publish(order, Qos::AtLeastOnce, false, None);
-        if let Input::Packet {
-            packet: InboundPacket::Publish { topic, .. },
-            ..
-        } = &mut input
-        {
-            *topic = bytes(b"b");
-        }
-        let (effects, _) = stepped(&mut leases, input);
-        let (effect, command) = command(&effects);
-        let recipe = command.recipe.get();
-        let claimed = matches!(recipe, Recipe::ClaimedPublication(_));
-        assert_eq!(claimed, again, "{recipe:?}");
-        let admission = recipe.admission().expect("a publication");
-        let facts = CommitFacts::PublicationAdmitted {
-            publication: admission.publication,
-            exchange: admission.source.exchange,
-        };
-        let answer = Input::StoreResult {
-            effect,
-            operation: admission.operation,
-            reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
-        };
-        stepped(&mut leases, answer);
-    }
 }
 
 /// The sweep removes the expired copies of a wide message a page at a time,

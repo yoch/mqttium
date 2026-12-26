@@ -53,17 +53,9 @@ impl Drop for Held {
 
 /// A reader of `TOPIC` at QoS 0, a publisher and a client that reads another
 /// topic, on a store that takes nothing more.
-fn with_held_store(test: impl FnOnce(World<'_, '_>)) {
-    with_held_store_on(0, test);
-}
-
-/// The same with `shards` delivery shards.
-pub(super) fn with_held_store_on(shards: usize, test: impl FnOnce(World<'_, '_>)) {
+pub(super) fn with_held_store(test: impl FnOnce(World<'_, '_>)) {
     let gate = Arc::new(TurnGate::default());
-    let writer = match NonZeroUsize::new(shards) {
-        Some(shards) => TestWriter::ShardedLogGated(shards, Arc::clone(&gate)),
-        None => TestWriter::LogGated(Arc::clone(&gate)),
-    };
+    let writer = TestWriter::LogGated(Arc::clone(&gate));
     with_runtime_layout(128, writer, Hooks::default(), |runtime, directory| {
         let mut reader = client(runtime, b"reader", 20);
         subscribe(runtime, reader.0, TOPIC, 0);

@@ -3,7 +3,6 @@
 use super::lifecycle_batch::{detach_expiring_sessions, make_due, sample};
 use super::settled_wait::with_settling_store_in;
 use super::*;
-use crate::delivery_shard::ShardTest;
 use crate::session_time::testing::FakeClock;
 
 const HELD: SessionExpiry = SessionExpiry::After(600);
@@ -390,32 +389,6 @@ fn a_stop_does_not_wait_for_a_will_to_be_tried_again() {
     ADMISSION_TARGETS.with(|targets| targets.set(None));
 }
 
-/// Two shards held for good are waited for together: they cost one bound,
-/// and the first one given up is no step of the second.
-#[test]
-fn two_stuck_shards_cost_one_bound() {
-    const BOUND: Duration = Duration::from_millis(1_500);
-    with_runtime_layout(
-        128,
-        TestWriter::Sharded(NonZeroUsize::new(2).unwrap()),
-        Hooks::default(),
-        |runtime, _| {
-            let mut shards = runtime.take_shards().unwrap();
-            let held = [0, 1].map(|shard| {
-                let (open, gate) = std::sync::mpsc::channel::<()>();
-                shards.send_for_test(shard, ShardTest::Pause(gate));
-                open
-            });
-            let started = Instant::now();
-            let stopped = shards.shutdown(BOUND);
-            let took = started.elapsed();
-            drop(held);
-            assert_eq!(code(stopped), Err("shard_shutdown_deadline"));
-            assert!(took >= BOUND && took < 2 * BOUND, "{took:?}");
-        },
-    );
-}
-
 /// How long the writer's phase waits for a writer that completes nothing.
 fn allowed_to_the_writer(stop: &mut StopWait) -> Duration {
     stop.enter(StopPhase::Writer);
@@ -477,28 +450,6 @@ fn a_store_that_does_not_answer_a_clock_checkpoint_costs_one_bound() {
             runtime.clock_checkpoint = None;
             gate.free();
             assert!(took < BOUND, "another bound: {took:?}");
-        },
-    );
-}
-
-/// A clients' phase that ends on a failure leaves ends uncommitted as one
-/// that is given up does: the stop is not clean.
-#[test]
-fn a_clients_phase_that_fails_leaves_no_clean_stop() {
-    with_runtime_layout(
-        128,
-        TestWriter::Sharded(NonZeroUsize::MIN),
-        Hooks::default(),
-        |runtime, _| {
-            let _client = open(runtime, "held", HELD);
-            let shards = runtime.shards.as_mut().unwrap();
-            shards.send_for_test(0, ShardTest::Panic);
-            let mut stop = runtime.stop_wait(PATIENCE);
-            let stopped = runtime.shutdown_sessions(&mut stop);
-            assert_eq!(code(stopped), Err("delivery_shard_panicked"));
-            assert!(!stop.is_clean());
-            let shards = runtime.take_shards().unwrap();
-            assert!(shards.shutdown(PATIENCE).is_err());
         },
     );
 }
@@ -624,40 +575,6 @@ fn journal_rows(directory: &Path) -> Vec<serde_json::Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
-}
-
-/// A shard whose lane holds messages that each take a while: each one that
-/// leaves the lane is a step.
-#[test]
-fn a_stop_waits_for_a_shard_that_empties_its_lane() {
-    const BOUND: Duration = Duration::from_millis(1_500);
-    with_runtime_layout(
-        128,
-        TestWriter::Sharded(NonZeroUsize::MIN),
-        Hooks::default(),
-        |runtime, _| {
-            let mut shards = runtime.take_shards().unwrap();
-            let gates: Vec<_> = (0..6)
-                .map(|_| {
-                    let (open, gate) = std::sync::mpsc::channel::<()>();
-                    shards.send_for_test(0, ShardTest::Pause(gate));
-                    open
-                })
-                .collect();
-            let releasing = thread::spawn(move || {
-                for open in gates {
-                    thread::sleep(BOUND / 3);
-                    drop(open);
-                }
-            });
-            let started = Instant::now();
-            let stopped = shards.shutdown(BOUND);
-            let took = started.elapsed();
-            releasing.join().unwrap();
-            assert_eq!(code(stopped), Ok(()));
-            assert!(took > BOUND, "no longer than its bound: {took:?}");
-        },
-    );
 }
 
 /// Transports that end one after the other, each a step; one that never

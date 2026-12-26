@@ -7,7 +7,6 @@ pub mod codec;
 pub mod config;
 mod connection_limit;
 pub mod console;
-pub mod delivery_shard;
 mod descriptors;
 pub(crate) mod emission;
 
@@ -65,3 +64,6 @@ pub(crate) mod child_spawns {
         drop(SPAWNS.write().unwrap_or_else(PoisonError::into_inner));
     }
 }
+
+#[cfg(all(loom, test))]
+mod loom_model;

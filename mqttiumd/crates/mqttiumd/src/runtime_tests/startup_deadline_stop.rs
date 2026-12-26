@@ -44,13 +44,12 @@ fn stepped(
         None,
         false,
         mode,
-        0,
     )
     .unwrap()
 }
 
 /// Turns `writer_loop` until it exits, recording its result in `exit`.
-fn drive(mut writer_loop: crate::writer::WriterLoop, exit: &crate::delivery_shard::SteppedExit) {
+fn drive(mut writer_loop: crate::writer::WriterLoop, exit: &crate::writer::SteppedExit) {
     loop {
         let turn = writer_loop.turn();
         writer_loop.announce_cancel();
@@ -117,7 +116,6 @@ fn start_up_past_its_bound_with_a_stop_past_its_budget(
         None,
         None,
         Limits::BOUNDED,
-        0,
     );
     let start_up = result.as_ref().err().map(|failure| failure.code);
     let run = super::super::start::finish_threaded(&mut writer, &events, &cancel, result);

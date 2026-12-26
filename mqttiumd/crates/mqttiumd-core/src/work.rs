@@ -17,8 +17,7 @@ pub(crate) enum Work {
     RouteInspected,
     /// A route moved to the place of a removed one.
     RouteMoved,
-    /// A delivery examined for the held QoS 0 messages a close or a shard
-    /// transition drops.
+    /// A delivery examined for the held QoS 0 messages a close drops.
     ReadyRowExamined,
 }
 

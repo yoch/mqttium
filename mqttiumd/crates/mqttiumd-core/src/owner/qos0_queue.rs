@@ -72,7 +72,7 @@ enum State {
 /// A message and its connected receivers.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Entry {
-    batch: DelegatedQos0Batch,
+    batch: LiveQos0Batch,
     state: State,
     /// What the message counts, for a command from its answer on.
     bytes: u64,
@@ -201,19 +201,9 @@ impl Qos0Queues {
     }
 
     /// The next message that leaves.
-    fn first(&self) -> Option<&DelegatedQos0Batch> {
+    fn first(&self) -> Option<&LiveQos0Batch> {
         let queue = self.queues.get(self.ready.front()?)?;
         queue.entries.front().map(|entry| &entry.batch)
-    }
-
-    /// Whether another one can leave after it.
-    fn more(&self) -> bool {
-        let first = self.ready.front();
-        self.ready.len() > 1
-            || first.is_some_and(|source| {
-                let queue = self.queues.get(source);
-                queue.is_some_and(|queue| self.frees(source, queue, 0))
-            })
     }
 
     /// Whether another message can leave once the one at `at` of the queue of
@@ -470,7 +460,7 @@ pub(super) struct Behind {
 }
 
 impl Behind {
-    pub(super) fn batch(&self) -> &DelegatedQos0Batch {
+    pub(super) fn batch(&self) -> &LiveQos0Batch {
         &self.entry.batch
     }
 }
@@ -511,7 +501,7 @@ impl Owner {
         &self,
         selected: &mut routing::Selection,
         retain: bool,
-    ) -> Vec<DelegatedQos0Target> {
+    ) -> Vec<LiveQos0Target> {
         let mut connected = Vec::new();
         if selected.iter().all(|target| target.qos != Qos::AtMostOnce) {
             return connected;
@@ -523,7 +513,7 @@ impl Owner {
             let Some(generation) = self.settled_connection(target.session) else {
                 return true;
             };
-            connected.push(DelegatedQos0Target {
+            connected.push(LiveQos0Target {
                 target: target.session,
                 connection: Some(ConnectionKey {
                     session: target.session,
@@ -564,13 +554,13 @@ impl Owner {
     pub(super) fn plan_queue_admission(
         client_id: &SharedBytes,
         message: LiveMessage,
-        connected: Vec<DelegatedQos0Target>,
+        connected: Vec<LiveQos0Target>,
         (operation, retain): (OperationId, bool),
         draft: &mut Draft,
     ) {
         let source = Source::new(client_id, &message.topic);
         let bytes = message.bytes(connected.len());
-        let batch = DelegatedQos0Batch {
+        let batch = LiveQos0Batch {
             message,
             targets: connected,
         };
@@ -626,7 +616,7 @@ impl Owner {
     pub(super) fn plan_queue_wait(
         &self,
         client_id: &SharedBytes,
-        batch: DelegatedQos0Batch,
+        batch: LiveQos0Batch,
         (ahead, retained): (Vec<OperationId>, Option<OperationId>),
         draft: &mut Draft,
     ) -> Result<Behind, Stop> {
@@ -675,7 +665,7 @@ impl Owner {
             };
             for operation in ahead {
                 let command = Entry {
-                    batch: DelegatedQos0Batch {
+                    batch: LiveQos0Batch {
                         message: place.clone(),
                         targets: Vec::new(),
                     },
@@ -782,12 +772,7 @@ impl Owner {
         };
         let targets = batch.targets.iter().copied();
         let live = self.plan_live(batch.message.clone(), targets, batch.targets.len(), draft)?;
-        // This owner has its lanes to serve; the shards serve theirs.
-        let continuation = if !self.delegated_deliveries || self.qos0_queues.more() {
-            Some(self.qos0_continuation(draft)?)
-        } else {
-            None
-        };
+        let continuation = Some(self.qos0_continuation(draft)?);
         Ok(pubsub::Change::Qos0Leaves { live, continuation })
     }
 

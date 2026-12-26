@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use loom::sync::mpsc;
 use loom::thread::{self, JoinHandle, ThreadId};
 
-use crate::delivery_shard::loom_tests::model;
+use crate::loom_model::model;
 use crate::sync::Arc;
 
 #[path = "../../mqttiumd-store-volatile/src/log/handover.rs"]

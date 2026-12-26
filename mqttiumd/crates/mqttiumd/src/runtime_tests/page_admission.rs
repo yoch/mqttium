@@ -209,7 +209,7 @@ impl Publisher {
     }
 }
 
-/// Without delivery shards, two reads of work admitted at once: one
+/// Two reads of work admitted at once: one
 /// publication of ten bytes to six subscribers while A's delivery, which its
 /// connection has not written, holds eleven of the sixteen bytes for the
 /// stored messages. No read has room: every scan waits before its read is
@@ -334,7 +334,7 @@ fn direct_a_retired_session_leaves_the_line_of_the_reads() {
     a_retired_session_leaves_the_line_of_the_reads(Writers::Direct);
 }
 
-/// Without delivery shards, a message longer than the whole room waits behind
+/// A message longer than the whole room waits behind
 /// three short ones that their connections have not written, while short ones
 /// keep coming for other sessions. Those wait behind it: it leaves once half
 /// of the room is free, and they follow.
@@ -398,7 +398,7 @@ fn direct_a_long_message_leaves_before_the_short_ones_that_come_after_it() {
     a_long_message_leaves_before_the_short_ones_that_come_after_it(Writers::Direct);
 }
 
-/// Without delivery shards, with room for one message at a time: two sessions
+/// With room for one message at a time: two sessions
 /// wait to read a message longer than a page, a third one a short message. The
 /// first page of a long one is empty, and it is asked for again before the
 /// others read: the three leave in the order they came.

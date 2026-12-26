@@ -91,7 +91,7 @@ fn a_run(level: Level, clients: impl FnOnce(&Served<'_>) -> std::io::Result<()> 
         text
     });
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut writer = Writer::spawn_configured_sharded(
+    let mut writer = Writer::spawn_configured(
         directory.0.join("store.sqlite"),
         events.clone(),
         Hooks::default(),
@@ -99,7 +99,6 @@ fn a_run(level: Level, clients: impl FnOnce(&Served<'_>) -> std::io::Result<()> 
         None,
         false,
         crate::writer::StorageMode::Durable,
-        0,
     )
     .unwrap();
     let (result, served) = thread::scope(|scope| {
@@ -121,7 +120,6 @@ fn a_run(level: Level, clients: impl FnOnce(&Served<'_>) -> std::io::Result<()> 
             None,
             None,
             Limits::BOUNDED,
-            0,
         );
         (result, clients.join().unwrap())
     });

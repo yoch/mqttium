@@ -242,8 +242,8 @@ pub struct ReplyPermit {
 }
 
 impl ReplyPermit {
-    /// No permit: a request whose answer the coordinator does not retain
-    /// (a delivery shard's), or a test's.
+    /// No permit: a request whose answer the coordinator does not retain, or a
+    /// test's.
     pub const fn none() -> Self {
         Self { held: None }
     }

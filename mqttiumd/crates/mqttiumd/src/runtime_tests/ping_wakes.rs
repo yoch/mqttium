@@ -164,7 +164,7 @@ fn census_run() -> Tally {
     let event_path = directory.0.join("events.jsonl");
     let events = Events::open(&event_path).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut writer = Writer::spawn_configured_sharded(
+    let mut writer = Writer::spawn_configured(
         directory.0.join("store.sqlite"),
         events.clone(),
         Hooks::default(),
@@ -172,7 +172,6 @@ fn census_run() -> Tally {
         None,
         false,
         crate::writer::StorageMode::Log,
-        0,
     )
     .unwrap();
     let settles = SETTLES_IN_TESTS.with(|s| s.replace(true));
@@ -192,7 +191,6 @@ fn census_run() -> Tally {
             None,
             None,
             Limits::BOUNDED,
-            0,
         );
         (result, client.join().unwrap())
     });

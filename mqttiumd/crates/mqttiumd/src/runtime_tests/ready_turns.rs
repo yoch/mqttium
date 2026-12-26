@@ -1,4 +1,4 @@
-//! Work turns of the coordinator's adapter (`--delivery-shards 0`), as the
+//! Work turns of the coordinator's adapter, as the
 //! model `MReadyWork` (`models/ready-deadline`) states them.
 //!
 //! `reach-shared-slot`: two sessions made sendable by one report and one

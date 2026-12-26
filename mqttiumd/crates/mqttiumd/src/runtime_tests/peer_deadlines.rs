@@ -308,40 +308,6 @@ fn a_due_obligation_blocked_on_a_full_lane_neither_hides_another_nor_spins() {
     });
 }
 
-/// The coordinator of the delivery shards (K > 0) keeps its tick when the
-/// tests remove it: its waits have not been audited without it.
-#[test]
-fn a_coordinator_with_delivery_shards_keeps_its_tick() {
-    with_runtime_layout(
-        128,
-        TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
-        Hooks::default(),
-        |runtime, _| {
-            let _uncapped = Uncapped::on();
-            let deadline = Instant::now() + PATIENCE;
-            loop {
-                assert!(Instant::now() < deadline, "the coordinator never waits");
-                let before = runtime.progress;
-                let now = Instant::now();
-                runtime.turn_at(now).unwrap();
-                match runtime
-                    .after_pass(runtime.progress == before, true, now)
-                    .wait_until()
-                {
-                    None => thread::sleep(Duration::from_millis(1)),
-                    Some(until) => {
-                        assert!(
-                            until.is_some_and(|until| until <= now + IDLE_TICK),
-                            "a K > 0 wait is not bounded by the tick: {until:?}"
-                        );
-                        break;
-                    }
-                }
-            }
-        },
-    );
-}
-
 /// Without the tick, a genuinely idle coordinator, one established client
 /// with no Keep Alive whose queues are shrunk, waits for a signal only;
 /// the single-owner loop then blocks without a bound, and a parked write

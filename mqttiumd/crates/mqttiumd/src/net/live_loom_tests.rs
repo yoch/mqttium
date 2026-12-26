@@ -9,7 +9,7 @@
 use mqttiumd_contract::live::OutputMark;
 
 use super::live::{NONE, Output, PASSED};
-use crate::delivery_shard::loom_tests::model;
+use crate::loom_model::model;
 use crate::sync::{Arc, Ordering, fence};
 use crate::wake::Wake;
 use crate::wake::loom_tests::lost_signal;

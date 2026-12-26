@@ -1,8 +1,7 @@
 //! A committed delivery whose commit the runtime learns only from a
 //! resolution reaches its subscriber, connected and silent, with no other
 //! client packet: nothing periodic rescans a session (MQTT-4.5.0-1,
-//! MQTT-3.3.1-6, MQTT-3.8.4-4). Each case runs without delivery shards and
-//! with two.
+//! MQTT-3.3.1-6, MQTT-3.8.4-4).
 #![cfg(feature = "test-hooks")]
 use super::fenced_retained::{fence_pending_retained, step_retained};
 use super::*;
@@ -10,14 +9,11 @@ use super::*;
 /// A layout: its name, and the writer that builds it.
 type Layout = (&'static str, fn() -> TestWriter);
 
-/// The two layouts: the coordinator delivers, or two delivery shards do.
-fn layouts() -> [Layout; 2] {
-    [
-        ("K=0", || {
-            TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap()))
-        }),
-        ("K=2", || TestWriter::Sharded(NonZeroUsize::new(2).unwrap())),
-    ]
+/// The single-owner layout.
+fn layouts() -> [Layout; 1] {
+    [("K=0", || {
+        TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap()))
+    })]
 }
 
 /// Runs `test` once per layout, each with a control directory of its own.
@@ -201,7 +197,6 @@ fn an_unsubscribe_leaves_no_suback_notification_pending() {
             Some(0x90),
             "{case}"
         );
-        assert!(runtime.pending_suback_notify.is_empty(), "{case}");
         runtime
             .packet(subscriber, 0xa2, vec![0, 2, 0, 0, 1, b't'])
             .unwrap();
@@ -210,11 +205,6 @@ fn an_unsubscribe_leaves_no_suback_notification_pending() {
             read.first().map(|(kind, _)| *kind & 0xf0),
             Some(0xb0),
             "{case}"
-        );
-        assert!(
-            runtime.pending_suback_notify.is_empty(),
-            "{case}: the UNSUBACK left a SUBACK notification pending: {:?}",
-            runtime.pending_suback_notify
         );
     });
 }
@@ -261,8 +251,7 @@ fn a_session_waiting_for_an_unknown_pubrel_ready_answer_reads_nothing() {
             delivered.push(vec![body[3], body[4]]);
         }
         std::fs::write(controls.join("hold-pubrel-ready-result"), []).unwrap();
-        // On the wire: with delivery shards, the shard that owns the
-        // subscriber reads its acknowledgements.
+        // On the wire: the owner reads the subscriber's acknowledgements.
         for id in &delivered {
             subscribed.write_all(&[0x50, 2, id[0], id[1]]).unwrap();
         }
@@ -331,7 +320,7 @@ fn a_session_waiting_for_an_unknown_pubrel_ready_answer_reads_nothing() {
     });
 }
 
-/// Without delivery shards, a read of stored work that finds no room for its
+/// A read of stored work that finds no room for its
 /// page takes the bytes a session offline holds, and is offered again. A's
 /// QoS 1 delivery, which its connection never wrote, holds eleven of the
 /// sixteen bytes for the stored messages, and A goes offline. A's bytes give
@@ -374,7 +363,7 @@ fn a_read_without_room_is_offered_again_after_an_eviction() {
     OUTGOING_BYTES.with(|bytes| bytes.set(None));
 }
 
-/// Without delivery shards, a read of stored work that finds no room for its
+/// A read of stored work that finds no room for its
 /// page waits for a release, not for the next pass. A's delivery of eleven
 /// bytes, which its connection has not written, holds more than half of the
 /// sixteen bytes for the stored messages, and may not give way. No pass
@@ -433,7 +422,7 @@ fn a_read_without_room_waits_for_a_release() {
     OUTGOING_BYTES.with(|bytes| bytes.set(None));
 }
 
-/// Without delivery shards, with room for two reads of work: a scan waits in
+/// With room for two reads of work: a scan waits in
 /// the line before its read is emitted, never in the outbox ahead of the
 /// command that makes room. On the threaded writer, without the coordinator's
 /// tick (`page_admission::six_subscribers_wait_to_read`).

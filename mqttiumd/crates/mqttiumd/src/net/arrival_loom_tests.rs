@@ -9,7 +9,7 @@
 //! connection has a place or loses its room, never both.
 
 use super::*;
-use crate::delivery_shard::loom_tests::model;
+use crate::loom_model::model;
 
 struct Told(Stage, AtomicU32);
 

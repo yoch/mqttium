@@ -162,7 +162,7 @@ fn recorded(run: u64, kind: Run, planted: bool, name: &str) -> Vec<String> {
         // connection when the run starts.
         served_until(runtime, |r| frame_of(r, old).is_none());
         begin_thread("core", &["takeover-core"]);
-        let old_handle = runtime.peers[&old].io.outgoing_handle();
+        let old_handle = runtime.peers[&old].io.takeover_handle();
         old_handle.record_family(run, "takeover", "old");
         if planted {
             old_handle.plant_record_first();
@@ -170,7 +170,7 @@ fn recorded(run: u64, kind: Run, planted: bool, name: &str) -> Vec<String> {
         // The connection that takes the session over, its output held: its
         // CONNACK comes later.
         let (new, mut taking) = peer(runtime);
-        let new_handle = runtime.peers[&new].io.outgoing_handle();
+        let new_handle = runtime.peers[&new].io.takeover_handle();
         new_handle.record_family(run, "takeover", "new");
         runtime.peers[&new].io.hold_output(true);
         runtime.takeover_trace = Some(TakeoverTrace::new(
@@ -380,8 +380,8 @@ fn takeover_records_no_close_without_the_removal_of_its_peer() {
         let session = runtime.peers[&old].session.unwrap();
         let (new, _taking) = peer(runtime);
         let handles = [
-            runtime.peers[&old].io.outgoing_handle(),
-            runtime.peers[&new].io.outgoing_handle(),
+            runtime.peers[&old].io.takeover_handle(),
+            runtime.peers[&new].io.takeover_handle(),
         ];
         handles[0].record_family(0x7a04, "takeover", "old");
         handles[1].record_family(0x7a04, "takeover", "new");

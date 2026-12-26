@@ -312,7 +312,7 @@ pub const NATIVE: &[Native] = &[
         min: 5,
         max: 600,
         unit: "seconds",
-        bounds: "time without progress of a phase of the stop (clients, transports, delivery shards, store) before it is given up with `shutdown_incomplete`",
+        bounds: "time without progress of a phase of the stop (clients, transports, store) before it is given up with `shutdown_incomplete`",
         set: |settings, value| settings.bounds.stop = Duration::from_secs(value),
         get: |settings| settings.bounds.stop.as_secs(),
     },
@@ -693,7 +693,7 @@ pub struct Applied {
     pub max_queued_messages: u32,
     pub message_size_limit: Option<u32>,
     /// What the QoS 0 messages on their way to the clients, and apart those
-    /// loaded from the store, may take in the core, or in each delivery shard:
+    /// loaded from the store, may take in the core:
     /// the start sizes it (`Transit::outgoing`).
     pub outgoing_bytes: u64,
     /// What the packets that arrive and are not whole may take in the process
@@ -972,7 +972,6 @@ mod tests {
             None,
             false,
             crate::writer::StorageMode::Log,
-            0,
         )
         .unwrap();
         let writer_loop = start

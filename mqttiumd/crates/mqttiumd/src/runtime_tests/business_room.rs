@@ -6,8 +6,8 @@
 //!
 //! Each case runs on the direct store and on the threaded writer. The
 //! reply storage left to business answers is lowered by raising the
-//! in-flight limit, whose page share is reserved whole without delivery
-//! shards (`page_quota`): the arithmetic of the 4 096-connection profile
+//! in-flight limit, whose page share is reserved whole (`page_quota`): the
+//! arithmetic of the 4 096-connection profile
 //! (512 business answers beside 512 pages) at four answers.
 use super::settled_wait::with_settling_store_exchanges;
 use super::*;
@@ -649,8 +649,7 @@ fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(
                     "PUBCOMP {n}"
                 );
             };
-            // The PUBRECs go through the socket, as with delivery shards
-            // they must: the shard holds the bindings they resolve.
+            // The PUBRECs go through the socket to resolve their bindings.
             let answer =
                 |client: &mut TcpStream, frames: &[(u8, Vec<u8>)], answered: &mut usize| {
                     let deliveries = qos2_publications_of(frames);
@@ -728,21 +727,6 @@ fn direct_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication
         Limits::new(1),
         crate::writer::StorageMode::Durable,
         4 * u32::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW),
-        |runtime, _| {
-            a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime)
-        },
-    );
-}
-
-/// The same with one delivery shard: the resumed session reattaches to
-/// the shard, which sends the PUBRELs again and binds them in its own
-/// table.
-#[test]
-fn sharded_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication() {
-    with_runtime_layout(
-        4 * u32::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW),
-        TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
-        Hooks::default(),
         |runtime, _| {
             a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime)
         },

@@ -429,15 +429,13 @@ fn only_an_absent_reader_has_a_row() {
 /// A reader whose client no longer reads counts as absent before its connection
 /// ends: a message at QoS 1 has a row for it, and one at QoS 0 is not sent.
 /// What was given to the store before is a copy, which goes with the
-/// connection. The word of the shard that it knows the connection may come
-/// after, and changes nothing.
+/// connection.
 #[test]
 fn a_reader_that_no_longer_reads_counts_as_absent() {
     let mut world = readers();
     let before = given(&mut world, 1, b"a");
     let leaving = ConnectionGeneration::new(12);
     world.owner.connection_leaves(leaving);
-    world.owner.pubsub.connections.attach(leaving);
     world.applied(publish_with(CONN, 2, Qos::AtLeastOnce, b"b"));
     let effects = world.drain();
     let Effect::Persist { command } = &effects[0].1 else {

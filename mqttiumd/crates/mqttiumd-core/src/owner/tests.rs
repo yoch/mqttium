@@ -66,7 +66,6 @@ impl Owner {
             receipt_consumed: None,
             released: None,
             inline_outcome: None,
-            delegated_inline_resolved: None,
             non_inline_resolved: None,
             queue_resolved: None,
             queue_planned: None,
@@ -74,9 +73,8 @@ impl Owner {
             changes_awaited: false,
             qos0_queues: None,
         };
-        let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let change = match if self.revision.checked_next().is_ok() {
-            self.plan_change(input, &mut draft, &mut no_oracle)
+            self.plan_change(input, &mut draft)
         } else {
             Err(Stop::Exhausted(Exhaustion::IdentityCounter))
         } {
@@ -105,7 +103,6 @@ impl Owner {
         reservation: Option<EffectReservation>,
     ) -> Result<Progress, CoreFault> {
         plan.stamp.check(self.id, self.revision)?;
-        let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let mut draft = plan.draft;
         let mut change = plan.change;
         let mut slot = Some(input);
@@ -120,7 +117,6 @@ impl Owner {
             &mut slot,
             reservation,
             false,
-            &mut no_oracle,
         )?;
         if let Some(key) = reservation {
             for slot in &mut draft.effects.items[..draft.effects.count] {
@@ -200,7 +196,7 @@ struct Snapshot {
     counters: Counters,
     recovery: Option<RecoveryOrder>,
     epoch_recovered: bool,
-    limits: Option<ShardLimits>,
+    limits: Option<RecoveredLimits>,
     route_revision: Option<Revision>,
     routes: Vec<Route>,
     sessions: Vec<Session>,
@@ -2342,7 +2338,7 @@ fn two_messages_given(world: &mut World) {
             LogicalOwnerId::new(4),
             PublicationSeq::new(1),
         );
-        let claim = DelegatedClaim {
+        let claim = PlannedClaim {
             delivery: DeliveryId { publication, index },
             target: session,
             target_revision: Revision::new(11),
@@ -2359,9 +2355,7 @@ fn two_messages_given(world: &mut World) {
         };
         let payload = SharedBytes::copy_from(&vec![0; length], length).unwrap();
         let topic = bytes(b"p1/example");
-        let outcome =
-            (world.owner).step_shard_inline_committed(&claim, topic, payload, None, None, None);
-        assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
+        world.owner.seed_claim(claim, topic, payload);
         for (_, effect) in world.drain() {
             let Effect::EmitPublish { report, .. } = effect else {
                 panic!("a message: {effect:?}");
@@ -7135,8 +7129,8 @@ fn a_row_said_after_the_reads_keeps_the_lane_closed() {
     }
 }
 
-/// With shards, a row is said before the read that finds it is asked for.
-/// The read that goes on in between is past the row: it opens no lane.
+/// A row noted before the read that finds it is asked for: a read in between
+/// is past the row and opens no lane.
 #[test]
 fn a_row_said_between_two_pages_keeps_the_lane_closed() {
     let session = SessionId::new(2);
@@ -7149,7 +7143,7 @@ fn a_row_said_between_two_pages_keeps_the_lane_closed() {
     };
     let said = |world: &mut World| world.owner.raise_qos0_hold(session, true, false);
     said(&mut world);
-    world.owner.shard_notify_dirty(session, true);
+    world.owner.read_from_the_start(session);
     let read = work_turn(&mut world, session).expect("a read");
     let _ = world.drain();
     world.applied(qos0_packet(CONN, 1, b"p1/example"));
@@ -7175,7 +7169,7 @@ fn a_row_said_between_two_pages_keeps_the_lane_closed() {
     nothing_stored(&mut world, session, read);
     let _ = work_turn(&mut world, session);
     assert!(volatile_frames(&run_volatile(&mut world), 11).is_empty());
-    world.owner.shard_notify_dirty(session, true);
+    world.owner.read_from_the_start(session);
     for _ in 0..3 {
         idle_turn(&mut world, session);
     }

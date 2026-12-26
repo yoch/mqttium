@@ -18,11 +18,6 @@
 //! session). Nothing is stored: the count is rebuilt at recovery from the
 //! store (`Owner::seed_queued_counts`).
 //!
-//! A delivery shard's owner holds no count: under a bound, what it
-//! finishes it reports (`Owner::take_completions`) and its runtime adds to
-//! a counter the coordinator reads through its oracle where it would skip
-//! a receiver, and settles when the change is applied. Without a bound it
-//! reports nothing (`Owner::report_queue_completions` is not called).
 use super::*;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -32,41 +27,33 @@ use alloc::vec::Vec;
 pub(super) struct QueueBound {
     /// `max_queued_messages`; 0: no bound.
     limit: u32,
-    /// A delivery shard's owner: completions are reported, not counted.
-    reports: bool,
     /// The sessions each unanswered admission or Will reserved for.
     reserved: SegmentedMap<OperationId, Box<[SessionId]>>,
     /// Receivers skipped since the runtime last took them, per session.
     dropped: SegmentedMap<SessionId, u64>,
-    /// A shard's completions not yet taken by its runtime, per session.
-    completed: SegmentedMap<SessionId, u32>,
 }
 
 impl QueueBound {
     pub(super) fn new(max_sessions: usize, max_exchanges: usize) -> Self {
         Self {
             limit: 0,
-            reports: false,
             reserved: SegmentedMap::with_limit(max_exchanges),
             dropped: SegmentedMap::with_limit(max_sessions),
-            completed: SegmentedMap::with_limit(max_sessions),
         }
     }
 }
 
 /// What choosing the receivers of one publication did to the bound: the
-/// sessions it counts, those it skipped, and the completions of a shard it
-/// observed to make room. Applied with the change, never while planning.
+/// sessions it counts and those it skipped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct QueuePlan {
     pub(super) counted: Vec<SessionId>,
     pub(super) skipped: Vec<SessionId>,
-    pub(super) drained: Vec<(SessionId, u32)>,
 }
 
 impl QueuePlan {
     pub(super) fn is_empty(&self) -> bool {
-        self.counted.is_empty() && self.skipped.is_empty() && self.drained.is_empty()
+        self.counted.is_empty() && self.skipped.is_empty()
     }
 }
 
@@ -83,13 +70,6 @@ impl Owner {
     #[must_use]
     pub fn queue_bounded(&self) -> bool {
         self.queue.limit != 0
-    }
-
-    /// Marks this owner as the delivery shard of a coordinator with a
-    /// bound: its completions are reported (`Self::take_completions`).
-    /// Without a bound nobody reads them, and a shard keeps none.
-    pub fn report_queue_completions(&mut self) {
-        self.queue.reports = true;
     }
 
     /// The counts recovered from the store: per session, its durable QoS
@@ -125,15 +105,6 @@ impl Owner {
         self.queue.dropped.clear();
     }
 
-    /// Moves out a shard's completions since the last call, per session.
-    pub fn take_completions(&mut self, out: &mut Vec<(SessionId, u32)>) {
-        if self.queue.completed.is_empty() {
-            return;
-        }
-        out.extend(self.queue.completed.iter().map(|(s, n)| (*s, *n)));
-        self.queue.completed.clear();
-    }
-
     /// The bound of the session at `index`: `limit + 2 × W`, or `None`
     /// without a bound.
     fn queue_cap(&self, index: usize) -> Option<u32> {
@@ -151,13 +122,7 @@ impl Owner {
 
     /// Drops from `selected` each QoS 1/2 receiver at its bound, and says
     /// what the change will count. A receiver at its bound is tested again
-    /// with the completions its shard reported and the coordinator did not
-    /// settle yet.
-    pub(super) fn plan_queue(
-        &self,
-        selected: &mut routing::Selection,
-        oracle: Option<&dyn InlineClaimOracle>,
-    ) -> QueuePlan {
+    pub(super) fn plan_queue(&self, selected: &mut routing::Selection) -> QueuePlan {
         let mut plan = QueuePlan::default();
         if self.queue.limit == 0 {
             // No bound: nothing is counted, nothing is skipped.
@@ -173,14 +138,7 @@ impl Owner {
             let held = self.sessions.as_slice()[index].queued_messages;
             let room = match self.queue_cap(index) {
                 None => true,
-                Some(cap) if held < cap => true,
-                Some(cap) => {
-                    let done = oracle.map_or(0, |oracle| oracle.completed(target.session));
-                    if done > 0 {
-                        plan.drained.push((target.session, done));
-                    }
-                    held.saturating_sub(done) < cap
-                }
+                Some(cap) => held < cap,
             };
             if room {
                 plan.counted.push(target.session);
@@ -193,18 +151,7 @@ impl Owner {
     }
 
     /// Applies what `plan_queue` decided, for the operation `operation`.
-    pub(super) fn apply_queue(
-        &mut self,
-        operation: OperationId,
-        plan: QueuePlan,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + '_)>,
-    ) {
-        for (session, done) in plan.drained {
-            self.release_queued(session, done);
-            if let Some(oracle) = oracle.as_deref_mut() {
-                oracle.consume_completed(session, done);
-            }
-        }
+    pub(super) fn apply_queue(&mut self, operation: OperationId, plan: QueuePlan) {
         for &session in &plan.skipped {
             let n = self.queue.dropped.get_or_insert_default(session);
             *n = n.saturating_add(1);
@@ -237,15 +184,9 @@ impl Owner {
         }
     }
 
-    /// `count` obligations of `session` ended. A shard's owner reports
-    /// them instead.
+    /// Release obligations when they end.
     pub(super) fn release_queued(&mut self, session: SessionId, count: u32) {
         if count == 0 {
-            return;
-        }
-        if self.queue.reports {
-            let n = self.queue.completed.get_or_insert_default(session);
-            *n = n.saturating_add(count);
             return;
         }
         if let Some(&index) = self.session_by_id.get(&session) {
@@ -256,14 +197,11 @@ impl Owner {
 
     /// What an applied store answer or sweep changes in the counts: a
     /// finished or expired delivery ends one obligation; the sweep ends
-    /// each QoS 1/2 copy it removed (on the coordinator only: a shard is
-    /// told of the same removals); a subscription's retained replay, or a
+    /// each QoS 1/2 copy it removed; a subscription's retained replay, or a
     /// page of one, adds the QoS 1/2 copies it queued.
     pub(super) fn queue_input_applied(&mut self, input: &Input) {
         // Without a bound the counts are never read (`queue_cap`), and the
-        // bound is set once, before any traffic; a shard's owner, which has
-        // none, still reports its completions to a coordinator with one.
-        if self.queue.limit == 0 && !self.queue.reports {
+        if self.queue.limit == 0 {
             return;
         }
         match input {
@@ -278,7 +216,7 @@ impl Owner {
                 }
                 | CommitFacts::ReplayPageServed {
                     session, replayed, ..
-                } if replayed > 0 && !self.queue.reports => {
+                } if replayed > 0 => {
                     if let Some(&index) = self.session_by_id.get(&session) {
                         let held = &mut self.sessions.as_mut_slice()[index].queued_messages;
                         *held = held.saturating_add(replayed);
@@ -286,7 +224,7 @@ impl Owner {
                 }
                 _ => {}
             },
-            Input::MessagesExpired { deliveries, .. } if !self.queue.reports => {
+            Input::MessagesExpired { deliveries, .. } => {
                 for expired in deliveries.as_slice() {
                     if expired.qos != Qos::AtMostOnce {
                         self.release_queued(expired.target, 1);

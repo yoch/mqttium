@@ -21,7 +21,7 @@ const DIRTY_SET_CAP: usize = 16;
 /// Dirty notifications observed while a `LoadWork` read is in flight.
 #[derive(Clone, Debug)]
 enum DirtyDuringLoad {
-    /// Unbounded invalidation (retained replay, Will, Subscribe, shard dirty
+    /// Unbounded invalidation (retained replay, Will, Subscribe, or dirty
     /// without publication identity).
     Any,
     /// Bounded ascending set of the smallest distinct `PublicationId`s
@@ -116,10 +116,6 @@ pub(super) struct Read {
     /// The messages that ended since it was asked for. The store may have read
     /// them before: its page leaves them out.
     pub(super) ended: Vec<DeliveryId>,
-    /// Asked for while the lease of the session is published
-    /// (`Owner::shard_lease_published`): its page only gives their content
-    /// back to the messages that the shard knows.
-    pub(super) known_only: bool,
 }
 
 /// Per-connection outgoing delivery settings and catch-up flags.
@@ -138,13 +134,6 @@ pub(super) struct Connection {
     /// Its place in `Connections::unread`, which alone writes this, or
     /// `NOT_UNREAD`.
     pub(super) unread: u32,
-    /// Whether the lease of the session is published
-    /// (`Owner::shard_lease_published`).
-    pub(super) leased: bool,
-    /// Whether the owner that sends to this connection knows it: this one, or
-    /// the delivery shard that was told of it (`Owner::shard_attached`). Not
-    /// once its client no longer reads.
-    pub(super) attached: bool,
     /// Its client no longer reads (`Owner::connection_leaves`).
     pub(super) leaves: bool,
     /// It is owed the SUBACK of several requests (`Owner::owe_suback`).
@@ -311,32 +300,9 @@ impl Connections {
         }
     }
 
-    pub(super) fn is_leased(&self, generation: ConnectionGeneration) -> bool {
-        self.index_of(generation)
-            .is_some_and(|index| self.rows.as_slice()[index].leased)
-    }
-
-    pub(super) fn set_leased(&mut self, generation: ConnectionGeneration, leased: bool) {
-        if let Some(index) = self.index_of(generation) {
-            let before = core::mem::replace(&mut self.rows.as_mut_slice()[index].leased, leased);
-            if before && !leased {
-                // What the reads of then passed is still to be read.
-                self.leave_rest(generation);
-            }
-        }
-    }
-
-    pub(super) fn attach(&mut self, generation: ConnectionGeneration) {
-        if let Some(index) = self.index_of(generation) {
-            let connection = &mut self.rows.as_mut_slice()[index];
-            connection.attached = !connection.leaves;
-        }
-    }
-
     pub(super) fn leave(&mut self, generation: ConnectionGeneration) {
         if let Some(index) = self.index_of(generation) {
             let connection = &mut self.rows.as_mut_slice()[index];
-            connection.attached = false;
             connection.leaves = true;
         }
     }
@@ -355,17 +321,6 @@ impl Connections {
     pub(super) fn suback_owed(&self, generation: ConnectionGeneration) -> bool {
         self.index_of(generation)
             .is_some_and(|index| self.rows.as_slice()[index].suback_owed)
-    }
-
-    /// Nothing is to be read after the last page of `generation`.
-    pub(super) fn leave_rest(&mut self, generation: ConnectionGeneration) {
-        self.set_after(generation, None);
-        if !self.next_by_gen.is_empty() {
-            self.next_by_gen.remove(&generation);
-        }
-        if let Some(index) = self.index_of(generation) {
-            self.relist(index);
-        }
     }
 
     pub(super) fn is_loading(&self, generation: ConnectionGeneration) -> bool {

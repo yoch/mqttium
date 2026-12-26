@@ -213,8 +213,7 @@ fn a_session_that_returns_in_a_flow_reads_it_in_order() {
 }
 
 /// A session comes back, and messages are served in the turn that applies the
-/// answer to its CONNECT, before its CONNACK is queued and its delivery shard
-/// knows its connection. It reads them once, and those that follow: those of
+/// answer to its CONNECT, before its CONNACK is queued. It reads them once, and those that follow: those of
 /// each QoS in order (MQTT-4.6.0-5).
 #[test]
 fn a_message_served_with_the_answer_to_a_connect_reaches_the_session() {

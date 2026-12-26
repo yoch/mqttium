@@ -10,9 +10,7 @@
 //!
 //! No lock is taken: each thread keeps its own buffer, each actor its own
 //! sequence number (per thread, keyed by actor), and a cross-actor cause is
-//! an explicit identifier, named by the sender and by the receiver. A lane
-//! message is `lane<owner>:<n>`, the `n`-th message the coordinator sent on
-//! that shard's lane, counted on each side (the lane is FIFO). Each record
+//! an explicit identifier, named by the sender and by the receiver. Each record
 //! also carries `ord`, its emission ordinal on its thread. In the
 //! deterministic replays, all actors on one thread, `ord` is the order the
 //! actors' steps actually took, and the checker requires a model path in
@@ -26,8 +24,7 @@
 //! them.
 //!
 //! The records, their labels and their observations are those of the design
-//! of each family's check ("Trace check" in `models/shard-stop/README.md`
-//! and `models/session-open-batch/README.md`). An operation is named by
+//! of each family's check (e.g. `models/session-open-batch/README.md`). An operation is named by
 //! `operation`, its store's random incarnation numbered on the thread so
 //! that a recorded run is the same text each time.
 
@@ -45,8 +42,6 @@ pub(crate) enum Actor {
     Coord,
     /// The writer's thread.
     Writer,
-    /// The delivery shard of this owner.
-    Shard(u64),
     /// The actor the emitting thread was named for ([`begin_thread`]).
     Thread,
     /// The store, read from its file by the replay once the writer is gone.
@@ -68,8 +63,6 @@ pub(crate) enum Actor {
 #[cfg_attr(not(feature = "model-trace"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
-    /// The next message on the coordinator lane of this shard owner.
-    Lane(u64),
     /// A one-off cause, named the same on both sides.
     Named(String),
     /// The next message of this kind, `<kind>:<n>`, counted on each side:
@@ -84,8 +77,6 @@ pub(crate) enum Cause {
 pub(crate) struct Record {
     pub(crate) actor: Actor,
     pub(crate) action: &'static str,
-    pub(crate) shard: Option<u64>,
-    pub(crate) kind: Option<&'static str>,
     pub(crate) obs: serde_json::Value,
     pub(crate) send: Option<Cause>,
     pub(crate) recv: Option<Cause>,
@@ -104,8 +95,6 @@ impl Record {
         Self {
             actor,
             action,
-            shard: None,
-            kind: None,
             obs,
             send: None,
             recv: None,
@@ -126,16 +115,6 @@ impl Record {
         self
     }
 
-    pub(crate) fn shard(mut self, owner: u64) -> Self {
-        self.shard = Some(owner);
-        self
-    }
-
-    pub(crate) fn kind(mut self, kind: &'static str) -> Self {
-        self.kind = Some(kind);
-        self
-    }
-
     pub(crate) fn send(mut self, cause: Cause) -> Self {
         self.send = Some(cause);
         self
@@ -146,11 +125,6 @@ impl Record {
         self
     }
 }
-
-/// Without the feature: nothing, and `record` is never called.
-#[cfg(not(feature = "model-trace"))]
-#[inline(always)]
-pub(crate) fn emit(_record: impl FnOnce() -> Option<Record>) {}
 
 #[cfg(all(test, feature = "model-trace"))]
 pub(crate) use recording::SCHEMA;
@@ -182,9 +156,6 @@ mod recording {
         emitted: u64,
         /// The next sequence number of each actor.
         seq: BTreeMap<String, u64>,
-        /// Messages sent and received on each shard owner's lane.
-        lane_sent: BTreeMap<u64, u64>,
-        lane_received: BTreeMap<u64, u64>,
         /// Messages of each counted kind sent and received.
         counted_sent: BTreeMap<&'static str, u64>,
         counted_received: BTreeMap<&'static str, u64>,
@@ -211,34 +182,19 @@ mod recording {
             *seq += 1;
             self.emitted += 1;
             line["ord"] = self.emitted.into();
-            let name =
-                |cause: Cause,
-                 counts: &mut BTreeMap<u64, u64>,
-                 counted: &mut BTreeMap<&'static str, u64>| match cause {
-                    Cause::Lane(owner) => {
-                        let count = counts.entry(owner).or_insert(0);
-                        *count += 1;
-                        format!("lane{owner}:{count}")
-                    }
-                    Cause::Named(name) => name,
-                    Cause::Counted(kind) => {
-                        let count = counted.entry(kind).or_insert(0);
-                        *count += 1;
-                        format!("{kind}:{count}")
-                    }
-                };
-            if let Some(owner) = record.shard {
-                line["shard"] = owner.into();
-            }
-            if let Some(kind) = record.kind {
-                line["kind"] = kind.into();
-            }
+            let name = |cause: Cause, counted: &mut BTreeMap<&'static str, u64>| match cause {
+                Cause::Named(name) => name,
+                Cause::Counted(kind) => {
+                    let count = counted.entry(kind).or_insert(0);
+                    *count += 1;
+                    format!("{kind}:{count}")
+                }
+            };
             if let Some(cause) = record.send {
-                line["send"] = name(cause, &mut self.lane_sent, &mut self.counted_sent).into();
+                line["send"] = name(cause, &mut self.counted_sent).into();
             }
             if let Some(cause) = record.recv {
-                line["recv"] =
-                    name(cause, &mut self.lane_received, &mut self.counted_received).into();
+                line["recv"] = name(cause, &mut self.counted_received).into();
             }
             if let Some(thread) = &self.thread {
                 let mut sync = record.sync;
@@ -557,7 +513,6 @@ mod recording {
         match actor {
             Actor::Coord => "coord".into(),
             Actor::Writer => "writer".into(),
-            Actor::Shard(owner) => format!("shard{owner}"),
             Actor::Thread => thread.cloned().unwrap_or_else(|| "thread".into()),
             Actor::Store => "store".into(),
             Actor::Task => "task".into(),

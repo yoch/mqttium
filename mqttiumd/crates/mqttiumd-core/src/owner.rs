@@ -39,7 +39,7 @@ use crate::contract::effects::{
     FrameProgress, Input, Outbox, OwnedEffect, OwnerAuthority, RecoveredFact, RecoveryOrder,
     ReplaceRefusal, RetireRefusal,
 };
-use crate::contract::flat_map::{FlatMap, ScopedSeqMap, SegmentedMap, SegmentedSet, SeqMap};
+use crate::contract::flat_map::{FlatMap, ScopedSeqMap, SegmentedMap, SeqMap};
 use crate::contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, ContinuationId, DeadlineToken, DeliveryId,
     EffectId, EffectSeq, ExchangeGeneration, ExchangeId, Exhausted, InboundPacketId,
@@ -79,9 +79,8 @@ mod recovery_index;
 mod replays;
 mod routing;
 mod sessions;
-mod shard;
 mod will;
-pub use broker_topics::Population;
+pub use broker_topics::{Population, TopicOutcome};
 pub use changes::{ChangesInFlight, MAX_CHANGES_TOGETHER};
 pub use deliveries::{Holder, OUTGOING_PI_BITMAP_BITS, Room, outgoing_pi_candidate_limit};
 pub use pubsub::{
@@ -93,10 +92,46 @@ pub use sessions::{
     MAX_CONCURRENT_SESSION_OPENS, PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom,
     SessionStatus,
 };
-pub use shard::{
-    DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
-    InlineClaimOracle, Reader, RecoveredClaims, ShardAckProgress, ShardLimits, ShardStepOutcome,
-};
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RecoveredLimits {
+    pub max_targets: u32,
+    pub max_topic_bytes: u32,
+    pub max_payload_bytes: PayloadBytes,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PlannedClaim {
+    delivery: DeliveryId,
+    target: SessionId,
+    target_revision: Revision,
+    qos: Qos,
+    /// The RETAIN bit of its frame.
+    retain: bool,
+    claim_operation: OperationId,
+    packet_id: OutboundPacketId,
+    generation: ConnectionGeneration,
+}
+/// One target selected by the Coordinator for a live volatile QoS 0 publish.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LiveQos0Target {
+    pub target: SessionId,
+    pub connection: Option<ConnectionKey>,
+    /// The RETAIN bit of its frame.
+    pub retain: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LiveQos0Batch {
+    pub message: pubsub::LiveMessage,
+    pub targets: alloc::vec::Vec<LiveQos0Target>,
+}
+
+impl LiveQos0Batch {
+    /// Whether it goes to `session`: its targets are in order.
+    fn reaches(&self, session: SessionId) -> bool {
+        (self.targets.binary_search_by_key(&session, |to| to.target)).is_ok()
+    }
+}
+
 pub use will::{WillDeferredReason, WillStatus};
 
 /// The largest reservation of effect slots one transition makes. The
@@ -206,8 +241,6 @@ pub enum OwnerRefusal {
         places: u32,
         bytes: u64,
     },
-    /// More claims came to a shard than its table of deliveries holds.
-    TooManyClaims,
 }
 
 /// An owner that was not constructed, and the box it was given back.
@@ -381,8 +414,7 @@ struct Session {
     /// principal. Compared before a takeover of the session.
     owner: Option<SharedBytes>,
     /// The session's durable QoS 1/2 obligations, committed and reserved
-    /// (the per-session queue bound, kept only while one is set, or
-    /// reported by a shard's owner).
+    /// when the per-session queue bound is set.
     queued_messages: u32,
 }
 
@@ -1147,8 +1179,8 @@ impl InlineClaimPlan {
     }
 
     /// Made with `publication`, that `operation` stores.
-    fn of(&self, publication: PublicationId, operation: OperationId) -> DelegatedClaim {
-        DelegatedClaim {
+    fn of(&self, publication: PublicationId, operation: OperationId) -> PlannedClaim {
+        PlannedClaim {
             delivery: DeliveryId {
                 publication,
                 index: u32::from(self.target_index),
@@ -1447,7 +1479,6 @@ struct Draft {
     receipt_consumed: Option<OperationId>,
     released: Option<Released>,
     inline_outcome: Option<InlineOutcome>,
-    delegated_inline_resolved: Option<(OperationId, bool)>,
     non_inline_resolved: Option<(OperationId, bool)>,
     /// An admission whose reservations of the queue bound are settled:
     /// committed or refused.
@@ -1522,7 +1553,6 @@ impl Draft {
         self.receipt_consumed = None;
         self.released = None;
         self.inline_outcome = None;
-        self.delegated_inline_resolved = None;
         self.non_inline_resolved = None;
         self.qos0_queues = None;
         self.effects.pubrel = None;
@@ -1677,7 +1707,7 @@ pub struct Owner {
     /// the inventory is closed.
     recovered: recovery_index::RecoveryIndex,
     epoch_recovered: bool,
-    limits: Option<ShardLimits>,
+    limits: Option<RecoveredLimits>,
     route_revision: Option<Revision>,
     routes: BoundedVec<Route>,
     route_index: routing::RouteIndex,
@@ -1800,21 +1830,6 @@ pub struct Owner {
     lifecycle_barrier: LifecycleBarrier,
     lifecycle_enabled: bool,
     inline_claim_enabled: bool,
-    delegated_deliveries: bool,
-    delegated_inline_by_op: ScopedSeqMap<OperationId, DelegatedInlineBatch>,
-    delegated_inline_by_session: SegmentedMap<SessionId, usize>,
-    /// The delegated inline admissions whose outcome is unknown: their
-    /// claims may still commit, and the committed claims of their targets
-    /// wait for them (`Self::delegated_inline_unknown`).
-    delegated_inline_unknown: SegmentedSet<OperationId>,
-    /// On a delivery shard, the sessions it does not read from the store
-    /// now: the coordinator may still owe them a committed inline claim
-    /// (`Self::shard_fence_scans`).
-    scan_fences: SegmentedSet<SessionId>,
-    last_delegated_committed: Option<DelegatedInlineBatch>,
-    last_delegated_rejected: Option<DelegatedInlineBatch>,
-    last_delegated_qos0: Option<DelegatedQos0Batch>,
-    last_finished_delivery: Option<(SessionId, Option<OutboundPacketId>)>,
     non_inline_targets_by_op: ScopedSeqMap<OperationId, (PublicationId, Unclaimed)>,
     /// How many of them have too many targets for the listed kinds
     /// (`Self::wide_commands_full`).
@@ -2121,15 +2136,6 @@ impl Owner {
             lifecycle_barrier: LifecycleBarrier::Down,
             lifecycle_enabled: false,
             inline_claim_enabled: false,
-            delegated_deliveries: false,
-            delegated_inline_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
-            delegated_inline_by_session: SegmentedMap::with_limit(max_sessions),
-            delegated_inline_unknown: SegmentedSet::with_limit(max_exchanges),
-            scan_fences: SegmentedSet::with_limit(max_sessions),
-            last_delegated_committed: None,
-            last_delegated_rejected: None,
-            last_delegated_qos0: None,
-            last_finished_delivery: None,
             non_inline_targets_by_op: ScopedSeqMap::with_scope(operations, max_exchanges),
             wide_admissions: 0,
             wide_commands: 0,
@@ -3046,8 +3052,7 @@ impl Owner {
     /// nothing: a step that changed anything, that was not applied, or that
     /// cannot prove it absorbed its input reads `false`.
     ///
-    /// Every step of the owner (`step*`, an empty in-place slot included,
-    /// `step_shard_inline_committed`, `step_shard_qos0`) resets it first, so
+    /// Every step of the owner, including an empty slot, resets it first, so
     /// it describes only the most recent step: a caller reads it before
     /// anything that can step this owner again (ADR 0073).
     ///
@@ -3208,7 +3213,6 @@ impl Owner {
             receipt_consumed: None,
             released: None,
             inline_outcome: None,
-            delegated_inline_resolved: None,
             non_inline_resolved: None,
             queue_resolved: None,
             queue_planned: None,
@@ -3233,8 +3237,7 @@ impl Owner {
     /// were.
     pub fn step(&mut self, input: Input, grant: TurnGrant) -> StepOutcome {
         let mut slot = Some(input);
-        let (result, _) =
-            self.step_in_place_with_sink_and_oracle::<dyn EffectSink>(&mut slot, grant, None, None);
+        let (result, _) = self.step_in_place_with_sink::<dyn EffectSink>(&mut slot, grant, None);
         result.into_outcome(&mut slot)
     }
 
@@ -3242,7 +3245,7 @@ impl Owner {
     /// it inside a large `StepOutcome`. On `NeedCapacity`/`Exhausted`, `input`
     /// remains `Some(...)`.
     pub fn step_in_place(&mut self, input: &mut Option<Input>, grant: TurnGrant) -> StepResult {
-        self.step_in_place_with_sink_and_oracle::<dyn EffectSink>(input, grant, None, None)
+        self.step_in_place_with_sink::<dyn EffectSink>(input, grant, None)
             .0
     }
 
@@ -3257,8 +3260,7 @@ impl Owner {
         sink: &mut dyn EffectSink,
     ) -> (StepOutcome, usize) {
         let mut slot = Some(input);
-        let (result, accepted) =
-            self.step_in_place_with_sink_and_oracle(&mut slot, grant, Some(sink), None);
+        let (result, accepted) = self.step_in_place_with_sink(&mut slot, grant, Some(sink));
         (result.into_outcome(&mut slot), accepted)
     }
 
@@ -3270,42 +3272,27 @@ impl Owner {
         grant: TurnGrant,
         sink: &mut S,
     ) -> (StepResult, usize) {
-        self.step_in_place_with_sink_and_oracle(input, grant, Some(sink), None)
+        self.step_in_place_with_sink(input, grant, Some(sink))
     }
 
-    pub(super) fn step_with_sink_and_oracle<'o, S: EffectSink + ?Sized>(
-        &mut self,
-        input: Input,
-        grant: TurnGrant,
-        sink: Option<&mut S>,
-        oracle: Option<&mut (dyn InlineClaimOracle + 'o)>,
-    ) -> (StepOutcome, usize) {
-        let mut slot = Some(input);
-        let (result, accepted) =
-            self.step_in_place_with_sink_and_oracle(&mut slot, grant, sink, oracle);
-        (result.into_outcome(&mut slot), accepted)
-    }
-
-    pub(super) fn step_in_place_with_sink_and_oracle<'o, S: EffectSink + ?Sized>(
+    pub(super) fn step_in_place_with_sink<S: EffectSink + ?Sized>(
         &mut self,
         input: &mut Option<Input>,
         grant: TurnGrant,
         sink: Option<&mut S>,
-        oracle: Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> (StepResult, usize) {
         let mut draft = self.new_draft();
-        let outcome = self.step_with_draft(&mut draft, input, grant, sink, oracle);
+        let outcome = self.step_with_draft(&mut draft, input, grant, sink);
         self.return_scratch_effects(draft.effects);
         outcome
     }
 
-    fn step_with_draft<'o, S: EffectSink + ?Sized>(
+    fn step_with_draft<S: EffectSink + ?Sized>(
         &mut self,
         draft: &mut Draft,
         input_slot: &mut Option<Input>,
         grant: TurnGrant,
         sink: Option<&mut S>,
-        mut oracle: Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> (StepResult, usize) {
         // Every hint describes this step from here on, an empty slot
         // included.
@@ -3318,7 +3305,6 @@ impl Owner {
         if !self.last_inline_ready_extra.is_empty() {
             self.last_inline_ready_extra.clear();
         }
-        self.last_finished_delivery = None;
         let Some(input) = input_slot.as_ref() else {
             return (StepResult::Fatal(CoreFault::ImpossibleInput), 0);
         };
@@ -3355,7 +3341,7 @@ impl Owner {
         let Ok(revision) = self.revision.checked_next() else {
             return (stopped(Stop::Exhausted(Exhaustion::IdentityCounter)), 0);
         };
-        let mut planned = self.plan_change(input, draft, &mut oracle);
+        let mut planned = self.plan_change(input, draft);
         let change = match &mut planned {
             Ok(change) => change,
             Err(stop) => {
@@ -3369,7 +3355,6 @@ impl Owner {
         if let Some(closed) = draft.closed
             && let Err(stop) = self.plan_closed_qos0(closed, draft)
         {
-            Self::rollback_delegated_change(change, &mut oracle);
             return (stopped(stop), 0);
         }
         let cleanup = if draft.closed.is_some() {
@@ -3385,7 +3370,6 @@ impl Owner {
         if let Some(missing) = work_used.checked_sub(grant.work_limit)
             && missing > WorkUnits::ZERO
         {
-            Self::rollback_delegated_change(change, &mut oracle);
             return (
                 StepResult::NeedCapacity {
                     need: CapacityNeed {
@@ -3398,23 +3382,12 @@ impl Owner {
                 0,
             );
         }
-        if self.receipts.enabled
-            && !self.receipts.maintenance_input(input)
-            && draft.effects.count > 0
-            && self.outbox.free_slots() < draft.effects.count.saturating_add(2)
+        if !self.receipts.maintenance_input(input)
+            && let Err(need) = self.check_receipt_effect_headroom(draft.effects.count)
         {
-            let need = CapacityNeed {
-                resource: Resource::EffectSlots,
-                amount: u64::try_from(
-                    draft.effects.count.saturating_add(2) - self.outbox.free_slots(),
-                )
-                .unwrap_or(u64::MAX),
-                wake: WakeCondition::EffectAccepted,
-            };
             if let Some(requested) = self.pubrel_refused(&Stop::Need(need), draft) {
                 *change = requested;
             } else {
-                Self::rollback_delegated_change(change, &mut oracle);
                 return (
                     StepResult::NeedCapacity {
                         need,
@@ -3448,7 +3421,6 @@ impl Owner {
             (Some(slots), true) => {
                 if let Err(refusal) = self.outbox.check_reserve(slots) {
                     let Some(requested) = self.pubrel_reservation_refused(&refusal, draft) else {
-                        Self::rollback_delegated_change(change, &mut oracle);
                         return (StepResult::reservation_refused(refusal, planned_work), 0);
                     };
                     *change = requested;
@@ -3459,7 +3431,6 @@ impl Owner {
                 Ok(key) => Some(key),
                 Err(refusal) => {
                     let Some(requested) = self.pubrel_reservation_refused(&refusal, draft) else {
-                        Self::rollback_delegated_change(change, &mut oracle);
                         return (StepResult::reservation_refused(refusal, planned_work), 0);
                     };
                     *change = requested;
@@ -3473,11 +3444,7 @@ impl Owner {
         {
             self.last_observed_puback_ignored = true;
         }
-        // The delegated batches are those of the last applied step: a
-        // refused step above leaves them to be taken.
-        self.last_delegated_committed = None;
-        self.last_delegated_rejected = None;
-        self.last_delegated_qos0 = None;
+        // The step's planned work is applied below once effects fit.
         let progress = match self.apply_draft(
             draft,
             change,
@@ -3485,7 +3452,6 @@ impl Owner {
             input_slot,
             reservation,
             direct_sink.is_some(),
-            &mut oracle,
         ) {
             Ok(progress) => progress,
             Err(fault) => return (StepResult::Fatal(fault), 0),
@@ -3568,6 +3534,31 @@ impl Owner {
         Ok(())
     }
 
+    pub(super) fn check_receipt_effect_headroom(&self, count: usize) -> Result<(), CapacityNeed> {
+        if self.receipts.enabled && count > 0 && self.outbox.free_slots() < count.saturating_add(2)
+        {
+            return Err(CapacityNeed {
+                resource: Resource::EffectSlots,
+                amount: u64::try_from(count.saturating_add(2) - self.outbox.free_slots())
+                    .unwrap_or(u64::MAX),
+                wake: WakeCondition::EffectAccepted,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn reserve_outbox_effects(
+        &mut self,
+        count: usize,
+    ) -> Result<
+        Option<crate::contract::effects::EffectReservation>,
+        crate::contract::effects::ReserveRefused,
+    > {
+        NonZeroUsize::new(count)
+            .map(|slots| self.outbox.reserve(slots))
+            .transpose()
+    }
+
     /// Gives the admission's command the `digest` of the PUBLISH and its
     /// payload, which `plan_admission` left to the committed step: moved when
     /// `last` (nothing reads the input after it), shared otherwise.
@@ -3636,23 +3627,6 @@ impl Owner {
         ))
     }
 
-    /// `roll_back_claims`, for the claims of a planned `change` that is not
-    /// applied.
-    fn rollback_delegated_change<'o>(
-        change: &Change,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
-    ) {
-        match change {
-            Change::Admit { inline_claims, .. } => Self::roll_back_claims(oracle, inline_claims),
-            Change::Will(change) => {
-                if let will::Change::Submit { claims, .. } = &**change {
-                    Self::roll_back_claims(oracle, claims);
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// The work an input costs: one unit, plus bounded pub/sub table work
     /// when the product profile is enabled. For a recovery page, a bound
     /// of the comparisons its checks make. A fact is compared with the
@@ -3708,12 +3682,7 @@ impl Owner {
         WorkUnits::new(work)
     }
 
-    fn plan_change<'o>(
-        &self,
-        input: &Input,
-        draft: &mut Draft,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
-    ) -> Result<Change, Stop> {
+    fn plan_change(&self, input: &Input, draft: &mut Draft) -> Result<Change, Stop> {
         if let Input::MessageClock { now } = input {
             if self.message_now.is_some_and(|before| before > *now) {
                 return Err(IMPOSSIBLE);
@@ -3764,7 +3733,7 @@ impl Owner {
                 effect,
                 items,
                 next,
-            } => self.plan_will_page(*effect, items.as_slice(), *next, draft, oracle),
+            } => self.plan_will_page(*effect, items.as_slice(), *next, draft),
             Input::MessageClock { .. } => Err(IMPOSSIBLE),
             Input::MessagesExpired { deliveries } => {
                 self.plan_messages_expired(deliveries.as_slice())
@@ -3897,7 +3866,7 @@ impl Owner {
                 connection,
                 ingress_order,
                 packet,
-            } => self.plan_packet(*connection, *ingress_order, packet, draft, oracle),
+            } => self.plan_packet(*connection, *ingress_order, packet, draft),
             Input::ReplaceExchange {
                 connection,
                 packet_id,
@@ -4157,13 +4126,12 @@ impl Owner {
         Ok(session.map_or(Change::Nothing, |session| Change::Unbind { session }))
     }
 
-    fn plan_packet<'o>(
+    fn plan_packet(
         &self,
         connection: ConnectionGeneration,
         ingress_order: u64,
         packet: &InboundPacket,
         draft: &mut Draft,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<Change, Stop> {
         // The owner ordered this connection closed, or saw it fail: what
         // it still carries changes nothing and is not answered.
@@ -4292,13 +4260,7 @@ impl Owner {
                             wake: WakeCondition::ResourceReleased,
                         }));
                     }
-                    return self.plan_admission(
-                        index,
-                        (connection, ingress_order),
-                        packet,
-                        draft,
-                        oracle,
-                    );
+                    return self.plan_admission(index, (connection, ingress_order), packet, draft);
                 };
                 let held = &self.slots[slot];
                 if held.qos != *qos {
@@ -4549,13 +4511,12 @@ impl Owner {
 
     /// A new PUBLISH: identities, hierarchical routing from the recovered
     /// routes, a frozen recipe, `Persist`.
-    fn plan_admission<'o>(
+    fn plan_admission(
         &self,
         session: usize,
         publish_origin: (ConnectionGeneration, u64),
         packet: &InboundPacket,
         draft: &mut Draft,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<Change, Stop> {
         let InboundPacket::Publish {
             qos,
@@ -4616,7 +4577,7 @@ impl Owner {
         // a publication that matched receivers is not "unmatched", even
         // when the bound skipped every one of them.
         let matched = selected.len();
-        let queue = self.plan_queue(&mut selected, oracle.as_deref());
+        let queue = self.plan_queue(&mut selected);
         let connected = self.take_connected(&mut selected, *retain);
         let targets = selected.len();
         if !fits(topic.len(), limits.max_topic_bytes)
@@ -4744,7 +4705,7 @@ impl Owner {
         } else {
             let bytes = || pubsub::carried_bytes(topic, payload, properties.as_deref());
             let kept = (*retain, expiry.is_some());
-            self.plan_claims(&selected, kept, length, bytes, oracle)
+            self.local_claims(&selected, kept, bytes())
         };
         // The command's payload is the PUBLISH's own, moved in once the step
         // is committed (`Owner::lend_admitted_payload`).
@@ -4802,7 +4763,6 @@ impl Owner {
         let in_flight = match submitted {
             Ok(in_flight) => in_flight,
             Err(stop) => {
-                Self::roll_back_claims(oracle, &inline_claims);
                 return Err(stop);
             }
         };
@@ -4910,60 +4870,6 @@ impl Owner {
         })
     }
 
-    /// The claims that the commit of a message for `selected` makes, and the
-    /// receivers without one. The message has `retain` and expires or not, its
-    /// payload has `length` bytes, and it counts for `bytes`.
-    fn plan_claims<'o>(
-        &self,
-        selected: &routing::Selection,
-        (retain, expires): (bool, bool),
-        length: u64,
-        bytes: impl FnOnce() -> u64,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
-    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<Unclaimed>>) {
-        if !self.delegated_deliveries {
-            return self.local_claims(selected, (retain, expires), bytes());
-        }
-        if selected.len() > 0
-            && self.inline_claims_globally_allowed()
-            && let Some(oracle) = oracle.as_deref_mut()
-        {
-            self.delegated_claims(selected, (retain, expires), length, oracle)
-        } else {
-            (InlineClaimPlans::None, Self::unclaimed_of(selected))
-        }
-    }
-
-    /// The inline claims the shards reserve for an admission: one for
-    /// each QoS 1 or 2 target that may be claimed (`session_claimable`)
-    /// and whose shard grants the reservation. The other targets are read
-    /// from the store after the commit.
-    fn delegated_claims(
-        &self,
-        selected: &routing::Selection,
-        (retain, expires): (bool, bool),
-        length: u64,
-        oracle: &mut dyn InlineClaimOracle,
-    ) -> (InlineClaimPlans, Option<alloc::boxed::Box<Unclaimed>>) {
-        let mut plans = alloc::vec::Vec::with_capacity(selected.len());
-        let mut read = alloc::vec::Vec::new();
-        for (idx, target) in selected.iter().enumerate() {
-            if target.qos != Qos::AtMostOnce
-                && self.session_claimable(target.session)
-                && let Ok(target_index) = u16::try_from(idx)
-                && let Some(place) = oracle.try_reserve(target.session, target.qos, length, expires)
-            {
-                plans.push(InlineClaimPlan::new(target_index, target, retain, place));
-            } else {
-                read.push(FromStore::from(target));
-            }
-        }
-        (
-            InlineClaimPlans::from_vec(plans),
-            Unclaimed::boxed(read, alloc::vec::Vec::new()),
-        )
-    }
-
     /// The inline claims the owner plans when it keeps its deliveries:
     /// the only target when it can be claimed or, with several targets,
     /// each one that can while the delivery table has a free row and the
@@ -5061,26 +4967,6 @@ impl Owner {
         ),
     ) -> Result<(), CoreFault> {
         let (topic, payload, expiry, properties) = message;
-        if self.delegated_deliveries {
-            let plans = claims.as_slice();
-            let mut claims = alloc::vec::Vec::with_capacity(plans.len());
-            for plan in plans {
-                *self
-                    .delegated_inline_by_session
-                    .get_or_insert_default(plan.target) += 1;
-                claims.push(plan.of(publication, operation));
-            }
-            let batch = DelegatedInlineBatch {
-                operation,
-                topic,
-                payload,
-                expiry,
-                properties,
-                claims,
-            };
-            self.delegated_inline_by_op.insert(operation, batch);
-            return Ok(());
-        }
         for &keep in kept {
             self.apply_keep(
                 operation,
@@ -5117,13 +5003,6 @@ impl Owner {
         Ok(())
     }
 
-    /// The claims of `operation` have an unknown outcome from now on.
-    fn claims_unknown(&mut self, operation: OperationId) {
-        if self.delegated_inline_by_op.contains_key(&operation) {
-            self.delegated_inline_unknown.insert(operation);
-        }
-    }
-
     /// Whether the command `operation`, of a PUBLISH or of a Will, has no answer
     /// and its deadline has not passed.
     fn is_submitted(&self, operation: OperationId) -> bool {
@@ -5144,24 +5023,7 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<(), Stop> {
         draft.inline_outcome = self.plan_inline_claim_result(operation, committed, draft)?;
-        if self.delegated_deliveries && self.delegated_inline_by_op.contains_key(&operation) {
-            draft.delegated_inline_resolved = Some((operation, committed));
-        }
         Ok(())
-    }
-
-    /// Gives back to the shards the identifiers they reserved for the
-    /// inline claims of a plan that is refused. Without shards nothing
-    /// was reserved.
-    fn roll_back_claims<'o>(
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
-        plans: &InlineClaimPlans,
-    ) {
-        if let Some(oracle) = oracle.as_deref_mut() {
-            for plan in plans.as_slice() {
-                oracle.rollback(plan.target, plan.packet_id);
-            }
-        }
     }
 
     /// A PUBREL whose release cannot be submitted for a temporary lack:
@@ -5986,10 +5848,9 @@ impl Owner {
         // acknowledgement released brings such a receipt.
         //
         // A failed write is terminal for its frame only. The connection
-        // ends when its transport's close is applied (at K >= 1, on a
-        // shard, at the detach fence), after the packets already read
-        // from it: an acknowledgement read before the failure is still
-        // received (MQTT-4.3.2-3, MQTT-4.4.0-1).
+        // ends when its transport's close is applied, after the packets
+        // already read from it: an acknowledgement read before the failure
+        // is still received (MQTT-4.3.2-3, MQTT-4.4.0-1).
         let current = self.connection_of(connection.session) == Some(connection.generation);
         if (failed || completed)
             && let Some((slot, Some(finished))) = ended
@@ -6144,11 +6005,7 @@ impl Owner {
     /// Applies a planned transition's state mutations. The caller dispatches or
     /// publishes `draft.effects` immediately afterward so this body stays
     /// non-generic across concrete sinks.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the step hands the apply its plan, revision, input and dispatch mode explicitly"
-    )]
-    fn apply_draft<'o>(
+    fn apply_draft(
         &mut self,
         draft: &mut Draft,
         change: &mut Change,
@@ -6156,7 +6013,6 @@ impl Owner {
         input: &mut Option<Input>,
         reservation: Option<EffectReservation>,
         use_direct_sink: bool,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<Progress, CoreFault> {
         // The draft's fields are read where the plan left them: nothing
         // below writes the draft.
@@ -6248,12 +6104,12 @@ impl Owner {
         };
         // The answer of a Will frees more than the places of its copies.
         let of_will = matches!(&*change, Change::Will(_));
-        self.apply_change(change, digest, input, oracle)?;
+        self.apply_change(change, digest, input)?;
         if let Some((connection, effect)) = passed {
             self.frames_passed(connection, effect);
         }
         if let Some((operation, queue)) = draft.queue_planned.take() {
-            self.apply_queue(operation, *queue, oracle);
+            self.apply_queue(operation, *queue);
         }
         if let Some((effect, connection, frame)) = lent {
             Self::emit_lent_qos0(draft, effect, connection, frame, input)?;
@@ -6269,7 +6125,6 @@ impl Owner {
             && (draft.closed.is_some()
                 || draft.released.is_some()
                 || inline_outcome.is_some()
-                || draft.delegated_inline_resolved.is_some()
                 || draft.non_inline_resolved.is_some()
                 || draft.receipt_issued.is_some()
                 || draft.receipt_consumed.is_some()
@@ -6284,34 +6139,6 @@ impl Owner {
                 .is_some_and(|(op, _)| self.non_inline_targets_by_op.contains_key(op));
         if let Some(outcome) = inline_outcome.take() {
             self.apply_inline_claim_outcome(outcome, has_non_inline)?;
-        }
-        if let Some((operation, committed)) = draft.delegated_inline_resolved
-            && let Some(batch) = self.delegated_inline_by_op.remove(&operation)
-        {
-            if !self.delegated_inline_unknown.is_empty() {
-                self.delegated_inline_unknown.remove(&operation);
-            }
-            for claim in &batch.claims {
-                if let Some(count) = self.delegated_inline_by_session.get_mut(&claim.target) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        self.delegated_inline_by_session.remove(&claim.target);
-                    }
-                }
-            }
-            if committed {
-                self.last_delegated_committed = Some(batch);
-                if !has_non_inline {
-                    self.last_step_may_unblock_work = false;
-                }
-            } else {
-                if let Some(oracle_ref) = oracle.as_deref_mut() {
-                    for claim in &batch.claims {
-                        oracle_ref.rollback(claim.target, claim.packet_id);
-                    }
-                }
-                self.last_delegated_rejected = Some(batch);
-            }
         }
         if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, Unclaimed { read, kept })) =
@@ -6333,11 +6160,6 @@ impl Owner {
                     }
                 }
                 if committed {
-                    if self.delegated_deliveries
-                        && let Some(oracle_ref) = oracle.as_deref_mut()
-                    {
-                        oracle_ref.mark_ineligible(target);
-                    }
                     // A target retired meanwhile owes nothing.
                     if self.session_by_id.contains_key(&target) {
                         self.mark_session_dirty_from(target, publication);
@@ -6385,18 +6207,6 @@ impl Owner {
             }
             self.remember_closed(connection)?;
         }
-        if !self.pubsub.qos0_holds_told.is_empty()
-            && let Some(oracle) = oracle.as_deref_mut()
-        {
-            for (session, stored, awaits) in self.pubsub.qos0_holds_told.drain(..) {
-                // From this step on, the session is read from the store before
-                // anything of it is claimed.
-                if stored {
-                    oracle.mark_ineligible(session);
-                }
-                oracle.hold_qos0(session, stored, awaits);
-            }
-        }
         self.counters = draft.counters;
         self.revision = revision;
         Ok(draft.progress)
@@ -6404,12 +6214,11 @@ impl Owner {
 
     /// Applies the planned change, taken out of the place where the plan
     /// left it. `digest`: what the message of an admission at QoS 2 says.
-    fn apply_change<'o>(
+    fn apply_change(
         &mut self,
         change: &mut Change,
         digest: Option<MessageDigest>,
         input: &mut Option<Input>,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<(), CoreFault> {
         const STALE: CoreFault = CoreFault::StalePlan;
         match core::mem::replace(change, Change::Nothing) {
@@ -6425,7 +6234,7 @@ impl Owner {
                     self.will_stored_released();
                 }
             }
-            Change::Will(change) => self.apply_will(*change, oracle)?,
+            Change::Will(change) => self.apply_will(*change)?,
             Change::Nothing => {
                 self.last_step_may_unblock_work = false;
                 self.last_step_absorbed = true;
@@ -6553,11 +6362,6 @@ impl Owner {
                     {
                         if at_qos0 {
                             self.pubsub.stored_qos0.add_one(target);
-                        }
-                        if self.delegated_deliveries
-                            && let Some(oracle_ref) = oracle.as_deref_mut()
-                        {
-                            oracle_ref.mark_ineligible(target);
                         }
                         self.mark_session_dirty(target, false);
                     }
@@ -6692,14 +6496,8 @@ impl Owner {
                 else {
                     return Err(STALE);
                 };
-                let unknown_now = in_flight.phase == CommandPhase::Submitted
-                    && phase == CommandPhase::Indeterminate;
-                let operation = in_flight.operation;
                 in_flight.still_unknown(phase, resolution, armed);
                 self.index_slot_state(slot);
-                if unknown_now {
-                    self.claims_unknown(operation);
-                }
             }
             Change::ReleaseDeferred { slot, refused } => {
                 if self.slots.get(slot).is_none() {
@@ -6970,7 +6768,7 @@ impl Owner {
                 max_topic_bytes,
                 max_payload_bytes,
             } => {
-                self.limits = Some(ShardLimits {
+                self.limits = Some(RecoveredLimits {
                     max_targets: *max_targets_per_admission,
                     max_topic_bytes: *max_topic_bytes,
                     max_payload_bytes: *max_payload_bytes,

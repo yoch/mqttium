@@ -3,9 +3,9 @@ index 07edabac3..8e69d6cad 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 @@ -906,6 +906,9 @@ pub(super) struct State {
+     pub(super) discovery_owed: BTreeSet<SessionId>,
+     /// The sessions whose lane is closed, or will be when they come back.
      pub(super) qos0_holds: BTreeMap<SessionId, Qos0Hold>,
-     /// What a coordinator has not told its shards yet (`Owner::hold_qos0`).
-     pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, bool, bool)>,
 +    /// MUTANT MQTT-3.10.4-3: the deliveries started before an UNSUBSCRIBE
 +    /// of their session, abandoned.
 +    abandoned: BTreeSet<DeliveryId>,
@@ -13,9 +13,9 @@ index 07edabac3..8e69d6cad 100644
      pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
      /// The subscription changes that are with the store.
 @@ -1179,6 +1182,7 @@ impl State {
+             stored_qos0: Counts(SegmentedMap::with_limit(max_sessions)),
              discovery_owed: BTreeSet::new(),
              qos0_holds: BTreeMap::new(),
-             qos0_holds_told: alloc::vec::Vec::new(),
 +            abandoned: BTreeSet::new(),
              pending_non_inline_pubs: BTreeSet::new(),
              changes: super::changes::Changes::new(),

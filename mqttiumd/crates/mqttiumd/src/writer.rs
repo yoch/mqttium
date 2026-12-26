@@ -1443,18 +1443,6 @@ impl Mirror {
     }
 }
 
-/// Dedicated SPSC request/reply store handle for one `DeliveryShard` owner
-/// (`LogicalOwnerId(1 + shard_index)`). Shares the writer thread's single
-/// request `Wake` so commands from all owners coalesce into one group commit
-/// while replies return on each owner's independent bounded channel.
-pub struct ShardStoreHandle {
-    pub sender: crate::wake::Signalled<Request>,
-    pub receiver: crate::wake::LaneReceiver<Response>,
-    pub control_sender: crate::wake::Signalled<ControlRequest>,
-    pub control_receiver: crate::wake::LaneReceiver<ControlResponse>,
-    pub wake: crate::wake::Wake,
-}
-
 struct OwnerLane {
     rx: crate::wake::LaneReceiver<Request>,
     rtx: crate::wake::LaneSender<Response>,
@@ -1464,7 +1452,6 @@ struct OwnerLane {
     pending: VecDeque<Response>,
     pending_control: VecDeque<ControlResponse>,
     staged_control: Option<ControlRequest>,
-    closed: bool,
 }
 
 impl OwnerLane {
@@ -1484,11 +1471,12 @@ impl OwnerLane {
             pending: VecDeque::new(),
             pending_control: VecDeque::new(),
             staged_control: None,
-            closed: false,
         }
     }
 }
 
+#[cfg(test)]
+pub(crate) type SteppedExit = Arc<std::sync::Mutex<Option<Result<(), Failure>>>>;
 pub struct Writer {
     pub sender: crate::wake::Signalled<Request>,
     pub receiver: crate::wake::LaneReceiver<Response>,
@@ -1513,24 +1501,11 @@ pub struct Writer {
     /// before it reads any lane: a writer that ended with it clear never
     /// took a command (`Self::entered_its_loop`).
     entered: Arc<AtomicBool>,
-    shard_handles: Vec<ShardStoreHandle>,
-    /// Close the request and control lanes of every delivery shard
-    /// (`Self::close_shard_lanes`).
-    shard_closers: Vec<ShardLaneCloser>,
     handle: Option<JoinHandle<Result<(), Failure>>>,
     /// A stepped writer's exit, recorded where its thread would return it:
     /// such a writer has finished once it is recorded.
     #[cfg(test)]
-    stepped: Option<crate::delivery_shard::SteppedExit>,
-}
-
-#[cfg(test)]
-thread_local! {
-    /// What a test does in `Writer::close_shard_lanes` of its thread once
-    /// the lanes of the shard of the given index are closed, before the
-    /// next shard's.
-    pub(crate) static BETWEEN_SHARD_LANE_CLOSES: std::cell::RefCell<Option<LaneCloseSeam>> =
-        const { std::cell::RefCell::new(None) };
+    stepped: Option<SteppedExit>,
 }
 
 #[cfg(test)]
@@ -1553,30 +1528,6 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// What a test does between two shard lane closes
-/// (`BETWEEN_SHARD_LANE_CLOSES`), given the index of the shard just closed.
-#[cfg(test)]
-pub(crate) type LaneCloseSeam = Box<dyn FnMut(usize)>;
-
-/// Runs the seam of `BETWEEN_SHARD_LANE_CLOSES`, if a test set one.
-#[cfg(test)]
-fn between_shard_lane_closes(index: usize) {
-    BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
-        if let Some(seam) = seam.borrow_mut().as_mut() {
-            seam(index);
-        }
-    });
-}
-
-#[cfg(not(test))]
-#[inline(always)]
-fn between_shard_lane_closes(_index: usize) {}
-
-/// The two lanes a delivery shard submits on, closable by the coordinator.
-struct ShardLaneCloser {
-    requests: crate::wake::LaneCloser<Request>,
-    controls: crate::wake::LaneCloser<ControlRequest>,
-}
 impl Writer {
     pub fn spawn(
         path: PathBuf,
@@ -1595,7 +1546,6 @@ impl Writer {
             None,
             false,
             StorageMode::Durable,
-            0,
         )
     }
 
@@ -1616,63 +1566,10 @@ impl Writer {
             None,
             false,
             StorageMode::Durable,
-            0,
         )
     }
 
-    /// `spawn_with_clock` with `extra_owners` delivery shards (tests).
-    #[cfg(test)]
-    pub(crate) fn spawn_sharded_with_clock(
-        path: PathBuf,
-        events: Events,
-        hooks: Hooks,
-        cancel: Arc<AtomicBool>,
-        clock: Arc<dyn SessionClock>,
-        extra_owners: usize,
-    ) -> Result<Self, Failure> {
-        Self::spawn_bound(
-            path,
-            events,
-            hooks,
-            cancel,
-            clock,
-            false,
-            None,
-            false,
-            StorageMode::Durable,
-            extra_owners,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_configured_sharded(
-        path: PathBuf,
-        events: Events,
-        hooks: Hooks,
-        cancel: Arc<AtomicBool>,
-        policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
-        require_existing: bool,
-        storage_mode: StorageMode,
-        extra_owners: usize,
-    ) -> Result<Self, Failure> {
-        Self::spawn_with_access(
-            path,
-            events,
-            hooks,
-            cancel,
-            policy,
-            require_existing,
-            storage_mode,
-            extra_owners,
-            None,
-            mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
-            limits(STORED_BYTES).into(),
-            ClockStart::DEFAULT,
-        )
-    }
-
-    /// [`Writer::spawn_configured_sharded`] whose store serves its retained
+    /// [`Writer::spawn_configured`] whose store serves its retained
     /// replay under `access` from its first command (`None`: allow-all),
     /// a `log` store checkpointing at `log_checkpoint_bytes`.
     #[allow(clippy::too_many_arguments)]
@@ -1684,7 +1581,6 @@ impl Writer {
         policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
         require_existing: bool,
         storage_mode: StorageMode,
-        extra_owners: usize,
         access: Option<mqttiumd_contract::access::SharedAccess>,
         log_checkpoint_bytes: u64,
         limits: RunLimits,
@@ -1701,65 +1597,11 @@ impl Writer {
             policy,
             require_existing,
             storage_mode,
-            extra_owners,
             access,
             log_checkpoint_bytes,
             limits,
             clock_start,
         )
-    }
-
-    /// Closes every delivery shard's request and control lane to the shard:
-    /// from here on a shard, even one left running past its deadline, can
-    /// submit nothing to this writer. What the lanes already hold is still
-    /// the writer's to read.
-    pub(crate) fn close_shard_lanes(&self) {
-        for (index, lanes) in self.shard_closers.iter().enumerate() {
-            lanes.requests.close();
-            self.trace_close(index, "request");
-            lanes.controls.close();
-            self.trace_close(index, "control");
-            between_shard_lane_closes(index);
-        }
-    }
-
-    /// The coordinator's record of the close of the lane of `kind` of the
-    /// shard at `index`, whose owner is `index + 1` (the owner lane 0 is the
-    /// coordinator's), with the closed shard lanes counted on the lanes.
-    fn trace_close(&self, index: usize, kind: &'static str) {
-        crate::model_trace::emit(|| {
-            Some(
-                crate::model_trace::Record::new(
-                    crate::model_trace::Actor::Coord,
-                    "CloseLane",
-                    serde_json::json!({ "closed": self.closed_shard_lanes() }),
-                )
-                .shard(index as u64 + 1)
-                .kind(kind),
-            )
-        });
-    }
-
-    /// The shard lanes that refuse their senders, read on the lanes, as
-    /// (owner, kind): the shard at `index` is the owner `index + 1`
-    /// (`model-trace` records).
-    pub(crate) fn closed_shard_lanes(&self) -> Vec<(u64, &'static str)> {
-        let mut closed = Vec::new();
-        for (index, lanes) in self.shard_closers.iter().enumerate() {
-            let owner = index as u64 + 1;
-            if lanes.requests.is_closed() {
-                closed.push((owner, "request"));
-            }
-            if lanes.controls.is_closed() {
-                closed.push((owner, "control"));
-            }
-        }
-        closed
-    }
-
-    /// Takes the dedicated `ShardStoreHandle`s created for `extra_owners`.
-    pub(crate) fn take_shard_handles(&mut self) -> Vec<ShardStoreHandle> {
-        std::mem::take(&mut self.shard_handles)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1773,7 +1615,6 @@ impl Writer {
         policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
         require_existing: bool,
         storage_mode: StorageMode,
-        extra_owners: usize,
     ) -> Result<Self, Failure> {
         Self::spawn_bound_with(
             path,
@@ -1785,7 +1626,6 @@ impl Writer {
             policy,
             require_existing,
             storage_mode,
-            extra_owners,
             None,
             mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             limits(STORED_BYTES).into(),
@@ -1804,7 +1644,6 @@ impl Writer {
         policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
         require_existing: bool,
         storage_mode: StorageMode,
-        extra_owners: usize,
         access: Option<mqttiumd_contract::access::SharedAccess>,
         log_checkpoint_bytes: u64,
         limits: RunLimits,
@@ -1820,7 +1659,6 @@ impl Writer {
             policy,
             require_existing,
             storage_mode,
-            extra_owners,
         )?;
         start.access = access;
         start.log_checkpoint_bytes = log_checkpoint_bytes;
@@ -1852,7 +1690,6 @@ impl Writer {
         policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
         require_existing: bool,
         storage_mode: StorageMode,
-        extra_owners: usize,
     ) -> Result<(Self, WriterStart), Failure> {
         let (mut writer, start) = Self::unspawned(
             path,
@@ -1864,7 +1701,6 @@ impl Writer {
             policy,
             require_existing,
             storage_mode,
-            extra_owners,
         )?;
         writer.stepped = Some(Arc::default());
         Ok((writer, start))
@@ -1873,7 +1709,7 @@ impl Writer {
     /// Where the caller of a stepped writer records the result of its
     /// last step's `WriterTurn::Exit`, as the thread returns it.
     #[cfg(test)]
-    pub(crate) fn stepped_exit_cell(&self) -> crate::delivery_shard::SteppedExit {
+    pub(crate) fn stepped_exit_cell(&self) -> SteppedExit {
         Arc::clone(self.stepped.as_ref().expect("a stepped writer"))
     }
 
@@ -1889,7 +1725,6 @@ impl Writer {
         policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
         require_existing: bool,
         storage_mode: StorageMode,
-        extra_owners: usize,
     ) -> Result<(Self, WriterStart), Failure> {
         let _ = &hooks;
         if !hooks.supports_store(storage_mode) {
@@ -1923,29 +1758,7 @@ impl Writer {
         let entered = Arc::new(AtomicBool::new(false));
         let worker_entered = Arc::clone(&entered);
 
-        let mut lanes = Vec::with_capacity(1 + extra_owners);
-        lanes.push(OwnerLane::new(rx, rtx, crx, cctx, wake.clone()));
-        let mut shard_handles = Vec::with_capacity(extra_owners);
-        let mut shard_closers = Vec::with_capacity(extra_owners);
-        for _ in 0..extra_owners {
-            let swake = crate::wake::Wake::new();
-            let (stx, srx) = crate::wake::signalled_with_space(QUEUE, &requests, &swake);
-            let (srtx, srrx) = crate::wake::bounded_with_space(QUEUE * 2, &requests);
-            let (sctx, scrx) = crate::wake::signalled_with_space(CONTROL_QUEUE, &requests, &swake);
-            shard_closers.push(ShardLaneCloser {
-                requests: srx.closer(),
-                controls: scrx.closer(),
-            });
-            let (scctx, sccrx) = crate::wake::bounded_with_space(CONTROL_QUEUE, &requests);
-            lanes.push(OwnerLane::new(srx, srtx, scrx, scctx, swake.clone()));
-            shard_handles.push(ShardStoreHandle {
-                sender: stx,
-                receiver: srrx,
-                control_sender: sctx,
-                control_receiver: sccrx,
-                wake: swake,
-            });
-        }
+        let lane = OwnerLane::new(rx, rtx, crx, cctx, wake.clone());
         Ok((
             Self {
                 sender: tx,
@@ -1960,8 +1773,6 @@ impl Writer {
                 mirror,
                 lifecycle_resolve_pending,
                 entered,
-                shard_handles,
-                shard_closers,
                 handle: None,
                 #[cfg(test)]
                 stepped: None,
@@ -1976,7 +1787,7 @@ impl Writer {
                 btx,
                 opening,
                 ending,
-                lanes,
+                lane,
                 requests,
                 save,
                 events,
@@ -2042,7 +1853,7 @@ pub(crate) struct WriterStart {
     opening: Progress,
     /// Counts what the writer completes at the stop (`Writer::ending`).
     ending: Progress,
-    lanes: Vec<OwnerLane>,
+    lane: OwnerLane,
     requests: crate::wake::Wake,
     save: crate::signals::Request,
     events: Events,
@@ -2113,7 +1924,7 @@ impl WriterStart {
             btx,
             opening,
             ending,
-            lanes,
+            lane,
             requests,
             save,
             events,
@@ -2180,7 +1991,7 @@ impl WriterStart {
         };
         Some(WriterLoop {
             store,
-            lanes,
+            lane,
             requests,
             save,
             events,
@@ -2197,7 +2008,6 @@ impl WriterStart {
             deferred_reads: VecDeque::new(),
             pages_time: Duration::ZERO,
             rx_buf: VecDeque::new(),
-            shard_rr: 0,
             cancel_announced: false,
             ending,
             #[cfg(feature = "test-hooks")]
@@ -2332,7 +2142,7 @@ impl WriterTurn {
 /// thread owned once its store was open.
 pub(crate) struct WriterLoop {
     store: StoreBackend,
-    lanes: Vec<OwnerLane>,
+    lane: OwnerLane,
     /// Signalled by every request lane; the writer waits on it.
     requests: crate::wake::Wake,
     /// Raised for an image now (`Writer::save`).
@@ -2352,12 +2162,11 @@ pub(crate) struct WriterLoop {
     members: Vec<Member>,
     /// The pages asked for and not read yet, in order. The core has one page
     /// at most on its way for each session (`permits::Pool::Page`).
-    deferred_reads: VecDeque<(usize, EffectId, Effect)>,
+    deferred_reads: VecDeque<(EffectId, Effect)>,
     /// How long the pages may take between two commits: as long as the last
     /// commit, `PAGES_MOST` at most.
     pages_time: Duration,
     rx_buf: VecDeque<Request>,
-    shard_rr: usize,
     /// The coordinator was signalled for the cancel flag (`announce_cancel`).
     cancel_announced: bool,
     /// What the stop completed (`Writer::ending`).
@@ -2378,7 +2187,7 @@ impl WriterLoop {
     /// The replies published to the coordinator that it has not read.
     #[cfg(test)]
     pub(crate) fn coordinator_replies_queued(&self) -> usize {
-        self.lanes[0].rtx.queued()
+        self.lane.rtx.queued()
     }
 
     /// Whether the writer has taken `Request::Stop`.
@@ -2428,7 +2237,7 @@ impl WriterLoop {
     pub(crate) fn announce_cancel(&mut self) {
         if !self.cancel_announced && self.cancel.load(Ordering::Relaxed) {
             self.cancel_announced = true;
-            self.lanes[0].wake.wake();
+            self.lane.wake.wake();
         }
     }
 
@@ -2437,7 +2246,7 @@ impl WriterLoop {
     pub(crate) fn turn(&mut self) -> WriterTurn {
         let WriterLoop {
             store,
-            lanes,
+            lane,
             save,
             events,
             hooks,
@@ -2453,7 +2262,6 @@ impl WriterLoop {
             deferred_reads,
             pages_time,
             rx_buf,
-            shard_rr,
             ending,
             #[cfg(feature = "test-hooks")]
             duplicate_control,
@@ -2483,7 +2291,7 @@ impl WriterLoop {
         // An answer left: from the stop on, a step of the store, whether it
         // is a commit or a refusal (`Writer::ending`).
         let mut answered = false;
-        for (idx, lane) in lanes.iter_mut().enumerate() {
+        {
             // Tests: the effects whose answers this flush transferred.
             #[cfg(test)]
             let mut answers: Vec<_> = lane
@@ -2491,19 +2299,14 @@ impl WriterLoop {
                 .iter()
                 .map(control_answer_for_test)
                 .collect();
-            let mut woke = match hand_over_control(idx, lane) {
+            let mut woke = match hand_over_control(lane) {
                 Ok(woke) => woke,
-                Err(OwnerGone) if idx == 0 => {
+                Err(OwnerGone) => {
                     return WriterTurn::Exit(if *stopping {
                         std::mem::replace(stop_result, Ok(()))
                     } else {
                         store.last_image(events, ending)
                     });
-                }
-                Err(OwnerGone) => {
-                    lane.closed = true;
-                    lane.pending_control.clear();
-                    false
                 }
             };
             stalled |= !lane.pending_control.is_empty();
@@ -2516,7 +2319,7 @@ impl WriterLoop {
             // transferred in one batch lock per owner.
             if !lane.pending.is_empty() {
                 #[cfg(feature = "model-trace")]
-                let traced = trace_releases(idx, &lane.pending);
+                let traced = trace_releases(0, &lane.pending);
                 #[cfg(test)]
                 let answering: Vec<_> = lane.pending.iter().map(answer_for_test).collect();
                 match lane.rtx.try_send_drain(&mut lane.pending) {
@@ -2535,15 +2338,11 @@ impl WriterLoop {
                         }
                     }
                     None => {
-                        if idx == 0 {
-                            return WriterTurn::Exit(if *stopping {
-                                std::mem::replace(stop_result, Ok(()))
-                            } else {
-                                store.last_image(events, ending)
-                            });
-                        }
-                        lane.closed = true;
-                        lane.pending.clear();
+                        return WriterTurn::Exit(if *stopping {
+                            std::mem::replace(stop_result, Ok(()))
+                        } else {
+                            store.last_image(events, ending)
+                        });
                     }
                 }
             }
@@ -2560,16 +2359,16 @@ impl WriterLoop {
         if std::mem::take(&mut answered) && cancel.load(Ordering::Relaxed) {
             ending.completed();
         }
-        if *stopping && lanes[0].pending.is_empty() {
+        if *stopping && lane.pending.is_empty() {
             return WriterTurn::Exit(std::mem::replace(stop_result, Ok(())));
         }
         // Even a completely unread ordinary result lane cannot prevent
         // a reserved receipt closure from committing and replying.
         #[cfg(feature = "test-hooks")]
-        if lanes[0].pending_control.is_empty()
+        if lane.pending_control.is_empty()
             && let Some(dup) = duplicate_control.take()
         {
-            lanes[0].pending_control.push_back(dup);
+            lane.pending_control.push_back(dup);
         }
         // The reserved lane does not wait for the business lane:
         // every control request queued now is served in this pass
@@ -2582,10 +2381,10 @@ impl WriterLoop {
         // for another pass: what it left queued may have spent its
         // signal before this pass.
         let mut session = SessionCommands::default();
-        for (idx, lane) in lanes.iter_mut().enumerate() {
+        {
             let mut budget = CONTROL_QUEUE;
             loop {
-                if lane.closed || !lane.pending_control.is_empty() {
+                if !lane.pending_control.is_empty() {
                     break;
                 }
                 if budget == 0 {
@@ -2601,22 +2400,21 @@ impl WriterLoop {
                 };
                 match next_req {
                     Ok(ControlRequest::Lifecycle(effect, permit))
-                        if idx == 0 && group > 1 && joins_a_group(effect.effect()) =>
+                        if group > 1 && joins_a_group(effect.effect()) =>
                     {
                         // The ordinary commands keep half of each commit.
                         more |= session.take(effect, permit, lane, group / 2);
                         break;
                     }
                     Ok(request) => {
-                        let _resolve_done = (idx == 0
-                            && matches!(
-                                &request,
-                                ControlRequest::Lifecycle(e, _)
-                                    if matches!(
-                                        e.effect(),
-                                        Effect::ResolveAndFence { .. }
-                                    )
-                            ))
+                        let _resolve_done = matches!(
+                            &request,
+                            ControlRequest::Lifecycle(e, _)
+                                if matches!(
+                                    e.effect(),
+                                    Effect::ResolveAndFence { .. }
+                                )
+                        )
                         .then(|| ResolveCreditRelease {
                             pending: worker_resolve_pending,
                             wake: &lane.wake,
@@ -2625,7 +2423,7 @@ impl WriterLoop {
                         drop(_resolve_done);
                         worker_mirror.follow(store);
                         #[cfg(feature = "test-hooks")]
-                        if idx == 0 {
+                        {
                             if let ControlResponse::Collected {
                                 collection,
                                 result: Ok(ReceiptCollectionReply::Applied { .. }),
@@ -2664,7 +2462,7 @@ impl WriterLoop {
                             }
                         }
                         #[cfg(feature = "model-trace")]
-                        let traced = trace_transfer(idx, &reply);
+                        let traced = trace_transfer(&reply);
                         match lane.cctx.try_send(reply) {
                             Ok(()) => {
                                 #[cfg(feature = "model-trace")]
@@ -2678,27 +2476,21 @@ impl WriterLoop {
                                 any_control_pending = true;
                             }
                             Err(TrySendError::Disconnected(_)) => {
-                                if idx == 0 {
-                                    return WriterTurn::Exit(if *stopping {
-                                        std::mem::replace(stop_result, Ok(()))
-                                    } else {
-                                        store.last_image(events, ending)
-                                    });
-                                }
-                                lane.closed = true;
+                                return WriterTurn::Exit(if *stopping {
+                                    std::mem::replace(stop_result, Ok(()))
+                                } else {
+                                    store.last_image(events, ending)
+                                });
                             }
                         }
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        if idx == 0 {
-                            return WriterTurn::Exit(if *stopping {
-                                std::mem::replace(stop_result, Ok(()))
-                            } else {
-                                store.last_image(events, ending)
-                            });
-                        }
-                        lane.closed = true;
+                        return WriterTurn::Exit(if *stopping {
+                            std::mem::replace(stop_result, Ok(()))
+                        } else {
+                            store.last_image(events, ending)
+                        });
                     }
                 }
             }
@@ -2710,14 +2502,14 @@ impl WriterLoop {
             ending.completed();
         }
         members.clear();
-        type NonGroupItem = (usize, Result<(EffectId, Effect), Request>);
+        type NonGroupItem = Result<(EffectId, Effect), Request>;
         let mut other: Option<NonGroupItem> = None;
         let mut wide = None;
         let mut coord_closed = false;
         let mut waits = false;
         // Answers that the coordinator does not read, and a stop, hold the
         // ordinary commands only.
-        let ordinary = !*stopping && (lanes.len() > 1 || lanes[0].pending.is_empty());
+        let ordinary = !*stopping && (lane.pending.is_empty());
         if ordinary {
             // Consecutive Persist commands across all owners commit
             // as one group transaction, behind the session commands of the
@@ -2725,8 +2517,7 @@ impl WriterLoop {
             // run immediately after the group commit so they see all
             // newly committed rows without shattering the batch.
             let room = group - session.commands.len();
-            let lane_count = lanes.len();
-            if lanes[0].pending.is_empty()
+            if lane.pending.is_empty()
                 && let Some(Request::Effect(effect)) =
                     rx_buf.pop_front_if(|request| is_wide_request(request))
             {
@@ -2735,10 +2526,10 @@ impl WriterLoop {
                 // session commands, as a group is of another: the pages not
                 // read yet come after it.
                 wide = Some(effect.into_parts());
-            } else if lane_count == 1 {
+            } else {
                 if rx_buf.len() < room {
                     let want = room - rx_buf.len();
-                    let (_, disconnected) = lanes[0].rx.drain_into_deque(rx_buf, want);
+                    let (_, disconnected) = lane.rx.drain_into_deque(rx_buf, want);
                     if disconnected && rx_buf.is_empty() {
                         coord_closed = true;
                     }
@@ -2746,7 +2537,7 @@ impl WriterLoop {
                 while members.len() < room && deferred_reads.len() < QUEUE {
                     let Some(request) = rx_buf.pop_front() else {
                         let (taken, disconnected) =
-                            lanes[0].rx.drain_into_deque(rx_buf, room - members.len());
+                            lane.rx.drain_into_deque(rx_buf, room - members.len());
                         if taken == 0 {
                             if disconnected {
                                 coord_closed = true;
@@ -2766,147 +2557,22 @@ impl WriterLoop {
                             (effect, Effect::Persist { command })
                                 if group > 1 && !command.recipe.get().is_wide() =>
                             {
-                                members.push(Member {
-                                    owner_idx: 0,
-                                    effect,
-                                    command,
-                                });
+                                members.push(Member { effect, command });
                             }
                             (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                deferred_reads.push_back((0, effect, work));
+                                deferred_reads.push_back((effect, work));
                             }
                             (effect, work) => {
-                                other = Some((0, Ok((effect, work))));
+                                other = Some(Ok((effect, work)));
                                 break;
                             }
                         },
                         request => {
-                            other = Some((0, Err(request)));
+                            other = Some(Err(request));
                             break;
                         }
                     }
                 }
-            } else {
-                // Drain-first multi-owner scheduling: delivery shards
-                // (`1..lane_count`) release store references and
-                // Receive Maximum slots (`FinishDelivery`), whereas
-                // Coordinator (`0`) allocates `1..N` references per
-                // admission. Drain shards first up to `shard_budget`,
-                // reserve `coord_reserve` slots for Coordinator so
-                // publishers never starve, then backfill any unused
-                // slots from shards.
-                let shard_count = lane_count - 1;
-                let coord_reserve = (room / 8).clamp(8, 64).min(room);
-                let shard_budget = room - coord_reserve;
-                let drain_shards = |lanes: &mut [OwnerLane],
-                                    members: &mut Vec<Member>,
-                                    deferred_reads: &mut VecDeque<(usize, EffectId, Effect)>,
-                                    other: &mut Option<NonGroupItem>,
-                                    limit: usize,
-                                    start: usize| {
-                    while members.len() < limit && deferred_reads.len() < QUEUE && other.is_none() {
-                        let mut made_progress = false;
-                        for step in 0..shard_count {
-                            if members.len() >= limit
-                                || deferred_reads.len() >= QUEUE
-                                || other.is_some()
-                            {
-                                break;
-                            }
-                            let idx = 1 + ((start + step) % shard_count);
-                            if lanes[idx].closed || !lanes[idx].pending.is_empty() {
-                                continue;
-                            }
-                            match lanes[idx].rx.try_recv() {
-                                Ok(Request::Effect(effect)) => {
-                                    made_progress = true;
-                                    match effect.into_parts() {
-                                        (effect, Effect::Persist { command }) if group > 1 => {
-                                            members.push(Member {
-                                                owner_idx: idx,
-                                                effect,
-                                                command,
-                                            });
-                                        }
-                                        (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                            deferred_reads.push_back((idx, effect, work));
-                                        }
-                                        (effect, work) => {
-                                            *other = Some((idx, Ok((effect, work))));
-                                            break;
-                                        }
-                                    }
-                                }
-                                Ok(request) => {
-                                    made_progress = true;
-                                    *other = Some((idx, Err(request)));
-                                    break;
-                                }
-                                Err(TryRecvError::Empty) => {}
-                                Err(TryRecvError::Disconnected) => {
-                                    lanes[idx].closed = true;
-                                }
-                            }
-                        }
-                        if !made_progress {
-                            break;
-                        }
-                    }
-                };
-                drain_shards(
-                    lanes,
-                    members,
-                    deferred_reads,
-                    &mut other,
-                    shard_budget,
-                    *shard_rr,
-                );
-                while lanes[0].pending.is_empty()
-                    && members.len() < room
-                    && deferred_reads.len() < QUEUE
-                    && other.is_none()
-                {
-                    match lanes[0].rx.try_recv() {
-                        Ok(request)
-                            if is_wide_request(&request)
-                                && !(members.is_empty() && deferred_reads.is_empty()) =>
-                        {
-                            rx_buf.push_front(request);
-                            break;
-                        }
-                        Ok(Request::Effect(effect)) => match effect.into_parts() {
-                            (effect, Effect::Persist { command })
-                                if group > 1 && !command.recipe.get().is_wide() =>
-                            {
-                                members.push(Member {
-                                    owner_idx: 0,
-                                    effect,
-                                    command,
-                                });
-                            }
-                            (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                deferred_reads.push_back((0, effect, work));
-                            }
-                            (effect, work) => {
-                                other = Some((0, Ok((effect, work))));
-                                break;
-                            }
-                        },
-                        Ok(request) => {
-                            other = Some((0, Err(request)));
-                            break;
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            coord_closed = true;
-                            break;
-                        }
-                    }
-                }
-                if !coord_closed && members.len() < room && other.is_none() {
-                    drain_shards(lanes, members, deferred_reads, &mut other, room, *shard_rr);
-                }
-                *shard_rr = (*shard_rr + 1) % shard_count;
             }
             #[cfg(feature = "test-hooks")]
             if !members.is_empty()
@@ -2919,15 +2585,14 @@ impl WriterLoop {
             #[cfg(test)]
             if STOP_BEFORE_COMMIT.with(std::cell::Cell::get)
                 && !members.is_empty()
-                && matches!(other, Some((0, Err(Request::Stop))))
+                && matches!(other, Some(Err(Request::Stop)))
             {
                 // The planted defect: the coordinator's Stop is handled
                 // before the commit of the group formed in the same pass.
                 other = None;
                 *stop_result = store.last_image(events, ending);
-                lanes[0].pending.push_back(Response::Stopped);
+                lane.pending.push_back(Response::Stopped);
                 *stopping = true;
-                crate::model_trace::emit(|| Some(trace_stop_taken()));
                 writer_step(WriterStep::StopTaken);
             }
         }
@@ -2947,7 +2612,7 @@ impl WriterLoop {
                 members,
                 events,
                 cancel,
-                lanes,
+                lane,
             );
             #[cfg(feature = "bench-stats")]
             bench_stats.record_group(
@@ -2959,20 +2624,20 @@ impl WriterLoop {
             members.clear();
             for question in session.questions.drain(..) {
                 let answer = control_response(store, question, events, hooks, cancel, state);
-                lanes[0].pending_control.push_back(answer);
+                lane.pending_control.push_back(answer);
             }
             worker_mirror.follow(store);
             // The answers of the session commands do not wait for the reads
             // behind the group.
-            match hand_over_control(0, &mut lanes[0]) {
+            match hand_over_control(lane) {
                 Ok(woke) => {
                     if woke {
-                        lanes[0].wake.wake();
+                        lane.wake.wake();
                         if cancel.load(Ordering::Relaxed) {
                             ending.completed();
                         }
                     }
-                    any_control_pending |= !lanes[0].pending_control.is_empty();
+                    any_control_pending |= !lane.pending_control.is_empty();
                 }
                 Err(OwnerGone) => {
                     return WriterTurn::Exit(if *stopping {
@@ -2985,7 +2650,7 @@ impl WriterLoop {
         }
         if let Some((effect, work)) = wide {
             let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-            lanes[0].pending.push_back(resp);
+            lane.pending.push_back(resp);
             worker_mirror.follow(store);
         }
         if let Some(start) = commit_start {
@@ -3000,39 +2665,34 @@ impl WriterLoop {
             // that no group takes comes after the pages asked for before it.
             if !deferred_reads.is_empty() {
                 let pages_start = crate::mono::now();
-                while let Some((owner_idx, effect, work)) = deferred_reads.pop_front() {
+                while let Some((effect, work)) = deferred_reads.pop_front() {
                     let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-                    lanes[owner_idx].pending.push_back(resp);
+                    lane.pending.push_back(resp);
                     if other.is_none() && crate::mono::since(pages_start) >= *pages_time {
                         break;
                     }
                 }
             }
             match other {
-                Some((owner_idx, Err(Request::Stop))) => {
-                    if owner_idx == 0 {
-                        *stop_result = store.last_image(events, ending);
-                        lanes[0].pending.push_back(Response::Stopped);
-                        *stopping = true;
-                        crate::model_trace::emit(|| Some(trace_stop_taken()));
-                        writer_step(WriterStep::StopTaken);
-                    } else {
-                        lanes[owner_idx].pending.push_back(Response::Stopped);
-                    }
+                Some(Err(Request::Stop)) => {
+                    *stop_result = store.last_image(events, ending);
+                    lane.pending.push_back(Response::Stopped);
+                    *stopping = true;
+                    writer_step(WriterStep::StopTaken);
                 }
-                Some((owner_idx, Err(request))) => {
+                Some(Err(request)) => {
                     let resp = business_response(store, request, events, hooks, cancel, state);
-                    lanes[owner_idx].pending.push_back(resp);
+                    lane.pending.push_back(resp);
                     worker_mirror.follow(store);
                 }
-                Some((owner_idx, Ok((effect, work)))) => {
+                Some(Ok((effect, work))) => {
                     let resp = effect_response(store, effect, work, events, hooks, cancel, state);
-                    lanes[owner_idx].pending.push_back(resp);
+                    lane.pending.push_back(resp);
                     worker_mirror.follow(store);
                 }
                 None => {}
             }
-            if coord_closed && lanes[0].pending.is_empty() {
+            if coord_closed && lane.pending.is_empty() {
                 return WriterTurn::Exit(store.last_image(events, ending));
             }
             // All request lanes signal `requests`. Any reply produced
@@ -4123,11 +3783,10 @@ pub(crate) enum WriterMutant {
 /// test set them: the seam comes after every chance the defect had to
 /// publish.
 #[cfg(test)]
-fn before_group_commit(members: &[Member], lanes: &mut [OwnerLane]) {
+fn before_group_commit(members: &[Member], lane: &mut OwnerLane) {
     if WRITER_MUTANT.with(std::cell::Cell::get) == Some(WriterMutant::AnswerBeforeCommit)
         && let Some(member) = members.first()
     {
-        let lane = &lanes[member.owner_idx];
         let early = Response::Store {
             effect: member.effect,
             operation: member.command.recipe.get().operation(),
@@ -4135,7 +3794,7 @@ fn before_group_commit(members: &[Member], lanes: &mut [OwnerLane]) {
             targets: Vec::new(),
         };
         #[cfg(feature = "model-trace")]
-        let traced = trace_release(member.owner_idx, &early);
+        let traced = trace_release(0, &early);
         if lane.rtx.try_send(early).is_ok() {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| traced);
@@ -4151,20 +3810,7 @@ fn before_group_commit(members: &[Member], lanes: &mut [OwnerLane]) {
 
 #[cfg(not(test))]
 #[inline(always)]
-fn before_group_commit(_members: &[Member], _lanes: &mut [OwnerLane]) {}
-
-/// The writer's record of its taking of the coordinator's `Stop`: it
-/// receives `writer-stop` and sends `writer-stopped` (queued for the
-/// coordinator in the same step).
-fn trace_stop_taken() -> crate::model_trace::Record {
-    crate::model_trace::Record::new(
-        crate::model_trace::Actor::Writer,
-        "WriterConsumeStop",
-        serde_json::json!({}),
-    )
-    .recv(crate::model_trace::Cause::Named("writer-stop".into()))
-    .send(crate::model_trace::Cause::Named("writer-stopped".into()))
-}
+fn before_group_commit(_members: &[Member], _lane: &mut OwnerLane) {}
 
 /// What a writer pass did, in the order it did it, for a test's seam
 /// (`WRITER_STEPS`).
@@ -4740,11 +4386,11 @@ struct OwnerGone;
 /// Hands its control answers to the owner of lane `idx`, as many as the lane
 /// has room for; the others stay in `pending_control`. Whether one left.
 #[cfg_attr(not(feature = "model-trace"), allow(unused_variables))]
-fn hand_over_control(idx: usize, lane: &mut OwnerLane) -> Result<bool, OwnerGone> {
+fn hand_over_control(lane: &mut OwnerLane) -> Result<bool, OwnerGone> {
     let mut left = false;
     while let Some(reply) = lane.pending_control.pop_front() {
         #[cfg(feature = "model-trace")]
-        let traced = trace_transfer(idx, &reply);
+        let traced = trace_transfer(&reply);
         match lane.cctx.try_send(reply) {
             Ok(()) => {
                 #[cfg(feature = "model-trace")]
@@ -4764,18 +4410,8 @@ fn hand_over_control(idx: usize, lane: &mut OwnerLane) -> Result<bool, OwnerGone
 /// One command of a group, the owner lane that submitted it, and the effect
 /// carrying it.
 pub(crate) struct Member {
-    owner_idx: usize,
     effect: EffectId,
     command: mqttiumd_contract::command::Command,
-}
-
-#[cfg(all(test, feature = "test-hooks"))]
-impl Member {
-    /// The index of the owner lane that submitted it: 0 for the
-    /// coordinator, `1 + i` for delivery shard `i`.
-    pub(crate) fn owner_lane(&self) -> usize {
-        self.owner_idx
-    }
 }
 
 #[cfg(test)]
@@ -4842,7 +4478,7 @@ fn commit_pass(
     members: &[Member],
     events: &Events,
     cancel: &AtomicBool,
-    lanes: &mut [OwnerLane],
+    lane: &mut OwnerLane,
 ) {
     #[cfg(test)]
     let withheld = lifecycle_withheld(&mut session.commands);
@@ -4875,7 +4511,7 @@ fn commit_pass(
     if !members.is_empty() {
         #[cfg(feature = "model-trace")]
         crate::model_trace::emit(|| trace_group_formed(members));
-        before_group_commit(members, lanes);
+        before_group_commit(members, lane);
         #[cfg(feature = "model-trace")]
         crate::model_trace::emit(|| trace_group_call("StoreCall"));
     }
@@ -4912,7 +4548,7 @@ fn commit_pass(
         }
     }
 
-    let out = &mut lanes[0].pending_control;
+    let out = &mut lane.pending_control;
     let first = out.len();
     for ((effect, command), applied) in session.commands.iter().zip(&applied) {
         let recipe = command.recipe.get();
@@ -4967,7 +4603,7 @@ fn commit_pass(
                 let _ = ordinary.next();
             }
             record_undecided(events, cancel, operation, kind, WITHHELD, shared.1);
-            lanes[member.owner_idx].pending.push_back(Response::Store {
+            lane.pending.push_back(Response::Store {
                 effect: member.effect,
                 operation,
                 reply: StoreReply::Outcome(
@@ -4980,7 +4616,7 @@ fn commit_pass(
         let Some(applied) = ordinary.next() else {
             break;
         };
-        lanes[member.owner_idx].pending.push_back(Response::Store {
+        lane.pending.push_back(Response::Store {
             effect: member.effect,
             operation: recipe.operation(),
             reply: record_member(store, refusals, recipe, applied, shared.1, events, cancel),
@@ -5162,11 +4798,11 @@ fn trace_group_taken(
 /// writer, when it is one of a lifecycle command: emitted once the lane
 /// accepted it, on its first try or a later one.
 #[cfg(feature = "model-trace")]
-fn trace_transfer(idx: usize, reply: &ControlResponse) -> Option<crate::model_trace::Record> {
+fn trace_transfer(reply: &ControlResponse) -> Option<crate::model_trace::Record> {
     match reply {
         ControlResponse::Lifecycle {
             operation, reply, ..
-        } if idx == 0 => Some(trace_answer(*operation, reply)),
+        } => Some(trace_answer(*operation, reply)),
         _ => None,
     }
 }
@@ -5239,7 +4875,7 @@ fn trace_group_formed(members: &[Member]) -> Option<crate::model_trace::Record> 
         .iter()
         .map(|member| {
             json!([
-                member.owner_idx,
+                0,
                 crate::model_trace::effect(member.effect),
                 crate::model_trace::operation(member.command.recipe.get().operation()),
             ])
@@ -8084,7 +7720,7 @@ mod tests {
         let ((_tx, rx), (_ctx, crx)) = owner_request_lanes(1, 1, &wake, &wake);
         let (rtx, _rrx) = crate::wake::bounded_with_space(1, &wake);
         let (cctx, _ccrx) = crate::wake::bounded_with_space(1, &wake);
-        let mut lanes = [OwnerLane::new(rx, rtx, crx, cctx, wake)];
+        let mut lane = OwnerLane::new(rx, rtx, crx, cctx, wake);
         commit_pass(
             &mut store,
             &mut Refusals::default(),
@@ -8092,9 +7728,9 @@ mod tests {
             &[],
             &events,
             &cancel,
-            &mut lanes,
+            &mut lane,
         );
-        let out = &lanes[0].pending_control;
+        let out = &lane.pending_control;
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|reply| matches!(
             reply,
@@ -8930,624 +8566,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    #[test]
-    fn multi_owner_writer_routes_replies_and_collects_receipts_independently() {
-        use mqttiumd_contract::capacity::BoundedVec;
-        use mqttiumd_contract::command::{
-            AdmitPublication, Command, Costs, DeliveryCause, FinishDelivery, FrozenRecipe,
-            InlineClaim, MultiClaimedPublication, PayloadRef, Source, Target, TargetVec,
-        };
-        use mqttiumd_contract::ids::{
-            DeliveryId, ExchangeGeneration, ExchangeId, InboundPacketId, OperationSeq,
-            OutboundPacketId, PayloadId, PayloadSeq, PublicationId, PublicationSeq, RequestId,
-            RequestSeq,
-        };
-        use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
-        use mqttiumd_contract::packet::Qos;
-        use mqttiumd_contract::pubsub::WORK_PAGE_LIMIT;
-        use std::num::{NonZeroU32, NonZeroUsize};
-
-        for mode in [
-            StorageMode::Volatile {
-                snapshot_interval: None,
-            },
-            StorageMode::Log,
-            StorageMode::Durable,
-        ] {
-            let path = std::env::temp_dir().join(format!(
-                "mqttiumd-multi-owner-writer-{}-{}-{}",
-                mode.mode_name(),
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&path).unwrap();
-            let events = Events::open(&path.join("events.jsonl")).unwrap();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let mut writer = Writer::spawn_configured_sharded(
-                path.join("store.sqlite"),
-                events,
-                Hooks::default(),
-                cancel,
-                None,
-                false,
-                mode,
-                2,
-            )
-            .unwrap();
-            let boot = writer
-                .boot
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
-            let mut shards = writer.take_shard_handles();
-            assert_eq!(shards.len(), 2);
-            let s1 = shards.remove(0);
-            let s2 = shards.remove(0);
-
-            let inc = boot.grant.incarnation();
-            let epoch = boot.grant.epoch();
-            let mut authority = mqttiumd_contract::effects::OwnerAuthority::from_grant(
-                boot.grant,
-                NonZeroU32::new(3).unwrap(),
-            )
-            .unwrap();
-            let slots = NonZeroUsize::new(16).unwrap();
-            let one = NonZeroU32::new(1).unwrap();
-            let mut b0 = authority
-                .create_outbox(LogicalOwnerId::new(0), slots, one)
-                .unwrap();
-            let mut b1 = authority
-                .create_outbox(LogicalOwnerId::new(1), slots, one)
-                .unwrap();
-            let mut b2 = authority
-                .create_outbox(LogicalOwnerId::new(2), slots, one)
-                .unwrap();
-
-            // Create 3 sessions via owner 0.
-            let mut sids = Vec::new();
-            for (req, name) in [(1u64, b"pub" as &[u8]), (2, b"sub1"), (3, b"sub2")] {
-                writer
-                    .sender
-                    .send(Request::Session {
-                        request: req,
-                        client: SharedBytes::copy_from(name, 64).unwrap(),
-                    })
-                    .unwrap();
-                match writer
-                    .receiver
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                {
-                    Response::Session {
-                        result: Ok(sess), ..
-                    } => sids.push(sess),
-                    _ => panic!("expected session"),
-                }
-            }
-
-            // Register ReceiptOrigins for all 3 owners on their independent control lanes.
-            for (owner_id, ctx, crx) in [
-                (
-                    LogicalOwnerId::new(0),
-                    &writer.control_sender,
-                    &writer.control_receiver,
-                ),
-                (
-                    LogicalOwnerId::new(1),
-                    &s1.control_sender,
-                    &s1.control_receiver,
-                ),
-                (
-                    LogicalOwnerId::new(2),
-                    &s2.control_sender,
-                    &s2.control_receiver,
-                ),
-            ] {
-                let origin = ReceiptOrigin {
-                    incarnation: inc,
-                    epoch,
-                    owner: owner_id,
-                };
-                ctx.send(ControlRequest::Collect {
-                    effect: EffectId {
-                        epoch,
-                        owner: owner_id,
-                        sequence: EffectSeq::new(1),
-                    },
-                    permit: crate::writer::ReplyPermit::none(),
-                    collection: ReceiptCollection {
-                        closure: ReceiptClosure::empty(origin),
-                        limit: 64,
-                    },
-                })
-                .unwrap();
-                let resp = crx.recv_timeout(Duration::from_secs(5)).unwrap();
-                assert!(matches!(
-                    resp,
-                    ControlResponse::Collected {
-                        result: Ok(ReceiptCollectionReply::Applied { .. }),
-                        ..
-                    }
-                ));
-            }
-
-            // Owner 0 submits MultiClaimedPublication targeting sub1 & sub2.
-            let op0 = OperationId::new(inc, epoch, LogicalOwnerId::new(0), OperationSeq::new(1));
-            let pub_id =
-                PublicationId::new(inc, epoch, LogicalOwnerId::new(0), PublicationSeq::new(1));
-            let mut targets = TargetVec::with_capacity(2).unwrap();
-            targets
-                .try_push(Target {
-                    session: sids[1].id,
-                    session_revision: sids[1].revision,
-                    delivery: DeliveryId {
-                        publication: pub_id,
-                        index: 0,
-                    },
-                    effective_qos: Qos::AtLeastOnce,
-                    cause: DeliveryCause::LiveExact,
-                })
-                .unwrap();
-            targets
-                .try_push(Target {
-                    session: sids[2].id,
-                    session_revision: sids[2].revision,
-                    delivery: DeliveryId {
-                        publication: pub_id,
-                        index: 1,
-                    },
-                    effective_qos: Qos::AtLeastOnce,
-                    cause: DeliveryCause::LiveExact,
-                })
-                .unwrap();
-            let mut claims = BoundedVec::with_capacity(2).unwrap();
-            claims
-                .try_push(InlineClaim {
-                    target_index: 0,
-                    packet_id: OutboundPacketId::new(1).unwrap(),
-                })
-                .unwrap();
-            claims
-                .try_push(InlineClaim {
-                    target_index: 1,
-                    packet_id: OutboundPacketId::new(1).unwrap(),
-                })
-                .unwrap();
-            let admit = MultiClaimedPublication {
-                admission: AdmitPublication {
-                    operation: op0,
-                    request: RequestId::new(inc, epoch, LogicalOwnerId::new(0), RequestSeq::new(1)),
-                    publication: pub_id,
-                    source: Source {
-                        session: sids[0].id,
-                        session_revision: sids[0].revision,
-                        packet_id: InboundPacketId::new(1).unwrap(),
-                        exchange: ExchangeId {
-                            session: sids[0].id,
-                            generation: ExchangeGeneration::new(1),
-                        },
-                    },
-                    route_revision: Revision::new(0),
-                    qos: Qos::AtLeastOnce,
-                    retain: false,
-                    topic: SharedBytes::copy_from(b"t/sharded", 64).unwrap(),
-                    payload: PayloadRef {
-                        id: PayloadId::new(inc, epoch, LogicalOwnerId::new(0), PayloadSeq::new(1)),
-                        length: PayloadBytes::new(5),
-                    },
-                    costs: Costs {
-                        payload_bytes: PayloadBytes::new(5),
-                        references: References::new(2),
-                        exchange_slots: ExchangeSlots::new(0),
-                        receipt_slots: ReceiptSlots::new(1),
-                    },
-                    targets,
-                },
-                claims,
-            };
-            let take_one = |outbox: &mut mqttiumd_contract::effects::Outbox, eff: Effect| {
-                let id = EffectId {
-                    epoch,
-                    owner: outbox.id().owner(),
-                    sequence: EffectSeq::new(10),
-                };
-                let key = outbox.reserve(NonZeroUsize::new(1).unwrap()).unwrap();
-                outbox.publish(key, OwnedEffect::new(id, eff)).unwrap();
-                let mut sink = Vec::new();
-                struct VecSink<'a>(&'a mut Vec<OwnedEffect>);
-                impl mqttiumd_contract::effects::EffectSink for VecSink<'_> {
-                    fn offer<'o>(
-                        &mut self,
-                        offer: mqttiumd_contract::effects::EffectOffer<'o>,
-                    ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
-                        offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
-                        self.0.push(effect);
-                        mqttiumd_contract::effects::SubmitResult::Accepted
-                    })
-                    }
-                }
-                let _ = outbox.dispatch(&mut VecSink(&mut sink));
-                sink.pop().unwrap()
-            };
-            let eff0 = take_one(
-                &mut b0,
-                Effect::Persist {
-                    command: Command {
-                        recipe: FrozenRecipe::freeze(Recipe::MultiClaimedPublication(admit))
-                            .unwrap(),
-                        payload: Some(SharedBytes::copy_from(b"hello", 64).unwrap()),
-                        digest: None,
-                    },
-                },
-            );
-            writer.sender.send(Request::Effect(eff0)).unwrap();
-            match writer
-                .receiver
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-            {
-                Response::Store {
-                    operation,
-                    reply:
-                        StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::PublicationAdmitted {
-                            ..
-                        })),
-                    ..
-                } => assert_eq!(operation, op0),
-                _ => panic!("expected PublicationAdmitted"),
-            }
-
-            // Shards 1 and 2 concurrently send FinishDelivery + LoadWork on their own SPSC lanes!
-            let eff1 = take_one(
-                &mut b1,
-                Effect::Persist {
-                    command: Command {
-                        recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
-                            operation: OperationId::new(
-                                inc,
-                                epoch,
-                                LogicalOwnerId::new(1),
-                                OperationSeq::new(1),
-                            ),
-                            delivery: DeliveryId {
-                                publication: pub_id,
-                                index: 0,
-                            },
-                            target: sids[1].id,
-                            target_revision: sids[1].revision,
-                            packet_id: OutboundPacketId::new(1).unwrap(),
-                            claim: op0,
-                        }))
-                        .unwrap(),
-                        payload: None,
-                        digest: None,
-                    },
-                },
-            );
-            let eff2 = take_one(
-                &mut b2,
-                Effect::Persist {
-                    command: Command {
-                        recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
-                            operation: OperationId::new(
-                                inc,
-                                epoch,
-                                LogicalOwnerId::new(2),
-                                OperationSeq::new(1),
-                            ),
-                            delivery: DeliveryId {
-                                publication: pub_id,
-                                index: 1,
-                            },
-                            target: sids[2].id,
-                            target_revision: sids[2].revision,
-                            packet_id: OutboundPacketId::new(1).unwrap(),
-                            claim: op0,
-                        }))
-                        .unwrap(),
-                        payload: None,
-                        digest: None,
-                    },
-                },
-            );
-            s1.sender.send(Request::Effect(eff1)).unwrap();
-            s2.sender.send(Request::Effect(eff2)).unwrap();
-
-            for (shard_id, rx) in [(1u64, &s1.receiver), (2u64, &s2.receiver)] {
-                match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-                    Response::Store {
-                        operation,
-                        reply:
-                            StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::DeliveryFinished { .. },
-                            )),
-                        ..
-                    } => assert_eq!(operation.owner(), LogicalOwnerId::new(shard_id)),
-                    _ => panic!("shard {shard_id} expected DeliveryFinished"),
-                }
-            }
-
-            // LoadWork on Shard 1 must now see 0 remaining deliveries.
-            let load1 = take_one(
-                &mut b1,
-                Effect::LoadWork {
-                    session: sids[1].id,
-                    after: None,
-                    until: None,
-                    limit: WORK_PAGE_LIMIT,
-                    bytes: ReadBudget::PAGE.max_bytes as u64,
-                },
-            );
-            s1.sender.send(Request::Effect(load1)).unwrap();
-            match s1.receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
-                Response::Work {
-                    result: Ok(page), ..
-                } => assert!(page.items.is_empty()),
-                _ => panic!("expected empty WorkPage"),
-            }
-
-            // Drop shards first (simulating ordered shutdown), then cleanly stop Coordinator writer!
-            drop(s1);
-            drop(s2);
-            writer.sender.send(Request::Stop).unwrap();
-            assert!(matches!(
-                writer
-                    .receiver
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap(),
-                Response::Stopped
-            ));
-            let start = Instant::now();
-            while !writer.is_finished() && start.elapsed() < Duration::from_secs(5) {
-                thread::sleep(Duration::from_millis(5));
-            }
-            writer.join_finished().unwrap();
-            let _ = std::fs::remove_dir_all(path);
-        }
-    }
-
-    /// Defect D8: one stalled shard whose reply lane is full must not block
-    /// the coordinator or any other delivery shard from committing or reading
-    /// through the shared writer.
-    #[test]
-    fn stalled_shard_reply_lane_does_not_block_other_owners() {
-        use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId, SessionId};
-        use mqttiumd_contract::pubsub::WORK_PAGE_LIMIT;
-        use std::num::{NonZeroU32, NonZeroUsize};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "mqttiumd-d8-hol-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        let events = Events::open(&path.join("events.jsonl")).unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut writer = Writer::spawn_configured_sharded(
-            path.join("store.sqlite"),
-            events,
-            Hooks::default(),
-            cancel,
-            None,
-            false,
-            StorageMode::Volatile {
-                snapshot_interval: None,
-            },
-            2,
-        )
-        .unwrap();
-        let boot = writer
-            .boot
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        let mut shards = writer.take_shard_handles();
-        let s1 = shards.remove(0);
-        let s2 = shards.remove(0);
-
-        let epoch = boot.grant.epoch();
-        let mut authority = mqttiumd_contract::effects::OwnerAuthority::from_grant(
-            boot.grant,
-            NonZeroU32::new(3).unwrap(),
-        )
-        .unwrap();
-        let slots = NonZeroUsize::new(16).unwrap();
-        let one = NonZeroU32::new(1).unwrap();
-        let mut b0 = authority
-            .create_outbox(LogicalOwnerId::new(0), slots, one)
-            .unwrap();
-        let mut b1 = authority
-            .create_outbox(LogicalOwnerId::new(1), slots, one)
-            .unwrap();
-        let mut b2 = authority
-            .create_outbox(LogicalOwnerId::new(2), slots, one)
-            .unwrap();
-
-        let make_load = |outbox: &mut mqttiumd_contract::effects::Outbox, seq: u64| {
-            let id = EffectId {
-                epoch,
-                owner: outbox.id().owner(),
-                sequence: EffectSeq::new(seq),
-            };
-            let key = outbox.reserve(NonZeroUsize::new(1).unwrap()).unwrap();
-            outbox
-                .publish(
-                    key,
-                    OwnedEffect::new(
-                        id,
-                        Effect::LoadWork {
-                            session: SessionId::new(1),
-                            after: None,
-                            until: None,
-                            limit: WORK_PAGE_LIMIT,
-                            bytes: ReadBudget::PAGE.max_bytes as u64,
-                        },
-                    ),
-                )
-                .unwrap();
-            let mut sink = Vec::new();
-            struct VecSink<'a>(&'a mut Vec<OwnedEffect>);
-            impl mqttiumd_contract::effects::EffectSink for VecSink<'_> {
-                fn offer<'o>(
-                    &mut self,
-                    offer: mqttiumd_contract::effects::EffectOffer<'o>,
-                ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
-                    offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
-                    self.0.push(effect);
-                    mqttiumd_contract::effects::SubmitResult::Accepted
-                })
-                }
-            }
-            let _ = outbox.dispatch(&mut VecSink(&mut sink));
-            sink.pop().unwrap()
-        };
-
-        // Saturate shard 1's reply lane (capacity QUEUE * 2) plus overflow into
-        // its writer-side pending queue without draining `s1.receiver`.
-        let flood = QUEUE * 2 + 4;
-        for seq in 1..=(flood as u64) {
-            s1.sender
-                .send(Request::Effect(make_load(&mut b1, seq)))
-                .unwrap();
-        }
-        // The writer has taken more requests of shard 1 than its reply lane
-        // holds: at least one reply is parked in `lanes[1].pending` (or the
-        // writer is blocked on it), `s1.receiver` full.
-        let watchdog = Instant::now() + Duration::from_secs(30);
-        while s1.sender.queued() >= flood - QUEUE * 2 {
-            assert!(
-                Instant::now() < watchdog,
-                "the writer took {} of shard 1's requests",
-                flood - s1.sender.queued()
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-
-        // While shard 1 stays stalled, coordinator (owner 0) and shard 2 (owner 2)
-        // must still make immediate progress.
-        writer
-            .sender
-            .send(Request::Effect(make_load(&mut b0, 1)))
-            .unwrap();
-        s2.sender
-            .send(Request::Effect(make_load(&mut b2, 1)))
-            .unwrap();
-
-        // Shard 1 is drained only after both answers: a writer that waited
-        // for its lane would answer neither. The bound is a watchdog.
-        let coord_ok = writer
-            .receiver
-            .recv_timeout(Duration::from_secs(30))
-            .is_ok();
-        let shard2_ok = s2.receiver.recv_timeout(Duration::from_secs(30)).is_ok();
-
-        // Drain shard 1 before asserting so the writer always stops cleanly even on failure.
-        let mut s1_received = 0usize;
-        while s1_received < flood {
-            if s1.receiver.recv_timeout(Duration::from_secs(2)).is_err() {
-                break;
-            }
-            s1_received += 1;
-        }
-        drop(s1);
-        drop(s2);
-        writer.sender.send(Request::Stop).unwrap();
-        let _ = writer.receiver.recv_timeout(Duration::from_secs(2));
-        let start = Instant::now();
-        while !writer.is_finished() && start.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let _ = writer.join_finished();
-        let _ = std::fs::remove_dir_all(path);
-
-        assert!(
-            coord_ok,
-            "stalled shard 1 reply lane blocked coordinator (D8)"
-        );
-        assert!(shard2_ok, "stalled shard 1 reply lane blocked shard 2 (D8)");
-        assert_eq!(s1_received, flood, "shard 1 lost queued replies");
-    }
-
-    /// Review 2, A3: `close_shard_lanes` closes the shards' lanes one shard
-    /// at a time, after `writer_stop_requested` was journalled. Between two
-    /// closes the closed shard's lane refuses and the other's still takes a
-    /// request; Stop is offered only after the last close, so once the
-    /// coordinator's lane accepted it every shard lane refuses.
-    #[test]
-    fn shard_lanes_close_one_at_a_time_and_all_refuse_once_stop_is_accepted() {
-        use std::rc::Rc;
-        let path = std::env::temp_dir().join(format!(
-            "mqttiumd-lane-close-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        let events = Events::open(&path.join("events.jsonl")).unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut writer = Writer::spawn_configured_sharded(
-            path.join("store.sqlite"),
-            events,
-            Hooks::default(),
-            cancel,
-            None,
-            false,
-            StorageMode::Volatile {
-                snapshot_interval: None,
-            },
-            2,
-        )
-        .unwrap();
-        writer
-            .boot
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        let shards: Rc<Vec<ShardStoreHandle>> = Rc::new(writer.take_shard_handles());
-        // Per close: the shard just closed, whether shard 0 and shard 1 took a request.
-        type Between = Vec<(usize, bool, bool)>;
-        let between: Rc<std::cell::RefCell<Between>> = Rc::default();
-        let (seam_shards, seam_between) = (Rc::clone(&shards), Rc::clone(&between));
-        BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
-            *seam.borrow_mut() = Some(Box::new(move |index| {
-                let took = |shard: usize| seam_shards[shard].sender.try_send(Request::Stop).is_ok();
-                seam_between.borrow_mut().push((index, took(0), took(1)));
-            }));
-        });
-        writer.close_shard_lanes();
-        BETWEEN_SHARD_LANE_CLOSES.with(|seam| seam.borrow_mut().take());
-        let accepted = writer.sender.try_send(Request::Stop).is_ok();
-        let after: Vec<bool> = shards
-            .iter()
-            .map(|shard| {
-                matches!(
-                    shard.sender.try_send(Request::Stop),
-                    Err(TrySendError::Disconnected(Request::Stop))
-                )
-            })
-            .collect();
-        let start = Instant::now();
-        while !writer.is_finished() && start.elapsed() < Duration::from_secs(3) {
-            while writer.receiver.try_recv().is_ok() {}
-            thread::sleep(Duration::from_millis(2));
-        }
-        let _ = writer.join_finished();
-        let _ = std::fs::remove_dir_all(path);
-
-        assert_eq!(
-            between.borrow()[0],
-            (0, false, true),
-            "between the two closes: the closed lane refuses, the open one takes a request"
-        );
-        assert!(accepted, "the coordinator's lane took Stop");
-        assert_eq!(
-            after,
-            [true, true],
-            "a shard lane took a request after Stop was accepted"
-        );
-    }
-
     /// A log store that stalls in a checkpoint it started by itself (its
     /// image, written by the checkpoint worker, gone before the rename) is
     /// reported once, at Ops level, with a reopen as the recovery, whatever
@@ -10259,3 +9277,31 @@ mod tests {
 
 #[cfg(test)]
 mod stepped_tests;
+
+impl Writer {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_configured(
+        path: PathBuf,
+        events: Events,
+        hooks: Hooks,
+        cancel: Arc<AtomicBool>,
+        policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
+        require_existing: bool,
+        storage_mode: StorageMode,
+    ) -> Result<Self, Failure> {
+        Self::spawn_with_access(
+            path,
+            events,
+            hooks,
+            cancel,
+            policy,
+            require_existing,
+            storage_mode,
+            None,
+            mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
+            limits(STORED_BYTES).into(),
+            ClockStart::DEFAULT,
+        )
+    }
+}

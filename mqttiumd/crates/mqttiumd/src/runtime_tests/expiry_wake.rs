@@ -6,8 +6,7 @@
 //! claim. m0's slot of the window is free and m1 is sendable:
 //! m1 reaches the subscriber on the connection it resumed on, with no
 //! other packet, reconnect or scan (MQTT-4.5.0-1, ADR 0033). Nothing
-//! periodic rescans a session. Each case runs without delivery shards and
-//! with two, on an injected session clock.
+//! periodic rescans a session. Each case runs on an injected session clock.
 #![cfg(feature = "test-hooks")]
 use super::*;
 use crate::session_time::testing::FakeClock;
@@ -27,38 +26,33 @@ fn reading(tick: u64) -> SessionClockReading {
 /// threads, a claim can join a turn of the store before the sweep.
 const ATTEMPTS: usize = 6;
 
-/// Runs `test` without delivery shards and with two, each with its own
-/// session clock and control directory, again on a fresh runtime while it
+/// Runs `test` with its own session clock and control directory, again on a
+/// fresh runtime while it
 /// says the store refused no claim of m0 (the shape was not reached).
 fn each_layout(test: impl Fn(&str, &mut Runtime<'_>, &Path, &Path, &FakeClock) -> bool + Sync) {
     std::thread::scope(|cases| {
-        for shards in [0usize, 2] {
-            let test = &test;
-            cases.spawn(move || {
-                let case = if shards == 0 { "K=0" } else { "K=2" };
-                let reached = (0..ATTEMPTS).any(|_| {
-                    let controls = Directory::new();
-                    let clock = Arc::new(FakeClock::new(reading(START)));
-                    let writer = match NonZeroUsize::new(shards) {
-                        None => TestWriter::Single(clock.clone()),
-                        Some(count) => TestWriter::ShardedClock(count, clock.clone()),
-                    };
-                    let hooks = Hooks {
-                        directory: Some(controls.0.clone()),
-                        pause: vec![],
-                    };
-                    let mut reached = false;
-                    with_runtime_layout(128, writer, hooks, |runtime, directory| {
-                        reached = test(case, runtime, directory, &controls.0, &clock);
-                    });
-                    reached
+        let test = &test;
+        cases.spawn(move || {
+            let case = "one owner";
+            let reached = (0..ATTEMPTS).any(|_| {
+                let controls = Directory::new();
+                let clock = Arc::new(FakeClock::new(reading(START)));
+                let writer = TestWriter::Single(clock.clone());
+                let hooks = Hooks {
+                    directory: Some(controls.0.clone()),
+                    pause: vec![],
+                };
+                let mut reached = false;
+                with_runtime_layout(128, writer, hooks, |runtime, directory| {
+                    reached = test(case, runtime, directory, &controls.0, &clock);
                 });
-                assert!(
-                    reached,
-                    "{case}: in {ATTEMPTS} runs the store never refused a claim of m0"
-                );
+                reached
             });
-        }
+            assert!(
+                reached,
+                "{case}: in {ATTEMPTS} runs the store never refused a claim of m0"
+            );
+        });
     });
 }
 
@@ -149,8 +143,7 @@ fn stored_for_offline(
 /// the writer's next turn, so the turn that follows the last read holds
 /// only such a publication, and m0's claims, submitted once the pages are
 /// applied, wait behind it in the store's lane. The turn after a
-/// publication's own is let go without one: a turn formed with the
-/// coordinator's lane empty takes what the shards submitted, a read
+/// publication's own is let go without one: a turn serves any pending read
 /// included. The runtime is served meanwhile. The session clock then
 /// passes m0's interval and a message-expiry sweep is requested: the
 /// store serves it before the claims, which it refuses. The resumed

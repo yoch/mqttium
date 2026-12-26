@@ -2,32 +2,18 @@
 //! of the client's input waits for all of it, as a DISCONNECT does in its
 //! connection; any end waits for what the core has put aside. The wait has a
 //! limit, at which what is left is given up and counted
-//! (`models/connection-end`). Each case runs without and with a delivery
-//! shard, where a connection leaves in two steps.
+//! (`models/connection-end`).
 use super::page_admission::served;
 use super::qos0_beside_commands::{
-    AT_LEAST_ONCE, DISCONNECT, World, passes, passing, with_held_store_on,
+    AT_LEAST_ONCE, DISCONNECT, World, passes, passing, with_held_store,
 };
 use super::qos0_order::{KEPT, PLAIN, TOPIC, client, payloads, publish, quiet, settle, subscribe};
 use super::*;
 use mqttiumd_contract::packet::Qos;
 use std::net::Shutdown;
 
-/// Runs `test` on a store that takes nothing more, without and with a shard.
-fn with_held_stores(test: impl Fn(World<'_, '_>)) {
-    for shards in [0, 1] {
-        println!("delivery shards: {shards}");
-        with_held_store_on(shards, &test);
-    }
-}
-
-/// Runs `test` on a store that answers, without and with a shard.
 fn with_runtimes(test: impl Fn(&mut Runtime<'_>, &Path)) {
-    println!("delivery shards: 0");
     with_runtime(128, &test);
-    println!("delivery shards: 1");
-    let writer = TestWriter::ShardedLog(NonZeroUsize::new(1).unwrap());
-    with_runtime_layout(128, writer, Hooks::default(), &test);
 }
 
 /// The details of the close of `generation`, once it is closed.
@@ -138,7 +124,7 @@ fn leaves_the_line(runtime: &mut Runtime<'_>, generation: ConnectionGeneration) 
 /// The messages of the publisher wait in the core for a session command of
 /// another client when its connection ends. `end` returns what must live on.
 fn put_aside_then(end: impl Fn(&mut World<'_, '_>) -> Option<TcpStream>) {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         let publisher = world.publisher.0;
         // Only what leaves the line ends its wait: its limit is far away.
         limit(world.runtime, Duration::from_secs(3600));
@@ -422,7 +408,7 @@ fn leaves_behind(
 /// nothing more of it.
 #[test]
 fn a_message_taken_from_the_line_is_progress() {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         let (generation, _sender) = leaves_behind(&mut world, 4, false);
         until(world.runtime, |r| {
             end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
@@ -459,7 +445,7 @@ fn a_message_taken_from_the_line_is_progress() {
 /// the Will.
 #[test]
 fn nothing_is_taken_after_the_limit() {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         limit(world.runtime, Duration::from_millis(300));
         // A window goes to the core; the rest is more than the connection
         // reads behind a publication that waits.
@@ -488,7 +474,7 @@ fn nothing_is_taken_after_the_limit() {
 /// the DISCONNECT is the end, not the end of the input. It removes the Will.
 #[test]
 fn a_disconnect_behind_what_is_given_up_is_read() {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         let (generation, _sender) = leaves_behind(&mut world, 4, true);
         until(world.runtime, |r| {
             end_wait(r, generation).is_some_and(|wait| wait.input.is_some())
@@ -509,7 +495,7 @@ fn a_disconnect_behind_what_is_given_up_is_read() {
 /// the transport.
 #[test]
 fn the_limit_of_an_end_asks_for_the_next_visit() {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         let moment = Duration::from_secs(1);
         limit(world.runtime, moment);
         let (generation, _sender) = leaves_behind(&mut world, MORE, true);
@@ -541,7 +527,7 @@ fn the_limit_of_an_end_asks_for_the_next_visit() {
 /// the next one: nothing else is sure to come before the limit of the end.
 #[test]
 fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         world.runtime.close(world.other.0, "test_close").unwrap();
         world.given();
         world.publishes(AT_LEAST_ONCE, b'a');
@@ -586,7 +572,7 @@ fn what_is_left_to_read_is_read_while_the_line_holds_the_end() {
 /// core has the first part: the answer to that one is no answer to the whole.
 #[test]
 fn a_subscribe_given_up_in_part_has_no_answer() {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         limit(world.runtime, Duration::from_millis(300));
         let (publisher, socket) = (world.publisher.0, &mut world.publisher.1);
         world.runtime.close(world.other.0, "test_close").unwrap();
@@ -623,7 +609,7 @@ fn a_subscribe_given_up_in_part_has_no_answer() {
 /// behind the head, does not move the limit of the others.
 #[test]
 fn the_line_goes_on_past_the_end_of_a_connection_that_never_gets_its_exchange() {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         world.gate.free();
         let third = passes(world.runtime, passing(b"third"));
         let last = passes(world.runtime, passing(b"last"));
@@ -670,7 +656,7 @@ fn the_line_goes_on_past_the_end_of_a_connection_that_never_gets_its_exchange() 
 /// connection leaves the table with nothing else to wake it.
 #[test]
 fn an_end_that_waits_goes_at_its_limit() {
-    with_held_stores(|mut world| {
+    with_held_store(|mut world| {
         world.runtime.close(world.other.0, "test_close").unwrap();
         world.given();
         world.publishes(AT_LEAST_ONCE, b'a');
@@ -773,8 +759,7 @@ fn blocks_output(
 
 /// A session that stays, whose connection ends and waits: it counts as absent.
 /// What is published for it at QoS 1, or with RETAIN, is stored, and the next
-/// connection gets it before what is live. The one that ends takes none of it,
-/// though its shard still knows it.
+/// connection gets it before what is live. The one that ends takes none of it.
 #[test]
 fn a_message_sent_while_the_end_waits_is_kept() {
     with_runtimes(|runtime, _| {
@@ -929,13 +914,13 @@ fn a_message_sent_after_a_failed_write_is_kept() {
     }
 }
 
-/// The broker closes the connection of a session that stays, at the notice of a
-/// shard, at a deadline or for a take-over, and finds a packet of the client
+/// The broker closes the connection of a session that stays, at a deadline or
+/// for a take-over, and finds a packet of the client
 /// that it had not read, which is refused. The refusal is written at once, and
 /// the close goes on at the next visit. What is published in between is kept.
 #[test]
 fn a_message_sent_once_an_unread_packet_was_refused_is_kept() {
-    for way in ["shard", "deadline", "take-over"] {
+    for way in ["deadline", "take-over"] {
         with_runtimes(|runtime, directory| {
             println!("{way}");
             let (publisher, _publishing) = client(runtime, b"publisher", 100);
@@ -949,7 +934,6 @@ fn a_message_sent_once_an_unread_packet_was_refused_is_kept() {
             waiting.cold_mut().held_packet = Some(unread);
             let mut next = None;
             match way {
-                "shard" => runtime.shard_close(generation, "outgoing_packet_limit", None, false),
                 "deadline" => runtime.close_decided(generation, "keep_alive"),
                 _ => {
                     let (after, socket) = peer(runtime);
@@ -1081,7 +1065,7 @@ fn a_blocked_output_holds_the_end_up_to_its_limit() {
 #[test]
 fn a_transport_that_fails_while_the_end_waits_does_not_change_the_reason() {
     for failure in ["write_timeout", "write_room_needed"] {
-        with_held_stores(|mut world| {
+        with_held_store(|mut world| {
             let (generation, _sender) = leaves_behind(&mut world, 4, false);
             until(world.runtime, |r| {
                 end_wait(r, generation).is_some_and(|wait| wait.input.is_some())

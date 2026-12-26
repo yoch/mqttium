@@ -38,7 +38,6 @@ fn config(dir: &Path, name: &str, pid_file: PathBuf) -> Config {
         event_level: mqttiumd::events::Level::Ops,
         limits: Limits::DEFAULT,
         hooks: Hooks::default(),
-        delivery_shards: 0,
         settings: mqttiumd::settings::Settings {
             pid_file: Some(pid_file),
             ..mqttiumd::settings::Settings::default()

@@ -73,12 +73,6 @@ pub(super) fn step_retained(
             outcome => panic!("{outcome:?}"),
         }
     }
-    // As the runtime does after each of its own steps.
-    if let Some(batch) = runtime.owner.take_last_delegated_qos0()
-        && let Some(shards) = runtime.shards.as_mut()
-    {
-        shards.send_qos0(batch);
-    }
 }
 
 /// A SUBSCRIBE to `filter` at QoS 1, stepped on the owner: its command waits
@@ -275,7 +269,7 @@ fn a_fenced_retained_qos0_clear_still_removes_the_retained_value() {
 #[test]
 fn a_fenced_retained_message_holds_nobody() {
     for same_topic in [false, true] {
-        in_both_modes(|mode, runtime, directory, _| {
+        with_test_clock(|mode, runtime, directory, _| {
             let label = format!("{mode}, same topic {same_topic}");
             let (other, _sending) = client(runtime, b"other", 8);
             let (third, mut acknowledged) = client(runtime, b"third", 8);
@@ -355,18 +349,12 @@ fn a_fenced_retained_message_that_is_dropped_gives_its_room_to_the_next_one() {
     PAYLOAD_BYTES.with(|bytes| bytes.set(4 << 20));
 }
 
-/// Without shards and with two, on a clock the test moves.
-fn in_both_modes(test: impl Fn(&str, &mut Runtime<'_>, &Path, &FakeClock)) {
-    for shards in [None, NonZeroUsize::new(2)] {
-        let clock = Arc::new(FakeClock::new(sample(0)));
-        let writer = match shards {
-            None => TestWriter::Single(clock.clone()),
-            Some(count) => TestWriter::ShardedClock(count, clock.clone()),
-        };
-        with_runtime_layout(128, writer, Hooks::default(), |runtime, directory| {
-            test(&format!("shards {shards:?}"), runtime, directory, &clock);
-        });
-    }
+fn with_test_clock(test: impl Fn(&str, &mut Runtime<'_>, &Path, &FakeClock)) {
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    let writer = TestWriter::Single(clock.clone());
+    with_runtime_layout(128, writer, Hooks::default(), |runtime, directory| {
+        test("coordinator", runtime, directory, &clock);
+    });
 }
 
 /// `r` holds "a", and the command that stores "b" was fenced: its publisher.
@@ -421,7 +409,7 @@ fn the_newer_value_is_kept(runtime: &mut Runtime<'_>, label: &str) {
 #[test]
 fn a_fenced_retained_message_an_ending_session_and_an_unsubscribe_are_all_served() {
     for expires in [false, true] {
-        in_both_modes(|mode, runtime, directory, clock| {
+        with_test_clock(|mode, runtime, directory, clock| {
             let label = format!("{mode}, expires {expires}");
             let (gone, mut going) = peer(runtime);
             let session = |clean_start| codec::Connect {
@@ -562,7 +550,7 @@ fn a_fenced_retained_message_that_waits_for_a_receipt_goes_with_a_collection() {
 /// its turn all the same: it waits at the head of what waits for them.
 #[test]
 fn a_fenced_retained_message_has_its_turn_among_clients_that_come_and_go() {
-    in_both_modes(|mode, runtime, directory, _| {
+    with_test_clock(|mode, runtime, directory, _| {
         runtime.set_limits(Limits::new(64));
         // Each has a subscription, so that its end changes the routes.
         let mut here = VecDeque::new();
@@ -610,7 +598,7 @@ fn a_fenced_retained_message_has_its_turn_among_clients_that_come_and_go() {
 /// delay.
 #[test]
 fn the_fenced_messages_of_a_topic_go_in_one_turn_in_their_order() {
-    in_both_modes(|mode, runtime, directory, _| {
+    with_test_clock(|mode, runtime, directory, _| {
         let ends = SessionExpiry::OnDisconnect;
         let (leaving, mut left) = connected(runtime, b"leaving", ends);
         subscribe(runtime, leaving, b'x', 0);
@@ -660,7 +648,7 @@ fn a_fenced_retained_message_is_not_stored_for_a_filter_removed_since() {
         (b'u', &[(0x30, b'c')][..]),
         (b'+', &[(0x30, b'b'), (0x30, b'c')][..]),
     ] {
-        in_both_modes(|mode, runtime, _, _| {
+        with_test_clock(|mode, runtime, _, _| {
             let label = format!("{mode}, the other filter {:?}", char::from(other));
             let (publisher, _publishing) = client(runtime, b"publisher", 8);
             let (receiver, mut receiving) = client(runtime, b"receiver", 8);

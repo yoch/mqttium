@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::session_time::testing::system;
-use mqttiumd_contract::ids::{EffectSeq, RunEpoch, SessionId};
+use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId, RunEpoch, SessionId};
 use std::net::TcpListener;
 
 fn pair() -> (Connection, TcpStream) {
@@ -261,60 +261,6 @@ fn a_reply_queued_as_the_turn_meets_the_peers_end_is_written_whole() {
     assert_eq!(rest, [0xe0, 2, 0x8e, 0]);
 }
 
-/// A frame of a delivery shard queued as the turn meets the peer's end
-/// leaves whole: its shard receives one completion and no failure.
-#[test]
-fn a_shard_frame_queued_as_the_turn_meets_the_peers_end_is_completed_once() {
-    let (connection, mut peer) = pair();
-    let (effect, key) = correlation(3).unwrap();
-    let inbox = ShardInbox::new(Wake::new(), 1, 4);
-    assert!(connection.install_shard_route(ShardIoRoute::new(
-        effect.owner,
-        key,
-        Arc::clone(&inbox)
-    )));
-    within(
-        "set-up: the transport never rested",
-        Duration::from_secs(5),
-        || connection.core.link.rests(),
-    );
-    let (at_read, release) = hold_next_read(&connection);
-    peer.shutdown(Shutdown::Write).unwrap();
-    reached(&at_read);
-    connection
-        .outgoing_handle()
-        .try_send_outgoing(Write {
-            correlation: Some((effect, key)),
-            bytes: FrameBytes::from_slice(&[0x30, 3, 0, 1, b't']),
-            payload: None,
-            expiry: None,
-            report: WriteReport::Complete,
-            live: None,
-        })
-        .unwrap();
-    release.send(()).unwrap();
-    let mut delivered = VecDeque::new();
-    within("the shard got no receipt", Duration::from_secs(5), || {
-        inbox.drain_into(&mut delivered, 8);
-        !delivered.is_empty()
-    });
-    let receipts: Vec<String> = delivered
-        .iter()
-        .map(|event| match event {
-            ShardIoEvent::Written { written, .. } => format!("{written:?}"),
-            other => format!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(receipts.len(), 1, "{receipts:?}");
-    assert!(receipts[0].starts_with("Complete"), "{receipts:?}");
-    assert_eq!(close(&connection), Some("cancelled"));
-    inbox.drain_into(&mut delivered, 8);
-    assert_eq!(delivered.len(), 1, "a second receipt after the close");
-    let mut rest = Vec::new();
-    peer.read_to_end(&mut rest).unwrap();
-    assert_eq!(rest, [0x30, 3, 0, 1, b't']);
-}
-
 /// A peer that ends its stream and reads nothing, a reply owed to it: once
 /// the core began its closing flush, the transport keeps the peer no longer
 /// than the short write timeout, though the general one is a minute.
@@ -460,7 +406,7 @@ fn the_peers_end_held_behind_a_full_lane_wakes_the_core() {
     let mut kept = None;
     connection
         .core
-        .push_incoming_batch(&mut filler, &mut kept, None)
+        .push_incoming_batch(&mut filler, &mut kept)
         .unwrap();
     assert!(kept.is_some(), "set-up: the lane towards the core has room");
     // The core consumed its last wake-up of this connection.

@@ -563,8 +563,7 @@ impl Owner {
         (self.lifecycle.iter()).any(|f| Self::target_session(&f.command.action) == Some(session))
     }
     /// Whether the store may have ended `session` before this owner knows it:
-    /// an operation on it has no answer yet or, on a shard, which asks for
-    /// none and is told of an end once it is done, it has no connection.
+    /// an operation on it has no answer yet.
     pub(super) fn session_may_have_ended(&self, session: SessionId) -> bool {
         if self.lifecycle_enabled {
             self.session_is_changing(session)
@@ -962,18 +961,6 @@ impl Owner {
             .get(&session)
             .and_then(|&idx| self.sessions.as_slice().get(idx))
             .map(|held| &held.client_id)
-    }
-    /// Whose session `session` is, if it is held: what its delivery shard
-    /// is told.
-    #[must_use]
-    pub fn session_reader(&self, session: SessionId) -> Option<super::Reader> {
-        self.session_by_id
-            .get(&session)
-            .and_then(|&idx| self.sessions.as_slice().get(idx))
-            .map(|held| super::Reader {
-                owner: held.owner.clone(),
-                client_id: held.client_id.clone(),
-            })
     }
     /// Whether a session of `client_id` is held, live or detached.
     #[must_use]

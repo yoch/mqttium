@@ -20,28 +20,20 @@ enum IoMode {
 }
 
 /// Chooses the serving mode, and says why. The single-owner mode serves
-/// plain TCP without delivery shards, in any storage mode (the writer
+/// plain TCP, in any storage mode (the writer
 /// thread of the log and durable modes signals the owner through its
-/// Wake). It is the default where it serves; TLS or delivery shards keep
+/// Wake). It is the default where it serves; TLS keeps
 /// the reactor threads by default. A setting of the I/O threads wins, and
-/// an explicit `--io-threads 0` with TLS or shards is refused, not half
+/// an explicit `--io-threads 0` with TLS is refused, not half
 /// supported.
-fn serving_mode(
-    io_threads: Option<usize>,
-    tls: bool,
-    delivery_shards: usize,
-) -> Result<(IoMode, &'static str), String> {
+fn serving_mode(io_threads: Option<usize>, tls: bool) -> Result<(IoMode, &'static str), String> {
     match io_threads {
         Some(0) if tls => {
             Err("--io-threads 0 (single-owner, experimental) does not support TLS".to_owned())
         }
-        Some(0) if delivery_shards > 0 => Err(
-            "--io-threads 0 (single-owner, experimental) requires --delivery-shards 0".to_owned(),
-        ),
         Some(0) => Ok((IoMode::SingleOwner, "set")),
         Some(threads) => Ok((IoMode::Threads(Some(threads)), "set")),
         None if tls => Ok((IoMode::Threads(None), "default with TLS")),
-        None if delivery_shards > 0 => Ok((IoMode::Threads(None), "default with delivery shards")),
         None => Ok((IoMode::SingleOwner, "default for plain TCP")),
     }
 }
@@ -162,9 +154,8 @@ This broker's own, before the file's lines:
                                      default 25% of the memory, or of the file
                                      system of a durable store
   --io-threads N                     0: one thread for the network and the
-                                     broker, plain TCP without delivery shards,
+                                     broker, plain TCP,
                                      where it is the default; otherwise 2 to 4
-  --delivery-shards N                experimental when N >= 1
   --tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH";
 
 /// Why the command line starts no broker.
@@ -388,7 +379,6 @@ fn from_arguments(
         .as_ref()
         .map_or_else(|| Limits::unset(&Capacities::DEFAULT), |c| c.limits);
     let mut io_threads = loaded.as_ref().and_then(|c| c.io_threads);
-    let mut delivery_shards = loaded.as_ref().and_then(|c| c.delivery_shards).unwrap_or(0);
     // A configuration file's listener offers credentials; the command
     // line's does not (`auth::gate::ListenerAuth`).
     let mut auth = loaded
@@ -473,13 +463,6 @@ fn from_arguments(
                     .filter(|count| (0..=32).contains(count))
                     .ok_or_else(|| "invalid io thread count".to_owned())?;
                 io_threads = Some(threads);
-            }
-            "--delivery-shards" => {
-                delivery_shards = value
-                    .parse()
-                    .ok()
-                    .filter(|count| *count <= mqttiumd::delivery_shard::MAX_DELIVERY_SHARDS)
-                    .ok_or_else(|| "invalid delivery shard count".to_owned())?;
             }
             "--tls-cert" if cert.is_none() => cert = Some(PathBuf::from(value)),
             "--tls-key" if key.is_none() => key = Some(PathBuf::from(value)),
@@ -598,7 +581,7 @@ fn from_arguments(
     if let Some(refusal) = settings.bounds.tls_handshake_refusal(tls) {
         return Err(refusal);
     }
-    let (mode, reason) = serving_mode(io_threads, tls, delivery_shards)?;
+    let (mode, reason) = serving_mode(io_threads, tls)?;
     match mode {
         IoMode::SingleOwner => mqttiumd::net::configure_single_owner(),
         IoMode::Threads(Some(threads)) => mqttiumd::net::configure_io_threads(threads),
@@ -717,7 +700,6 @@ fn from_arguments(
         event_level,
         limits,
         hooks,
-        delivery_shards,
         settings,
         auth,
         access,
@@ -1055,6 +1037,14 @@ mod tests {
             refusal(&["--db", "a.sqlite", "--no-such-option", "x"]),
             "unknown or unavailable option"
         );
+        assert_eq!(
+            refusal(&["--db", "a.sqlite", "--delivery-shards", "2"]),
+            "unknown or unavailable option"
+        );
+        assert_eq!(
+            refusal(&["--db", "a.sqlite", "--delivery-shards", "0"]),
+            "unknown or unavailable option"
+        );
     }
 
     #[test]
@@ -1119,61 +1109,34 @@ mod tests {
         let mut bad_mode = base.to_vec();
         bad_mode.extend(["--storage-mode".to_owned(), "memory".to_owned()]);
         assert!(parse_arguments(bad_mode.into_iter()).is_err());
-
-        // Delivery shards 0..=16 accepted, >16 refused.
-        assert_eq!(default_cfg.delivery_shards, 0);
-        let mut sharded = base.to_vec();
-        sharded.extend(["--delivery-shards".to_owned(), "2".to_owned()]);
-        assert_eq!(
-            parse_arguments(sharded.into_iter())
-                .unwrap()
-                .delivery_shards,
-            2
-        );
-        let mut bad_shards = base.to_vec();
-        bad_shards.extend(["--delivery-shards".to_owned(), "17".to_owned()]);
-        assert!(parse_arguments(bad_shards.into_iter()).is_err());
     }
 
     /// Without a setting of the I/O threads, a plain TCP listener without
-    /// delivery shards is served by the single owner, and TLS or shards by
+    /// TLS runs on the reactor threads, and plain TCP on
     /// the reactor threads; a setting wins, and `--io-threads 0` with TLS
-    /// or shards is refused.
+    /// is refused.
     #[test]
     fn the_serving_mode_defaults_to_the_single_owner_where_it_serves() {
         let single = Ok((IoMode::SingleOwner, "default for plain TCP"));
-        assert_eq!(serving_mode(None, false, 0), single);
+        assert_eq!(serving_mode(None, false), single);
         assert_eq!(
-            serving_mode(None, true, 0),
+            serving_mode(None, true),
             Ok((IoMode::Threads(None), "default with TLS"))
         );
         assert_eq!(
-            serving_mode(None, false, 2),
-            Ok((IoMode::Threads(None), "default with delivery shards"))
-        );
-        assert_eq!(
-            serving_mode(None, true, 2),
-            Ok((IoMode::Threads(None), "default with TLS"))
-        );
-        assert_eq!(
-            serving_mode(Some(0), false, 0),
+            serving_mode(Some(0), false),
             Ok((IoMode::SingleOwner, "set"))
         );
-        for (tls, shards) in [(false, 0), (true, 0), (false, 3), (true, 3)] {
+        for tls in [false, true] {
             assert_eq!(
-                serving_mode(Some(2), tls, shards),
+                serving_mode(Some(2), tls),
                 Ok((IoMode::Threads(Some(2)), "set"))
             );
         }
-        let refused = serving_mode(Some(0), true, 0).unwrap_err();
+        let refused = serving_mode(Some(0), true).unwrap_err();
         assert_eq!(
             refused,
             "--io-threads 0 (single-owner, experimental) does not support TLS"
-        );
-        let refused = serving_mode(Some(0), false, 1).unwrap_err();
-        assert_eq!(
-            refused,
-            "--io-threads 0 (single-owner, experimental) requires --delivery-shards 0"
         );
     }
 

@@ -714,8 +714,7 @@ impl<V> OwnerRing<V> {
 }
 
 /// Active-origin direct-indexed ring table for `VolatileStore::operations`
-/// supporting multiple concurrent `LogicalOwnerId` producers (e.g. coordinator
-/// and sharded delivery owners) with an ordered map for historical or
+/// keyed by `LogicalOwnerId`, with an ordered map for historical or
 /// non-contiguous sequences.
 #[derive(Debug)]
 pub(crate) struct OriginOpTable<V> {

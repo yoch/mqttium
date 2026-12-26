@@ -1067,12 +1067,6 @@ impl Events {
         Self::open_at(path, Level::Audit)
     }
 
-    /// A journal without an output.
-    #[cfg(test)]
-    pub(crate) fn nowhere() -> Self {
-        Self::from_outputs(None, Vec::new(), Level::Ops, Clock::Off)
-    }
-
     /// Whether a record of this kind is written at the current level. A
     /// caller on the data path asks before it builds the fields.
     #[inline]
@@ -3021,7 +3015,7 @@ mod tests {
 #[cfg(all(loom, test))]
 mod loom_tests {
     use super::*;
-    use crate::delivery_shard::loom_tests::model;
+    use crate::loom_model::model;
     use crate::wake::loom_tests::lost_signal;
 
     /// The two fast kinds Loom models (`FAST_SLOTS`).

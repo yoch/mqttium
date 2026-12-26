@@ -365,9 +365,7 @@ impl Allowance {
         self.asks.is_some()
     }
 
-    /// A packet has ended. One that does not go `to_core` is an
-    /// acknowledgement for a delivery shard, whose own credit bounds it.
-    pub(super) fn ends(&mut self, packet: &Incoming, to_core: bool) {
+    pub(super) fn ends(&mut self, packet: &Incoming) {
         let Incoming::Packet { first, body, .. } = packet else {
             return;
         };
@@ -376,10 +374,8 @@ impl Allowance {
             self.whole = connect_own(body.len());
             self.own = OWN - self.whole;
         } else if let Some(length) = counted(body.len()) {
-            if to_core {
-                self.whole += length;
-                self.own = self.own.saturating_sub(length);
-            }
+            self.whole += length;
+            self.own = self.own.saturating_sub(length);
             if !is_pubrel(*first) {
                 self.came += length as u64;
             }
@@ -571,9 +567,6 @@ impl ConnCore {
         if parser.input_ended() || self.held().waits_for_client() {
             return Err(ROOM_NEEDED);
         }
-        if let Some(stalled) = stalled {
-            stalled.unpaid_ack = None;
-        }
         self.end_input(parser, batch, stalled, ROOM_NEEDED, failure)
     }
 
@@ -637,7 +630,7 @@ impl ConnCore {
         batch.extend(parser.end(code));
         let allowed = self.allowance(parser);
         self.count_input(parser, Behind::default(), allowed)?;
-        self.push_incoming_batch(batch, stalled, None)?;
+        self.push_incoming_batch(batch, stalled)?;
         self.enter_input_end(failure)?;
         Ok(true)
     }

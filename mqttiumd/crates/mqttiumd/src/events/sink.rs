@@ -652,7 +652,7 @@ mod tests {
 #[cfg(all(loom, test))]
 mod loom_tests {
     use super::*;
-    use crate::delivery_shard::loom_tests::model;
+    use crate::loom_model::model;
 
     /// The emitter's resume: the product's, or (mutant) a read then a
     /// separate clear of `pending`, which erases a drop counted between

@@ -5,10 +5,9 @@ use super::runner::{
 };
 use super::*;
 
-fn spec(family: Family, k: usize, faults: bool) -> Spec {
+fn spec(family: Family, faults: bool) -> Spec {
     Spec {
         family,
-        k,
         faults,
         undecided: false,
         stops: false,
@@ -79,9 +78,9 @@ fn a_seed_runs_to_the_same_schedule_twice_and_its_kept_text_replays_to_itself() 
     let seeds = a.parse::<u64>().unwrap()..b.parse::<u64>().unwrap();
     let mut diverged = Vec::new();
     for family in FAMILIES {
-        for k in [0, 2] {
+        {
             for faults in [false, true] {
-                let spec = spec(family, k, faults);
+                let spec = spec(family, faults);
                 for seed in seeds.clone() {
                     let first = run_seed(spec, seed, Mutant::None);
                     let second = run_seed(spec, seed, Mutant::None);
@@ -90,7 +89,7 @@ fn a_seed_runs_to_the_same_schedule_twice_and_its_kept_text_replays_to_itself() 
                         if let Some(dir) = std::env::var_os("MQTTIUMD_CAMPAIGN_DIR") {
                             let dir = std::path::PathBuf::from(dir);
                             let _ = std::fs::create_dir_all(&dir);
-                            let name = format!("{}-k{k}-{faults}-seed{seed}", family.name());
+                            let name = format!("{}-{faults}-seed{seed}", family.name());
                             for (which, outcome) in [("first", &first), ("second", &second)] {
                                 let mut text = String::new();
                                 for (run, executed) in outcome.executed.iter().enumerate() {
@@ -131,15 +130,12 @@ fn a_seed_runs_to_the_same_schedule_twice_and_its_kept_text_replays_to_itself() 
     assert!(diverged.is_empty(), "diverged: {diverged:#?}");
 }
 
-/// The seeds of the smoke campaign: every family, K = 0 and K = 2, with
-/// and without faults.
-const SMOKE: [(Family, usize, bool, std::ops::Range<u64>); 6] = [
-    (Family::PubSub, 0, false, 0..6),
-    (Family::Opens, 0, true, 0..6),
-    (Family::Takeover, 0, false, 0..4),
-    (Family::Will, 0, false, 0..4),
-    (Family::PubSub, 2, true, 0..6),
-    (Family::Will, 2, false, 0..3),
+const SMOKE: [(Family, bool, std::ops::Range<u64>); 5] = [
+    (Family::PubSub, false, 0..6),
+    (Family::Opens, true, 0..6),
+    (Family::Takeover, false, 0..4),
+    (Family::Will, false, 0..4),
+    (Family::PubSub, true, 0..6),
 ];
 
 /// A short campaign of every family; it fails on any failing seed and says
@@ -147,8 +143,8 @@ const SMOKE: [(Family, usize, bool, std::ops::Range<u64>); 6] = [
 #[test]
 fn smoke_campaign() {
     let mut failing = Vec::new();
-    for (family, k, faults, seeds) in SMOKE {
-        let (failed, _coverage) = campaign(spec(family, k, faults), seeds);
+    for (family, faults, seeds) in SMOKE {
+        let (failed, _coverage) = campaign(spec(family, faults), seeds);
         failing.extend(failed);
     }
     assert!(failing.is_empty(), "failing seeds: {failing:#?}");
@@ -169,7 +165,6 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 #[ignore = "long: run on demand with the MQTTIUMD_CAMPAIGN_* variables"]
 fn long_campaign() {
     let family = std::env::var("MQTTIUMD_CAMPAIGN_FAMILY").unwrap_or_else(|_| "all".into());
-    let k = env_or("MQTTIUMD_CAMPAIGN_K", 0usize);
     let faults = env_or("MQTTIUMD_CAMPAIGN_FAULTS", false);
     let undecided = env_or("MQTTIUMD_CAMPAIGN_UNDECIDED", false);
     let stops = env_or("MQTTIUMD_CAMPAIGN_STOPS", false);
@@ -197,7 +192,7 @@ fn long_campaign() {
             undecided,
             stops,
             single,
-            ..spec(family, k, faults)
+            ..spec(family, faults)
         };
         let (failed, _) = campaign(spec, seeds.clone());
         failing.extend(failed);
@@ -225,72 +220,72 @@ fn search_mutant_seeds() {
     for (mutant, spec, oracle) in [
         (
             Mutant::UndecidedAsRefused,
-            spec(Family::Opens, 0, true),
+            spec(Family::Opens, true),
             "but the store holds the session",
         ),
         (
             Mutant::LoseQos1Publish,
-            spec(Family::Opens, 0, false),
+            spec(Family::Opens, false),
             "not delivered",
         ),
         (
             Mutant::LoseQos1Publish,
-            spec(Family::PubSub, 2, false),
-            "quiescence",
+            spec(Family::PubSub, false),
+            "and it was not sent there after the drain",
         ),
         (
             Mutant::ClearDup,
-            spec(Family::Takeover, 0, true),
+            spec(Family::Takeover, true),
             "again without DUP",
         ),
         (
             Mutant::StoppedWriteFails,
-            spec(Family::PubSub, 0, false),
+            spec(Family::PubSub, false),
             "a run with no failure stopped with",
         ),
         (
             Mutant::ReorderQos1,
-            spec(Family::Ordered, 0, false),
+            spec(Family::Ordered, false),
             "published before it on",
         ),
         (
             Mutant::DoubleQos1,
-            spec(Family::Ordered, 0, false),
+            spec(Family::Ordered, false),
             "twice on one connection",
         ),
         (
             Mutant::DoubleQos1,
-            spec(Family::Ordered, 0, false),
+            spec(Family::Ordered, false),
             "still in use by",
         ),
         (
             Mutant::MisrouteQos1,
-            spec(Family::Opens, 0, false),
+            spec(Family::Opens, false),
             "with no subscription",
         ),
         (
             Mutant::PanicOnQos1,
-            spec(Family::PubSub, 0, false),
+            spec(Family::PubSub, false),
             "run: panic:",
         ),
         (
             Mutant::LoseQos1AtReopen,
-            spec(Family::PubSub, 0, false),
+            spec(Family::PubSub, false),
             "was not redelivered",
         ),
         (
             Mutant::SessionClockStopped,
-            spec(Family::Expiry, 0, false),
+            spec(Family::Expiry, false),
             "with Session Present, its session ended",
         ),
         (
             Mutant::SessionClockStopped,
-            spec(Family::Expiry, 0, false),
+            spec(Family::Expiry, false),
             "though 1s or more had passed",
         ),
         (
             Mutant::SessionClockStopped,
-            spec(Family::Expiry, 0, false),
+            spec(Family::Expiry, false),
             "after its deadline",
         ),
     ] {
@@ -300,8 +295,8 @@ fn search_mutant_seeds() {
 
 /// Whether a run's schedule took a session over while a PUBACK the old
 /// connection sent was still unread by the broker (its input held), and
-/// the new connection then read a redelivery with DUP: the schedule of the
-/// real-thread failure of `sharded_churn_takeover_and_persistent_reconnect_replay`.
+/// the new connection then read a redelivery with DUP: the schedule of a
+/// takeover racing an unread PUBACK.
 fn takeover_over_an_unread_puback(executed: &str) -> bool {
     let lines: Vec<&str> = executed.lines().collect();
     let Some(held) = lines.iter().position(|l| l.starts_with("hold-input A ")) else {
@@ -339,10 +334,10 @@ fn takeover_over_an_unread_puback(executed: &str) -> bool {
 #[ignore = "a search for the seed the kept takeover test names"]
 fn search_takeover_over_an_unread_puback() {
     for seed in 0..3000 {
-        for k in [0, 2] {
-            let outcome = run_seed(spec(Family::Takeover, k, true), seed, Mutant::None);
+        {
+            let outcome = run_seed(spec(Family::Takeover, true), seed, Mutant::None);
             if takeover_over_an_unread_puback(&outcome.executed[0]) {
-                eprintln!("k={k}: takeover over an unread PUBACK at seed {seed}");
+                eprintln!("takeover over an unread PUBACK at seed {seed}");
             }
         }
     }
@@ -353,12 +348,11 @@ fn search_takeover_over_an_unread_puback() {
 /// meets it, and the oracle's words in the failure. The same seed without
 /// the defect passes every oracle. Each seed does so with the 20 ms tick and
 /// without it (`search_mutant_seeds`).
-const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
+const BITES: [(Mutant, Family, bool, u64, &str); 14] = [
     // Session Present and refusals against the store.
     (
         Mutant::UndecidedAsRefused,
         Family::Opens,
-        0,
         true,
         1,
         "but the store holds the session",
@@ -367,25 +361,22 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::LoseQos1Publish,
         Family::Opens,
-        0,
         false,
         30,
         "not delivered after the drain",
     ),
-    // Quiescence at the end of the drain.
+    // A live subscriber still has an unsent delivery in the store after the drain.
     (
         Mutant::LoseQos1Publish,
         Family::PubSub,
-        2,
         false,
         1,
-        "quiescence: not quiescent",
+        "and it was not sent there after the drain",
     ),
     // A second read of a QoS 1 publication is DUP.
     (
         Mutant::ClearDup,
         Family::Takeover,
-        0,
         true,
         34,
         "again without DUP",
@@ -394,7 +385,6 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::StoppedWriteFails,
         Family::PubSub,
-        0,
         false,
         0,
         "a run with no failure stopped with",
@@ -403,7 +393,6 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::ReorderQos1,
         Family::Ordered,
-        0,
         false,
         0,
         "published before it on",
@@ -412,7 +401,6 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::DoubleQos1,
         Family::Ordered,
-        0,
         false,
         0,
         "twice on one connection",
@@ -421,7 +409,6 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::DoubleQos1,
         Family::Ordered,
-        0,
         false,
         0,
         "still in use by",
@@ -430,25 +417,16 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::MisrouteQos1,
         Family::Opens,
-        0,
         false,
         7,
         "with no subscription",
     ),
     // No panic of the test thread.
-    (
-        Mutant::PanicOnQos1,
-        Family::PubSub,
-        0,
-        false,
-        0,
-        "run: panic:",
-    ),
+    (Mutant::PanicOnQos1, Family::PubSub, false, 0, "run: panic:"),
     // The reopen redelivers what the store kept.
     (
         Mutant::LoseQos1AtReopen,
         Family::PubSub,
-        0,
         false,
         22,
         "was not redelivered",
@@ -457,7 +435,6 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::SessionClockStopped,
         Family::Expiry,
-        0,
         false,
         4,
         "with Session Present, its session ended",
@@ -466,7 +443,6 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::SessionClockStopped,
         Family::Expiry,
-        0,
         false,
         14,
         "a new PUBLISH of a message expired",
@@ -475,7 +451,6 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     (
         Mutant::SessionClockStopped,
         Family::Expiry,
-        0,
         false,
         0,
         "after its deadline",
@@ -484,8 +459,8 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
 
 #[test]
 fn each_oracle_catches_its_planted_defect_on_a_kept_seed() {
-    for (mutant, family, k, faults, seed, oracle) in BITES {
-        let spec = spec(family, k, faults);
+    for (mutant, family, faults, seed, oracle) in BITES {
+        let spec = spec(family, faults);
         let clean = run_seed(spec, seed, Mutant::None);
         assert!(
             clean.failures.is_empty(),
@@ -510,12 +485,13 @@ fn each_oracle_catches_its_planted_defect_on_a_kept_seed() {
 /// it (`search_takeover_over_an_unread_puback`).
 #[test]
 fn the_generator_reaches_a_takeover_over_an_unread_puback() {
-    for (k, seed) in [(0, 2290), (2, 226)] {
-        let spec = spec(Family::Takeover, k, true);
+    {
+        let seed = 2290;
+        let spec = spec(Family::Takeover, true);
         let outcome = run_seed(spec, seed, Mutant::None);
         assert!(
             takeover_over_an_unread_puback(&outcome.executed[0]),
-            "k={k} seed {seed} no longer takes over an unread PUBACK:\n{}",
+            "seed {seed} no longer takes over an unread PUBACK:\n{}",
             outcome.executed[0]
         );
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
@@ -535,17 +511,18 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
 /// as the clock of a replay stands still while an actor can run (seed 430).
 #[test]
 fn a_takeover_over_an_unread_puback_lets_the_coordinator_rest() {
-    for (k, seed) in [(0, 459), (2, 430)] {
-        let outcome = run_seed(spec(Family::Takeover, k, true), seed, Mutant::None);
+    {
+        let seed = 459;
+        let outcome = run_seed(spec(Family::Takeover, true), seed, Mutant::None);
         let run = &outcome.executed[0];
         let at = |line: &str| run.find(line).unwrap_or(usize::MAX);
         assert!(
             at("\nhold-input A ") < at("\npuback A 1 ") && at("\npuback A 1 ") < at("\nopen A2 "),
-            "k={k} seed {seed} no longer comes back over an unread PUBACK:\n{run}"
+            "seed {seed} no longer comes back over an unread PUBACK:\n{run}"
         );
         assert!(
             !run.contains("\ncoord # by time-out; wait 0ms"),
-            "k={k} seed {seed}: the coordinator turns:\n{}",
+            "seed {seed}: the coordinator turns:\n{}",
             &run[..run.len().min(16_000)]
         );
         assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
@@ -563,7 +540,7 @@ const RECOVERED_PUBREL_SEED: u64 = 319;
 /// m1 read by S before the stop, PUBREL 1 read by R0 after the reopen, and
 /// no oracle failed.
 fn reaches_a_recovered_pubrel(seed: u64) -> bool {
-    let outcome = run_seed(spec(Family::Qos2, 0, true), seed, Mutant::None);
+    let outcome = run_seed(spec(Family::Qos2, true), seed, Mutant::None);
     let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
     outcome.executed.len() == 2
         && held.contains(&"m0".to_owned())
@@ -604,7 +581,7 @@ fn search_recovered_pubrel_seeds() {
 fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
     let mut failing = Vec::new();
     for (faults, seed, m1_sent) in [(false, 266, false), (true, RECOVERED_PUBREL_SEED, true)] {
-        let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
+        let outcome = run_seed(spec(Family::Qos2, faults), seed, Mutant::None);
         let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
         assert_eq!(outcome.executed.len(), 2, "seed {seed}: the reopen ran");
         assert!(
@@ -713,7 +690,7 @@ fn resumed_offline_delivery(run: &str) -> Option<Vec<String>> {
 /// scenario of the next test (`resumed_offline_delivery`) and no oracle
 /// failed.
 fn reaches_a_resumed_offline_delivery(seed: u64) -> bool {
-    let outcome = run_seed(spec(Family::PubSub, 0, false), seed, Mutant::None);
+    let outcome = run_seed(spec(Family::PubSub, false), seed, Mutant::None);
     outcome
         .executed
         .first()
@@ -748,8 +725,8 @@ enum Directed {
     /// `puback <client> <pid>`, with the identifier of the client's first
     /// delivery not acknowledged.
     Ack(&'static str),
-    /// The actors enabled are stepped, the first of the coordinator, the
-    /// writer and the shards each time, each step followed by `settle`,
+    /// The actors enabled are stepped, the first of the coordinator and the
+    /// writer each time, each step followed by `settle`,
     /// until none is; before the coordinator serves, time advances to the
     /// next instant an actor waits for.
     Drive,
@@ -865,7 +842,7 @@ fn a_resumed_session_gets_what_was_committed_while_it_was_offline() {
 /// follow.
 #[test]
 fn a_session_reopened_offline_gets_what_was_committed_before_it_resumed() {
-    let outcome = run_seed(spec(Family::Qos2, 0, false), 78, Mutant::None);
+    let outcome = run_seed(spec(Family::Qos2, false), 78, Mutant::None);
     assert_eq!(outcome.executed.len(), 2);
     let reopen = &outcome.executed[1];
     let published = reopen.lines().position(|l| l.starts_with("publish Q "));
@@ -892,7 +869,7 @@ fn a_session_reopened_offline_gets_what_was_committed_before_it_resumed() {
 /// discovery handed to S2 dying with it.
 #[test]
 fn a_takeover_keeps_what_was_committed_while_the_session_was_offline() {
-    let outcome = run_seed(spec(Family::Offline, 0, false), 60, Mutant::None);
+    let outcome = run_seed(spec(Family::Offline, false), 60, Mutant::None);
     let run = &outcome.executed[0];
     assert!(run.lines().any(|l| l.starts_with("shut W ")));
     assert!(
@@ -917,7 +894,7 @@ fn a_takeover_keeps_what_was_committed_while_the_session_was_offline() {
 fn a_fenced_session_end_still_publishes_the_will() {
     let spec = Spec {
         undecided: true,
-        ..spec(Family::Offline, 0, false)
+        ..spec(Family::Offline, false)
     };
     let outcome = run_seed(spec, 130, Mutant::None);
     assert!(
@@ -955,7 +932,7 @@ fn a_fenced_session_end_still_publishes_the_will() {
 fn a_takeover_applies_the_packets_the_old_connection_sent_before_it() {
     let spec = Spec {
         undecided: true,
-        ..spec(Family::Offline, 0, true)
+        ..spec(Family::Offline, true)
     };
     let outcome = run_seed(spec, 3, Mutant::None);
     let executed = &outcome.executed[0];
@@ -986,7 +963,7 @@ fn a_takeover_applies_the_packets_the_old_connection_sent_before_it() {
 fn a_fenced_finish_does_not_forget_the_puback() {
     let spec = Spec {
         undecided: true,
-        ..spec(Family::Ordered, 0, false)
+        ..spec(Family::Ordered, false)
     };
     let outcome = run_seed(spec, 142, Mutant::None);
     assert!(
@@ -1020,7 +997,7 @@ fn a_fenced_finish_does_not_forget_the_puback() {
 fn a_fenced_session_end_after_a_normal_disconnect_never_publishes_the_will() {
     let spec = Spec {
         undecided: true,
-        ..spec(Family::Will, 0, false)
+        ..spec(Family::Will, false)
     };
     let outcome = run_seed(spec, 78, Mutant::None);
     assert!(
@@ -1057,7 +1034,7 @@ fn a_fenced_session_end_after_a_normal_disconnect_never_publishes_the_will() {
 fn an_undecided_pubrel_ready_answer_lets_the_broker_rest() {
     let spec = Spec {
         undecided: true,
-        ..spec(Family::Qos2, 0, false)
+        ..spec(Family::Qos2, false)
     };
     let outcome = run_seed(spec, 36, Mutant::None);
     assert!(
@@ -1071,27 +1048,6 @@ fn an_undecided_pubrel_ready_answer_lets_the_broker_rest() {
     assert!(
         outcome.failures.is_empty(),
         "qos2+undecided k=0 seed 36: {:?}",
-        outcome.failures
-    );
-}
-
-/// Kept seed of the retained family (`s6-uniform/6`, K = 2, no fault,
-/// seed 1): E subscribes, the publisher retains m0, m1 and m2 at QoS 0,
-/// each reaches E through its shard. After the quiet drain no claim may
-/// stay in flight on E's lease: a QoS 0 row counted in the lease when it
-/// was published is never released, since only a finished delivery with
-/// a packet identifier releases one.
-#[test]
-fn a_lease_published_over_a_qos0_row_returns_to_zero_in_flight() {
-    let outcome = run_seed(spec(Family::Retained, 2, false), 1, Mutant::None);
-    assert!(
-        outcome.executed[0]
-            .lines()
-            .any(|l| l.starts_with("read E ") && l.contains("PUBLISH r/b q0 0 m2"))
-    );
-    assert!(
-        outcome.failures.is_empty(),
-        "retained k=2 seed 1: {:?}",
         outcome.failures
     );
 }
@@ -1167,7 +1123,7 @@ fn a_withheld_retained_command_excuses_only_its_own_publication() {
 fn the_retained_oracle_catches_a_lost_retained_message_beside_a_withheld_command() {
     let spec = Spec {
         undecided: true,
-        ..spec(Family::Retained, 0, false)
+        ..spec(Family::Retained, false)
     };
     let clean = run_seed(spec, 25, Mutant::None);
     assert!(
@@ -1269,7 +1225,7 @@ fn the_dup_oracle_judges_a_taken_over_connection_in_the_order_the_broker_wrote()
 /// names the session.
 #[test]
 fn a_refused_claim_of_an_expired_copy_lets_the_next_delivery_go() {
-    let outcome = run_seed(spec(Family::Expiry, 0, false), 1163, Mutant::None);
+    let outcome = run_seed(spec(Family::Expiry, false), 1163, Mutant::None);
     assert!(
         outcome.failures.is_empty(),
         "seed 1163: {:?}",
@@ -1287,7 +1243,7 @@ fn a_fenced_will_publication_is_published_before_the_stop() {
     let spec = Spec {
         undecided: true,
         stops: true,
-        ..spec(Family::Will, 0, true)
+        ..spec(Family::Will, true)
     };
     let outcome = run_seed(spec, 410, Mutant::None);
     assert!(
@@ -1297,34 +1253,16 @@ fn a_fenced_will_publication_is_published_before_the_stop() {
     );
 }
 
-/// A PUBACK the transport routed to its shard, followed on the same
-/// connection by a DISCONNECT the broker took, ends the delivery: the next
-/// resume of the session is not sent the message again (MQTT-4.4.0-1).
-/// Offline family, K = 2, writer in groups of one.
-#[test]
-fn a_routed_puback_before_a_disconnect_ends_the_delivery() {
-    let spec = Spec {
-        single: true,
-        ..spec(Family::Offline, 2, true)
-    };
-    let outcome = run_seed(spec, 119, Mutant::None);
-    assert!(
-        outcome.failures.is_empty(),
-        "seed 119: {:?}",
-        outcome.failures
-    );
-}
-
-/// Expiry family, undecided answers, K = 2, seeds 2020 (with faults) and
+/// Expiry family, undecided answers, seeds 2020 (with faults) and
 /// 2080: the reopen resumes a session whose recovered claim of an expired
 /// message does not say that it was sent. It may have been: it is sent again
-/// (ADR 0033, "Transmission boundary"), and leaves nothing on the lease.
+/// (ADR 0033, "Transmission boundary"), and completes.
 #[test]
 fn a_recovered_claim_of_an_expired_message_ends() {
     for (seed, faults) in [(2020, true), (2080, false)] {
         let spec = Spec {
             undecided: true,
-            ..spec(Family::Expiry, 2, faults)
+            ..spec(Family::Expiry, faults)
         };
         let outcome = run_seed(spec, seed, Mutant::None);
         assert!(
@@ -1345,7 +1283,7 @@ fn a_disconnect_overtaken_by_a_takeover_keeps_the_connect_interval() {
     let spec = Spec {
         undecided: true,
         stops: true,
-        ..spec(Family::Expiry, 0, true)
+        ..spec(Family::Expiry, true)
     };
     let outcome = run_seed(spec, 457, Mutant::None);
     assert!(
@@ -1370,10 +1308,11 @@ fn a_disconnect_overtaken_by_a_takeover_keeps_the_connect_interval() {
 /// with Session Present.
 #[test]
 fn an_end_lost_at_a_crash_like_stop_is_resumed() {
-    for (seed, k, faults) in [(192, 0, false), (387, 2, true)] {
+    {
+        let (seed, faults) = (192, false);
         let spec = Spec {
             undecided: true,
-            ..spec(Family::Expiry, k, faults)
+            ..spec(Family::Expiry, faults)
         };
         let outcome = run_seed(spec, seed, Mutant::None);
         assert!(
@@ -1399,18 +1338,18 @@ fn an_end_lost_at_a_crash_like_stop_is_resumed() {
 /// seeds run clean without the defect.
 #[test]
 fn a_work_flag_left_set_with_no_turn_behind_it_is_reported_as_stranded() {
-    for k in [0, 2] {
-        let spec = spec(Family::PubSub, k, false);
+    {
+        let spec = spec(Family::PubSub, false);
         let clean = run_seed(spec, 0, Mutant::None);
         assert!(
             clean.failures.is_empty(),
-            "k={k}: fails with no defect: {:?}",
+            "fails with no defect: {:?}",
             clean.failures
         );
         let planted = run_seed(spec, 0, Mutant::KeepWorkFlagAfterPop);
         assert!(
             planted.failures.iter().any(|f| f.contains("stranded work")),
-            "k={k}: a flag with no turn behind it is not reported: {:?}",
+            "a flag with no turn behind it is not reported: {:?}",
             planted.failures
         );
     }
@@ -1432,7 +1371,7 @@ fn uncapped_wait_counts() {
         for faults in [false, true] {
             let (mut unbounded, mut bounded) = (0usize, 0usize);
             for seed in seeds.clone() {
-                let outcome = run_seed(spec(family, 0, faults), seed, Mutant::None);
+                let outcome = run_seed(spec(family, faults), seed, Mutant::None);
                 for text in &outcome.executed {
                     for line in text.lines().filter(|line| line.starts_with("coord #")) {
                         if line.ends_with("wait for a signal") {

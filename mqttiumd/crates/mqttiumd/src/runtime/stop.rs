@@ -1,8 +1,7 @@
 //! How long the stop waits: as long as it advances.
 //!
 //! The stop is a sequence of phases, each of which waits for something: the
-//! accept threads, the clients, their transports, the delivery shards, the
-//! writer. What it takes grows with the clients and with the medium, so no
+//! accept threads, the clients, their transports, and the writer. What it takes grows with the clients and with the medium, so no
 //! total tells a long stop from a stuck one. Every phase asks the same
 //! question here (`StopWait::goes_on`): was a step completed in the last
 //! `mqttiumd_stop_timeout`?
@@ -39,8 +38,6 @@ pub(crate) enum StopPhase {
     Clients,
     /// The transports of the connections closed, and the boot-time timer.
     Transports,
-    /// The delivery shards: their lanes, then their commands.
-    Shards,
     /// The writer: what it accepted, then its last image.
     Writer,
 }
@@ -51,7 +48,6 @@ impl StopPhase {
             Self::Listeners => "listeners",
             Self::Clients => "clients",
             Self::Transports => "transports",
-            Self::Shards => "shards",
             Self::Writer => "writer",
         }
     }
@@ -203,7 +199,7 @@ impl StopWait {
             // and holds nothing of a client or of the store.
             StopPhase::Listeners => true,
             StopPhase::Clients | StopPhase::Transports => false,
-            StopPhase::Shards | StopPhase::Writer => self.stuck_at == Some(self.store.steps()),
+            StopPhase::Writer => self.stuck_at == Some(self.store.steps()),
         };
         if look {
             self.bound.min(LOOK)
@@ -373,12 +369,10 @@ mod tests {
         stop.wait.store_is_silent();
         stop.enter(StopPhase::Transports);
         assert!(stop.goes_on_after(BOUND - INSTANT, 0));
-        for phase in [StopPhase::Shards, StopPhase::Writer] {
-            stop.enter(phase);
-            assert!(stop.goes_on_after(LOOK - INSTANT, 0));
-            assert!(stop.goes_on_after(LOOK - INSTANT, 1), "a step of its own");
-            assert!(!stop.goes_on_after(LOOK, 1));
-        }
+        stop.enter(StopPhase::Writer);
+        assert!(stop.goes_on_after(LOOK - INSTANT, 0));
+        assert!(stop.goes_on_after(LOOK - INSTANT, 1), "a step of its own");
+        assert!(!stop.goes_on_after(LOOK, 1));
         stop.enter(StopPhase::Writer);
         assert!(stop.goes_on_after(LOOK - INSTANT, 0));
         store.completed();
@@ -409,7 +403,7 @@ mod tests {
     #[test]
     fn a_second_signal_is_answered_and_shortens_nothing() {
         let mut stop = stopping("asked");
-        stop.enter(StopPhase::Shards);
+        stop.enter(StopPhase::Writer);
         assert!(stop.goes_on_after(REPORT_INTERVAL - INSTANT, 0));
         assert!(stop.reports().is_empty(), "the first signal is the stop");
         stop.asked.stop(&AtomicBool::new(true));
@@ -418,7 +412,7 @@ mod tests {
         assert!(stop.goes_on_after(Duration::ZERO, 3));
         assert_eq!(
             stop.reports(),
-            [json!({"phase": "shards", "left": 7, "steps": 3, "since_last_step_ms": 0})]
+            [json!({"phase": "writer", "left": 7, "steps": 3, "since_last_step_ms": 0})]
         );
         assert!(stop.goes_on_after(REPORT_INTERVAL, 3));
         assert_eq!(stop.reports().len(), 2);

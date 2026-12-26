@@ -153,27 +153,6 @@ fn a_delivery_by_the_coordinator_meeting_the_ended_output_closes_as_the_transpor
     });
 }
 
-/// A delivery shard's notice that the client's output lane has ended, as a
-/// shard sends it when its emission meets that end
-/// (`ShardSink`, `TrySendError::Disconnected`), taken by the coordinator
-/// before it reads the client's transport. A shard checks that the output
-/// is closing before it sends, so it reaches that notice only when the
-/// transport ends between that check and its send.
-#[test]
-fn a_shards_notice_of_the_ended_output_closes_as_the_transport_decoded() {
-    with_runtime(128, |runtime, directory| {
-        ended_output(
-            runtime,
-            directory,
-            |runtime: &mut Runtime<'_>, _: ConnectionGeneration, victim: ConnectionGeneration| {
-                runtime
-                    .shard_close(victim, "outgoing_queue_full", None, true)
-                    .unwrap();
-            },
-        );
-    });
-}
-
 /// The connections a close loop found with an ended output belong to that
 /// loop's close list: another close loop run in between, as a nested
 /// drain runs one while the first loop closes a connection, leaves them.

@@ -12,7 +12,6 @@ use crate::contract::replay_page::ReplayPage;
 use crate::contract::session::{SessionCancellations, SessionChange, SessionEndReason};
 use crate::contract::wide::MIN_WIDE_TARGETS;
 use crate::contract::will::{WillIntent, WillSpec, WillState};
-use crate::owner::shard::InlineClaimOracle;
 use std::collections::VecDeque;
 
 const TOPIC: &[u8] = b"p1/example";
@@ -27,42 +26,9 @@ struct Replay {
     after: Vec<u8>,
 }
 
-/// The delivery shards of sessions 2 and 3, and the connections that each was
-/// told of. They grant a claim to whoever they know.
-#[derive(Default)]
-struct Shards {
-    known: Vec<ConnectionKey>,
-    /// The messages at QoS 0 given for a connection that its shard does not
-    /// know, and the receivers that had none.
-    lost: usize,
-    absent: usize,
-    /// The sessions whose lease was taken back, although a claim is still
-    /// granted to them here.
-    taken_back: Vec<SessionId>,
-}
-
-impl InlineClaimOracle for Shards {
-    fn try_reserve(
-        &mut self,
-        session: SessionId,
-        _: Qos,
-        _: u64,
-        _: bool,
-    ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
-        let to = self.known.iter().find(|known| known.session == session)?;
-        Some((to.generation, OutboundPacketId::new(1)?))
-    }
-    fn mark_ineligible(&mut self, session: SessionId) {
-        self.taken_back.push(session);
-    }
-    fn rollback(&mut self, _: SessionId, _: OutboundPacketId) {}
-    fn hold_qos0(&mut self, _: SessionId, _: bool, _: bool) {}
-}
-
 /// An owner, and the store its commands go to.
 struct Flow {
     world: World,
-    shards: Shards,
     /// The commands submitted and not executed, the oldest first.
     lane: VecDeque<(EffectId, Command)>,
     /// The answer to each command executed.
@@ -99,7 +65,7 @@ struct Flow {
     /// The target and the reason of each record.
     lost: Vec<(Option<SessionId>, Qos0DropReason)>,
     /// The transport writes nothing, and what is sent holds its place until
-    /// `writes_again`. A delivery shard loses what it is given.
+    /// `writes_again`.
     stuck: bool,
     unwritten: Vec<(EffectId, ConnectionKey)>,
     /// The reading of the Wills that was asked for.
@@ -125,7 +91,6 @@ impl Flow {
             routes: world.owner.route_revision.expect("a revision"),
             aside: Vec::new(),
             world,
-            shards: Shards::default(),
             lane: VecDeque::new(),
             executed: BTreeMap::new(),
             deadlines: BTreeMap::new(),
@@ -161,62 +126,12 @@ impl Flow {
         flow
     }
 
-    /// The deliveries are those of shards.
-    fn with_shards() -> Self {
-        Self::with_shards_of(burst_world())
-    }
-
-    fn with_shards_of(world: World) -> Self {
-        let mut flow = Self::of(world);
-        flow.world.owner.enable_delegated_deliveries();
-        for (session, connection) in [(2, 11), (3, 12)] {
-            flow.attach(session, connection);
-        }
-        flow
-    }
-
-    /// The shard of `session` is told of `connection`.
-    fn attach(&mut self, session: u64, connection: u64) {
-        let connection = ConnectionKey {
-            session: SessionId::new(session),
-            generation: ConnectionGeneration::new(connection),
-        };
-        self.world.owner.shard_attached(connection);
-        self.shards.known.push(connection);
-    }
-
-    /// Its shard is told that `connection` has ended, before the owner is.
-    fn detach(&mut self, connection: u64) {
-        let ended = ConnectionGeneration::new(connection);
-        self.shards.known.retain(|known| known.generation != ended);
-    }
-
     fn step(&mut self, input: Input) -> StepOutcome {
         let grant = TurnGrant {
             work_limit: WorkUnits::new(1 << 16),
         };
         let owner = &mut self.world.owner;
-        let outcome = if owner.delegated_deliveries {
-            owner.step_with_oracle(input, grant, &mut self.shards)
-        } else {
-            owner.step_checked(input, grant)
-        };
-        if let Some(batch) = self.world.owner.take_last_delegated_qos0()
-            && !self.stuck
-        {
-            let value = batch.message.payload.as_slice();
-            for to in batch.targets {
-                match to.connection {
-                    None => self.shards.absent += 1,
-                    Some(key) if self.shards.known.contains(&key) => {
-                        let connection = key.generation.get();
-                        self.frames.push((connection, value.to_vec(), to.retain));
-                    }
-                    Some(_) => self.shards.lost += 1,
-                }
-            }
-        }
-        outcome
+        owner.step_checked(input, grant)
     }
 
     fn applied(&mut self, input: Input) {
@@ -1363,149 +1278,6 @@ fn a_claim_without_a_reading_is_refused_to_who_may_still_get_a_copy() {
     assert_eq!(had(&flow, 13), [FIRST, LIVE]);
 }
 
-/// With delivery shards, a message published while a session is away or comes
-/// back is stored for it, or goes to its shard behind the attach of its
-/// connection: once in either case, and never to a shard that does not know
-/// the connection yet. The attach finds the copy of one at QoS 0 announced.
-/// Without RETAIN such a message is stored for nobody, and its receiver is
-/// absent. Beside the end of a connection, one at QoS 0 is lost with it, and
-/// one at QoS 1 is stored.
-#[test]
-fn a_message_beside_a_return_is_stored_or_sent_and_never_both() {
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    enum Message {
-        Retained,
-        SecondIssue,
-        Will,
-        Plain,
-        AtQos1,
-    }
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-    enum When {
-        Ending,
-        Away,
-        Opened,
-        Attached,
-    }
-    let session = SessionId::new(3);
-    for message in [
-        Message::Retained,
-        Message::SecondIssue,
-        Message::Will,
-        Message::Plain,
-        Message::AtQos1,
-    ] {
-        for when in [When::Ending, When::Away, When::Opened, When::Attached] {
-            let mut flow = Flow::with_shards();
-            flow.world.owner.enable_inline_claims();
-            let fenced = (message == Message::SecondIssue).then(|| {
-                assert!(flow.publish(Qos::AtMostOnce, ASKED, b"m"));
-                flow.newest()
-            });
-            asks(&mut flow, 0);
-            if let Some(sent) = fenced {
-                let _ = flow.lane.pop_front();
-                flow.commit();
-                flow.fire(sent);
-            } else {
-                flow.commit();
-            }
-            flow.detach(12);
-            if when > When::Ending {
-                close_wide(&mut flow.world, 12);
-                let _ = flow.world.drain();
-            }
-            if when > When::Away {
-                assert!(flow.offer(connect(13, b"p1-c"), None));
-                assert!(flow.offer(product_settings(13, 8), None));
-            }
-            if when == When::Attached {
-                flow.attach(3, 13);
-            }
-            match message {
-                Message::Retained => assert!(flow.publish(Qos::AtMostOnce, ASKED, b"m")),
-                Message::SecondIssue => flow.fire(fenced.expect("a command")),
-                Message::Will => flow.will(ASKED, b"m"),
-                Message::Plain => assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"m")),
-                Message::AtQos1 => assert!(flow.send(Qos::AtLeastOnce, false, ASKED, b"m")),
-            }
-            let live = when == When::Attached;
-            let away = matches!(when, When::Away | When::Opened);
-            let copied = away && !matches!(message, Message::Plain | Message::AtQos1);
-            let open = flow.world.owner.stored_qos0_open(session);
-            assert_eq!(open, copied, "{message:?} {when:?}");
-            let mut sent = 0;
-            while let Some((_, command)) = flow.lane.front() {
-                sent += claimed(command.recipe.get()).len();
-                flow.commit();
-            }
-            sent += flow.frames.len();
-            let stored = flow.rows.iter().filter(|row| row.target == session);
-            let had = (stored.count(), sent, flow.shards.absent, flow.shards.lost);
-            let expected = match message {
-                _ if live => (0, 1, 0, 0),
-                Message::AtQos1 => (1, 0, 0, 0),
-                _ if when == When::Ending => (0, 0, 0, 1),
-                Message::Plain => (0, 0, 1, 0),
-                _ => (1, 0, 0, 0),
-            };
-            assert_eq!(had, expected, "{message:?} {when:?}");
-        }
-    }
-}
-
-/// With delivery shards, which do not know the list, the coordinator asks them
-/// for no claim for a session that may still get a copy. The commit of the copy
-/// takes the lease of the session back in its own step: a packet that waits
-/// already may come before the shard is woken, and its claim would pass the copy.
-#[test]
-fn a_shard_is_asked_for_no_claim_for_who_may_still_get_a_copy() {
-    let mut flow = Flow::with_shards();
-    flow.world.owner.enable_inline_claims();
-    flow.detach(11);
-    close_wide(&mut flow.world, 11);
-    let _ = flow.world.drain();
-    flow.zero(b"kept");
-    assert!(flow.offer(connect(13, b"p1-b"), None));
-    assert!(flow.offer(product_settings(13, 8), None));
-    flow.attach(2, 13);
-    let live = |flow: &mut Flow| {
-        assert!(flow.send(Qos::AtLeastOnce, false, TOPIC, b"live"));
-        claimed(flow.lane.back().expect("a command").1.recipe.get())
-    };
-    assert_eq!(live(&mut flow), [SessionId::new(3)]);
-    // A publication took it back too: this is about the commit alone.
-    flow.shards.taken_back.clear();
-    flow.commit();
-    assert_eq!(flow.shards.taken_back, [SessionId::new(2)]);
-    flow.commit();
-    assert_eq!(live(&mut flow), [2, 3].map(SessionId::new));
-}
-
-/// The same at the end of a replay, whose last copies are read after it.
-#[test]
-fn the_end_of_a_replay_takes_the_lease_of_its_session_back() {
-    let mut flow = Flow::with_shards();
-    flow.in_pages = true;
-    flow.applied(Input::MessageClock {
-        now: MessageTime { logical: 1 },
-    });
-    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"kept"));
-    flow.commit();
-    asks(&mut flow, 0);
-    flow.commit();
-    let session = SessionId::new(3);
-    assert!(flow.world.owner.replaying(session));
-    assert!(flow.world.owner.take_replay_room_request(session).is_some());
-    flow.world.owner.replay_room_given(session);
-    flow.read();
-    assert_eq!(flow.lane.len(), 1, "the page");
-    flow.shards.taken_back.clear();
-    flow.commit();
-    assert!(!flow.world.owner.replaying(session));
-    assert!(flow.shards.taken_back.contains(&session));
-}
-
 /// A topic without a subscriber yet, and the SUBSCRIBE of session 3 to it.
 const ASKED: &[u8] = b"p1/asked";
 
@@ -2539,8 +2311,8 @@ fn a_message_lost_in_each_of_its_issues_is_counted_in_each() {
 
 /// A client subscribes behind a retained message that the store did not
 /// execute. A later message of its publisher is for it too, and is lost on its
-/// way, in a queue without room or by a delivery shard, which does not say so:
-/// a PUBLISH, with RETAIN or not, a second issue, a Will. The older one does not
+/// way in a queue without room: a PUBLISH, with RETAIN or not, a second issue,
+/// a Will. The older one does not
 /// come after it, whatever the store then keeps.
 #[test]
 fn a_later_message_ends_the_older_ones_for_a_client_that_lost_it() {
@@ -2551,62 +2323,56 @@ fn a_later_message_ends_the_older_ones_for_a_client_that_lost_it() {
         SecondIssue,
         Will,
     }
-    for shards in [false, true] {
-        for later in [
-            Later::Retained,
-            Later::Plain,
-            Later::SecondIssue,
-            Later::Will,
-        ] {
-            let mut flow = if shards {
-                Flow::with_shards()
-            } else {
-                Flow::of(burst_world_of(1))
-            };
-            assert!(flow.publish(Qos::AtMostOnce, ASKED, b"older"));
-            let mut sent = vec![flow.newest()];
-            if later == Later::SecondIssue {
-                assert!(flow.publish(Qos::AtMostOnce, ASKED, b"later"));
-                sent.push(flow.newest());
-            }
-            asks(&mut flow, 0);
-            flow.lane.drain(..sent.len());
-            flow.commit();
-            // The queue takes one message whatever it counts.
-            flow.stuck = true;
-            assert!(flow.send(Qos::AtMostOnce, false, TOPIC, b"x"));
-            flow.frames.clear();
-            match later {
-                Later::Retained => {
-                    assert!(flow.publish(Qos::AtMostOnce, ASKED, b"later"));
-                    flow.refuse();
-                }
-                Later::Plain => assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"later")),
-                // The older one is still unknown.
-                Later::SecondIssue => {
-                    flow.deadline_of(sent[0]);
-                    let asked = flow.resolving.take().expect("it is asked for");
-                    flow.fire(sent[1]);
-                    flow.fire(sent[1]);
-                    flow.refuse();
-                    flow.answer(asked, StoreOutcome::RejectedCertain(RejectReason::Fenced));
-                }
-                Later::Will => {
-                    flow.will(ASKED, b"later");
-                    flow.commit();
-                }
-            }
-            flow.writes_again();
-            if later != Later::SecondIssue {
-                flow.fire(sent[0]);
-            }
-            flow.fire(sent[0]);
-            flow.run();
-            let about = std::format!("{later:?}, shards {shards}");
-            assert!(flow.frames.is_empty(), "{about}: {:?}", flow.frames);
-            assert_eq!(flow.stored[ASKED], b"older", "{about}");
-            assert_eq!(flow.in_flight(), 0, "{about}");
+    for later in [
+        Later::Retained,
+        Later::Plain,
+        Later::SecondIssue,
+        Later::Will,
+    ] {
+        let mut flow = Flow::of(burst_world_of(1));
+        assert!(flow.publish(Qos::AtMostOnce, ASKED, b"older"));
+        let mut sent = vec![flow.newest()];
+        if later == Later::SecondIssue {
+            assert!(flow.publish(Qos::AtMostOnce, ASKED, b"later"));
+            sent.push(flow.newest());
         }
+        asks(&mut flow, 0);
+        flow.lane.drain(..sent.len());
+        flow.commit();
+        // The queue takes one message whatever it counts.
+        flow.stuck = true;
+        assert!(flow.send(Qos::AtMostOnce, false, TOPIC, b"x"));
+        flow.frames.clear();
+        match later {
+            Later::Retained => {
+                assert!(flow.publish(Qos::AtMostOnce, ASKED, b"later"));
+                flow.refuse();
+            }
+            Later::Plain => assert!(flow.send(Qos::AtMostOnce, false, ASKED, b"later")),
+            // The older one is still unknown.
+            Later::SecondIssue => {
+                flow.deadline_of(sent[0]);
+                let asked = flow.resolving.take().expect("it is asked for");
+                flow.fire(sent[1]);
+                flow.fire(sent[1]);
+                flow.refuse();
+                flow.answer(asked, StoreOutcome::RejectedCertain(RejectReason::Fenced));
+            }
+            Later::Will => {
+                flow.will(ASKED, b"later");
+                flow.commit();
+            }
+        }
+        flow.writes_again();
+        if later != Later::SecondIssue {
+            flow.fire(sent[0]);
+        }
+        flow.fire(sent[0]);
+        flow.run();
+        let about = std::format!("{later:?}");
+        assert!(flow.frames.is_empty(), "{about}: {:?}", flow.frames);
+        assert_eq!(flow.stored[ASKED], b"older", "{about}");
+        assert_eq!(flow.in_flight(), 0, "{about}");
     }
 }
 
@@ -2700,9 +2466,7 @@ fn a_second_issue_to_many_receivers_names_them_in_the_order_of_their_sessions() 
 /// again. A known limit: the value that the SUBSCRIBE brings passes the
 /// messages that wait. If the store refuses both without executing them, their
 /// second issues, which this SUBSCRIBE asked for, come after them: the client
-/// gets them twice. The coordinator cannot spare it that: what waits in a lane
-/// is known to the shard of its session only. The client ends on the stored
-/// value.
+/// gets them twice, and ends on the stored value.
 #[test]
 fn a_subscribe_sent_again_passes_the_messages_that_wait_in_a_closed_lane() {
     for executed in [true, false] {
@@ -3003,11 +2767,7 @@ fn whoever_publishes_a_receiver_ends_with_the_stored_value() {
             1 << 22
         };
         let world = burst_world_with(1 << 22, accepting, Qos::AtMostOnce);
-        let mut flow = if seed % 2 == 0 {
-            Flow::with_shards_of(world)
-        } else {
-            Flow::of(world)
-        };
+        let mut flow = Flow::of(world);
         // By value: its publisher, and whether it is retained.
         let mut published = BTreeMap::new();
         for turn in 1..=60u8 {

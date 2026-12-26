@@ -25,7 +25,7 @@ fn a_writer_that_refused_its_store_at_start_up_ends_the_journal_with_stopped() {
     let event_path = directory.0.join("events.jsonl");
     let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut writer = Writer::spawn_configured_sharded(
+    let mut writer = Writer::spawn_configured(
         path.clone(),
         events.clone(),
         Hooks::default(),
@@ -33,7 +33,6 @@ fn a_writer_that_refused_its_store_at_start_up_ends_the_journal_with_stopped() {
         None,
         true,
         crate::writer::StorageMode::Durable,
-        0,
     )
     .unwrap();
     let result = run_inner(
@@ -45,7 +44,6 @@ fn a_writer_that_refused_its_store_at_start_up_ends_the_journal_with_stopped() {
         None,
         None,
         Limits::BOUNDED,
-        0,
     );
     let run = super::super::start::finish_threaded(&mut writer, &events, &cancel, result);
     assert!(
@@ -105,7 +103,6 @@ fn a_serving_writer_that_ends_without_answering_its_stop_is_incomplete() {
         None,
         false,
         crate::writer::StorageMode::Durable,
-        0,
     )
     .unwrap();
     // The writer opened its store and entered its loop; it is never turned,

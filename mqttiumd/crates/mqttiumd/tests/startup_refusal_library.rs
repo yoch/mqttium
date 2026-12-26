@@ -32,7 +32,6 @@ fn config(dir: &Path, name: &str, storage_mode: StorageMode) -> Config {
         event_level: mqttiumd::events::Level::Audit,
         limits: Limits::DEFAULT,
         hooks: Hooks::default(),
-        delivery_shards: 0,
         settings: mqttiumd::settings::Settings::default(),
         auth: Vec::new(),
         access: None,

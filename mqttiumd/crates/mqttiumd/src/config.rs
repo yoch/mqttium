@@ -156,7 +156,6 @@ pub struct ParsedConfig {
     /// `user`: the account the broker drops to when started as root.
     pub user: Option<String>,
     pub io_threads: Option<usize>,
-    pub delivery_shards: Option<usize>,
     pub settings: Settings,
     /// The listeners, in the order of the file, each with its effective
     /// security scope.
@@ -427,7 +426,6 @@ impl ParsedConfig {
             event_level: self.event_level,
             limits: self.limits,
             hooks,
-            delivery_shards: self.delivery_shards.unwrap_or(0),
             settings: self.settings,
             auth: self.auth,
             access,
@@ -538,7 +536,6 @@ struct Accumulator {
     warnings: Vec<String>,
     event_level: Option<Level>,
     io_threads: Option<usize>,
-    delivery_shards: Option<usize>,
     /// `packet_buffer_size`, or its other name `websockets_headers_size`: its
     /// value and its line.
     request_bytes: Option<(usize, String)>,
@@ -1922,7 +1919,7 @@ fn directive_limits(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                         line_no,
                         directive,
                         DirectiveStatus::Equivalent,
-                        format!("the messages in transit take at most {limit} (a percentage: of the memory, read at the start; a size: bytes): a third for those that go out at QoS 0, a third for those loaded from the store to go out, each in equal shares for the delivery shards, and a third for the packets that arrive and are not whole; a QoS 0 message past it is dropped for the receivers it has no room for, a QoS 1 or 2 message waits in the store"),
+                        format!("the messages in transit take at most {limit} (a percentage: of the memory, read at the start; a size: bytes): a third for those that go out at QoS 0, a third for those loaded from the store to go out, and a third for the packets that arrive and are not whole; a QoS 0 message past it is dropped for the receivers it has no room for, a QoS 1 or 2 message waits in the store"),
                     );
                 }
                 None => acc.record(
@@ -2706,28 +2703,6 @@ fn directive_native(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 "mqttiumd_io_threads expects 0..=32 (0: single-owner)",
             ),
         },
-        "mqttiumd_delivery_shards" => match rest.parse::<usize>() {
-            Ok(n) if n <= crate::delivery_shard::MAX_DELIVERY_SHARDS => {
-                acc.delivery_shards = Some(n);
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
-                    DirectiveStatus::Equivalent,
-                    format!("resident delivery shards = {n}"),
-                );
-            }
-            _ => acc.record(
-                path,
-                line_no,
-                directive,
-                DirectiveStatus::Blocking,
-                format!(
-                    "mqttiumd_delivery_shards expects 0..={}",
-                    crate::delivery_shard::MAX_DELIVERY_SHARDS
-                ),
-            ),
-        },
         _ => return directive_bounded(acc, line),
     }
     true
@@ -3308,21 +3283,10 @@ fn directive_plugin(acc: &mut Accumulator, line: &Line<'_>) -> bool {
 /// The limits: the connection bound and what the experimental
 /// single-owner mode refuses.
 fn resolve_limits(acc: &mut Accumulator, tls: bool, listeners: &[ParsedListener]) -> Limits {
-    // The experimental single-owner mode serves plain TCP without delivery
-    // shards; the rest is refused, not half supported.
-    if acc.io_threads == Some(0) {
-        if tls {
-            acc.errors.push(
-                "mqttiumd_io_threads 0 (single-owner, experimental) does not support TLS"
-                    .to_owned(),
-            );
-        }
-        if acc.delivery_shards.is_some_and(|shards| shards > 0) {
-            acc.errors.push(
-                "mqttiumd_io_threads 0 (single-owner, experimental) requires mqttiumd_delivery_shards 0"
-                    .to_owned(),
-            );
-        }
+    if acc.io_threads == Some(0) && tls {
+        acc.errors.push(
+            "mqttiumd_io_threads 0 (single-owner, experimental) does not support TLS".to_owned(),
+        );
     }
     acc.errors.extend(acc.settings.capacities.refusals());
     // The broker's bound: `global_max_connections`, and the sum of the
@@ -3625,7 +3589,6 @@ fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
             limits,
             user: acc.user,
             io_threads: acc.io_threads,
-            delivery_shards: acc.delivery_shards,
             settings: acc.settings,
             listeners,
             reports: acc.reports,
@@ -3678,23 +3641,6 @@ mod tests {
         .unwrap();
         let (report, _) = check_file(&conf).unwrap();
         assert!(!report.ok);
-        // The experimental mode refuses delivery shards in the file too.
-        fs::write(
-            &conf,
-            "listener 1884 127.0.0.1\nallow_anonymous true\nmqttiumd_io_threads 0\nmqttiumd_delivery_shards 1\n",
-        )
-        .unwrap();
-        let (report, parsed) = check_file(&conf).unwrap();
-        assert!(!report.ok);
-        assert!(parsed.is_none());
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| e.contains("single-owner, experimental")),
-            "{:?}",
-            report.errors
-        );
     }
 
     #[test]
@@ -3716,7 +3662,6 @@ autosave_interval 30
 log_dest file ./events.jsonl
 log_type notice
 mqttiumd_io_threads 4
-mqttiumd_delivery_shards 2
 ",
         )
         .unwrap();
@@ -3739,7 +3684,6 @@ mqttiumd_delivery_shards 2
         assert_eq!(parsed.events.unwrap(), dir.join("./events.jsonl"));
         assert_eq!(parsed.event_level, Level::Ops);
         assert_eq!(parsed.io_threads, Some(4));
-        assert_eq!(parsed.delivery_shards, Some(2));
         assert!(
             report
                 .reports
@@ -3753,11 +3697,11 @@ mqttiumd_delivery_shards 2
     fn unknown_and_unsafe_directives_block_without_silent_degradation() {
         let dir = temp_dir("blocking");
 
-        // 1. Unknown directive (CFG-001).
+        // 1. Unknown directives (CFG-001), including removed options.
         let unknown = dir.join("unknown.conf");
         fs::write(
             &unknown,
-            "listener 1883 127.0.0.1\nallow_anonymous true\nfrobnicate 1\n",
+            "listener 1883 127.0.0.1\nallow_anonymous true\nfrobnicate 1\nmqttiumd_delivery_shards 2\n",
         )
         .unwrap();
         let (rep, parsed) = check_file(&unknown).unwrap();
@@ -3768,6 +3712,9 @@ mqttiumd_delivery_shards 2
                 .iter()
                 .any(|r| r.directive == "frobnicate" && r.status == DirectiveStatus::Blocking)
         );
+        assert!(rep.reports.iter().any(|r| {
+            r.directive == "mqttiumd_delivery_shards" && r.status == DirectiveStatus::Blocking
+        }));
 
         // 2. A password file that cannot be read refuses the configuration;
         // several listeners are not refused.

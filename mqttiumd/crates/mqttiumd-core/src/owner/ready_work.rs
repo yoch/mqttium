@@ -1,4 +1,4 @@
-//! The held QoS 0 messages a close or a shard transition drops are found
+//! The held QoS 0 messages a close drops are found
 //! at the cost of the closing connection's own: the deliveries held for
 //! other connections are not examined. Apart from `tests.rs`, whose text
 //! between its tests is bound into the digest of a conformance witness it
@@ -269,89 +269,9 @@ fn a_close_drops_its_held_qos0_deliveries_in_the_order_of_their_identities() {
     );
 }
 
-/// A shard detach, attach or retire that ends no held QoS 0 delivery
-/// examines none of the 10 000 held for another connection: neither when
-/// it checks the room for their drops nor when it ends its connection.
-#[test]
-fn a_shard_transition_examines_only_the_held_qos0_deliveries_it_ends() {
-    let mut owner = crowded();
-    let counts = Counts::watch(&mut owner);
-    let session = SessionId::new(5);
-    owner
-        .shard_attach_session(
-            session,
-            crate::owner::Reader::anonymous(b"reader"),
-            Revision::new(1),
-            ConnectionGeneration::new(50),
-            8,
-            65536,
-        )
-        .expect("attached");
-    let attach = counts.take(Work::ReadyRowExamined);
-    owner
-        .shard_attach_session(
-            session,
-            crate::owner::Reader::anonymous(b"reader"),
-            Revision::new(1),
-            ConnectionGeneration::new(51),
-            8,
-            65536,
-        )
-        .expect("moved");
-    let reattach = counts.take(Work::ReadyRowExamined);
-    owner
-        .shard_detach_session(session, ConnectionGeneration::new(51))
-        .expect("detached");
-    let detach = counts.take(Work::ReadyRowExamined);
-    owner
-        .shard_attach_session(
-            session,
-            crate::owner::Reader::anonymous(b"reader"),
-            Revision::new(2),
-            ConnectionGeneration::new(52),
-            8,
-            65536,
-        )
-        .expect("replaced");
-    let replace = counts.take(Work::ReadyRowExamined);
-    owner.shard_retire_session(session).expect("retired");
-    let retire = counts.take(Work::ReadyRowExamined);
-    assert_eq!(owner.pubsub.deliveries.len(), OTHERS as usize + 2);
-    assert!(drops(&drain(&mut owner)).is_empty());
-    assert_eq!(
-        [attach, reattach, detach, replace, retire],
-        [0; 5],
-        "attach, reattach, detach, replace, retire"
-    );
-}
-
-/// A shard detach of the connection that holds two drops them, in the
-/// order of their identities, and examines them once to count the room
-/// and once to end them.
-#[test]
-fn a_shard_detach_drops_the_held_qos0_deliveries_of_its_connection() {
-    let mut owner = crowded();
-    let counts = Counts::watch(&mut owner);
-    let session = SessionId::new(3);
-    owner
-        .shard_detach_session(session, ConnectionGeneration::new(OWN))
-        .expect("detached");
-    let examined = counts.take(Work::ReadyRowExamined);
-    let target = Some(session);
-    assert_eq!(
-        drops(&drain(&mut owner)),
-        alloc::vec![
-            (delivery_id(OTHERS + 2 * OTHERS / 3), target),
-            (delivery_id(OTHERS + OTHERS / 3), target),
-        ]
-    );
-    assert_eq!(owner.pubsub.deliveries.len(), OTHERS as usize);
-    assert_eq!(examined, 4, "two to count the room, two to end them");
-}
-
 /// On random tables of held and queued deliveries of four sessions over
-/// four connections, some held rows released again, the drops a shard
-/// transition counts and the deliveries a close drains are those a scan
+/// four connections, some held rows released again, the drops a close or
+/// retire counts and the deliveries a close drains are those a scan
 /// of the whole table finds, in the order of their identities.
 #[test]
 fn the_held_qos0_deliveries_found_are_those_of_a_whole_scan() {

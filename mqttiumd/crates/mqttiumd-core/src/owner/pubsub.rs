@@ -164,8 +164,6 @@ pub(super) enum Live {
         continuation: Option<ContinuationId>,
         short: bool,
     },
-    /// For the delivery shards.
-    Delegated(alloc::boxed::Box<super::DelegatedQos0Batch>),
     /// It waits behind an earlier message of its publisher on its topic.
     Behind(alloc::boxed::Box<super::qos0_queue::Behind>),
 }
@@ -181,7 +179,6 @@ impl Live {
             Self::Queued { items, .. } => {
                 (items.binary_search_by_key(&session, |to| to.target)).is_ok()
             }
-            Self::Delegated(batch) => batch.reaches(session),
             Self::Behind(waits) => waits.batch().reaches(session),
         }
     }
@@ -953,10 +950,7 @@ pub(super) struct State {
     /// most one entry per session.
     pub(super) discovery_owed: BTreeSet<SessionId>,
     /// The sessions whose lane is closed, or will be when they come back.
-    /// With shards, the shard of a session keeps it.
     pub(super) qos0_holds: BTreeMap<SessionId, Qos0Hold>,
-    /// What a coordinator has not told its shards yet (`Owner::hold_qos0`).
-    pub(super) qos0_holds_told: alloc::vec::Vec<(SessionId, bool, bool)>,
     /// These publications (`open_stored`).
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     /// The subscription changes that are with the store.
@@ -1117,8 +1111,6 @@ pub(super) enum Change {
     Page {
         connection: usize,
         discard: bool,
-        /// See `Read::known_only`.
-        known_only: bool,
         /// Where the next read starts. A page that is dropped has none, but
         /// one that was empty for want of bytes: the start of its own read.
         next: Option<WorkCursor>,
@@ -1263,7 +1255,6 @@ impl State {
             stored_qos0: Counts(SegmentedMap::with_limit(max_sessions)),
             discovery_owed: BTreeSet::new(),
             qos0_holds: BTreeMap::new(),
-            qos0_holds_told: alloc::vec::Vec::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             changes: super::changes::Changes::new(),
             retained: RetainedList::new(max_sessions, config.payload_bytes.get()),
@@ -1693,10 +1684,6 @@ impl Owner {
         if self.replay_page_due(session).is_some() || self.qos0_hold_ends(session, generation) {
             return Some(generation);
         }
-        if self.delegated_deliveries {
-            // The rest is the work of its shard.
-            return None;
-        }
         let settings = self.pubsub.connections.as_slice()[index];
         let room = self.pubsub.takes_message(&settings);
         let needs_scan = settings.rescan_needed || self.pubsub.connections.has_after(generation);
@@ -1764,36 +1751,31 @@ impl Owner {
         (room && needs_scan && !self.read_held(session, generation)).then_some(generation)
     }
 
-    /// Whether no read of `session`'s work may start now: one is in flight,
-    /// its connection has enough to write (`State::holds_enough`),
-    /// its lease is published (`Owner::shard_lease_published`) and no message
-    /// of it lost its content, or the delivery shard that owns the session
-    /// fences it (`Owner::shard_fence_scans`). A held session waits as during
-    /// a read, and is not ready work.
+    /// Whether no read of `session`'s work may start now: one is in flight or
+    /// its connection has enough to write (`State::holds_enough`). A held
+    /// session waits as during a read, and is not ready work.
     fn read_held(&self, session: SessionId, generation: ConnectionGeneration) -> bool {
         let connections = &self.pubsub.connections;
         connections.is_loading(generation)
-            || connections.is_leased(generation) && !connections.needs_read(generation)
             || (self.pubsub).holds_enough(session, generation, self.page_reads_wait)
-            || (!self.scan_fences.is_empty() && self.scan_fences.contains(&session))
     }
 
     /// A message to be sent at QoS 0 is `stored` for `session`: committed while
     /// the session was not connected, or copied by its SUBSCRIBE. False: a
     /// command that could store one was refused. Said before the session is
-    /// marked for the read that finds the row; recovery says it too, and a
-    /// coordinator tells it to the shard of the session. A replay in pages
+    /// marked for the read that finds the row; recovery says it too. A replay in pages
     /// says it when it starts, as its copies come later, and when it ends.
     pub fn hold_qos0(&mut self, session: SessionId, stored: bool) {
         // Asked again when the session comes back (`connect_qos0_hold`).
         let awaits = self.settled_connection(session).is_some() && self.stored_qos0_open(session);
-        if self.delegated_deliveries {
-            self.pubsub.qos0_holds_told.push((session, stored, awaits));
-        } else {
-            self.raise_qos0_hold(session, stored, awaits);
-            // A read from the start, whatever the one in flight brings.
-            if stored {
-                self.shard_notify_dirty(session, true);
+        self.raise_qos0_hold(session, stored, awaits);
+        // A read from the start, whatever the one in flight brings.
+        if stored {
+            if let Some(g) = self.connection_of(session) {
+                self.pubsub.connections.clear_known_through(g);
+            }
+            if let Some(g) = self.settled_connection(session) {
+                self.pubsub.connections.mark_dirty(g, true);
             }
         }
     }
@@ -1845,15 +1827,11 @@ impl Owner {
     /// A SUBSCRIBE of `session` is served as several requests, and its SUBACK is
     /// `owed`, then sent, after the last of them. Until then its connection is
     /// sent no message, stored or not: with one request a client reads the SUBACK
-    /// before the messages of its filters, and it does with several. With
-    /// delivery shards the connection itself holds those that are stored, and the
-    /// shard is told of `stored_qos0_open` for the others.
+    /// before the messages of its filters, and it does with several.
     pub fn owe_suback(&mut self, session: SessionId, owed: bool) {
         if let Some(generation) = self.connection_of(session) {
             self.pubsub.connections.set_suback_owed(generation, owed);
-            if !self.delegated_deliveries {
-                self.raise_qos0_hold(session, false, self.stored_qos0_open(session));
-            }
+            self.raise_qos0_hold(session, false, self.stored_qos0_open(session));
         }
     }
 
@@ -1891,9 +1869,7 @@ impl Owner {
     /// end. From now on its session is away: what the store may keep for it is
     /// stored, for the next connection. This one takes no stored message to be
     /// sent at QoS 0 any more, which would be lost with it, and its lane is
-    /// closed: no later message passes one that is stored. The owner that plans
-    /// the commands is told first, before the shard of the session can find
-    /// such a message (`models/qos0-queue`).
+    /// closed: no later message passes one that is stored (`models/qos0-queue`).
     pub fn connection_leaves(&mut self, generation: ConnectionGeneration) {
         let connections = &mut self.pubsub.connections;
         if connections.index_of(generation).is_some() && !connections.leaves(generation) {
@@ -2040,7 +2016,7 @@ impl Owner {
         let mut absent = alloc::vec::Vec::new();
         for target in selected.iter().flat_map(|selected| selected.iter()) {
             match self.settled_connection(target.session) {
-                Some(generation) => lanes.push(super::DelegatedQos0Target {
+                Some(generation) => lanes.push(super::LiveQos0Target {
                     target: target.session,
                     connection: Some(ConnectionKey {
                         session: target.session,
@@ -2073,7 +2049,7 @@ impl Owner {
         packet: &InboundPacket,
         origin: LiveOrigin,
         operation: OperationId,
-        lanes: alloc::vec::Vec<super::DelegatedQos0Target>,
+        lanes: alloc::vec::Vec<super::LiveQos0Target>,
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
         let InboundPacket::Publish {
@@ -2438,7 +2414,6 @@ impl Owner {
         let waits = !ahead.is_empty() || self.waits_in_queue(&source.client_id, topic, false);
         if !waits
             && self.inline_claim_enabled
-            && !self.delegated_deliveries
             && selected.len() == 1
             && !self.pubsub.volatile.has_pending()
             && self.pubsub.volatile.ready.is_empty()
@@ -2485,7 +2460,7 @@ impl Owner {
             expiry: *expiry,
             properties: properties.clone(),
         };
-        let targets = selected.iter().map(|target| super::DelegatedQos0Target {
+        let targets = selected.iter().map(|target| super::LiveQos0Target {
             target: target.session,
             connection: self.live_connection(target.session),
             retain: false,
@@ -2497,15 +2472,10 @@ impl Owner {
         })
     }
 
-    /// The connection that takes a live message for `session`. Only a delivery
-    /// shard may not know it yet: without one, a receiver costs one search.
+    /// The connection that takes a live message for `session`.
     #[inline]
     pub(super) fn live_connection(&self, session: SessionId) -> Option<ConnectionKey> {
-        let generation = if self.delegated_deliveries {
-            self.settled_connection(session)
-        } else {
-            self.connection_of(session)
-        };
+        let generation = self.connection_of(session);
         generation.map(|generation| ConnectionKey {
             session,
             generation,
@@ -2550,20 +2520,12 @@ impl Owner {
     pub(super) fn plan_live(
         &self,
         message: LiveMessage,
-        targets: impl Iterator<Item = super::DelegatedQos0Target> + Clone,
+        targets: impl Iterator<Item = super::LiveQos0Target> + Clone,
         count: usize,
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
         if count == 0 {
             return Ok(None);
-        }
-        if self.delegated_deliveries {
-            return Ok(Some(Live::Delegated(alloc::boxed::Box::new(
-                super::DelegatedQos0Batch {
-                    message,
-                    targets: targets.collect(),
-                },
-            ))));
         }
         let short = self.pubsub.volatile.room(
             count,
@@ -2597,7 +2559,7 @@ impl Owner {
         &self,
         client_id: &SharedBytes,
         message: LiveMessage,
-        targets: impl Iterator<Item = super::DelegatedQos0Target>,
+        targets: impl Iterator<Item = super::LiveQos0Target>,
         (ahead, retained): (alloc::vec::Vec<OperationId>, Option<OperationId>),
         draft: &mut Draft,
     ) -> Result<Option<Live>, Stop> {
@@ -2605,7 +2567,7 @@ impl Owner {
         if targets.is_empty() {
             return Ok(None);
         }
-        let batch = super::DelegatedQos0Batch { message, targets };
+        let batch = super::LiveQos0Batch { message, targets };
         let waits = self.plan_queue_wait(client_id, batch, (ahead, retained), draft)?;
         Ok(Some(Live::Behind(alloc::boxed::Box::new(waits))))
     }
@@ -3086,8 +3048,6 @@ impl Owner {
             caught_up: false,
             dirty_during_load: false,
             unread: super::connections::NOT_UNREAD,
-            leased: false,
-            attached: !self.delegated_deliveries,
             leaves: false,
             suback_owed: false,
         };
@@ -3171,51 +3131,11 @@ impl Owner {
         self.pubsub.deliveries.frames()
     }
 
-    /// Fused check used by a delivery shard's outgoing-binding pruning: verifies
-    /// in a single lookup whether `(connection, packet_id)` still resolves to
-    /// `target` for either QoS 1 PUBACK or QoS 2 PUBREC.
-    #[must_use]
-    pub fn outgoing_binding_is_live(
-        &self,
-        connection: ConnectionKey,
-        packet_id: OutboundPacketId,
-        target: PubackTarget,
-    ) -> bool {
-        if self.connection_of(connection.session) != Some(connection.generation) {
-            return false;
-        }
-        if !MUTANT_IGNORE_OCCUPIED_PI && !MUTANT_EARLY_PI_RELEASE {
-            let Some(idx) = self
-                .pubsub
-                .deliveries
-                .slot_by_target_pi(connection.session, packet_id)
-            else {
-                return false;
-            };
-            let delivery = self.pubsub.deliveries.row(idx);
-            let Some(claim) = delivery.claim else {
-                return false;
-            };
-            let Some((frame, sent)) = delivery.frame else {
-                return false;
-            };
-            return sent == connection
-                && claim.packet_id == packet_id
-                && delivery.id == target.delivery
-                && claim.operation == target.claim
-                && frame == target.frame
-                && matches!(delivery.qos, Qos::AtLeastOnce | Qos::ExactlyOnce)
-                && matches!(delivery.phase, Phase::AwaitPuback);
-        }
-        self.puback_target(connection, packet_id) == Some(target)
-            || self.qos2_ack_target(connection, packet_id, Qos2Ack::Pubrec) == Some(target)
-    }
-
     /// Whether the owner currently holds any expiring deliveries or volatile
     /// publications requiring up-to-date message clock observations.
     #[must_use]
     pub fn has_expiring_messages(&self) -> bool {
-        !!self.pubsub.deliveries.has_expiring() || self.pubsub.volatile.expiring_count > 0
+        self.pubsub.deliveries.has_expiring() || self.pubsub.volatile.expiring_count > 0
     }
 
     fn outgoing_ack_slot(
@@ -3782,7 +3702,6 @@ impl Owner {
                 rows,
                 bytes,
                 ended: alloc::vec::Vec::new(),
-                known_only: connections.is_leased(generation),
             },
         }))
     }
@@ -3810,9 +3729,6 @@ impl Owner {
                 generation,
                 continuation: self.plan_qos0_release(generation, draft)?,
             }));
-        }
-        if self.delegated_deliveries {
-            return Ok(super::Change::Nothing);
         }
         let settings = self.pubsub.connections.as_slice()[connection];
         let room = self.pubsub.takes_message(&settings);
@@ -4027,7 +3943,6 @@ impl Owner {
             return Ok(changed(Change::Page {
                 connection,
                 discard: true,
-                known_only: read.known_only,
                 next: None,
                 end: None,
             }));
@@ -4061,9 +3976,7 @@ impl Owner {
         let mut bytes = 0;
         for (position, item) in items.iter().enumerate() {
             bytes += carried_bytes(&item.topic, &item.payload, item.properties.as_deref());
-            if read.ended.contains(&item.delivery)
-                || read.known_only && self.pubsub.delivery(item.delivery).is_none()
-            {
+            if read.ended.contains(&item.delivery) {
                 continue;
             }
             if item.target != session
@@ -4169,7 +4082,6 @@ impl Owner {
         Ok(changed(Change::Page {
             connection,
             discard: again,
-            known_only: read.known_only,
             // With no end, it goes on after the last message shown, never after
             // `met`: that one has left memory, and may be still to be sent.
             next: if again {
@@ -4281,8 +4193,7 @@ impl Owner {
     /// delivery is found too large exactly where its PUBLISH would have been
     /// emitted, in delivery order and on the connection of that moment.
     ///
-    /// `listed`: whether `delivery` is a row of the table already. It is not
-    /// when a shard plans a committed claim before it inserts it.
+    /// `listed`: whether `delivery` is a row of the table already.
     pub(super) fn plan_delivery_emit(
         &self,
         delivery: &Delivery,
@@ -4992,7 +4903,7 @@ impl Owner {
         stored: &mut alloc::vec::Vec<super::routing::Selected>,
         recorded: &mut bool,
         draft: &mut Draft,
-    ) -> Result<alloc::vec::Vec<super::DelegatedQos0Target>, Stop> {
+    ) -> Result<alloc::vec::Vec<super::LiveQos0Target>, Stop> {
         let InboundPacket::Publish { topic, payload, .. } = &kept.packet else {
             return Err(IMPOSSIBLE);
         };
@@ -5017,7 +4928,7 @@ impl Owner {
             }
             let connected = self.settled_connection(session);
             if let Some(generation) = connected.filter(|_| !self.pubsub.retained.owes(session)) {
-                lanes.push(super::DelegatedQos0Target {
+                lanes.push(super::LiveQos0Target {
                     target: session,
                     connection: Some(ConnectionKey {
                         session,
@@ -5060,8 +4971,7 @@ impl Owner {
     /// The PUBLISH of `input`, at QoS 0, is for the subscribers of its topic
     /// that are connected: the second issue of an older one would come after it
     /// (`RetainedFlight::noted`). That a client loses it on its way changes
-    /// nothing: a coordinator does not know what a delivery shard drops.
-    /// Retained, it has the place `place` in the list.
+    /// nothing. Retained, it has the place `place` in the list.
     fn passes_older(&mut self, input: &Input, place: Option<OperationId>) {
         if self.pubsub.retained.has_notes()
             && let Input::Packet {
@@ -5295,7 +5205,7 @@ impl Owner {
     pub(super) fn settled_connection(&self, session: SessionId) -> Option<ConnectionGeneration> {
         self.connection_of(session).filter(|generation| {
             (self.pubsub.connection(*generation))
-                .is_some_and(|index| self.pubsub.connections.as_slice()[index].attached)
+                .is_some_and(|index| !self.pubsub.connections.as_slice()[index].leaves)
         })
     }
 
@@ -5313,9 +5223,7 @@ impl Owner {
         {
             self.pubsub.connections.mark_dirty(generation, true);
         }
-        if !self.delegated_deliveries {
-            self.connect_qos0_hold(session, self.stored_qos0_open(session));
-        }
+        self.connect_qos0_hold(session, self.stored_qos0_open(session));
     }
 
     /// `session` lacks stored messages, or will. `rescan`: it may read them now,
@@ -5477,14 +5385,6 @@ impl Owner {
         }
     }
 
-    /// Whether `bytes` more of live QoS 0 messages have room in the queue, once
-    /// what waits at the connections that hold the most has given way.
-    pub fn make_live_room(&mut self, bytes: u64) -> Result<bool, CoreFault> {
-        let limit = self.pubsub.outgoing_limit;
-        self.free_live(0, bytes.min(limit / 2), bytes)?;
-        Ok(self.pubsub.volatile.fits(0, bytes, limit))
-    }
-
     /// All that has come back from the frames of live messages since the start,
     /// as those who write say it (`LiveFrame::end`). The core reads it before it
     /// decides whether a message has room.
@@ -5626,24 +5526,12 @@ impl Owner {
         self.pubsub.volatile.holders(gone)
     }
 
-    /// The connection that sent the SUBSCRIBE in flight of `operation`, if it
-    /// is that of one: its commit is answered there by a SUBACK, and its
-    /// retained values follow it, unless the session has left that
-    /// connection. An UNSUBSCRIBE's is not.
-    #[must_use]
-    pub fn subscribe_in_flight(&self, operation: OperationId) -> Option<ConnectionGeneration> {
-        (self.pubsub.changes.by_operation(operation))
-            .filter(|control| matches!(control.packet, InboundPacket::Subscribe { .. }))
-            .map(|control| control.connection.generation)
-    }
-
     /// A message published at QoS 0 enters the lanes of its receivers. Those
     /// the queue still has no room for lose it, each on its own; returns
     /// whether all do.
     pub(super) fn apply_live(&mut self, live: Option<Live>) -> Result<bool, CoreFault> {
         match live {
             None => {}
-            Some(Live::Delegated(batch)) => self.last_delegated_qos0 = Some(*batch),
             Some(Live::Behind(waits)) => return Ok(self.wait_behind(*waits)),
             Some(Live::Queued {
                 mut items,
@@ -5760,7 +5648,6 @@ impl Owner {
         !self.pubsub.non_inline_by_session.contains_key(&session)
             && !self.pubsub.retained.owes(session)
             && !self.replaying(session)
-            && !self.delegated_inline_unknown(session)
     }
 
     /// The place of a claim on the message for `selected` with its admission, if
@@ -5959,7 +5846,7 @@ impl Owner {
 
     pub(super) fn apply_inline_claim_insert(
         &mut self,
-        of: super::DelegatedClaim,
+        of: super::PlannedClaim,
         topic: SharedBytes,
         payload: SharedBytes,
         expiry: Option<MessageExpiry>,
@@ -6322,9 +6209,6 @@ impl Owner {
                 self.pubsub
                     .connections
                     .record_qos0_ingress(connection, ingress_order)?;
-                if matches!(live, Some(Live::Delegated(_))) {
-                    self.last_step_may_unblock_work = false;
-                }
                 self.passes_older(input, None);
                 self.apply_live(live)?;
             }
@@ -6518,8 +6402,7 @@ impl Owner {
                         self.hold_qos0(control.session, true);
                     }
                     self.read_from_the_start(control.session);
-                    // The messages that an ended replay hid are to be read. A
-                    // shard reads after a SUBSCRIBE once the SUBACK is sent.
+                    // The messages that an ended replay hid are to be read.
                     if replaying && matches!(control.packet, InboundPacket::Unsubscribe { .. }) {
                         self.push_ready_target_once(control.session);
                     }
@@ -6530,7 +6413,6 @@ impl Owner {
                 self.last_page_read = Some(read.effect);
                 if let Some(hold) = self.pubsub.qos0_holds.get_mut(&read.session)
                     && read.after.is_none()
-                    && !read.known_only
                 {
                     hold.asked = true;
                 }
@@ -6539,7 +6421,6 @@ impl Owner {
             Change::Page {
                 connection,
                 discard,
-                known_only,
                 next,
                 end,
             } => {
@@ -6548,7 +6429,6 @@ impl Owner {
                     _ => None,
                 };
                 if !discard
-                    && !known_only
                     && let Input::WorkPage {
                         session,
                         frontier,
@@ -6594,7 +6474,7 @@ impl Owner {
                     (next, end),
                     left_out,
                     page_items,
-                    whole && no_pending_non_inline && !known_only && gap_ends,
+                    whole && no_pending_non_inline && gap_ends,
                 )?;
                 if discard {
                     self.pubsub.connections.page_entered(ended);
@@ -6624,7 +6504,7 @@ impl Owner {
                                     d.payload = Some(item.payload);
                                 });
                             }
-                        } else if !known_only && !self.expired_unclaimed_item(&item) {
+                        } else if !self.expired_unclaimed_item(&item) {
                             let mut d = Delivery::metadata(
                                 item.cursor(),
                                 item.target,
@@ -6649,7 +6529,6 @@ impl Owner {
                     // was missed and no lower non-inline admission is pending.
                     if allow_advance
                         && whole
-                        && !known_only
                         && self.inline_claim_enabled
                         && !changes
                         && !owed_retained
@@ -6671,10 +6550,6 @@ impl Owner {
                             self.pubsub.connections.mark_dirty(generation, true);
                         }
                         self.give_back_unsendable(session);
-                        if known_only && !self.pubsub.deliveries.wants_content(session, generation)
-                        {
-                            self.pubsub.connections.leave_rest(generation);
-                        }
                     }
                 }
             }
@@ -6800,16 +6675,15 @@ impl Owner {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
-                let (target, id, finished_pi) = {
+                let (target, id) = {
                     let row = self.pubsub.deliveries.row(slot);
-                    (row.target, row.id, row.claim.map(|c| c.packet_id))
+                    (row.target, row.id)
                 };
                 if let Some(claimed) = self.pubsub.deliveries.row(slot).claim_result() {
                     self.remember_finished(claimed)?;
                 }
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);
-                self.last_finished_delivery = Some((target, finished_pi));
                 self.ended_for(target, id);
                 if self.session_provably_idle_work(target) {
                     self.last_step_may_unblock_work = false;
@@ -7011,3 +6885,84 @@ type Qos0ConsumedPlan = (Option<(EffectId, ConnectionKey)>, Option<ConnectionKey
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl Owner {
+    /// Seed an already claimed delivery and its first write for accounting tests.
+    pub(super) fn seed_claim(
+        &mut self,
+        claim: super::PlannedClaim,
+        topic: SharedBytes,
+        payload: SharedBytes,
+    ) {
+        let bytes = carried_bytes(&topic, &payload, None);
+        let taken = self.pubsub.taken_bytes();
+        let held = self.pubsub.deliveries.session_bytes(claim.target);
+        let room = !self.page_reads_wait
+            && self.pubsub.has_room(taken, bytes)
+            && self.connection_of(claim.target).is_some()
+            && self.pubsub.takes_more(held, taken, bytes);
+        let delivery_claim = DeliveryClaim {
+            operation: claim.claim_operation,
+            packet_id: claim.packet_id,
+            await_pubcomp: false,
+        };
+        let mut delivery = Delivery::metadata(
+            self.pubsub
+                .deliveries
+                .claim_place(claim.target, claim.delivery),
+            claim.target,
+            claim.target_revision,
+            claim.qos,
+            Some(delivery_claim),
+        );
+        delivery.phase = Phase::AwaitPuback;
+        delivery.may_have_started = false;
+        delivery.certain_never_started = true;
+        delivery.retain = claim.retain;
+        if room {
+            delivery.topic = Some(topic);
+            delivery.payload = Some(payload);
+        }
+
+        let mut draft = self.new_draft();
+
+        let emission = match self.plan_delivery_emit(&delivery, false, &mut draft) {
+            Ok(Emission::Frame(sent)) => Some(sent),
+            Ok(_) => None,
+            Err(_) => panic!("seed emission"),
+        };
+        if let Some(sent) = emission {
+            delivery.window = Some(sent.connection.generation);
+            delivery.frame = Some((sent.effect, sent.connection));
+            delivery.may_have_started = true;
+            delivery.local_write_completed = false;
+        }
+        let before = (!room).then(|| self.pubsub.deliveries.row_before(&delivery));
+
+        self.pubsub.deliveries.push(delivery).unwrap();
+        if let Some(sent) = emission
+            && let Some(slot) = self.pubsub.delivery(claim.delivery)
+        {
+            self.pubsub.deliveries.give(slot, sent);
+        }
+        if let Some(before) = before
+            && let Some(generation) = self.connection_of(claim.target)
+        {
+            self.pubsub.connections.read_again(generation, before);
+        }
+        self.counters = draft.counters;
+
+        self.revision = self.revision.checked_next().unwrap();
+        if let Some(count) = core::num::NonZeroUsize::new(draft.effects.count) {
+            let key = self.outbox.reserve(count).unwrap();
+            for effect in draft.effects.items[..draft.effects.count]
+                .iter_mut()
+                .filter_map(Option::take)
+            {
+                assert!(self.outbox.publish(key, effect).is_ok());
+            }
+        }
+        self.return_scratch_effects(draft.effects);
+    }
+}

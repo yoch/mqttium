@@ -42,9 +42,7 @@ use mqttiumd_contract::session::{
 };
 use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::filter_hash::FilterKey;
-use mqttiumd_core::owner::{
-    ChangesInFlight, InlineClaimOracle as _, LifecycleBarrier, Owner, OwnerConfig,
-};
+use mqttiumd_core::owner::{ChangesInFlight, LifecycleBarrier, Owner, OwnerConfig};
 use mqttiumd_store_api::{
     ExpiryCursor, ReadError, ReadPhase, SessionClockAnchor, SessionClockReading,
 };
@@ -83,7 +81,7 @@ const WRITER_INPUTS: usize = crate::writer::QUEUE;
 /// (`Limits::in_flight`).
 pub(crate) const MOST_READS: usize = 512;
 
-/// The reads of stored work admitted at once without delivery shards: one
+/// The reads of stored work admitted at once: one
 /// page permit each (`permits::Pool::Page`), inside the writer's reply
 /// storage, its complement left to the other answers.
 pub(super) const fn page_quota(in_flight: usize) -> usize {
@@ -257,9 +255,7 @@ fn park_released(releases: &Releases, free: usize, park: &Park) -> bool {
 /// Closing and terminal facts applied by one pass over the inputs. With
 /// the ordinary inputs of the same pass they stay under the effect box.
 const PASS_FACTS: usize = 16;
-/// Upper bound of every wait of the coordinator of the delivery shards
-/// (K > 0), whose waits have not been audited without it; without shards
-/// it bounds none (tests put it back for a comparison, `UNCAPPED_IDLE`).
+/// The periodic wait cap restored by comparison tests.
 const IDLE_TICK: Duration = Duration::from_millis(20);
 /// Upper bound of a wait while a session deadline owed on
 /// `CLOCK_BOOTTIME` has no live boot-time timer armed at it
@@ -397,7 +393,7 @@ thread_local! {
     /// keeping every confirming pass: set only by the tests of the wait
     /// decision, which use no std-channel peer.
     static SETTLES_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether the coordinator of this thread without delivery shards
+    /// Whether the coordinator of this thread
     /// waits without the 20 ms tick, as the product does: the default.
     /// `MQTTIUMD_CAPPED_IDLE=1` puts the tick back for a comparison.
     pub(crate) static UNCAPPED_IDLE: std::cell::Cell<bool> =
@@ -506,10 +502,7 @@ pub struct Limits {
     ordinary_inputs: usize,
     /// Effects the core may hold between two dispatches.
     effect_box: usize,
-    /// The outgoing packet identifiers in flight that a delivery shard may
-    /// hold: the rows of its owner's delivery table
-    /// (`Capacities::delivery_rows`). Without shards that table is the only
-    /// record of them (`Owner::sent_ack_target`).
+    /// Packet identifiers held by the delivery table.
     pub(crate) outgoing_bindings: usize,
     pub(crate) timers: usize,
     /// Concurrent business commands/work reads allowed in flight to the writer.
@@ -707,7 +700,6 @@ pub struct Config {
     pub event_level: crate::events::Level,
     pub limits: Limits,
     pub hooks: Hooks,
-    pub delivery_shards: usize,
     /// The operator settings of the common directives.
     pub settings: crate::settings::Settings,
     /// The authentication settings of each listener; empty for a broker
@@ -824,7 +816,6 @@ struct PeerCold {
     not_taken: [u32; 3],
     blocked_output: Option<EffectId>,
     retire_code: Option<&'static str>,
-    shard_detached: Option<Arc<AtomicBool>>,
     /// The ClientID assigned to an MQTT 5 CONNECT that sent none, until
     /// its CONNACK carries it (property 0x12).
     assigned_client_id: Option<mqttiumd_contract::packet::SharedBytes>,
@@ -930,7 +921,6 @@ impl PeerCold {
             && self.not_taken == [0; 3]
             && self.blocked_output.is_none()
             && self.retire_code.is_none()
-            && self.shard_detached.is_none()
             && self.assigned_client_id.is_none()
             && self.connack_values.is_none()
             && !self.takeover_begun
@@ -1222,27 +1212,13 @@ impl ShadowWindow {
     }
 }
 
-/// The close codes of the sink and of a delivery shard that the broker
+/// The close codes of the sink that the broker
 /// decides for its own reason, not on a packet of the connection read
 /// before: a delivery or a frame of the broker over the client's maximum
 /// packet size, or one it cannot encode. What the connection's transport
 /// decoded before comes first (`Runtime::close_decided`).
 fn broker_own_close(code: &str) -> bool {
     matches!(code, "outgoing_packet_limit" | "outgoing_encode_failed")
-}
-
-/// `Owner::owe_suback`, told to the shard that keeps the lane of `session` too,
-/// before any message that the core takes after it.
-fn owe_suback(
-    owner: &mut Owner,
-    shards: Option<&mut crate::delivery_shard::ShardPool>,
-    session: SessionId,
-    owed: bool,
-) {
-    owner.owe_suback(session, owed);
-    if let Some(shards) = shards {
-        shards.hold_qos0(session, false, owner.stored_qos0_open(session));
-    }
 }
 
 /// What the journal says of a SUBSCRIBE with a filter that its client may not
@@ -1620,7 +1596,7 @@ impl Peer {
 
     /// A closing reply was queued: its code and the instant of the
     /// decision, unless a decision came before. The connection is closing
-    /// from now on (no shard frame, no packet read). The step that called
+    /// from now on (no packet read). The step that called
     /// this latches the session clock and arms the flush
     /// (`Runtime::settle_closing`).
     #[inline]
@@ -2312,11 +2288,9 @@ struct Runtime<'a> {
     /// admit (`lifecycle_queue::waiting::LifecycleQueue`, ADR 0069).
     lifecycle: lifecycle_queue::waiting::LifecycleQueue,
     last_expiry_inventory: Option<(usize, bool)>,
-    owner: Owner,
+    #[cfg(test)]
     _authority: OwnerAuthority,
-    shards: Option<crate::delivery_shard::ShardPool>,
-    shard_notices: Vec<crate::delivery_shard::ShardToCoord>,
-    pending_suback_notify: SegmentedSet<SessionId>,
+    owner: Owner,
     incarnation: StoreIncarnation,
     epoch: RunEpoch,
     writer: StoreHandle<'a>,
@@ -2353,8 +2327,7 @@ struct Runtime<'a> {
     will_reads: Option<EffectId>,
     /// The answers the writer's business lane owes outside the queues of
     /// inputs, kept where they change: the store requests in flight, the
-    /// Will read in flight, and the pages' share (the reads in flight with
-    /// delivery shards, `page_quota` reserved whole without them). Read
+    /// Will read in flight and the whole page quota. Read
     /// for the reply room before each step (`reply_room`) and by the sink
     /// (`Sink::writer_reply_room`); recomputed and compared before every
     /// step in test builds (`check_writer_pending`).
@@ -2378,8 +2351,6 @@ struct Runtime<'a> {
     sink_output_ended: Vec<ConnectionGeneration>,
     sink_mark_pending: Vec<ConnectionGeneration>,
     sink_work_targets: Vec<SessionId>,
-    sink_attach_ready: Vec<ConnectionKey>,
-    sink_suback_ready: Vec<SessionId>,
     inputs: Ordered,
     /// FIFO lane for credit-releasing subscriber acknowledgements
     /// (`ObservedPuback` / `ObservedQos2Ack`), favoured over new inbound
@@ -3112,9 +3083,6 @@ impl Runtime<'_> {
             self.assert_no_connect_overdue(now);
         }
         self.writer_results()?;
-        if self.shards.is_some() {
-            self.drain_shard_notices()?;
-        }
         // No password check queued since the lane was last read: nothing is
         // on it that would serve a CONNECT, or fill it.
         if self.auth.lane_due() {
@@ -3216,155 +3184,6 @@ impl Runtime<'_> {
             .settle(now, &mut self.peers, self.started, self.progress_at);
     }
 
-    /// A delivery shard's notice that a connection must close: its
-    /// refusal first when it has one and the output takes it, then the
-    /// closing flush; after what the transport decoded when the output
-    /// lane has ended (`transport_ended`); at once otherwise.
-    fn shard_close(
-        &mut self,
-        generation: ConnectionGeneration,
-        code: &'static str,
-        disconnect_reason: Option<u8>,
-        transport_ended: bool,
-    ) -> Result<(), Failure> {
-        self.progress = self.progress.wrapping_add(1);
-        // A close the broker decides for its own reason: what the transport
-        // decoded before comes first (its notice is written only then).
-        if !transport_ended && (broker_own_close(code) || code == "session_taken_over") {
-            match self.take_up_decoded_prefix(generation)? {
-                PrefixOutcome::Nothing => {}
-                PrefixOutcome::Read => return Ok(()),
-                PrefixOutcome::Latched(decision) => {
-                    self.drain_inputs()?;
-                    return self.close(generation, decision.code());
-                }
-            }
-        }
-        let mut flushing = false;
-        if let Some(reason) = disconnect_reason
-            && let Some(peer) = self.peers.get_mut(&generation)
-            && peer.connected
-            && peer.version == Some(Version::V5)
-            && peer.closing().is_none()
-        {
-            let bytes = codec::disconnect_reason(reason);
-            if bytes.len() <= peer.max_packet_bytes()
-                && peer
-                    .io
-                    .try_send_outgoing(net::Write {
-                        expiry: None,
-                        correlation: None,
-                        bytes: net::FrameBytes::from(bytes),
-                        payload: None,
-                        report: net::WriteReport::Complete,
-                        live: None,
-                    })
-                    .is_ok()
-            {
-                flushing = true;
-            }
-        }
-        if flushing {
-            self.begin_closing_flush(generation, code)?;
-        } else if transport_ended {
-            self.close_at_transport_end(generation, code)?;
-        } else {
-            self.close(generation, code)?;
-        }
-
-        Ok(())
-    }
-
-    fn drain_shard_notices(&mut self) -> Result<(), Failure> {
-        let mut notices = std::mem::take(&mut self.shard_notices);
-        notices.clear();
-        let drain_res = if let Some(shards) = self.shards.as_mut() {
-            shards.drain_notices(&mut notices)
-        } else {
-            Ok(())
-        };
-        let apply_res = (|| -> Result<(), Failure> {
-            for notice in notices.drain(..) {
-                match notice {
-                    crate::delivery_shard::ShardToCoord::CloseConnection {
-                        generation,
-                        code,
-                        disconnect_reason,
-                        transport_ended,
-                    } => {
-                        self.shard_close(generation, code, disconnect_reason, transport_ended)?;
-                    }
-                    crate::delivery_shard::ShardToCoord::ReplayRoom { session } => {
-                        self.owner.replay_room_given(session);
-                        self.ask_replay_page(session);
-                    }
-                    crate::delivery_shard::ShardToCoord::Fatal(err) => return Err(err),
-                }
-            }
-            Ok(())
-        })();
-        self.shard_notices = notices;
-        drain_res.and(apply_res)
-    }
-
-    /// Attaches the sessions whose CONNACK is queued to their shards. A
-    /// connection that cannot be attached is closed with the reason: left
-    /// open, it would get no delivery and nothing would say why.
-    fn attach_ready_shards(&mut self, ready: &[ConnectionKey]) -> Result<(), Failure> {
-        if ready.is_empty() || self.shards.is_none() {
-            return Ok(());
-        }
-        for &connection in ready {
-            let pending_inline = self
-                .owner
-                .pending_delegated_inline_count(connection.session);
-            let Some(peer) = self.peers.get(&connection.generation) else {
-                continue;
-            };
-            if peer.closing().is_some() {
-                continue;
-            }
-            let (Some(revision), Some(reader)) = (
-                self.session_revisions.get(&connection.session).copied(),
-                self.owner.session_reader(connection.session),
-            ) else {
-                self.close_decided(connection.generation, "shard_attach_without_revision")?;
-                continue;
-            };
-            let version = peer.version.unwrap_or_default();
-            let bridge = peer.bridge;
-            let receive_maximum = peer.receive_maximum;
-            let max_packet = peer.max_packet;
-            let outgoing = peer.io.outgoing_handle();
-            if let Some(shards) = self.shards.as_mut() {
-                let route = shards.route_for(connection);
-                if !peer.io.install_shard_route(route) {
-                    self.close_decided(connection.generation, "shard_attached_twice")?;
-                    continue;
-                }
-                self.owner.shard_attached(connection);
-                shards.attach_session(
-                    connection.session,
-                    reader,
-                    revision,
-                    connection.generation,
-                    receive_maximum,
-                    max_packet,
-                    version,
-                    bridge,
-                    outgoing,
-                    pending_inline,
-                    self.owner.stored_qos0_open(connection.session),
-                );
-                if let Some(most_left) = self.owner.take_replay_room_request(connection.session) {
-                    shards.request_replay_room(connection.session, most_left);
-                }
-            }
-            self.ask_replay_page(connection.session);
-        }
-        Ok(())
-    }
-
     /// `settled` but for the peers listed as pending: in the single-owner
     /// mode they are visited on the next pass, at most `DEFERRED_WAIT`
     /// later.
@@ -3381,7 +3200,7 @@ impl Runtime<'_> {
     /// and retries, queued work, the outbox and retained output, answers of
     /// the direct store, peers with unread input or pending work (a per-peer
     /// budget leaves them in `pending_peers`), pending will connects and the
-    /// stale-frame sweep. A threaded writer, delivery shards, unit tests
+    /// stale-frame sweep. A threaded writer, unit tests
     /// (whose std-channel peers are polled every pass) and file-polled test
     /// controls keep the confirming pass. Wall-clock work is bounded by
     /// `idle_wait`, as after an idle pass.
@@ -3400,8 +3219,7 @@ impl Runtime<'_> {
         }
         // A parked input whose release has not come is no work: the step
         // or the producer that releases it signals (`lane::Releases`).
-        self.shards.is_none()
-            && !self.writer.results_pending()
+        !self.writer.results_pending()
             && self.selectable(&self.inputs) == 0
             && self.inputs_released_aside() == 0
             && self.selectable(&self.ack_inputs) == 0
@@ -3815,8 +3633,7 @@ impl Runtime<'_> {
     }
     /// The answers the writer's business lane can still admit
     /// (`Owner::set_reply_room`): its reply storage (`WRITER_INPUTS`) less
-    /// the pages' share (`page_quota`, reserved whole without delivery
-    /// shards; the reads in flight with them), the Will read in flight, the
+    /// page quota, the Will read in flight, the
     /// business requests in flight and the answers queued. Plain reads of
     /// counts the coordinator keeps: no walk.
     #[inline]
@@ -3846,12 +3663,10 @@ impl Runtime<'_> {
         matches!(self.deferred_inputs.front(), Some(Input::WillPage { .. }))
     }
 
-    /// What `writer_pending` keeps, recomputed from its sources.
+    #[cfg(test)]
     fn writer_pending_now(&self) -> usize {
         writer_pending_of(
-            self.shards.is_some(),
             self.limits.in_flight,
-            self.work_reads.len(),
             self.inflight.len(),
             self.will_reads.is_some(),
         )
@@ -3866,13 +3681,6 @@ impl Runtime<'_> {
             self.writer_pending_now(),
             "writer_pending_out_of_step"
         );
-    }
-
-    /// Installs or removes the delivery shards: the pages' share of the
-    /// reply room changes with them (`writer_pending`).
-    pub(super) fn set_shards(&mut self, shards: Option<crate::delivery_shard::ShardPool>) {
-        self.shards = shards;
-        self.writer_pending = self.writer_pending_now();
     }
 
     /// Replaces the limits (tests): the messages of the clients in flight
@@ -3892,13 +3700,6 @@ impl Runtime<'_> {
         self.limits.in_flight = in_flight;
         self.business_reserve = self.limits.control_reserve();
         self.writer_pending = self.writer_pending_now();
-    }
-
-    /// Takes the delivery shards out (`set_shards`).
-    pub(super) fn take_shards(&mut self) -> Option<crate::delivery_shard::ShardPool> {
-        let shards = self.shards.take();
-        self.writer_pending = self.writer_pending_now();
-        shards
     }
 
     /// Whether the step of `input`, unless it is an answer of the store
@@ -3987,9 +3788,6 @@ impl Runtime<'_> {
     #[cfg(test)]
     pub(super) fn check_page_permits(&self, at: &str) {
         use crate::writer::permits::{Pool, Stage};
-        if self.shards.is_some() {
-            return;
-        }
         let (free, [requests, replies, inputs]) = self.reply_pools.counts(Pool::Page);
         assert_eq!(
             free + requests + replies + inputs,
@@ -4160,9 +3958,6 @@ impl Runtime<'_> {
                     .count(),
                 total: CONTINUATIONS,
             }],
-            // With delivery shards the reads of work take the storage as
-            // they are dispatched, unreserved: no quota is checked there.
-            Reserved::Reply if self.shards.is_some() => Vec::new(),
             Reserved::Reply => {
                 let permitted = |input: &Input| {
                     matches!(input, Input::StoreResult { effect, .. }
@@ -5143,16 +4938,14 @@ impl Runtime<'_> {
             .and_then(|_| now.checked_add(TIMER_FALLBACK_RECHECK))
     }
 
-    /// Whether every wait is capped by the 20 ms tick: only the coordinator
-    /// of the delivery shards (K > 0), whose waits have not been audited
-    /// without it, and in tests that put the tick back (`UNCAPPED_IDLE`).
+    /// Only comparison tests cap all waits at 20 ms.
     #[inline]
     fn ticked(&self) -> bool {
         #[cfg(test)]
         if !UNCAPPED_IDLE.with(std::cell::Cell::get) {
             return true;
         }
-        self.shards.is_some()
+        false
     }
 
     /// The first live obligation of `tick_obligations`, by name.
@@ -6341,7 +6134,6 @@ impl Runtime<'_> {
     /// on a later turn.
     fn serve_requests(&mut self, generation: ConnectionGeneration) -> Result<(), Failure> {
         let room = self.ordinary_room();
-        let shards_active = self.shards.is_some();
         let Some(p) = self.peers.get_mut(&generation) else {
             return Ok(());
         };
@@ -6428,11 +6220,7 @@ impl Runtime<'_> {
             },
             live: None,
         };
-        let sent = if shards_active && !unsubscribe {
-            p.io.try_send_suback(write)
-        } else {
-            p.io.try_send_outgoing(write)
-        };
+        let sent = p.io.try_send_outgoing(write);
         if sent.is_ok() {
             let notify_session = (!unsubscribe).then_some(p.session).flatten();
             cold.requests = None;
@@ -6440,10 +6228,8 @@ impl Runtime<'_> {
             p.gc_cold();
             self.progress = self.progress.wrapping_add(1);
             if let Some(session) = notify_session {
-                owe_suback(&mut self.owner, self.shards.as_mut(), session, false);
-                if !shards_active || self.pending_suback_notify.remove(&session) {
-                    self.notify_work(session)?;
-                }
+                self.owner.owe_suback(session, false);
+                self.notify_work(session)?;
             }
         }
         Ok(())
@@ -7039,7 +6825,7 @@ impl Runtime<'_> {
     /// its client's input or of its transport, or by a write that failed.
     /// Whatever that end waits for (`end_waits`), what is published from now on
     /// is for its session, as if it were away (`Owner::connection_leaves`). The
-    /// shard, which hears of the end later, sees the mark on the connection. A
+    /// mark also covers the case of a pending CONNECT. A
     /// CONNECT is still answered, for what its client sent behind it: the step
     /// that gives the core the settings then gives it the mark too.
     fn no_longer_reads(&mut self, generation: ConnectionGeneration) {
@@ -7049,8 +6835,8 @@ impl Runtime<'_> {
         }
     }
 
-    /// The closing flush (ADR 0076): the facts are latched now, the
-    /// shard's frames refused, and the connection retires once every frame
+    /// The closing flush (ADR 0076): the facts are latched now,
+    /// and the connection retires once every frame
     /// admitted so far has left its transport (the watermark,
     /// `Connection::flush_complete`), at the closing fallback, or when its
     /// transport ends. Taken for a closing reply the core queued (a
@@ -8000,28 +7786,6 @@ impl Runtime<'_> {
         if self.end_waits(generation, None) {
             return Ok(());
         }
-        if let Some(shards) = self.shards.as_mut()
-            && let Some(peer) = self.peers.get_mut(&generation)
-            && let Some(session) = peer.session
-        {
-            // Both TCP and TLS publish their final I/O observations before
-            // marking the task finished. A takeover already waits for this
-            // peer to leave the table before it submits the next Open.
-            if !peer.io.is_finished() {
-                return Ok(());
-            }
-            let cold = peer.cold_mut();
-            let detached = cold.shard_detached.get_or_insert_with(|| {
-                shards.detach_session(
-                    session,
-                    generation,
-                    self.owner.pending_delegated_inline_count(session),
-                )
-            });
-            if !detached.load(Ordering::Acquire) {
-                return Ok(());
-            }
-        }
         let origin = self.origin();
         if let Some(mut peer) = self.peers.remove(&generation) {
             if let Some(on) = self.listeners.get_mut(peer.listener.index()) {
@@ -8247,9 +8011,6 @@ impl Runtime<'_> {
         let mut peers_reported = false;
         loop {
             self.writer_results()?;
-            if self.shards.is_some() {
-                self.drain_shard_notices()?;
-            }
             self.connections()?;
             self.due_deadlines()?;
             self.drain_inputs()?;
@@ -8257,8 +8018,7 @@ impl Runtime<'_> {
             let status = self.owner.session_status();
             // A peer still in the table has not finished its close: its
             // session end (a DISCONNECT's expiry override included) is
-            // queued only when it does. In every mode, plain, TLS or
-            // sharded, completion waits for it.
+            // queued only when it does. Completion waits for it.
             let settled = !status.lifecycle_pending
                 && status.retired_flights == 0
                 && self.sessions.all_settled()
@@ -8810,10 +8570,6 @@ impl Runtime<'_> {
         self.session_ids.remove(&retired);
         self.rebound.push(retired);
         self.session_revisions.remove(&retired);
-        self.pending_suback_notify.remove(&retired);
-        if let Some(shards) = self.shards.as_mut() {
-            shards.retire_session(retired);
-        }
         self.pending_work.remove(&retired);
         self.read_line.leave(retired);
         self.owner
@@ -8880,13 +8636,9 @@ impl Runtime<'_> {
                 && let Some(first) = self.owner.last_inline_ready_target()
             {
                 let extra = self.owner.last_inline_ready_extra().to_vec();
-                if self.shards.is_some() {
-                    self.queue_shard_ready_work(Some(first), &extra);
-                } else {
-                    self.rearm_ready_work(first, false);
-                    for target in extra {
-                        self.rearm_ready_work(target, false);
-                    }
+                self.rearm_ready_work(first, false);
+                for target in extra {
+                    self.rearm_ready_work(target, false);
                 }
             }
         }
@@ -9115,10 +8867,6 @@ impl Runtime<'_> {
                 #[cfg(feature = "model-trace")]
                 let traced_result = trace_open_result(&self.owner, input);
                 #[cfg(feature = "model-trace")]
-                if let Some(shards) = self.shards.as_mut() {
-                    shards.lease_reply = trace_lease_reply(input);
-                }
-                #[cfg(feature = "model-trace")]
                 let takeover_input = self.takeover_input(input);
                 let mut applied = false;
                 // What the owner says of this step, read as soon as it is
@@ -9182,7 +8930,7 @@ impl Runtime<'_> {
                 };
                 #[cfg(not(test))]
                 let forced: Option<(Resource, WakeCondition)> = None;
-                // Without delivery shards a read of stored work is admitted
+                // A read of stored work is admitted
                 // before the core may emit it: the step takes the page
                 // permit first, or the core hands the notification back
                 // before any effect (`Owner::set_page_reads_admitted`).
@@ -9244,7 +8992,6 @@ impl Runtime<'_> {
                     && self.owner.lifecycle_count() == 0
                 {
                     dispatched_inline = true;
-                    let shards_active = self.shards.is_some();
                     // Each consumer drains its vector after the step that filled
                     // it, also when it stops on an error, and a dispatch takes
                     // its vectors before anything can drain the inputs again:
@@ -9253,9 +9000,7 @@ impl Runtime<'_> {
                     // or notifications would apply them out of their order.
                     if !(self.sink_close.is_empty()
                         && self.sink_mark_pending.is_empty()
-                        && self.sink_work_targets.is_empty()
-                        && self.sink_attach_ready.is_empty()
-                        && self.sink_suback_ready.is_empty())
+                        && self.sink_work_targets.is_empty())
                     {
                         return Err(Failure::plain("inline_dispatch_reentered"));
                     }
@@ -9299,9 +9044,6 @@ impl Runtime<'_> {
                                 + self.ack_inputs.len(),
                             frames: &mut self.frames,
                             live: &self.ready_peers.live,
-                            shards_active,
-                            shard_attach_ready: &mut self.sink_attach_ready,
-                            shard_suback_ready: &mut self.sink_suback_ready,
                             close: &mut self.sink_close,
                             output_ended: &mut self.sink_output_ended,
                             mark_pending_peers: &mut self.sink_mark_pending,
@@ -9315,20 +9057,11 @@ impl Runtime<'_> {
                             }),
                         };
                         let mut replay_sink = self.retained_output.sink(&mut sink);
-                        let (outcome, accepted) = if let Some(shards) = self.shards.as_mut() {
-                            self.owner.step_and_dispatch_in_place_with_oracle(
-                                &mut input_slot,
-                                TurnGrant { work_limit },
-                                &mut replay_sink,
-                                shards,
-                            )
-                        } else {
-                            self.owner.step_and_dispatch_in_place(
-                                &mut input_slot,
-                                TurnGrant { work_limit },
-                                &mut replay_sink,
-                            )
-                        };
+                        let (outcome, accepted) = self.owner.step_and_dispatch_in_place(
+                            &mut input_slot,
+                            TurnGrant { work_limit },
+                            &mut replay_sink,
+                        );
                         inline_accepted = accepted;
                         // A session change is rare: its large value is moved
                         // out only when there is one.
@@ -9350,12 +9083,6 @@ impl Runtime<'_> {
                         self.check_reservations("inline dispatch");
                     }
                     outcome
-                } else if let Some(shards) = self.shards.as_mut() {
-                    self.owner.step_in_place_with_oracle(
-                        &mut input_slot,
-                        TurnGrant { work_limit },
-                        shards,
-                    )
                 } else {
                     self.owner
                         .step_in_place(&mut input_slot, TurnGrant { work_limit })
@@ -9550,9 +9277,6 @@ impl Runtime<'_> {
                     self.retire_closing(generation);
                 }
                 if applied {
-                    if self.shards.is_some() {
-                        self.shard_post_step(facts.was_rejected_certain);
-                    }
                     if let Some((connection, packet_id, reason, target)) = facts.observed_puback
                         && self.owner.last_observed_puback_ignored()
                     {
@@ -9602,19 +9326,12 @@ impl Runtime<'_> {
                         // A closing flush done at once may drain the inputs
                         // again: the step's notifications wait outside the
                         // sink's vectors meanwhile.
-                        let attach = std::mem::take(&mut self.sink_attach_ready);
-                        let suback = std::mem::take(&mut self.sink_suback_ready);
                         let targets = std::mem::take(&mut self.sink_work_targets);
                         self.sink_marked_pending()?;
-                        self.sink_attach_ready.extend(attach);
-                        self.sink_suback_ready.extend(suback);
                         self.sink_work_targets.extend(targets);
                     }
-                    if !self.sink_attach_ready.is_empty()
-                        || !self.sink_suback_ready.is_empty()
-                        || !self.sink_work_targets.is_empty()
-                    {
-                        self.inline_shard_ready()?;
+                    if !self.sink_work_targets.is_empty() {
+                        self.notify_inline_targets()?;
                     }
                     if inline_accepted != 0 {
                         self.progress = self.progress.wrapping_add(1);
@@ -9667,23 +9384,19 @@ impl Runtime<'_> {
                     self.other_input_settled(&facts, absorbed)?;
                 }
                 if applied && may_unblock_work {
-                    if self.shards.is_some() {
-                        self.queue_shard_ready_work(inline_ready, &inline_ready_extra);
-                    } else {
-                        // The session the input names, then every session
-                        // the step reported: a step whose input names none,
-                        // or another, can free a window (an expired copy
-                        // removed, a claim refused).
-                        if let Some((session, initial)) = facts.ready_work {
-                            self.rearm_ready_work(session, initial);
+                    // The session the input names, then every session
+                    // the step reported: a step whose input names none,
+                    // or another, can free a window (an expired copy
+                    // removed, a claim refused).
+                    if let Some((session, initial)) = facts.ready_work {
+                        self.rearm_ready_work(session, initial);
+                    }
+                    if let Some(first) = inline_ready {
+                        if facts.ready_work.is_none_or(|(session, _)| session != first) {
+                            self.rearm_ready_work(first, false);
                         }
-                        if let Some(first) = inline_ready {
-                            if facts.ready_work.is_none_or(|(session, _)| session != first) {
-                                self.rearm_ready_work(first, false);
-                            }
-                            for target in inline_ready_extra {
-                                self.rearm_ready_work(target, false);
-                            }
+                        for target in inline_ready_extra {
+                            self.rearm_ready_work(target, false);
                         }
                     }
                 }
@@ -10154,11 +9867,11 @@ impl Runtime<'_> {
                 items,
                 left_out,
                 ..
-            } if self.shards.is_none() => {
+            } => {
                 let again = items.is_empty() && *left_out > 0;
                 (Some((*effect, *session, again)), None)
             }
-            Input::WorkAvailable { session } if self.shards.is_none() => (None, Some(*session)),
+            Input::WorkAvailable { session } => (None, Some(*session)),
             _ => (None, None),
         };
         let has_timers = !self.timers.is_empty();
@@ -10201,34 +9914,6 @@ impl Runtime<'_> {
                         | CommitFacts::ReplayPageServed { .. } => {}
                         CommitFacts::SubscriptionsChanged { session, .. } => {
                             facts.ready_work = Some((*session, false));
-                            if let Some(shards) = self.shards.as_mut()
-                                && self.session_ids.contains(session)
-                                && let Some(asked) = self.owner.subscribe_in_flight(*operation)
-                            {
-                                // The committed session, answered or
-                                // resolved: its shard is notified once
-                                // its SUBACK enters the connection's
-                                // output, so retained replays never
-                                // overtake it (MQTT-3.8.4-1). An
-                                // UNSUBACK consumes no notification.
-                                // Without the connection that asked, no
-                                // SUBACK goes: the next one, if it is
-                                // there, is notified after this step, or
-                                // else its attachment reads the store.
-                                let connection = self.owner.connection_of(*session);
-                                if connection == Some(asked) {
-                                    self.pending_suback_notify.insert(*session);
-                                } else {
-                                    self.pending_suback_notify.remove(session);
-                                    facts.resumed = connection.and(Some(*session));
-                                }
-                                // Its lease is taken back now: the SUBACK
-                                // may wait for a place, and a publication
-                                // claimed meanwhile would pass the
-                                // retained messages the shard has not
-                                // read.
-                                shards.mark_ineligible(*session);
-                            }
                         }
                         CommitFacts::WillPublished { .. } => {
                             facts.will_progress = true;
@@ -10253,16 +9938,15 @@ impl Runtime<'_> {
                             self.will_went(client.as_ref().filter(|_| !revoked));
                         }
                     },
-                    StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)) => {
-                        facts.was_rejected_certain = true;
-                        if self.owner.lifecycle_operation_is_live(*operation) {
-                            facts.lifecycle_result = Some(*operation);
-                            facts.lifecycle_answered = true;
-                            // A fenced end is kept by the owner and issued
-                            // again: no refusal of the store's own.
-                            if !matches!(reason, mqttiumd_contract::outcome::RejectReason::Fenced) {
-                                facts.control_refusal = self.control_refusal(*operation);
-                            }
+                    StoreReply::Outcome(StoreOutcome::RejectedCertain(reason))
+                        if self.owner.lifecycle_operation_is_live(*operation) =>
+                    {
+                        facts.lifecycle_result = Some(*operation);
+                        facts.lifecycle_answered = true;
+                        // A fenced end is kept by the owner and issued
+                        // again: no refusal of the store's own.
+                        if !matches!(reason, mqttiumd_contract::outcome::RejectReason::Fenced) {
+                            facts.control_refusal = self.control_refusal(*operation);
                         }
                     }
                     _ => {}
@@ -10498,46 +10182,12 @@ impl Runtime<'_> {
             // delivery for (`last_inline_ready_target`), woken below.
             self.continue_will_discovery()?;
         }
-        if let Some(session) = facts.resumed {
-            self.notify_work(session)?;
-        }
         Ok(())
     }
-    /// The notifications an inline dispatch left: attached connections,
-    /// SUBACKs and targets that notify their work (cold: no shards for the
-    /// first two).
     #[cold]
     #[inline(never)]
-    fn inline_shard_ready(&mut self) -> Result<(), Failure> {
-        // All three are taken out of the sink's vectors first: a close in
-        // `attach_ready_shards` may drain the inputs again, and an inline
-        // step nested there must find the vectors empty.
-        let mut ready = std::mem::take(&mut self.sink_attach_ready);
-        let mut suback = std::mem::take(&mut self.sink_suback_ready);
+    fn notify_inline_targets(&mut self) -> Result<(), Failure> {
         let mut targets = std::mem::take(&mut self.sink_work_targets);
-        if !ready.is_empty() {
-            let res = self.attach_ready_shards(&ready);
-            ready.clear();
-            if self.sink_attach_ready.is_empty() {
-                self.sink_attach_ready = ready;
-            }
-            res?;
-        }
-        if !suback.is_empty() {
-            let mut res = Ok(());
-            for session in suback.drain(..) {
-                if self.pending_suback_notify.remove(&session)
-                    && let Err(e) = self.notify_work(session)
-                {
-                    res = Err(e);
-                    break;
-                }
-            }
-            if self.sink_suback_ready.is_empty() {
-                self.sink_suback_ready = suback;
-            }
-            res?;
-        }
         if !targets.is_empty() {
             let mut res = Ok(());
             for target in targets.drain(..) {
@@ -10691,84 +10341,6 @@ impl Runtime<'_> {
         }
         self.last_will_deferred = deferred;
         Ok(())
-    }
-
-    /// The delegated batches a step of a sharded owner left: sent to the
-    /// shards, then their held claims and barriers (cold: no shards).
-    #[cold]
-    #[inline(never)]
-    fn shard_post_step(&mut self, was_rejected_certain: bool) {
-        let committed = self.owner.take_last_delegated_committed();
-        #[cfg(feature = "model-trace")]
-        if let Some(shards) = self.shards.as_mut() {
-            shards.trace_lease_reply(committed.as_ref());
-        }
-        if let Some(batch) = committed {
-            let mut targets_to_check: Vec<SessionId> =
-                batch.claims.iter().map(|c| c.target).collect();
-            targets_to_check.sort_unstable();
-            targets_to_check.dedup();
-            if let Some(shards) = self.shards.as_mut() {
-                let owner = &self.owner;
-                shards.send_inline_committed(batch, |session| {
-                    owner.delegated_inline_unknown(session)
-                });
-                // The held claims, then the barrier: the shard
-                // reads the session after every claim owed.
-                for session in targets_to_check {
-                    shards.release_held_claims(session, owner.delegated_inline_unknown(session));
-                    if owner.pending_delegated_inline_count(session) == 0 {
-                        shards.flush_dirty_barrier_if_pending(session);
-                    }
-                }
-            }
-        }
-        if let Some(batch) = self.owner.take_last_delegated_rejected() {
-            let mut targets_to_check: Vec<SessionId> =
-                batch.claims.iter().map(|c| c.target).collect();
-            targets_to_check.sort_unstable();
-            targets_to_check.dedup();
-            if let Some(shards) = self.shards.as_mut() {
-                let owner = &self.owner;
-                for session in targets_to_check {
-                    shards.release_held_claims(session, owner.delegated_inline_unknown(session));
-                    if owner.pending_delegated_inline_count(session) == 0 {
-                        shards.flush_dirty_barrier_if_pending(session);
-                    }
-                }
-            }
-        }
-        if was_rejected_certain && let Some(shards) = self.shards.as_mut() {
-            let owner = &self.owner;
-            shards.flush_idle_dirty_barriers(|s| owner.pending_delegated_inline_count(s));
-        }
-        if let Some(batch) = self.owner.take_last_delegated_qos0()
-            && let Some(shards) = self.shards.as_mut()
-        {
-            shards.send_qos0(batch);
-        }
-    }
-
-    /// The stored targets of a commit: their shards read them after the
-    /// lease's last mark (cold: no shards).
-    #[cold]
-    #[inline(never)]
-    fn queue_shard_ready_work(&mut self, first: Option<SessionId>, extra: &[SessionId]) {
-        let Some(first) = first else { return };
-        if extra.is_empty() {
-            self.queue_work(first);
-            return;
-        }
-        let targets = || std::iter::once(first).chain(extra.iter().copied());
-        if let Some(shards) = self.shards.as_mut() {
-            let owner = &self.owner;
-            shards.notify_stored(
-                targets().map(|target| (target, owner.pending_delegated_inline_count(target))),
-            );
-        }
-        for target in targets() {
-            self.ask_replay(target);
-        }
     }
 
     /// The pending request of an opening connection learns the lifecycle
@@ -11219,7 +10791,6 @@ impl Runtime<'_> {
                 self.outbox_lifecycle_resolves.insert(pending.id());
             }
         }
-        let shards_active = self.shards.is_some();
         let mut sink = Sink {
             writer: &mut self.writer,
             limits: &self.limits,
@@ -11256,9 +10827,6 @@ impl Runtime<'_> {
                 + self.ack_inputs.len(),
             frames: &mut self.frames,
             live: &self.ready_peers.live,
-            shards_active,
-            shard_attach_ready: &mut self.sink_attach_ready,
-            shard_suback_ready: &mut self.sink_suback_ready,
             close: &mut self.sink_close,
             output_ended: &mut self.sink_output_ended,
             mark_pending_peers: &mut self.sink_mark_pending,
@@ -11310,34 +10878,9 @@ impl Runtime<'_> {
         {
             self.session_changed(changed)?;
         }
-        let mut attach = std::mem::take(&mut self.sink_attach_ready);
-        let mut suback = std::mem::take(&mut self.sink_suback_ready);
         let mut targets = std::mem::take(&mut self.sink_work_targets);
         if !self.sink_mark_pending.is_empty() {
             self.sink_marked_pending()?;
-        }
-        if !attach.is_empty() {
-            let res = self.attach_ready_shards(&attach);
-            attach.clear();
-            if self.sink_attach_ready.is_empty() {
-                self.sink_attach_ready = attach;
-            }
-            res?;
-        }
-        if !suback.is_empty() {
-            let mut res = Ok(());
-            for session in suback.drain(..) {
-                if self.pending_suback_notify.remove(&session)
-                    && let Err(e) = self.notify_work(session)
-                {
-                    res = Err(e);
-                    break;
-                }
-            }
-            if self.sink_suback_ready.is_empty() {
-                self.sink_suback_ready = suback;
-            }
-            res?;
         }
         if !targets.is_empty() {
             let mut res = Ok(());
@@ -11618,9 +11161,6 @@ impl Runtime<'_> {
                 self.message_expiry_retry_attempts = 0;
                 self.scalars_moved();
                 if !removed.is_empty() {
-                    if let Some(shards) = self.shards.as_mut() {
-                        shards.send_messages_expired(removed.as_slice());
-                    }
                     self.message_expiry_input = Some(Input::MessagesExpired {
                         deliveries: removed,
                     });
@@ -11755,10 +11295,6 @@ impl Runtime<'_> {
                         if removed != Some(operation) {
                             return Err(Failure::plain("uncorrelated_store_result"));
                         }
-                        #[cfg(feature = "model-trace")]
-                        if let Some(shards) = self.shards.as_ref() {
-                            shards.trace_durable(operation);
-                        }
                         #[cfg(feature = "test-hooks")]
                         if matches!(
                             reply,
@@ -11785,39 +11321,19 @@ impl Runtime<'_> {
                         ) {
                             self.last_finish_result = Some((effect, operation, reply));
                         }
-                        // With shards, the step of an admission's commit names its
-                        // stored targets, and they are notified after it: the step
-                        // marks their leases dirty, and the shard must see that
-                        // mark. A resolution names no target here either.
-                        let named_by_step = self.shards.is_some()
-                            && self.owner.names_stored_targets_at_commit(operation);
                         self.queue(Input::StoreResult {
                             effect,
                             operation,
                             reply,
                         })?;
-                        if !named_by_step
-                            && matches!(
-                                reply,
-                                StoreReply::Outcome(StoreOutcome::Committed(
-                                    CommitFacts::PublicationAdmitted { .. }
-                                        | CommitFacts::RetainedQos0Stored { .. }
-                                ))
-                            )
-                        {
-                            for target in targets {
-                                self.notify_work(target)?;
-                            }
-                        } else if self.shards.is_none()
-                            && matches!(
-                                reply,
-                                StoreReply::Outcome(StoreOutcome::Committed(
-                                    CommitFacts::SubscriptionsChanged { .. }
-                                ))
-                            )
-                        {
-                            // With shards, the step of the commit arms the
-                            // notification that follows its SUBACK.
+                        if matches!(
+                            reply,
+                            StoreReply::Outcome(StoreOutcome::Committed(
+                                CommitFacts::PublicationAdmitted { .. }
+                                    | CommitFacts::RetainedQos0Stored { .. }
+                                    | CommitFacts::SubscriptionsChanged { .. }
+                            ))
+                        ) {
                             for target in targets {
                                 self.notify_work(target)?;
                             }
@@ -11858,8 +11374,6 @@ impl Runtime<'_> {
                             continue;
                         }
                         let removed = self.work_reads.remove(&effect);
-                        self.writer_pending -=
-                            usize::from(removed.is_some() && self.shards.is_some());
                         if removed != Some(session) {
                             return Err(Failure::plain("uncorrelated_work_page"));
                         }
@@ -11952,9 +11466,6 @@ impl Runtime<'_> {
     /// (`plan_inline_claim_target`).
     #[inline]
     fn rearm_ready_work(&mut self, session: SessionId, initial: bool) {
-        if self.shards.is_some() {
-            return;
-        }
         if self.queued_work_sessions.contains(&session) {
             return;
         }
@@ -11976,9 +11487,7 @@ impl Runtime<'_> {
     /// connected session whose work is ready has a work turn queued or a
     /// wake pending (a turn deferred for room, a read of its work in
     /// flight, a page waiting). The first session that breaks it, with its
-    /// connection and its first queued row. With delivery shards, the only
-    /// ready work is a page of a retained replay to ask for: the shards have
-    /// the rest (`DeliveryShard::stranded_work`). Tests.
+    /// connection and its first queued row.
     ///
     /// A turn is read where it waits (a lane, `pending_work`), never from
     /// the once-only flag `queued_work_sessions`: a flag left set with no
@@ -12036,39 +11545,9 @@ impl Runtime<'_> {
             self.pending_work.push_back(session);
         }
     }
-    fn queue_work(&mut self, session: SessionId) {
-        if let Some(shards) = self.shards.as_mut() {
-            let pending = self.owner.pending_delegated_inline_count(session);
-            shards.notify_dirty(session, true, pending);
-            self.ask_replay(session);
-        } else {
-            self.queue_work_turn(session);
-        }
-    }
-
-    /// Its shard was told to read `session` again: the room for the next page
-    /// of its retained replay is asked after that, and the page if it is time.
-    fn ask_replay(&mut self, session: SessionId) {
-        if let Some(most_left) = self.owner.take_replay_room_request(session)
-            && let Some(shards) = self.shards.as_mut()
-        {
-            shards.request_replay_room(session, most_left);
-        }
-        self.ask_replay_page(session);
-    }
-
-    /// With delivery shards, all that the coordinator does itself of the work
-    /// of `session`: it asks for the next page of its retained replay, if it
-    /// is time.
-    fn ask_replay_page(&mut self, session: SessionId) {
-        if self.owner.has_ready_work(session) {
-            self.queue_work_turn(session);
-        }
-    }
-
     /// Without a connection a session has nothing to do in a turn. The step
     /// that stores a message for it names it, if it has come back by then.
-    fn queue_work_turn(&mut self, session: SessionId) {
+    fn queue_work(&mut self, session: SessionId) {
         if self.owner.connection_of(session).is_none() {
             return;
         }
@@ -12839,13 +12318,9 @@ impl Runtime<'_> {
     /// Replaces the coordinator's access policy: its one swap entry point.
     /// The core owner's receiver selection reads the same snapshot, and
     /// every route's coverage is computed again under it before the next
-    /// selection. The delivery shards are given it at once, before any
-    /// message selected under it.
+    /// selection.
     fn swap_access(&mut self, policy: mqttiumd_contract::access::SharedAccess) {
         self.owner.set_access(policy.clone());
-        if let Some(shards) = &self.shards {
-            shards.set_access(policy.clone(), self.owner.access_revision());
-        }
         self.access = policy;
     }
 
@@ -14333,7 +13808,6 @@ impl Runtime<'_> {
         };
         self.sys.counts.received(&decoded);
         let started = self.started;
-        let shards_active = self.shards.is_some();
         let p = self
             .peers
             .get_mut(&generation)
@@ -14365,13 +13839,10 @@ impl Runtime<'_> {
                 {
                     return Err(Failure::plain("requests_overlap"));
                 }
-                if !requests.unsubscribe {
-                    if shards_active {
-                        p.io.owe_suback();
-                    }
-                    if let Some(session) = p.session {
-                        owe_suback(&mut self.owner, self.shards.as_mut(), session, true);
-                    }
+                if !requests.unsubscribe
+                    && let Some(session) = p.session
+                {
+                    self.owner.owe_suback(session, true);
                 }
                 // `serve_requests` answers it at once when it refuses each filter.
                 let length = p.arrived.take(p.ingress + 1).unwrap_or_default();
@@ -14426,9 +13897,6 @@ impl Runtime<'_> {
             Packet::Core(packet) => {
                 if !p.connected {
                     return self.close(generation, "packet_before_connack");
-                }
-                if shards_active && matches!(packet, InboundPacket::Subscribe { .. }) {
-                    p.io.owe_suback();
                 }
                 p.ingress = p
                     .ingress
@@ -16351,7 +15819,6 @@ impl Runtime<'_> {
                     return Err(Failure::plain("held_work_kind"));
                 };
                 let removed = self.work_reads.remove(&effect);
-                self.writer_pending -= usize::from(removed.is_some() && self.shards.is_some());
                 if removed != Some(session) {
                     return Err(Failure::plain("uncorrelated_work_page"));
                 }
@@ -16611,7 +16078,7 @@ struct StepFacts {
     /// Bounded by its own batch, not by a turn (a recovery, the removal of
     /// a message-expiry sweep).
     unbounded_work: bool,
-    /// A notification of stored work without delivery shards: its read
+    /// A notification of stored work: its read
     /// takes its turn and a page permit first.
     reader: Option<SessionId>,
     answer_effect: Option<EffectId>,
@@ -16620,16 +16087,12 @@ struct StepFacts {
     finish: Option<(OperationId, DeliveryId)>,
     collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)>,
     will_progress: bool,
-    /// With delivery shards, the session of a SUBSCRIBE committed after it
-    /// went on to another connection.
-    resumed: Option<SessionId>,
     opening: Option<ConnectionGeneration>,
     settings: Option<ConnectionGeneration>,
     previous_lifecycle: Option<OperationId>,
     lifecycle_result: Option<OperationId>,
     lifecycle_answered: bool,
     lifecycle_settled: bool,
-    was_rejected_certain: bool,
     control_refusal: Option<&'static str>,
 }
 
@@ -16669,9 +16132,6 @@ struct Sink<'a, 'b> {
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
     /// What the live messages give back.
     live: &'a net::LiveTotals,
-    shards_active: bool,
-    shard_attach_ready: &'a mut Vec<ConnectionKey>,
-    shard_suback_ready: &'a mut Vec<SessionId>,
     /// Read, never copied: the sink is built at every step.
     limits: &'a Limits,
     close: &'a mut Vec<(ConnectionGeneration, &'static str)>,
@@ -16689,20 +16149,10 @@ struct Sink<'a, 'b> {
 }
 /// The answers the writer's business lane owes outside the queues of
 /// inputs (`Runtime::writer_pending`): the store requests in flight, the
-/// Will read in flight and the pages' share (the reads in flight with
-/// delivery shards, `page_quota` reserved whole without them).
-fn writer_pending_of(
-    shards: bool,
-    in_flight_limit: usize,
-    work_reads: usize,
-    inflight: usize,
-    will_read: bool,
-) -> usize {
-    let pages = if shards {
-        work_reads
-    } else {
-        page_quota(in_flight_limit)
-    };
+/// Will read and the whole page quota.
+#[cfg(test)]
+fn writer_pending_of(in_flight_limit: usize, inflight: usize, will_read: bool) -> usize {
+    let pages = page_quota(in_flight_limit);
     pages + inflight + usize::from(will_read)
 }
 /// The core's work budget exhausted: the run stops (cold).
@@ -17122,34 +16572,12 @@ thread_local! {
     /// by the coordinator, after the owner applied it.
     static SUPPRESS_CLOSED_SESSION_CHANGE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    /// A defect a test plants in the coordinator and the delivery shards
+    /// A defect a test plants in the coordinator
     /// of its thread (model `MReadyWork`, `mut-keep-flag-after-pop`): the
     /// pop of a work turn leaves the session's once-only flag set, so no
     /// later report queues another turn for it.
     pub(crate) static KEEP_WORK_FLAG_AFTER_POP: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// `model-trace`: the reply of the store a step of the coordinator
-/// applies, as the `inline-lease` family records it: its operation and
-/// `committed` (an admission's, or a Will's), `rejected`, `unknown` or `other`.
-#[cfg(feature = "model-trace")]
-fn trace_lease_reply(input: &Input) -> Option<(OperationId, &'static str)> {
-    let Input::StoreResult {
-        operation, reply, ..
-    } = input
-    else {
-        return None;
-    };
-    let kind = match reply {
-        StoreReply::Outcome(StoreOutcome::Committed(
-            CommitFacts::PublicationAdmitted { .. } | CommitFacts::WillPublished { .. },
-        )) => "committed",
-        StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "rejected",
-        StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
-        _ => "other",
-    };
-    Some((*operation, kind))
 }
 
 /// `model-trace`: the session and the generations of a `takeover` run
@@ -17163,7 +16591,7 @@ pub(super) struct TakeoverTrace {
     pub(super) bound: Option<ConnectionGeneration>,
     /// The connections' handles, the old one's first: each says whether
     /// `finish_close` removed its peer (`ConnCore::trace_removed`).
-    pub(super) handles: [net::OutgoingHandle; 2],
+    pub(super) handles: [net::TakeoverHandle; 2],
     /// The frames whose Failed `finish_close` queued since it removed a
     /// peer of the run.
     pub(super) failed: Vec<String>,
@@ -17177,7 +16605,7 @@ impl TakeoverTrace {
         session: SessionId,
         old: ConnectionGeneration,
         new: ConnectionGeneration,
-        handles: [net::OutgoingHandle; 2],
+        handles: [net::TakeoverHandle; 2],
     ) -> Self {
         Self {
             session,

@@ -37,7 +37,6 @@ fn stepped(
         None,
         false,
         crate::writer::StorageMode::Durable,
-        0,
     )
     .unwrap()
 }
@@ -47,7 +46,7 @@ fn stepped(
 /// late.
 fn drive_holding(
     start: crate::writer::WriterStart,
-    exit: &crate::delivery_shard::SteppedExit,
+    exit: &crate::writer::SteppedExit,
     held: StartupAnswer,
     hold: Duration,
 ) {
@@ -58,7 +57,7 @@ fn drive_holding(
 /// returns.
 fn drive_pausing(
     start: crate::writer::WriterStart,
-    exit: &crate::delivery_shard::SteppedExit,
+    exit: &crate::writer::SteppedExit,
     held: StartupAnswer,
     pause: impl FnOnce() + 'static,
 ) {
@@ -174,7 +173,6 @@ fn a_start_up_slower_than_ten_seconds_at(held: StartupAnswer) {
             None,
             None,
             Limits::BOUNDED.with_settings(settings.applied()),
-            0,
         );
         ended.store(true, Ordering::Release);
         (result, watcher.join().unwrap())
@@ -284,7 +282,6 @@ fn the_startup_timeout_bounds_the_registration_of_receipts() {
             None,
             None,
             Limits::BOUNDED.with_settings(settings.applied()),
-            0,
         );
         ended.store(true, Ordering::Release);
         (result, watcher.join().unwrap())

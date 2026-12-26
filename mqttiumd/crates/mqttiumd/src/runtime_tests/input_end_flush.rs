@@ -270,60 +270,6 @@ fn an_untracked_publish_queued_before_the_peers_end_is_written_before_the_close(
     });
 }
 
-/// Model transport-credit, mutation CoordOnlyCutoff, the second producer:
-/// a delivery shard's PUBREL, queued while the subscriber's output waits,
-/// then the subscriber ends its input. The PUBREL is written before the end
-/// of the stream.
-#[test]
-fn a_shard_pubrel_queued_before_the_peers_end_is_written_before_the_close() {
-    use crate::delivery_shard::ShardTest;
-    with_runtime_layout(
-        128,
-        TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
-        Hooks::default(),
-        |runtime, directory| {
-            let (subscriber, mut subscribed) = connected(runtime, b"pubrel-sub");
-            let (publisher, mut publishing) = connected(runtime, b"pubrel-pub");
-            runtime
-                .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 2])
-                .unwrap();
-            assert_eq!(served_frame(runtime, &mut subscribed).0, 0x90);
-            // The shard applied the subscriber's attach.
-            let (reply, replied) = std::sync::mpsc::sync_channel(1);
-            runtime
-                .shards
-                .as_mut()
-                .unwrap()
-                .send_for_test(0, ShardTest::PendingInline(reply));
-            replied.recv_timeout(PATIENCE).unwrap();
-            runtime
-                .packet(publisher, 0x34, vec![0, 1, b't', 0, 1, 0, b'v'])
-                .unwrap();
-            assert_eq!(served_frame(runtime, &mut publishing).0, 0x50);
-            let (kind, body) = served_frame(runtime, &mut subscribed);
-            assert_eq!(kind & 0xf6, 0x34, "set-up: not a QoS 2 PUBLISH: {kind:#x}");
-            let packet_id = [body[3], body[4]];
-            let pause = runtime.peers[&subscriber].io.wire_pause();
-            pause.hold_output(true);
-            subscribed
-                .write_all(&[0x50, 2, packet_id[0], packet_id[1]])
-                .unwrap();
-            queued(runtime, subscriber, 0x62, 0xff);
-            subscribed.shutdown(Shutdown::Write).unwrap();
-            end_queued(runtime, subscriber);
-            runtime.connections().unwrap();
-            pause.hold_output(false);
-            let kinds = frames_to_end(&mut subscribed);
-            assert!(
-                kinds.contains(&0x62),
-                "the shard's PUBREL queued before the end was lost: {kinds:02x?}"
-            );
-            closed(runtime, subscriber);
-            assert_eq!(close_code(directory, subscriber).as_deref(), Some("eof"));
-        },
-    );
-}
-
 /// Model transport-credit, mutation SingleChunkBeforeSweep. A QoS 0
 /// delivery is written while the receipt lane holds `WRITTEN_SLOTS`
 /// receipts the core has not read: its completion waits in the task, and
@@ -528,7 +474,7 @@ pub(super) fn frame_written(
 }
 
 /// Model transport-credit, mutation CloseWaitsForPublicationsOnly. A
-/// PUBREL the broker sends on plain TCP, without a delivery shard: the
+/// PUBREL the broker sends on plain TCP: the
 /// socket takes it whole and the task still holds its receipt when the
 /// core closes the connection. No publication of the connection is
 /// pending; the close waits for the transport all the same, and the owner

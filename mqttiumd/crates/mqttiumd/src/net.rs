@@ -5,20 +5,26 @@
 //! their handles tell the reactor when the core published a frame or took
 //! a value from a lane the task had found full.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{self, IoSlice, Read, Write as _};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(test)]
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::Weak;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::TrySendError;
 #[cfg(test)]
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SendError, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use mqttiumd_contract::ids::{ConnectionGeneration, ConnectionKey, EffectId, LogicalOwnerId};
+#[cfg(test)]
+use mqttiumd_contract::ids::ConnectionGeneration;
+use mqttiumd_contract::ids::{ConnectionKey, EffectId};
 use mqttiumd_contract::live::{LiveFrame, OutputMark};
 use mqttiumd_contract::message_expiry::{ExpiryState, MessageExpiry, MessageTime};
 use mqttiumd_contract::packet::SharedBytes;
@@ -679,6 +685,7 @@ impl Written {
         })))
     }
 
+    #[cfg(feature = "model-trace")]
     #[inline]
     pub(crate) fn correlation(&self) -> Option<(EffectId, ConnectionKey)> {
         match self {
@@ -782,12 +789,6 @@ fn takeover_receipt(entry: &serde_json::Value) -> bool {
     entry[0] != "none" && (entry[1] == "Complete" || entry[1] == "Failed")
 }
 
-/// `model-trace`: whether an input of the task is a DISCONNECT.
-#[cfg(feature = "model-trace")]
-fn is_disconnect(item: &Incoming) -> bool {
-    matches!(item, Incoming::Packet { first: 0xe0, .. })
-}
-
 /// `model-trace`: a frame's identity, if it has one.
 #[cfg(feature = "model-trace")]
 fn credit_frame_some(frame: &str) -> Option<&str> {
@@ -833,15 +834,9 @@ impl ToCoreState {
     }
 }
 
-#[cfg(test)]
-#[derive(Default)]
-struct HeldOutput {
-    refused: Option<(u8, LogicalOwnerId)>,
-}
-
 struct OutgoingState {
     #[cfg(test)]
-    held: Option<HeldOutput>,
+    held: bool,
     queue: VecDeque<Write>,
     /// Frames ever admitted, of every producer and every report mode: the
     /// sequence number of the last one (`enqueue`, the only writer).
@@ -851,16 +846,6 @@ struct OutgoingState {
     /// Saturating count of popped outgoing frames; while `< 3` (CONNACK
     /// handshake / idle phase) an empty queue frees its backing buffer.
     sent_seen: u8,
-    /// SUBSCRIBE packets of this connection the coordinator has read and
-    /// whose SUBACK it has not queued yet. A delivery shard queues nothing
-    /// while it is not zero: the store may answer the shard's read of the
-    /// session after the subscription committed, and the frames the single
-    /// owner emits after that commit follow its SUBACK. The input lane of a
-    /// connection bounds it far below its saturation.
-    subacks_owed: u16,
-    /// The coordinator found no room for a SUBACK. Until it is queued, no live
-    /// message takes the room that comes back.
-    suback_refused: bool,
     /// `model-trace`: the holdings of this lock its recorded holders
     /// counted (a section `ol:<n>` of a record).
     #[cfg(feature = "model-trace")]
@@ -872,25 +857,6 @@ impl OutgoingState {
     fn section(&mut self) -> String {
         self.sections += 1;
         format!("ol:{}", self.sections)
-    }
-}
-
-/// Who queues a frame on a connection, for the order of a SUBACK.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Producer {
-    Coordinator,
-    /// The coordinator's SUBACK: queuing it pays one SUBACK owed.
-    CoordinatorSuback,
-    /// A delivery shard, which waits for every SUBACK owed.
-    Shard,
-    /// A delivery shard, for a message that no SUBACK goes before
-    /// (`OutgoingHandle::try_send_live`).
-    ShardLive,
-}
-
-impl Producer {
-    fn of_shard(self) -> bool {
-        matches!(self, Self::Shard | Self::ShardLive)
     }
 }
 
@@ -910,326 +876,19 @@ impl OutgoingState {
     }
 }
 
-/// Direct I/O event delivered from an I/O reactor task straight to a resident
-/// `DeliveryShard` worker, bypassing the Coordinator thread completely.
-#[derive(Debug)]
-pub enum ShardIoEvent {
-    AckPacket {
-        credit: ShardAckCredit,
-        connection: ConnectionKey,
-        first: u8,
-        body: FrameBytes,
-    },
-    Written {
-        _credit: ShardWrittenCredit,
-        generation: ConnectionGeneration,
-        written: Written,
-    },
-}
-
-/// Slots are reserved before parsing a turn. Unused slots are returned together.
-struct ShardAckBudget {
-    available: AtomicUsize,
-    waiting: AtomicBool,
-    readers: Mutex<Vec<Weak<Link>>>,
-}
-
-impl ShardAckBudget {
-    fn take(&self, limit: usize) -> usize {
-        let old = self
-            .available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
-                (free != 0).then(|| free.saturating_sub(limit))
-            });
-        old.map_or(0, |free| free.min(limit))
-    }
-
-    fn reserve(&self, limit: usize, link: &Arc<Link>) -> usize {
-        let n = self.take(limit);
-        if n != 0 {
-            return n;
-        }
-        // Register under the same lock used on release, then recheck. Credit
-        // may have become available before the producer registered its wake.
-        let mut readers = self.readers.lock().expect("shard credit readers");
-        self.waiting.store(true, Ordering::SeqCst);
-        let n = self.take(limit);
-        if n == 0 {
-            let weak = Arc::downgrade(link);
-            if !readers.iter().any(|old| old.ptr_eq(&weak)) {
-                readers.retain(|old| old.strong_count() != 0);
-                readers.push(weak);
-            }
-        } else if readers.is_empty() {
-            self.waiting.store(false, Ordering::SeqCst);
-        }
-        n
-    }
-
-    fn release(&self, slots: usize) {
-        if slots == 0 {
-            return;
-        }
-        self.available.fetch_add(slots, Ordering::SeqCst);
-        if self.waiting.load(Ordering::SeqCst) {
-            let mut readers = self.readers.lock().expect("shard credit readers");
-            self.waiting.store(false, Ordering::SeqCst);
-            for reader in readers.drain(..).filter_map(|weak| weak.upgrade()) {
-                reader.notify();
-            }
-        }
-    }
-}
-
-struct RouteAcks {
-    pending: AtomicUsize,
-    budget: Arc<ShardAckBudget>,
-}
-
-pub(super) struct ShardAckBatch {
-    acks: Arc<RouteAcks>,
-    remaining: usize,
-}
-
-impl ShardAckBatch {
-    fn take(&mut self) -> ShardAckCredit {
-        self.remaining = self.remaining.checked_sub(1).expect("reserved shard ACK");
-        self.acks.pending.fetch_add(1, Ordering::Release);
-        ShardAckCredit(Arc::clone(&self.acks))
-    }
-}
-
-impl Drop for ShardAckBatch {
-    fn drop(&mut self) {
-        self.acks.budget.release(self.remaining);
-    }
-}
-
-/// Follows the packet through the mailbox and the worker's retry queue.
-pub struct ShardAckCredit(Arc<RouteAcks>);
-
-impl std::fmt::Debug for ShardAckCredit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ShardAckCredit")
-    }
-}
-impl Drop for ShardAckCredit {
-    fn drop(&mut self) {
-        self.0.pending.fetch_sub(1, Ordering::Release);
-        self.0.budget.release(1);
-    }
-}
-
-#[derive(Debug)]
-struct WriteSlot(Arc<AtomicUsize>);
-impl Drop for WriteSlot {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Release);
-    }
-}
-
-#[derive(Debug)]
-pub struct ShardWrittenCredit {
-    queued: Arc<AtomicUsize>,
-    _slot: WriteSlot,
-}
-impl Drop for ShardWrittenCredit {
-    fn drop(&mut self) {
-        self.queued.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// Shared bounded inbox fed directly by I/O reactor threads for one
-/// `DeliveryShard` worker.
-pub struct ShardInbox {
-    pending: AtomicBool,
-    queue: Mutex<VecDeque<ShardIoEvent>>,
-    acks: Arc<ShardAckBudget>,
-    write_slots: Arc<AtomicUsize>,
-    wake: Wake,
-}
-
-impl ShardInbox {
-    pub fn new(wake: Wake, ack_slots: usize, write_slots: usize) -> Arc<Self> {
-        Arc::new(Self {
-            pending: AtomicBool::new(false),
-            queue: Mutex::new(VecDeque::new()),
-            acks: Arc::new(ShardAckBudget {
-                available: AtomicUsize::new(ack_slots),
-                waiting: AtomicBool::new(false),
-                readers: Mutex::new(Vec::new()),
-            }),
-            write_slots: Arc::new(AtomicUsize::new(write_slots)),
-            wake,
-        })
-    }
-
-    #[inline]
-    pub fn has_pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    #[cfg_attr(test, track_caller)]
-    pub fn wake(&self) {
-        self.wake.wake();
-    }
-
-    #[cfg_attr(test, track_caller)]
-    fn push_batch(&self, items: &mut Vec<ShardIoEvent>) {
-        if items.is_empty() {
-            return;
-        }
-        let mut queue = self.queue.lock().expect("shard inbox");
-        queue.extend(items.drain(..));
-        self.pending.store(true, Ordering::Release);
-        drop(queue);
-        self.wake.wake();
-    }
-
-    /// Whether the end of a write waits in it.
-    #[cfg(test)]
-    pub fn holds_an_ended_write(&self) -> bool {
-        let queue = self.queue.lock().expect("shard inbox");
-        (queue.iter()).any(|event| matches!(event, ShardIoEvent::Written { .. }))
-    }
-
-    pub fn drain_into(&self, out: &mut VecDeque<ShardIoEvent>, limit: usize) -> usize {
-        if !self.pending.load(Ordering::Acquire) {
-            return 0;
-        }
-        let Ok(mut queue) = self.queue.lock() else {
-            return 0;
-        };
-        let mut taken = 0usize;
-        while taken < limit
-            && let Some(ev) = queue.pop_front()
-        {
-            out.push_back(ev);
-            taken += 1;
-        }
-        self.pending.store(!queue.is_empty(), Ordering::Release);
-        taken
-    }
-}
-
-/// Per-connection direct routing descriptor installed once after CONNACK is
-/// queued, steering subscriber ACKs (`PUBACK`/`PUBREC`/`PUBCOMP`) and
-/// shard-owned `Written` receipts straight to the owning `DeliveryShard`.
-pub struct ShardIoRoute {
-    pub owner_id: LogicalOwnerId,
-    pub connection: ConnectionKey,
-    pub inbox: Arc<ShardInbox>,
-    acks: Arc<RouteAcks>,
-    writes: Mutex<HashMap<EffectId, WriteSlot>>,
-    written_pending: Arc<AtomicUsize>,
-}
-
-impl ShardIoRoute {
-    pub(crate) fn new(
-        owner_id: LogicalOwnerId,
-        connection: ConnectionKey,
-        inbox: Arc<ShardInbox>,
-    ) -> Self {
-        Self {
-            owner_id,
-            connection,
-            acks: Arc::new(RouteAcks {
-                pending: AtomicUsize::new(0),
-                budget: Arc::clone(&inbox.acks),
-            }),
-            writes: Mutex::new(HashMap::new()),
-            written_pending: Arc::new(AtomicUsize::new(0)),
-            inbox,
-        }
-    }
-
-    fn reserve_write(&self, effect: EffectId) -> bool {
-        let slots = &self.inbox.write_slots;
-        if slots
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_err()
-        {
-            return false;
-        }
-        let old = self
-            .writes
-            .lock()
-            .expect("shard writes")
-            .insert(effect, WriteSlot(Arc::clone(slots)));
-        debug_assert!(old.is_none());
-        true
-    }
-
-    fn written_event(&self, written: Written) -> Option<ShardIoEvent> {
-        let id = written_effect(&written)?;
-        let slot = self.writes.lock().expect("shard writes").remove(&id)?;
-        Some(self.count_written(written, slot))
-    }
-
-    fn count_written(&self, written: Written, slot: WriteSlot) -> ShardIoEvent {
-        self.written_pending.fetch_add(1, Ordering::Release);
-        ShardIoEvent::Written {
-            _credit: ShardWrittenCredit {
-                queued: Arc::clone(&self.written_pending),
-                _slot: slot,
-            },
-            generation: self.connection.generation,
-            written,
-        }
-    }
-}
-
-/// Cloneable write-only handle allowing a resident `DeliveryShard` thread to
-/// enqueue framed MQTT packets directly onto a subscriber's socket queue.
+/// A connection kept for the takeover trace after its peer leaves.
+#[cfg(feature = "model-trace")]
 #[derive(Clone)]
-pub struct OutgoingHandle {
+pub struct TakeoverHandle {
     core: Arc<ConnCore>,
 }
 
 #[cfg(feature = "model-trace")]
-impl OutgoingHandle {
-    /// Whether this connection is recorded for the lifecycle family of
-    /// `component`.
-    pub(crate) fn traced(&self, component: &str) -> bool {
-        self.core.traced(component)
-    }
-
-    /// `ConnCore::family_run`.
-    pub(crate) fn family_run(&self) -> u64 {
-        self.core.family_run()
-    }
-
-    /// `ConnCore::trace_family`.
-    pub(crate) fn trace_family(
-        &self,
-        component: &'static str,
-        thread: &'static str,
-        record: impl FnOnce() -> crate::model_trace::Record,
-    ) {
-        self.core.trace_family(component, thread, record);
-    }
-
-    /// The task published its terminal facts and left its reactor, as a
+impl TakeoverHandle {
+    #[cfg(test)]
     /// load of `Link::finished` by the caller.
     pub(crate) fn link_finished(&self) -> bool {
         self.core.link.is_finished()
-    }
-
-    /// `shard-detach`: the completion of this connection's detach, which
-    /// the coordinator loads where it removes the peer
-    /// (`ConnCore::trace_removed`).
-    pub(crate) fn trace_detach_completion(&self, completed: Arc<AtomicBool>) {
-        let _ = self.core.family_detach.set(completed);
-    }
-
-    /// `shard-detach`: the store whose durable state the shard reads at
-    /// its detach of this connection.
-    pub(crate) fn family_store(&self) -> Option<&std::path::Path> {
-        self.core
-            .family_store
-            .get()
-            .map(std::path::PathBuf::as_path)
     }
 
     /// `takeover`: whether `finish_close` removed this connection's peer
@@ -1241,32 +900,6 @@ impl OutgoingHandle {
     /// `takeover`: the close of the removal is recorded.
     pub(crate) fn take_removed(&self) -> bool {
         self.core.removed.swap(false, Ordering::Relaxed)
-    }
-
-    /// `shard-detach`: the store of the run (`family_store`).
-    #[cfg(test)]
-    pub(crate) fn trace_store(&self, path: std::path::PathBuf) {
-        let _ = self.core.family_store.set(path);
-    }
-
-    /// The planted defect `detach-before-finished` of `shard-detach`
-    /// (`ConnCore::planted_finished_early`), with a hold of `retire` before
-    /// it sets `finished`: the receiver says the reactor reached the hold,
-    /// the sender releases it.
-    #[cfg(test)]
-    pub(crate) fn plant_finished_early(
-        &self,
-    ) -> (
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
-        let (reached, at_hold) = std::sync::mpsc::sync_channel(1);
-        let (release, held) = std::sync::mpsc::sync_channel(1);
-        *self.core.finish_hold.lock().unwrap() = Some((reached, held));
-        self.core
-            .planted_finished_early
-            .store(true, Ordering::Relaxed);
-        (at_hold, release)
     }
 
     /// The planted defect of `takeover`: this connection's `stop` records
@@ -1291,94 +924,6 @@ impl OutgoingHandle {
             .family
             .store(u8::try_from(family).unwrap(), Ordering::Relaxed);
         self.core.family_run.store(run, Ordering::Relaxed);
-    }
-}
-
-impl OutgoingHandle {
-    /// Queues a frame of the shard, after every SUBACK the coordinator owes
-    /// this connection: until then the frame is refused as `Full`, and the
-    /// shard keeps it as it keeps any frame refused for want of room.
-    #[expect(
-        clippy::result_large_err,
-        reason = "the refused frame is handed back by value"
-    )]
-    #[inline]
-    pub fn try_send_outgoing(&self, frame: Write) -> Result<(), TrySendError<Write>> {
-        self.core.try_send(frame, Producer::Shard)
-    }
-
-    /// Queues a live message at QoS 0, whatever SUBACK is owed: it would be lost
-    /// otherwise, though the client reads. It comes from a subscription that the
-    /// client had before. While a SUBSCRIBE is with the store the core takes no
-    /// message for its session, and the next one comes after the SUBACK. If the
-    /// SUBSCRIBE takes several requests, the lane of the session is closed until
-    /// the SUBACK (`Owner::owe_suback`). A SUBACK that found no room goes first.
-    #[expect(
-        clippy::result_large_err,
-        reason = "the refused frame is handed back by value"
-    )]
-    #[inline]
-    pub fn try_send_live(&self, frame: Write) -> Result<(), TrySendError<Write>> {
-        self.core.try_send(frame, Producer::ShardLive)
-    }
-
-    /// `Connection::output_progress`.
-    pub(crate) fn output_progress(&self) -> OutputProgress {
-        self.core.output_progress()
-    }
-
-    /// `Connection::try_output`.
-    pub(crate) fn try_output(&self) {
-        self.core.link.notify();
-    }
-
-    /// `Connection::end_for_room`.
-    pub(crate) fn end_for_room(&self, queued: u64, taken: u64) {
-        self.core.end_for_room(queued, taken);
-    }
-
-    /// Only the owning shard admits its correlated writes. I/O threads can
-    /// return credit between this check and admission but cannot consume it.
-    pub(crate) fn has_write_receipt_credit(&self) -> bool {
-        self.core
-            .shard_route
-            .get()
-            .is_some_and(|route| route.inbox.write_slots.load(Ordering::Acquire) != 0)
-    }
-
-    pub(crate) fn pending_shard_acks(&self) -> usize {
-        self.core
-            .shard_route
-            .get()
-            .map_or(0, |route| route.acks.pending.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn pending_shard_written(&self) -> usize {
-        self.core
-            .shard_route
-            .get()
-            .map_or(0, |route| route.written_pending.load(Ordering::Acquire))
-    }
-
-    #[inline]
-    pub fn is_cancelled(&self) -> bool {
-        self.core.is_cancelled()
-    }
-
-    #[inline]
-    pub fn is_closing(&self) -> bool {
-        self.core.is_closing()
-    }
-
-    #[inline]
-    pub fn mark_closing(&self) {
-        self.core.mark_closing();
-    }
-
-    /// `Connection::mark_leaving` was said.
-    #[inline]
-    pub fn is_leaving(&self) -> bool {
-        self.core.is_leaving()
     }
 }
 
@@ -1420,7 +965,6 @@ pub(super) struct ConnCore {
     closing: AtomicBool,
     /// Its client no longer reads, and the connection is to end.
     leaving: AtomicBool,
-    outgoing_waiter: AtomicBool,
     /// The coordinator offered a frame to the full output queue: the next
     /// take that leaves a place signals it (`mark_active`), whether or not
     /// the frames taken report their write.
@@ -1452,9 +996,6 @@ pub(super) struct ConnCore {
     written_pending: AtomicBool,
     progress_pending: AtomicBool,
     outgoing_pending: AtomicBool,
-    shard_route_active: AtomicBool,
-    /// Boxed: a connection without shards pays a pointer, not the route.
-    shard_route: OnceLock<Box<ShardIoRoute>>,
     pub(super) principal: Option<Box<OnceLock<Principal>>>,
     /// Its task has last bytes of its own to send when the core closes it
     /// (`Connection::close`).
@@ -1530,10 +1071,7 @@ pub(super) struct ConnCore {
     /// publishes its terminal facts.
     #[cfg(test)]
     pub(super) planted_finished_first: AtomicBool,
-    /// `model-trace`: the run of a lifecycle family (`shard-detach`,
-    /// `takeover`) this connection's steps are recorded for, 0 for none,
-    /// and the component of that family and the name of its task's thread
-    /// (`FAMILIES`).
+    /// The takeover run associated with this connection.
     #[cfg(feature = "model-trace")]
     family_run: AtomicU64,
     #[cfg(feature = "model-trace")]
@@ -1547,20 +1085,8 @@ pub(super) struct ConnCore {
     /// later `stop` of the core changes nothing and is not recorded.
     #[cfg(feature = "model-trace")]
     core_stopped: AtomicBool,
-    /// `model-trace`: the completion of this connection's shard detach
-    /// (`shard-detach`), the store of the run, and whether `finish_close`
-    /// removed its peer (`takeover`, until its close is recorded).
-    #[cfg(feature = "model-trace")]
-    family_detach: OnceLock<Arc<AtomicBool>>,
-    #[cfg(feature = "model-trace")]
-    family_store: OnceLock<std::path::PathBuf>,
     #[cfg(feature = "model-trace")]
     removed: AtomicBool,
-    /// The planted defect `detach-before-finished` of the `shard-detach`
-    /// trace check: once the connection is closing,
-    /// `Connection::is_finished` answers true while its task runs.
-    #[cfg(test)]
-    pub(super) planted_finished_early: AtomicBool,
     /// A hold of `retire` before it sets `finished`: the reactor says it
     /// reached it, then waits for the release.
     #[cfg(test)]
@@ -1588,12 +1114,7 @@ pub(crate) type FinishHold = (
 /// thread (`takeover`: the connection taken over, `old`, and the one that
 /// takes it over, `new`).
 #[cfg(feature = "model-trace")]
-const FAMILIES: [(&str, &str); 4] = [
-    ("", ""),
-    ("detach", "io"),
-    ("takeover", "old"),
-    ("takeover", "new"),
-];
+const FAMILIES: [(&str, &str); 3] = [("", ""), ("takeover", "old"), ("takeover", "new")];
 
 #[cfg(feature = "model-trace")]
 impl ConnCore {
@@ -1661,87 +1182,8 @@ impl ConnCore {
         }
     }
 
-    /// This connection as a record of `shard-detach` names it,
-    /// `<session>:<generation>` of its route to its shard.
-    fn family_conn(&self) -> String {
-        self.shard_route.get().map_or_else(
-            || "none".to_owned(),
-            |route| {
-                format!(
-                    "{}:{}",
-                    route.connection.session.get(),
-                    route.connection.generation.get()
-                )
-            },
-        )
-    }
-
-    /// The records of the events this task is about to publish into its
-    /// shard's inbox (`shard-detach`), each the cause its shard receives:
-    /// built before the push, emitted after it.
-    fn trace_shard_events(&self, events: &[ShardIoEvent]) -> Vec<crate::model_trace::Record> {
-        if !self.traced("detach") {
-            return Vec::new();
-        }
-        let Some(route) = self.shard_route.get() else {
-            return Vec::new();
-        };
-        let conn = self.family_conn();
-        events
-            .iter()
-            .map(|event| match event {
-                ShardIoEvent::AckPacket { body, .. } => {
-                    let pid = body
-                        .as_slice()
-                        .get(..2)
-                        .map_or(0, |id| u16::from_be_bytes([id[0], id[1]]));
-                    credit_record(
-                        "IoAck",
-                        serde_json::json!({
-                            "conn": conn,
-                            "packet_id": pid,
-                            "acks": route.acks.pending.load(Ordering::Acquire),
-                        }),
-                    )
-                    .send(crate::model_trace::Cause::Named(format!("ack:{pid}")))
-                }
-                ShardIoEvent::Written { written, .. } => {
-                    let frame = written_effect(written)
-                        .map_or_else(|| "none".to_owned(), crate::model_trace::effect);
-                    credit_record(
-                        "IoWritten",
-                        serde_json::json!({
-                            "conn": conn,
-                            "frame": frame,
-                            "written": route.written_pending.load(Ordering::Acquire),
-                        }),
-                    )
-                    .send(crate::model_trace::Cause::Named(format!("written:{frame}")))
-                    .recv(crate::model_trace::Cause::Named(format!("queued:{frame}")))
-                }
-            })
-            .collect()
-    }
-
-    /// `finish_close` removed this connection's peer (its only call of
-    /// `Connection::terminal_observed_ns` follows the removal):
-    /// `shard-detach` records the detach's completion loaded here,
-    /// `takeover` the close the removal begins.
+    /// Record removal once for the takeover trace.
     fn trace_removed(&self) {
-        if let Some(completed) = self.family_detach.get() {
-            let detached = completed.load(Ordering::Acquire);
-            self.trace_family("detach", "coord", || {
-                let record = credit_record(
-                    "PeerRemoved",
-                    serde_json::json!({ "conn": self.family_conn(), "detached": detached }),
-                );
-                if detached {
-                    record.recv(crate::model_trace::Cause::Named("detached".to_owned()))
-                } else {
-                    record
-                }
-            });
-        }
         if self.traced("takeover") {
             self.removed.store(true, Ordering::Relaxed);
         }
@@ -1771,31 +1213,11 @@ impl ConnCore {
         crate::model_trace::hand_over_thread(self.family_run.load(Ordering::Relaxed), self.role());
     }
 
-    /// The run this connection is recorded for in a lifecycle family, 0
-    /// for none.
-    pub(crate) fn family_run(&self) -> u64 {
-        self.family_run.load(Ordering::Relaxed)
-    }
-
-    /// `retire` set `finished` (`shard-detach`): the task's end, after
-    /// the coordinator's `closing` this thread read before it ended.
-    pub(super) fn trace_retired(&self, closing: bool) {
+    pub(super) fn trace_retired(&self) {
         self.trace_family("takeover", self.role(), || {
             credit_record("Flag", serde_json::json!({ "conn": self.role() })).send(
                 crate::model_trace::Cause::Named(format!("finished:{}", self.role())),
             )
-        });
-        self.trace_family("detach", "io", || {
-            let record = credit_record(
-                "IoFinish",
-                serde_json::json!({ "conn": self.family_conn(), "closing": closing }),
-            )
-            .send(crate::model_trace::Cause::Named("finished".to_owned()));
-            if closing {
-                record.recv(crate::model_trace::Cause::Named("closing".to_owned()))
-            } else {
-                record
-            }
         });
     }
 
@@ -2124,7 +1546,6 @@ impl ConnCore {
             cancelled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             leaving: AtomicBool::new(false),
-            outgoing_waiter: AtomicBool::new(false),
             coordinator_waiter: AtomicBool::new(false),
             activity: crate::sync::AtomicBool::new(initial_activity),
             grown: AtomicBool::new(false),
@@ -2140,8 +1561,6 @@ impl ConnCore {
             written_pending: AtomicBool::new(false),
             progress_pending: AtomicBool::new(false),
             outgoing_pending: AtomicBool::new(false),
-            shard_route_active: AtomicBool::new(false),
-            shard_route: OnceLock::new(),
             principal: is_tls.then(|| Box::new(OnceLock::new())),
             says_end: wire != Wire::Tcp,
             stage: arrival::Stage::new(is_tls),
@@ -2160,14 +1579,12 @@ impl ConnCore {
             }),
             outgoing: Mutex::new(OutgoingState {
                 #[cfg(test)]
-                held: None,
+                held: false,
                 queue: VecDeque::new(),
                 admitted: 0,
                 tx_alive: true,
                 accepting_frames: true,
                 sent_seen: 0,
-                subacks_owed: 0,
-                suback_refused: false,
                 #[cfg(feature = "model-trace")]
                 sections: 0,
             }),
@@ -2218,13 +1635,7 @@ impl ConnCore {
             #[cfg(feature = "model-trace")]
             core_stopped: AtomicBool::new(false),
             #[cfg(feature = "model-trace")]
-            family_detach: OnceLock::new(),
-            #[cfg(feature = "model-trace")]
-            family_store: OnceLock::new(),
-            #[cfg(feature = "model-trace")]
             removed: AtomicBool::new(false),
-            #[cfg(test)]
-            planted_finished_early: AtomicBool::new(false),
             #[cfg(test)]
             finish_hold: Mutex::new(None),
             #[cfg(test)]
@@ -2256,19 +1667,7 @@ impl ConnCore {
 
     #[inline]
     pub(super) fn mark_closing(&self) {
-        #[cfg(feature = "model-trace")]
-        let first = !self.closing.load(Ordering::Relaxed);
         self.closing.store(true, Ordering::Release);
-        #[cfg(feature = "model-trace")]
-        if first {
-            self.trace_family("detach", "coord", || {
-                credit_record(
-                    "MarkClosing",
-                    serde_json::json!({ "conn": self.family_conn() }),
-                )
-                .send(crate::model_trace::Cause::Named("closing".to_owned()))
-            });
-        }
     }
 
     #[inline]
@@ -2548,22 +1947,14 @@ impl ConnCore {
         reason = "the refused frame is handed back by value"
     )]
     pub(super) fn try_send_outgoing(&self, frame: Write) -> Result<(), TrySendError<Write>> {
-        self.try_send(frame, Producer::Coordinator)
-    }
-
-    /// Records a SUBSCRIBE read by the coordinator, whose SUBACK frames of
-    /// a delivery shard will wait for.
-    pub(super) fn owe_suback(&self) {
-        if let Ok(mut state) = self.outgoing.lock() {
-            state.subacks_owed = state.subacks_owed.saturating_add(1);
-        }
+        self.try_send(frame)
     }
 
     #[expect(
         clippy::result_large_err,
         reason = "the refused frame is handed back by value"
     )]
-    fn try_send(&self, frame: Write, producer: Producer) -> Result<(), TrySendError<Write>> {
+    fn try_send(&self, frame: Write) -> Result<(), TrySendError<Write>> {
         #[cfg(test)]
         let frame = misplace_qos1_publish(lose_qos1_publish(frame));
         let mut state = match self.outgoing.lock() {
@@ -2571,67 +1962,27 @@ impl ConnCore {
             Err(_) => return Err(TrySendError::Disconnected(frame)),
         };
         #[cfg(feature = "model-trace")]
-        let traced = trace_queue_frame(producer, &frame.bytes);
-        if !state.accepting_frames || (producer.of_shard() && self.closing.load(Ordering::Acquire))
-        {
+        let traced = trace_queue_frame(&frame.bytes);
+        if !state.accepting_frames {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| {
-                let label = if state.accepting_frames {
-                    "RefusedClosing"
-                } else {
-                    "Refused"
-                };
+                let label = "Refused";
                 trace_queue_record(traced, label, state.queue.len())
             });
             return Err(TrySendError::Disconnected(frame));
         }
-        if state.queue.len() >= OUTPUT_SLOTS
-            || (producer == Producer::Shard && state.subacks_owed != 0)
-            || (producer == Producer::ShardLive && state.suback_refused)
-        {
-            state.suback_refused |= producer == Producer::CoordinatorSuback;
+        if state.queue.len() >= OUTPUT_SLOTS {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| {
                 trace_queue_record(traced, "RefusedFull", state.queue.len())
             });
-            if producer.of_shard() {
-                self.outgoing_waiter.store(true, Ordering::Release);
-            } else {
-                self.coordinator_waiter.store(true, Ordering::Release);
-            }
-            #[cfg(test)]
-            if let Some(held) = state.held.as_mut()
-                && let Some((id, _)) = frame.correlation
-                && let Some(&first) = frame.bytes.first()
-            {
-                held.refused = Some((first, id.owner));
-            }
-            return Err(TrySendError::Full(frame));
-        }
-        // Closing takes this same lock before collecting unfinished writes.
-        // Only an admitted frame may own a reservation or a terminal receipt.
-        if let Some((effect, _)) = frame.correlation
-            && let Some(route) = self.shard_route.get()
-            && effect.owner == route.owner_id
-            && !route.reserve_write(effect)
-        {
-            if producer.of_shard() {
-                self.outgoing_waiter.store(true, Ordering::Release);
-            }
-            #[cfg(feature = "model-trace")]
-            crate::model_trace::emit(|| {
-                trace_queue_record(traced, "RefusedFull", state.queue.len())
-            });
+            self.coordinator_waiter.store(true, Ordering::Release);
             return Err(TrySendError::Full(frame));
         }
         #[cfg(feature = "model-trace")]
         let credit_frame = frame_id(frame.correlation);
         #[cfg(feature = "model-trace")]
         let credit_bytes = frame.total_len();
-        #[cfg(feature = "model-trace")]
-        let family_frame = frame
-            .correlation
-            .map(|(effect, _)| crate::model_trace::effect(effect));
         state.enqueue(frame);
         self.note_capacity(state.queue.capacity());
         // The planted defect of the trace check of `MDisconnectQueue`
@@ -2643,9 +1994,7 @@ impl ConnCore {
         #[cfg(feature = "model-trace")]
         crate::model_trace::emit(|| trace_queue_record(traced, "Admit", state.queue.len()));
         #[cfg(feature = "model-trace")]
-        if !producer.of_shard()
-            && let Some(frame) = credit_frame_some(&credit_frame)
-        {
+        if let Some(frame) = credit_frame_some(&credit_frame) {
             self.trace_core(|| {
                 let queued = state.queue.len();
                 let section = self.takeover_section('o', &mut state.sections);
@@ -2654,17 +2003,6 @@ impl ConnCore {
                     serde_json::json!({ "conn": self.role(), "frame": frame, "queued": queued }),
                 )
                 .sync(section)
-            });
-        }
-        #[cfg(feature = "model-trace")]
-        if producer.of_shard() {
-            self.trace_family("detach", "shard1", || {
-                let frame = family_frame.unwrap_or_else(|| "none".to_owned());
-                credit_record(
-                    "Write",
-                    serde_json::json!({ "conn": self.family_conn(), "frame": frame }),
-                )
-                .send(crate::model_trace::Cause::Named(format!("queued:{frame}")))
             });
         }
         #[cfg(feature = "model-trace")]
@@ -2681,24 +2019,7 @@ impl ConnCore {
             .sync(state.section())
         });
         self.outgoing_pending.store(true, Ordering::Release);
-        let mut wake_shard = false;
-        if producer == Producer::CoordinatorSuback {
-            // Queued under the lock a shard takes before it reads the
-            // count: a frame of the shard that sees it paid follows it.
-            state.suback_refused = false;
-            state.subacks_owed = state.subacks_owed.saturating_sub(1);
-            if state.subacks_owed == 0
-                && state.queue.len() < OUTPUT_SLOTS
-                && self.outgoing_waiter.load(Ordering::Acquire)
-                && self.outgoing_waiter.swap(false, Ordering::AcqRel)
-            {
-                wake_shard = true;
-            }
-        }
         drop(state);
-        if wake_shard && let Some(route) = self.shard_route.get() {
-            route.inbox.wake();
-        }
         #[cfg(test)]
         self.changed.notify_all();
         self.link.notify();
@@ -2764,7 +2085,7 @@ impl ConnCore {
             Err(_) => return Err(()),
         };
         #[cfg(test)]
-        if state.held.is_some() {
+        if state.held {
             return Ok(());
         }
         let Some(first) = state.queue.pop_front() else {
@@ -2833,17 +2154,10 @@ impl ConnCore {
             !state.queue.is_empty() || !state.tx_alive,
             Ordering::Release,
         );
-        let wake_shard = state.subacks_owed == 0
-            && state.queue.len() < OUTPUT_SLOTS
-            && self.outgoing_waiter.load(Ordering::Acquire)
-            && self.outgoing_waiter.swap(false, Ordering::AcqRel);
         let wake_coordinator = state.queue.len() < OUTPUT_SLOTS
             && self.coordinator_waiter.load(Ordering::Acquire)
             && self.coordinator_waiter.swap(false, Ordering::AcqRel);
         drop(state);
-        if wake_shard && let Some(route) = self.shard_route.get() {
-            route.inbox.wake();
-        }
         if wake_coordinator {
             self.mark_active();
         }
@@ -2879,108 +2193,11 @@ impl ConnCore {
         Ok(Some(value))
     }
 
-    fn reserve_shard_read(&self, limit: usize) -> Option<ShardAckBatch> {
-        // This reactor is also the sole socket writer. If a route is installed
-        // during an unsharded input turn, its first outbound delivery can
-        // reach the peer only on a subsequent turn with the route installed.
-        let route = self.shard_route.get()?;
-        let remaining = route.acks.budget.reserve(limit, &self.link);
-        Some(ShardAckBatch {
-            acks: Arc::clone(&route.acks),
-            remaining,
-        })
-    }
-
-    /// Plans a read turn into `batch`: the shard credit it holds, how many
-    /// packets it parses, and whether it reads without credit. A turn of a
-    /// connection routed to a shard reserves credit first, since a packet's
-    /// kind is known only once parsed. Without credit it still reads one
-    /// packet: one that needs no credit goes on (PINGREQ, DISCONNECT, a
-    /// PUBLISH), an acknowledgement is kept by `park_unpaid_ack` until credit
-    /// returns, and nothing behind it is read meanwhile. `None`: nothing may
-    /// be read now.
-    pub(super) fn plan_read(
-        &self,
-        stalled: &mut Option<Box<StalledState>>,
-        batch: &mut Vec<Incoming>,
-    ) -> Option<(Option<ShardAckBatch>, usize, bool)> {
-        let limit = self.incoming_free_slots().clamp(1, BURST);
-        let Some(credit) = self.reserve_shard_read(limit) else {
-            return Some((None, limit, false));
-        };
-        let remaining = credit.remaining;
-        if let Some(st) = stalled.as_mut()
-            && let Some(ack) = st.unpaid_ack.take()
-        {
-            if remaining == 0 {
-                st.unpaid_ack = Some(ack);
-                return None;
-            }
-            if st.is_empty() {
-                *stalled = None;
-            }
-            batch.push(ack);
-            return Some((Some(credit), remaining - 1, false));
-        }
-        if remaining == 0 {
-            return Some((Some(credit), 1, true));
-        }
-        Some((Some(credit), remaining, false))
-    }
-
-    /// After a read without credit: an acknowledgement it read waits in the
-    /// task for credit, the next `plan_read` sends it.
-    pub(super) fn park_unpaid_ack(
-        stalled: &mut Option<Box<StalledState>>,
-        batch: &mut Vec<Incoming>,
-        without_credit: bool,
-    ) {
-        if without_credit && batch.last().is_some_and(is_shard_ack) {
-            let ack = batch.pop().expect("an acknowledgement was read");
-            stalled.get_or_insert_with(Default::default).unpaid_ack = Some(ack);
-        }
-    }
-
-    /// Pushes a batch of newly framed packets (plus any previously held
-    /// packets in strict order) under a single mutex acquisition and wake.
-    /// When a `ShardIoRoute` is installed, subscriber ACKs
-    /// (`PUBACK`/`PUBREC`/`PUBCOMP`) bypass the Coordinator queue and route
-    /// directly to the owning `DeliveryShard` inbox.
     fn push_incoming_batch(
         &self,
         batch: &mut Vec<Incoming>,
         stalled: &mut Option<Box<StalledState>>,
-        mut reservation: Option<ShardAckBatch>,
     ) -> Result<bool, &'static str> {
-        if let Some(reservation) = reservation.as_mut()
-            && batch.iter().any(is_shard_ack)
-        {
-            // Routes are installed once and the reservation belongs to this connection.
-            let route = self.shard_route.get().expect("reserved shard route");
-            let mut shard_acks = Vec::new();
-            for item in std::mem::take(batch) {
-                match item {
-                    Incoming::Packet { first, body, .. } if matches!(first >> 4, 4 | 5 | 7) => {
-                        shard_acks.push(ShardIoEvent::AckPacket {
-                            credit: reservation.take(),
-                            connection: route.connection,
-                            first,
-                            body,
-                        });
-                    }
-                    other => batch.push(other),
-                }
-            }
-            if !shard_acks.is_empty() {
-                #[cfg(feature = "model-trace")]
-                let traced = self.trace_shard_events(&shard_acks);
-                route.inbox.push_batch(&mut shard_acks);
-                #[cfg(feature = "model-trace")]
-                for record in traced {
-                    self.trace_family("detach", "io", || record);
-                }
-            }
-        }
         if let Some(st) = stalled.as_mut()
             && !st.held.is_empty()
         {
@@ -3003,19 +2220,6 @@ impl ConnCore {
             let room = self.incoming_room(&state);
             let take = room.min(batch.len() - cursor);
             if take > 0 {
-                // `shard-detach`: the DISCONNECT pushed towards the
-                // coordinator, after the task's ACKs went to the shard.
-                #[cfg(feature = "model-trace")]
-                if self.traced("detach") && batch[cursor..cursor + take].iter().any(is_disconnect) {
-                    self.trace_family("detach", "io", || {
-                        state.sections += 1;
-                        credit_record(
-                            "IoIncoming",
-                            serde_json::json!({ "conn": self.family_conn() }),
-                        )
-                        .sync(format!("rd:{}", state.sections))
-                    });
-                }
                 if state.incoming.capacity() == 0 {
                     state.incoming.reserve_exact(take);
                 }
@@ -3050,14 +2254,7 @@ impl ConnCore {
         Ok(true)
     }
 
-    /// The core begins its closing flush: under the lock that admits a
-    /// frame, the connection becomes `closing`, which refuses every frame
-    /// of a delivery shard from now on, and the target is every frame
-    /// admitted so far. Then the target is published for the task and the
-    /// watermark read: whichever of the two stores comes first, either the
-    /// task sees the target and wakes the core (`advance_published_seq`),
-    /// or this load sees the watermark at the target. `(target, watermark)`;
-    /// a poisoned lane gives `(0, 0)`, a flush done at once.
+    /// Capture the watermark of frames admitted before this closing flush.
     pub(super) fn arm_flush(&self) -> (u64, u64) {
         #[cfg(test)]
         self.await_written_before_arm();
@@ -3144,24 +2341,6 @@ impl ConnCore {
         Ok(())
     }
 
-    /// The one router of a write receipt: a receipt of a frame the shard
-    /// owns goes to its events (`ShardIoRoute::written_event`, which ends
-    /// the frame's reservation with its terminal receipt); any other is
-    /// the coordinator's, handed back.
-    fn route_written(
-        route: Option<&ShardIoRoute>,
-        written: Written,
-        shard_events: &mut Vec<ShardIoEvent>,
-    ) -> Option<Written> {
-        match route {
-            Some(route) if written_effect(&written).map(|id| id.owner) == Some(route.owner_id) => {
-                shard_events.extend(route.written_event(written));
-                None
-            }
-            _ => Some(written),
-        }
-    }
-
     /// An input turn of a transport whose peer ended its input: it reads no
     /// more, delivers what it holds for the runtime, and, after a readiness
     /// report (`probe`: the end, a reset, an error), asks the socket for a
@@ -3228,50 +2407,15 @@ impl ConnCore {
         Ok(false)
     }
 
-    /// Publishes pending write receipts and wire-progress notifications:
-    /// a delivery shard's to its inbox, then the coordinator's in strict
-    /// order under a single mutex acquisition and wake. Each owner's
-    /// receipts keep their order; receipts of different owners are not
-    /// ordered with one another (no consumer compares them).
+    /// Return completions and progress in order, retaining any refused reports.
     pub(super) fn flush_reports(
         &self,
         fresh: &mut Vec<Report>,
         stalled: &mut Option<Box<StalledState>>,
     ) -> Result<bool, &'static str> {
-        let mut shard_moved = false;
-        if self.shard_route_active.load(Ordering::Acquire)
-            && let Some(route) = self.shard_route.get()
-            && fresh.iter().any(
-                |r| matches!(r, Report::Written(w) if written_effect(w).map(|id| id.owner) == Some(route.owner_id)),
-            )
-        {
-            let mut shard_written = Vec::new();
-            for report in std::mem::take(fresh) {
-                match report {
-                    Report::Written(written) => {
-                        if let Some(written) =
-                            Self::route_written(Some(route), written, &mut shard_written)
-                        {
-                            fresh.push(Report::Written(written));
-                        }
-                    }
-                    other => fresh.push(other),
-                }
-            }
-            if !shard_written.is_empty() {
-                #[cfg(feature = "model-trace")]
-                let traced = self.trace_shard_events(&shard_written);
-                route.inbox.push_batch(&mut shard_written);
-                #[cfg(feature = "model-trace")]
-                for record in traced {
-                    self.trace_family("detach", "io", || record);
-                }
-                shard_moved = true;
-            }
-        }
         let has_stalled = stalled.as_ref().is_some_and(|s| !s.reports.is_empty());
         if !has_stalled && fresh.is_empty() {
-            return Ok(shard_moved);
+            return Ok(false);
         }
         let mut fresh = fresh.drain(..);
         let mut moved = false;
@@ -3402,7 +2546,7 @@ impl ConnCore {
                 if stalled.as_ref().is_some_and(|s| s.is_empty()) {
                     *stalled = None;
                 }
-                return Ok(moved || shard_moved);
+                return Ok(moved);
             }
             if attempt == 0 {
                 self.link.owe();
@@ -3416,7 +2560,7 @@ impl ConnCore {
                 return Err(code);
             }
         }
-        Ok(moved || shard_moved)
+        Ok(moved)
     }
 
     fn drain_incoming(
@@ -3438,18 +2582,6 @@ impl ConnCore {
         {
             out.push_back(item);
             taken += 1;
-        }
-        // `shard-detach`: the coordinator took the task's DISCONNECT.
-        #[cfg(feature = "model-trace")]
-        if self.traced("detach") && out.iter().rev().take(taken).any(is_disconnect) {
-            self.trace_family("detach", "coord", || {
-                state.sections += 1;
-                credit_record(
-                    "IncomingTaken",
-                    serde_json::json!({ "conn": self.family_conn() }),
-                )
-                .sync(format!("rd:{}", state.sections))
-            });
         }
         state.incoming_seen = state.incoming_seen.saturating_add(taken.min(8) as u8);
         if state.incoming.is_empty() {
@@ -3872,20 +3004,7 @@ impl ConnCore {
         }
     }
 
-    /// Publishes the terminal facts, without waiting, and closes all
-    /// task-side lanes. The receipts the task held (`stalled`), then those
-    /// `Task::finish` retired from a batch the socket took in part
-    /// (`retired`), in order, then a failure for each frame in progress
-    /// (`active`) or left in the outgoing lane: each through the one router
-    /// of its owner (`route_written`), a delivery shard's to its inbox, the
-    /// coordinator's to its lanes. Nothing follows them, so the
-    /// coordinator's go past the slot bounds of a lane the core has not
-    /// emptied: a completion of bytes already written reaches the core,
-    /// and so does each failure. What goes past is bounded by the receipts
-    /// the task held (those of one output turn: it takes no frame while one
-    /// waits), one failure per frame of the outgoing lane and the frames in
-    /// flight; it stays in the lanes of `ConnCore` until the core collects
-    /// it or drops the connection.
+    /// Seal admission, publish outstanding reports, then report the terminal facts.
     pub(super) fn finish_task(
         &self,
         stalled: Option<Box<StalledState>>,
@@ -3933,57 +3052,24 @@ impl ConnCore {
             }
             Err(_) => Vec::new(),
         };
-        let route = self
-            .shard_route_active
-            .load(Ordering::Acquire)
-            .then(|| self.shard_route.get())
-            .flatten()
-            .map(|route| &**route);
-        let mut shard_events = Vec::new();
         let mut reports: Vec<Report> = Vec::new();
         for report in stalled.into_iter().flat_map(|st| st.reports).chain(retired) {
             match report {
                 Report::Written(w) | Report::Room(w) => {
-                    if let Some(w) = Self::route_written(route, w, &mut shard_events) {
-                        reports.push(Report::Written(w));
-                    }
+                    reports.push(Report::Written(w));
                 }
                 progress @ Report::Progress(_) => reports.push(progress),
             }
         }
         for kept in active.into_iter().chain(queued) {
             let failed = kept.failed(code, &mut left);
-            if let Some(w) = Self::route_written(route, failed, &mut shard_events) {
-                reports.push(Report::Written(w));
-            }
+            reports.push(Report::Written(failed));
         }
         self.say_left(&mut left);
         #[cfg(test)]
         if let Some((reached, held)) = self.report_hold.lock().unwrap().take() {
             let _ = reached.send(());
             let _ = held.recv();
-        }
-        if let Some(route) = route {
-            // Every reservation belongs to a frame routed above; one left
-            // is a frame a poisoned outgoing lane hid: it fails.
-            let mut remaining = route.writes.lock().expect("shard writes");
-            for (effect, slot) in remaining.drain() {
-                shard_events.push(route.count_written(
-                    Written::Failed {
-                        correlation: Some((effect, route.connection)),
-                        code,
-                    },
-                    slot,
-                ));
-            }
-            drop(remaining);
-            #[cfg(feature = "model-trace")]
-            let traced = self.trace_shard_events(&shard_events);
-            route.inbox.push_batch(&mut shard_events);
-            #[cfg(feature = "model-trace")]
-            for record in traced {
-                self.trace_family("detach", "io", || record);
-            }
         }
         if let Ok(mut state) = self.to_core.lock() {
             #[cfg(feature = "model-trace")]
@@ -4512,7 +3598,7 @@ impl WirePause {
     /// Holds the transport's output, or lets it go
     /// (`Connection::hold_output`).
     pub fn hold_output(&self, hold: bool) {
-        self.0.outgoing.lock().unwrap().held = hold.then(HeldOutput::default);
+        self.0.outgoing.lock().unwrap().held = hold;
         if !hold {
             self.0.outgoing_pending.store(true, Ordering::Release);
         }
@@ -4575,10 +3661,7 @@ pub fn configure_io_threads(threads: usize) {
     reactor::configure_threads(threads);
 }
 
-/// Selects the single-owner mode: no reactor thread; the coordinator owns
-/// the poll and runs the socket turns. The executable selects it for a
-/// plain TCP listener without delivery shards unless the I/O threads are
-/// set, and on `--io-threads 0`.
+/// Serve plain TCP on the coordinator thread.
 pub fn configure_single_owner() {
     reactor::configure_inline();
 }
@@ -4971,16 +4054,6 @@ impl Connection {
         (packets, writes, ended)
     }
 
-    /// The acknowledgements this transport routed to its shard and the
-    /// shard has not taken.
-    #[cfg(test)]
-    pub(crate) fn pending_shard_acks(&self) -> usize {
-        self.core
-            .shard_route
-            .get()
-            .map_or(0, |route| route.acks.pending.load(Ordering::Acquire))
-    }
-
     /// Waits, at most `patience`, until this transport rests or has
     /// ended: no run of its task asked for, queued or in progress, the
     /// last one ended idle, and no frame waits in its output queue unless
@@ -4999,7 +4072,7 @@ impl Connection {
             }
             if self.core.link.rests() {
                 let outgoing = self.core.outgoing.lock().unwrap();
-                if outgoing.queue.is_empty() || outgoing.held.is_some() {
+                if outgoing.queue.is_empty() || outgoing.held {
                     return Ok(());
                 }
             }
@@ -5284,25 +4357,6 @@ impl Connection {
         self.core.published_seq.load(Ordering::Acquire) >= target
     }
 
-    /// Records a SUBSCRIBE read on this connection: frames of a delivery
-    /// shard wait until its SUBACK is queued by `try_send_suback`.
-    pub fn owe_suback(&self) {
-        self.core.owe_suback();
-    }
-
-    /// Queues the SUBACK of a SUBSCRIBE recorded by `owe_suback`.
-    #[expect(
-        clippy::result_large_err,
-        reason = "the refused frame is handed back by value"
-    )]
-    pub fn try_send_suback(&self, frame: Write) -> Result<(), TrySendError<Write>> {
-        #[cfg(test)]
-        if let OutboundTx::Std(_) = &self.outgoing.sender {
-            return self.outgoing.try_send(frame);
-        }
-        self.core.try_send(frame, Producer::CoordinatorSuback)
-    }
-
     #[inline]
     pub fn drain_incoming(&self, out: &mut VecDeque<Incoming>, limit: usize) -> DrainStatus {
         #[cfg(test)]
@@ -5431,22 +4485,11 @@ impl Connection {
     /// releases them. A blocked reader then does not depend on TCP buffers.
     #[cfg(test)]
     pub fn hold_output(&self, hold: bool) {
-        self.core.outgoing.lock().unwrap().held = hold.then(HeldOutput::default);
+        self.core.outgoing.lock().unwrap().held = hold;
         if !hold {
             self.core.outgoing_pending.store(true, Ordering::Release);
         }
         self.core.link.notify();
-    }
-
-    #[cfg(test)]
-    pub fn held_output_refusal(&self) -> Option<(u8, LogicalOwnerId)> {
-        self.core.outgoing.lock().unwrap().held.as_ref()?.refused
-    }
-
-    /// Whether a SUBACK waits for room in the output queue.
-    #[cfg(test)]
-    pub fn suback_refused(&self) -> bool {
-        self.core.outgoing.lock().unwrap().suback_refused
     }
 
     /// The first byte of each frame waiting in the output queue, in order.
@@ -5457,22 +4500,6 @@ impl Connection {
             .queue
             .iter()
             .filter_map(|frame| frame.bytes.first().copied())
-            .collect()
-    }
-
-    /// The payload of each frame waiting in the output queue, in order.
-    #[cfg(test)]
-    pub fn queued_payloads(&self) -> Vec<Vec<u8>> {
-        let state = self.core.outgoing.lock().unwrap();
-        state
-            .queue
-            .iter()
-            .map(|frame| {
-                frame
-                    .payload
-                    .as_ref()
-                    .map_or_else(Vec::new, |p| p.as_slice().to_vec())
-            })
             .collect()
     }
 
@@ -5589,10 +4616,6 @@ impl Connection {
     /// The task published its terminal facts and left its reactor.
     #[inline]
     pub fn is_finished(&self) -> bool {
-        #[cfg(test)]
-        if self.core.planted_finished_early.load(Ordering::Relaxed) && self.core.is_closing() {
-            return true;
-        }
         self.core.link.is_finished()
     }
 
@@ -5698,16 +4721,15 @@ impl Connection {
         self.core.send_buffer as usize
     }
 
-    /// Returns a cloneable write-only handle for a resident `DeliveryShard`.
+    #[cfg(all(test, feature = "model-trace"))]
     #[inline]
-    pub fn outgoing_handle(&self) -> OutgoingHandle {
-        OutgoingHandle {
+    pub fn takeover_handle(&self) -> TakeoverHandle {
+        TakeoverHandle {
             core: self.core.clone(),
         }
     }
 
-    /// The client no longer reads: the delivery shard of its session, which
-    /// still knows the connection, is to take no stored message for it.
+    /// Mark the peer as leaving even if CONNECT still awaits its store answer.
     pub fn mark_leaving(&self) {
         self.core.mark_leaving();
     }
@@ -5717,31 +4739,11 @@ impl Connection {
         self.core.is_leaving()
     }
 
-    /// Marks the connection closing so routed delivery shards stop enqueueing
-    /// frames while the coordinator flushes a terminal DISCONNECT (D7).
+    /// Prevent new frames from entering the queue.
     #[inline]
     pub fn mark_closing(&self) {
         self.core.mark_closing();
     }
-
-    /// Installs the direct I/O route for this connection once `CONNACK` has
-    /// been queued so subscriber ACKs and shard-owned `Written` receipts bypass
-    /// the Coordinator thread.
-    /// Installs the route of this connection to its shard. A connection
-    /// has one route: false when one was installed already, which is kept.
-    #[must_use]
-    pub fn install_shard_route(&self, route: ShardIoRoute) -> bool {
-        if self.core.shard_route.set(Box::new(route)).is_err() {
-            return false;
-        }
-        self.core.shard_route_active.store(true, Ordering::Release);
-        true
-    }
-}
-
-#[inline]
-fn written_effect(written: &Written) -> Option<EffectId> {
-    written.correlation().map(|(effect, _)| effect)
 }
 
 impl Drop for Connection {
@@ -5890,17 +4892,12 @@ pub(super) enum Report {
     Progress(WireProgress),
 }
 
-/// Cold backpressure state for a transport task, allocated only when a lane
-/// towards the core refuses an item or an acknowledgement waits for the
-/// shard's credit. Idle and steady-state tasks keep `None`.
+/// State kept only while a transport waits for room.
 #[derive(Default)]
 pub(super) struct StalledState {
     pub(super) held: VecDeque<Incoming>,
     pub(super) reports: VecDeque<Report>,
     pub(super) stalled_since: Option<Instant>,
-    /// An acknowledgement for the shard read without credit
-    /// (`ConnCore::plan_read`). Nothing is read after it until it is sent.
-    pub(super) unpaid_ack: Option<Incoming>,
 }
 
 /// When the receipts that the core has not taken since `since` are given up.
@@ -5911,7 +4908,7 @@ fn given_up_at(since: Instant) -> Instant {
 impl StalledState {
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.reports.is_empty() && self.unpaid_ack.is_none()
+        self.held.is_empty() && self.reports.is_empty()
     }
 
     /// The instant at which `ConnCore::flush_reports` gives up the refused
@@ -5929,7 +4926,7 @@ impl StalledState {
     /// task) and no acknowledgement for credit (its return runs it).
     #[inline]
     fn input_open(&self) -> bool {
-        self.held.is_empty() && self.unpaid_ack.is_none()
+        self.held.is_empty()
     }
 }
 
@@ -5965,13 +4962,6 @@ fn take_activity_flag(activity: &crate::sync::AtomicBool) -> bool {
 #[inline]
 fn earliest(deadlines: impl IntoIterator<Item = Option<Instant>>) -> Option<Instant> {
     deadlines.into_iter().flatten().min()
-}
-
-/// Whether `item` goes to the shard of a routed connection: a subscriber's
-/// PUBACK, PUBREC or PUBCOMP.
-#[inline]
-fn is_shard_ack(item: &Incoming) -> bool {
-    matches!(item, Incoming::Packet { first, .. } if matches!(first >> 4, 4 | 5 | 7))
 }
 
 /// Where a parser takes its bytes. Zero means none is available now; the
@@ -7527,13 +6517,7 @@ impl<F: Framing> Task<F> {
             return Ok(progressed);
         }
         scratch.incoming_batch.clear();
-        let Some((credit, limit, without_credit)) = self
-            .core
-            .plan_read(&mut self.stalled, &mut scratch.incoming_batch)
-        else {
-            return Ok(progressed);
-        };
-        progressed |= !scratch.incoming_batch.is_empty();
+        let limit = self.core.incoming_free_slots().clamp(1, BURST);
         // Bytes this turn takes from the socket are not yet recorded heard,
         // nor their packets in the lane (`Connection::may_have_heard_since`).
         if self.read_owed {
@@ -7568,8 +6552,7 @@ impl<F: Framing> Task<F> {
                         heard_packet = true;
                         scratch.traffic.packets_received += 1;
                     }
-                    let to_core = credit.is_none() || !is_shard_ack(&packet);
-                    F::socket(&mut source).allowed.ends(&packet, to_core);
+                    F::socket(&mut source).allowed.ends(&packet);
                     scratch.incoming_batch.push(packet);
                     progressed = true;
                 }
@@ -7615,11 +6598,6 @@ impl<F: Framing> Task<F> {
                 hook();
             }
         }
-        ConnCore::park_unpaid_ack(
-            &mut self.stalled,
-            &mut scratch.incoming_batch,
-            without_credit,
-        );
         // The peer ended its input: reported behind the packets read
         // before, and the transport goes on writing (`Parser::end`).
         let mut ended = false;
@@ -7638,11 +6616,8 @@ impl<F: Framing> Task<F> {
         };
         progressed |= (self.core).count_input(&mut self.parser, behind, allowed)?;
         if !scratch.incoming_batch.is_empty() {
-            self.core.push_incoming_batch(
-                &mut scratch.incoming_batch,
-                &mut self.stalled,
-                credit,
-            )?;
+            self.core
+                .push_incoming_batch(&mut scratch.incoming_batch, &mut self.stalled)?;
         }
         if ended {
             self.core.enter_input_end("read_io")?;
@@ -7973,7 +6948,7 @@ const DISCONNECT_QUEUE: &str = "disconnect-queue";
 /// (`DISCONNECT`, `PUBLISH:<topic>`, or its first byte), with its producer;
 /// `None` unless this thread records `disconnect-queue`.
 #[cfg(feature = "model-trace")]
-fn trace_queue_frame(producer: Producer, bytes: &[u8]) -> Option<(bool, String)> {
+fn trace_queue_frame(bytes: &[u8]) -> Option<String> {
     if !crate::model_trace::recording(DISCONNECT_QUEUE) {
         return None;
     }
@@ -7986,30 +6961,23 @@ fn trace_queue_frame(producer: Producer, bytes: &[u8]) -> Option<(bool, String)>
         }
         first => format!("0x{:02x}", first.copied().unwrap_or(0)),
     };
-    Some((producer.of_shard(), name))
+    Some(name)
 }
 
-/// The record of a submission's admission or refusal, with the queue's
-/// length after it (`Admit`, `Refused`... and `Shard...` for the shard).
+/// Records the decision under the output lock and the queue length after it.
 #[cfg(feature = "model-trace")]
 fn trace_queue_record(
-    traced: Option<(bool, String)>,
+    traced: Option<String>,
     label: &'static str,
     queued: usize,
 ) -> Option<crate::model_trace::Record> {
-    let (shard, frame) = traced?;
+    let frame = traced?;
     let obs = serde_json::json!({"frame": frame, "queued": queued});
-    Some(if shard {
-        let label = match label {
-            "Admit" => "ShardAdmit",
-            "Refused" => "ShardRefused",
-            "RefusedClosing" => "ShardRefusedClosing",
-            _ => "ShardRefusedFull",
-        };
-        crate::model_trace::Record::new(crate::model_trace::Actor::Shard(1), label, obs).shard(1)
-    } else {
-        crate::model_trace::Record::new(crate::model_trace::Actor::Coord, label, obs)
-    })
+    Some(crate::model_trace::Record::new(
+        crate::model_trace::Actor::Coord,
+        label,
+        obs,
+    ))
 }
 
 #[cfg(test)]
@@ -8063,22 +7031,6 @@ mod tests {
         assert_eq!(first, 42, "the first record stores its instant");
     }
 
-    /// Every connection keeps the place of a shard route, whatever the
-    /// number of shards. Without shards it pays a pointer for it, not the
-    /// route itself.
-    #[test]
-    fn a_connection_pays_one_pointer_for_the_place_of_its_shard_route() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let connection = spawn(listener.accept().unwrap().0).unwrap();
-        let place = std::mem::size_of_val(&connection.core.shard_route);
-        assert!(
-            place <= 2 * std::mem::size_of::<usize>(),
-            "the place of the shard route takes {place} bytes in each connection"
-        );
-        connection.close();
-    }
-
     #[test]
     fn a_borrowed_ingress_batch_keeps_capacity_for_its_unconsumed_suffix() {
         let (connection, _peer) = pair();
@@ -8090,10 +7042,7 @@ mod tests {
         let core = &connection.core;
         let mut fresh: Vec<_> = (0..INPUT_SLOTS as u8).map(packet).collect();
         let mut stalled = None;
-        assert!(
-            core.push_incoming_batch(&mut fresh, &mut stalled, None)
-                .unwrap()
-        );
+        assert!(core.push_incoming_batch(&mut fresh, &mut stalled).unwrap());
         let mut batch = VecDeque::new();
         let mut loan = connection.incoming_batch().unwrap();
         loan.take(&mut batch, 8);
@@ -8234,10 +7183,7 @@ mod tests {
                 elapsed: Duration::ZERO,
             })
             .collect();
-        assert!(
-            core.push_incoming_batch(&mut initial, &mut None, None)
-                .unwrap()
-        );
+        assert!(core.push_incoming_batch(&mut initial, &mut None).unwrap());
 
         let mut items = VecDeque::new();
         let mut batch = connection.incoming_batch().unwrap();
@@ -8273,213 +7219,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_shard_can_receive_a_delivery_ack_before_the_coordinator_takes_an_earlier_publish() {
-        let (connection, _peer) = manual_pair();
-        let (effect, key) = correlation(9).unwrap();
-        let inbox = ShardInbox::new(Wake::new(), 3, 1);
-        assert!(connection.install_shard_route(ShardIoRoute::new(
-            effect.owner,
-            key,
-            Arc::clone(&inbox)
-        )));
-        let packet = |first, body: &[u8]| Incoming::Packet {
-            first,
-            body: FrameBytes::from_slice(body),
-            observed: Ok(MessageTime { logical: 1 }),
-        };
-        let mut fresh = vec![
-            packet(0x34, &[0, 1, b't', 0, 1, b'x']),
-            packet(0x40, &[0, 9]),
-            packet(0x62, &[0, 1]),
-        ];
-        let reservation = connection.core.reserve_shard_read(fresh.len());
-        assert!(
-            connection
-                .core
-                .push_incoming_batch(&mut fresh, &mut None, reservation)
-                .unwrap()
-        );
-        let mut shard = VecDeque::new();
-        assert_eq!(inbox.drain_into(&mut shard, 3), 1);
-        assert!(matches!(shard.pop_front(), Some(ShardIoEvent::AckPacket {
-            first: 0x40, connection, body, ..
-        }) if connection == key && body.as_slice() == [0,9]));
-        // The receive side still owns both QoS 2 inputs in their wire order.
-        let mut incoming = VecDeque::new();
-        connection.drain_incoming(&mut incoming, 3);
-        let headers: Vec<_> = incoming
-            .into_iter()
-            .map(|packet| match packet {
-                Incoming::Packet { first, .. } => first,
-                _ => panic!("expected a coordinator packet"),
-            })
-            .collect();
-        assert_eq!(headers, [0x34, 0x62]);
-    }
-
-    /// A connection routed to a shard whose acknowledgement credit is spent
-    /// (by other connections of the shard, or its own earlier ACKs) still
-    /// reads what needs no credit: a PINGREQ reaches the core, and keep-alive
-    /// hears the client. Before an ACK can be known as one it is read; it
-    /// waits in the task for credit, and what follows it waits behind it.
-    #[test]
-    fn a_shard_connection_without_ack_credit_still_reads_what_needs_none() {
-        let (connection, mut peer) = manual_pair();
-        let mut task = manual_task(&connection);
-        let (effect, key) = correlation(9).unwrap();
-        let inbox = ShardInbox::new(Wake::new(), 1, 1);
-        assert!(connection.install_shard_route(ShardIoRoute::new(
-            effect.owner,
-            key,
-            Arc::clone(&inbox)
-        )));
-        let spent = connection.core.reserve_shard_read(1).unwrap();
-        assert_eq!(spent.remaining, 1);
-        let mut scratch = ReactorScratch::new();
-        let turns = |task: &mut Task, scratch: &mut ReactorScratch| {
-            for _ in 0..8 {
-                task.turn(scratch).unwrap();
-            }
-        };
-        let firsts = |connection: &Connection| {
-            let mut incoming = VecDeque::new();
-            connection.drain_incoming(&mut incoming, 8);
-            incoming
-                .into_iter()
-                .map(|packet| match packet {
-                    Incoming::Packet { first, .. } => first,
-                    _ => panic!("expected a packet"),
-                })
-                .collect::<Vec<_>>()
-        };
-
-        peer.write_all(&[0xc0, 0]).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut read = Vec::new();
-        while read.is_empty() && Instant::now() < deadline {
-            turns(&mut task, &mut scratch);
-            read = firsts(&connection);
-        }
-        assert_eq!(read, [0xc0], "a PINGREQ was not read without ACK credit");
-
-        // An ACK, then a DISCONNECT: the ACK waits for credit, the DISCONNECT
-        // behind it.
-        peer.write_all(&[0x40, 2, 0, 9, 0xe0, 0]).unwrap();
-        thread::sleep(Duration::from_millis(20));
-        // The event of this arrival (`Driven::readable`).
-        task.readable(false);
-        turns(&mut task, &mut scratch);
-        assert!(
-            firsts(&connection).is_empty(),
-            "the DISCONNECT passed the ACK"
-        );
-        let mut shard = VecDeque::new();
-        assert_eq!(inbox.drain_into(&mut shard, 4), 0);
-        drop(spent);
-        turns(&mut task, &mut scratch);
-        assert_eq!(inbox.drain_into(&mut shard, 4), 1);
-        assert!(matches!(shard.pop_front(), Some(ShardIoEvent::AckPacket {
-            first: 0x40, body, ..
-        }) if body.as_slice() == [0, 9]));
-        assert_eq!(firsts(&connection), [0xe0]);
-    }
-
-    #[test]
-    fn sharded_ack_backpressure_preserves_the_unread_suffix_and_write_receipts() {
-        let (connection, _peer) = manual_pair();
-        let (effect, key) = correlation(9).unwrap();
-        let inbox = ShardInbox::new(Wake::new(), 2, 1);
-        assert!(connection.install_shard_route(ShardIoRoute::new(
-            effect.owner,
-            key,
-            Arc::clone(&inbox)
-        )));
-        let packet = |first, index| Incoming::Packet {
-            first,
-            body: FrameBytes::from(vec![0, index]),
-            observed: Ok(MessageTime { logical: 1 }),
-        };
-        let mut unread = vec![
-            packet(0x40, 1),
-            packet(0x40, 2),
-            packet(0x40, 3),
-            packet(0xe0, 0),
-        ];
-        let mut stalled = None;
-        let read_turn = |unread: &mut Vec<Incoming>, stalled: &mut Option<Box<StalledState>>| {
-            let reservation = connection.core.reserve_shard_read(unread.len()).unwrap();
-            let mut batch: Vec<_> = unread.drain(..reservation.remaining).collect();
-            connection
-                .core
-                .push_incoming_batch(&mut batch, stalled, Some(reservation))
-                .unwrap();
-        };
-        read_turn(&mut unread, &mut stalled);
-        assert_eq!(
-            unread.len(),
-            2,
-            "the third ACK and the following DISCONNECT must wait for the shard"
-        );
-        let mut delivered = VecDeque::new();
-        assert_eq!(inbox.drain_into(&mut delivered, 10), 2);
-        assert!(
-            connection
-                .core
-                .shard_route
-                .get()
-                .unwrap()
-                .reserve_write(effect)
-        );
-        let mut written = vec![Report::Written(Written::Complete {
-            correlation: Some((effect, key)),
-            bytes: 4,
-        })];
-        assert!(
-            connection
-                .core
-                .flush_reports(&mut written, &mut stalled)
-                .unwrap()
-        );
-        assert_eq!(inbox.drain_into(&mut delivered, 10), 1);
-        assert!(matches!(
-            delivered.back(),
-            Some(ShardIoEvent::Written { .. })
-        ));
-        read_turn(&mut unread, &mut stalled);
-        assert_eq!(
-            unread.len(),
-            2,
-            "moving ACKs to the shard's input lane must not free their credits"
-        );
-        assert_eq!(connection.outgoing_handle().pending_shard_acks(), 2);
-        assert_eq!(connection.outgoing_handle().pending_shard_written(), 1);
-        let first = delivered.pop_front().unwrap();
-        assert!(
-            matches!(&first, ShardIoEvent::AckPacket { body, .. } if body.as_slice() == [0, 1])
-        );
-        drop(first);
-        read_turn(&mut unread, &mut stalled);
-        assert_eq!(unread.len(), 1);
-        assert_eq!(inbox.drain_into(&mut delivered, 10), 1);
-        let ids: Vec<u8> = delivered
-            .into_iter()
-            .filter_map(|event| match event {
-                ShardIoEvent::AckPacket { body, .. } => Some(body.as_slice()[1]),
-                ShardIoEvent::Written { .. } => None,
-            })
-            .collect();
-        assert_eq!(ids, [2, 3]);
-        read_turn(&mut unread, &mut stalled);
-        assert!(unread.is_empty());
-        let mut coordinator = VecDeque::new();
-        connection.drain_incoming(&mut coordinator, 10);
-        assert!(matches!(
-            coordinator.pop_front(),
-            Some(Incoming::Packet { first: 0xe0, .. })
-        ));
-    }
-
     /// A frame of `bytes` whose end is reported.
     fn kept(effect: EffectId, connection: ConnectionKey, bytes: usize) -> Kept {
         Kept {
@@ -8489,80 +7228,6 @@ mod tests {
             payload: None,
             live: None,
         }
-    }
-
-    #[test]
-    fn shard_socket_close_reports_only_admitted_unfinished_writes_once() {
-        let (connection, _peer) = pair();
-        let (finished, key) = correlation(1).unwrap();
-        let (active, _) = correlation(2).unwrap();
-        let (interrupted, _) = correlation(3).unwrap();
-        let (refused, _) = correlation(4).unwrap();
-        let inbox = ShardInbox::new(Wake::new(), 1, 3);
-        assert!(connection.install_shard_route(ShardIoRoute::new(
-            finished.owner,
-            key,
-            Arc::clone(&inbox)
-        )));
-        let route = connection.core.shard_route.get().unwrap();
-        // Reserve precisely the three admitted occurrences. The active list
-        // may still reference a write whose completion was already published.
-        for id in [finished, active, interrupted] {
-            assert!(route.reserve_write(id));
-        }
-        assert!(!route.reserve_write(refused));
-        assert!(!connection.outgoing_handle().has_write_receipt_credit());
-        let mut reports = vec![Report::Written(Written::Complete {
-            correlation: Some((finished, key)),
-            bytes: 4,
-        })];
-        connection
-            .core
-            .flush_reports(&mut reports, &mut None)
-            .unwrap();
-        connection.core.finish_task(
-            None,
-            "eof",
-            [finished, active, refused].map(|id| kept(id, key, 4)),
-        );
-        let mut delivered = VecDeque::new();
-        assert_eq!(
-            inbox.drain_into(&mut delivered, 10),
-            3,
-            "exactly one terminal receipt per admitted write"
-        );
-        assert!(matches!(delivered.pop_front(), Some(ShardIoEvent::Written {
-            written: Written::Complete { correlation: Some((id, _)), .. }, .. }) if id == finished));
-        let failed: Vec<_> = delivered
-            .into_iter()
-            .map(|event| match event {
-                ShardIoEvent::Written {
-                    written:
-                        Written::Failed {
-                            correlation: Some((id, _)),
-                            ..
-                        },
-                    ..
-                } => id,
-                _ => panic!("missing terminal failure"),
-            })
-            .collect();
-        assert_eq!(failed, [active, interrupted]);
-        assert_eq!(inbox.write_slots.load(Ordering::Acquire), 3);
-        assert!(connection.outgoing_handle().has_write_receipt_credit());
-        let late = Write {
-            correlation: Some((refused, key)),
-            expiry: None,
-            report: WriteReport::Complete,
-            live: None,
-            bytes: FrameBytes::from(vec![0xc0, 0]),
-            payload: None,
-        };
-        assert!(matches!(
-            connection.outgoing_handle().try_send_outgoing(late),
-            Err(TrySendError::Disconnected(_))
-        ));
-        assert_eq!(connection.outgoing_handle().pending_shard_written(), 0);
     }
 
     #[test]
@@ -8585,20 +7250,13 @@ mod tests {
         };
         let (first, key) = correlation(1).unwrap();
         let (second, _) = correlation(2).unwrap();
-        let inbox = ShardInbox::new(Wake::new(), 1, 2);
-        assert!(connection.install_shard_route(ShardIoRoute::new(
-            first.owner,
-            key,
-            Arc::clone(&inbox)
-        )));
         let (bytes, mut expiry) = timed_frame();
         expiry.value_offset = Some(bytes.len());
-        let output = connection.outgoing_handle();
         for (effect, expiry, bytes) in [
             (first, None, vec![0xd0, 0]),
             (second, Some(Box::new(expiry)), bytes),
         ] {
-            output
+            connection
                 .try_send_outgoing(Write {
                     correlation: Some((effect, key)),
                     expiry,
@@ -8612,13 +7270,17 @@ mod tests {
         let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
         assert_eq!(code, "output_expiry_offset");
         Box::new(task).finish(code);
-        let mut reports = VecDeque::new();
-        assert_eq!(inbox.drain_into(&mut reports, 3), 2);
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, 8);
         assert!(
-            matches!(reports.pop_front(), Some(ShardIoEvent::Written { written: Written::Complete { correlation: Some((id, _)), bytes: 2 }, .. }) if id == first)
-        );
-        assert!(
-            matches!(reports.pop_front(), Some(ShardIoEvent::Written { written: Written::Failed { correlation: Some((id, _)), .. }, .. }) if id == second)
+            matches!(
+                written.as_slice(),
+                [
+                    Written::Complete { correlation: Some((a, _)), bytes: 2 },
+                    Written::Failed { correlation: Some((b, _)), .. },
+                ] if *a == first && *b == second
+            ),
+            "{written:?}"
         );
     }
 
@@ -8660,103 +7322,6 @@ mod tests {
             "{written:?}"
         );
     }
-
-    /// Model transport-credit, mutation UnroutedStalledShard: one write
-    /// carries a delivery shard's PUBREL and then a frame of the
-    /// coordinator; the socket took the PUBREL whole and none of the other
-    /// when the task ends. The PUBREL was written: its shard reads it
-    /// Complete, once, and never Failed; the coordinator reads only the
-    /// failure of its own frame; no reservation of the shard is left.
-    #[test]
-    fn a_retired_shard_frame_reaches_its_shard_complete_and_the_rest_fails_once() {
-        let (connection, _peer) = manual_pair();
-        let mut task = manual_task(&connection);
-        let (coordinator, key) = correlation(2).unwrap();
-        let shard = EffectId {
-            owner: LogicalOwnerId::new(2),
-            sequence: EffectSeq::new(1),
-            ..coordinator
-        };
-        let inbox = ShardInbox::new(Wake::new(), 1, 2);
-        assert!(connection.install_shard_route(ShardIoRoute::new(
-            shard.owner,
-            key,
-            Arc::clone(&inbox)
-        )));
-        connection
-            .outgoing_handle()
-            .try_send_outgoing(Write {
-                correlation: Some((shard, key)),
-                bytes: FrameBytes::from(vec![0x62, 2, 0, 1]),
-                payload: None,
-                expiry: None,
-                report: WriteReport::Complete,
-                live: None,
-            })
-            .unwrap();
-        connection
-            .try_send_outgoing(Write {
-                correlation: Some((coordinator, key)),
-                bytes: FrameBytes::from(vec![0xd0, 0]),
-                payload: None,
-                expiry: None,
-                report: WriteReport::Complete,
-                live: None,
-            })
-            .unwrap();
-        // The task takes both for one write (`output_turn`, coalesced
-        // path), which the socket took up to the PUBREL's last byte.
-        let mut batch = Vec::new();
-        connection
-            .core
-            .pop_outgoing_batch(&mut batch, true, COALESCE_BYTES, MAX_COALESCE_FRAMES)
-            .unwrap();
-        assert_eq!(batch.len(), 2, "set-up: one write of both frames");
-        let mut bytes = Vec::new();
-        for frame in &batch {
-            frame.append_to_vec(&mut bytes);
-        }
-        let mut active = Active::new(Write {
-            correlation: None,
-            bytes: FrameBytes::from(bytes),
-            payload: None,
-            expiry: None,
-            report: WriteReport::None,
-            live: None,
-        });
-        active.batch = batch.drain(..).map(Kept::from).collect();
-        active.offset = 4;
-        task.active = Some(Box::new(active));
-        connection.core.stream.shutdown(Shutdown::Write).unwrap();
-        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
-        Box::new(task).finish(code);
-        let mut events = VecDeque::new();
-        inbox.drain_into(&mut events, 8);
-        let events: Vec<String> = events
-            .iter()
-            .map(|event| match event {
-                ShardIoEvent::Written { written, .. } => format!("{written:?}"),
-                ShardIoEvent::AckPacket { .. } => "AckPacket".to_owned(),
-            })
-            .collect();
-        assert!(
-            matches!(events.as_slice(), [only] if only.starts_with("Complete") && only.contains("bytes: 4")),
-            "the shard's written PUBREL: {events:?}"
-        );
-        let mut written = Vec::new();
-        connection.drain_written(&mut written, 8);
-        assert!(
-            matches!(
-                written.as_slice(),
-                [Written::Failed { correlation: Some((id, _)), .. }] if *id == coordinator
-            ),
-            "the coordinator's lane: {written:?}"
-        );
-    }
-
-    // The tests below drive one plain task by hand, with no route to a
-    // shard: the coordinator is the only producer of frames and the only
-    // consumer of receipts (models/transport-credit, models/takeover).
 
     pub(super) fn manual_task(connection: &Connection) -> Task {
         Task {
@@ -9761,7 +8326,6 @@ mod tests {
     #[test]
     fn a_queued_disconnect_is_terminal_for_every_outgoing_handle() {
         let (mut connection, mut peer) = pair();
-        let shard = connection.outgoing_handle();
         let write = |bytes: &[u8]| Write {
             bytes: FrameBytes::from_slice(bytes),
             correlation: None,
@@ -9772,10 +8336,10 @@ mod tests {
         };
         let publish = [0x30, 4, 0, 1, b't', 0];
         let disconnect = codec::disconnect_reason(0x8e);
-        shard.try_send_outgoing(write(&publish)).unwrap();
+        connection.try_send_outgoing(write(&publish)).unwrap();
         connection.try_send_outgoing(write(&disconnect)).unwrap();
         assert!(matches!(
-            shard.try_send_outgoing(write(&publish)),
+            connection.try_send_outgoing(write(&publish)),
             Err(TrySendError::Disconnected(_))
         ));
         assert!(matches!(
@@ -9797,8 +8361,7 @@ mod tests {
             "schema": crate::model_trace::SCHEMA,
             "family": "disconnect-queue",
             "scope": {
-                "shards": [1],
-                "frames": {"coordinator": ["DISCONNECT"], "shard": ["PUBLISH:1", "PUBLISH:2"]},
+        "frames":["PUBLISH:1","PUBLISH:2","DISCONNECT"],
                 "transport": "plain",
                 "replay": "q1-disconnect-queue",
                 "planted": planted,
@@ -10601,20 +9164,11 @@ mod tests {
         assert_eq!(q1_frame(&uncorrelated, &submitted), None);
     }
 
-    /// Q1, the trace of `MDisconnectQueue`: the output held, the shard's
-    /// handle submits PUBLISH 1, the coordinator DISCONNECT, the shard
-    /// PUBLISH 2; the hold is lifted, each write report names its frame,
-    /// the client reads each packet the socket carries, the core closes the
-    /// connection and the task ends: the reactor retired it, and any report
-    /// left after it is recorded too.
-    /// With `no_seal` the DISCONNECT leaves admission open. Returns the
-    /// packets the client read and the trace's lines; writes them to
-    /// `MQTTIUMD_MODEL_TRACE_DIR/<name>` when that is set.
+    /// Q1 holds the socket while the owner submits PUBLISH, DISCONNECT, PUBLISH.
     #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
     fn q1_recorded(no_seal: bool, planted: &str, name: &str) -> (Vec<Vec<u8>>, Vec<String>) {
         let (mut connection, mut peer) = pair();
         connection.hold_output(true);
-        let shard = connection.outgoing_handle();
         // Each frame correlated with its own sequence: a write report names
         // the frame it completes.
         let submitted = q1_submitted();
@@ -10636,9 +9190,9 @@ mod tests {
         crate::model_trace::begin_family("disconnect-queue");
         NO_SEAL.with(|planted| planted.set(no_seal));
         let mut admitted = 0;
-        admitted += usize::from(shard.try_send_outgoing(write(&first, 1)).is_ok());
+        admitted += usize::from(connection.try_send_outgoing(write(&first, 1)).is_ok());
         admitted += usize::from(connection.try_send_outgoing(write(&disconnect, 2)).is_ok());
-        admitted += usize::from(shard.try_send_outgoing(write(&second, 3)).is_ok());
+        admitted += usize::from(connection.try_send_outgoing(write(&second, 3)).is_ok());
         NO_SEAL.with(|planted| planted.set(false));
         crate::model_trace::emit(|| {
             Some(crate::model_trace::Record::new(
@@ -11724,51 +10278,6 @@ mod tests {
         assert_eq!(room::Holder::held(&*task.core).whole, bytes.len());
     }
 
-    /// Defect D7: draining a saturated outgoing socket must wake the routed
-    /// delivery shard directly so held effects do not wait for a 1 ms timer.
-    #[test]
-    fn socket_drain_wakes_shard_without_polling_tick() {
-        let (mut connection, mut peer) = pair();
-        let (effect, key) = correlation(1).unwrap();
-        let wake = Wake::new();
-        let inbox = ShardInbox::new(wake.clone(), 4, 4);
-        assert!(connection.install_shard_route(ShardIoRoute::new(
-            effect.owner,
-            key,
-            Arc::clone(&inbox),
-        )));
-        connection.hold_output(true);
-        let shard = connection.outgoing_handle();
-        let frame = || Write {
-            correlation: None,
-            bytes: FrameBytes::from_slice(&[0xd0, 0]),
-            payload: None,
-            expiry: None,
-            report: WriteReport::None,
-            live: None,
-        };
-        for _ in 0..OUTPUT_SLOTS {
-            shard.try_send_outgoing(frame()).unwrap();
-        }
-        assert!(matches!(
-            shard.try_send_outgoing(frame()),
-            Err(TrySendError::Full(_))
-        ));
-        let _ = wake.take();
-        connection.hold_output(false);
-        let woken = wake.wait(Duration::from_millis(400));
-        let mut drained = [0u8; 2];
-        peer.set_read_timeout(Some(Duration::from_millis(400)))
-            .unwrap();
-        let _ = peer.read(&mut drained);
-        connection.close();
-        finish(&mut connection);
-        assert!(
-            woken,
-            "draining a saturated socket did not signal the waiting delivery shard (D7)"
-        );
-    }
-
     /// How a deadline witness drives its transport: on the one reactor
     /// thread of a pool of its own, or on the test thread as the single
     /// owner does (`--io-threads 0`). Either way the pool counts the waits
@@ -11985,58 +10494,6 @@ mod tests {
                 "{}: {timed} timed wake-ups for one receipt deadline",
                 driver.name()
             );
-        }
-    }
-
-    /// A reader parked solely for shard credit (an acknowledgement read
-    /// without it) has no deadline: its loop sleeps until the credit
-    /// returns, and that return runs it, in both I/O modes.
-    #[test]
-    fn a_reader_parked_for_credit_has_no_timed_wake_up_and_resumes_on_its_return() {
-        const PARKED: Duration = Duration::from_millis(300);
-        for driver in Driver::both() {
-            let (server, mut peer) = socket_pair();
-            let connection = driver.spawn(server);
-            let (effect, key) = correlation(9).unwrap();
-            let inbox = ShardInbox::new(Wake::new(), 1, 1);
-            assert!(connection.install_shard_route(ShardIoRoute::new(
-                effect.owner,
-                key,
-                Arc::clone(&inbox)
-            )));
-            let spent = connection.core.reserve_shard_read(1).unwrap();
-            assert_eq!(spent.remaining, 1);
-            let before = driver.timed_wakes();
-            let started = Instant::now();
-            peer.write_all(&[0x40, 2, 0, 9]).unwrap();
-            let releaser = thread::spawn(move || {
-                thread::sleep(PARKED);
-                drop(spent);
-            });
-            let mut shard = VecDeque::new();
-            assert!(
-                driver.until(Duration::from_secs(5), || inbox.drain_into(&mut shard, 4)
-                    != 0),
-                "{}: the returned credit did not run the parked reader",
-                driver.name()
-            );
-            let took = started.elapsed();
-            releaser.join().unwrap();
-            assert!(
-                took >= PARKED,
-                "{}: the acknowledgement passed without credit",
-                driver.name()
-            );
-            assert!(matches!(shard.pop_front(), Some(ShardIoEvent::AckPacket {
-                first: 0x40, body, ..
-            }) if body.as_slice() == [0, 9]));
-            assert_eq!(
-                driver.timed_wakes() - before,
-                0,
-                "{}: a reader waiting for credit was woken on a timer",
-                driver.name()
-            );
-            assert!(!connection.is_finished());
         }
     }
 

@@ -21,8 +21,7 @@
 //! is the list of transitions its seeds reached (`Transition`).
 //!
 //! Transport facts are named: every client packet is followed by `expect
-//! queued <client> <kind>` (the packet queued for the coordinator, or an
-//! acknowledgement routed to its shard), a client's close by `expect ended
+//! queued <client> <kind>` (the packet queued for the coordinator), a client's close by `expect ended
 //! <client>`, and every step of an actor by `settle`, which waits,
 //! passively, until each transport rests (`Connection::settle_for_test`):
 //! it asks no run of a reactor, so a lost wake-up of a transport shows as
@@ -49,7 +48,6 @@
 //! second, generated run reopens the store with each persistent session
 //! (`reopen_spec`).
 use super::*;
-use crate::delivery_shard::{ShardTest, SteppedShard};
 use crate::writer::{
     LIFECYCLE_FAULT, LifecycleFault, STORE_FAULT, STORE_FAULT_FIRED, StoreFault, WRITER_STEPS,
     WriterStep,
@@ -202,18 +200,17 @@ impl Family {
     }
 }
 
-/// What a campaign runs: a family, its shards and whether faults are drawn.
+/// What a campaign runs: a family and whether faults are drawn.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Spec {
     pub(super) family: Family,
-    pub(super) k: usize,
     pub(super) faults: bool,
     /// The answer of one store command of a drawn kind is undecided, then
     /// resolved at a later seeded step (`fault store`).
     pub(super) undecided: bool,
     /// The run stops early, just after a drawn kind of step: a writer
     /// commit, an output held, a takeover's CONNECT, a PUBACK sent, a
-    /// shard's step, an undecided store answer planted.
+    /// a store step, an undecided answer planted.
     pub(super) stops: bool,
     /// The writer forms no group: each command is persisted alone, by its
     /// single-command path.
@@ -1189,9 +1186,9 @@ pub(super) struct Handle {
     /// read the session clock for it, by then.
     pub(super) gone_at: Option<u64>,
     /// What `expect queued` compares with: the packets of each kind its
-    /// transport had queued, and the acknowledgements routed to a shard,
+    /// transport had queued,
     /// when the last packet was sent.
-    before_send: Option<(u8, usize, usize)>,
+    before_send: Option<(u8, usize)>,
 }
 
 /// A publication a client sent, or a Will.
@@ -1239,10 +1236,6 @@ pub(super) struct Wire {
     last_commit: Vec<OperationId>,
     /// A refusal for capacity planted on this operation.
     refusing: Option<OperationId>,
-    /// The shards a panic was sent to.
-    pub(super) panicked: Vec<usize>,
-    /// Shard acknowledgements routed: seen at an `expect queued`.
-    pub(super) routed_acks: usize,
     /// What the quiescence check read at the end of the drain.
     pub(super) quiescence: Option<Result<String, String>>,
     /// The clients that shut their socket with no DISCONNECT.
@@ -1268,8 +1261,6 @@ pub(super) struct Wire {
     refusing_payload: Option<String>,
     /// The transitions a client or fault action saw as it ran.
     pub(super) reached: BTreeSet<&'static str>,
-    /// The delivery shards hold every committed inline claim.
-    pub(super) inline_held: bool,
     /// The QoS 2 deliveries each client id received, by payload: the
     /// packet id, whether a PUBREL of it was read, and the event at which
     /// the client sent its PUBCOMP.
@@ -1637,21 +1628,19 @@ fn kind_code(kind: &str) -> Option<u8> {
 
 impl World {
     /// What `client`'s transport has queued of packet type `kind`, and the
-    /// acknowledgements it routed to a shard and a shard has not taken.
-    fn queued_counts(&self, client: &str, kind: u8) -> Option<(usize, usize, bool)> {
+    fn queued_counts(&self, client: &str, kind: u8) -> Option<(usize, bool)> {
         let generation = self.clients.get(client)?.generation?;
         let runtime = self.runtime.as_ref()?;
         let io = &runtime.peers.get(&generation)?.io;
         let (packets, _, ended) = io.queued_for_core();
         let count = packets.iter().filter(|first| *first >> 4 == kind).count();
-        Some((count, io.pending_shard_acks(), ended))
+        Some((count, ended))
     }
 
     /// The earliest instant at which time alone enables an actor or fires
     /// a deadline the coordinator armed.
     fn next_instant(&self) -> Option<Instant> {
-        let mut actors = vec![Actor::Coord, Actor::Writer];
-        actors.extend((0..self.shards.len()).map(Actor::Shard));
+        let actors = [Actor::Coord, Actor::Writer];
         let now = crate::mono::now();
         actors
             .into_iter()
@@ -1778,7 +1767,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             let payload = if *payload == "-" { "" } else { *payload };
             let index = wire.publications.len();
             if qos > 0 {
-                publication_reached(world, wire, name);
+                publication_reached(wire, name);
             }
             wire.publications.push(Publication {
                 handle: (*name).to_owned(),
@@ -2005,32 +1994,6 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 "the result of the admission of {payload} is refused once"
             ))
         }
-        ["fault", verb @ ("hold-inline" | "release-inline")] => {
-            let Some(pool) = world.runtime.as_mut().and_then(|r| r.shards.as_mut()) else {
-                return Some(Err("no shards".into()));
-            };
-            let hold = *verb == "hold-inline";
-            for index in 0..world.k {
-                let test = if hold {
-                    ShardTest::HoldInlineBehindNeedCapacity
-                } else {
-                    ShardTest::ReleaseHeldInline
-                };
-                if !pool.try_send_for_test(index, test) {
-                    return Some(Err(format!("shard {index}'s lane refused the {verb}")));
-                }
-            }
-            if !hold && inline_pending(world) {
-                wire.reached.insert("held inline claim released");
-            }
-            wire.inline_held = hold;
-            wire.planted.push((*verb).to_owned());
-            Ok(if hold {
-                "every shard holds the inline claims it is handed".into()
-            } else {
-                "every shard applies the inline claims it held".into()
-            })
-        }
         ["fault", "refuse-result"] => {
             let Some(runtime) = world.runtime.as_mut() else {
                 return Some(Err("no runtime".into()));
@@ -2057,11 +2020,11 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             // the coordinator may have taken earlier ones meanwhile.
             let kept = wire.handles.get(*name).and_then(|h| h.before_send);
             if *verb == "release-input"
-                && let Some((kind, _, _)) = kept
+                && let Some((kind, _)) = kept
             {
                 let counts = world.queued_counts(name, kind);
                 wire.handles.get_mut(*name).unwrap().before_send =
-                    counts.map(|(count, acks, _)| (kind, count, acks));
+                    counts.map(|(count, _)| (kind, count));
             }
             match io {
                 None => Ok("its connection is gone".into()),
@@ -2074,20 +2037,6 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                     Ok(if hold { "held" } else { "released" }.into())
                 }
             }
-        }
-        ["fault", "shard-panic", index] => {
-            let Ok(index) = index.parse::<usize>() else {
-                return Some(Err("shard index".into()));
-            };
-            let Some(pool) = world.runtime.as_mut().and_then(|r| r.shards.as_mut()) else {
-                return Some(Err("no shards".into()));
-            };
-            if !pool.try_send_for_test(index, ShardTest::Panic) {
-                return Some(Err("the shard's lane refused the panic".into()));
-            }
-            wire.panicked.push(index);
-            wire.planted.push(format!("shard-panic {index}"));
-            Ok("a panic queued for the shard".into())
         }
         // Recorded, not failed: the oracles judge it with the others.
         ["check-quiescent"] => {
@@ -2138,9 +2087,8 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
 }
 
 /// What a QoS 1 publication `name` is about to send meets: an earlier
-/// one not answered yet, a subscriber whose Receive Maximum is reached,
-/// a delivery shard holding a committed inline claim.
-fn publication_reached(world: &World, wire: &mut Wire, name: &str) {
+/// one not answered yet, or a subscriber whose Receive Maximum is reached.
+fn publication_reached(wire: &mut Wire, name: &str) {
     if wire
         .handles
         .get(name)
@@ -2159,22 +2107,6 @@ fn publication_reached(world: &World, wire: &mut Wire, name: &str) {
         wire.reached
             .insert("publication sent, a subscriber's quota full");
     }
-    if world
-        .shards
-        .iter()
-        .any(|shard| shard.pending_inline_for_test() > 0)
-    {
-        wire.reached
-            .insert("publication sent behind a held inline claim");
-    }
-}
-
-/// Whether a delivery shard holds a committed inline claim.
-fn inline_pending(world: &World) -> bool {
-    world
-        .shards
-        .iter()
-        .any(|shard| shard.pending_inline_for_test() > 0)
 }
 
 /// A refused admission result of a publication applied while a later
@@ -2198,10 +2130,10 @@ fn refusal_reached(wire: &mut Wire, payload: &str) {
 fn send(world: &mut World, wire: &mut Wire, name: &str, kind: u8, packet: &[u8]) -> ActionResult {
     let counts = world.queued_counts(name, kind);
     let handle = wire.handles.entry(name.to_owned()).or_default();
-    handle.before_send = counts.map(|(count, acks, _)| (kind, count, acks));
+    handle.before_send = counts.map(|(count, _)| (kind, count));
     // A connection the broker ended takes nothing: whether the kernel
     // still accepts the write or already refuses it is real timing.
-    if counts.is_none_or(|(_, _, ended)| ended) && world.generation(name).is_ok() {
+    if counts.is_none_or(|(_, ended)| ended) && world.generation(name).is_ok() {
         handle.before_send = None;
         return Ok("not written: its connection was gone".into());
     }
@@ -2209,11 +2141,10 @@ fn send(world: &mut World, wire: &mut Wire, name: &str, kind: u8, packet: &[u8])
 }
 
 /// The packet just sent is queued for the coordinator, its connection
-/// marked ready and the coordinator, if it waits, signalled; or, an
-/// acknowledgement, routed to its shard.
+/// marked ready and the coordinator, if it waits, signalled.
 fn expect_queued(world: &World, wire: &mut Wire, name: &str, code: u8, kind: &str) -> ActionResult {
     let handle = wire.handles.get(name).ok_or("no such client")?;
-    let Some((sent_kind, before, acks)) = handle.before_send else {
+    let Some((sent_kind, before)) = handle.before_send else {
         // Its connection was gone when it sent: nothing can come.
         return Ok(format!("{kind} of {name} lost: its connection was gone"));
     };
@@ -2221,35 +2152,23 @@ fn expect_queued(world: &World, wire: &mut Wire, name: &str, code: u8, kind: &st
         return Err(format!("{name} last sent a packet of type {sent_kind}"));
     }
     let generation = world.generation(name)?;
-    let mut routed = false;
     // A transport that the broker ended, settled, before the client wrote
     // takes nothing more: what the client wrote is lost with it.
     match world.queued_counts(name, code) {
         None => return Ok(format!("{kind} of {name} lost: its connection was gone")),
-        Some((count, now_acks, true)) if count <= before && now_acks <= acks => {
+        Some((count, true)) if count <= before => {
             return Ok(format!("{kind} of {name} lost: its transport had ended"));
         }
         _ => {}
     }
     let outcome = world.observe(&format!("{kind} of {name}"), |world| {
-        let (count, now_acks, ended) = world.queued_counts(name, code)?;
+        let (count, ended) = world.queued_counts(name, code)?;
         if count > before {
             let runtime = world.runtime.as_ref()?;
             return Some(world.published(runtime, generation));
         }
-        if matches!(code, 4 | 5 | 7) && now_acks > acks {
-            return Some(true);
-        }
         (!ended).then_some(false)
     });
-    if outcome.is_ok() {
-        let (count, now_acks, _) = world.queued_counts(name, code).unwrap_or_default();
-        routed = count <= before && now_acks > acks;
-    }
-    if routed {
-        wire.routed_acks += 1;
-        return outcome.map(|_| format!("{kind} of {name} routed to its shard"));
-    }
     if code == 14 && outcome.is_ok() {
         wire.disconnected.insert(name.to_owned());
     }
@@ -2396,10 +2315,6 @@ fn read(world: &mut World, wire: &mut Wire, name: &str, event: u64) -> ActionRes
                 retain,
                 ..
             } if *qos > 0 => {
-                if inline_pending(world) {
-                    wire.reached
-                        .insert("delivery read while an inline claim is held");
-                }
                 // MQTT-4.4.0-1: a PUBLISH is sent again only on a later
                 // connection of its session; a retained value is sent
                 // again for each SUBSCRIBE (MQTT-3.3.1-9).
@@ -2536,22 +2451,6 @@ fn quiescent(world: &World, unfinished: usize) -> ActionResult {
             status.inbound
         ));
     }
-    for peer in runtime.peers.values() {
-        if peer.io.pending_shard_acks() != 0 {
-            left.push("a routed acknowledgement".into());
-        }
-    }
-    if let Some(pool) = runtime.shards.as_ref() {
-        let live: BTreeSet<SessionId> = runtime.peers.values().filter_map(|p| p.session).collect();
-        for (session, claims) in pool.leases_in_flight_for_test() {
-            if claims != 0 && live.contains(&session) {
-                left.push(format!(
-                    "{claims} claims in flight on session {}",
-                    session.get()
-                ));
-            }
-        }
-    }
     if let Some(stranded) = world.stranded_at_rest() {
         left.push(format!("stranded work: {stranded}"));
     }
@@ -2566,8 +2465,7 @@ fn quiescent(world: &World, unfinished: usize) -> ActionResult {
 }
 
 fn enabled_actors(world: &World) -> Vec<Actor> {
-    let mut actors = vec![Actor::Coord, Actor::Writer];
-    actors.extend((0..world.shards.len()).map(Actor::Shard));
+    let actors = [Actor::Coord, Actor::Writer];
     actors
         .into_iter()
         .filter(|actor| world.enabled(*actor))
@@ -2592,15 +2490,11 @@ enum Phase {
 struct FaultPlan {
     lifecycle: Option<(&'static str, String)>,
     refuse_result: bool,
-    shard_panic: Option<usize>,
     time: bool,
     /// Holds of a connection's input or output, released later.
     holds: bool,
     /// Refusals of a publication's admission result, by payload, left.
     refuse_payloads: usize,
-    /// Holds of the shards' committed inline claims left, each released
-    /// later.
-    inline_holds: usize,
     /// The `fault store` line not planted yet.
     store: Option<String>,
 }
@@ -2738,34 +2632,28 @@ impl Generator {
                     )
                 }),
                 refuse_result: rng.chance(1, 2),
-                shard_panic: (spec.k > 0 && rng.chance(1, 4)).then(|| rng.below(spec.k)),
                 time: rng.chance(1, 2),
                 holds: rng.chance(2, 3),
                 refuse_payloads: 0,
-                inline_holds: 0,
                 store: None,
             }
         } else {
             FaultPlan {
                 lifecycle: None,
                 refuse_result: false,
-                shard_panic: None,
                 time: false,
                 holds: false,
                 refuse_payloads: 0,
-                inline_holds: 0,
                 store: None,
             }
         };
-        // The ordered family's own faults: refusals aimed at publications,
-        // and, with shards, held inline claims; no other fault of the
-        // result path.
+        // The ordered family's own faults: refusals aimed at publications;
+        // no other fault of the result path.
         let mut faults = faults;
         if spec.faults && spec.family == Family::Ordered {
             faults.refuse_result = false;
             faults.lifecycle = None;
             faults.refuse_payloads = 1 + rng.below(3);
-            faults.inline_holds = if spec.k > 0 { 1 + rng.below(2) } else { 0 };
         }
         let mut queue = VecDeque::new();
         let mut early_stop = None;
@@ -2803,9 +2691,6 @@ impl Generator {
             if spec.faults {
                 kinds.push("hold-output");
                 faults.holds = true;
-            }
-            if spec.k > 0 {
-                kinds.push("shard");
             }
             if spec.undecided {
                 kinds.push("undecided");
@@ -2856,7 +2741,6 @@ impl Generator {
         let hit = match (trigger, words.as_slice()) {
             ("writer", ["writer"]) => !wire.last_commit.is_empty(),
             ("hold-output", ["hold-output", _]) | ("puback", ["puback", ..]) => true,
-            ("shard", ["shard", _]) => true,
             ("undecided", ["fault", "store", ..]) => true,
             // A CONNECT of a client id another live connection holds.
             ("takeover", ["open", name, id, ..]) => wire.handles.iter().any(|(other, h)| {
@@ -2875,7 +2759,6 @@ impl Generator {
                 "writer" => "stopped just after a writer commit",
                 "hold-output" => "stopped just after an output held",
                 "puback" => "stopped just after a PUBACK sent",
-                "shard" => "stopped just after a shard step",
                 "undecided" => "stopped just after an undecided answer planted",
                 _ => "stopped just after a takeover CONNECT",
             });
@@ -2891,13 +2774,12 @@ impl Generator {
     /// The header of the run.
     pub(super) fn header(spec: &Spec, seed: u64) -> String {
         format!(
-            "{VERSION} scenario={}{}{}{}{} k={} store=sqlite seed={seed} scheduler={SCHEDULER}",
+            "{VERSION} scenario={}{}{}{}{} k=0 store=sqlite seed={seed} scheduler={SCHEDULER}",
             spec.family.name(),
             if spec.faults { "+faults" } else { "" },
             if spec.undecided { "+undecided" } else { "" },
             if spec.stops { "+stops" } else { "" },
             if spec.single { "+single" } else { "" },
-            spec.k
         )
     }
 
@@ -3308,12 +3190,6 @@ impl Generator {
             .as_ref()
             .and_then(|runtime| runtime.timers.earliest())
             .into_iter()
-            .chain(
-                world
-                    .shards
-                    .iter()
-                    .filter_map(SteppedShard::first_timer_for_test),
-            )
             .filter(|due| *due > crate::mono::now())
             .min();
         if self.undecided
@@ -3411,11 +3287,6 @@ impl Generator {
             if let Some(line) = &self.faults.store {
                 candidates.push(vec![line.clone()]);
             }
-            if let Some(shard) = self.faults.shard_panic
-                && wire.panicked.is_empty()
-            {
-                candidates.push(vec![format!("fault shard-panic {shard}")]);
-            }
             if self.faults.refuse_payloads > 0
                 && wire.refusing.is_none()
                 && world
@@ -3428,16 +3299,6 @@ impl Generator {
                         candidates.push(vec![format!("fault refuse-payload {payload}")]);
                     }
                 }
-            }
-            let subscribed = wire
-                .subscriptions
-                .iter()
-                .any(|s| s.granted.is_some_and(|(reason, _)| reason < 0x80));
-            if self.faults.inline_holds > 0 && !wire.inline_held && subscribed {
-                candidates.push(vec!["fault hold-inline".into()]);
-            }
-            if wire.inline_held && inline_pending(world) && self.rng.chance(1, 4) {
-                candidates.push(vec!["fault release-inline".into(), "settle".into()]);
             }
             if self.faults.time
                 && let Some(advance) = Self::advance(world)
@@ -3477,10 +3338,8 @@ impl Generator {
             line if line.starts_with("fault refuse-payload") => {
                 self.faults.refuse_payloads -= 1;
             }
-            "fault hold-inline" => self.faults.inline_holds -= 1,
             "session-advance" => chosen[0] = self.session_advance(),
             "fault release-inline" => {}
-            line if line.starts_with("fault shard-panic") => self.faults.shard_panic = None,
             _ => chosen = self.chose_client(chosen),
         }
         self.place_stop(&chosen, world);
@@ -3493,14 +3352,6 @@ impl Generator {
     /// Nothing is enabled: time advances, the drain ends, or the run is
     /// stuck.
     fn idle(&mut self, world: &World, wire: &Wire) -> String {
-        // Held inline claims are released before time moves for them.
-        if wire.inline_held
-            && world.runtime.is_some()
-            && (inline_pending(world) || self.phase == Phase::Drain)
-        {
-            self.queue.push_back("settle".into());
-            return "fault release-inline".into();
-        }
         // A hold is released before time moves for it.
         if let Some(index) = (0..self.scripts.len())
             .find(|index| self.input_held[*index] || self.output_held[*index])

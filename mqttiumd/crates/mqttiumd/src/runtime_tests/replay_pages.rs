@@ -2,7 +2,6 @@
 //! page: the store serves them a page at a time, as the client reads.
 use super::fenced_retained::{delays_end, refuse_retained, step_retained, step_subscribe};
 use super::*;
-use crate::delivery_shard::ShardToCoord;
 use crate::writer::INLINE_REPLAYS;
 use mqttiumd_contract::outcome::RejectReason;
 use mqttiumd_contract::replay_page::{InlineBounds, PAGE_SIZE};
@@ -27,11 +26,8 @@ impl Drop for Pages {
     }
 }
 
-fn at(directory: &Path, shards: usize, test: impl FnOnce(&mut Runtime<'_>, &Path)) {
-    let writer = match NonZeroUsize::new(shards) {
-        None => TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap())),
-        Some(count) => TestWriter::Sharded(count),
-    };
+fn at(directory: &Path, test: impl FnOnce(&mut Runtime<'_>, &Path)) {
+    let writer = TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap()));
     with_runtime_at(directory, 128, 128, writer, Hooks::default(), test);
 }
 
@@ -143,9 +139,9 @@ fn everything() -> Vec<Vec<u8>> {
 #[test]
 fn a_long_replay_comes_whole_before_the_live_messages() {
     let _pages = Pages::on();
-    for shards in 0..=2 {
+    {
         let directory = Directory::new();
-        at(&directory.0, shards, |runtime, directory| {
+        at(&directory.0, |runtime, directory| {
             let (publisher, _publishing) = fill(runtime, true);
             let (reader, mut socket) = connected(runtime, b"reader");
             subscribe(runtime, reader, 1, REPLAYED);
@@ -158,19 +154,19 @@ fn a_long_replay_comes_whole_before_the_live_messages() {
                 .expect("the live message");
             assert!(
                 read[live..].iter().all(|(kind, _)| kind & 0x07 != 0x01),
-                "{shards} shards: a copy at QoS 0 comes after the live message"
+                "one owner: a copy at QoS 0 comes after the live message"
             );
             let mut topics: Vec<_> = read.into_iter().map(|(_, topic)| topic).collect();
-            assert_eq!(topics.remove(live), b"r/live", "{shards} shards");
+            assert_eq!(topics.remove(live), b"r/live", "one owner");
             topics.sort();
-            assert_eq!(topics, everything(), "{shards} shards");
+            assert_eq!(topics, everything(), "one owner");
             let served = super::journal_file_text(directory.join("events.jsonl"))
                 .lines()
                 .filter(|line| {
                     line.contains("\"store_result\"") && line.contains("\"Subscriptions\"")
                 })
                 .count();
-            assert!(served > 2, "{shards} shards: the replay was not paged");
+            assert!(served > 2, "one owner: the replay was not paged");
         });
     }
 }
@@ -182,11 +178,11 @@ fn a_long_replay_comes_whole_before_the_live_messages() {
 #[test]
 fn a_fenced_message_that_a_long_replay_crosses_is_read_last() {
     let _pages = Pages::on();
-    for shards in [0, 2] {
+    {
         for replay_first in [false, true] {
             let directory = Directory::new();
-            at(&directory.0, shards, |runtime, _| {
-                let label = format!("{shards} shards, replay first {replay_first}");
+            at(&directory.0, |runtime, _| {
+                let label = format!("one owner, replay first {replay_first}");
                 let (publisher, _publishing) = fill(runtime, true);
                 let (reader, mut socket) = connected(runtime, b"reader");
                 // On the last page, at QoS 0 as the new value.
@@ -222,14 +218,13 @@ fn a_fenced_message_that_a_long_replay_crosses_is_read_last() {
 
 /// An UNSUBSCRIBE ends a replay while its client has a whole page that it has
 /// not acknowledged, and room for more. The messages that the replay hid come
-/// at once: a delivery shard had read all it could see, and nothing else tells
-/// it to read again.
+/// at once when the replay ends.
 #[test]
 fn a_long_replay_that_is_ended_hides_no_message() {
     let _pages = Pages::on();
-    for shards in 0..=2 {
+    {
         let directory = Directory::new();
-        at(&directory.0, shards, |runtime, _| {
+        at(&directory.0, |runtime, _| {
             let (publisher, mut publishing) = fill(runtime, false);
             let (reader, mut socket) = peer(runtime);
             let connect = codec::Connect {
@@ -242,7 +237,7 @@ fn a_long_replay_that_is_ended_hides_no_message() {
             subscribe(runtime, reader, 2, REPLAYED);
             for _ in 0..PAGE_SIZE {
                 let (_, topic) = next(runtime, &mut socket);
-                assert!(topic.starts_with(b"r/"), "{shards} shards");
+                assert!(topic.starts_with(b"r/"), "one owner");
             }
             publish(runtime, publisher, 0x32, b"live");
             publish(runtime, publisher, 0x30, b"live");
@@ -258,7 +253,7 @@ fn a_long_replay_that_is_ended_hides_no_message() {
             let mut live = [(); 2].map(|()| next(runtime, &mut socket));
             live.sort();
             let expected = [0x30, 0x32].map(|kind| (kind, b"live".to_vec()));
-            assert_eq!(live, expected, "{shards} shards");
+            assert_eq!(live, expected, "one owner");
         });
     }
 }
@@ -283,93 +278,48 @@ fn leave(runtime: &mut Runtime<'_>, reader: ConnectionGeneration, socket: &TcpSt
 
 /// The rest of a replay comes to the next connection of its session: only what
 /// was in flight when the last one ended is sent again.
-fn rest(before: Vec<(u8, Vec<u8>)>, runtime: &mut Runtime<'_>, shards: usize) {
+fn rest(before: Vec<(u8, Vec<u8>)>, runtime: &mut Runtime<'_>) {
     let (_, socket) = connected(runtime, b"reader");
-    rest_to(socket, before, runtime, shards);
+    rest_to(socket, before, runtime);
 }
 
-fn rest_to(
-    mut socket: TcpStream,
-    before: Vec<(u8, Vec<u8>)>,
-    runtime: &mut Runtime<'_>,
-    shards: usize,
-) {
+fn rest_to(mut socket: TcpStream, before: Vec<(u8, Vec<u8>)>, runtime: &mut Runtime<'_>) {
     let mut seen: BTreeSet<_> = before.into_iter().map(|(_, topic)| topic).collect();
     let mut repeated = 0;
     while seen.len() < MESSAGES {
         let (_, topic) = read(runtime, &mut socket, 1).remove(0);
         repeated += usize::from(!seen.insert(topic));
     }
-    assert!(seen.into_iter().eq(everything()), "{shards} shards");
+    assert!(seen.into_iter().eq(everything()), "one owner");
     assert!(
         repeated <= 8,
-        "{shards} shards: {repeated} repeated messages are more than were in flight"
+        "one owner: {repeated} repeated messages are more than were in flight"
     );
 }
 
 #[test]
 fn a_long_replay_goes_on_with_the_next_connection() {
     let _pages = Pages::on();
-    for shards in 0..=2 {
+    {
         let directory = Directory::new();
-        at(&directory.0, shards, |runtime, _| {
+        at(&directory.0, |runtime, _| {
             let (_, _publishing) = fill(runtime, false);
             let (reader, mut socket) = connected(runtime, b"reader");
             subscribe(runtime, reader, 1, REPLAYED);
             let before = read(runtime, &mut socket, 10);
             leave(runtime, reader, &socket);
-            rest(before, runtime, shards);
+            rest(before, runtime);
         });
     }
 }
 
-/// The client leaves before the coordinator has read that its shard has room
-/// for the next page. None is asked for a client that is away: it is once its
-/// next connection is there, and nothing else would ask for it. So it is when
-/// the settings of that connection come `late`.
-#[test]
-fn a_page_due_while_the_client_is_away_is_asked_when_it_returns() {
-    let _pages = Pages::on();
-    for late in [false, true] {
-        let directory = Directory::new();
-        at(&directory.0, 1, |runtime, _| {
-            let (_, _publishing) = fill(runtime, false);
-            let (reader, mut socket) = connected(runtime, b"reader");
-            subscribe(runtime, reader, 1, REPLAYED);
-            assert_eq!(served_frame(runtime, &mut socket).0, 0x90);
-            let mut notices = Vec::new();
-            let deadline = Instant::now() + PATIENCE;
-            while notices.is_empty() {
-                assert!(Instant::now() < deadline, "the shard gives no room");
-                pump(runtime);
-                let shards = runtime.shards.as_mut().expect("a shard");
-                shards.drain_notices(&mut notices).unwrap();
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let Some(ShardToCoord::ReplayRoom { session }) = notices.pop() else {
-                panic!("the shard says something else");
-            };
-            leave(runtime, reader, &socket);
-            runtime.owner.replay_room_given(session);
-            assert!(!runtime.owner.has_ready_work(session));
-            let socket = if late {
-                late_settings::connected(runtime, connect_packet(b"reader")).1
-            } else {
-                connected(runtime, b"reader").1
-            };
-            rest_to(socket, Vec::new(), runtime, 1);
-        });
-    }
-}
-
-/// The client leaves before the store has answered its SUBSCRIBE. The shard
-/// was to learn of the replay after the SUBACK, which will not come: the next
+/// The client leaves before the store has answered its SUBSCRIBE. The next
 /// connection tells it, and nothing else would.
 #[test]
 fn a_long_replay_begins_without_the_suback_of_a_lost_connection() {
     let _pages = Pages::on();
     let directory = Directory::new();
-    at(&directory.0, 1, |runtime, _| {
+    at(&directory.0, |runtime, _| {
         let (_, _publishing) = fill(runtime, false);
         let (reader, socket) = connected(runtime, b"reader");
         subscribe(runtime, reader, 1, REPLAYED);
@@ -378,8 +328,7 @@ fn a_long_replay_begins_without_the_suback_of_a_lost_connection() {
         assert!(!runtime.inflight.is_empty(), "the store has the SUBSCRIBE");
         leave(runtime, reader, &socket);
         until(runtime, |r| r.inflight.is_empty());
-        assert!(!runtime.pending_suback_notify.is_empty(), "no SUBACK went");
-        rest(Vec::new(), runtime, 1);
+        rest(Vec::new(), runtime);
     });
 }
 
@@ -413,7 +362,7 @@ fn back_before_the_answer(runtime: &mut Runtime<'_>, filter: &[u8]) -> TcpStream
     };
     leave(runtime, reader, &socket);
     let (_, back) = connected(runtime, b"reader");
-    // The time for its shard to look for work, and rest.
+    // The time for the owner to look for work, and rest.
     let looked = Instant::now() + Duration::from_millis(200);
     while Instant::now() < looked {
         runtime.turn_at(Instant::now()).unwrap();
@@ -430,14 +379,12 @@ fn back_before_the_answer(runtime: &mut Runtime<'_>, filter: &[u8]) -> TcpStream
 #[test]
 fn a_long_replay_begins_on_a_connection_older_than_the_answer() {
     let _pages = Pages::on();
-    for shards in 0..=2 {
+    {
         let directory = Directory::new();
-        at(&directory.0, shards, |runtime, _| {
-            let label = format!("{shards} shards");
+        at(&directory.0, |runtime, _| {
             let (_, _publishing) = fill(runtime, false);
             let socket = back_before_the_answer(runtime, REPLAYED);
-            rest_to(socket, Vec::new(), runtime, shards);
-            assert!(runtime.pending_suback_notify.is_empty(), "{label}");
+            rest_to(socket, Vec::new(), runtime);
         });
     }
 }
@@ -446,10 +393,10 @@ fn a_long_replay_begins_on_a_connection_older_than_the_answer() {
 /// live messages at QoS 0 after them.
 #[test]
 fn live_messages_go_on_after_a_connection_older_than_the_answer() {
-    for shards in 0..=2 {
+    {
         let directory = Directory::new();
-        at(&directory.0, shards, |runtime, _| {
-            let label = format!("{shards} shards");
+        at(&directory.0, |runtime, _| {
+            let label = "one owner";
             let (publisher, _publishing) = connected(runtime, b"publisher");
             publish(runtime, publisher, 0x31, b"r/kept");
             let mut socket = back_before_the_answer(runtime, REPLAYED);
@@ -459,7 +406,6 @@ fn live_messages_go_on_after_a_connection_older_than_the_answer() {
             publish(runtime, publisher, 0x30, b"r/live");
             let topics = read(runtime, &mut socket, 2).into_iter().map(|read| read.1);
             assert!(topics.eq([b"r/kept", b"r/live"]), "{label}");
-            assert!(runtime.pending_suback_notify.is_empty(), "{label}");
         });
     }
 }
@@ -467,17 +413,17 @@ fn live_messages_go_on_after_a_connection_older_than_the_answer() {
 #[test]
 fn a_long_replay_goes_on_after_a_restart() {
     let _pages = Pages::on();
-    for shards in 0..=2 {
+    {
         let directory = Directory::new();
         let mut before = Vec::new();
-        at(&directory.0, shards, |runtime, _| {
+        at(&directory.0, |runtime, _| {
             let (_, _publishing) = fill(runtime, false);
             let (reader, mut socket) = connected(runtime, b"reader");
             subscribe(runtime, reader, 1, REPLAYED);
             before = read(runtime, &mut socket, 10);
         });
-        at(&directory.0, shards, |runtime, _| {
-            rest(before, runtime, shards);
+        at(&directory.0, |runtime, _| {
+            rest(before, runtime);
         });
     }
 }

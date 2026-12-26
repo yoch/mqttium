@@ -407,8 +407,7 @@ fn read_back(owner: &mut Owner, items: &[WorkItem]) -> Vec<(EffectId, Effect)> {
 }
 #[test]
 fn a_work_notification_during_a_read_survives_the_old_empty_page() {
-    // The coordinator and delivery shards use the same work reader.
-    // Their runtime schedules WorkAvailable after the page only if the
+    // The runtime schedules WorkAvailable after the page only if the
     // owner still reports ready work.
     for during in [None, Some(false), Some(true)] {
         let mut owner = world();
@@ -2268,7 +2267,7 @@ fn a_read_started_before_an_older_obligation_revisits_the_lower_range() {
 
         // The writer took this page's snapshot before an earlier-reserved
         // publication (40) became an obligation for TARGET.
-        owner.shard_notify_dirty(TARGET, true);
+        owner.read_from_the_start(TARGET);
         assert!(apply(&mut owner, Input::WorkAvailable { session: TARGET }).is_empty());
         let stale = WorkItem {
             delivery: id(60),
@@ -2786,7 +2785,7 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
 }
 
 #[test]
-fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
+fn held_qos0_ready_emits_drop_and_closes_receipt_on_close() {
     use crate::contract::receipts::ReceiptCollectionReply;
 
     fn id(sequence: u64) -> DeliveryId {
@@ -2896,344 +2895,7 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         };
         assert_eq!(collection.closure.through, op2.sequence());
     }
-
-    // Case 2: Shard owner shard_detach_session emits Qos0Dropped and closes op2 receipt.
-    {
-        let (mut owner, eff1, cmd1, _, cmd2) = setup_held_qos0_ready();
-        let op2 = cmd2.recipe.operation();
-        owner.shard_detach_session(TARGET, CONNECTION).unwrap();
-        let drained = drain(&mut owner);
-        let drops: Vec<_> = drained
-            .iter()
-            .filter_map(|(_, e)| match e {
-                Effect::Qos0Dropped {
-                    origin,
-                    target,
-                    reason,
-                    ..
-                } => Some((*origin, *target, *reason)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            drops,
-            alloc::vec![(
-                Qos0Origin::Consumed {
-                    delivery: id(2),
-                    operation: op2,
-                },
-                Some(TARGET),
-                Qos0DropReason::ConnectionClosed,
-            )],
-            "shard_close_connection must emit Qos0Dropped for held Qos0Ready delivery 2: {drained:?}"
-        );
-        let _ = known(&mut owner, eff1, &cmd1);
-        owner.receipts.test_request_sweep();
-        let gc = apply(&mut owner, Input::MaintainReceipts);
-        let Effect::CollectReceipts { collection } = gc[0].1 else {
-            panic!("collect receipts on shard");
-        };
-        assert_eq!(
-            collection.closure.through,
-            op2.sequence(),
-            "shard_close_connection must remember finished op2 so receipt frontier closes"
-        );
-    }
-
-    // Case 2b (audit B3): the same detach while the effect box is full.
-    // The fence waits: the held delivery is pending work of its generation
-    // until the box has room for its drop. Once one place is free, the
-    // detach publishes exactly that drop.
-    {
-        use crate::owner::ShardAckProgress;
-        let (mut owner, _, _, _, cmd2) = setup_held_qos0_ready();
-        let op2 = cmd2.recipe.operation();
-        let key = ConnectionKey {
-            session: TARGET,
-            generation: CONNECTION,
-        };
-        let free = core::num::NonZeroUsize::new(owner.outbox.free_slots()).unwrap();
-        let held = owner.outbox.reserve(free).unwrap();
-        assert_eq!(
-            owner.shard_ack_progress(key),
-            ShardAckProgress::WaitingForRoom,
-            "a detach without room for the drop of a held QoS 0 delivery would lose it"
-        );
-        owner.outbox.release(held).unwrap();
-        let free = owner.outbox.free_slots();
-        let held = owner
-            .outbox
-            .reserve(core::num::NonZeroUsize::new(free - 1).unwrap())
-            .unwrap();
-        assert!(!owner.shard_ack_progress(key).is_waiting());
-        owner.shard_detach_session(TARGET, CONNECTION).unwrap();
-        owner.outbox.release(held).unwrap();
-        let drained = drain(&mut owner);
-        let drops: Vec<_> = drained
-            .iter()
-            .filter_map(|(_, e)| match e {
-                Effect::Qos0Dropped { origin, .. } => Some(*origin),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            drops,
-            alloc::vec![Qos0Origin::Consumed {
-                delivery: id(2),
-                operation: op2,
-            }],
-            "the drop of held delivery 2 once one place was free: {drained:?}"
-        );
-    }
-
-    // Case 3: Shard owner shard_attach_session replacing the connection generation.
-    {
-        let (mut owner, eff1, cmd1, _, cmd2) = setup_held_qos0_ready();
-        let op2 = cmd2.recipe.operation();
-        // Without a place for the drop, the attach changes nothing (round 5).
-        let free = core::num::NonZeroUsize::new(owner.outbox.free_slots()).unwrap();
-        let full = owner.outbox.reserve(free).unwrap();
-        assert_eq!(
-            owner.shard_attach_session(
-                TARGET,
-                crate::owner::Reader::anonymous(b"reader"),
-                Revision::new(1),
-                ConnectionGeneration::new(99),
-                8,
-                65536,
-            ),
-            Err(CoreFault::ReservationOverrun)
-        );
-        assert_eq!(
-            owner.shard_retire_session(TARGET),
-            Err(CoreFault::ReservationOverrun)
-        );
-        assert_eq!(owner.connection_of(TARGET), Some(CONNECTION));
-        owner.outbox.release(full).unwrap();
-        owner
-            .shard_attach_session(
-                TARGET,
-                crate::owner::Reader::anonymous(b"reader"),
-                Revision::new(1),
-                ConnectionGeneration::new(99),
-                8,
-                65536,
-            )
-            .unwrap();
-        let drained = drain(&mut owner);
-        let drops: Vec<_> = drained
-            .iter()
-            .filter_map(|(_, e)| match e {
-                Effect::Qos0Dropped {
-                    origin,
-                    target,
-                    reason,
-                    ..
-                } => Some((*origin, *target, *reason)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            drops,
-            alloc::vec![(
-                Qos0Origin::Consumed {
-                    delivery: id(2),
-                    operation: op2,
-                },
-                Some(TARGET),
-                Qos0DropReason::ConnectionClosed,
-            )],
-            "shard_attach_session replacing generation must emit Qos0Dropped: {drained:?}"
-        );
-        let _ = known(&mut owner, eff1, &cmd1);
-        owner.receipts.test_request_sweep();
-        let gc = apply(&mut owner, Input::MaintainReceipts);
-        let Effect::CollectReceipts { collection } = gc[0].1 else {
-            panic!("collect receipts after shard_attach_session");
-        };
-        assert_eq!(collection.closure.through, op2.sequence());
-    }
 }
-
-/// Audit B3, residual (round 5): two detaches finished in one pass of the
-/// shard read their fences against the same free places, then detach one
-/// after the other. Sessions 1 and 2 each hold two committed `Qos0Ready`
-/// deliveries behind an unknown first one; the box has three free places.
-/// Both fences read Settled; the first detach publishes its two drops.
-/// The second must then either publish both of its drops or change
-/// nothing (its deliveries stay held, its fence reads Waiting): never
-/// remove a delivery whose drop it could not publish.
-#[test]
-fn a_second_detach_in_one_pass_never_loses_the_drop_of_a_held_qos0_delivery() {
-    use crate::contract::receipts::ReceiptCollectionReply;
-    use crate::owner::ShardAckProgress;
-
-    const OTHER: SessionId = SessionId::new(2);
-    const OTHER_CONNECTION: ConnectionGeneration = ConnectionGeneration::new(20);
-    fn id(sequence: u64) -> DeliveryId {
-        DeliveryId {
-            publication: PublicationId::new(
-                StoreIncarnation::new(1),
-                RunEpoch::new(1),
-                LogicalOwnerId::new(4),
-                PublicationSeq::new(sequence),
-            ),
-            index: 0,
-        }
-    }
-    let mut owner = world_with_exchanges(16);
-    let _ = apply(
-        &mut owner,
-        Input::Packet {
-            connection: OTHER_CONNECTION,
-            ingress_order: 0,
-            packet: InboundPacket::ConnectResume {
-                client_id: bytes(b"other"),
-            },
-        },
-    );
-    let _ = apply(
-        &mut owner,
-        Input::ConnectionSettings {
-            connection: OTHER_CONNECTION,
-            receive_maximum: 8,
-            maximum_packet_size: 65536,
-        },
-    );
-    let reg = apply(&mut owner, Input::MaintainReceipts);
-    let Effect::CollectReceipts { collection } = reg[0].1 else {
-        panic!("register origin");
-    };
-    apply(
-        &mut owner,
-        Input::ReceiptsCollected {
-            effect: reg[0].0,
-            collection,
-            reply: ReceiptCollectionReply::Applied {
-                closure: collection.closure,
-                removed: 0,
-                retained: 0,
-                more: false,
-            },
-        },
-    );
-    // Three QoS 0 deliveries per session; the second and third commit
-    // while the first is unknown, so both are held in Qos0Ready.
-    let mut held_ops = Vec::new();
-    for (session, first) in [(TARGET, 1u64), (OTHER, 11)] {
-        for seq in first..first + 3 {
-            let mut item = Delivery::metadata(
-                WorkCursor::unordered(id(seq)),
-                session,
-                Revision::new(1),
-                Qos::AtMostOnce,
-                None,
-            );
-            item.cause = DeliveryCause::RetainedReplay;
-            item.retain = true;
-            item.topic = Some(bytes(b"t/r"));
-            item.payload = Some(bytes(&[b'v', seq as u8]));
-            owner.pubsub.deliveries.push(item).unwrap();
-        }
-        let mut submitted = Vec::new();
-        for _ in 0..3 {
-            let effects = apply(&mut owner, Input::WorkAvailable { session });
-            let (eid, cmd) = effects
-                .iter()
-                .find_map(|(eid, e)| match e {
-                    Effect::Persist { command } => Some((*eid, command.clone())),
-                    _ => None,
-                })
-                .expect("ConsumeDelivery");
-            submitted.push((eid, cmd));
-        }
-        for (eid, cmd) in &submitted[1..] {
-            assert!(
-                known(&mut owner, *eid, cmd).is_empty(),
-                "held behind the first"
-            );
-            held_ops.push((session, cmd.recipe.operation()));
-        }
-    }
-    let keys = [
-        ConnectionKey {
-            session: TARGET,
-            generation: CONNECTION,
-        },
-        ConnectionKey {
-            session: OTHER,
-            generation: OTHER_CONNECTION,
-        },
-    ];
-    let free = owner.outbox.free_slots();
-    let held = owner
-        .outbox
-        .reserve(core::num::NonZeroUsize::new(free - 3).unwrap())
-        .unwrap();
-    // One pass: every fence first, then every detach (delivery_shard.rs).
-    let progress: Vec<_> = keys.iter().map(|k| owner.shard_ack_progress(*k)).collect();
-    assert_eq!(
-        progress,
-        [ShardAckProgress::Settled, ShardAckProgress::Settled],
-        "three free places cover the two drops of either detach alone"
-    );
-    owner.shard_detach_session(TARGET, CONNECTION).unwrap();
-    let second = owner.shard_detach_session(OTHER, OTHER_CONNECTION);
-    owner.outbox.release(held).unwrap();
-    let drained = drain(&mut owner);
-    let drops: Vec<_> = drained
-        .iter()
-        .filter_map(|(_, e)| match e {
-            Effect::Qos0Dropped {
-                origin: Qos0Origin::Consumed { operation, .. },
-                target: Some(target),
-                ..
-            } => Some((*target, *operation)),
-            _ => None,
-        })
-        .collect();
-    let first_drops: Vec<_> = held_ops
-        .iter()
-        .filter(|(s, _)| *s == TARGET)
-        .copied()
-        .collect();
-    let other_drops: Vec<_> = held_ops
-        .iter()
-        .filter(|(s, _)| *s == OTHER)
-        .copied()
-        .collect();
-    if second.is_ok() {
-        assert_eq!(
-            drops,
-            [first_drops, other_drops].concat(),
-            "both detaches applied: four drops: {drained:?}"
-        );
-    } else {
-        assert_eq!(
-            drops, first_drops,
-            "the first detach's two drops: {drained:?}"
-        );
-        assert_eq!(
-            owner.shard_ack_progress(keys[1]),
-            ShardAckProgress::Settled,
-            "the refused detach changed nothing: its held deliveries are still there"
-        );
-        owner.shard_detach_session(OTHER, OTHER_CONNECTION).unwrap();
-        let drops: Vec<_> = drain(&mut owner)
-            .iter()
-            .filter_map(|(_, e)| match e {
-                Effect::Qos0Dropped {
-                    origin: Qos0Origin::Consumed { operation, .. },
-                    target: Some(target),
-                    ..
-                } => Some((*target, *operation)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(drops, other_drops, "retried once room returned");
-    }
-}
-
 #[test]
 fn consume_pipeline_stops_at_indeterminate_and_does_not_cross_qos1() {
     fn id(sequence: u64) -> DeliveryId {
@@ -3630,50 +3292,6 @@ fn a_report_after_the_answer_of_a_client_changes_nothing() {
     }
 }
 
-/// A fenced finish is kept and issued again: the closing shard
-/// waits for it, closes no client, and settles once it is known.
-#[test]
-fn closing_shard_waits_for_a_fenced_finish_issued_again() {
-    use crate::contract::ids::LogicalTime;
-    use crate::owner::ShardAckProgress;
-
-    let mut owner = world();
-    message_clock(&mut owner, 10);
-    let (_, key, pi) = message_frame(&mut owner, 0);
-    let (id, finish) = message_command(message_puback(&mut owner, key, pi));
-    assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Waiting);
-    let effects = apply(
-        &mut owner,
-        Input::StoreResult {
-            effect: id,
-            operation: finish.recipe.operation(),
-            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
-        },
-    );
-    assert!(
-        !effects
-            .iter()
-            .any(|(_, e)| matches!(e, Effect::CloseConnection { .. }))
-    );
-    assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Waiting);
-    let token = effects
-        .iter()
-        .find_map(|(_, e)| match e {
-            Effect::ArmDeadline { token, .. } => Some(*token),
-            _ => None,
-        })
-        .expect("the fenced finish is kept");
-    let (id, again) = message_command(apply(
-        &mut owner,
-        Input::Deadline {
-            token,
-            now: LogicalTime::new(5),
-        },
-    ));
-    known(&mut owner, id, &again);
-    assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Settled);
-}
-
 /// The acknowledgement ends the exchange at once, whatever was reported of
 /// its frame, and past the lifetime of its message.
 #[test]
@@ -3706,10 +3324,6 @@ fn a_puback_ends_an_exchange_whose_message_can_expire_like_any_other() {
     };
     assert!(message_progress(&mut owner, frame, key, written).is_empty());
     assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
-    assert_eq!(
-        owner.shard_ack_progress(key),
-        crate::owner::ShardAckProgress::Waiting
-    );
     let deadline = owner
         .pubsub
         .deliveries
@@ -7490,19 +7104,6 @@ fn a_completion_for_every_session_reaches_an_offline_session() {
     );
 }
 
-/// A delivery shard keeps no detached discovery: a session it has no row
-/// for, notified then retired, leaves nothing behind, whatever their
-/// number.
-#[test]
-fn a_shard_keeps_no_discovery_for_sessions_it_never_attached() {
-    let mut owner = world();
-    for id in 100..164 {
-        owner.shard_notify_dirty(SessionId::new(id), true);
-        owner.shard_retire_session(SessionId::new(id)).unwrap();
-    }
-    assert!(owner.pubsub.discovery_owed.is_empty());
-}
-
 /// Sends the subscriber the `messages` QoS 1 messages its store held at the
 /// start, each answered at once. Returns the most rows its session held,
 /// and the rows it held at each step, added up: a step that looks for the
@@ -7868,8 +7469,7 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
     assert!(owner.pubsub.retained.is_empty());
 }
 
-/// The coordinator's cache (K = 0) as a shard's: TARGET, offline with m0
-/// sent and not acknowledged, holds none of m0's bytes. Resumed, it reads m0 back and is handed it again, a repeat, with
+/// TARGET, offline with m0 sent and not acknowledged, holds none of m0's bytes. Resumed, it reads m0 back and is handed it again, a repeat, with
 /// its packet identifier and payload.
 #[test]
 fn an_offline_session_gives_its_payload_way_and_reads_it_back() {

@@ -557,13 +557,12 @@ impl Owner {
     }
     /// Plans the next Will of a page. The input stays with the caller while
     /// more of them are behind it.
-    pub(super) fn plan_will_page<'o>(
+    pub(super) fn plan_will_page(
         &self,
         effect: EffectId,
         items: &[WillIntent],
         next: Option<OperationId>,
         draft: &mut Draft,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<super::Change, Stop> {
         let Some(read) = self.wills.read.filter(|read| read.effect == effect) else {
             return Ok(super::Change::Nothing);
@@ -590,7 +589,7 @@ impl Owner {
         } else {
             GoesOn::Page(intent.id)
         };
-        let change = self.plan_will(read, intent, to, draft, oracle)?;
+        let change = self.plan_will(read, intent, to, draft)?;
         if let Change::Page { to, .. } | Change::WaitsForTurn { to, .. } | Change::Submit { to, .. } =
             &change
             && matches!(to, GoesOn::Page(_))
@@ -600,13 +599,12 @@ impl Owner {
         Ok(changed(change))
     }
     /// Plans one Will. The pass goes on with `to`, unless the page ends here.
-    fn plan_will<'o>(
+    fn plan_will(
         &self,
         read: Read,
         intent: &WillIntent,
         to: GoesOn,
         draft: &mut Draft,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<Change, Stop> {
         // The page ends, and the next read begins with this Will.
         let again = |deferred| Change::Page {
@@ -725,9 +723,8 @@ impl Owner {
             }
         };
         // A QoS 1/2 receiver at its queue bound is skipped, as for any
-        // publication, after the completions its delivery shard reported
-        // (`oracle`) are counted; the Will goes to the others.
-        let queue = self.plan_queue(&mut selected, oracle.as_deref());
+        // publication; the Will goes to the others.
+        let queue = self.plan_queue(&mut selected);
         let queue = (!queue.is_empty()).then(|| alloc::boxed::Box::new(queue));
         let connected = self.take_connected(&mut selected, retain);
         let received = selected.len() > 0 || !connected.is_empty();
@@ -813,8 +810,7 @@ impl Owner {
                 // of a PUBLISH do. Read after it, they could come behind what the
                 // client says next (`models/wills-together`).
                 let bytes = || super::pubsub::carried_bytes(&topic, payload, None);
-                let (claims, unclaimed) =
-                    self.plan_claims(&selected, (retain, false), length.get(), bytes, oracle);
+                let (claims, unclaimed) = self.local_claims(&selected, (retain, false), bytes());
                 (will, claims, unclaimed)
             };
         let submitted = Self::with_claims(will, &claims).and_then(|recipe| {
@@ -823,7 +819,6 @@ impl Owner {
         let in_flight = match submitted {
             Ok(in_flight) => in_flight,
             Err(stop) => {
-                Self::roll_back_claims(oracle, &claims);
                 return Err(stop);
             }
         };
@@ -988,11 +983,7 @@ impl Owner {
             armed: None,
         })))
     }
-    pub(super) fn apply_will<'o>(
-        &mut self,
-        change: Change,
-        oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
-    ) -> Result<(), CoreFault> {
+    pub(super) fn apply_will(&mut self, change: Change) -> Result<(), CoreFault> {
         match change {
             Change::Scan(read) => {
                 if read.after.is_none() {
@@ -1067,7 +1058,7 @@ impl Owner {
                     (self.pubsub.retained).awaits_later(flight.source, &flight.topic, operation);
                 }
                 if let Some(queue) = flight.queue.take() {
-                    self.apply_queue(flight.in_flight.operation, *queue, oracle);
+                    self.apply_queue(flight.in_flight.operation, *queue);
                 }
                 let Unclaimed { read, kept } = &flight.unclaimed;
                 if !read.is_empty() {
@@ -1090,9 +1081,6 @@ impl Owner {
             } => {
                 let flight = self.wills.of_mut(operation)?;
                 (flight.in_flight).still_unknown(phase, resolution, armed);
-                if phase == CommandPhase::Indeterminate {
-                    self.claims_unknown(operation);
-                }
             }
             Change::Done {
                 finished,
@@ -1130,15 +1118,6 @@ impl Owner {
                 }
                 self.stored_qos0_answered(flight.at_qos0(), !deferred);
                 if !deferred {
-                    // From this step on, a receiver is read from the store
-                    // before anything of it is claimed.
-                    if self.delegated_deliveries
-                        && let Some(oracle) = oracle.as_deref_mut()
-                    {
-                        for target in read {
-                            oracle.mark_ineligible(target.session);
-                        }
-                    }
                     self.stored_targets_committed(
                         flight.publication,
                         read.iter().map(|to| (to.session, to.revision)),

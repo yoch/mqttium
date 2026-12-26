@@ -43,7 +43,7 @@ fn opened(runtime: &mut Runtime<'_>, client: &mut TcpStream) {
 }
 
 /// The client connects, subscribes and has the message that it publishes, each
-/// packet in a frame, with the coordinator alone and with delivery shards.
+/// packet in a frame.
 #[test]
 fn a_client_over_websocket_is_served_as_any_other() {
     both_modes(|mode, runtime, _| {

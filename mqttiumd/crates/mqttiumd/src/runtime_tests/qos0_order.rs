@@ -25,12 +25,6 @@ pub(super) fn both_modes_with(queued: u32, test: impl Fn(&str, &mut Runtime<'_>,
     with_runtime(queued, |runtime, directory| {
         test("alone", runtime, directory)
     });
-    with_runtime_layout(
-        queued,
-        TestWriter::Sharded(NonZeroUsize::new(2).unwrap()),
-        Hooks::default(),
-        |runtime, directory| test("shards", runtime, directory),
-    );
 }
 
 pub(super) fn client(

@@ -22,7 +22,7 @@ use crate::writer::StoredMessages;
 use mqttiumd_contract::ids::SessionId;
 use mqttiumd_contract::packet::{InboundPacket, SharedBytes};
 use mqttiumd_contract::pubsub::{LiveOrigin, Qos0DropReason, Qos0Origin};
-use mqttiumd_core::owner::{DelegatedQos0Batch, Population, ShardStepOutcome};
+use mqttiumd_core::owner::{LiveQos0Batch, Population, TopicOutcome};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -155,10 +155,10 @@ impl Load {
 /// `message`, unless its receivers are too many: nobody is given it then, and
 /// the journal counts them.
 fn allowed(
-    message: Result<Option<DelegatedQos0Batch>, u32>,
+    message: Result<Option<LiveQos0Batch>, u32>,
     events: &Events,
     tallies: &LocalTallies,
-) -> Result<Option<DelegatedQos0Batch>, Failure> {
+) -> Result<Option<LiveQos0Batch>, Failure> {
     message.or_else(|receivers| {
         let origin = Qos0Origin::Live(LiveOrigin::Broker { present: false });
         let events = events.counted(tallies);
@@ -206,7 +206,7 @@ pub(crate) struct SysTree {
     /// Under the end of their name.
     topics: BTreeMap<String, Topic>,
     /// The messages of a reading that go to the clients, in order.
-    leaving: VecDeque<DelegatedQos0Batch>,
+    leaving: VecDeque<LiveQos0Batch>,
     /// The subscriptions that are owed the present values, in turn. A message
     /// is made when it leaves, so that what waits is bounded by the
     /// subscriptions and has the last value.
@@ -465,24 +465,20 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// `message` goes to the shards of its receivers, or to the owner's queue of
-    /// live messages. It comes back if there is no place for its effect.
+    /// `message` goes to the owner's queue of live messages. It comes back if
+    /// there is no place for its effect.
     fn give_sys_message(
         &mut self,
-        message: DelegatedQos0Batch,
-    ) -> Result<Option<DelegatedQos0Batch>, Failure> {
-        if let Some(shards) = self.shards.as_mut() {
-            shards.send_qos0(message);
-            return Ok(None);
-        }
-        match self.owner.step_shard_qos0(&message, None) {
-            ShardStepOutcome::Applied { .. } => {
+        message: LiveQos0Batch,
+    ) -> Result<Option<LiveQos0Batch>, Failure> {
+        match self.owner.step_topic(&message) {
+            TopicOutcome::Applied => {
                 self.progress = self.progress.wrapping_add(1);
                 Ok(None)
             }
-            ShardStepOutcome::NeedCapacity(_) => Ok(Some(message)),
-            ShardStepOutcome::Exhausted(_) => Err(Failure::plain("core_exhausted")),
-            ShardStepOutcome::Fatal(_) => Err(Failure::plain("core_fault")),
+            TopicOutcome::NeedCapacity(_) => Ok(Some(message)),
+            TopicOutcome::Exhausted(_) => Err(Failure::plain("core_exhausted")),
+            TopicOutcome::Fatal(_) => Err(Failure::plain("core_fault")),
         }
     }
 }

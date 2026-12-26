@@ -1,5 +1,5 @@
-//! The library entry refuses the experimental single-owner mode with TLS or
-//! delivery shards, as the command line and the configuration file do, and
+//! The library entry refuses the experimental single-owner mode with TLS,
+//! as the command line and the configuration file do, and
 //! a run it serves leaves nothing on the caller's thread. A file of its
 //! own: the mode is a process-wide selection.
 #[path = "support/journal.rs"]
@@ -40,7 +40,6 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
         event_level: mqttiumd::events::Level::Ops,
         limits: Limits::DEFAULT,
         hooks: Hooks::default(),
-        delivery_shards: 0,
         settings: mqttiumd::settings::Settings::default(),
         auth: Vec::new(),
         access: None,
@@ -50,7 +49,7 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
 }
 
 #[test]
-fn library_entry_refuses_single_owner_with_tls_or_delivery_shards() {
+fn library_entry_refuses_single_owner_with_tls() {
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "mqttiumd-single-owner-library-{}",
         std::process::id()
@@ -59,13 +58,6 @@ fn library_entry_refuses_single_owner_with_tls_or_delivery_shards() {
     std::fs::create_dir_all(&dir).unwrap();
     mqttiumd::net::configure_single_owner();
     assert!(mqttiumd::net::single_owner());
-
-    let mut shards = config(&dir, "shards");
-    shards.delivery_shards = 1;
-    let refused = run(shards).expect_err("single-owner with delivery shards was accepted");
-    assert_eq!(refused.code, "single_owner_unsupported");
-    let journal = std::fs::read_to_string(dir.join("shards.jsonl")).unwrap();
-    assert!(journal.contains("single_owner_unsupported"), "{journal}");
 
     let mut tls = config(&dir, "tls");
     tls.listeners[0].transport = mqttiumd::config::ListenerTransport::Pinned(TlsFiles {

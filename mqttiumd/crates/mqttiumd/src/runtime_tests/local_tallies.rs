@@ -14,7 +14,7 @@ fn a_coordinator_count_unwritten_when_the_run_stops_reaches_the_last_counters_re
     let event_path = directory.0.join("events.jsonl");
     let events = Events::open_at(&event_path, crate::events::Level::Ops).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut writer = Writer::spawn_configured_sharded(
+    let mut writer = Writer::spawn_configured(
         directory.0.join("store.sqlite"),
         events.clone(),
         Hooks::default(),
@@ -22,7 +22,6 @@ fn a_coordinator_count_unwritten_when_the_run_stops_reaches_the_last_counters_re
         None,
         false,
         crate::writer::StorageMode::Log,
-        0,
     )
     .unwrap();
     let (result, counted) = thread::scope(|scope| {
@@ -58,7 +57,6 @@ fn a_coordinator_count_unwritten_when_the_run_stops_reaches_the_last_counters_re
             None,
             None,
             Limits::BOUNDED,
-            0,
         );
         (result, client.join().unwrap())
     });

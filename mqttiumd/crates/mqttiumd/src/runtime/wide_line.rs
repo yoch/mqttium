@@ -11,9 +11,9 @@
 //! others wait for one such commit at most, however many of these messages
 //! come, and these for a number of CONNECTs known when the place is free.
 //!
-//! Without delivery shards the store in memory commits on the thread of the
-//! core, which reads nothing meanwhile, and a pass reads a bounded part of what
-//! came. So after each of these messages the others have the core first: until
+//! The store in memory commits on the thread of the core, which reads nothing
+//! meanwhile, and a pass reads a bounded part of what came. So after each of
+//! these messages the others have the core first: until
 //! a pass finds nothing to do for them, and for as long as that message held it
 //! at most. The two other stores have the same rule and do not need it: the
 //! core served the others during the commit. There the next message waits for

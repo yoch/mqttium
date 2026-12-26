@@ -39,7 +39,7 @@ pub(in super::super) enum Mutant {
 }
 
 /// The named transitions a campaign records per seed.
-pub(super) const TRANSITIONS: [&str; 38] = [
+pub(super) const TRANSITIONS: [&str; 36] = [
     "group of more than one committed",
     "undecided answer",
     "resolution applied",
@@ -52,8 +52,6 @@ pub(super) const TRANSITIONS: [&str; 38] = [
     "no matching subscribers",
     "stored at stop",
     "capacity refusal applied",
-    "ack routed to a shard",
-    "shard panic reported",
     "time advanced while serving",
     "reopen resumed a session",
     "redelivered with DUP",
@@ -307,7 +305,6 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
     }
     let reopen = Spec {
         family: Family::Reopen,
-        k: spec.k,
         faults: false,
         undecided: false,
         stops: false,
@@ -693,7 +690,6 @@ pub(super) fn replay_kept(
         } else {
             Spec {
                 family: Family::Reopen,
-                k: spec.k,
                 faults: false,
                 undecided: false,
                 stops: false,
@@ -798,7 +794,7 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
         .faults
         .extend(wire.fired.iter().map(|fired| format!("fired {fired}")));
     let journal = journal(dir);
-    transitions(&world, &wire, &journal, &run.executed, outcome);
+    transitions(&wire, &journal, &run.executed, outcome);
     if run.result.is_err() {
         return;
     }
@@ -861,7 +857,7 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     if let Some(Err(left)) = &wire.quiescence {
         violations.push(format!("quiescence: {left}"));
     }
-    shutdown_oracle(&world, &wire, &journal, &mut violations);
+    shutdown_oracle(&world, &journal, &mut violations);
     outcome.failures.extend(violations);
 }
 
@@ -1602,29 +1598,20 @@ fn store_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String>)
 }
 
 /// The shutdown is named, and clean when nothing failed.
-fn shutdown_oracle(
-    world: &World,
-    wire: &Wire,
-    journal: &[serde_json::Value],
-    violations: &mut Vec<String>,
-) {
+fn shutdown_oracle(world: &World, journal: &[serde_json::Value], violations: &mut Vec<String>) {
     let Some(stopped) = &world.stop_result else {
         violations.push("the run did not reach its stop".into());
         return;
     };
     let code = stopped.as_ref().err().map(|failure| failure.code);
-    if wire.panicked.is_empty() {
-        if let Some(code) = code {
-            violations.push(format!("a run with no failure stopped with {code}"));
-        }
-        if let Some(Err(failure)) = &world.coord_exit {
-            violations.push(format!("the coordinator failed: {}", failure.code));
-        }
-        if code.is_none() && !journal.iter().any(|row| row["kind"] == "stopped") {
-            violations.push("a clean stop journalled no stopped record".into());
-        }
-    } else if code != Some("delivery_shard_panicked") {
-        violations.push(format!("a shard panicked and the stop reported {code:?}"));
+    if let Some(code) = code {
+        violations.push(format!("a run with no failure stopped with {code}"));
+    }
+    if let Some(Err(failure)) = &world.coord_exit {
+        violations.push(format!("the coordinator failed: {}", failure.code));
+    }
+    if code.is_none() && !journal.iter().any(|row| row["kind"] == "stopped") {
+        violations.push("a clean stop journalled no stopped record".into());
     }
 }
 
@@ -1681,7 +1668,6 @@ fn judge_reopen(run: &Run, before: &DurableState, outcome: &mut SeedOutcome) {
 }
 
 fn transitions(
-    world: &World,
     wire: &Wire,
     journal: &[serde_json::Value],
     executed: &str,
@@ -1783,9 +1769,6 @@ fn transitions(
     if wire.fired.iter().any(|f| f.starts_with("refuse-result")) {
         reached.insert("capacity refusal applied");
     }
-    if wire.routed_acks > 0 {
-        reached.insert("ack routed to a shard");
-    }
     reached.extend(wire.reached.iter().copied());
     if !wire.inbound2.is_empty() {
         reached.insert("qos2 delivered");
@@ -1851,9 +1834,6 @@ fn transitions(
     if executed.lines().any(|l| l.starts_with("fault hold-inline")) {
         reached.insert("inline claims held");
     }
-    if matches!(&world.coord_exit, Some(Err(f)) if f.code == "delivery_shard_panicked") {
-        reached.insert("shard panic reported");
-    }
     if executed.lines().any(|l| l.starts_with("release-input ")) {
         reached.insert("held input released");
     }
@@ -1908,20 +1888,18 @@ fn persist(spec: &Spec, outcome: &SeedOutcome) -> String {
     let dir = failure_dir();
     let _ = std::fs::create_dir_all(&dir);
     let name = format!(
-        "{}{}{}{}{}-k{}-seed{}.replay",
+        "{}{}{}{}{}-seed{}.replay",
         spec.family.name(),
         if spec.faults { "-faults" } else { "" },
         if spec.undecided { "-undecided" } else { "" },
         if spec.stops { "-stops" } else { "" },
         if spec.single { "-single" } else { "" },
-        spec.k,
         outcome.seed
     );
     let path = dir.join(&name);
     let mut text = format!(
-        "# scheduler {SCHEDULER}, family {}, k {}, faults {}, seed {}\n# faults: {}\n# failures:\n",
+        "# scheduler {SCHEDULER}, family {}, faults {}, seed {}\n# faults: {}\n# failures:\n",
         spec.family.name(),
-        spec.k,
         spec.faults,
         outcome.seed,
         outcome.faults.join("; ")
@@ -1970,9 +1948,8 @@ pub(super) fn campaign(spec: Spec, seeds: std::ops::Range<u64>) -> (Vec<Failing>
         }
     }
     eprintln!(
-        "campaign {} k={} faults={} undecided={} seeds {}..{}: {} failing, {:.1}s",
+        "campaign {} faults={} undecided={} seeds {}..{}: {} failing, {:.1}s",
         spec.family.name(),
-        spec.k,
         spec.faults,
         spec.undecided,
         seeds.start,

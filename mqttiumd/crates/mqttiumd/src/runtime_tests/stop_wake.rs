@@ -46,7 +46,6 @@ fn a_stop_raised_after_the_last_cancel_check_signals_the_coordinator() {
         None,
         None,
         Limits::BOUNDED,
-        0,
         &mut StopWait::new(PATIENCE, events.clone(), Default::default(), stop.clone()),
         Vec::new(),
         None,
@@ -68,8 +67,8 @@ fn a_stop_raised_after_the_last_cancel_check_signals_the_coordinator() {
 /// coordinator waits with nothing else to do: the end wakes the
 /// coordinator, which finds the lane closed and fails the run
 /// (`accept_failed`) at once, not at whatever later event. As in the
-/// product, the waits are uncapped without delivery shards
-/// (`UNCAPPED_IDLE`) and an empty store's message-expiry sweep is skipped:
+/// product, the waits are uncapped (`UNCAPPED_IDLE`) and an empty store's
+/// message-expiry sweep is skipped:
 /// no timer ends the wait.
 #[test]
 fn an_acceptor_thread_that_ends_wakes_the_waiting_coordinator() {
@@ -123,7 +122,6 @@ fn an_acceptor_thread_that_ends_wakes_the_waiting_coordinator() {
         None,
         None,
         Limits::BOUNDED,
-        0,
         &mut StopWait::new(PATIENCE, events.clone(), Default::default(), stop.clone()),
         Vec::new(),
         None,

@@ -153,7 +153,7 @@ pub(crate) trait Driven: Send {
         0
     }
     /// `model-trace`: the connection, if it is recorded for a lifecycle
-    /// family (`shard-detach`).
+    /// family.
     #[cfg(feature = "model-trace")]
     fn family_core(&self) -> Option<std::sync::Arc<super::ConnCore>> {
         None
@@ -163,7 +163,7 @@ pub(crate) trait Driven: Send {
     fn planted_finished_first(&self) -> bool {
         false
     }
-    /// A hold of `retire` before it sets `finished` (`shard-detach`).
+    /// A hold of `retire` before it sets `finished`.
     #[cfg(test)]
     fn finish_hold(&self) -> Option<super::FinishHold> {
         None
@@ -214,8 +214,8 @@ pub(crate) struct Link {
 /// its actors steps. A replay steps an actor on its own thread while the
 /// transports run on the reactor threads: a run the step asked for (a
 /// close, a frame queued) would otherwise race the rest of the step, which
-/// may read what the run publishes (a task finished, a write receipt, an
-/// acknowledgement routed to a shard) or not, by real timing. While the
+/// may read what the run publishes (a task finished, a write receipt) or not,
+/// by real timing. While the
 /// gate is closed, a reactor that comes to run such a task leaves it out
 /// of its ready line and keeps it for the gate; opening the gate asks a
 /// run of each task kept, as the deferred readiness would. A run already
@@ -936,13 +936,8 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
     let task = entry.task;
     #[cfg(feature = "model-trace")]
     let run = task.trace_run();
-    // The coordinator's `closing` as this thread read it before the task
-    // ended: a read of `true` follows the coordinator's store.
     #[cfg(feature = "model-trace")]
-    let family = task.family_core().map(|core| {
-        let closing = core.is_closing();
-        (core, closing)
-    });
+    let family = task.family_core();
     #[cfg(test)]
     let planted = task.planted_finished_first();
     #[cfg(test)]
@@ -972,8 +967,8 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
         if run != 0 {
             crate::model_trace::hand_over(run);
         }
-        if let Some((core, closing)) = family {
-            core.trace_retired(closing);
+        if let Some(core) = family {
+            core.trace_retired();
             core.hand_over_family();
         }
     }
@@ -3097,8 +3092,7 @@ mod tests {
 
     /// A hold defers the wake-ups of its own producer only: a run asked by
     /// a thread that holds nothing wakes a silent reactor while another
-    /// thread keeps its hold (a delivery shard in the middle of its pass),
-    /// rather than waiting for that hold to end.
+    /// thread keeps its hold, rather than waiting for that hold to end.
     #[test]
     fn a_hold_of_another_thread_does_not_defer_a_signal() {
         let pool = Arc::new(Reactors::new(1).unwrap());
@@ -3700,7 +3694,7 @@ mod tests {
 #[cfg(all(loom, test))]
 mod loom_tests {
     use super::{ASKED, run_taken, run_wanted};
-    use crate::delivery_shard::loom_tests::model;
+    use crate::loom_model::model;
     use crate::sync::{Arc, AtomicBool, AtomicUsize, Condvar, Mutex, Ordering};
     use crate::wake::loom_tests::model_bounded;
 

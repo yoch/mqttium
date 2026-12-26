@@ -1,7 +1,7 @@
 //! The start and the end of a run: the paths the store and the journal
 //! may not share, the thread that accepts connections, the opening of
 //! the store, the owner and the listener, the readiness report, the loop
-//! of the runtime, and the shutdown of the writer and the shards.
+//! of the runtime, and the shutdown of the writer.
 
 use super::*;
 use crate::connection_limit::ConnectionLimit;
@@ -726,13 +726,13 @@ pub fn run(config: Config) -> Result<(), Failure> {
             .map_err(event_failure)?;
     }
     // The experimental single-owner mode (`configure_single_owner`) serves
-    // plain TCP without delivery shards: a library caller is refused here,
+    // plain TCP: a library caller is refused here,
     // before anything is opened, as the command line refuses it.
     let any_tls = config
         .listeners
         .iter()
         .any(|listener| !matches!(listener.transport, crate::config::ListenerTransport::Plain));
-    if crate::net::single_owner() && (any_tls || config.delivery_shards > 0) {
+    if crate::net::single_owner() && any_tls {
         let failure = Failure::plain("single_owner_unsupported");
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
@@ -817,14 +817,8 @@ pub fn run(config: Config) -> Result<(), Failure> {
         line = format!("{line}; {short}");
     }
     crate::console::err(format_args!("mqttiumd: limits: {line}"));
-    let delivery_shards = config
-        .delivery_shards
-        .min(crate::delivery_shard::MAX_DELIVERY_SHARDS);
-    let transit = crate::stored_memory::Transit::at_start(
-        config.settings.transit_messages_limit,
-        delivery_shards,
-    )
-    .map_err(|failure| refused(&events, failure))?;
+    let transit = crate::stored_memory::Transit::at_start(config.settings.transit_messages_limit)
+        .map_err(|failure| refused(&events, failure))?;
     limits.settings.outgoing_bytes = transit.outgoing();
     limits.settings.arriving_bytes = transit.arriving();
     limits.settings.accepting_bytes = transit.accepting();
@@ -837,7 +831,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     let use_direct = matches!(
         config.storage_mode,
         crate::writer::StorageMode::Volatile { .. }
-    ) && delivery_shards == 0;
+    );
     // The writer's store serves its retained replay under the policy, with
     // `check_retain_source` (record 0081).
     let store_access = config
@@ -892,7 +886,6 @@ pub fn run(config: Config) -> Result<(), Failure> {
             Some(boot),
             security,
             limits,
-            0,
             &mut stop,
             config.auth.clone(),
             config.access.clone(),
@@ -909,7 +902,6 @@ pub fn run(config: Config) -> Result<(), Failure> {
         policy,
         config.require_existing_db,
         config.storage_mode,
-        delivery_shards,
         store_access,
         config.settings.log_checkpoint_bytes,
         store_limits,
@@ -925,7 +917,6 @@ pub fn run(config: Config) -> Result<(), Failure> {
         None,
         security,
         limits,
-        delivery_shards,
         &mut stop,
         config.auth,
         config.access.clone(),
@@ -972,10 +963,9 @@ fn beside<T>(mut look: impl FnMut() + Send, work: impl FnOnce() -> T) -> T {
 /// Stop has nothing to answer for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct StopSteps {
-    /// Every delivery shard thread was joined (vacuous without shards).
+    /// Compatibility marker for a shutdown step that is now vacuous.
     pub(super) shards_joined: bool,
-    /// The coordinator asked the writer to stop: from here on no shard can
-    /// submit to the writer.
+    /// The coordinator asked the writer to stop.
     pub(super) requested: bool,
     /// The writer's request lane took `Request::Stop`, behind the work it
     /// had already accepted.
@@ -1012,16 +1002,6 @@ impl StopSteps {
     }
 }
 
-/// The coordinator's record of a step of the writer's stop, with the
-/// closed shard lanes counted on the lanes.
-fn trace_writer_step(action: &'static str, writer: &Writer) -> crate::model_trace::Record {
-    crate::model_trace::Record::new(
-        crate::model_trace::Actor::Coord,
-        action,
-        json!({ "closed": writer.closed_shard_lanes() }),
-    )
-}
-
 /// The end of a run on the writer thread: the writer is stopped after the
 /// work it accepted, joined, and `stopped` is journalled only for a clean
 /// release.
@@ -1034,9 +1014,6 @@ pub(super) fn finish_threaded(
 ) -> Result<(), Failure> {
     let mut stop = StopWait::for_test(events, stop_bound_for_test());
     stop.follow(&StoreHandle::Threaded(writer));
-    if matches!(&result, Err(failure) if failure.code == SHARD_DEADLINE) {
-        stop.given_up();
-    }
     finish_threaded_within(writer, events, cancel, result, &mut stop)
 }
 
@@ -1061,31 +1038,14 @@ pub(super) fn finish_threaded_within(
     let mut steps = StopSteps::default();
     // A phase left incomplete was reported: the writer joining after it
     // does not make the stop clean.
-    let shard_left = matches!(&result, Err(failure) if failure.code == SHARD_DEADLINE);
     let whole = stop.is_clean();
-    if !shard_left {
-        steps.reach(events, "shards_joined");
-    }
+    steps.reach(events, "shards_joined");
     steps.reach(events, "writer_stop_requested");
-    crate::model_trace::emit(|| Some(trace_writer_step("WriterRequestStop", writer)));
-    // Closed before Stop can be accepted: a shard's submission either
-    // precedes Stop in the writer's lanes or is refused.
-    writer.close_shard_lanes();
     // Stop is queued after already accepted work. No accepted command is called rejected.
     let drain = |writer: &mut Writer, steps: &mut StopSteps| {
         while let Ok(response) = writer.receiver.try_recv() {
             if matches!(response, Response::Stopped) {
                 steps.reach(events, "writer_stop_consumed");
-                crate::model_trace::emit(|| {
-                    Some(
-                        crate::model_trace::Record::new(
-                            crate::model_trace::Actor::Coord,
-                            "StoppedRead",
-                            json!({}),
-                        )
-                        .recv(crate::model_trace::Cause::Named("writer-stopped".into())),
-                    )
-                });
             }
         }
         while writer.control_receiver.try_recv().is_ok() {}
@@ -1093,28 +1053,15 @@ pub(super) fn finish_threaded_within(
     while !writer.is_finished() && stop.goes_on(writer.ending.steps(), 1) {
         if !steps.accepted && writer.sender.try_send(Request::Stop).is_ok() {
             steps.reach(events, "writer_stop_accepted");
-            crate::model_trace::emit(|| {
-                Some(
-                    trace_writer_step("WriterAcceptStop", writer)
-                        .send(crate::model_trace::Cause::Named("writer-stop".into())),
-                )
-            });
         }
         drain(writer, &mut steps);
-        crate::delivery_shard::stop_wait_pause();
+        stop_wait_pause();
     }
     #[cfg(test)]
     if let Some(seam) = AT_WRITER_DEADLINE.with(|seam| seam.borrow_mut().take()) {
         seam(writer);
     }
     if !writer.is_finished() {
-        crate::model_trace::emit(|| {
-            Some(crate::model_trace::Record::new(
-                crate::model_trace::Actor::Coord,
-                "CoordWriterIncomplete",
-                json!({ "code": "writer_deadline" }),
-            ))
-        });
         let _ = events.emit(
             "shutdown_incomplete",
             json!({"details":{"code":"writer_deadline","accepted_outcome":"unknown"}}),
@@ -1125,13 +1072,6 @@ pub(super) fn finish_threaded_within(
         return result.and(Err(Failure::plain("writer_shutdown_deadline")));
     }
     let writer_result = writer.join_finished();
-    crate::model_trace::emit(|| {
-        Some(crate::model_trace::Record::new(
-            crate::model_trace::Actor::Coord,
-            "WriterJoin",
-            json!({ "result": if writer_result.is_ok() { "ok" } else { "err" } }),
-        ))
-    });
     // The answer to Stop may still be in the lane of the writer that ended:
     // read once it is joined, so every reply it published is seen, even
     // one published after the last read of the loop.
@@ -1142,12 +1082,11 @@ pub(super) fn finish_threaded_within(
     let writer_result = settle_journal(events, writer_result);
     if writer_result.is_ok() && clean && whole {
         let stopped = journal_stopped(events);
-        crate::model_trace::emit(|| stopped.is_err().then(|| trace_report(false, false)));
         if let Err(failure) = stopped {
             // The first refusal stays the run's result.
             return result.and(Err(failure));
         }
-    } else if writer_result.is_ok() && !clean && !shard_left {
+    } else if writer_result.is_ok() && !clean {
         // The writer ended without answering the Stop it was given: what it
         // had accepted before it is not known to be done.
         let _ = events.emit(
@@ -1157,30 +1096,9 @@ pub(super) fn finish_threaded_within(
         return result.and(Err(Failure::plain("writer_stop_unconsumed")));
     }
     // Here `stopped` was written exactly when the stop was clean.
-    crate::model_trace::emit(|| {
-        Some(trace_report(
-            writer_result.is_ok() && clean && whole,
-            result.is_ok() && writer_result.is_ok(),
-        ))
-    });
     result.and(writer_result)
 }
 
-/// The coordinator's record of the outcome `finish_threaded` returns:
-/// whether the journal's `stopped` record was written, and whether the
-/// result is a success. Only both make a clean outcome.
-fn trace_report(stopped_journalled: bool, result_ok: bool) -> crate::model_trace::Record {
-    let clean = stopped_journalled && result_ok;
-    crate::model_trace::Record::new(
-        crate::model_trace::Actor::Coord,
-        "CoordReport",
-        json!({
-            "outcome": if clean { "clean" } else { "incomplete" },
-            "stopped_journalled": stopped_journalled,
-            "result": if result_ok { "ok" } else { "err" },
-        }),
-    )
-}
 /// How long an acceptor waits before it accepts again after a failure that
 /// passes. Without descriptors `accept` fails at once, whether a client
 /// waits or not: the pause keeps the thread from spinning, and bounds how
@@ -1946,28 +1864,6 @@ thread_local! {
 #[cfg(test)]
 pub(super) type WriterDeadlineSeam = Box<dyn FnOnce(&Writer)>;
 
-/// What a test does to the shards of a run (`BEFORE_SHARD_STOP`).
-#[cfg(test)]
-pub(super) type ShardStopSeam = Box<dyn FnOnce(&mut crate::delivery_shard::ShardPool)>;
-
-#[cfg(test)]
-thread_local! {
-    /// What a test does to the shards of the `run_inner` of its thread
-    /// once the run is cancelled, right before they are stopped.
-    pub(super) static BEFORE_SHARD_STOP: std::cell::RefCell<Option<ShardStopSeam>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn before_shard_stop(
-    mut pool: crate::delivery_shard::ShardPool,
-) -> crate::delivery_shard::ShardPool {
-    if let Some(seam) = BEFORE_SHARD_STOP.with(|seam| seam.borrow_mut().take()) {
-        seam(&mut pool);
-    }
-    pool
-}
-
 /// What a test does on the serving loop of a run once that loop has read
 /// the cancel flag clear and before it reads the acceptor's lane.
 #[cfg(test)]
@@ -2571,7 +2467,6 @@ pub(super) fn run_inner(
     direct_boot: Option<Boot>,
     security: Option<Security>,
     limits: Limits,
-    delivery_shards: usize,
 ) -> Result<(), Failure> {
     run_inner_with(
         Endpoint::single(*listen, security.as_ref()),
@@ -2582,7 +2477,6 @@ pub(super) fn run_inner(
         direct_boot,
         security,
         limits,
-        delivery_shards,
         &mut StopWait::for_test(events, stop_bound_for_test()),
         Vec::new(),
         None,
@@ -2604,7 +2498,6 @@ pub(super) fn run_inner_with(
     direct_boot: Option<Boot>,
     security: Option<Security>,
     limits: Limits,
-    delivery_shards: usize,
     stop: &mut StopWait,
     auth: Vec<crate::auth::gate::ListenerAuth>,
     access: Option<mqttiumd_contract::access::SharedAccess>,
@@ -2613,13 +2506,12 @@ pub(super) fn run_inner_with(
 ) -> Result<(), Failure> {
     let _ = &hooks;
     stop.follow(&writer);
-    // The single-owner prototype serves plain TCP without delivery shards
+    // The single-owner prototype serves plain TCP
     // (the command line refuses the rest; a library caller is refused here).
     if crate::net::single_owner()
         && (endpoints
             .iter()
-            .any(|endpoint| endpoint.runtime.tls.is_some())
-            || delivery_shards > 0)
+            .any(|endpoint| endpoint.runtime.tls.is_some()))
     {
         return Err(Failure::plain("single_owner_unsupported"));
     }
@@ -2651,16 +2543,7 @@ pub(super) fn run_inner_with(
     let sqlite = boot.sqlite.clone();
     let storage_mode = boot.storage_mode;
     let capacities = *limits.capacities();
-    let mut runtime = runtime_on_boot(
-        writer,
-        boot,
-        wake,
-        hooks,
-        events,
-        security,
-        limits,
-        delivery_shards,
-    )?;
+    let mut runtime = runtime_on_boot(writer, boot, wake, hooks, events, security, limits)?;
     if !auth.is_empty() {
         runtime.auth = crate::auth::gate::AuthState::new(auth, limits.settings.bounds.connect)
             .with_per_source(limits.settings.auth_per_source);
@@ -2784,53 +2667,6 @@ pub(super) fn run_inner_with(
         }
         advanced();
         reconcile_at_startup(&mut runtime, &cancel, &manager)?;
-        if delivery_shards > 0 {
-            check_startup_cancel(&cancel)?;
-            let shard_limits = runtime
-                .owner
-                .shard_limits()
-                .ok_or_else(|| Failure::plain("shard_limits_missing"))?;
-            let mut outboxes = Vec::with_capacity(delivery_shards);
-            for i in 1..=delivery_shards {
-                let ob = runtime
-                    ._authority
-                    .create_outbox(
-                        LogicalOwnerId::new(i as u64),
-                        NonZeroUsize::new(limits.effect_box).expect("nonzero"),
-                        nz(64),
-                    )
-                    .map_err(|_| Failure::plain("shard_outbox_creation"))?;
-                outboxes.push(ob);
-            }
-            let store_handles = match &mut runtime.writer {
-                StoreHandle::Threaded(w) => w.take_shard_handles(),
-                StoreHandle::Direct(_) => {
-                    return Err(Failure::plain("shard_requires_threaded_writer"));
-                }
-            };
-            let pool = crate::delivery_shard::ShardPool::spawn(
-                outboxes,
-                store_handles,
-                shard_limits,
-                (runtime.access.clone(), runtime.owner.access_revision()),
-                runtime.owner.hand_over_claims(),
-                limits,
-                events.clone(),
-                runtime.clock.clone(),
-                runtime.wake.clone(),
-                cancel.clone(),
-            );
-            match pool {
-                Ok(pool) => runtime.set_shards(Some(pool)),
-                Err(spawn) => {
-                    // The shards already running are stopped with the
-                    // pool at the end of the run: joined, or reported
-                    // left running.
-                    runtime.set_shards(spawn.started.map(|pool| *pool));
-                    return Err(spawn.failure);
-                }
-            }
-        }
         announce_clocks(&mut runtime, events, limits, collect_closed)?;
         if let Some(sqlite) = &sqlite {
             events
@@ -2953,6 +2789,8 @@ pub(super) fn run_inner_with(
             },
         });
         if let Some(details) = readiness["details"].as_object_mut() {
+            // Keep the ready event compatible with existing journal readers.
+            details.insert("delivery_shards".into(), json!(0));
             details.insert("storage_mode".into(), json!(storage_mode.mode_name()));
             details.insert(
                 "durability_guarantee".into(),
@@ -2962,7 +2800,6 @@ pub(super) fn run_inner_with(
                 "snapshot_interval_secs".into(),
                 json!(storage_mode.snapshot_interval_secs()),
             );
-            details.insert("delivery_shards".into(), json!(delivery_shards));
             // The handshake budget of each TLS listener and its bound, when
             // the run has one (records 0067, 0082).
             if runtime.listeners.iter().any(|l| l.tls.is_some()) {
@@ -3074,34 +2911,26 @@ pub(super) fn run_inner_with(
         // journal.
         events.wait_for_the_file();
         runtime.serves(&manager);
-        // The line names the serving mode and why it was chosen. The
-        // sharded mode has no model of its own protocol yet and known open
-        // conditions (record 0066): the operator is told. So is the
-        // single-owner mode: no model of its pass and of its owner's wake.
         let mode = if crate::net::single_owner() {
             "single-owner experimental"
         } else {
             "threaded"
         };
         let reason = crate::net::io_mode_reason();
-        let shards = if delivery_shards > 0 {
-            format!(", io={mode} ({reason}), delivery_shards={delivery_shards} experimental")
-        } else {
-            format!(", io={mode} ({reason})")
-        };
+        let io = format!(", io={mode} ({reason})");
         match storage_mode {
             crate::writer::StorageMode::Durable => {
-                crate::console::out(format_args!("mqttiumd ready {address} ({profile}{shards})"));
+                crate::console::out(format_args!("mqttiumd ready {address} ({profile}{io})"));
             }
             crate::writer::StorageMode::Log => {
                 crate::console::out(format_args!(
-                    "mqttiumd ready {address} ({profile}, storage=log, durability={}{shards})",
+                    "mqttiumd ready {address} ({profile}, storage=log, durability={}{io})",
                     storage_mode.durability_guarantee()
                 ));
             }
             crate::writer::StorageMode::Volatile { .. } => {
                 crate::console::out(format_args!(
-                    "mqttiumd ready {address} ({profile}, storage=volatile, durability={}{shards})",
+                    "mqttiumd ready {address} ({profile}, storage=volatile, durability={}{io})",
                     storage_mode.durability_guarantee()
                 ));
             }
@@ -3217,25 +3046,9 @@ pub(super) fn run_inner_with(
     if socket_result.is_ok() {
         step(events, "transports_closed");
     }
-    let (shard_result, masked_shard_fault) = if let Some(pool) = runtime.take_shards() {
-        #[cfg(test)]
-        let pool = before_shard_stop(pool);
-        pool.shutdown_reporting(stop)
-    } else {
-        (Ok(()), None)
-    };
-    // What was counted since the last summary, the stop of the shards
-    // included, is not lost at the end.
     runtime.local_tallies.add_into_shared();
     let flushed = runtime.events.flush_tallies().map_err(event_failure);
-    run_outcome(
-        events,
-        result,
-        session_result,
-        socket_result,
-        (shard_result, masked_shard_fault),
-        flushed,
-    )
+    run_outcome(result, session_result, socket_result, flushed)
 }
 
 /// The runtime a run starts from the writer's boot: the owner and its
@@ -3251,19 +3064,11 @@ pub(super) fn runtime_on_boot<'a>(
     events: &Events,
     security: Option<Security>,
     limits: Limits,
-    delivery_shards: usize,
 ) -> Result<Runtime<'a>, Failure> {
     let _ = &hooks;
     let epoch = boot.grant.epoch();
     let incarnation = boot.grant.incarnation();
-    let total_owners = NonZeroU32::new(
-        u32::try_from(delivery_shards)
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| Failure::plain("authority_allocation"))?,
-    )
-    .ok_or_else(|| Failure::plain("authority_allocation"))?;
-    let mut authority = OwnerAuthority::from_grant(boot.grant, total_owners)
+    let mut authority = OwnerAuthority::from_grant(boot.grant, NonZeroU32::MIN)
         .map_err(|_| Failure::plain("authority_allocation"))?;
     let outbox = authority
         .create_outbox(
@@ -3325,9 +3130,6 @@ pub(super) fn runtime_on_boot<'a>(
     let enable_inline_claims = true;
     if enable_inline_claims {
         owner.enable_inline_claims();
-    }
-    if delivery_shards > 0 {
-        owner.enable_delegated_deliveries();
     }
     let mut session_revisions = SegmentedMap::with_limit(sessions);
     for s in boot.sessions.values() {
@@ -3413,11 +3215,9 @@ pub(super) fn runtime_on_boot<'a>(
         expiry_timers,
         lifecycle: super::lifecycle_queue::waiting::LifecycleQueue::default(),
         last_expiry_inventory: None,
-        owner,
+        #[cfg(test)]
         _authority: authority,
-        shards: None,
-        shard_notices: Vec::new(),
-        pending_suback_notify: SegmentedSet::with_limit(sessions),
+        owner,
         incarnation,
         epoch,
         writer,
@@ -3447,8 +3247,7 @@ pub(super) fn runtime_on_boot<'a>(
         closing_generations: BTreeMap::new(),
         incumbents: SegmentedMap::with_limit(sessions),
         will_reads: None,
-        // No request in flight yet, and no delivery shards before
-        // `set_shards`: the pages' share is reserved whole.
+        // Reserve the full quota before accepting a request.
         writer_pending: page_quota(limits.in_flight),
         last_will_deferred: None,
         next_session_request: 0,
@@ -3464,8 +3263,6 @@ pub(super) fn runtime_on_boot<'a>(
         sink_output_ended: Vec::new(),
         sink_mark_pending: Vec::new(),
         sink_work_targets: Vec::new(),
-        sink_attach_ready: Vec::new(),
-        sink_suback_ready: Vec::new(),
         inputs: Ordered::default(),
         ack_inputs: Ordered::default(),
         ack_streak: 0,
@@ -3640,42 +3437,14 @@ pub(super) fn release_at_stop(
     Ok(())
 }
 
-/// The outcome of a run once its sessions, transports and shards have
-/// stopped, before the writer's: a shard left running is the outcome, any
-/// earlier failure journalled after it; otherwise the first failure in the
-/// order of the stop, the run's own first.
+/// Keep the first failure in shutdown order, starting with the run itself.
 pub(super) fn run_outcome(
-    events: &Events,
     result: Result<(), Failure>,
     session_result: Result<(), Failure>,
     socket_result: Result<(), Failure>,
-    shards: (Result<(), Failure>, Option<Failure>),
     flushed: Result<(), Failure>,
 ) -> Result<(), Failure> {
-    let (shard_result, masked_shard_fault) = shards;
-    match shard_result {
-        // A shard left running is the outcome of the run: its thread may
-        // still hold accepted work. An earlier failure is journalled first,
-        // and so is the fault of a shard that was joined.
-        Err(failure) if failure.code == SHARD_DEADLINE => {
-            let _ = events.emit(
-                "shutdown_incomplete",
-                json!({"details":{"code":"shard_deadline","accepted_outcome":"unknown"}}),
-            );
-            if let Some(joined) = masked_shard_fault {
-                let _ = events.emit("startup_or_runtime_refused", joined.fields());
-            }
-            if let Err(earlier) = result.and(session_result).and(socket_result).and(flushed) {
-                let _ = events.emit("startup_or_runtime_refused", earlier.fields());
-            }
-            Err(failure)
-        }
-        shard_result => result
-            .and(session_result)
-            .and(shard_result)
-            .and(socket_result)
-            .and(flushed),
-    }
+    result.and(session_result).and(socket_result).and(flushed)
 }
 
 /// The refusals of a start whose store completed no step for its bound.
@@ -3687,9 +3456,6 @@ const STORE_GAVE_NO_ANSWER: [&str; 6] = [
     "receipt_registration_deadline",
     "startup_reconcile_deadline",
 ];
-
-/// The failure of a run that left a shard thread running.
-const SHARD_DEADLINE: &str = "shard_shutdown_deadline";
 
 /// Tests: the coordinator steps a single-owner pass may take
 /// (`OWNER_STEPS`).
@@ -4161,5 +3927,38 @@ mod loom_tests {
             "runtime::start::loom_tests::loom_acceptor_lane_end_dropped_before_sender_misses_disconnect",
             || end(Variant::EndBeforeSender, 0, false),
         );
+    }
+}
+#[cfg(test)]
+thread_local! {
+    /// What a test runs in place of one 2 ms sleep of a stop wait of its
+    /// thread (`stop_wait_pause`): a replay steps its actors there.
+    pub(crate) static STOP_WAIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One poll interval of a stop wait: the coordinator waiting for the writer
+/// to finish sleeps 2 ms between two checks.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn stop_wait_pause() {
+    thread::sleep(Duration::from_millis(2));
+}
+
+/// One poll interval of a stop wait, or what a test runs in its place.
+#[cfg(test)]
+pub(crate) fn stop_wait_pause() {
+    let seam = STOP_WAIT.with(|seam| seam.borrow_mut().take());
+    match seam {
+        Some(mut seam) => {
+            seam();
+            STOP_WAIT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(seam);
+                }
+            });
+        }
+        None => thread::sleep(Duration::from_millis(2)),
     }
 }

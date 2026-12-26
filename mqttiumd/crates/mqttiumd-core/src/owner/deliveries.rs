@@ -465,10 +465,6 @@ impl SessionDeliveries {
         self.behind.is_some()
     }
 
-    pub(super) fn used_pi_mask(&self) -> [u64; PI_BITMAP_WORDS] {
-        self.used_pi_mask
-    }
-
     /// `loaded` bytes come and `gone` ones go.
     fn count(&mut self, loaded: u64, gone: u64) {
         self.loaded = self.loaded.saturating_add(loaded).saturating_sub(gone);
@@ -1233,18 +1229,6 @@ impl Deliveries {
         Ok(())
     }
 
-    /// Takes every row out, in no order.
-    pub(super) fn take_all(&mut self) -> alloc::vec::Vec<Delivery> {
-        let taken: alloc::vec::Vec<_> = self.rows.iter().map(|(i, d)| (i, d.clone())).collect();
-        taken
-            .into_iter()
-            .map(|(index, delivery)| {
-                self.remove(index);
-                delivery
-            })
-            .collect()
-    }
-
     pub(super) fn remove(&mut self, index: usize) {
         self.released += 1;
         let row = &self.rows[index];
@@ -1623,21 +1607,6 @@ impl Deliveries {
         self.released
     }
 
-    /// Whether a delivery of `session` waits for a page to bring the content
-    /// that `connection` is to be sent. O(rows of the session).
-    pub(super) fn wants_content(
-        &self,
-        session: SessionId,
-        connection: ConnectionGeneration,
-    ) -> bool {
-        self.by_session.get(&session).is_some_and(|sd| {
-            sd.all.iter().any(|index| {
-                let d = &self.rows[index];
-                !d.retired && d.wants_content(connection)
-            })
-        })
-    }
-
     /// Whether a delivery of `session` lacks the content its next connection
     /// is to be sent. O(rows of the session).
     pub(super) fn lacks_content(&self, session: SessionId) -> bool {
@@ -1802,9 +1771,9 @@ impl Deliveries {
     }
 
     /// The `Qos0Ready` rows that `retire_session(session)` and
-    /// `close_generation(generation)` would drain: the drops a shard
-    /// detach, attach or retire publishes, counted before anything changes.
-    /// Reads the deliveries held for `generation` and those of `session`.
+    /// `close_generation(generation)` would drain, counted before anything
+    /// changes. Reads the deliveries held for `generation` and those of `session`.
+    #[cfg(test)]
     pub(super) fn qos0_ready_drops(
         &self,
         session: Option<SessionId>,
@@ -1968,6 +1937,7 @@ impl Deliveries {
     }
 
     /// The last row of the session of `delivery` before it.
+    #[cfg(test)]
     pub(super) fn row_before(&self, delivery: &Delivery) -> Option<WorkCursor> {
         let rows = self.by_session.get(&delivery.target)?;
         rows.all

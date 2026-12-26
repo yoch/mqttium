@@ -196,10 +196,8 @@ impl ExactBucket {
     }
 }
 
-/// The access policy the selection reads: allow-all until the coordinator
-/// sets one (`Owner::set_access`). A delivery shard is built under the one in
-/// force (`Owner::new_delivery_shard`) and given the later ones
-/// (`Owner::shard_set_access`). With it, whether it lets every client write every topic
+/// The access policy the selection reads: allow-all until the runtime
+/// sets one (`Owner::set_access`). With it, whether it lets every client write every topic
 /// (`AccessCheck::writes_everything`), read once from the immutable
 /// snapshot by `Access::new`, through which every policy is installed.
 pub(super) struct Access(crate::contract::access::SharedAccess, bool);
@@ -820,17 +818,6 @@ impl Owner {
     #[must_use]
     pub fn access_revision(&self) -> u64 {
         self.route_index.access_revision
-    }
-
-    /// Installs on a delivery shard's owner, which routes nothing, the
-    /// policy the coordinator installed as `revision`.
-    pub fn shard_set_access(
-        &mut self,
-        policy: crate::contract::access::SharedAccess,
-        revision: u64,
-    ) {
-        self.route_index.access = Access::new(policy);
-        self.route_index.access_revision = revision;
     }
 
     /// Whether `session` is held and may read `topic` under the policy in

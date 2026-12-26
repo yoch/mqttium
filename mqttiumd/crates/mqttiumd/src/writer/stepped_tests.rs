@@ -18,9 +18,9 @@ fn directory(name: &str) -> PathBuf {
     dir
 }
 
-/// A writer built as `spawn_configured_sharded` builds it, on a durable
+/// A writer built as `spawn_configured` builds it, on a durable
 /// SQLite store in `dir` with no hooks directory, without its thread.
-fn stepped(dir: &Path, require_existing: bool, extra_owners: usize) -> (Writer, WriterStart) {
+fn stepped(dir: &Path, require_existing: bool) -> (Writer, WriterStart) {
     let clock = Arc::new(SystemClock::new().unwrap());
     Writer::stepped(
         dir.join("store.sqlite"),
@@ -31,7 +31,6 @@ fn stepped(dir: &Path, require_existing: bool, extra_owners: usize) -> (Writer, 
         None,
         require_existing,
         StorageMode::Durable,
-        extra_owners,
     )
     .unwrap()
 }
@@ -42,7 +41,7 @@ fn stepped(dir: &Path, require_existing: bool, extra_owners: usize) -> (Writer, 
 #[test]
 fn a_stepped_writer_starts_one_explicit_step_at_a_time() {
     let dir = directory("start-up");
-    let (writer, start) = stepped(&dir, false, 0);
+    let (writer, start) = stepped(&dir, false);
     assert!(
         matches!(writer.boot.try_recv(), Err(TryRecvError::Empty)),
         "no boot before the start-up step"
@@ -89,7 +88,7 @@ fn a_stepped_writer_starts_one_explicit_step_at_a_time() {
 #[test]
 fn a_stepped_writer_reports_a_failed_start_up_through_its_boot() {
     let dir = directory("no-store");
-    let (writer, start) = stepped(&dir, true, 2);
+    let (writer, start) = stepped(&dir, true);
     assert!(start.boot().is_none(), "no loop without a store");
     assert!(
         matches!(writer.boot.try_recv(), Ok(Err(_))),
@@ -99,8 +98,8 @@ fn a_stepped_writer_reports_a_failed_start_up_through_its_boot() {
 }
 
 /// A booted stepped writer whose first pass found nothing and waits.
-fn booted(dir: &Path, extra_owners: usize) -> (Writer, WriterLoop, Boot) {
-    let (writer, start) = stepped(dir, false, extra_owners);
+fn booted(dir: &Path) -> (Writer, WriterLoop, Boot) {
+    let (writer, start) = stepped(dir, false);
     let mut writer_loop = start.boot().expect("the store opens");
     let boot = writer.boot.try_recv().unwrap().unwrap();
     assert!(matches!(
@@ -116,7 +115,7 @@ fn booted(dir: &Path, extra_owners: usize) -> (Writer, WriterLoop, Boot) {
 #[test]
 fn the_writer_publishes_stopped_before_it_exits() {
     let dir = directory("two-pass-stop");
-    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, _boot) = booted(&dir);
     assert!(writer.sender.try_send(Request::Stop).is_ok());
     assert!(writer_loop.requests.take());
     assert!(
@@ -145,7 +144,7 @@ fn the_writer_publishes_stopped_before_it_exits() {
 #[test]
 fn a_quiet_enqueue_leaves_the_writer_asleep_until_its_kick() {
     let dir = directory("quiet-kick");
-    let (writer, start) = stepped(&dir, false, 0);
+    let (writer, start) = stepped(&dir, false);
     let mut writer_loop = start.boot().expect("the store opens");
     let _boot = writer.boot.try_recv().unwrap().unwrap();
     let idle = match writer_loop.turn() {
@@ -194,7 +193,7 @@ fn a_quiet_enqueue_leaves_the_writer_asleep_until_its_kick() {
 #[test]
 fn an_idle_writer_on_a_clean_store_waits_for_a_request_only() {
     let dir = directory("idle-clean");
-    let (_writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let (_writer, mut writer_loop, _boot) = booted(&dir);
     let _ = writer_loop.requests.take();
     assert_eq!(
         writer_loop.turn().wait_bound(),
@@ -223,7 +222,6 @@ fn an_idle_writer_with_file_controls_polls_them_every_millisecond() {
         None,
         false,
         StorageMode::Durable,
-        0,
     )
     .unwrap();
     let mut writer_loop = start.boot().expect("the store opens");
@@ -242,7 +240,7 @@ fn an_idle_writer_with_file_controls_polls_them_every_millisecond() {
 #[test]
 fn an_owner_that_drops_its_senders_signals_the_writer_which_exits() {
     let dir = directory("dropped-owner");
-    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, _boot) = booted(&dir);
     let _ = writer_loop.requests.take();
     drop(writer);
     assert!(
@@ -387,9 +385,9 @@ fn page(boot: &Boot, seq: u64) -> Request {
 #[test]
 fn a_command_waits_for_one_page_however_many_were_asked_for_before_it() {
     const PAGES: u64 = 2 * GROUP as u64;
-    for shards in [0, 1] {
+    {
         let dir = directory("pages");
-        let (writer, mut writer_loop, boot) = booted(&dir, shards);
+        let (writer, mut writer_loop, boot) = booted(&dir);
         COMMIT_TAKES.set(Some(Duration::ZERO));
         let send = |request| assert!(writer.sender.try_send(request).is_ok());
         (1_001..=1_000 + PAGES).for_each(|seq| send(page(&boot, seq)));
@@ -398,7 +396,7 @@ fn a_command_waits_for_one_page_however_many_were_asked_for_before_it() {
             send(persist(session_open(operation(&boot, 0, seq)), None));
             assert!(matches!(writer_loop.turn(), WriterTurn::Again));
         }
-        assert_eq!(answers(&writer), "cpcp", "{shards} shards");
+        assert_eq!(answers(&writer), "cpcp");
 
         // However slow a commit is, the pages after it do not take as long.
         COMMIT_TAKES.set(Some(Duration::from_secs(3600)));
@@ -424,9 +422,9 @@ fn a_command_waits_for_one_page_however_many_were_asked_for_before_it() {
 /// as the others do, and so does what comes behind it.
 #[test]
 fn a_command_to_many_receivers_waits_for_one_page_too() {
-    for shards in [0, 1] {
+    {
         let dir = directory("pages-wide");
-        let (writer, mut writer_loop, boot) = booted(&dir, shards);
+        let (writer, mut writer_loop, boot) = booted(&dir);
         COMMIT_TAKES.set(Some(Duration::ZERO));
         let send = |request| assert!(writer.sender.try_send(request).is_ok());
         (1_001..=1_008).for_each(|seq| send(page(&boot, seq)));
@@ -436,7 +434,7 @@ fn a_command_to_many_receivers_waits_for_one_page_too() {
         for _ in 1..=4 {
             assert!(matches!(writer_loop.turn(), WriterTurn::Again));
         }
-        assert_eq!(answers(&writer), "pcpcp", "{shards} shards");
+        assert_eq!(answers(&writer), "pcpcp");
         COMMIT_TAKES.set(None);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -448,7 +446,7 @@ fn a_command_to_many_receivers_waits_for_one_page_too() {
 #[test]
 fn a_parked_control_answer_is_published_once_its_owner_frees_one_place() {
     let dir = directory("parked-control");
-    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, _boot) = booted(&dir);
     for _ in 0..=CONTROL_QUEUE {
         while writer
             .control_sender
@@ -486,7 +484,7 @@ fn a_parked_control_answer_is_published_once_its_owner_frees_one_place() {
 #[test]
 fn a_parked_answer_is_published_once_its_owner_frees_one_place() {
     let dir = directory("parked-ordinary");
-    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, _boot) = booted(&dir);
     let client = SharedBytes::copy_from(b"parked", MAX_CLIENT).unwrap();
     let total = 2 * QUEUE as u64 + 1;
     let mut sent = 0;
@@ -535,7 +533,7 @@ fn a_parked_answer_is_published_once_its_owner_frees_one_place() {
 #[test]
 fn a_full_request_lane_signals_its_owner_once_the_writer_takes_from_it() {
     let dir = directory("full-requests");
-    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, _boot) = booted(&dir);
     let client = SharedBytes::copy_from(b"full", MAX_CLIENT).unwrap();
     let mut sent = 0;
     while writer
@@ -583,7 +581,6 @@ fn a_dirty_volatile_snapshot_is_taken_at_its_deadline_and_a_clean_store_sleeps()
         StorageMode::Volatile {
             snapshot_interval: Some(interval),
         },
-        0,
     )
     .unwrap();
     let mut writer_loop = start.boot().expect("the store opens");
@@ -668,14 +665,7 @@ fn a_dirty_volatile_snapshot_is_taken_at_its_deadline_and_a_clean_store_sleeps()
     let _ = std::fs::remove_dir_all(dir);
 }
 
-// R3: the writer alone, with two delivery shard lanes, on a real SQLite
-// store and no hooks directory, so its groups are the product's.
-//
-// What it shows: for the schedules below, the members of each group and
-// their order are the product's lane selection (shard lanes first,
-// round-robin from `shard_rr`, which moves on every pass; then the
-// coordinator; the coordinator's reserve when the shard lanes could fill
-// the group), and no member's answer is visible to its owner at the last
+// R3 checks FIFO groups on SQLite. No answer is visible at the last
 // point before the store call, after which every answer arrives, in its
 // owner's order, with its operation established in the store. What it does
 // not show: fairness between owners over time, under any other schedule,
@@ -735,27 +725,26 @@ struct Observed {
 impl Observed {
     /// Numbers a new observation and reads every answer the owners can
     /// see now under it.
-    fn observe(&mut self, writer: &Writer, shards: &[ShardStoreHandle], seen: Seen) -> usize {
+    fn observe(&mut self, writer: &Writer, seen: Seen) -> usize {
         let event = self.next_event;
         self.next_event += 1;
-        let receivers = std::iter::once(&writer.receiver).chain(shards.iter().map(|s| &s.receiver));
-        for (owner, receiver) in receivers.enumerate() {
-            while let Ok(response) = receiver.try_recv() {
-                let Response::Store {
-                    operation, reply, ..
-                } = response
-                else {
-                    panic!("owner {owner} received an answer that is not a store answer");
-                };
-                let committed = matches!(reply, StoreReply::Outcome(StoreOutcome::Committed(_)));
-                self.answers.push(Answer {
-                    event,
-                    seen,
-                    owner,
-                    operation,
-                    committed,
-                });
-            }
+        let owner = 0;
+        let receiver = &writer.receiver;
+        while let Ok(response) = receiver.try_recv() {
+            let Response::Store {
+                operation, reply, ..
+            } = response
+            else {
+                panic!("owner {owner} received an answer that is not a store answer");
+            };
+            let committed = matches!(reply, StoreReply::Outcome(StoreOutcome::Committed(_)));
+            self.answers.push(Answer {
+                event,
+                seen,
+                owner,
+                operation,
+                committed,
+            });
         }
         event
     }
@@ -851,16 +840,15 @@ fn wide_message(operation: OperationId) -> (PublicationId, WideMessage) {
     (publication, message)
 }
 
-/// A stepped writer with two shard lanes and what the test saw of it.
+/// A stepped writer  and what the test saw of it.
 struct GroupRun {
     dir: PathBuf,
     writer: Rc<Writer>,
-    shards: Rc<Vec<ShardStoreHandle>>,
     writer_loop: WriterLoop,
     boot: Boot,
     observed: Rc<RefCell<Observed>>,
     /// Each owner's operations, in the order it submitted them.
-    submitted: [Vec<OperationId>; 3],
+    submitted: [Vec<OperationId>; 1],
     /// The last pass returned `Wait`: the next one runs on the return from
     /// that wait, which consumes a pending signal, as `Wake::wait` does.
     waiting: bool,
@@ -868,20 +856,14 @@ struct GroupRun {
 
 impl GroupRun {
     fn new(name: &str, mutant: Option<WriterMutant>) -> Self {
-        Self::with_shards(name, mutant, 2)
-    }
-
-    fn with_shards(name: &str, mutant: Option<WriterMutant>, shard_lanes: usize) -> Self {
         let dir = directory(name);
-        let (mut writer, start) = stepped(&dir, false, shard_lanes);
+        let (writer, start) = stepped(&dir, false);
         let writer_loop = start.boot().expect("the store opens");
         let boot = writer.boot.try_recv().unwrap().unwrap();
-        assert_eq!(writer_loop.lanes.len(), 1 + shard_lanes);
         assert_eq!(writer_loop.group, GROUP, "the durable store's group");
-        let shards = Rc::new(writer.take_shard_handles());
         let writer = Rc::new(writer);
         let observed: Rc<RefCell<Observed>> = Rc::default();
-        let (seam_writer, seam_shards) = (Rc::clone(&writer), Rc::clone(&shards));
+        let seam_writer = Rc::clone(&writer);
         let seam_observed = Rc::clone(&observed);
         BEFORE_GROUP_COMMIT.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(move |members: &[Member]| {
@@ -890,10 +872,10 @@ impl GroupRun {
                 observed.formed.push(
                     members
                         .iter()
-                        .map(|m| (m.owner_idx, m.command.recipe.get().operation()))
+                        .map(|m| (0, m.command.recipe.get().operation()))
                         .collect(),
                 );
-                let event = observed.observe(&seam_writer, &seam_shards, Seen::BeforeCommit(index));
+                let event = observed.observe(&seam_writer, Seen::BeforeCommit(index));
                 observed.commits.push(event);
             }));
         });
@@ -901,7 +883,6 @@ impl GroupRun {
         Self {
             dir,
             writer,
-            shards,
             writer_loop,
             boot,
             observed,
@@ -918,11 +899,7 @@ impl GroupRun {
     /// Submits `request`, the command of `operation`, on `owner`'s request
     /// lane.
     fn send(&mut self, owner: usize, operation: OperationId, request: Request) -> OperationId {
-        let sent = if owner == 0 {
-            self.writer.sender.try_send(request)
-        } else {
-            self.shards[owner - 1].sender.try_send(request)
-        };
+        let sent = self.writer.sender.try_send(request);
         assert!(
             sent.is_ok(),
             "owner {owner}'s request lane takes the request"
@@ -961,7 +938,7 @@ impl GroupRun {
         self.waiting = matches!(turn, WriterTurn::Wait { .. });
         let mut observed = self.observed.borrow_mut();
         let pass = observed.passes.len() + 1;
-        let event = observed.observe(&self.writer, &self.shards, Seen::AfterPass(pass));
+        let event = observed.observe(&self.writer, Seen::AfterPass(pass));
         observed.passes.push(event);
         turn
     }
@@ -993,42 +970,21 @@ impl Drop for GroupRun {
     }
 }
 
-/// Two nonempty groups on consecutive passes. The first, at `shard_rr`
-/// 0, takes shard 0, shard 1, shard 0, then the coordinator's three
-/// requests, although the coordinator submitted first; the second pass
-/// starts the shards at shard 1. Returns what contradicts the expected
-/// schedule and answers.
 fn two_groups_and_their_answers(mutant: Option<WriterMutant>) -> Vec<String> {
     let mut run = GroupRun::new("r3-rotation", mutant);
     let mut wrong = Vec::new();
-    assert_eq!(run.writer_loop.shard_rr, 0, "no pass ran yet");
     let c = run.submit(0, 3);
-    let a = run.submit(1, 2);
-    let b = run.submit(2, 1);
     assert!(matches!(run.turn(), WriterTurn::Again));
-    assert_eq!(run.writer_loop.shard_rr, 1, "the pass moved the rotation");
     wrong.extend(run.established(0));
     // Submitted before the pass that publishes the first group's answers.
     let c2 = run.submit(0, 1);
-    let a2 = run.submit(1, 1);
-    let b2 = run.submit(2, 1);
     assert!(matches!(run.turn(), WriterTurn::Again));
     wrong.extend(run.established(1));
     assert!(matches!(
         run.turn(),
         WriterTurn::Wait { stalled: false, .. }
     ));
-    let expected = vec![
-        vec![
-            (1, a[0]),
-            (2, b[0]),
-            (1, a[1]),
-            (0, c[0]),
-            (0, c[1]),
-            (0, c[2]),
-        ],
-        vec![(2, b2[0]), (1, a2[0]), (0, c2[0])],
-    ];
+    let expected = vec![vec![(0, c[0]), (0, c[1]), (0, c[2])], vec![(0, c2[0])]];
     if run.observed.borrow().formed != expected {
         wrong.push(format!(
             "groups {:?}, expected {expected:?}",
@@ -1040,7 +996,7 @@ fn two_groups_and_their_answers(mutant: Option<WriterMutant>) -> Vec<String> {
 }
 
 #[test]
-fn r3_a_group_takes_the_shards_in_rotation_and_answers_only_after_its_commit() {
+fn r3_a_group_answers_only_after_its_commit() {
     let wrong = two_groups_and_their_answers(None);
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -1054,7 +1010,7 @@ fn r3_sees_an_answer_published_before_its_commit() {
     assert!(
         wrong
             .iter()
-            .any(|w| w.contains("of group 0 (owner 1) BeforeCommit(0)")),
+            .any(|w| w.contains("of group 0 (owner 0) BeforeCommit(0)")),
         "the early answer of the first member was not seen: {wrong:#?}"
     );
 }
@@ -1065,100 +1021,43 @@ fn r3_sees_an_answer_published_before_its_commit() {
 /// came behind it.
 #[test]
 fn a_wide_commit_is_alone() {
-    for shard_lanes in [0, 2] {
-        let mut run = GroupRun::with_shards("wide-alone", None, shard_lanes);
-        let mut first = Vec::new();
-        for shard in 1..=shard_lanes {
-            first.push((shard, run.submit(shard, 1)[0]));
-        }
-        first.extend(run.submit(0, 2).into_iter().map(|before| (0, before)));
-        let wide = run.submit_wide();
-        let mut second: Vec<_> = run
-            .submit(0, 2)
-            .into_iter()
-            .map(|after| (0, after))
-            .collect();
-        assert!(matches!(run.turn(), WriterTurn::Again));
-        // A shard that keeps sending does not hold the publication back.
-        for shard in (1..=shard_lanes).rev() {
-            second.insert(0, (shard, run.submit(shard, 1)[0]));
-        }
-        assert!(matches!(run.turn(), WriterTurn::Again));
-        assert!(matches!(run.turn(), WriterTurn::Again));
-        assert!(matches!(
-            run.turn(),
-            WriterTurn::Wait { stalled: false, .. }
-        ));
-        let observed = run.observed.borrow();
-        let mut groups = observed.formed.clone();
-        // Which shard goes first is the rotation's, not this test's.
-        groups.iter_mut().for_each(|group| group.sort_unstable());
-        second.sort_unstable();
-        first.sort_unstable();
-        assert_eq!(groups, [first.clone(), second.clone()], "{shard_lanes}");
-        for answer in &observed.answers {
-            let of =
-                |group: &[(usize, OperationId)]| group.contains(&(answer.owner, answer.operation));
-            // It leaves at the start of the pass that follows its commit: that
-            // of the publication, before the next group is committed.
-            let seen = if of(&first) {
-                Seen::AfterPass(2)
-            } else if answer.operation == wide {
-                Seen::BeforeCommit(1)
-            } else {
-                assert!(of(&second), "{answer:?}");
-                Seen::AfterPass(4)
-            };
-            assert_eq!(answer.seen, seen, "{answer:?}");
-        }
-        assert_eq!(observed.answers.len(), first.len() + 1 + second.len());
-    }
-}
-
-/// Both shard lanes could fill the group alone and the coordinator queued
-/// more than its reserve: the group takes the shard budget from the
-/// shards, alternating, then exactly the reserve from the coordinator;
-/// the next pass takes the rest, starting at the other shard. Returns the
-/// run, its two groups checked.
-fn saturated_shard_lanes() -> GroupRun {
-    let mut run = GroupRun::new("r3-reserve", None);
-    let group = run.writer_loop.group;
-    // The writer's split of a group between shard lanes and coordinator.
-    let reserve = (group / 8).clamp(8, 64).min(group);
-    let budget = group - reserve;
-    assert!(reserve >= 8 && budget > 0 && budget.is_multiple_of(2));
-    let c = run.submit(0, reserve + 2);
-    let a = run.submit(1, budget);
-    let b = run.submit(2, budget);
+    let mut run = GroupRun::new("wide-alone", None);
+    let mut first = Vec::new();
+    first.extend(run.submit(0, 2).into_iter().map(|before| (0, before)));
+    let wide = run.submit_wide();
+    let mut second: Vec<_> = run
+        .submit(0, 2)
+        .into_iter()
+        .map(|after| (0, after))
+        .collect();
+    assert!(matches!(run.turn(), WriterTurn::Again));
     assert!(matches!(run.turn(), WriterTurn::Again));
     assert!(matches!(run.turn(), WriterTurn::Again));
     assert!(matches!(
         run.turn(),
         WriterTurn::Wait { stalled: false, .. }
     ));
-    let half = budget / 2;
-    let mut first: Vec<(usize, OperationId)> =
-        (0..half).flat_map(|i| [(1, a[i]), (2, b[i])]).collect();
-    first.extend(c[..reserve].iter().map(|&op| (0, op)));
-    let mut second: Vec<(usize, OperationId)> = (half..budget)
-        .flat_map(|i| [(2, b[i]), (1, a[i])])
-        .collect();
-    second.extend(c[reserve..].iter().map(|&op| (0, op)));
-    let formed = run.observed.borrow().formed.clone();
-    assert_eq!(formed.len(), 2, "two groups");
-    assert_eq!(formed[0].len(), group, "the first group is full");
-    assert_eq!(formed[0], first, "shard budget, then the reserve");
-    assert_eq!(formed[1], second, "the rest, from the other shard");
-    run
-}
-
-#[test]
-fn r3_saturated_shard_lanes_leave_the_coordinator_its_reserve() {
-    let run = saturated_shard_lanes();
-    let mut wrong = run.established(0);
-    wrong.extend(run.established(1));
-    wrong.extend(run.answer_violations());
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    let observed = run.observed.borrow();
+    let mut groups = observed.formed.clone();
+    groups.iter_mut().for_each(|group| group.sort_unstable());
+    second.sort_unstable();
+    first.sort_unstable();
+    assert_eq!(groups, [first.clone(), second.clone()]);
+    for answer in &observed.answers {
+        let of = |group: &[(usize, OperationId)]| group.contains(&(answer.owner, answer.operation));
+        // It leaves at the start of the pass that follows its commit: that
+        // of the publication, before the next group is committed.
+        let seen = if of(&first) {
+            Seen::AfterPass(2)
+        } else if answer.operation == wide {
+            Seen::BeforeCommit(1)
+        } else {
+            assert!(of(&second), "{answer:?}");
+            Seen::AfterPass(4)
+        };
+        assert_eq!(answer.seen, seen, "{answer:?}");
+    }
+    assert_eq!(observed.answers.len(), first.len() + 1 + second.len());
 }
 
 /// The oracle refuses an answer seen between passes before its own
@@ -1169,7 +1068,11 @@ fn r3_saturated_shard_lanes_leave_the_coordinator_its_reserve() {
 /// wrong.
 #[test]
 fn r3_oracle_refuses_an_answer_seen_between_passes_before_its_commit() {
-    let run = saturated_shard_lanes();
+    let mut run = GroupRun::new("oracle", None);
+    run.submit(0, GROUP + 2);
+    run.turn();
+    run.turn();
+    assert!(matches!(run.turn(), WriterTurn::Wait { .. }));
     let observed = run.observed.borrow().clone();
     assert!(
         observed.violations(&run.submitted).is_empty(),
@@ -1257,10 +1160,8 @@ fn a_cancel_the_writer_sets_signals_the_coordinator() {
 }
 
 // R3's trace of the family `group-commit` (MGroupCommit): one group of the
-// writer with two shard lanes, recorded on this thread. The coordinator
-// submits C (client gc-c) and D, a second open of client gc-a; shard 1
-// submits A (gc-a) and the same command again; shard 2 submits B (gc-b).
-// At `shard_rr` 0 the writer forms A, B, A, C, D: the third member presents
+// writer on this thread. The group A, B, A, C, D
+// exercises duplicate recognition. The third member presents
 // the first one's operation again and is recognised, the fifth is refused
 // (gc-a is open by then) and rolled back to its savepoint. The next pass
 // publishes the answers; each owner reads its lane; the writer is dropped
@@ -1307,65 +1208,39 @@ fn traced_open(
 
 /// The actor of owner lane `lane`.
 #[cfg(feature = "model-trace")]
-fn owner_actor(lane: usize) -> crate::model_trace::Actor {
-    if lane == 0 {
-        crate::model_trace::Actor::Coord
-    } else {
-        crate::model_trace::Actor::Shard(lane as u64)
-    }
-}
-
-/// A record of owner lane `lane` (`Submit` or `Received`, `Shard...` for a
-/// shard).
-#[cfg(feature = "model-trace")]
-fn owner_record(
-    lane: usize,
-    coord: &'static str,
-    shard: &'static str,
-    obs: serde_json::Value,
-) -> crate::model_trace::Record {
-    if lane == 0 {
-        crate::model_trace::Record::new(owner_actor(lane), coord, obs)
-    } else {
-        crate::model_trace::Record::new(owner_actor(lane), shard, obs).shard(lane as u64)
-    }
+fn owner_record(coord: &'static str, obs: serde_json::Value) -> crate::model_trace::Record {
+    crate::model_trace::Record::new(crate::model_trace::Actor::Coord, coord, obs)
 }
 
 /// Each owner reads its lane, the coordinator first; each answer read is
 /// recorded. Returns `(lane, operation, reply)` of each.
 #[cfg(feature = "model-trace")]
-fn traced_receive(
-    writer: &Writer,
-    shards: &[ShardStoreHandle],
-) -> Vec<(usize, OperationId, &'static str)> {
+fn traced_receive(writer: &Writer) -> Vec<(usize, OperationId, &'static str)> {
     let mut read = Vec::new();
-    let receivers = std::iter::once(&writer.receiver).chain(shards.iter().map(|s| &s.receiver));
-    for (lane, receiver) in receivers.enumerate() {
-        while let Ok(response) = receiver.try_recv() {
-            let Response::Store {
-                effect,
-                operation,
-                reply,
-                ..
-            } = response
-            else {
-                panic!("owner {lane} received an answer that is not a store answer");
-            };
-            let said = trace_store_reply(&reply);
-            crate::model_trace::emit(|| {
-                Some(owner_record(
-                    lane,
-                    "Received",
-                    "ShardReceived",
-                    json!({
-                        "effect": crate::model_trace::effect(effect),
-                        "op": crate::model_trace::operation(operation),
-                        "reply": said,
-                    }),
-                ))
-            });
-            read.push((lane, operation, said));
-        }
+    let lane = 0;
+    let receiver = &writer.receiver;
+    while let Ok(response) = receiver.try_recv() {
+        let Response::Store {
+            effect,
+            operation,
+            reply,
+            ..
+        } = response
+        else {
+            panic!("owner {lane} received an answer that is not a store answer");
+        };
+        let said = trace_store_reply(&reply);
+        crate::model_trace::emit(|| {
+            Some(owner_record(
+                "Received",
+                json!({
+                    "effect": crate::model_trace::effect(effect),
+                    "op": crate::model_trace::operation(operation),
+                    "reply": said,
+                }),
+            ))
+        });
+        read.push((lane, operation, said));
     }
     read
 }
@@ -1377,8 +1252,7 @@ fn group_trace_header(planted: &str) -> String {
         "schema": crate::model_trace::SCHEMA,
         "family": "group-commit",
         "scope": {
-            "shards": [1, 2],
-            "lanes": [0, 1, 2],
+    "lanes":[0],
             "clients": ["gc-a", "gc-b", "gc-c"],
             "store": "sqlite",
             "group": GROUP,
@@ -1402,35 +1276,26 @@ fn r3_recorded(
     name: &str,
 ) -> (Vec<(usize, OperationId, &'static str)>, Vec<String>) {
     let dir = directory("r3-group-trace");
-    let (mut writer, start) = stepped(&dir, false, 2);
+    let (writer, start) = stepped(&dir, false);
     let mut writer_loop = start.boot().expect("the store opens");
     let boot = writer.boot.try_recv().unwrap().unwrap();
-    assert_eq!(writer_loop.lanes.len(), 3, "the coordinator and two shards");
-    assert_eq!(writer_loop.shard_rr, 0, "no pass ran yet");
-    let shards = writer.take_shard_handles();
     WRITER_MUTANT.with(|planted| planted.set(mutant));
     crate::model_trace::begin_family("group-commit");
     // (lane, effect sequence, operation sequence, client), in submission order.
     let submissions = [
-        (0, 1, 1, "gc-c"),
-        (0, 2, 2, "gc-a"),
-        (1, 1, 1, "gc-a"),
-        (1, 2, 1, "gc-a"),
-        (2, 1, 1, "gc-b"),
+        (0, 1, 1, "gc-a"),
+        (0, 2, 2, "gc-b"),
+        (0, 3, 1, "gc-a"),
+        (0, 4, 3, "gc-c"),
+        (0, 5, 4, "gc-a"),
     ];
     for (lane, seq, op_seq, client) in submissions {
         let (request, effect, operation) = traced_open(&boot, lane, seq, op_seq, client);
-        let sent = if lane == 0 {
-            writer.sender.try_send(request)
-        } else {
-            shards[lane - 1].sender.try_send(request)
-        };
+        let sent = writer.sender.try_send(request);
         assert!(sent.is_ok(), "lane {lane} takes the request");
         crate::model_trace::emit(|| {
             Some(owner_record(
-                lane,
                 "Submit",
-                "ShardSubmit",
                 json!({
                     "effect": crate::model_trace::effect(effect),
                     "op": crate::model_trace::operation(operation),
@@ -1444,12 +1309,12 @@ fn r3_recorded(
     // publishes its answers; each owner reads its lane after each.
     assert!(writer_loop.requests.take());
     assert!(matches!(writer_loop.turn(), WriterTurn::Again));
-    read.extend(traced_receive(&writer, &shards));
+    read.extend(traced_receive(&writer));
     assert!(matches!(
         writer_loop.turn(),
         WriterTurn::Wait { stalled: false, .. }
     ));
-    read.extend(traced_receive(&writer, &shards));
+    read.extend(traced_receive(&writer));
     WRITER_MUTANT.with(|planted| planted.set(None));
     // The writer is gone; the store is read from its file on a connection
     // of its own.
@@ -1515,12 +1380,12 @@ fn r3_records_a_trace_of_the_group_commit_family() {
         said,
         [
             (0, "committed"),
+            (0, "committed"),
+            (0, "committed"),
+            (0, "committed"),
             (0, "rejected"),
-            (1, "committed"),
-            (1, "committed"),
-            (2, "committed"),
         ],
-        "C committed, D refused, A committed twice, B committed"
+        "A, B, duplicate A and C committed, D refused"
     );
     assert!(lines.last().unwrap().contains("\"Reopened\""));
 }
@@ -1537,10 +1402,10 @@ fn r3_records_the_trace_of_an_answer_published_before_its_commit() {
     );
     assert_eq!(
         read.iter()
-            .filter(|&&(lane, _, said)| lane == 1 && said == "unknown")
+            .filter(|&&(lane, _, said)| lane == 0 && said == "unknown")
             .count(),
         1,
-        "shard 1 read A's early unknown answer"
+        "the owner read A's early unknown answer"
     );
 }
 
@@ -1603,7 +1468,7 @@ fn lifecycle(boot: &Boot, seq: u64, action: SessionAction) -> ControlRequest {
 #[test]
 fn a_question_about_a_will_does_not_divide_the_commit_of_the_session_commands() {
     let dir = directory("will-question");
-    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, boot) = booted(&dir);
     assert!(writer_loop.group > 1, "lifecycle commands form groups");
     let will = WillSpec {
         retain: false,
@@ -1791,7 +1656,7 @@ fn all(commands: std::ops::RangeInclusive<u64>, committed: bool) -> Vec<(u64, bo
 #[test]
 fn the_session_commands_and_the_ordinary_ones_are_in_one_commit() {
     let dir = directory("one-commit");
-    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, boot) = booted(&dir);
     let before = commits(&dir);
     one_pass(&writer, &boot, 101..=112, 1..=4);
     let _ = until_wait(&mut writer_loop);
@@ -1810,7 +1675,7 @@ fn the_session_commands_and_the_ordinary_ones_are_in_one_commit() {
 #[test]
 fn a_wide_will_waits_for_the_answers_before_it() {
     let dir = directory("wide-will");
-    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, boot) = booted(&dir);
     let will = OperationId::new(
         boot.grant.incarnation(),
         boot.grant.epoch(),
@@ -1882,7 +1747,7 @@ fn a_wide_will_waits_for_the_answers_before_it() {
 #[test]
 fn a_message_that_cannot_be_written_does_not_hold_the_session_commands() {
     let dir = directory("unwritable");
-    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, boot) = booted(&dir);
     let epoch = boot.grant.epoch();
     let incarnation = boot.grant.incarnation();
     let owner = LogicalOwnerId::new(0);
@@ -1915,7 +1780,7 @@ fn a_message_that_cannot_be_written_does_not_hold_the_session_commands() {
 fn a_message_tried_apart_says_who_shared_its_commit() {
     for (messages, shared) in [(101..=101, false), (101..=102, true)] {
         let dir = directory(if shared { "apart-two" } else { "apart-one" });
-        let (writer, mut writer_loop, boot) = booted(&dir, 0);
+        let (writer, mut writer_loop, boot) = booted(&dir);
         let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
         let owner = LogicalOwnerId::new(0);
         let unwritable = OperationId::new(incarnation, epoch, owner, OperationSeq::new(101));
@@ -1944,7 +1809,7 @@ fn a_message_tried_apart_says_who_shared_its_commit() {
 #[test]
 fn a_medium_that_takes_nothing_leaves_both_lanes_without_a_decision() {
     let dir = directory("no-medium");
-    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, boot) = booted(&dir);
     writer_loop.refuse_writes(true);
     one_pass(&writer, &boot, 101..=104, 1..=2);
     let _ = until_wait(&mut writer_loop);
@@ -1971,10 +1836,10 @@ fn a_medium_that_takes_nothing_leaves_both_lanes_without_a_decision() {
 #[test]
 fn answers_that_nobody_reads_do_not_hold_the_session_commands() {
     let dir = directory("unread-ordinary");
-    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, boot) = booted(&dir);
     let client = SharedBytes::copy_from(b"nobody", MAX_CLIENT).unwrap();
     let mut asked = 0;
-    while writer_loop.lanes[0].pending.is_empty() {
+    while writer_loop.lane.pending.is_empty() {
         while writer
             .sender
             .try_send(Request::Session {
@@ -1992,7 +1857,7 @@ fn answers_that_nobody_reads_do_not_hold_the_session_commands() {
         assert!(writer.control_sender.try_send(open).is_ok());
     }
     let _ = until_wait(&mut writer_loop);
-    assert!(!writer_loop.lanes[0].pending.is_empty(), "nobody reads");
+    assert!(!writer_loop.lane.pending.is_empty(), "nobody reads");
     let opened = writer
         .control_receiver
         .try_iter()
@@ -2011,14 +1876,10 @@ fn answers_that_nobody_reads_do_not_hold_the_session_commands() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// With delivery shards whose lanes are full, the session commands take their
-/// places first; the coordinator keeps its part of the others.
 #[test]
-fn the_shards_share_the_places_that_the_session_commands_leave() {
+fn ordinary_requests_fill_the_places_that_the_session_commands_leave() {
     let mut run = GroupRun::new("shared-group", None);
-    run.submit(0, 20);
-    run.submit(1, 2 * GROUP);
-    run.submit(2, 2 * GROUP);
+    run.submit(0, GROUP);
     for seq in 1001..=1008 {
         let open = lifecycle_open(&run.boot, seq, format!("session-{seq}").as_bytes());
         assert!(run.writer.control_sender.try_send(open).is_ok());
@@ -2027,8 +1888,6 @@ fn the_shards_share_the_places_that_the_session_commands_leave() {
     let formed = run.observed.borrow().formed.clone();
     assert_eq!(formed.len(), 1);
     assert_eq!(formed[0].len(), GROUP - 8);
-    let of_coordinator = formed[0].iter().filter(|(owner, _)| *owner == 0).count();
-    assert_eq!(of_coordinator, 8);
     assert_eq!(groups(&run.dir), [GROUP as u64]);
     let opened = run.writer.control_receiver.try_iter().count();
     assert_eq!(opened, 8);
@@ -2044,7 +1903,7 @@ fn the_shards_share_the_places_that_the_session_commands_leave() {
 #[test]
 fn a_control_pass_stopped_by_its_budget_asks_for_another_pass() {
     let dir = directory("control-budget");
-    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, boot) = booted(&dir);
     assert!(writer_loop.group > 1, "lifecycle opens form groups");
     // The owner leaves its control answers unread until the lane is full.
     for _ in 0..CONTROL_QUEUE {
@@ -2056,7 +1915,7 @@ fn a_control_pass_stopped_by_its_budget_asks_for_another_pass() {
         );
     }
     let _ = until_wait(&mut writer_loop);
-    assert_eq!(writer_loop.lanes[0].cctx.queued(), CONTROL_QUEUE, "unread");
+    assert_eq!(writer_loop.lane.cctx.queued(), CONTROL_QUEUE, "unread");
     // A lifecycle group, then a barrier the group stages.
     assert!(
         writer
@@ -2074,7 +1933,7 @@ fn a_control_pass_stopped_by_its_budget_asks_for_another_pass() {
         until_wait(&mut writer_loop),
         WriterTurn::Wait { stalled: true, .. }
     ));
-    assert!(writer_loop.lanes[0].staged_control.is_some(), "staged");
+    assert!(writer_loop.lane.staged_control.is_some(), "staged");
     let mut barriers = writer
         .control_receiver
         .try_iter()
@@ -2149,12 +2008,10 @@ fn a_parked_ordinary_answer_does_not_postpone_a_dirty_snapshot() {
         StorageMode::Volatile {
             snapshot_interval: Some(interval),
         },
-        0,
     )
     .unwrap();
     let mut writer_loop = start.boot().expect("the store opens");
     let _boot = writer.boot.try_recv().unwrap().unwrap();
-    assert_eq!(writer_loop.lanes.len(), 1, "one owner");
     let snapshots = || {
         std::fs::read_to_string(dir.join("events.jsonl"))
             .unwrap()
@@ -2181,10 +2038,7 @@ fn a_parked_ordinary_answer_does_not_postpone_a_dirty_snapshot() {
             break turn;
         }
     };
-    assert!(
-        !writer_loop.lanes[0].pending.is_empty(),
-        "an answer is parked"
-    );
+    assert!(!writer_loop.lane.pending.is_empty(), "an answer is parked");
     assert_eq!(snapshots(), 0);
     assert_eq!(
         parked.wait_bound(),
@@ -2194,7 +2048,7 @@ fn a_parked_ordinary_answer_does_not_postpone_a_dirty_snapshot() {
     clock.advance(interval);
     let _ = writer_loop.turn();
     assert!(
-        !writer_loop.lanes[0].pending.is_empty(),
+        !writer_loop.lane.pending.is_empty(),
         "the answer is still parked"
     );
     assert_eq!(snapshots(), 1, "the snapshot was not taken at its deadline");
@@ -2222,7 +2076,6 @@ fn a_writer_told_to_stop_starts_no_periodic_image() {
         StorageMode::Volatile {
             snapshot_interval: Some(interval),
         },
-        0,
     )
     .unwrap();
     let mut writer_loop = start.boot().expect("the store opens");
@@ -2261,7 +2114,7 @@ fn a_writer_told_to_stop_starts_no_periodic_image() {
 #[test]
 fn a_refusal_of_the_store_is_a_step_of_a_stop() {
     let dir = directory("refusal");
-    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    let (writer, mut writer_loop, boot) = booted(&dir);
     writer_loop.refuse_writes(true);
     let cancel = Arc::clone(&writer_loop.cancel);
     let mut steps_of_an_open = |sequence| {
@@ -2287,7 +2140,7 @@ fn a_refusal_of_the_store_is_a_step_of_a_stop() {
 fn a_limit_that_refused_ends_the_wait_of_the_writer() {
     let dir = directory("refusals");
     let clock = crate::mono::Frozen::at(Instant::now());
-    let (_writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let (_writer, mut writer_loop, _boot) = booted(&dir);
     writer_loop.state.refusals.refused(
         Adds::Will,
         None,

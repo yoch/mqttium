@@ -8,7 +8,7 @@
 use super::super::segment::faults::FULL_DISK;
 use super::super::{Clock, Events, Level, MAX_LOG};
 use super::*;
-use crate::delivery_shard::loom_tests::model;
+use crate::loom_model::model;
 use crate::wake::loom_tests::lost_signal;
 use nix::errno::Errno;
 use serde_json::{Value, json};

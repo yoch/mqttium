@@ -18,7 +18,6 @@ fn stepped(
         None,
         false,
         crate::writer::StorageMode::Durable,
-        0,
     )
     .unwrap()
 }
@@ -64,7 +63,6 @@ fn the_startup_timeout_bounds_the_wait_for_the_writer() {
             startup: bound,
             ..crate::settings::Bounds::DEFAULT
         }),
-        0,
     );
     let took = started.elapsed();
     drop(open);

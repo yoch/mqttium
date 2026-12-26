@@ -262,8 +262,8 @@ fn clients_that_do_not_read_are_owed_at_most_one_frame_for_their_pingreqs() {
 /// output is read when the packets are taken, not reserved. A client whose
 /// output is empty sends 32 PINGREQs, all taken in one visit; before their
 /// answers are dispatched, other frames to that same connection (QoS 0
-/// deliveries, a delivery shard's writes; here written directly) take the
-/// whole room. The answers then wait in the effect box: the packets of
+/// deliveries; here written directly) take the whole room. The answers then
+/// wait in the effect box: the packets of
 /// that one visit, until the client reads. Reserving each answer's place
 /// in the connection's own output when its packet is taken would close it.
 #[test]

@@ -21,18 +21,16 @@ impl Sink<'_, '_> {
     }
 
     /// Whether the writer's reply storage has room for the answer of a
-    /// request other than a read of stored work. Without delivery shards
-    /// the pages' share (`page_quota`) is reserved whole: their reads are
-    /// prepaid before the core emits them (`Runtime::take_page_permit`),
+    /// request other than a read of stored work. The pages' share (`page_quota`)
+    /// is reserved whole: their reads are prepaid before the core emits them
+    /// (`Runtime::take_page_permit`),
     /// and the other answers keep the rest.
     fn writer_reply_room(&mut self) -> bool {
         #[cfg(test)]
         assert_eq!(
             *self.writer_pending,
             super::writer_pending_of(
-                self.shards_active,
                 self.limits.in_flight,
-                self.work_reads.len(),
                 self.inflight.len(),
                 self.will_reads.is_some(),
             ),
@@ -669,20 +667,9 @@ impl EffectSink for Sink<'_, '_> {
                     }
                     return accepted.into();
                 }
-                #[cfg(feature = "model-trace")]
-                let lease_submit =
-                    crate::delivery_shard::lease_trace::coord_traced().and_then(|traced| {
-                        crate::delivery_shard::lease_trace::submitted(command.recipe.get(), traced)
-                    });
                 offer.submit_with(
                     |effect| match self.writer.try_send(Request::Effect(effect)) {
                         Ok(()) => {
-                            #[cfg(feature = "model-trace")]
-                            if let Some(obs) = lease_submit {
-                                crate::model_trace::emit_in("lease", || {
-                                    crate::delivery_shard::lease_trace::coord("Submit", obs)
-                                });
-                            }
                             self.inflight.insert(id, operation_id);
                             *self.writer_pending += 1;
                             #[cfg(feature = "test-hooks")]
@@ -925,11 +912,7 @@ impl EffectSink for Sink<'_, '_> {
                     report,
                     live: None,
                 };
-                let sent = if self.shards_active && kind == FrameKind::Suback {
-                    peer.io.try_send_suback(write)
-                } else {
-                    peer.io.try_send_outgoing(write)
-                };
+                let sent = peer.io.try_send_outgoing(write);
                 match sent {
                     Ok(()) => {
                         if kind == FrameKind::Connack {
@@ -960,9 +943,7 @@ impl EffectSink for Sink<'_, '_> {
                             // never waits for the ordinary lane, whose
                             // packets may wait for the box it holds.
                             let session = connection.session;
-                            if self.shards_active {
-                                self.shard_attach_ready.push(connection);
-                            } else if ordinary_room(
+                            if ordinary_room(
                                 self.inputs,
                                 self.ordinary_reserved,
                                 self.limits.ordinary_inputs,
@@ -974,8 +955,6 @@ impl EffectSink for Sink<'_, '_> {
                             } else if self.queued_work_sessions.insert(session) {
                                 self.inputs.push_back(Input::WorkAvailable { session });
                             }
-                        } else if self.shards_active && kind == FrameKind::Suback {
-                            self.shard_suback_ready.push(connection.session);
                         }
                         self.frames.insert(
                             id,
@@ -1623,20 +1602,14 @@ impl Sink<'_, '_> {
                 }
             }
             Effect::LoadWork { session, .. } => {
-                // Without delivery shards the read is prepaid: its page
-                // permit was taken before the core emitted it, so no room
-                // refuses it here, where a refusal would stop the outbox
+                // The read is prepaid: its page permit was taken before the
+                // core emitted it, so no room refuses it here, where a refusal
+                // would stop the outbox
                 // ahead of the command that frees the payload cache.
-                if self.shards_active
-                    && (self.work_reads.len() >= self.limits.in_flight || !self.writer_reply_room())
-                {
-                    return refused(effect, SubmitBlock::InFlightLimit);
-                }
                 let session = *session;
                 match self.writer.try_send(Request::Effect(effect)) {
                     Ok(()) => {
                         self.work_reads.insert(id, session);
-                        *self.writer_pending += usize::from(self.shards_active);
                         SubmitResult::Accepted
                     }
                     Err(TrySendError::Full(Request::Effect(e))) => {

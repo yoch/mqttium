@@ -1,9 +1,7 @@
 //! Deterministic replays of the threaded runtime on one test thread.
 //!
-//! The coordinator, the threaded writer (`WriterLoop::turn`) and the
-//! delivery shards (`SteppedShard::register` until ready, then
-//! `SteppedShard::pass`) run one step at a time, in the order of an
-//! explicit schedule (`mqttiumd-replay/v1`). Nothing else is simulated: the
+//! The coordinator and the threaded writer (`WriterLoop::turn`) run one step
+//! at a time, in the order of an explicit schedule (`mqttiumd-replay/v1`). Nothing else is simulated: the
 //! store (SQLite, or the log store), the lanes and their `Wake`s, the
 //! reactor threads and the client sockets are the product's.
 //!
@@ -15,8 +13,7 @@
 //! closed receipts (`ClosedCollector`), then the coordinator's own
 //! receipt registration (`Input::MaintainReceipts`, then
 //! `registration_pass` until the owner's collection is ready, a pause of
-//! 1 ms between passes), then the shards and their readiness, taken in
-//! shard order, with one deadline, then `announce_clocks`, then
+//! 1 ms between passes), then `announce_clocks`, then
 //! the check of the cancel flag that precedes the listener's binding. Only
 //! then does the run listen: a client can connect, and the acceptor
 //! publishes at most four accepted transports, as the product's lane
@@ -28,9 +25,8 @@
 //! stepped: the binding of the listener and the readiness records of the
 //! journal (`sqlite_configuration`, `ready`, `will_capabilities`).
 //!
-//! The run's end (`stop-run`) covers the shard and writer suffix of the
-//! product's stop: the cancel flag, `ShardPool::shutdown_reporting`, the
-//! flush of the tallies, the run's outcome by `run_outcome` (the
+//! The run's end (`stop-run`) covers the writer suffix of the
+//! product's stop: the cancel flag, the flush of the tallies, the run's outcome by `run_outcome` (the
 //! coordinator's recorded failure first), then `finish_threaded`. Not
 //! stepped: `Runtime::shutdown_sessions` and the join of the transports;
 //! the replay closes every connection without either.
@@ -96,7 +92,6 @@
 //! harnesses keep those.
 use super::start::CollectionStep;
 use super::*;
-use crate::delivery_shard::{Registration, ShardPass, SteppedShard};
 use crate::session_time::SessionClock;
 use crate::wake::Wake;
 use crate::writer::{WriterLoop, WriterStart, WriterTurn};
@@ -112,8 +107,6 @@ use std::sync::mpsc;
 mod campaign;
 mod log_group;
 mod r1;
-#[cfg(feature = "test-hooks")]
-mod r2;
 mod selftests;
 mod uncapped;
 
@@ -142,7 +135,6 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub(super) enum Actor {
     Coord,
     Writer,
-    Shard(usize),
 }
 
 impl std::fmt::Display for Actor {
@@ -150,7 +142,6 @@ impl std::fmt::Display for Actor {
         match self {
             Self::Coord => f.write_str("coord"),
             Self::Writer => f.write_str("writer"),
-            Self::Shard(index) => write!(f, "shard {index}"),
         }
     }
 }
@@ -233,8 +224,6 @@ enum State {
         deadline: Instant,
         polls: Option<Instant>,
     },
-    /// Held by the start-up seam before it registers.
-    Held,
     /// Ended; it has no step any more.
     Exited,
 }
@@ -254,9 +243,6 @@ pub(super) enum CoordPhase {
     Collected,
     /// Its own receipt registration: one pass, then a pause, until ready.
     Register,
-    /// Takes each shard's readiness in shard order, as `ShardPool::spawn`
-    /// waits for it.
-    ShardsReady,
     /// The served loop: accepts, `turn_at`, `after_pass`.
     Serving,
 }
@@ -282,10 +268,9 @@ struct Executed {
 /// The real-time guard of a replay against a step that never ends: a wait
 /// of the test thread with no bound of its own, a lost wake-up. Every wait
 /// a step makes on a writer's answer, a transport's fact or a socket is
-/// bounded by `PATIENCE` and fails the replay with its schedule, and the
-/// longest step, the run's stop, holds two such budgets in sequence (the
-/// shards', then the writer's). A replay that records no executed line for
-/// three budgets is stuck beyond any of them, whatever the load of the
+/// bounded by `PATIENCE` and fails the replay with its schedule. A replay that
+/// records no executed line for three budgets is stuck beyond any of them,
+/// whatever the load of the
 /// machine: the bound runs from the last line, not from the start of a
 /// replay of any length. It then writes the
 /// schedule executed so far to the process's standard error, which the
@@ -350,11 +335,9 @@ pub(super) type ActionResult = Result<String, String>;
 /// does not know.
 pub(super) type Actions = Rc<RefCell<dyn FnMut(&mut World, &[&str]) -> Option<ActionResult>>>;
 
-/// What the coordinator's stop path takes from a run: its shards, the
-/// owners' side of the writer, the journal, the cancel flag and the
-/// coordinator's own result.
+/// What the coordinator's stop path takes from a run: the owner's side of the
+/// writer, the journal, the cancel flag and the coordinator's own result.
 type StopParts = (
-    Option<crate::delivery_shard::ShardPool>,
     &'static mut Writer,
     Events,
     Arc<AtomicBool>,
@@ -378,7 +361,6 @@ pub(super) fn no_actions() -> Actions {
 /// The actors of one replay, their states and the record of its schedule.
 pub(super) struct World {
     header: String,
-    pub(super) k: usize,
     /// The runtime's limits.
     limits: Limits,
     pub(super) events: Events,
@@ -411,21 +393,6 @@ pub(super) struct World {
     collection: Option<super::start::ClosedCollector>,
     /// The deadline of the coordinator's receipt registration, once asked.
     registration_deadline: Option<Instant>,
-    /// The shard whose readiness the coordinator takes next.
-    next_ready: usize,
-    pub(super) shards: Vec<SteppedShard>,
-    shard_states: Vec<State>,
-    /// Keep a second sender of each shard's request and control lanes to
-    /// the writer, as a shard thread left running would hold them
-    /// (`keep-shard-senders`).
-    keep_shard_senders: bool,
-    pub(super) shard_request_senders: Vec<crate::wake::Signalled<crate::writer::Request>>,
-    pub(super) shard_control_senders: Vec<crate::wake::Signalled<crate::writer::ControlRequest>>,
-    /// The shard registrations that sent their readiness.
-    announced: Vec<bool>,
-    /// The release of the first shard, when the start-up seam holds it.
-    hold_release: Option<mpsc::Sender<()>>,
-    hold_released: bool,
     listener: TcpListener,
     /// Connections the kernel holds for the listener and the acceptor has
     /// not taken, with the name of the client each belongs to.
@@ -495,9 +462,8 @@ impl Drop for Directory {
 }
 
 /// The world of one replay of `schedule`, on the store and journal of
-/// `dir`: a stepped writer on a durable SQLite store with no hooks
-/// directory and the header's `k` shard lanes. The virtual clock is frozen
-/// before anything is built, so every actor's first reading is its base.
+/// `dir`: a stepped writer on a durable SQLite store with no hooks directory.
+/// The virtual clock is frozen before anything is built, so every actor's first reading is its base.
 /// The owners' side of the writer lives as long as the test process, as
 /// the runtime borrows it.
 pub(super) fn world(dir: &Path, schedule: &str) -> Shared {
@@ -516,7 +482,6 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         .find(|line| !line.is_empty())
         .unwrap_or_default()
         .to_owned();
-    let k = header_k(&header).unwrap_or(0);
     let storage = if header.split_whitespace().any(|field| field == "store=log") {
         crate::writer::StorageMode::Log
     } else {
@@ -545,7 +510,6 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         None,
         false,
         storage,
-        k,
     )
     .unwrap();
     let writer: &'static mut Writer = Box::leak(Box::new(writer));
@@ -554,7 +518,6 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     let boot_deadline = crate::mono::now() + limits.settings.bounds.startup;
     Rc::new(RefCell::new(World {
         header,
-        k,
         limits,
         events,
         cancel,
@@ -578,15 +541,6 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         collect_closed: false,
         collection: None,
         registration_deadline: None,
-        next_ready: 0,
-        shards: Vec::new(),
-        shard_states: Vec::new(),
-        keep_shard_senders: false,
-        shard_request_senders: Vec::new(),
-        shard_control_senders: Vec::new(),
-        announced: Vec::new(),
-        hold_release: None,
-        hold_released: false,
         listener,
         backlog: VecDeque::new(),
         accepted: VecDeque::new(),
@@ -603,14 +557,6 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     }))
 }
 
-/// The `k=` of a header, if it has one.
-fn header_k(header: &str) -> Option<usize> {
-    header
-        .split_whitespace()
-        .find_map(|field| field.strip_prefix("k="))
-        .and_then(|k| k.parse().ok())
-}
-
 /// Checks a schedule's header: the version and its fields.
 fn check_header(header: &str) -> Result<(), String> {
     let mut fields = header.split_whitespace();
@@ -623,7 +569,7 @@ fn check_header(header: &str) -> Result<(), String> {
         };
         match key {
             "scenario" | "seed" | "scheduler" => {}
-            "k" if matches!(value, "0" | "2") => {}
+            "k" if value == "0" => {}
             "store" if matches!(value, "sqlite" | "log") => {}
             _ => return Err(format!("unknown header field: {field:?}")),
         }
@@ -724,9 +670,8 @@ fn run_lines(world: &Shared, actions: &Actions, in_stop_wait: bool) -> Result<()
     }
 }
 
-/// The shard and writer suffix of the coordinator's stop path, as a run
-/// ends: the cancel flag, the shards' `shutdown_reporting`, the flush of
-/// the tallies, the run's outcome by `run_outcome` (the coordinator's
+/// The writer suffix of the coordinator's stop path, as a run ends: the cancel
+/// flag, the flush of the tallies, the run's outcome by `run_outcome` (the coordinator's
 /// recorded failure first), then `finish_threaded` on the writer. The
 /// graceful end of the sessions and the join of the transports are not
 /// stepped: every connection is closed without them, and their results
@@ -735,10 +680,10 @@ fn run_lines(world: &Shared, actions: &Actions, in_stop_wait: bool) -> Result<()
 /// handles. Its real-time budgets are `PATIENCE`, so that a slow commit
 /// cannot reach a deadline.
 fn stop_run(world: &Shared, actions: &Actions) -> ActionResult {
-    let (pool, writer, events, cancel, coordinator) = world.borrow_mut().take_for_stop()?;
+    let (writer, events, cancel, coordinator) = world.borrow_mut().take_for_stop()?;
     cancel.store(true, Ordering::Relaxed);
     let (seam_world, seam_actions) = (Rc::clone(world), Rc::clone(actions));
-    crate::delivery_shard::STOP_WAIT.with(|seam| {
+    crate::runtime::start::STOP_WAIT.with(|seam| {
         *seam.borrow_mut() = Some(Box::new(move || {
             if let Err(reason) = run_lines(&seam_world, &seam_actions, true) {
                 seam_world.borrow().fail(&reason);
@@ -746,40 +691,17 @@ fn stop_run(world: &Shared, actions: &Actions) -> ActionResult {
         }));
     });
     super::start::WRITER_STOP_BUDGET.with(|budget| budget.set(Some(PATIENCE)));
-    let (shards, masked) = match pool {
-        Some(pool) => pool.shutdown_reporting(&mut StopWait::for_test(&events, PATIENCE)),
-        None => (Ok(()), None),
-    };
-    let masked_code = masked.as_ref().map(|masked| masked.code);
     let flushed = events.flush_tallies().map_err(event_failure);
-    let result = super::start::run_outcome(
-        &events,
-        coordinator,
-        Ok(()),
-        Ok(()),
-        (shards, masked),
-        flushed,
-    );
+    let result = super::start::run_outcome(coordinator, Ok(()), Ok(()), flushed);
     let run = super::start::finish_threaded(writer, &events, &cancel, result);
     super::start::WRITER_STOP_BUDGET.with(|budget| budget.set(None));
-    crate::delivery_shard::STOP_WAIT.with(|seam| seam.borrow_mut().take());
-    let outcome = format!(
-        "stop path {}{}",
-        exit_text(&run),
-        masked_code.map_or(String::new(), |code| format!(" masking {code}"))
-    );
+    crate::runtime::start::STOP_WAIT.with(|seam| seam.borrow_mut().take());
+    let outcome = format!("stop path {}", exit_text(&run));
     world.borrow_mut().stop_result = Some(run);
     Ok(outcome)
 }
 
 impl World {
-    /// Records what a scenario's seam observed, as a comment line of the
-    /// schedule as executed.
-    #[cfg(feature = "test-hooks")]
-    pub(super) fn note(&mut self, text: String) {
-        let _ = self.record("", Ok(text));
-    }
-
     /// Records an executed line and its outcome; a failed outcome fails.
     fn record(&mut self, line: &str, outcome: ActionResult) -> Result<(), String> {
         // At rest, no connected session holds ready work without a work
@@ -809,23 +731,19 @@ impl World {
         outcome.map(|_| ())
     }
 
-    /// When no actor is enabled: the first connected session, of the
-    /// coordinator or of a shard, with ready work and neither a work turn
-    /// queued nor a wake pending.
+    /// When no actor is enabled: the first connected session with ready work
+    /// and neither a work turn queued nor a wake pending.
     pub(super) fn stranded_at_rest(&self) -> Option<String> {
         let runtime = self.runtime.as_ref()?;
-        let mut actors = vec![Actor::Coord, Actor::Writer];
-        actors.extend((0..self.shards.len()).map(Actor::Shard));
+        let actors = [Actor::Coord, Actor::Writer];
         if actors.into_iter().any(|actor| self.enabled(actor)) {
             return None;
         }
-        runtime
-            .stranded_work()
-            .or_else(|| self.shards.iter().find_map(SteppedShard::stranded_work))
+        runtime.stranded_work()
     }
 
-    /// What the coordinator's stop path takes from the run: the shards, the
-    /// owners' side of the writer, the journal, the cancel flag and the
+    /// What the coordinator's stop path takes from the run: the owner's side of
+    /// the writer, the journal, the cancel flag and the
     /// coordinator's result (a failure it recorded, or a clean serving
     /// loop). The acceptor stops and every connection is closed first, as
     /// `run_inner` closes them, without their graceful end.
@@ -841,12 +759,10 @@ impl World {
             closed.push(peer.io);
         }
         // The transports end before the stop path steps an actor: what
-        // they publish as they end (a frame failed to a shard) is not
-        // left to race its steps.
+        // they publish as they end is not left to race its steps.
         for connection in closed.iter().chain(runtime.retiring.iter()) {
             connection.settle_for_test(self.patience)?;
         }
-        let pool = runtime.take_shards();
         let Runtime {
             writer: StoreHandle::Threaded(writer),
             ..
@@ -855,7 +771,6 @@ impl World {
             return Err("not a threaded writer".into());
         };
         Ok((
-            pool,
             writer,
             self.events.clone(),
             Arc::clone(&self.cancel),
@@ -885,8 +800,7 @@ impl World {
     /// Takes the sets of every actor's wake since the last call: the actor,
     /// whether its signal is pending now, and each set.
     fn take_wake_sets(&self) -> String {
-        let mut actors = vec![Actor::Coord, Actor::Writer];
-        actors.extend((0..self.shards.len()).map(Actor::Shard));
+        let actors = [Actor::Coord, Actor::Writer];
         let mut notes = Vec::new();
         for actor in actors {
             let Some(wake) = self.wake_of(actor) else {
@@ -935,13 +849,6 @@ impl World {
         match words {
             ["coord"] => self.step(Actor::Coord),
             ["writer"] => self.step(Actor::Writer),
-            ["shard", index] => {
-                let index: usize = index.parse().map_err(|_| format!("shard {index:?}"))?;
-                if index >= self.k {
-                    return Err(format!("no shard {index} in a k={} replay", self.k));
-                }
-                self.step(Actor::Shard(index))
-            }
             ["advance", ms] => {
                 let ms: u64 = ms.parse().map_err(|_| format!("advance {ms:?}"))?;
                 self.clock.advance(Duration::from_millis(ms));
@@ -979,30 +886,6 @@ impl World {
                 self.cancelled_at = Some(crate::mono::now());
                 Ok("cancel set".into())
             }
-            ["keep-shard-senders"] => {
-                self.keep_shard_senders = true;
-                Ok("kept when the shards are built".into())
-            }
-            ["hold-first-shard"] => {
-                let (release, hold) = mpsc::channel();
-                crate::delivery_shard::STARTUP_SEAM.with(|seam| {
-                    *seam.borrow_mut() = Some(crate::delivery_shard::StartupSeam {
-                        fail_spawn_at: usize::MAX,
-                        hold_first: Some(hold),
-                        hold_second: None,
-                        deadline_to: None,
-                        decided_to: None,
-                    });
-                });
-                self.hold_release = Some(release);
-                Ok("held".into())
-            }
-            ["release-first-shard"] => {
-                let release = self.hold_release.take().ok_or("no shard is held")?;
-                let _ = release.send(());
-                self.hold_released = true;
-                Ok("released".into())
-            }
             _ => match actions(self, words) {
                 Some(outcome) => outcome,
                 None => Err(format!("unknown action: {:?}", words.join(" "))),
@@ -1018,7 +901,6 @@ impl World {
         match state {
             State::Ready => true,
             State::Exited => false,
-            State::Held => self.hold_released,
             State::Waiting { until } => {
                 self.wake_of(actor).is_some_and(Wake::is_pending)
                     || crate::wake::wait_left(until, crate::mono::now()).is_zero()
@@ -1056,11 +938,6 @@ impl World {
         match actor {
             Actor::Coord => self.coord_state,
             Actor::Writer => self.writer_state,
-            Actor::Shard(index) => self
-                .shard_states
-                .get(index)
-                .copied()
-                .unwrap_or(State::Exited),
         }
     }
 
@@ -1081,7 +958,6 @@ impl World {
         match actor {
             Actor::Coord => self.runtime.as_ref().map(|runtime| &runtime.wake),
             Actor::Writer => self.writer_loop.as_ref().map(WriterLoop::requests),
-            Actor::Shard(index) => self.shards.get(index).map(|shard| &shard.wake),
         }
     }
 
@@ -1096,13 +972,6 @@ impl World {
             }
             CoordPhase::Collected => {
                 writer.is_some_and(|writer| writer.control_receiver.ready_to_receive())
-            }
-            // The next readiness in shard order: sent, or its sender gone
-            // with the shard's exit.
-            CoordPhase::ShardsReady => {
-                let next = self.next_ready;
-                self.announced.get(next).copied().unwrap_or(true)
-                    || self.shard_states.get(next) == Some(&State::Exited)
             }
             _ => true,
         }
@@ -1119,7 +988,6 @@ impl World {
                     "by time-out; ".into()
                 }
             }
-            State::Held => "released; ".into(),
             State::Receiving { deadline, .. } if !self.can_receive() => {
                 if crate::mono::now() >= deadline {
                     "at its deadline; ".into()
@@ -1147,7 +1015,6 @@ impl World {
         let outcome = match actor {
             Actor::Coord => self.coord_step(),
             Actor::Writer => self.writer_step(),
-            Actor::Shard(index) => self.shard_step(index),
         };
         drop(closed);
         Ok(format!("{resumed}{}", outcome?))
@@ -1217,57 +1084,6 @@ impl World {
         })
     }
 
-    // ---- the delivery shards -------------------------------------------
-
-    fn shard_step(&mut self, index: usize) -> ActionResult {
-        let shard = self.shards.get_mut(index).ok_or("no such shard")?;
-        let registering = !self.announced[index];
-        if registering {
-            return Ok(match shard.register() {
-                Ok(Registration::Held) => {
-                    self.shard_states[index] = State::Held;
-                    "held".into()
-                }
-                Ok(Registration::Wait(wait)) => {
-                    self.shard_states[index] = Self::wait_for(Some(wait));
-                    format!("registering; wait {}ms", wait.as_millis())
-                }
-                Ok(Registration::Ready) => {
-                    self.announced[index] = true;
-                    self.shard_states[index] = State::Ready;
-                    "registered; readiness sent".into()
-                }
-                Err(failure) => {
-                    self.shard_states[index] = State::Exited;
-                    format!("exit err {}", failure.code)
-                }
-            });
-        }
-        Ok(match shard.pass() {
-            Ok(ShardPass::Again) => {
-                self.shard_states[index] = State::Ready;
-                "again".into()
-            }
-            Ok(ShardPass::Wait(wait)) => {
-                self.shard_states[index] = Self::wait_for(Some(wait));
-                format!("wait {}ms", wait.as_millis())
-            }
-            Ok(ShardPass::Exit) => {
-                self.shard_states[index] = State::Exited;
-                "exit ok".into()
-            }
-            Err(failure) => {
-                self.shard_states[index] = State::Exited;
-                format!("exit err {}", failure.code)
-            }
-        })
-    }
-
-    /// What stepped shard `index`'s thread returned, once it exited.
-    pub(super) fn shard_exit(&self, index: usize) -> Option<&Result<(), Failure>> {
-        self.shards.get(index).and_then(SteppedShard::exit)
-    }
-
     // ---- the coordinator -----------------------------------------------
 
     fn coord_step(&mut self) -> ActionResult {
@@ -1278,7 +1094,6 @@ impl World {
             CoordPhase::Collect => self.coord_collect(),
             CoordPhase::Collected => self.coord_collected(),
             CoordPhase::Register => self.coord_register(),
-            CoordPhase::ShardsReady => self.coord_shards_ready(),
             CoordPhase::Serving => self.coord_serve(),
         }
     }
@@ -1311,7 +1126,6 @@ impl World {
             &self.events,
             None,
             self.limits,
-            self.k,
         );
         match built {
             Ok(runtime) => self.runtime = Some(runtime),
@@ -1461,8 +1275,8 @@ impl World {
     }
 
     /// The coordinator's own receipt registration, one iteration of its
-    /// loop: once ready, the shards are built or, without shards, the run
-    /// listens; until then one `registration_pass` and a pause of 1 ms.
+    /// loop: once ready, the run listens; until then one `registration_pass`
+    /// and a pause of 1 ms.
     fn coord_register(&mut self) -> ActionResult {
         let runtime = self.runtime.as_mut().ok_or("no runtime")?;
         let mut outcome = String::new();
@@ -1482,10 +1296,7 @@ impl World {
         };
         if runtime.owner.collection_ready() {
             outcome.push_str("registered; ");
-            return if self.k > 0 {
-                let built = self.coord_shards()?;
-                Ok(format!("{outcome}{built}"))
-            } else {
+            return {
                 let serving = self.coord_listens()?;
                 Ok(format!("{outcome}{serving}"))
             };
@@ -1520,117 +1331,11 @@ impl World {
         Ok("listening".into())
     }
 
-    /// Builds the delivery shards (none runs yet); the coordinator then
-    /// waits for their readiness.
-    fn coord_shards(&mut self) -> ActionResult {
-        let runtime = self.runtime.as_mut().ok_or("no runtime")?;
-        if let Err(failure) = super::start::check_startup_cancel(&self.cancel) {
-            return self.coord_fails(failure);
-        }
-        let outboxes = (1..=self.k)
-            .map(|index| {
-                runtime
-                    ._authority
-                    .create_outbox(
-                        LogicalOwnerId::new(index as u64),
-                        NonZeroUsize::new(self.limits.effect_box).expect("nonzero"),
-                        nz(64),
-                    )
-                    .unwrap()
-            })
-            .collect();
-        let shard_limits = runtime.owner.shard_limits().ok_or("no shard limits")?;
-        let handles = runtime.writer.threaded_mut().take_shard_handles();
-        if self.keep_shard_senders {
-            self.shard_request_senders =
-                handles.iter().map(|handle| handle.sender.clone()).collect();
-            self.shard_control_senders = handles
-                .iter()
-                .map(|handle| handle.control_sender.clone())
-                .collect();
-        }
-        // One deadline for all of them, as in `ShardPool::spawn`.
-        let deadline = crate::mono::now() + self.limits.settings.bounds.startup;
-        let built = crate::delivery_shard::ShardPool::stepped(
-            outboxes,
-            handles,
-            shard_limits,
-            (runtime.access.clone(), runtime.owner.access_revision()),
-            runtime.owner.hand_over_claims(),
-            self.limits,
-            runtime.events.clone(),
-            runtime.clock.clone(),
-            runtime.wake.clone(),
-            Arc::clone(&self.cancel),
-        );
-        let (pool, shards) = match built {
-            Ok(built) => built,
-            Err((failure, shards)) => {
-                // The shards already started are stopped with the pool.
-                runtime.set_shards(failure.started.map(|pool| *pool));
-                self.adopt_shards(shards);
-                return self.coord_fails(failure.failure);
-            }
-        };
-        runtime.set_shards(Some(pool));
-        self.adopt_shards(shards);
-        self.coord_phase = CoordPhase::ShardsReady;
-        self.next_ready = 0;
-        self.coord_state = State::Receiving {
-            deadline,
-            polls: None,
-        };
-        Ok(format!("{} shards built", self.k))
-    }
-
-    fn adopt_shards(&mut self, shards: Vec<SteppedShard>) {
-        self.shard_states = vec![State::Ready; shards.len()];
-        self.announced = vec![false; shards.len()];
-        self.shards = shards;
-    }
-
-    /// The readiness of the shards, in shard order, awaited until their
-    /// common deadline as `ShardPool::spawn` awaits it: every readiness sent
-    /// in order is taken; the first failure, a lost sender or a passed
-    /// deadline ends the coordinator. Once all are taken, the run listens.
-    fn coord_shards_ready(&mut self) -> ActionResult {
-        let State::Receiving { deadline, .. } = self.coord_state else {
-            return Err("the coordinator awaits no readiness".into());
-        };
-        let mut taken = Vec::new();
-        while self.next_ready < self.shards.len() {
-            let index = self.next_ready;
-            match self.shards[index].ready.try_recv() {
-                Ok(Ok(())) => {
-                    taken.push(index.to_string());
-                    self.next_ready += 1;
-                }
-                Ok(Err(failure)) => return self.coord_fails(failure),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return self.coord_fails(Failure::plain("shard_startup_deadline"));
-                }
-                Err(mpsc::TryRecvError::Empty) if crate::mono::now() >= deadline => {
-                    return self.coord_fails(Failure::plain("shard_startup_deadline"));
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.coord_state = State::Receiving {
-                        deadline,
-                        polls: None,
-                    };
-                    return Ok(format!("readiness of shard {} taken", taken.join(", ")));
-                }
-            }
-        }
-        let serving = self.coord_listens()?;
-        Ok(format!("shards ready; {serving}"))
-    }
-
     /// One pass of the served loop of `runtime/start.rs`: the accepts, one
     /// reading of the clock, `turn_at`, then its decision (`served_end`):
     /// a signal raised during the pass is consumed and the next pass
     /// follows at once, as in the served loop.
     fn coord_serve(&mut self) -> ActionResult {
-        self.check_send_room()?;
         let mut accepted = Vec::new();
         let runtime = self.runtime.as_mut().ok_or("no runtime")?;
         let before = runtime.progress;
@@ -1695,26 +1400,6 @@ impl World {
             }
         }
         Ok(outcome)
-    }
-
-    /// A coordinator pass may send blocking on a shard's lane: each has room.
-    fn check_send_room(&self) -> Result<(), String> {
-        let Some(pool) = self
-            .runtime
-            .as_ref()
-            .and_then(|runtime| runtime.shards.as_ref())
-        else {
-            return Ok(());
-        };
-        for index in 0..self.k {
-            let room = pool.coordinator_lane_room(index);
-            if room < SEND_HEADROOM {
-                return Err(format!(
-                    "shard {index}'s lane has room for {room}: a send could block"
-                ));
-            }
-        }
-        Ok(())
     }
 
     // ---- the clients ---------------------------------------------------

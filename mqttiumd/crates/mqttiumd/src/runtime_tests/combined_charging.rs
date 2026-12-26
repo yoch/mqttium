@@ -8,8 +8,8 @@
 //! Every pending operation must complete, while `check_reservations`,
 //! `check_reply_permits` and `check_page_permits` run at every dispatch.
 //!
-//! Without delivery shards one limit (`Limits::in_flight`) sets both the
-//! pages' share of the reply storage (`page_quota`, reserved whole) and
+//! One limit (`Limits::in_flight`) sets both the pages' share of the reply
+//! storage (`page_quota`, reserved whole) and
 //! the business requests in flight, the business places being the rest of
 //! the storage's `WRITER_INPUTS`. In the 4 096-connection profile
 //! (`in_flight` 512) traffic reaches both limits; with the sessions of a

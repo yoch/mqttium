@@ -58,8 +58,6 @@ enum Own {
     /// A delivery over the client's maximum packet size, through the
     /// sink's close list.
     SinkOversized,
-    /// The same, through a delivery shard's notice.
-    ShardOversized,
 }
 
 /// A connected MQTT 5 session subscribed to the Will topic at QoS 0.
@@ -505,11 +503,6 @@ fn burst_after_watching(
             Own::SinkOversized => {
                 runtime
                     .inline_closes(vec![(source, "outgoing_packet_limit")], Vec::new())
-                    .unwrap();
-            }
-            Own::ShardOversized => {
-                runtime
-                    .shard_close(source, "outgoing_packet_limit", None, false)
                     .unwrap();
             }
         }
@@ -1470,12 +1463,6 @@ fn a_takeover_behind_a_disconnect_closes_as_the_client_decided() {
 #[test]
 fn an_oversized_delivery_close_behind_a_disconnect_closes_as_the_client_decided() {
     own_close_behind_a_disconnect(Setup::Legacy, DISCONNECT_311, Own::SinkOversized);
-}
-
-/// The same through a delivery shard's notice (`Runtime::shard_close`).
-#[test]
-fn an_oversized_delivery_notice_behind_a_disconnect_closes_as_the_client_decided() {
-    own_close_behind_a_disconnect(Setup::Legacy, DISCONNECT_311, Own::ShardOversized);
 }
 
 /// The model's `reach-excused` for a close of the broker's own reason:

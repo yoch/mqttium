@@ -1,6 +1,5 @@
-//! The monotonic clock of the coordinator, the writer and the delivery
-//! shards: every deadline, time-out and age these three actors decide on
-//! is read here.
+//! The monotonic clock of the coordinator and the writer: every deadline,
+//! time-out and age they decide on is read here.
 //!
 //! In the product it is `Instant::now()`, inlined. Under `cfg(test)` a test
 //! may freeze the clock of its own thread at a virtual instant and move it

@@ -17,7 +17,7 @@ use crate::auth::gate::{AuthState, ListenerAuth, PLANTED_STOP_AT_GONE, Settled};
 use crate::auth::passwd::{MAX_ITERATIONS, PasswordFile};
 use crate::wake::loom_tests::lost_signal;
 
-/// `delivery_shard::loom_tests::model`, with at most `preemptions`
+/// `loom_model::model`, with at most `preemptions`
 /// preemptions in each execution: every interleaving within that bound,
 /// whatever the environment says.
 pub(crate) fn model_preempting<F>(preemptions: usize, f: F)

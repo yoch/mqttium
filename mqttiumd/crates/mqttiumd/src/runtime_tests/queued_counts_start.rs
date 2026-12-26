@@ -35,7 +35,6 @@ fn queued_counts_requests(max_queued_messages: u32) -> u32 {
         None,
         None,
         limits,
-        0,
         &mut StopWait::new(PATIENCE, events.clone(), Default::default(), stop.clone()),
         Vec::new(),
         None,

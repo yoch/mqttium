@@ -182,7 +182,6 @@ fn library_config(dir: &Path, name: &str, listeners: Vec<ParsedListener>) -> Con
         event_level: mqttiumd::events::Level::Ops,
         limits: Limits::DEFAULT,
         hooks: Hooks::default(),
-        delivery_shards: 0,
         settings: mqttiumd::settings::Settings::default(),
         auth: Vec::new(),
         access: None,

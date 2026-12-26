@@ -902,9 +902,6 @@ impl Runtime<'_> {
                 event.stalled = false;
                 if !page.removed.is_empty() {
                     event.purged_obligations += page.removed.len() as u64;
-                    if let Some(shards) = self.shards.as_mut() {
-                        shards.send_messages_expired(page.removed.as_slice());
-                    }
                     event.expired.push_back(page.removed);
                 }
                 Ok(())
@@ -1533,10 +1530,6 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
         "packet_buffer_size",
     );
     check(old.io_threads != new.io_threads, "mqttiumd_io_threads");
-    check(
-        old.delivery_shards != new.delivery_shards,
-        "mqttiumd_delivery_shards",
-    );
     check(
         any(&|a, b| a.versions != b.versions),
         "accept_protocol_versions",

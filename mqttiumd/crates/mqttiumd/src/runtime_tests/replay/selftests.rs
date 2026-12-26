@@ -192,10 +192,6 @@ fn an_unknown_action_or_version_is_refused() {
             "mqttiumd-replay/v1 scenario=x k=0 store=sqlite\nwriter\nlinger\n",
             "unknown action: \"linger\"",
         ),
-        (
-            "mqttiumd-replay/v1 scenario=x k=0 store=sqlite\nshard 0\n",
-            "no shard 0 in a k=0 replay",
-        ),
     ] {
         let dir = Directory::new("refused");
         let world = world(&dir.0, schedule);
@@ -336,11 +332,11 @@ coord
     );
 }
 
-/// Two shards register between writer passes and the coordinator takes
-/// their readiness; then the coordinator's stop path stops them and the
+/// The coordinator registers receipts between writer passes; then the
+/// coordinator's stop path stops the writer cleanly.
 /// writer, reading their recorded exits while its waits poll.
-const K2_START_AND_STOP: &str = "
-mqttiumd-replay/v1 scenario=k2-start-stop k=2 store=sqlite
+const START_AND_STOP: &str = "
+mqttiumd-replay/v1 scenario=start-stop k=0 store=sqlite
 writer
 coord
 coord
@@ -352,72 +348,13 @@ writer
 advance 1
 coord
 advance 1
-coord
-shard 0
-shard 1
-writer
-shard 0
-shard 1
 coord
 coord
 stop-run
-shard 0
-shard 1
-poll
 writer
 writer
 poll
 ";
-
-/// What `K2_START_AND_STOP` does, step by step.
-const K2_START_AND_STOP_OUTCOMES: [&str; 26] = [
-    "writer # boot offered",
-    "coord # booted",
-    "coord # recovery asked",
-    "writer # again",
-    "writer # wait",
-    "coord # recovered",
-    "coord # registration asked; registering; pause 1ms",
-    "writer # by signal; wait",
-    "advance 1 # virtual +1ms",
-    "coord # registering; pause 1ms",
-    "advance 1 # virtual +1ms",
-    "coord # registered; 2 shards built",
-    "shard 0 # registering; wait 2ms",
-    "shard 1 # registering; wait 2ms",
-    "writer # by signal; wait",
-    "shard 0 # by signal; registered; readiness sent",
-    "shard 1 # by signal; registered; readiness sent",
-    "coord # shards ready; listening",
-    "coord # again",
-    "stop-run # stop path exit ok",
-    "shard 0 # exit ok",
-    "shard 1 # exit ok",
-    "poll # the stop wait polls again",
-    "writer # by signal; again",
-    "writer # exit ok; 1 unread by the coordinator",
-    "poll # the stop wait polls again",
-];
-
-#[test]
-fn shards_start_and_stop_on_the_coordinators_real_stop_path() {
-    let dir = Directory::new("k2-start-stop");
-    let world = world(&dir.0, K2_START_AND_STOP);
-    try_run(&world, K2_START_AND_STOP, &no_actions()).unwrap();
-    let world = world.borrow();
-    assert_eq!(world.outcomes(), K2_START_AND_STOP_OUTCOMES);
-    assert!(matches!(world.shard_exit(0), Some(Ok(()))));
-    assert!(matches!(world.shard_exit(1), Some(Ok(()))));
-    assert!(matches!(world.stop_result, Some(Ok(()))));
-    let journal = std::fs::read_to_string(dir.0.join("events.jsonl")).unwrap();
-    assert!(
-        journal
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .any(|row| row["kind"] == "stopped"),
-        "a clean stop is journalled"
-    );
-}
 
 /// The start-up up to the coordinator's first registration pass: it asked
 /// the writer to register its receipts and pauses.
@@ -631,19 +568,16 @@ fn failing_actions() -> Actions {
     ))
 }
 
-/// The coordinator fails while serving; then the shards and the writer
-/// stop cleanly. The stop path reports the coordinator's failure, not a
+/// The coordinator fails while serving; then the writer stops cleanly. The
+/// stop path reports the coordinator's failure, not a
 /// clean stop, as `run_outcome` and `finish_threaded` do in `run_inner`.
 #[test]
 fn a_coordinator_failure_outlives_clean_worker_exits() {
     let dir = Directory::new("coordinator-failure");
-    let schedule =
-        K2_START_AND_STOP.replace("stop-run\n", "coord-fails injected_failure\nstop-run\n");
+    let schedule = START_AND_STOP.replace("stop-run\n", "coord-fails injected_failure\nstop-run\n");
     let world = world(&dir.0, &schedule);
     try_run(&world, &schedule, &failing_actions()).unwrap();
     let world = world.borrow();
-    assert!(matches!(world.shard_exit(0), Some(Ok(()))));
-    assert!(matches!(world.shard_exit(1), Some(Ok(()))));
     assert!(
         matches!(world.writer_exit, Some(Ok(()))),
         "the writer stopped cleanly"
@@ -820,47 +754,6 @@ fn the_acceptor_publishes_only_while_listening_and_four_at_most() {
             "coord # by signal; accepted A as 1; accepted B as 2; accepted C as 3; accepted D as 4; again",
             "acceptor # took E",
         ]
-    );
-}
-
-/// Two shards are built; shard 0 fails its registration while shard 1 is
-/// never scheduled. The coordinator, awaiting the readiness in shard order,
-/// takes shard 0's failure: a later shard held does not hide it.
-#[test]
-fn an_earlier_shard_failure_is_taken_while_a_later_shard_is_held() {
-    let dir = Directory::new("shard-failure");
-    let schedule = "
-mqttiumd-replay/v1 scenario=shard-failure k=2 store=sqlite
-writer
-coord
-coord
-writer
-writer
-coord
-coord
-writer
-advance 1
-coord
-advance 1
-coord
-shard 0
-advance 60000
-shard 0
-coord
-";
-    let world = world(&dir.0, schedule);
-    try_run(&world, schedule, &no_actions()).unwrap();
-    let world = world.borrow();
-    let outcomes = world.outcomes();
-    assert_eq!(
-        &outcomes[outcomes.len() - 3..],
-        [
-            "advance 60000 # virtual +60000ms",
-            "shard 0 # by time-out; exit err shard_receipt_registration_deadline",
-            "coord # exit err shard_receipt_registration_deadline",
-        ],
-        "{}",
-        world.executed_text()
     );
 }
 

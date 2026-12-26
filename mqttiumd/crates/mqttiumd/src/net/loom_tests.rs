@@ -22,7 +22,7 @@
 //! was taken from the socket before its peek and recorded after its mark.
 
 use super::*;
-use crate::delivery_shard::loom_tests::model;
+use crate::loom_model::model;
 use crate::sync::{Arc, AtomicBool, AtomicU8, AtomicU32, AtomicU64, Mutex};
 
 use Ordering::{Acquire, Relaxed, Release, SeqCst};

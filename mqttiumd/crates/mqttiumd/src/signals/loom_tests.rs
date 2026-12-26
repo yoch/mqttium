@@ -9,7 +9,7 @@
 //! demonstrated mutant.
 
 use super::*;
-use crate::delivery_shard::loom_tests::model;
+use crate::loom_model::model;
 use crate::wake::loom_tests::lost_signal;
 
 type Cancel = std::sync::Arc<std::sync::atomic::AtomicBool>;

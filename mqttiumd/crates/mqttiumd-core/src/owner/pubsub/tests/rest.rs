@@ -2,8 +2,8 @@
 //! store answer rests: no read of its work until an event (a store result,
 //! a commit notification, a release) can change what it may send.
 //!
-//! Each case plays the rule of the coordinator and of a delivery shard
-//! after every applied step: while the owner reports ready work
+//! Each case plays the rule of the owner after every applied step: while the
+//! owner reports ready work
 //! (`Owner::has_ready_work`), it is offered `Input::WorkAvailable`, and
 //! each read it starts (`Effect::LoadWork`) is answered by the store's
 //! empty terminal page, nothing being committed meanwhile.

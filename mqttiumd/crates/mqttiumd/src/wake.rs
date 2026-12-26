@@ -637,9 +637,6 @@ struct LaneInner<T> {
     capacity: usize,
     senders: usize,
     receiver_alive: bool,
-    /// Closed to its senders by a [`LaneCloser`]: every send fails as if
-    /// the receiver had gone, and what the lane holds stays for it.
-    closed: bool,
     send_waiters: usize,
     recv_waiters: usize,
     /// A non-blocking send found the lane full and its sender waits on
@@ -746,7 +743,7 @@ impl<T> LaneSender<T> {
         let Ok(mut inner) = self.shared.inner.lock() else {
             return Err(TrySendError::Disconnected(value));
         };
-        if !inner.receiver_alive || inner.closed {
+        if !inner.receiver_alive {
             return Err(TrySendError::Disconnected(value));
         }
         if inner.queue.len() >= inner.capacity {
@@ -782,7 +779,7 @@ impl<T> LaneSender<T> {
         let Ok(mut inner) = self.shared.inner.lock() else {
             return Err(SendError(value));
         };
-        while inner.receiver_alive && !inner.closed && inner.queue.len() >= inner.capacity {
+        while inner.receiver_alive && inner.queue.len() >= inner.capacity {
             inner.send_waiters += 1;
             inner = match self.shared.not_full.wait(inner) {
                 Ok(guard) => guard,
@@ -790,7 +787,7 @@ impl<T> LaneSender<T> {
             };
             inner.send_waiters -= 1;
         }
-        if !inner.receiver_alive || inner.closed {
+        if !inner.receiver_alive {
             return Err(SendError(value));
         }
         inner.queue.push_back(value);
@@ -814,7 +811,7 @@ impl<T> LaneSender<T> {
         let Ok(mut inner) = self.shared.inner.lock() else {
             return None;
         };
-        if !inner.receiver_alive || inner.closed {
+        if !inner.receiver_alive {
             return None;
         }
         let room = inner.capacity.saturating_sub(inner.queue.len());
@@ -1016,13 +1013,6 @@ impl<T> LaneReceiver<T> {
         (take, false)
     }
 
-    /// A handle that closes this lane to its senders from another thread.
-    pub fn closer(&self) -> LaneCloser<T> {
-        LaneCloser {
-            shared: LaneArc::clone(&self.shared),
-        }
-    }
-
     #[cfg(test)]
     pub fn try_iter(&self) -> impl Iterator<Item = T> + '_ {
         std::iter::from_fn(|| self.try_recv().ok())
@@ -1082,35 +1072,6 @@ impl<T> LaneReceiver<T> {
     }
 }
 
-/// Closes a lane to its senders without being its receiver: from
-/// [`Self::close`] on, every send fails `Disconnected`, under the lane's
-/// own lock, so a send either took its place before the close or is
-/// refused. What the lane already holds stays for the receiver.
-#[derive(Debug)]
-pub struct LaneCloser<T> {
-    shared: LaneArc<LaneShared<T>>,
-}
-
-impl<T> LaneCloser<T> {
-    pub fn close(&self) {
-        let owed = if let Ok(mut inner) = self.shared.inner.lock() {
-            inner.closed = true;
-            if inner.send_waiters > 0 {
-                self.shared.not_full.notify_all();
-            }
-            std::mem::take(&mut inner.space_owed)
-        } else {
-            false
-        };
-        self.shared.space_freed(owed);
-    }
-
-    /// Whether the lane refuses its senders (`model-trace` records).
-    pub(crate) fn is_closed(&self) -> bool {
-        self.shared.inner.lock().is_ok_and(|inner| inner.closed)
-    }
-}
-
 /// A bounded FIFO lane without per-message `mpsc` waker overhead.
 #[must_use]
 pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
@@ -1137,7 +1098,6 @@ fn lane<T>(
             capacity: slots,
             senders: 1,
             receiver_alive: true,
-            closed: false,
             send_waiters: 0,
             recv_waiters: 0,
             space_owed: false,
@@ -1205,7 +1165,7 @@ impl<T> Signalled<T> {
     }
 }
 
-/// What a lane holds, read under its lock: nothing is taken or signalled.
+#[cfg(test)]
 fn queued_in<T>(shared: &LaneShared<T>) -> usize {
     shared.inner.lock().map_or(0, |inner| inner.queue.len())
 }
@@ -1219,6 +1179,7 @@ impl<T> LaneReceiver<T> {
     }
 }
 
+#[cfg(test)]
 impl<T> LaneSender<T> {
     /// What the lane holds, without taking it.
     pub(crate) fn queued(&self) -> usize {
@@ -1226,6 +1187,7 @@ impl<T> LaneSender<T> {
     }
 }
 
+#[cfg(test)]
 impl<T> Signalled<T> {
     /// What the lane holds, without taking it.
     pub(crate) fn queued(&self) -> usize {
@@ -1455,15 +1417,9 @@ mod tests {
     }
 
     /// The end of the lane pays the debt too: a refused sender learns it
-    /// can no longer send, from a closer or from the receiver's drop.
     #[test]
     fn a_refused_sender_is_signalled_when_its_lane_ends() {
         let space = Wake::new();
-        let (sender, receiver) = bounded_with_space::<u32>(1, &space);
-        sender.try_send(1).unwrap();
-        assert!(sender.try_send(2).is_err());
-        receiver.closer().close();
-        assert!(space.take(), "the close signals the refused sender");
         let (sender, receiver) = bounded_with_space::<u32>(1, &space);
         sender.try_send(1).unwrap();
         assert!(sender.try_send(2).is_err());
@@ -1719,7 +1675,7 @@ mod tests {
 #[cfg(all(loom, test))]
 pub(crate) mod loom_tests {
     use super::*;
-    use crate::delivery_shard::loom_tests::model;
+    use crate::loom_model::model;
 
     /// Set in the child process of a mutant harness (`lost_signal`).
     const CHILD: &str = "MQTTIUMD_LOOM_DEADLOCK_CHILD";

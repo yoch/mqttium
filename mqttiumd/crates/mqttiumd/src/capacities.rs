@@ -1,5 +1,5 @@
-//! What a run holds at most: one value for each capacity, read by the store,
-//! the core, the coordinator and the delivery shards.
+//! What a run holds at most: one value for each capacity, read by the store
+//! and the core.
 use mqttiumd_store_api::InventoryRows;
 
 /// The capacities of a run. A table that serves two of them is sized from
@@ -78,10 +78,9 @@ impl Capacities {
         self.exchange_slots() as u64 + self.stored_messages as u64
     }
 
-    /// The rows of an owner's delivery table: every message the store admits,
+    /// The rows of the owner's delivery table: every message the store admits,
     /// since a recovery reads every stored delivery, those of absent
-    /// sessions included. It is also the bound of a delivery shard's
-    /// outgoing bindings (`Limits::outgoing_bindings`).
+    /// sessions included.
     #[inline]
     #[must_use]
     pub const fn delivery_rows(&self) -> usize {

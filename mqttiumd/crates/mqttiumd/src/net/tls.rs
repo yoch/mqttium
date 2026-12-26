@@ -1516,13 +1516,7 @@ impl<F: Framing> Task<F> {
             return Ok(progressed);
         }
         scratch.incoming_batch.clear();
-        let Some((credit, parse, without_credit)) = self
-            .core
-            .plan_read(&mut self.stalled, &mut scratch.incoming_batch)
-        else {
-            return Ok(progressed);
-        };
-        progressed |= !scratch.incoming_batch.is_empty();
+        let parse = self.core.incoming_free_slots().clamp(1, BURST);
         let limit = scratch.incoming_batch.len() + parse;
         // Bytes this turn takes from the socket are not yet recorded heard,
         // nor their packets in the lane (`Connection::may_have_heard_since`).
@@ -1567,8 +1561,7 @@ impl<F: Framing> Task<F> {
                         heard_packet = true;
                         scratch.traffic.packets_received += 1;
                     }
-                    let to_core = credit.is_none() || !is_shard_ack(&packet);
-                    allowed.ends(&packet, to_core);
+                    allowed.ends(&packet);
                     scratch.incoming_batch.push(packet);
                     progressed = true;
                     continue;
@@ -1658,11 +1651,6 @@ impl<F: Framing> Task<F> {
                 hook();
             }
         }
-        super::ConnCore::park_unpaid_ack(
-            &mut self.stalled,
-            &mut scratch.incoming_batch,
-            without_credit,
-        );
         // The peer ended its input on a healthy session: reported behind
         // the packets read before, and the transport goes on writing until
         // the core closes it (`Parser::end`). The next output turn sends
@@ -1689,11 +1677,9 @@ impl<F: Framing> Task<F> {
         // The end the turn read, a TLS error among them, prevails over the
         // input lane's refusal of what it read before.
         if !scratch.incoming_batch.is_empty()
-            && let Err(code) = self.core.push_incoming_batch(
-                &mut scratch.incoming_batch,
-                &mut self.stalled,
-                credit,
-            )
+            && let Err(code) = self
+                .core
+                .push_incoming_batch(&mut scratch.incoming_batch, &mut self.stalled)
         {
             return Err(parse_err.unwrap_or(code));
         }
@@ -4813,7 +4799,7 @@ pub(super) mod tests {
 
     /// A correlated frame of these tests.
     fn correlation(sequence: u64) -> Option<(EffectId, ConnectionKey)> {
-        use mqttiumd_contract::ids::{EffectSeq, RunEpoch, SessionId};
+        use mqttiumd_contract::ids::{EffectSeq, LogicalOwnerId, RunEpoch, SessionId};
         Some((
             EffectId {
                 epoch: RunEpoch::new(1),
@@ -5268,7 +5254,7 @@ pub(super) mod tests {
         let mut kept = None;
         connection
             .core
-            .push_incoming_batch(&mut filler, &mut kept, None)
+            .push_incoming_batch(&mut filler, &mut kept)
             .unwrap();
         assert!(kept.is_some(), "set-up: the lane towards the core has room");
         // The core consumed its last wake-up of this connection.

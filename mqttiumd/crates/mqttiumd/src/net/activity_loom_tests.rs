@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 
 use super::{ReadyQueue, raise_activity, take_activity_flag};
-use crate::delivery_shard::loom_tests::model;
+use crate::loom_model::model;
 use crate::sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering};
 use crate::wake::Wake;
 use crate::wake::loom_tests::{lost_signal, model_bounded};

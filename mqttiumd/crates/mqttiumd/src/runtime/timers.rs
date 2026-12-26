@@ -1,6 +1,5 @@
-//! The deadline timers of one owner of the core, the coordinator's or a
-//! delivery shard's, in the order of their instants, with the earliest
-//! kept beside them (`Timers::earliest`).
+//! The deadline timers of the owner of the core, in the order of their
+//! instants, with the earliest kept beside them (`Timers::earliest`).
 //!
 //! The core arms a deadline for each command it submits and does not name
 //! the ones that end: most end long before their instant, with the answer

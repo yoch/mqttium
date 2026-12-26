@@ -956,7 +956,7 @@ fn weight(kib: usize) -> u64 {
     carried_bytes(&bytes(b"topic"), &payload(kib), None)
 }
 
-/// A shard learns the message `index` of `kib` KiB, claimed for `session`, and
+/// The owner loads message `index` of `kib` KiB, claimed for `session`, and
 /// gives it to its connection: its frame, and whether its end is reported.
 /// None if it is kept, with its content or not.
 fn given(
@@ -975,7 +975,7 @@ fn given_payload(
     index: u8,
     payload: SharedBytes,
 ) -> Option<(EffectId, ConnectionKey, bool)> {
-    let claim = super::super::super::shard::DelegatedClaim {
+    let claim = super::super::super::PlannedClaim {
         delivery: delivery(u32::from(index)),
         target: session,
         target_revision: Revision::new(1),
@@ -985,9 +985,7 @@ fn given_payload(
         packet_id: claimed(index).claim.unwrap().packet_id,
         generation: owner.connection_of(session).unwrap(),
     };
-    let outcome =
-        owner.step_shard_inline_committed(&claim, bytes(b"topic"), payload, None, None, None);
-    assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
+    owner.seed_claim(claim, bytes(b"topic"), payload);
     match drain(owner).pop() {
         Some((
             effect,
@@ -1351,7 +1349,7 @@ fn a_client_that_holds_enough_is_given_no_claimed_content() {
     assert!(claimed(&owner));
     assert!(given(&mut owner, TARGET, 1, 40).is_some());
     assert!(!claimed(&owner));
-    // A shard that learns such a claim keeps it without its content.
+    // A claim without cached content holds no loaded payload bytes.
     assert!(given(&mut owner, TARGET, 2, 1).is_none());
     assert_eq!(owner.pubsub.loaded_bytes(), 2 * weight(40));
     assert!(!owner.has_ready_work(TARGET));
@@ -1761,83 +1759,6 @@ fn nothing_that_cannot_be_sent_stays_while_a_read_waits() {
     }
 }
 
-/// The claims that reach a shard do not wait for the room that silent clients
-/// hold: one that has no room is taken without its content, which its session
-/// reads in its turn.
-#[test]
-fn a_claim_of_a_shard_does_not_wait_for_room() {
-    let mut owner = world();
-    other_resumes(&mut owner);
-    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
-    queued(&mut owner, 0);
-    queued(&mut owner, 1);
-    owner.pubsub.outgoing_limit = owner.pubsub.loaded_bytes();
-    let claim = super::super::super::shard::DelegatedClaim {
-        delivery: delivery(9),
-        target: OTHER,
-        target_revision: Revision::new(1),
-        qos: Qos::AtLeastOnce,
-        retain: false,
-        claim_operation: OperationId::new(
-            StoreIncarnation::new(1),
-            RunEpoch::new(1),
-            LogicalOwnerId::new(4),
-            OperationSeq::new(77),
-        ),
-        packet_id: OutboundPacketId::new(1).unwrap(),
-        generation: OTHER_CONNECTION,
-    };
-    let outcome = owner.step_shard_inline_committed(
-        &claim,
-        bytes(b"topic"),
-        bytes(b"payload"),
-        None,
-        None,
-        None,
-    );
-    assert!(
-        matches!(outcome, ShardStepOutcome::Applied { .. }),
-        "the claims behind it would wait too: {outcome:?}"
-    );
-    let row = owner.pubsub.delivery(claim.delivery).unwrap();
-    assert!(owner.pubsub.deliveries.row(row).payload.is_none());
-
-    // The same claim again brings its content to the row, if it has room, and
-    // no read waits for that room.
-    let loaded = owner.pubsub.loaded_bytes();
-    for (limit, wait, brought) in [
-        (loaded, false, false),
-        (4 * loaded, true, false),
-        (4 * loaded, false, true),
-    ] {
-        owner.pubsub.outgoing_limit = limit;
-        owner.set_page_reads_wait(wait);
-        owner.step_shard_inline_committed(
-            &claim,
-            bytes(b"topic"),
-            bytes(b"payload"),
-            None,
-            None,
-            None,
-        );
-        let content = owner.pubsub.deliveries.row(row).payload.is_some();
-        assert_eq!(content, brought, "{limit} {wait}");
-        assert_eq!(owner.pubsub.loaded_bytes() > loaded, brought);
-    }
-}
-
-/// A shard whose session is read to its end and has its lease published.
-fn leased() -> Owner {
-    let mut owner = world();
-    owner.enable_inline_claims();
-    owner.mark_session_dirty(TARGET, true);
-    let read = run(&mut owner, Vec::new()).1.unwrap().0;
-    page(&mut owner, read, &[]);
-    owner.shard_lease_published(TARGET);
-    assert!(!owner.has_ready_work(TARGET));
-    owner
-}
-
 /// A message that its coordinator claimed as the store holds it: its payload
 /// is its number.
 fn claimed(index: u8) -> WorkItem {
@@ -1852,110 +1773,6 @@ fn claimed(index: u8) -> WorkItem {
         await_pubcomp: false,
     };
     recovered(u32::from(index), Qos::AtLeastOnce, Some(claim), &[index]).1
-}
-
-/// The message of the coordinator that tells the claim of `item`.
-fn claim_arrives(owner: &mut Owner, item: &WorkItem) -> Vec<(EffectId, Effect)> {
-    let claim = item.claim.unwrap();
-    let claim = super::super::super::shard::DelegatedClaim {
-        delivery: item.delivery,
-        target: TARGET,
-        target_revision: item.target_revision,
-        qos: item.qos,
-        retain: false,
-        claim_operation: claim.operation,
-        packet_id: claim.packet_id,
-        generation: CONNECTION,
-    };
-    let (topic, payload) = (item.topic.clone(), item.payload.clone());
-    let outcome = owner.step_shard_inline_committed(&claim, topic, payload, None, None, None);
-    assert!(matches!(outcome, ShardStepOutcome::Applied { .. }));
-    drain(owner)
-}
-
-/// The client acknowledges `item`, in its `order`th packet.
-fn acknowledged(owner: &mut Owner, order: u64, item: &WorkItem) -> Vec<(EffectId, Effect)> {
-    apply(
-        owner,
-        Input::Packet {
-            connection: CONNECTION,
-            ingress_order: order,
-            packet: InboundPacket::Puback {
-                packet_id: item.claim.unwrap().packet_id,
-                reason: 0,
-            },
-        },
-    )
-}
-
-/// While the lease of a session is published, its coordinator commits claims
-/// that the shard learns after. A message that lost its content, or came when
-/// there was no room for it, is read then, and the read does not bring a claim
-/// whose message is still on its way: that message would deliver it a second
-/// time, once the first is acknowledged.
-#[test]
-fn a_read_under_a_lease_only_gives_contents_back() {
-    let store: Vec<_> = (0..4).map(claimed).collect();
-    for came_without_room in [true, false] {
-        let mut owner = leased();
-        owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 2;
-        let mut arrived = Vec::new();
-        for item in &store[..2] {
-            let effects = claim_arrives(&mut owner, item);
-            deliver(&mut owner, effects, &store, &mut arrived);
-        }
-        assert_eq!(arrived, [0, 1]);
-        // The third has no content, for want of room or for want of a place.
-        owner.set_page_reads_wait(came_without_room);
-        let effects = claim_arrives(&mut owner, &store[2]);
-        deliver(&mut owner, effects, &store, &mut arrived);
-        owner.set_page_reads_wait(false);
-        if !came_without_room {
-            owner.pubsub.outgoing_limit = 1;
-            assert!(owner.evict_unsendable_payloads(1) > 0);
-        }
-        assert_eq!(owner.pubsub.loaded_bytes(), 0);
-
-        // Two places: the third message is read and sent, the last is not.
-        for (order, item) in (1..).zip(&store[..2]) {
-            let effects = acknowledged(&mut owner, order, item);
-            deliver(&mut owner, effects, &store[2..], &mut arrived);
-        }
-        assert_eq!(arrived, [0, 1, 2], "came without room: {came_without_room}");
-        assert!(!owner.has_ready_work(TARGET));
-        let effects = claim_arrives(&mut owner, &store[3]);
-        deliver(&mut owner, effects, &store[3..], &mut arrived);
-        assert_eq!(arrived, [0, 1, 2, 3]);
-    }
-}
-
-/// The lease is withdrawn after such a read was asked for, and before its page
-/// comes: the claim that the page holds and that the shard does not know is
-/// still told by its own message.
-#[test]
-fn a_read_asked_for_under_a_lease_stays_one_when_the_lease_ends() {
-    let store = [claimed(0), claimed(1)];
-    let mut owner = leased();
-    let mut arrived = Vec::new();
-    owner.set_page_reads_wait(true);
-    let effects = claim_arrives(&mut owner, &store[0]);
-    owner.set_page_reads_wait(false);
-    let read = run(&mut owner, effects).1.expect("it came without room").0;
-
-    // The claims already told are applied before another read.
-    owner.shard_notify_dirty(TARGET, false);
-    owner.shard_fence_scans(TARGET, true);
-    let effects = page(&mut owner, read, &store);
-    deliver(&mut owner, effects, &[], &mut arrived);
-    assert_eq!(arrived, [0]);
-    let effects = claim_arrives(&mut owner, &store[1]);
-    owner.shard_fence_scans(TARGET, false);
-    deliver(&mut owner, effects, &store, &mut arrived);
-    for (order, item) in (1..).zip(&store) {
-        let effects = acknowledged(&mut owner, order, item);
-        deliver(&mut owner, effects, &[], &mut arrived);
-    }
-    assert_eq!(arrived, [0, 1]);
 }
 
 /// TARGET's turns until it has nothing to do: `store` answers its reads, each
@@ -2103,4 +1920,18 @@ fn a_page_takes_the_content_that_waits_behind_a_message_without_it() {
     assert_eq!((sent.len(), after), (1, Some(store[0].cursor())));
     let loaded = page(&mut owner, read, &store[1..]);
     assert_eq!(run(&mut owner, loaded).0.len(), 3);
+}
+
+fn acknowledged(owner: &mut Owner, order: u64, item: &WorkItem) -> Vec<(EffectId, Effect)> {
+    apply(
+        owner,
+        Input::Packet {
+            connection: CONNECTION,
+            ingress_order: order,
+            packet: InboundPacket::Puback {
+                packet_id: item.claim.unwrap().packet_id,
+                reason: 0,
+            },
+        },
+    )
 }

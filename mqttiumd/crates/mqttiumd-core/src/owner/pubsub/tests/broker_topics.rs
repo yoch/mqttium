@@ -8,7 +8,7 @@ const VERSION: &[u8] = b"$SYS/broker/version";
 const UPTIME: &[u8] = b"$SYS/broker/uptime";
 
 /// The RETAIN bit of the frame of each receiver.
-fn receivers(batch: Option<crate::owner::DelegatedQos0Batch>) -> Vec<(SessionId, bool)> {
+fn receivers(batch: Option<crate::owner::LiveQos0Batch>) -> Vec<(SessionId, bool)> {
     let batch = batch.into_iter().flat_map(|batch| {
         assert!(matches!(
             batch.message.origin,
@@ -109,7 +109,7 @@ fn a_value_goes_to_the_connected_readers_of_its_topic() {
         assert!(given(&owner, UPTIME).is_empty());
         let present =
             |owner: &Owner| owner.broker_message_to(TARGET, &bytes(VERSION), &bytes(b"v"));
-        let origin = |batch: &crate::owner::DelegatedQos0Batch| {
+        let origin = |batch: &crate::owner::LiveQos0Batch| {
             crate::contract::pubsub::Qos0Origin::Live(batch.message.origin).is_present_value()
         };
         assert!(present(&owner).as_ref().is_some_and(origin));
