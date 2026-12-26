@@ -41,28 +41,20 @@ fn answered() -> SigSet {
     set
 }
 
-/// The signals that `block` keeps for the waiting thread: those answered.
-#[cfg(not(target_os = "linux"))]
-fn kept() -> SigSet {
-    answered()
-}
-
-/// The signals that `block` keeps for the waiting thread: those answered,
-/// and every real-time one, since the binding has no name for SIGRTMIN
-/// alone. The others of these are taken and ignored.
-#[cfg(target_os = "linux")]
-fn kept() -> SigSet {
-    let (mut set, answered) = (SigSet::all(), answered());
+/// The signals of `mask` that the waiting thread takes: those answered, and
+/// every real-time one, since the binding has no name for SIGRTMIN alone. The
+/// others of these are taken and ignored.
+fn taken_of(mask: SigSet) -> SigSet {
+    let (mut set, answered) = (mask, answered());
     for signal in Signal::iterator().filter(|&signal| !answered.contains(signal)) {
         set.remove(signal);
     }
     set
 }
 
-/// Takes the signals kept, one after the other, for ever.
+/// Takes the signals of `set`, one after the other, for ever.
 #[cfg(not(target_os = "linux"))]
-fn wait_for_ever() -> std::io::Result<impl FnOnce() + Send> {
-    let set = kept();
+fn wait_for_ever(set: SigSet) -> std::io::Result<impl FnOnce() + Send> {
     Ok(move || {
         loop {
             // EINTR, or a signal outside the set: wait again.
@@ -73,11 +65,11 @@ fn wait_for_ever() -> std::io::Result<impl FnOnce() + Send> {
     })
 }
 
-/// Takes the signals kept, one after the other, for ever: from a descriptor,
-/// which gives a real-time one by its number.
+/// Takes the signals of `set`, one after the other, for ever: from a
+/// descriptor, which gives a real-time one by its number.
 #[cfg(target_os = "linux")]
-fn wait_for_ever() -> std::io::Result<impl FnOnce() + Send> {
-    let taken = nix::sys::signalfd::SignalFd::new(&kept())?;
+fn wait_for_ever(set: SigSet) -> std::io::Result<impl FnOnce() + Send> {
+    let taken = nix::sys::signalfd::SignalFd::new(&set)?;
     Ok(move || {
         loop {
             // EINTR: wait again.
@@ -228,7 +220,8 @@ loom::lazy_static! {
         next: AtomicU64::new(0),
     };
 }
-static WAITER: OnceLock<std::io::Result<()>> = OnceLock::new();
+/// What the waiting threads take: one for each set that a run had blocked.
+static WAITED: std::sync::Mutex<Vec<SigSet>> = std::sync::Mutex::new(Vec::new());
 static HANDLER: OnceLock<Result<(), ()>> = OnceLock::new();
 
 /// Blocks the answered signals in the calling thread, and so in every
@@ -238,7 +231,9 @@ static HANDLER: OnceLock<Result<(), ()>> = OnceLock::new();
 /// # Errors
 /// The mask cannot be set.
 pub fn block() -> Result<(), &'static str> {
-    kept().thread_block().map_err(|_| "signal_mask")
+    taken_of(SigSet::all())
+        .thread_block()
+        .map_err(|_| "signal_mask")
 }
 
 /// Delivers `signal` to the live runs of the process.
@@ -260,7 +255,8 @@ impl Drop for Routed {
 
 /// Routes the answered signals to this run's `cancel`/`stop` and `asked`
 /// while the returned registration lives. Where the calling thread blocks
-/// them (`block`), the process's waiting thread takes them; otherwise a
+/// SIGINT, SIGTERM and SIGHUP, a waiting thread of the process takes them, and
+/// those of the others that it blocks too (`block`: all of them); otherwise a
 /// process-wide handler stops the run on SIGINT, SIGTERM or SIGHUP. The
 /// calling thread's mask is never changed.
 ///
@@ -287,13 +283,18 @@ pub fn install(
         asked: asked.clone(),
     }));
     if waited {
-        let started = WAITER.get_or_init(|| {
-            std::thread::Builder::new()
-                .name("mqttiumd-signals".into())
-                .spawn(wait_for_ever()?)
-                .map(drop)
-        });
-        started.as_ref().map_err(|_| "signal_handler")?;
+        let set = taken_of(mask);
+        let mut running = WAITED.lock().unwrap_or_else(PoisonError::into_inner);
+        if !running.contains(&set) {
+            wait_for_ever(set)
+                .and_then(|taking| {
+                    std::thread::Builder::new()
+                        .name("mqttiumd-signals".into())
+                        .spawn(taking)
+                })
+                .map_err(|_| "signal_handler")?;
+            running.push(set);
+        }
     } else {
         let handled =
             HANDLER.get_or_init(|| ctrlc::set_handler(|| deliver(Signal::SIGTERM)).map_err(drop));
@@ -308,6 +309,21 @@ mod loom_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program may keep the signals that it does not block: SIGUSR1 stays its
+    /// own when it blocks only the three that a run needs.
+    #[test]
+    fn only_what_the_program_blocks_is_taken() {
+        let three = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
+        let three = SigSet::from_iter(three);
+        let taken = |mask: SigSet| taken_of(mask).iter().collect::<Vec<_>>();
+        assert_eq!(taken(three), three.iter().collect::<Vec<_>>());
+        assert_eq!(taken(three | Signal::SIGCHLD), taken(three));
+        let more = taken(three | Signal::SIGUSR1);
+        assert!(more.contains(&Signal::SIGUSR1) && !more.contains(&Signal::SIGUSR2));
+        let answered: Vec<_> = answered().iter().collect();
+        assert_eq!(taken(SigSet::all()), answered);
+    }
 
     /// SIGHUP, SIGUSR1 and SIGUSR2 each raise their own request and never
     /// stop the run; SIGTERM and SIGINT stop it. The test harness's other
