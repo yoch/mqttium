@@ -78,10 +78,12 @@ Under systemd, with the unit
   lets the broker write nowhere else.
 - **`logrotate`.** In `/etc/logrotate.d/mosquitto`, the lines between
   `postrotate` and `endscript` ask Mosquitto alone. Without a signal, the broker
-  goes on writing to the file that was moved. Replace them with this one:
+  goes on writing to the file that was moved. Replace them with these:
 
   ```sh
-  if systemctl --quiet is-active mqttiumd; then systemctl reload mqttiumd; fi
+  if systemctl --quiet is-active mqttiumd; then
+      systemctl kill --kill-whom=main --signal=SIGRTMIN mqttiumd
+  fi
   ```
 
 - **The renewal of certificates.** In the script for certbot that comes with

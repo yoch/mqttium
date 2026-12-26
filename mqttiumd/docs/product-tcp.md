@@ -2074,17 +2074,31 @@ while: a disk that stalls. What follows depends on the event level.
 At every level a journal file that cannot be opened refuses the start.
 
 A program that rotates logs, such as `logrotate`, moves the file, then sends
-SIGHUP. If the path no longer leads to the file in use, the broker leaves
-that file, whose last line is whole, and opens the path again, and the sequence
-goes on. It does so within moments of the signal, and what it writes in between
-is still in the moved file: compress that one at the next rotation
-(`delaycompress`). An empty file which the program put at the path is used as it
-is, with its owner and its mode; any other becomes the `.previous` segment, as
-at a start, unless another run writes it. When the path
-cannot be opened, the file in use stays in use, and a `log_reopen_failed`
-record gives the `cause`; the next SIGHUP tries again. Without a signal the
-broker writes to the moved file until its next change of segment, which opens
-a new one at the path.
+SIGHUP or SIGRTMIN. If the path no longer leads to the file in use, the broker
+leaves that file, whose last line is whole, and opens the path again, and the
+sequence goes on. It does so within moments of the signal, and what it writes
+in between is still in the moved file: compress that one at the next rotation
+(`delaycompress`). An empty file which the program put at the path is used as
+it is, with its owner and its mode; any other becomes the `.previous` segment,
+as at a start, unless another run writes it. When the path cannot be opened,
+the file in use stays in use, and a `log_reopen_failed` record gives the
+`cause`; the next signal tries again. Without a signal the broker writes to the
+moved file until its next change of segment, which opens a new one at the path.
+
+SIGRTMIN is the one to send, since it asks nothing else of the broker. In the
+file of `logrotate`:
+
+```
+postrotate
+    systemctl kill --kill-whom=main --signal=SIGRTMIN mqttiumd
+endscript
+```
+
+`systemctl reload` sends nothing while the configuration has a mistake: our
+unit checks it first. The file that comes with Mosquitto
+(`/etc/logrotate.d/mosquitto`) speaks to Mosquitto's service alone: change its
+`postrotate` as above for a broker that writes to
+`/var/log/mosquitto/mosquitto.log`.
 
 A record's line is at most 2,048 bytes, 2,085 with `time`. A text that
 comes from outside the broker (a ClientID, a path, the error of a
