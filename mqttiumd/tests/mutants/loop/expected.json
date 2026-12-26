@@ -27,9 +27,12 @@
       ],
       "not_on": "the mutation is in the SQLite store, which the deterministic backend does not run; m1 is its equivalent there",
       "expect": "rejected",
-      "verdict": "FAIL",
+      "verdict": "INCONCLUSIVE",
       "assertion": "same_required_obligations_at_both_checkpoints",
-      "reason": "names a payload the store does not hold"
+      "assertion_status": "INCONCLUSIVE",
+      "reason": "final: no snapshot",
+      "stopped": "(InspectDurableState): DurableReadFailed: InvalidData",
+      "note": "The store refuses to read a state in which a message that is still owed has lost its content, before the oracle can compare the two checkpoints. In m1 the deterministic store gives such a state, and the oracle names the payload."
     },
     {
       "id": "m2-result-altered-before-the-core",
