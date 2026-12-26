@@ -743,7 +743,10 @@ fn main() {
             std::process::exit(2);
         };
         match config::check_file(Path::new(path)) {
-            Ok((report, _)) => {
+            Ok((mut report, parsed)) => {
+                if let Some(parsed) = &parsed {
+                    report.try_certificates(parsed);
+                }
                 mqttiumd::console::out(format_args!(
                     "{}",
                     serde_json::to_string_pretty(&report.to_json())
@@ -830,6 +833,17 @@ fn main() {
         }
     };
     if flags.test_config {
+        let (refusals, warnings) =
+            mqttiumd::security::try_listeners(&config.listeners, &config.settings);
+        for warning in warnings {
+            mqttiumd::console::err(format_args!("mqttiumd: warning: {warning}"));
+        }
+        for refusal in &refusals {
+            mqttiumd::console::err(format_args!("mqttiumd: {refusal}"));
+        }
+        if !refusals.is_empty() {
+            std::process::exit(2);
+        }
         mqttiumd::console::err(format_args!("Configuration file is OK."));
         return;
     }

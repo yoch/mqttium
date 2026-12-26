@@ -333,32 +333,33 @@ fn a_file_written_for_another_kind_of_listener_is_refused() {
         }
     }
     for (from, to, named) in [
-        (&tls, tls.replace("s.crt", "other"), "certfile"),
-        (&tls, tls.replace("s.key", "other"), "keyfile"),
-        (&tls, format!("{tls}tls_version tlsv1.3\n"), "tls_version"),
+        // Another certificate or key is taken by the reload itself.
+        (&tls, tls.replace("s.crt", "other"), &[][..]),
+        (&tls, tls.replace("s.key", "other"), &[]),
+        (&certificates, certificates.replace("s.crt", "other"), &[]),
         (
-            &certificates,
-            certificates.replace("s.crt", "other"),
-            "certfile",
+            &tls,
+            format!("{tls}tls_version tlsv1.3\n"),
+            &["tls_version"],
         ),
         (
             &plain,
             format!("{plain}max_connections 5\n"),
-            "max_connections",
+            &["max_connections"],
         ),
         (
             &plain,
             format!("{plain}allow_zero_length_clientid false\n"),
-            "allow_zero_length_clientid",
+            &["allow_zero_length_clientid"],
         ),
         (
             &plain,
             format!("{plain}auto_id_prefix p-\n"),
-            "auto_id_prefix",
+            &["auto_id_prefix"],
         ),
     ] {
         for (from, to) in [(from, &to), (&to, from)] {
-            assert_eq!(taken(from, to), Ok(vec![named]), "{from}{to}");
+            assert_eq!(taken(from, to), Ok(named.to_vec()), "{from}{to}");
         }
     }
 
@@ -480,8 +481,7 @@ fn a_changed_log_timestamp_is_named() {
 }
 
 /// Each directive a reload cannot apply is named for itself: a change of
-/// `auto_id_prefix` alone is not `allow_zero_length_clientid`, and a
-/// change of `tls_version` alone is not `certfile`.
+/// `auto_id_prefix` alone is not `allow_zero_length_clientid`.
 #[test]
 fn a_change_is_named_by_its_own_directive() {
     let dir = std::env::temp_dir().join(format!("mqttiumd-reload-names-{}", std::process::id()));

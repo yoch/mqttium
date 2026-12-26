@@ -20,6 +20,7 @@ mod shorten;
 pub mod sink;
 mod suspension;
 mod wall_time;
+pub(crate) use wall_time::day;
 pub(crate) use line::Line;
 pub(crate) use shorten::insert_text;
 use sink::{Sink, Target};
@@ -130,6 +131,8 @@ const OPS_KINDS: &[&str] = &[
     "authorization_refused",
     "barrier_hit",
     "barrier_released",
+    "certificate_reload_failed",
+    "certificate_reloaded",
     "closed_receipts_collected",
     "connect_busy",
     "connect_validated",

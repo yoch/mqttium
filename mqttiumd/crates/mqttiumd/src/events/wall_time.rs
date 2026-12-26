@@ -55,6 +55,12 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
+/// The day of an instant `seconds` after the epoch, as `YYYY-MM-DD`.
+pub(crate) fn day(seconds: u64) -> String {
+    let (year, month, day) = civil_from_days(seconds.min(MAX_MICROS / 1_000_000) / 86_400);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// `value` in `width` decimal digits, zeros first.
 fn digits(out: &mut Vec<u8>, value: u64, width: u32) {
     let mut scale = 10_u64.pow(width - 1);

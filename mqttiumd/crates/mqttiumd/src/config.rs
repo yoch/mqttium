@@ -100,6 +100,17 @@ pub struct ConfigReport {
 }
 
 impl ConfigReport {
+    /// Adds what the start would refuse and warn of in the files of the TLS
+    /// listeners of `parsed`, which it loads as the start does. A reload does
+    /// not ask: a pair that cannot be taken leaves the rest of the file valid.
+    pub fn try_certificates(&mut self, parsed: &ParsedConfig) {
+        let (refusals, warnings) =
+            crate::security::try_listeners(&parsed.listeners, &parsed.settings);
+        self.ok &= refusals.is_empty();
+        self.errors.extend(refusals);
+        self.warnings.extend(warnings);
+    }
+
     #[must_use]
     pub fn to_json(&self) -> Value {
         let directives: Vec<Value> = self
@@ -275,6 +286,17 @@ pub enum ListenerTransport {
     },
     /// TLS 1.3 with pinned client certificates (records 0035, 0036).
     Pinned(TlsFiles),
+}
+
+impl ListenerTransport {
+    /// The files of the server's certificate and key.
+    pub(crate) fn pair(&self) -> Option<(&Path, &Path)> {
+        match self {
+            Self::Plain => None,
+            Self::ServerOnly { cert, key, .. } => Some((cert, key)),
+            Self::Pinned(files) => Some((&files.cert, &files.key)),
+        }
+    }
 }
 
 /// The prefix of an assigned ClientID when `auto_id_prefix` is not given.

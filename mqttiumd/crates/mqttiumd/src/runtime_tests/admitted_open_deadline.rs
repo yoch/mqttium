@@ -131,7 +131,7 @@ fn served_through_reload(
         );
         runtime.turn_at(clock.now()).unwrap();
         thread::sleep(Duration::from_millis(1));
-        if runtime.reload.event.is_some() || runtime.reload.pending {
+        if runtime.reload.event.is_some() || runtime.reload.pending.is_some() {
             clock.advance(Duration::from_millis(10));
         }
     }
@@ -2022,7 +2022,7 @@ fn budget_cell(row: Row, takeover: bool, owed: Owed, stored: Stored) {
         served_through_reload(runtime, clock, &label, |r| {
             !r.peers.contains_key(&generation)
                 && r.reload.event.is_none()
-                && !r.reload.pending
+                && r.reload.pending.is_none()
                 && quiet(r)
                 // A reconciled open's Will is admitted after its detachment.
                 && (stored != Stored::Reconciled || held_of(directory, &client_id).3 > 0)
@@ -2224,7 +2224,7 @@ fn chained_reload_keeps_queued_busy_while_output_held() {
         runtime.reload.request.raise();
         runtime.reload_if_asked().unwrap();
         assert!(
-            runtime.reload.pending,
+            runtime.reload.pending.is_some(),
             "{label}: the second reload is not pending"
         );
         let pause = runtime.peers[&held].io.wire_pause();
@@ -2245,7 +2245,7 @@ fn chained_reload_keeps_queued_busy_while_output_held() {
         // fallback.
         runtime.reload.test_deferrals = 0;
         let patience = Instant::now() + PATIENCE;
-        while runtime.reload.event.is_some() || runtime.reload.pending {
+        while runtime.reload.event.is_some() || runtime.reload.pending.is_some() {
             assert!(
                 Instant::now() < patience,
                 "{label}: {:?}",
@@ -3201,7 +3201,7 @@ fn abandon_on_input_end_leaves_the_reload_hold_at_once() {
         runtime.reload.request.raise();
         runtime.reload.test_deferrals = 0;
         served_through_reload(runtime, &clock, label, |r| {
-            r.reload.event.is_none() && !r.reload.pending
+            r.reload.event.is_none() && r.reload.pending.is_none()
         });
         assert!(
             !runtime.reload_holds(held)
@@ -3718,7 +3718,7 @@ fn a_chained_reload_keeps_the_admission_order_of_the_holds_it_carries() {
         runtime.reload.test_deferrals = 0;
         served_through_reload(runtime, &clock, label, |r| {
             r.reload.event.is_none()
-                && !r.reload.pending
+                && r.reload.pending.is_none()
                 && r.peers
                     .get(&later)
                     .is_some_and(|p| p.connected && !p.pending)

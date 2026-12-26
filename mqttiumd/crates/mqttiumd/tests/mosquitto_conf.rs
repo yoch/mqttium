@@ -1,5 +1,7 @@
 //! End-to-end tests for native `mosquitto.conf` subset loading (`-c` / `--config`)
 //! and static checking (`mqttiumd check-config PATH`, ADR 0054).
+#[path = "support/certificates.rs"]
+mod certificates;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -467,6 +469,7 @@ fn check_config_names_what_the_launch_still_needs_from_the_command_line() {
 #[test]
 fn check_config_listener_matrix() {
     let dir = temp_dir("listener-matrix");
+    certificates::Authority::new(&dir).pair("s");
     let check = |name: &str, body: &str| -> serde_json::Value {
         let conf = dir.join(name);
         std::fs::write(&conf, body).unwrap();
@@ -527,6 +530,148 @@ fn check_config_listener_matrix() {
             .contains("cannot be combined with another listener")),
         "{pinned}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `check-config` and `--test-config` load the files of the TLS listeners as
+/// the start does: what it refuses they refuse, naming the listener, the
+/// file and the cause, and the certificate that is out of its dates, which it
+/// takes, they warn of.
+#[test]
+fn a_check_refuses_the_certificates_that_the_start_refuses() {
+    let dir = temp_dir("certificates");
+    let authority = certificates::Authority::new(&dir);
+    authority.pair("server");
+    authority.pair("other");
+    authority.dated_pair("ended", "20200101000000Z", "20200301120000Z");
+    authority.dated_pair("early", "20990102000000Z", "20990301000000Z");
+    std::fs::write(dir.join("text.key"), "not a key\n").unwrap();
+    std::fs::write(
+        dir.join("identities.json"),
+        format!(
+            "{{\"version\":1,\"principals\":[{{\"name\":\"p\",\"certificates\":[\"{}\"],\"client_ids\":[\"c\"],\"publish\":[],\"subscribe\":[]}}]}}",
+            "ab".repeat(32)
+        ),
+    )
+    .unwrap();
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    certificates::Authority::new(&elsewhere);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("mqttiumd")
+    };
+    let pinned = "require_certificate true\nmqttiumd_identities @/identities.json\n";
+    let other_authority = format!("cafile @/elsewhere/ca.crt\n{pinned}");
+    let own_authority = format!("cafile @/ca.crt\n{pinned}");
+    // The pair, what else the listener has, and what must be said of it.
+    let refused = [
+        (
+            "server.crt",
+            "other.key",
+            "",
+            "keyfile",
+            "server_certificate_key_mismatch",
+        ),
+        (
+            "server.crt",
+            "missing.key",
+            "",
+            "keyfile",
+            "security_file_unavailable",
+        ),
+        (
+            "server.crt",
+            "text.key",
+            "",
+            "keyfile",
+            "invalid_private_key",
+        ),
+        (
+            "missing.crt",
+            "server.key",
+            "",
+            "certfile",
+            "security_file_unavailable",
+        ),
+        (
+            "server.key",
+            "server.key",
+            "",
+            "certfile",
+            "invalid_certificate_file",
+        ),
+        (
+            "server.crt",
+            "server.key",
+            other_authority.as_str(),
+            "certfile",
+            "server_certificate_chain_or_time",
+        ),
+        (
+            "ended.crt",
+            "ended.key",
+            own_authority.as_str(),
+            "certfile",
+            "server_certificate_chain_or_time",
+        ),
+    ];
+    let conf = |cert: &str, key: &str, more: &str| {
+        let path = dir.join("mosquitto.conf");
+        let body = format!("listener 0 127.0.0.1\ncertfile @/{cert}\nkeyfile @/{key}\n{more}");
+        std::fs::write(&path, body.replace('@', dir.to_str().unwrap())).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    for (cert, key, more, directive, cause) in refused {
+        let conf = conf(cert, key, more);
+        let file = dir.join(if directive == "keyfile" { key } else { cert });
+        let named = format!(
+            "listener 0 (address 127.0.0.1): the start refuses `{directive} {}`: {cause}",
+            file.display()
+        );
+        let checked = run(&["check-config", &conf]);
+        let report: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("json");
+        assert!(
+            !checked.status.success() && report["ok"] == false,
+            "{cert} {key}: {report}"
+        );
+        assert_eq!(report["errors"], serde_json::json!([named]), "{cert} {key}");
+        for (args, said) in [
+            (&["-c", &conf, "--test-config"][..], named.as_str()),
+            (&["-c", &conf][..], cause),
+        ] {
+            let ran = run(args);
+            let text = String::from_utf8_lossy(&ran.stderr);
+            assert!(
+                !ran.status.success() && text.contains(said),
+                "{args:?}: {text}"
+            );
+        }
+    }
+    for (name, said) in [
+        ("server", None),
+        ("ended", Some("expired on 2020-03-01")),
+        ("early", Some("is not valid before 2099-01-02")),
+    ] {
+        let conf = conf(&format!("{name}.crt"), &format!("{name}.key"), "");
+        let checked = run(&["check-config", &conf]);
+        let report: serde_json::Value = serde_json::from_slice(&checked.stdout).expect("json");
+        assert_eq!(report["ok"], true, "{name}: {report}");
+        let warned = |text: &str| text.contains(&format!("{name}.crt` {}", said.unwrap_or("")));
+        let warnings = report["warnings"].as_array().unwrap();
+        let of_it = warnings
+            .iter()
+            .filter(|w| warned(w.as_str().unwrap()))
+            .count();
+        assert_eq!(of_it, usize::from(said.is_some()), "{name}: {report}");
+        let tested = run(&["-c", &conf, "--test-config"]);
+        let text = String::from_utf8_lossy(&tested.stderr);
+        assert!(tested.status.success(), "{name}: {text}");
+        assert_eq!(warned(&text), said.is_some(), "{name}: {text}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
