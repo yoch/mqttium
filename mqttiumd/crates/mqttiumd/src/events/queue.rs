@@ -117,6 +117,9 @@ pub(super) struct Queue {
     /// Of the lines the thread took, the bytes and the number of those the
     /// file does not have yet.
     taken: (usize, u64),
+    /// The thread is in its calls on the file, which may have more of those
+    /// lines than it knows.
+    writing: bool,
     suspension: Option<Box<Suspension>>,
     phase: Phase,
     /// The times the file refused a call.
@@ -144,6 +147,7 @@ impl Queue {
             segment: Some(segment),
             waiting: Lines::new(),
             taken: (0, 0),
+            writing: false,
             suspension: None,
             phase: Phase::Serving,
             refusals: 0,
@@ -221,6 +225,15 @@ impl Suspension {
     }
 }
 
+/// The lines emitted that a run leaves outside its file.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Missing {
+    /// Those it lacks.
+    pub(super) lost: u64,
+    /// Those it may still have: their write had neither ended nor failed.
+    pub(super) unconfirmed: u64,
+}
+
 /// Who receives a record besides the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Others {
@@ -240,18 +253,24 @@ impl Log {
     }
 
     /// The lines the file does not have yet are given up: it takes no more.
-    fn give_up(&mut self) {
-        let Some(queue) = self.queue_mut() else {
-            return;
-        };
-        if queue.phase == Phase::Over {
-            return;
+    fn give_up(&mut self) -> Missing {
+        let mut unconfirmed = 0;
+        if let Some(queue) = self.queue_mut()
+            && queue.phase != Phase::Over
+        {
+            let lines = queue.lines();
+            if queue.writing {
+                unconfirmed = queue.taken.1;
+            }
+            queue.waiting.clear();
+            queue.suspension = None;
+            queue.phase = Phase::Over;
+            self.lost = self.lost.saturating_add(lines - unconfirmed);
         }
-        let lines = queue.lines();
-        queue.waiting.clear();
-        queue.suspension = None;
-        queue.phase = Phase::Over;
-        self.lost = self.lost.saturating_add(lines);
+        Missing {
+            lost: self.lost,
+            unconfirmed,
+        }
     }
 }
 
@@ -389,21 +408,27 @@ impl Outputs {
     /// The run's last record, once every other is written or counted: the
     /// other destinations receive it when the file has it. A file that does
     /// not take it, or has not taken an earlier one, is given up, and the
-    /// record goes to them, or to standard error, with what the file lacks:
-    /// `lost` holds that number before `fields` writes the members.
+    /// record goes to them, or to standard error, with what is missing from
+    /// the file: `missing` holds that before `fields` writes the members. It
+    /// takes another number then, unless the file may still have it.
     pub(super) fn add_last(
         &self,
         file: &JournalFile,
         kind: &str,
         fields: &dyn Fn(&mut Line<'_>),
-        lost: &Cell<u64>,
+        missing: &Cell<Missing>,
     ) -> io::Result<()> {
         let poisoned = || io::Error::other("event lock");
         let mut log = file.lock().map_err(|_| poisoned())?;
-        let line = &mut Vec::new();
+        let (line, time) = (&mut Vec::new(), self.time());
+        let mut given = None;
         if log.queue()?.is_settled() {
-            lost.set(log.lost);
-            self.add(&mut log, line, self.time(), kind, fields, Others::Later)?;
+            missing.set(Missing {
+                lost: log.lost,
+                unconfirmed: 0,
+            });
+            self.add(&mut log, line, time, kind, fields, Others::Later)?;
+            given = Some(log.seq);
             let (waited, wait) = file.wait(log, CLOSE_WAIT).ok_or_else(poisoned)?;
             log = waited;
             if wait == Wait::Written {
@@ -412,10 +437,16 @@ impl Outputs {
                 return Ok(());
             }
         }
-        log.give_up();
+        missing.set(log.give_up());
         file.changed.notify_all();
-        lost.set(log.lost);
-        self.add(&mut log, line, self.time(), kind, fields, Others::OrStderr)
+        match given {
+            Some(seq) if missing.get().unconfirmed != 0 => {
+                event_bytes(line, seq, time, kind, log.pid, fields);
+                self.offer_or_stderr(&mut log, kind, line);
+                Ok(())
+            }
+            _ => self.add(&mut log, line, self.time(), kind, fields, Others::OrStderr),
+        }
     }
 
     /// Hands a line about the journal itself to the other destinations, or
@@ -571,6 +602,7 @@ impl Writer {
             if queue.waiting.count != 0 || queue.waiting.reopen {
                 std::mem::swap(&mut self.lines, &mut queue.waiting);
                 queue.taken = (self.lines.bytes.len(), self.lines.count);
+                queue.writing = true;
                 self.done = 0;
                 return true;
             }
@@ -604,6 +636,7 @@ impl Writer {
             return false;
         };
         queue.taken = (0, 0);
+        queue.writing = false;
         // Half the room at least: a file that is just as fast as its lines
         // come does not go from one suspension to the next.
         let resumes = queue.suspension.is_some()
@@ -680,6 +713,7 @@ impl Writer {
             return false;
         };
         queue.taken = left;
+        queue.writing = false;
         queue.refusals += 1;
         queue.now = false;
         if queue.phase != Phase::Over && queue.suspension.is_none() {
@@ -700,6 +734,7 @@ impl Writer {
             }
             let left = due.saturating_duration_since(Instant::now());
             if queue.now || left.is_zero() {
+                queue.writing = true;
                 return true;
             }
             let Ok((waited, _)) = self.journal.changed.wait_timeout(log, left) else {

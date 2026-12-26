@@ -823,7 +823,8 @@ fn a_run_stopped_without_its_file_says_what_the_file_lacks() {
 }
 
 /// The end of a run whose file neither takes nor refuses its lines waits for
-/// it for a bounded time, and says what it lacks.
+/// it for a bounded time, and says what it lacks, and apart what it may
+/// still have.
 #[test]
 fn a_run_stops_while_a_write_hangs() {
     let bench = Bench::open(Level::Ops);
@@ -833,8 +834,35 @@ fn a_run_stops_while_a_write_hangs() {
     let ended = bench.end();
     assert!(ended.file.is_empty());
     assert_eq!(kinds(&ended.received), ["starting", "ready", "stopped"]);
-    assert_eq!(ended.received[2]["details"], json!({"events_lost": "2"}));
+    assert_eq!(
+        ended.received[2]["details"],
+        json!({"events_lost": "1", "events_unconfirmed": "1"})
+    );
     drop(held);
+}
+
+/// The write that hangs is that of the run's last record: the file has it
+/// once the write ends, under the number the other destination received.
+#[test]
+fn a_last_record_whose_write_hangs_has_one_number() {
+    let bench = Bench::open(Level::Ops);
+    bench.emit("starting").unwrap();
+    bench.file().written_for_test();
+    let held = bench.events.hold_file_for_test();
+    bench.stop().unwrap();
+    held.wait_until_reached();
+    drop(held);
+    until("the write ends", || lines(&bench.path()).len() == 2);
+    let ended = bench.end();
+    for rows in [&ended.file, &ended.received] {
+        assert_eq!(kinds(rows), ["starting", "stopped"]);
+        assert_complete(rows);
+    }
+    assert_eq!(ended.file[1]["details"], json!({}));
+    assert_eq!(
+        ended.received[1]["details"],
+        json!({"events_unconfirmed": "1"})
+    );
 }
 
 /// A run that returns without its last record, as after a refused start,

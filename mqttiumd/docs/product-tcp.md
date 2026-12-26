@@ -1999,8 +1999,8 @@ announcement itself, on a full destination, or a write that fails later)
 are counted and not necessarily announced. A gap in `seq` alone does not
 show that a destination lost a record. At `audit`, a change of segment that
 fails consumes the marker's number, which no destination receives, nor the
-record that caused it; at the other levels, a `stopped` that the file did not
-take is given again under a later number. With a journal file, each
+record that caused it; at the other levels, a `stopped` that the file refused
+is given again under a later number. With a journal file, each
 destination receives the records in `seq` order; without one, two
 records written at once can reach two destinations in different orders,
 and each destination is put in order by `seq` once collected. The
@@ -2052,7 +2052,10 @@ while: a disk that stalls. What follows depends on the event level.
   what waits, a file that refuses being tried once more. The run ends well,
   and `stopped` says in `events_lost` how many lines the file lacked in all,
   if any; when the file does not take that record, it goes to the other
-  destinations, or to standard error. A broker that is killed, or that
+  destinations, or to standard error. A write that hangs until the end may
+  still reach the file after it: its lines are counted apart, in
+  `events_unconfirmed`, and the file stays locked meanwhile, so that a run that
+  the same process starts on it is refused. A broker that is killed, or that
   crashes, loses the records that were still in the queue.
 - At `audit` every record is owed: the thread whose record it is writes it
   before it goes on. A medium that neither takes nor refuses a line holds that

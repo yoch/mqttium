@@ -657,8 +657,10 @@ impl Drop for UntilTheEnd {
 
 /// The record of a point where a test holds the broker.
 const BARRIER: &str = "barrier_hit";
-/// The member of `stopped` that says how many lines the file lacks.
+/// The members of `stopped` that say how many lines the file lacks, and how
+/// many it may still have ([`queue::Missing`]).
 const EVENTS_LOST: &str = "events_lost";
+const EVENTS_UNCONFIRMED: &str = "events_unconfirmed";
 /// The record of a file whose path could not be opened again.
 const REOPEN_FAILED: &str = "log_reopen_failed";
 
@@ -1531,13 +1533,18 @@ impl Events {
     /// A run that owes its file nothing goes on without it:
     /// `details.events_lost` says how many lines the file lacks, and the
     /// record goes to the other destinations when the file does not take it.
+    /// `details.events_unconfirmed` counts apart those whose write had
+    /// neither ended nor failed.
     pub(crate) fn emit_stopped(&self, details: serde_json::Map<String, Value>) -> io::Result<()> {
-        let lost = std::cell::Cell::new(0);
+        let missing = std::cell::Cell::new(queue::Missing::default());
         let details = std::cell::RefCell::new(details);
         let fields = |line: &mut Line<'_>| {
             let mut details = details.borrow_mut();
-            if lost.get() != 0 {
-                details.insert(EVENTS_LOST.to_owned(), json!(lost.get().to_string()));
+            let queue::Missing { lost, unconfirmed } = missing.get();
+            for (name, lines) in [(EVENTS_LOST, lost), (EVENTS_UNCONFIRMED, unconfirmed)] {
+                if lines != 0 {
+                    details.insert(name.to_owned(), json!(lines.to_string()));
+                }
             }
             line.object("details", |line| {
                 // Serialising a `Value` into a `Vec` cannot fail.
@@ -1545,7 +1552,7 @@ impl Events {
             });
         };
         let written = match &self.out.file {
-            Some(file) if file.is_queued() => self.out.add_last(file, "stopped", &fields, &lost),
+            Some(file) if file.is_queued() => self.out.add_last(file, "stopped", &fields, &missing),
             _ => self.write_record_as("stopped", &fields, true),
         };
         if let Err(error) = written {

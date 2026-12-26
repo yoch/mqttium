@@ -87,7 +87,7 @@ class OperationalEventDetailsTests(unittest.TestCase):
               "allowed": "58720256", "setting": "mqttiumd_stored_messages_limit",
               "refused": "120", "since_ms": 4294967295}, "PASS"),
             ("stopped", {"accepted_commands_certainly_rejected": False, "events_lost": "52",
-                         "writer_released": True}, "PASS"),
+                         "events_unconfirmed": "3", "writer_released": True}, "PASS"),
         )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "events.jsonl"
