@@ -12,10 +12,11 @@ NotifyAccess=main
 User=mqttiumd
 Group=mqttiumd
 ExecStart=/usr/bin/mqttiumd -c /etc/mqttiumd/mqttiumd.conf
-# A configuration with a mistake fails the reload here, and the broker keeps
-# the one it has.
-ExecReload=/usr/bin/mqttiumd check-config /etc/mqttiumd/mqttiumd.conf
+# The signal goes first: the broker keeps by itself what a mistake is about, and
+# takes the rest, a removed user or a renewed certificate. The check then fails
+# the reload, and says why.
 ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/usr/bin/mqttiumd check-config /etc/mqttiumd/mqttiumd.conf
 # An address that is not there yet, a disk that is full: the next start may
 # succeed. Status 78 says that the configuration is wrong, and only a
 # correction helps.
