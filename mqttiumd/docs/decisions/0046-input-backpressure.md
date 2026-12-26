@@ -10,6 +10,8 @@ the register lists the accepted records.
 Amended 26 December 2026, by the project owner (when a packet that waits
 for a receipt is tried again; the window as a setting; Keep Alive while the
 broker does not read; how long a receipt waits for the core).
+Amended 26 December 2026, by the project owner (Keep Alive while the
+broker does not read, again: on Linux the socket of the client is asked).
 
 Amended by 0060 (accepted): the reader goes on behind a publication that
 waits for a slot of the window, so the PUBREL of a 3.1.1 client that was
@@ -211,12 +213,20 @@ connection for it.
   Alive 0 there is none. An earlier form of this record suspended the
   clock while any framed packet was untaken; the independent audit of
   `8e4303d` showed that one held packet then hid any silence. A peer that the
-  broker has stopped reading is another case: while its bytes wait in the
+  broker has stopped reading is another case, while its bytes wait in the
   socket or in the transport, for the store, for room, for a place in its
-  window or for a credit, it is not judged, since it has spoken and only the
-  broker has not listened. The clock starts again when they are read, so a
-  peer that is gone is found one and a half Keep Alive after its last byte is
-  read, and one whose bytes have all been read is judged as before.
+  window or for a credit: its clock runs from the last bytes that its socket
+  has received, read or not. Past it, on Linux, the socket tells which case
+  it is. The peer could have sent more, since at least half of the memory of
+  its socket is free and the system refused nothing of what it sent: it is
+  silent, and is closed. Or the broker may be what keeps it from sending: its
+  system is asked whether it is there, for a little more than half a Keep
+  Alive, 6 seconds at least. Without an answer it is closed, so a link cut
+  for less than half a Keep Alive ends no client; with one, it is judged
+  again one and a half Keep Alive after it. On another system, or where Linux
+  has no module `tcp_diag`, it is not judged before its bytes are read, as
+  the amendment of 26 December 2026 had it everywhere. A peer whose bytes
+  have all been read is judged as before.
 - The reserve protects places in a lane, not a deadline: the packets it
   lets through are those at the head of their connection's stream. Result,
   receipt and effect slots are released by the store's results and by the

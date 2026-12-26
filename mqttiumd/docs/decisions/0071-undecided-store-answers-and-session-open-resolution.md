@@ -1,6 +1,6 @@
 # 0071 — Undecided store answers (`Applied`, `UnknownCause`) and session open resolution
 
-Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Amended 21 December 2026, by the project owner (the outcomes at the CONNECT budget, by what the CONNECT reached). Amended 26 December 2026, by the project owner (a Will without a final answer, one that finds no receipt, and the code of a CONNECT refused for its Will; several retained QoS 0 mutations at once, in the order of each topic). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
+Status: **Accepted** (2 December 2026). Amended 19 December 2026, by the project owner (when each clock of a session open starts, the distinct outcomes at the CONNECT budget, the CONNECT timeout as a settable default). Amended 21 December 2026, by the project owner (the outcomes at the CONNECT budget, by what the CONNECT reached). Amended 26 December 2026, by the project owner (a Will without a final answer, one that finds no receipt, and the code of a CONNECT refused for its Will; several retained QoS 0 mutations at once, in the order of each topic). Amended 26 December 2026, by the project owner (thirty-two parked session ends, and which command goes first when one goes again). Applies to `mqttiumd-store-api`, `mqttiumd-store-sqlite`, `mqttiumd-store-volatile`, `mqttiumd-lab`, `mqttiumd-core`, and `mqttiumd`.
 
 ## Context
 
@@ -108,8 +108,8 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     next `open_resolution_delay` without head-of-line blocking the FIFO effect
     box), and **bounded at writer admission** (`LIFECYCLE_RESOLVE_IN_FLIGHT =
     PROMPT_OPEN_RESOLUTIONS = 4`) by a writer-side atomic pending counter
-    separate from the 16 `LIFECYCLE_IN_FLIGHT` `Persist` slots. Reserving
-    recovery capacity ensures 16 permanently lost `Persist` replies can never
+    separate from the 32 `LIFECYCLE_IN_FLIGHT` `Persist` slots. Reserving
+    recovery capacity ensures 32 permanently lost `Persist` replies can never
     starve reconciliation; writer recovery credit releases as soon as the writer
     finishes executing each `ResolveAndFence` (independent of lossy outcome
     replies), so four permanently lost probe replies never pin recovery slots
@@ -197,15 +197,17 @@ operation was for. The rule implemented since:
   2026) are parked when their operation is fenced, then issued again
   one `resolution_delay` later under a fresh `OperationId`. A late answer of
   the fenced operation is judged as finished. The parked sets are bounded:
-  sixteen session ends (a new lifecycle command waits while they are full; a
+  thirty-two session ends (a new lifecycle command waits while they are full; a
   reissue does not), one delivery command per delivery row, the retained QoS 0
   mutations in flight, as many as one commit takes (record 0032), one release
   per inbound exchange. A session end is
   reissued only against the session it was
   for: the session, its `opened_by`, and for `Expire` the exact detachment and
   due time; an open of the same client waits for the end, so the old Will
-  disposition is ordered before its successor. A delivery command whose
-  session ended meanwhile goes with its row.
+  disposition is ordered before its successor. The end of a session with
+  subscriptions that goes again and finds a subscription change with the store
+  waits before the packets that wait, and goes once that change is answered. A
+  delivery command whose session ended meanwhile goes with its row.
 - **Retained mutations keep their admission order on each topic.** Retained
   QoS 0 commands are submitted without waiting for each other, and the store
   executes them in the order of their submission. A retained QoS 1 or 2
@@ -310,7 +312,7 @@ mutation `ForgetFencedEnd` is the released behaviour.
   - Core unit tests in `crates/mqttiumd-core/src/owner/sessions.rs` covering
     both triggers consuming the one-shot permission, `0x88` on `Fenced`,
     `PROMPT_OPEN_RESOLUTIONS = 4` bounding, and deferred retry of waiting opens
-    across groups of 16.
+    across groups of 32.
   - Runtime tests in `crates/mqttiumd/src/runtime_tests/open_resolution.rs`
     covering lost-reply resolution to `CONNACK 0x00`, fenced refusal to `0x88`
     and `0x03`, persistent silent-close fallback and background reconciliation,

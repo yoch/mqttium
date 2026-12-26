@@ -10,6 +10,8 @@ Amended 23 December 2026, by the project owner (where the evidence of the
 clock's origin is read). Amended 26 December 2026, by the project owner
 (the broker's one time, across a restart of the machine too; the receipts that
 new work may take).
+Amended 26 December 2026, by the project owner (the numbers of decision
+0069, section 4: thirty-two operations at once, twenty-four of them ends).
 Message Expiry, Will, finite-session eviction and general migration are separate.
 
 ## Profile and authority
@@ -65,11 +67,11 @@ payloads/obligations owed to other destinations survive producer or target loss.
 
 Logical non-resumption is exact: an OpenAt at or after the deadline retires the
 expired incarnation in the store, whether or not its Expire has run. The
-physical discard is asynchronous and bounded: the runtime queues at most 16 due
+physical discard is asynchronous and bounded: the runtime queues at most 32 due
 expiries per pass, which the lifecycle choice of record 0069, section 3,
-admits, and at most 12 ends share the 16 live flights
+admits, and at most 24 ends share the 32 live flights
 (the others are kept for opens), so `N` sessions expiring together are
-discarded in about `ceil(N / 12)` group commits, beside the opens and route
+discarded in about `ceil(N / 24)` group commits, beside the opens and route
 admissions that arrive meanwhile. A fresh CONNECT on a store full with nothing
 due is admitted only onto an empty lifecycle: on an idle lifecycle it is
 refused at once with 0x97; while operations of other clients are live, the
@@ -167,7 +169,7 @@ Quotas remain128 sessions and8192 receipts. A keyed timer index holds at most
 one live finite deadline per session, replaced on Detach and removed on Open
 or retirement. Due expiries wait in the background class of the one lifecycle
 queue (record 0069, section 3), at most as many as the store's sessions and at
-most 16 queued per pass; they are admitted by the lifecycle choice, not
+most 32 queued per pass; they are admitted by the lifecycle choice, not
 attempted per turn, and an expiry the owner refuses goes back to its place in
 the queue. Socket, closure, writer
 result and ordinary-input budgets remain independent; an empty/blocked timer

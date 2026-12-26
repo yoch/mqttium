@@ -8,7 +8,8 @@ partial-packet, CONNECT, write and Keep Alive deadlines amended 19 December
 2026, by the project owner; the broker's part of the CONNECT deadline amended
 21 December 2026, by the project owner; the partial-packet and write
 deadlines, the start of the CONNECT deadline on TLS, and the room of the packets that arrive, amended 26
-December 2026, by the project owner.
+December 2026, by the project owner; Keep Alive of a client that the broker
+does not read amended 26 December 2026, by the project owner.
 
 Amendment of acceptance (21 November 2026).
 The handed-back packet rule describes the first TCP profile. Proposed record
@@ -140,8 +141,8 @@ open is reconciled, and frames still queued on any connection are cancelled. Unt
 CONNECT, and for Keep Alive, the coordinator defers its judgment while what the peer sent may be unread
 (bytes in the socket, a transport between its read and its record, or a CONNECT received and not yet taken),
 for at most 5 seconds from the instant the first deferral is recorded, whatever the partial-packet timeout,
-judging it again every 20 milliseconds. Keep Alive does not judge at all a client that the broker has
-stopped reading, while its bytes wait (record 0046). The partial-packet deadline and the TLS handshake
+judging it again every 20 milliseconds. A client that the broker
+has stopped reading, while its bytes wait, is judged by what the system knows of its socket (record 0046). The partial-packet deadline and the TLS handshake
 deadline (2
 seconds by default, `mqttiumd_tls_handshake_timeout`, 1 to 30 seconds; on a broker with a TLS listener it
 must be shorter than the CONNECT deadline, or the start is refused) have no such deferral: the transport
@@ -191,8 +192,11 @@ A CONNECT never waits. The CONNECTs count apart, in an eighth of the part and ne
 longest packets. One that finds no room there ends its connection at once (`connect_room_full`); one of 2
 KiB at most never does.
 
-No single time bounds the turn of a client that waits for room. One that is gone meanwhile is found, and its
-Will published, one and a half Keep Alive after its turn has come: half a minute later behind a hundred
+No single time bounds the turn of a client that waits for room. On Linux, one that is
+gone meanwhile is found without that turn (record 0046), but in two cases: its program hangs while its
+system answers, its socket being full; or it ended its connection behind whole packets that the broker has
+not read. Such a client, and any that is gone on another system, is found, and its Will published, one and a
+half Keep Alive after its turn has come: half a minute later behind a hundred
 clients that are gone in the middle of a packet of 1 MiB on a machine of 1 GiB, and two hours later at most
 behind as many as the default allows (calculated). Its own next connection takes its place without that
 wait.

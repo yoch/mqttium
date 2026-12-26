@@ -4,6 +4,8 @@ Status: **Accepted** (27 November 2026, by the repository owner after the valida
 
 Amended 26 December 2026, by the project owner (the range of `max_connections`;
 `max_inflight_messages` is a setting).
+Amended 26 December 2026, by the project owner (what is read since; the
+level of `log_type`; a start without a file).
 
 ## Context
 
@@ -55,11 +57,15 @@ security-weakening directives.
      `password_file`, `acl_file`, `psk_*`, `plugin`, `require_certificate false`,
      non-TLS `1.3` versions, websockets, bridging directives, multi-listener
      configs, and all unknown directives are explicitly `Blocking`.
+     Of these, `password_file`, `acl_file`, the plugin form of both,
+     `require_certificate false`, TLS 1.2, several listeners and WebSocket
+     (`protocol websockets`) are read since; the
+     [migration page](../migration-from-mosquitto.md) has the list in force.
    - Observability: `log_dest file PATH` and `log_type` map to JSONL events
-     path and `Level::Ops`/`Level::Audit`. Consecutive startups on the same
-     event journal acquire an exclusive non-blocking lock on the prior segment
-     and rotate it atomically to `.previous`, refusing concurrent overlap with
-     another live broker or with active database paths.
+     path and `Level::Ops`/`Level::Detail` (record 0083). Consecutive startups
+     on the same event journal acquire an exclusive non-blocking lock on the
+     prior segment and rotate it atomically to `.previous`, refusing concurrent
+     overlap with another live broker or with active database paths.
    - Native extensions (`Equivalent`): `mqttiumd_db`, `mqttiumd_existing_db`,
      `mqttiumd_storage_mode`, `mqttiumd_snapshot_interval`, `mqttiumd_events`,
      `mqttiumd_event_level`, `mqttiumd_identities`, `mqttiumd_io_threads`.
@@ -73,6 +79,11 @@ security-weakening directives.
      0034).
    - `mqttiumd -c PATH` / `--config PATH` loads the validated configuration
      before applying explicit CLI overrides.
+   - `mqttiumd` without a file and without an option of its own (`-v`, `-q`,
+     `-d` and `-p PORT` are Mosquitto's) starts as `mosquitto` does without a
+     file: 1883 on 127.0.0.1 and ::1, anonymous clients, a store in memory. One
+     line on standard error says it. Before, it was refused, since no store was
+     named. A command line with an option of this broker still names its store.
 
 ## Consequences
 

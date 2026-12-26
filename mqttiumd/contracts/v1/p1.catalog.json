@@ -81,15 +81,15 @@
       "values": [
         {
           "value": "held",
-          "meaning": "A pending control result (a SUBSCRIBE or UNSUBSCRIBE that waits for its store result) or a lifecycle transition under way holds every PUBLISH back: before the slot of its identifier is examined, the PUBLISH is handed back intact and waits for the result to be delivered. It takes precedence over every other guard of a PUBLISH, in every state (record 0074, as amended)."
+          "meaning": "A pending control result (a SUBSCRIBE or UNSUBSCRIBE that waits for its store result) or a lifecycle transition under way that changes the routes (the end of a session that has subscriptions; record 0069, section 4) holds every PUBLISH back: before the slot of its identifier is examined, the PUBLISH is handed back intact and waits for the result to be delivered. It takes precedence over every other guard of a PUBLISH, in every state (record 0074, as amended)."
         },
         {
           "value": "another_message",
-          "meaning": "No control result pending, no lifecycle transition under way, and the PUBLISH is another message under the Packet Identifier of an exchange that has not ended: another connection carried the last packet of the exchange, and either its end was asked for (a PUBREL, or ExchangeReplaced), or the PUBLISH does not say what its message says (topic, payload, RETAIN and application properties). The PUBLISH is handed back intact and waits until the exchange has ended, whatever the other guards (record 0001, \"An identifier used again\"). DUP decides nothing. A digest of what the message says is stored with the exchange, so that this holds after a restart too."
+          "meaning": "No control result pending, no lifecycle transition under way that changes the routes, and the PUBLISH is another message under the Packet Identifier of an exchange that has not ended: another connection carried the last packet of the exchange, and either its end was asked for (a PUBREL, or ExchangeReplaced), or the PUBLISH does not say what its message says (topic, payload, RETAIN and application properties). The PUBLISH is handed back intact and waits until the exchange has ended, whatever the other guards (record 0001, \"An identifier used again\"). DUP decides nothing. A digest of what the message says is stored with the exchange, so that this holds after a restart too."
         },
         {
           "value": "open",
-          "meaning": "No control result pending and no lifecycle transition under way, and the PUBLISH is no other message that waits for the end of an exchange: it reaches the slot of its identifier, where the other guards of the event decide."
+          "meaning": "No control result pending and no lifecycle transition under way that changes the routes, and the PUBLISH is no other message that waits for the end of an exchange: it reaches the slot of its identifier, where the other guards of the event decide."
         }
       ]
     },
@@ -137,7 +137,7 @@
       "values": [
         {
           "value": "fenced",
-          "meaning": "The store refused the release because a resolution of its owner fenced the operation before the command arrived. No bound applies to the preparations of the exchange (record 0013, line 4, as amended)."
+          "meaning": "The store refused the release because a resolution of its owner fenced the operation before the command arrived, or because the exchange is not there while a command that ends its session is with the store without its last answer. No bound applies to the preparations of the exchange (record 0013, line 4, as amended)."
         },
         {
           "value": "definitive",
