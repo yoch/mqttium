@@ -631,7 +631,7 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
         }
         let mut parts = trimmed.splitn(2, char::is_whitespace);
         let directive = parts.next().unwrap_or("");
-        let rest = parts.next().map(str::trim).unwrap_or("");
+        let rest = without_comment(directive, parts.next().map(str::trim).unwrap_or(""));
         if rest.is_empty() {
             acc.record(
                 path,
@@ -784,6 +784,71 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// The directives whose value Mosquitto reads word by word (`listener` two
+/// words, the others one) and whose line it reads no further: files carry a
+/// comment there. The value of any other directive is its whole line, in
+/// which `#` is a character like another, as in a password or a path. One
+/// missing here is refused with its comment, never read otherwise.
+const COMMENT_ALLOWED: [&str; 46] = [
+    "allow_anonymous",
+    "allow_duplicate_messages",
+    "allow_zero_length_clientid",
+    "autosave_interval",
+    "autosave_on_changes",
+    "check_retain_source",
+    "connection_messages",
+    "disable_client_cert_date_checks",
+    "enable_control_api",
+    "global_max_clients",
+    "global_max_connections",
+    "listener",
+    "listener_allow_anonymous",
+    "log_dest",
+    "log_facility",
+    "log_timestamp",
+    "log_type",
+    "max_connections",
+    "max_inflight_bytes",
+    "max_inflight_messages",
+    "max_keepalive",
+    "max_packet_size",
+    "max_qos",
+    "max_queued_bytes",
+    "max_queued_messages",
+    "max_topic_alias",
+    "max_topic_alias_broker",
+    "memory_limit",
+    "message_size_limit",
+    "packet_buffer_size",
+    "per_listener_settings",
+    "persistence",
+    "persistent_client_expiration",
+    "port",
+    "protocol",
+    "proxy_protocol_v2_require_tls",
+    "queue_qos0_messages",
+    "require_certificate",
+    "retain_available",
+    "retained_persistence",
+    "set_tcp_nodelay",
+    "sys_interval",
+    "upgrade_outgoing_qos",
+    "use_identity_as_username",
+    "use_subject_as_username",
+    "use_username_as_clientid",
+];
+
+/// The value `rest` of `directive` without the comment that follows it, where
+/// Mosquitto does not read it: a word that begins with `#`, after a space.
+fn without_comment<'a>(directive: &str, rest: &'a str) -> &'a str {
+    // The path of a journal is the rest of its line.
+    let whole = directive == "log_dest" && rest.starts_with("file ");
+    match rest.find(" #") {
+        Some(end) if !whole && COMMENT_ALLOWED.contains(&directive) => rest[..end].trim_end(),
+        _ => rest,
+    }
 }
 
 /// One directive line of a configuration file, as the family functions
@@ -4556,6 +4621,125 @@ log_dest file ./events.jsonl
         let (report, parsed) = parse(name, body);
         assert!(!report.ok && parsed.is_none(), "{name} was accepted");
         report
+    }
+
+    /// A comment after a value changes nothing where Mosquitto does not read
+    /// it: the line has the status and the reason of the bare one, served or
+    /// refused.
+    #[test]
+    fn a_comment_after_a_value_changes_nothing() {
+        let lines = [
+            "allow_anonymous true",
+            "allow_duplicate_messages true",
+            "allow_zero_length_clientid true",
+            "autosave_interval 30",
+            "autosave_on_changes false",
+            "check_retain_source true",
+            "connection_messages true",
+            "disable_client_cert_date_checks true",
+            "enable_control_api false",
+            "global_max_clients 100",
+            "global_max_connections 100",
+            "listener 1884",
+            "listener 1884 127.0.0.1",
+            "listener_allow_anonymous true",
+            "log_dest stdout",
+            "log_facility 5",
+            "log_timestamp true",
+            "log_type error",
+            "max_connections 10",
+            "max_inflight_bytes 0",
+            "max_inflight_messages 20",
+            "max_keepalive 120",
+            "max_packet_size 1000",
+            "max_qos 1",
+            "max_queued_bytes 0",
+            "max_queued_messages 1000",
+            "max_topic_alias 10",
+            "max_topic_alias_broker 10",
+            "memory_limit 0",
+            "message_size_limit 1000",
+            "packet_buffer_size 4096",
+            "per_listener_settings true",
+            "persistence false",
+            "persistent_client_expiration 1d",
+            "port 1884",
+            "protocol mqtt",
+            "proxy_protocol_v2_require_tls false",
+            "queue_qos0_messages true",
+            "require_certificate false",
+            "retain_available false",
+            "retained_persistence false",
+            "set_tcp_nodelay true",
+            "sys_interval 0",
+            "upgrade_outgoing_qos false",
+            "use_identity_as_username false",
+            "use_subject_as_username false",
+            "use_username_as_clientid false",
+        ];
+        for name in COMMENT_ALLOWED {
+            assert!(
+                lines.iter().any(|l| l.split(' ').next() == Some(name)),
+                "{name} is not played"
+            );
+        }
+        let said = |line: &str| {
+            let (report, _) = parse("comment", &format!("listener 1883\n{line}\n"));
+            let of_line: Vec<_> = report
+                .reports
+                .into_iter()
+                .filter(|r| r.line == 2)
+                .map(|r| (r.status, r.reason))
+                .collect();
+            assert!(!of_line.is_empty(), "{line}");
+            (of_line, report.warnings)
+        };
+        for line in lines {
+            for comment in [" # why", "   #why", " #", " # one # two"] {
+                assert_eq!(
+                    said(&format!("{line}{comment}")),
+                    said(line),
+                    "{line}{comment}"
+                );
+            }
+        }
+    }
+
+    /// Where Mosquitto reads the line to its end, `#` is a character of the
+    /// value; and it is one inside a word.
+    #[test]
+    fn a_comment_is_part_of_a_value_that_is_a_whole_line() {
+        let open = "listener 1884\nallow_anonymous true\n";
+        let dir = temp_dir("comment-kept");
+        let journal = dir.join("a # b.log");
+        let parsed = accepted(
+            "comment-path",
+            &format!(
+                "{open}persistence true\npersistence_location data # 1/\nlog_dest file {}\n",
+                journal.display()
+            ),
+        );
+        assert_eq!(parsed.events.unwrap(), journal);
+        assert!(
+            parsed
+                .db
+                .as_ref()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("data # 1"),
+            "{:?}",
+            parsed.db
+        );
+        for line in [
+            "allow_anonymous # true",
+            "allow_anonymous true# why",
+            "allow_anonymous true yes # why",
+            "accept_protocol_versions 4 # not 3",
+            "mqttiumd_io_threads 2 # why",
+        ] {
+            refused("comment-refused", &format!("listener 1884\n{line}\n"));
+        }
     }
 
     /// With `per_listener_settings true`, a rule belongs to the listener that

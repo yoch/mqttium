@@ -32,6 +32,11 @@ the known limits.
 As Mosquitto 2.1.4 unless a row of [stated differences](#stated-differences)
 or [gaps](#gaps) is named.
 
+A comment may follow a value on its line where Mosquitto stops reading: after
+`true`, `false`, a number, or one word such as `stdout` or `mqtt`, and after
+the port or the address of a `listener`. Elsewhere `#` is part of the value, as
+in a path or a name.
+
 | Family | Directives | Behaviour |
 | - | - | - |
 | Listeners | `listener PORT [ADDRESS\|HOST]`, `port`, `bind_address`, `protocol mqtt`, `per_listener_settings`, `max_connections`, `listener_allow_anonymous`, `accept_protocol_versions` | No listener at all: 1883 on 127.0.0.1 and ::1, anonymous clients allowed. A bare `listener PORT` binds every interface, IPv4 and IPv6; a host name binds every address it resolves to at start-up. On a `listener`, anonymous clients need `allow_anonymous true`; a listener with neither a password file nor anonymous access starts and refuses everybody. `per_listener_settings true` scopes `allow_anonymous`, `password_file`, `acl_file`, `allow_zero_length_clientid` and `auto_id_prefix` to the listener they follow: the one that the same file names last, by `listener`, `port` or `bind_address`, so that a rule is refused in an included file, or in the main one, above the first of these lines; it must precede them. `listener_allow_anonymous` decides for the listener that it follows, whatever `per_listener_settings` says and wherever `allow_anonymous` stands; two lines about one listener that contradict each other refuse the start, where Mosquitto keeps the last. `accept_protocol_versions` names the versions that a listener serves, 4 (MQTT 3.1.1) and 5: a CONNECT of the other is refused with return code 1, or 0x84 in MQTT 5; 3 is accepted beside them with a warning, since [MQTT 3.1](#gaps) is not served. `max_connections` belongs to its listener: with that many connections open on it, the next one is taken and closed at once without a byte (`connection_refused` with `listener_connection_limit` in the journal), and a new one is served when one ends; `-1` leaves only the limit of the broker (`global_max_connections`). The connections need open files, 4,137 for 4,096 on one address: the start raises the soft limit to the hard limit (systemd `LimitNOFILE=`), which bounds them |
