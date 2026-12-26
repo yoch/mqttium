@@ -1909,6 +1909,36 @@ fn a_message_that_cannot_be_written_does_not_hold_the_session_commands() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The record of a message tried apart from the session commands says whether
+/// other messages shared that commit, not whether the pass held others.
+#[test]
+fn a_message_tried_apart_says_who_shared_its_commit() {
+    for (messages, shared) in [(101..=101, false), (101..=102, true)] {
+        let dir = directory(if shared { "apart-two" } else { "apart-one" });
+        let (writer, mut writer_loop, boot) = booted(&dir, 0);
+        let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
+        let owner = LogicalOwnerId::new(0);
+        let unwritable = OperationId::new(incarnation, epoch, owner, OperationSeq::new(101));
+        UNWRITABLE.with(|wanted| wanted.set(Some(unwritable)));
+        one_pass(&writer, &boot, messages.clone(), 1..=1);
+        let _ = until_wait(&mut writer_loop);
+        UNWRITABLE.with(|wanted| wanted.set(None));
+        assert_eq!(
+            both_lanes(&writer),
+            (all(1..=1, true), all(messages, false), 1)
+        );
+        let journal = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+        let said: Vec<_> = (journal.lines())
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["kind"] == "store_result_undecided")
+            .map(|row| row["details"]["group"].as_bool().unwrap())
+            .collect();
+        assert_eq!(said.first(), Some(&shared), "{journal}");
+        drop(writer_loop);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// A medium that takes nothing: no command of either lane is answered as
 /// done, and none of them is stored.
 #[test]

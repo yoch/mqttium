@@ -4880,6 +4880,9 @@ fn commit_pass(
         crate::model_trace::emit(|| trace_group_call("StoreCall"));
     }
     let (mut applied, mut together) = apply_together(store, &commands);
+    // Whether others shared the commit of a session command, and of an
+    // ordinary one.
+    let mut shared = (together && count > 1, together && count > 1);
     if of_sessions > 0
         && count > of_sessions
         && applied
@@ -4892,6 +4895,10 @@ fn commit_pass(
         applied = first;
         applied.extend(second);
         together = first_together && second_together;
+        shared = (
+            first_together && alone.len() > 1,
+            second_together && others.len() > 1,
+        );
     }
     let ordinary = applied.split_off(of_sessions);
     if !members.is_empty() {
@@ -4904,7 +4911,6 @@ fn commit_pass(
             crate::model_trace::emit(|| trace_group_call("GroupAppliedApart"));
         }
     }
-    let group = together && count > 1;
 
     let out = &mut lanes[0].pending_control;
     let first = out.len();
@@ -4913,7 +4919,7 @@ fn commit_pass(
         out.push_back(ControlResponse::Lifecycle {
             effect: *effect,
             operation: recipe.operation(),
-            reply: record_member(store, refusals, recipe, applied, group, events, cancel),
+            reply: record_member(store, refusals, recipe, applied, shared.0, events, cancel),
             // `move_permits` moves the command's own permit in.
             permit: ReplyPermit::none(),
         });
@@ -4960,7 +4966,7 @@ fn commit_pass(
             if fault == LifecycleFault::LoseAnswer {
                 let _ = ordinary.next();
             }
-            record_undecided(events, cancel, operation, kind, WITHHELD, group);
+            record_undecided(events, cancel, operation, kind, WITHHELD, shared.1);
             lanes[member.owner_idx].pending.push_back(Response::Store {
                 effect: member.effect,
                 operation,
@@ -4977,7 +4983,7 @@ fn commit_pass(
         lanes[member.owner_idx].pending.push_back(Response::Store {
             effect: member.effect,
             operation: recipe.operation(),
-            reply: record_member(store, refusals, recipe, applied, group, events, cancel),
+            reply: record_member(store, refusals, recipe, applied, shared.1, events, cancel),
             targets: targets_of(recipe),
         });
     }
