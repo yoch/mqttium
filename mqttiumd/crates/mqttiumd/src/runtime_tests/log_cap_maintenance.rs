@@ -262,8 +262,11 @@ fn a_policy_purge_refused_at_the_log_cap_is_completed_by_the_same_broker() {
             assert_eq!(served_frame(runtime, &mut sub).0, 0x90);
             let session = runtime.sessions[b"cap-narrowed".as_slice()].id;
             let (source, mut publisher) = connected(runtime, b"cap-publisher");
+            // Each expires in a day: such a message is claimed only as it takes
+            // its place in the window, never ahead of it.
             for id in 1..=4 {
-                runtime.packet(source, 0x32, publish_body(id)).unwrap();
+                let body = vec![0, 1, b't', 0, id, 5, 0x02, 0, 1, 0x51, 0x80, b'v'];
+                runtime.packet(source, 0x32, body).unwrap();
                 assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
             }
             // The window of one: one copy sent, three queued behind it.

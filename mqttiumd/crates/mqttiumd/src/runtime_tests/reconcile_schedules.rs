@@ -28,11 +28,12 @@ pub(super) fn until_reconciled(
     assert!(condition(runtime), "the event did not progress");
 }
 
+fn stored(directory: &Path) -> mqttiumd_store_api::DurableState {
+    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap()
+}
+
 pub(super) fn obligations(directory: &Path) -> usize {
-    mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite"))
-        .unwrap()
-        .obligations
-        .len()
+    stored(directory).obligations.len()
 }
 
 /// Schedule 1: a publication whose receivers were chosen before the swap
@@ -149,11 +150,10 @@ fn reconcile_control_lane_gating_and_busy_timeout() {
 }
 
 /// Schedule 2, and the rule on claimed rows: a subscriber whose outgoing
-/// window (2) holds two deliveries already claimed for sending, with two
-/// more queued unclaimed, is narrowed. The two claimed are delivered and
-/// finish when acknowledged (at most the window: the stated rule); the two
-/// unclaimed are purged, released from the session's queue count, and
-/// never sent.
+/// window (2) is full, with more deliveries behind than may be claimed
+/// ahead of it (8), is narrowed. Those claimed for sending are delivered
+/// and finish when acknowledged; the others are purged, released from the
+/// session's queue count, and never sent.
 #[test]
 fn reconcile_claimed_finishes_unclaimed_purged() {
     with_runtime(128, |runtime, directory| {
@@ -181,29 +181,45 @@ fn reconcile_claimed_finishes_unclaimed_purged() {
             .map(|(guard, _, _)| guard.session)
             .unwrap();
         let (source, mut publisher) = connected(runtime, b"publisher");
-        for id in 1..=4 {
+        // Together, so that some are claimed while the window is full.
+        for id in 1..=14 {
             runtime.packet(source, 0x32, publish_body(id)).unwrap();
-            until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
-            assert_eq!(read_frame(&mut publisher).0, 0x40);
         }
-        // Two sent (the window), two waiting.
-        let mut sent = Vec::new();
-        for _ in 0..2 {
-            let (first, body) = served_frame(runtime, &mut sub);
+        for _ in 1..=14 {
+            assert_eq!(served_frame(runtime, &mut publisher).0, 0x40);
+        }
+        let receive = |runtime: &mut Runtime<'_>, sub: &mut TcpStream| {
+            let (first, body) = served_frame(runtime, sub);
             assert_eq!(first, 0x32);
-            sent.push([body[3], body[4]]);
+            [0x40, 2, body[3], body[4]]
+        };
+        // Two sent (the window), the others waiting.
+        let mut answers = VecDeque::new();
+        for _ in 0..2 {
+            answers.push_back(receive(runtime, &mut sub));
         }
-        assert_eq!(obligations(directory), 4);
+        assert_eq!(obligations(directory), 14);
+        let claimed = stored(directory).outbound;
         runtime.reload_begin_rules(narrowing_rules());
         until_reconciled(runtime, |r| r.reload.event.is_none());
-        assert_eq!(
-            obligations(directory),
-            2,
-            "a claimed delivery was purged, or an unclaimed one kept"
+        // One more may have been claimed before the purge read it.
+        let left = stored(directory);
+        assert!(
+            claimed.keys().all(|id| left.obligations.contains_key(id)),
+            "a claimed delivery was purged"
         );
-        // The claimed ones finish.
-        for id in &sent {
-            sub.write_all(&[0x40, 2, id[0], id[1]]).unwrap();
+        assert!(
+            left.obligations.keys().eq(left.outbound.keys()),
+            "an unclaimed delivery was kept"
+        );
+        assert!((2..=10).contains(&left.obligations.len()));
+        // The claimed ones finish, each sent when the window has its place.
+        for _ in 2..left.obligations.len() {
+            sub.write_all(&answers.pop_front().unwrap()).unwrap();
+            answers.push_back(receive(runtime, &mut sub));
+        }
+        for answer in answers {
+            sub.write_all(&answer).unwrap();
         }
         until(runtime, |_| obligations(directory) == 0);
         until(runtime, |r| r.owner.queued_count(session).unwrap_or(0) == 0);
@@ -572,9 +588,8 @@ fn startup_pass(
 /// Schedule 6: a run stops in the middle of an event, one page of its
 /// purge committed. The next start's total pass, under the rules in
 /// force, purges every remaining unclaimed copy the reader may no longer
-/// read, keeps the copy already claimed for sending (within the window:
-/// the one rule), and ends the session of an owner no listener admits. A
-/// second start's pass changes nothing.
+/// read, keeps each copy already claimed for sending, and ends the session
+/// of an owner no listener admits. A second start's pass changes nothing.
 #[test]
 fn reconcile_crash_mid_event_startup_total() {
     let directory = Directory::new();
@@ -589,6 +604,7 @@ fn reconcile_crash_mid_event_startup_total() {
         );
     };
     let mut purged_before = 0;
+    let mut kept = Vec::new();
     run(&mut |runtime, directory| {
         runtime.auth = claimed_names();
         // A user's detached session.
@@ -600,7 +616,8 @@ fn reconcile_crash_mid_event_startup_total() {
         assert_eq!(read_frame(&mut socket).0, 0x20);
         runtime.close(gone, "test_offline").unwrap();
         runtime.drain_inputs().unwrap();
-        // A connected reader with a window of one: one copy claimed.
+        // A connected reader with a window of one: the first copy is claimed,
+        // and any other that is read with it.
         let (claimed, mut reader) = peer(runtime);
         runtime
             .connect(
@@ -647,13 +664,17 @@ fn reconcile_crash_mid_event_startup_total() {
     });
     run(&mut |runtime, directory| {
         assert_eq!(runtime.owner.session_owners().count(), 4);
+        kept = stored(directory).outbound.into_keys().collect();
+        assert!(!kept.is_empty(), "no copy was claimed");
         let pass = startup_pass(runtime, directory, narrowing_rules());
         assert!(pass.contains("\"closed_sessions\":1"), "{pass}");
+        let purged = 10 - purged_before - kept.len() as u64;
         assert!(
-            pass.contains(&format!("\"purged_obligations\":{}", 9 - purged_before)),
-            "{pass}"
+            pass.contains(&format!("\"purged_obligations\":{purged}")),
+            "{purged}: {pass}"
         );
-        assert_eq!(obligations(directory), 1, "the claimed copy was not kept");
+        let left: Vec<_> = stored(directory).obligations.into_keys().collect();
+        assert_eq!(left, kept, "not the claimed copies alone were kept");
         assert!(
             runtime
                 .owner
@@ -668,7 +689,7 @@ fn reconcile_crash_mid_event_startup_total() {
             pass.contains("\"closed_sessions\":0") && pass.contains("\"purged_obligations\":0"),
             "a second pass changed something: {pass}"
         );
-        assert_eq!(obligations(directory), 1);
+        assert_eq!(obligations(directory), kept.len());
         assert_eq!(runtime.owner.session_owners().count(), 3);
     });
 }
