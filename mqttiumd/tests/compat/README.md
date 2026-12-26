@@ -326,10 +326,10 @@ capabilities of a CONNACK, the size of a packet. The PINGREQ and PINGRESP
 of the round trip that `quiet`, `collect`, `tally` and `measure` make
 before their silent window belong to the harness and are in neither form.
 
-## Successor of the frozen reception F-packet-limit
+## Successor of the reception F-packet-limit
 
 The system reception `tests/system/pubsub_reception.py`, criterion
-F-packet-limit, is frozen evidence of an earlier executable and asserts
+F-packet-limit, was evidence of an earlier executable (in the history, record 0044) and asserted
 the rule that record 0025 has since replaced: a QoS 1 delivery larger than
 the subscriber's Maximum Packet Size closed the connection and kept the
 obligation. It is not repaired. The rule in force (the amendment of 21

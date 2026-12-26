@@ -242,7 +242,7 @@
     {
       "decision": "0044",
       "path": "docs/decisions/0044-reactor-runtime-and-evidence-tiers.md",
-      "sha256": "2204e1fc572eadfa6592eb5d3076e0af5368637d9c47580d85a2bb387ca0c12c"
+      "sha256": "b63e234b89c0acd5a5d730fb5f4d1923d027d33894becf86e4d757f47e3f790b"
     },
     {
       "decision": "0045",

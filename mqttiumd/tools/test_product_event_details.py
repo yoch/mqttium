@@ -440,7 +440,7 @@ class LiveReadyEventTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             pki = directory / "pki"
-            subprocess.run(["python3", str(ROOT / "preview/demo-pki.py"), str(pki)], check=True,
+            subprocess.run(["python3", str(ROOT / "tests/pki/demo-pki.py"), str(pki)], check=True,
                            stdout=subprocess.DEVNULL)
             conf = directory / "bounds.conf"
             conf.write_text("allow_anonymous false\nmqttiumd_connect_timeout 10\n"

@@ -11468,7 +11468,7 @@ fn tls_test_client_on(
     let pki = directory.join("pki");
     let status = crate::child_spawns::output(
         std::process::Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py"))
             .arg(&pki),
     )
     .expect("local demo credential generator");

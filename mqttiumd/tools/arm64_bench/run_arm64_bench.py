@@ -503,7 +503,7 @@ def runner_guard_args(ap) -> None:
 def make_pki(root: Path, max_pairs: int, idle_conns: int = 0) -> Path:
     pki = root / "pki"
     subprocess.run(
-        [sys.executable, str(REPO / "preview/demo-pki.py"), str(pki)],
+        [sys.executable, str(REPO / "tests/pki/demo-pki.py"), str(pki)],
         check=True,
         stdout=subprocess.DEVNULL,
     )

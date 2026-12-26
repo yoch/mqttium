@@ -5,10 +5,15 @@ associated with MQTTium. Its central contract: in Durable mode, a positive
 acknowledgement becomes eligible only after every responsibility it stands
 for is durably committed.
 
-**Status: an MQTT 3.1.1 and 5 broker that starts from an ordinary `mosquitto.conf`, with durable retained messages, Message Expiry and zero-delay Wills, plus the S0 validation lab.** Incoming QoS 0/1/2 feeds subscriptions granted 0/1/2 and outgoing QoS 0/1/2. Non-retained QoS 0 follows a bounded volatile path; retained QoS 0 and QoS 1/2 admissions retain durable responsibilities. Message Expiry preserves the original lifetime through offline work and replay; unknown clock continuity suspends fresh delivery instead of renewing that lifetime. The pure Rust core runs
-against a deterministic store and SQLite. The lab and independent Python
-oracle receive bounded scenarios, including real process kills. This is
-a bounded product, not a complete MQTT broker or a conformance or performance claim. Live receipt retirement recovers command capacity without restarting the broker, and outgoing QoS 1 Packet Identifiers are reused after known durable Finish application. The Will preview reports unexpected sensor loss through durable non-retained QoS1 publication. See [the Will decision](docs/decisions/0034-durable-will.md), [the normal package guide](preview/README.md), [Message Expiry reception](docs/reports/0017-message-expiry-preview.md), [CI follow-up](docs/reception/message-expiry-ci-reception.md), [Message Expiry decision](docs/decisions/0033-message-expiry.md), [retained reception](docs/reports/0016-durable-retained-preview.md), [the product profile and commands](docs/product-tcp.md), [QoS 0 reception](docs/reports/0010-qos0-product.md), [receipt retirement reception](docs/reports/0011-live-receipt-retirement.md) and [protected identifier reuse](docs/reports/0012-outgoing-pi-reuse.md).
+**Status: an MQTT 3.1.1 and 5 broker, before its first release.** It starts
+from an ordinary `mosquitto.conf`, on plain TCP, TLS and WebSocket, with QoS
+0, 1 and 2, retained messages, Message Expiry and Wills. The core is a pure
+state machine: the laboratory plays it against a deterministic store and
+against SQLite, with real process kills, and an oracle in Python reads the
+results. What it accepts and refuses is in the
+[product guide](docs/product-tcp.md), what is not done yet in
+[the open conditions](docs/reception/open-conditions.md). It makes no claim of
+complete MQTT conformance or of performance.
 
 ## Quick start
 
@@ -48,9 +53,8 @@ refused, acknowledged, delivered) and for the return to a nominal load.
 What the broker accepts of MQTT is still the bounded profile described in
 [the product guide](docs/product-tcp.md). The gap to the pinned Mosquitto
 is listed scenario by scenario in `tests/compat/` and statement by
-statement in `conformance/`. The system receptions, `preview/` and the
-pilot kits are frozen evidence of the executable built from `51be4079`
-([report 0026](docs/reports/0026-frozen-receptions.md)).
+statement in `conformance/`. The receptions of the first preview are in the
+history ([report 0026](docs/reports/0026-frozen-receptions.md)).
 
 ## What exists
 
@@ -106,7 +110,6 @@ tools/run_transactional_reception.sh /tmp/transaction-points 1
 The first command receives typed read/control failures; an interrupted
 business exchange remains INCONCLUSIVE or FAIL. The second requires fresh
 qualifying K1/K2b/K3 campaigns, recomputation and matching second builds.
-See `docs/reception/durable-read-journal.md` for the current continuation.
 
 ## Reading order
 

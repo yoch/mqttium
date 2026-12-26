@@ -191,13 +191,13 @@ bounded, so arbitrarily many blocked vanished clients are not promised. Will
 receipt/inventory retention is bounded and old schema formats are refused.
 Proposed 0035 adds a private MQTT 5 listener using TLS 1.3 and mandatory
 client certificates. Durable ClientID ownership and immutable authorization
-policy bound session recovery. See [the secure preview guide](../../preview/SECURE.md).
+policy bound session recovery.
 
 Proposed 0036 provides a read-only plan and a single-transaction offline apply
 for monotone authorization changes on current secure schema13. The tool preserves historic
 MQTT state and makes a verified standalone backup before changing authority.
 Grant removal and principal or ClientID transfer still need explicit
-reconciliation. See [the offline operator guide](../../preview/POLICY.md).
+reconciliation.
 
 Certificate reload, remote administration,
 automated rotation and revocation, tenant isolation, and restrictive policy changes
@@ -214,8 +214,8 @@ outbox and durable recipient ledgers now receive deferred delivery for one
 30-minute dashboard outage, with explicit acceptance of measured freshness
 and finite storage before pilot activation. Independent real-time dashboard
 supervision remains NO-GO under the shared broker quota. The measured online
-gap was 1,798.11 seconds. See `docs/pilot/forward-decision.md` and the results
-manifest. The original 49bbaaa4 runtime races were corrected and requalified.
+gap was 1,798.11 seconds. The history keeps the decision and
+its results (record 0044). The original 49bbaaa4 runtime races were corrected and requalified.
 Full-PR independent review and power-loss reception remain open.
 
 ## Version 0.1 on the reactor runtime (records 0044 to 0046)

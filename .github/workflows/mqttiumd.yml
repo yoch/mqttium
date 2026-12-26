@@ -390,9 +390,7 @@ jobs:
       - run: python3 proofs/prove.py lease-lighten
 
   # The product executable: its unit and white-box runtime tests in the
-  # normal and the instrumented (`test-hooks`) configurations. The system
-  # receptions of the bounded preview are frozen (ADR 0044) and live in
-  # mqttiumd-frozen-receptions.yml.
+  # normal and the instrumented (`test-hooks`) configurations.
   runtime:
     name: runtime
     if: github.event.pull_request.draft != true

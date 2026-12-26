@@ -109,7 +109,7 @@ def compile_driver(reference, out, version=DEFAULT_REFERENCE):
 
 def provision(root):
     pki = root / "pki"
-    subprocess.run([sys.executable, TOOLS.parent / "preview/demo-pki.py", pki], check=True,
+    subprocess.run([sys.executable, TOOLS.parent / "tests/pki/demo-pki.py", pki], check=True,
                    stdout=subprocess.DEVNULL)
     policy = pki / "identities.json"
     current = json.loads(policy.read_text())

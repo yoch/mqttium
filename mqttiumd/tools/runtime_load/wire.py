@@ -69,7 +69,7 @@ def broker(args, extra=()):
         cmd = ["taskset", "-c", broker_cpus, *cmd]
     sources = [Path(__file__), Path(sys.argv[0]), ROOT / "tests/compat/mqttwire.py"]
     if any(str(arg) == "--tls-cert" for arg in extra):
-        sources.extend((ROOT / "tools/arm64_bench/run_arm64_bench.py", ROOT / "preview/demo-pki.py"))
+        sources.extend((ROOT / "tools/arm64_bench/run_arm64_bench.py", ROOT / "tests/pki/demo-pki.py"))
     cpu_control = Path("/sys/fs/cgroup/cpu.max")
     manifest = {"command": cmd, "driver_command": sys.argv, "driver_pid": os.getpid(), "binary_sha256": sha256(binary),
                 "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,

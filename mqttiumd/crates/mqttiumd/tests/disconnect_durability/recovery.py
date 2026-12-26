@@ -10,12 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
-# Reuse the independent packet decoder, event reader and demo certificates.
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests/system"))
-from secure_reception import Peer, STATUS, client_context, latest, observed, pki_module, tls_args
-from tcp_probe import packet
-from tcp_reception import Broker as ProcessBroker
-from message_expiry_probe import decode_publish
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from support import (STATUS, Broker, Peer, client_context, decode_publish, latest, observed, packet,
+                     pki_module, tls_args)
 
 TARGET = "capteur-1"
 MONITOR = "dashboard"
@@ -23,24 +20,6 @@ WITNESS = "dashboard-check"
 WILL = b"external restart witness"
 PUBLISHER = "capteur-check"
 MARKER = b"post-recovery ordering witness"
-
-
-class Broker(ProcessBroker):
-    def events(self):
-        # The frozen external reception limits the number of ready fields to
-        # its historical schema. Read only complete records from this run.
-        if not self.events_path.is_file():
-            return []
-        with self.events_path.open("rb") as stream:
-            events = []
-            for line in stream:
-                if not line.endswith(b"\n"):
-                    # A later read on this descriptor could see only the suffix.
-                    # Start the next poll from the beginning of the journal.
-                    break
-                events.append(json.loads(line))
-        assert all(event["pid"] == self.process.pid for event in events)
-        return events
 
 
 @contextmanager
@@ -65,7 +44,7 @@ def server(binary, case, pki, label, mode, shards, pause=None):
 
 def peer(broker, pki, client_id):
     identity = "sensor" if client_id in (TARGET, PUBLISHER) else "dashboard"
-    return Peer(broker, client_id, client_context(pki, identity) if pki else None)
+    return Peer(broker, client_context(pki, identity) if pki else None)
 
 
 def wait_fact(broker, kind, after, **details):

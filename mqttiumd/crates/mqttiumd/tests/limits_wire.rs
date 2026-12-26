@@ -3611,7 +3611,7 @@ mod tls {
     pub fn pki(dir: &std::path::Path, client_ids: &[String]) -> Pki {
         let pki = dir.join("pki");
         let script =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/pki/demo-pki.py");
         let made = std::process::Command::new("python3")
             .arg(&script)
             .arg(&pki)

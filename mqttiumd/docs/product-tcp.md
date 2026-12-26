@@ -8,8 +8,8 @@ or a `--storage-mode`, it serves one anonymous plain TCP listener (`--listen`,
 127.0.0.1:1883 by default); with neither, see
 [Mosquitto's command line](#mosquittos-command-line). The
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
-ClientID ownership and static topic grants; for setup, see the [secure preview guide](../preview/SECURE.md)
-and [record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
+ClientID ownership and static topic grants; see
+[record 0035](decisions/0035-private-mtls-profile.md). It uses SQLite
 schema 23 and a database separate from the schema 22 of the other listeners.
 The sections below describe the MQTT behaviour all listeners share.
 Limits are those of the executable today; its readiness event lists the
@@ -17,9 +17,7 @@ effective ones. [Bounds and transport](#bounds-and-transport) sets them beside
 the bounded profile of the earlier receptions, which
 `contracts/v1/product-profile.json` freezes.
 
-The same listener accepts MQTT 3.1.1 and MQTT 5. The
-[interoperability preview](../preview/MQTT311.md) shows ordinary Mosquitto clients
-using the default MQTT version and the shared routing across both versions.
+The same listener accepts MQTT 3.1.1 and MQTT 5, with one routing for both.
 The adapter retains the protocol level for each transport generation.
 [record 0038](decisions/0038-mqtt311-wire-profile.md) specifies the level-4
 profile. [record 0040](decisions/0040-mqtt311-incoming-qos2.md) adds incoming
@@ -46,14 +44,7 @@ Effective delivery QoS is the minimum of the published and granted QoS:
 Replacing a filter changes
 future matching decisions, not the QoS of an existing obligation.
 
-## Downloadable local preview
-
-The PR's `mqttiumd-secure-preview-linux-x86_64` artifact contains the normal
-standalone archive. Extract it and run `./start.sh ./data`; no laboratory,
-Git or compiler is required. The bundled [quick start](../preview/README.md)
-starts temperature and archive receivers with the Mosquitto MQTT 5 clients.
-Keep the data directory for restart; logs are fresh for every start. The
-artifact's BUILD.json and extraction receipt identify its actual platform.
+## Topic filters
 
 `atelier/+/temperature` selects one level; `atelier/#` includes the parent and
 all descendants. Empty levels are significant. Leading wildcards exclude `$`
@@ -775,9 +766,7 @@ python tests/system/external_sessions.py --client paho --port 1883 \
   --disconnect-expiry 0 --expected-session-present 1
 ```
 
-These helpers use the public APIs. The reception command
-`tools/run_session_reception.sh /tmp/mqttiumd-session-reception` additionally
-waits for the broker's known lifecycle result and independent durable cleanup.
+These helpers use the public APIs.
 
 The profile accepts ordinary and retained QoS 0/1/2 PUBLISH, PUBREL, hierarchical SUBSCRIBE and
 UNSUBSCRIBE, recipient PUBACK/PUBREC/PUBCOMP, PINGREQ and ordinary DISCONNECT. Completed valid
@@ -2236,49 +2225,6 @@ The refused start changed neither.
    was acknowledged since is lost. If the database is damaged, only an empty
    store is left, at the price given above.
 
-## System reception
-
-```bash
-tools/run_tcp_reception.sh /tmp/mqttiumd-tcp-reception
-tools/run_qos1_reception.sh /tmp/mqttiumd-qos1-reception
-tools/run_pubsub_reception.sh /tmp/mqttiumd-pubsub-reception
-tools/run_qos0_reception.sh /tmp/mqttiumd-qos0-reception
-tools/run_receipt_reception.sh /tmp/mqttiumd-receipt-reception
-```
-
-mqttium 1.3.0 is primary through public APIs; Paho 2.1.0 is a second
-implementation. Receipts retain imported identity/version/hash, executed binary
-hashes/features, commands, wire/message observations, durable facts, reached
-injection points and process statuses. A system witness belongs to its own run.
-Hooks require `--features mqttiumd/test-hooks` and are absent by default; the
-SQLite feature is recorded independently. Holds are acknowledged with synced
-events, and the supervisor releases or kills that same process.
-
-The QoS 0 receipt observes the six matrix cells with roles reversed and an
-independent frame parser. It checks no-commit pure traffic, drops/budgets,
-consume barriers/lost results, three crash positions, mixed fanout, filter
-replacement and credit separation. Three negative controls target emission
-before consumption, repeated output of a consumed obligation and wrong QoS 1
-accounting. Ready-backlog and post-readiness invalid-QoS regressions, including
-lost notifications, have their own retained observations. The index and case
-verdicts determine what actually ran; publisher QoS 0 completion is not the
-positive broker/destination observation.
-
-Earlier receipts retain incoming QoS 1/2, claim/finish, stale-generation/receipt
-and no-premature-ACK controls. The QoS 1 proxy independently observes PUBACK
-withheld from a living mqttium client with its original reconnecting receipt.
-Critical crash/collision schedules use raw TCP; manual ACK behavior is checked
-on the wire. Quota/corruption interventions use isolated copies or test runs and
-are labeled rather than presented as ordinary product configuration changes.
-
-These are finite system tests. Existing K1/K2b/K3 qualifications and proof/model
-limits stay separate; no new path automatically qualifies all P1/P2. ADRs
-Records 0024 to 0028 are accepted, 0025 and 0026 with amendments (see the index of decisions); the guard partitions stay incomplete.
-Legacy epoch-zero/session collection, indefinite operation,
-shared delivery, runtime management of authorization policy, deployment
-security and performance remain separate. Process SIGKILL is not a power-loss
-or universal storage guarantee.
-
 ## Recyclable outgoing QoS 1 identifiers
 
 [ADR 0028](decisions/0028-outgoing-packet-identifier-reuse.md) removes
@@ -2318,22 +2264,6 @@ boundary. Arbitrary identical wire ACKs first observed after reuse carry no
 internal claim identity; the broker cannot promise to distinguish them as old
 packets.
 
-The autonomous finite reception uses normal mqttium/Paho public clients and a
-separate bounded TCP observer, requiring at least 65537 numbered outgoing QoS 1
-receives and known durable terminations on one subscriber connection, process
-and file, with active receipt collection and unchanged quotas:
-
-```bash
-tools/run_pi_reception.sh /tmp/mqttiumd-outgoing-pi-reception
-```
-
-Its index identifies the exact source/binaries, client modules, connection
-counts, wire PI/DUP/ACKs, new claim identities, distinct Finish facts, final
-SQL state, resource windows, separate crashes and precise mutation reasons.
-See [report 0012](reports/0012-outgoing-pi-reuse.md). This is system reception,
-not an extension of the fixture oracle's qualifying scope. The existing
-receipt, QoS 0/1/2 and pub/sub receptions remain separate regression gates.
-
 The simultaneous session limit is `global_max_clients`. Explicit termination and finite
 expiry recover eligible capacity; valid offline infinite sessions are preserved.
 No automatic eviction or unlimited-service claim follows from these mechanisms.
@@ -2358,7 +2288,6 @@ python tests/system/external_sessions.py --client mqttium --port 1883 \
 python tests/system/external_sessions.py --client paho --port 1883 \
   --client-id demo-override --clean-start 0 --expiry infinite \
   --disconnect-expiry 2 --expected-session-present 0
-tools/run_expiry_reception.sh /tmp/mqttiumd-expiry-reception
 ```
 
 The mqttium helper uses only public APIs; it does not expose DISCONNECT expiry
@@ -2464,11 +2393,8 @@ its Client Identifier would otherwise resume the session with Session
 Present 1. Each stop is journalled as `startup_or_runtime_refused` with its
 code, and the process exits with status 2.
 
-See proposed [0030](decisions/0030-finite-session-expiry.md),
-[the continuation journal](reception/finite-expiry-journal.md), and
-[the finite model](../models/session-expiry/README.md). Expiry reception is
-system evidence, separate from the fixture oracle's K1/K2b/K3 qualification.
-Will variants outside the received profile and general migration remain separate increments.
+See [0030](decisions/0030-finite-session-expiry.md) and
+[the finite model](../models/session-expiry/README.md). Will variants outside the received profile and general migration remain separate increments.
 
 
 ## Durable retained values (record 0032)
@@ -2546,13 +2472,7 @@ is provided. New canonical tags10/11/12 preserve tags1–9 byte meanings. Reader
 validate bounded inventory, producer fields, QoS, causes, flags and version
 relationships; physical quick_check alone is insufficient.
 
-Run `tools/run_retained_reception.sh /tmp/retained-reception` for source-pinned
-normal/public-client tests, real writer barriers, same-file SIGKILLs, authentic
-lost results, compiled negative controls and a standalone extracted-archive
-demo. These are product system tests, separate from the existing qualifying
-K1/K2b/K3 fixture scope. The package's `demo.sh` executes the short Mosquitto
-publish-before-dashboard, restart, replace and empty-retained-clear guide.
-The retained reception here covers MQTT 5. Enhanced Authentication, shared
+Enhanced Authentication, shared
 subscriptions and Subscription Identifiers remain outside the profile.
 
 ## Message Expiry (record 0033)
@@ -2596,18 +2516,14 @@ has 265 frame registrations (its 256 output places and nine more); each
 reserves one runtime input for the end of its frame, plus the effect box.
 Correlated lifecycle/receipt controls retain independent lanes.
 
-Run `tools/run_message_expiry_reception.sh /tmp/message-expiry-reception` from
-this directory. Its new tests are system evidence, not extension of historical
-K1/K2b/K3 independent-oracle qualification. Message Expiry does not implement
+Message Expiry does not implement
 shared subscriptions, dynamic authentication or schema migration.
 
 
 ## Zero-delay durable Will (record 0034)
 
 A CONNECT Will is accepted at QoS 0, 1 or 2 and published at its QoS, with either RETAIN value and a Will Delay Interval absent or zero.
-Use `preview/will-demo.sh /tmp/mqttiumd-sensor-demo` with Mosquitto clients to
-observe retained `online`, a real sensor-process SIGKILL and non-retained
-`offline`. The package guide starts with these commands. The broker binds
+The broker binds
 localhost by default. The authenticated listener has a separate configuration and storage profile.
 
 OpenWillAt installs the exact attachment's immutable Will before known Open
@@ -2671,12 +2587,10 @@ transaction commits; a parsed normal DISCONNECT followed by an earlier crash
 cannot leave recoverable proof of an uncommitted cancellation. Server shutdown
 or failure may defer Wills until restart. This is not a guarantee of notification
 before a server SIGKILL, power-loss certification, or complete MQTT compliance.
-The [secure preview guide](../preview/SECURE.md) exercises this Will behavior over mTLS.
 
 ## Retained presence (record 0037)
 
-Run `python3 retained-will-demo.py ./presence-demo-data` from the extracted
-mTLS preview. A retained Will replaces the stored value without subscribers.
+A retained Will replaces the stored value without subscribers.
 An empty Will clears the value and is delivered live according to the same
 QoS and RAP rules as other retained publications. Fresh SUBSCRIBE replay uses
 the saved producer ClientID for No Local even after the source session ends.

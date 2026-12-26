@@ -8,9 +8,6 @@
 #
 # Needs a C compiler, make, and the headers of OpenSSL, SQLite and cJSON, which
 # Mosquitto 2.1 requires (Debian and Ubuntu: libssl-dev, libsqlite3-dev, libcjson-dev).
-#
-# `preview/build-mosquitto-reference.sh` builds 2.0.21 for the frozen
-# preview kit and historical comparisons.
 set -eu
 umask 077
 

@@ -4897,9 +4897,9 @@
       },
       "excludes": "Excludes a broker that refuses the certificate\u2019s unauthorized ClientID but leaves its TLS connection open until the CONNECT watchdog.",
       "reviewed": {
-        "by": "independent review, reports of QoS 0 messages",
-        "at": "100bd7cf6",
-        "witness": "67b19e911e29d3952625e0c02227f7d05c3f4407752d714d181fb4146a8143d9",
+        "by": "independent review, reports of QoS 0 messages, then the path of the certificate generator alone",
+        "at": "44a7fb0c3",
+        "witness": "2aeba1fd9fd1607dc2a19236f9bbf90a607188380433dd9ebaddcb0934c6226e",
         "mutant": "2b275c8228665b1271af22b8f369194263670955912a67d519a1a9b55575de30"
       }
     },
@@ -4924,9 +4924,9 @@
         "source": "audit:certify-wave10 (217423fa)"
       },
       "reviewed": {
-        "by": "independent review, wave10",
-        "at": "217423fa",
-        "witness": "bc9356ac359249f1a7932d5f14ff932c5c003df8592e038cc88ca682e00027f5",
+        "by": "independent review, wave10, then the path of the certificate generator alone",
+        "at": "44a7fb0c3",
+        "witness": "68c4ef4fd41ca29e060ee14db3c0f4fea69e289dad9bee55652b1c33d20956a7",
         "mutant": "699b7cb8d44a2a3ea4c8e105b8a65e938757cccf18569c72875ce0984324d8c7"
       },
       "excludes": "Excludes acknowledging a denied QoS 0 PUBLISH or keeping the connection open while withholding the normal PUBACK for denied QoS 1 or the PUBREC/PUBCOMP exchange for denied QoS 2."

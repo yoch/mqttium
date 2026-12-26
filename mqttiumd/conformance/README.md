@@ -128,8 +128,7 @@ the cited tests change and the row was not read again.
   code is shared by both versions, and says so. Where the runtime has a
   3.1.1 branch of its own that no test takes, the row is
   `implemented-untested`.
-- The system receptions under `mqttiumd/tests/system/` are frozen
-  (ADR 0044). They may be named in a note and are refused as evidence.
+- The scripts under `mqttiumd/tests/system/` are played by hand. They may be named in a note and are refused as evidence.
 - A compatibility scenario under `mqttiumd/tests/compat/` is not a test
   function: what it observes on a socket, and the expectations it carries,
   may be named in a note and are not cited as evidence. A wire witness of
@@ -339,7 +338,7 @@ when the summary is stale.
 `python3 mqttiumd/conformance/check.py --selftest` shows that the checker
 refuses what it claims to check: a missing, repeated or unknown identifier,
 an invalid status, a cited test or file that does not exist, a helper
-function cited as a test, a frozen reception cited as evidence, a refusal
+function cited as a test, a script played by hand cited as evidence, a refusal
 without a code location, an evidence kind that is not one of the two or
 sits on a row that is not covered, and a stale summary. It also shows that
 the summary counts the covered rows by kind.

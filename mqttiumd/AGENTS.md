@@ -209,12 +209,8 @@ cargo test -p mqttiumd --locked
 cargo test -p mqttiumd --features test-hooks --locked
 ```
 
-The system receptions under `tests/system/`, the `tools/run_*_reception.sh`
-scripts, `preview/` and the pilot kits are frozen evidence of the
-executable built from `51be4079` (report 0026). They run on demand
-(`mqttiumd-frozen-receptions.yml`) and are not repaired when the runtime or
-a limit changes; cover the behaviour with a runtime test or a compatibility
-scenario first. The distributed executable is built with
+The receptions of the first preview are in the history, at `bf9f702e8`
+(record 0044, report 0026). The distributed executable is built with
 `cargo build -p mqttiumd --profile dist --locked`; `[profile.release]` is
 the profile the run manifests record and stays unchanged.
 
