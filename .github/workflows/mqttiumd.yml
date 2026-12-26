@@ -386,6 +386,7 @@ jobs:
       - name: The runner refuses a proof or a mutant that shows nothing
         run: python3 proofs/selftest.py
       - run: python3 proofs/prove.py command
+      - run: python3 proofs/prove.py durable-ack
       - run: python3 proofs/prove.py lease-lighten
 
   # The product executable: its unit and white-box runtime tests in the

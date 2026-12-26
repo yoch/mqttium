@@ -1,0 +1,13 @@
+[package]
+name = "mqttiumd-proof-durable-ack"
+description = "Kani proof that no durable inbound PUBACK, PUBREC or PUBCOMP leaves before the store confirms the write."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mqttiumd-core.workspace = true
+
+[lints]
+workspace = true

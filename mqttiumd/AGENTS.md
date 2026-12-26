@@ -131,7 +131,7 @@ it. Its scripts are its only verification, and CI runs them in the jobs
 proofs/credits/run.sh                    # preflight, harnesses, witnesses, coverage, digests
 python3 proofs/credits/mutants.py        # each mutant caught as aimed
 python3 proofs/credits/selftest.py       # the scripts refuse what they claim to check
-python3 proofs/prove.py command          # or lease-lighten; the job `proofs`
+python3 proofs/prove.py command          # or durable-ack, lease-lighten; the job `proofs`
 ```
 
 `prove.py` runs the harnesses and the mutants listed in the crate's

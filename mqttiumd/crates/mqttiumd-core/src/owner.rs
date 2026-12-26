@@ -1004,13 +1004,46 @@ impl Slot {
         )
     }
 
-    /// The reason of the PUBACK that accepts this exchange.
-    const fn puback_reason(&self) -> PubackReason {
-        if self.unmatched {
-            PubackReason::NoMatchingSubscribers
-        } else {
-            PubackReason::Success
+    /// Lifecycle stage of this exchange for durable inbound acknowledgement
+    /// decisions (`durable_ack`).
+    const fn inbound_stage(&self) -> crate::durable_ack::InboundStage {
+        match self.state {
+            SlotState::AdmissionPending(..) => crate::durable_ack::InboundStage::AdmissionPending,
+            SlotState::AnswerHeld { resent, .. } => {
+                crate::durable_ack::InboundStage::AnswerHeld { resent }
+            }
+            SlotState::AwaitPubrel => crate::durable_ack::InboundStage::AwaitPubrel,
+            SlotState::ReleaseRequested
+            | SlotState::ReleasePending(_)
+            | SlotState::ReleaseRetry(_) => crate::durable_ack::InboundStage::ReleaseInProgress,
+            SlotState::AckPending { .. } => crate::durable_ack::InboundStage::AckPending,
         }
+    }
+
+    /// Durable command kind and identity of this slot while it waits for a
+    /// store answer (`AdmissionPending` or `ReleasePending`).
+    const fn durable_exchange(&self, session_ending: bool) -> Option<crate::durable_ack::Exchange> {
+        let kind = match self.state {
+            SlotState::AdmissionPending(..) => {
+                let Some(qos) = crate::durable_ack::InboundQos::from_qos(self.qos) else {
+                    return None;
+                };
+                crate::durable_ack::ExchangeKind::Admit {
+                    qos,
+                    unmatched: self.unmatched,
+                    publication: self.publication,
+                }
+            }
+            SlotState::ReleasePending(..) => crate::durable_ack::ExchangeKind::Release,
+            _ => return None,
+        };
+        Some(crate::durable_ack::Exchange {
+            kind,
+            packet_id: self.packet_id,
+            exchange: self.exchange,
+            retired: self.retired,
+            session_ending,
+        })
     }
 
     /// The connection whose close ends this exchange: the one its PUBACK
@@ -4272,14 +4305,14 @@ impl Owner {
                     return protocol_error(draft);
                 }
                 let publish_origin = (connection, ingress_order);
-                match held.state {
+                match crate::durable_ack::on_duplicate_publish(held.inbound_stage(), packet_id) {
                     // The exchange owns its admission: the replay creates
                     // no command and no acknowledgement (ADR 0001). Its
                     // answer is correlated to this copy, whose receipt
                     // serial it refreshes without a new receive slot, and
                     // keeps the place of its first reception on this
                     // connection: an answer it preceded still waits.
-                    SlotState::AdmissionPending(..) | SlotState::AnswerHeld { .. } => {
+                    crate::durable_ack::DuplicatePublishDecision::Absorb => {
                         let place = held
                             .place_origin
                             .filter(|(origin, _)| *origin == connection)
@@ -4295,11 +4328,7 @@ impl Owner {
                             publish_origin,
                         })
                     }
-                    SlotState::AwaitPubrel => {
-                        let frame = OutboundFrame::Pubrec {
-                            packet_id,
-                            reason: AckReason::Success,
-                        };
+                    crate::durable_ack::DuplicatePublishDecision::Resend(frame) => {
                         // The PUBREC sent again waits for the answers of
                         // the publications received before this copy.
                         if self.preceded(session.id, ingress_order, None) {
@@ -4318,10 +4347,10 @@ impl Owner {
                         })
                     }
                     // After its PUBREL a client may only resend PUBREL.
-                    SlotState::ReleaseRequested
-                    | SlotState::ReleasePending(_)
-                    | SlotState::ReleaseRetry(_) => protocol_error(draft),
-                    SlotState::AckPending { .. } => Err(IMPOSSIBLE),
+                    crate::durable_ack::DuplicatePublishDecision::ProtocolError => {
+                        protocol_error(draft)
+                    }
+                    crate::durable_ack::DuplicatePublishDecision::Impossible => Err(IMPOSSIBLE),
                 }
             }
             InboundPacket::Pubrel { packet_id } => {
@@ -4347,10 +4376,9 @@ impl Owner {
                 if held.qos != Qos::ExactlyOnce {
                     return protocol_error(draft);
                 }
-                match held.state {
+                match crate::durable_ack::on_pubrel(held.inbound_stage()) {
                     // No PUBREC of this exchange was ever made eligible.
-                    SlotState::AdmissionPending(..)
-                    | SlotState::AnswerHeld { resent: false, .. } => protocol_error(draft),
+                    crate::durable_ack::PubrelDecision::ProtocolError => protocol_error(draft),
                     // The held frame repeats a PUBREC the client may hold:
                     // its PUBREL is served and the repetition never leaves.
                     // An answer this exchange preceded may leave.
@@ -4358,7 +4386,7 @@ impl Owner {
                     // effect slots or of receipts, the exchange records the
                     // request instead (`ReleaseRequested`,
                     // `Owner::records_release`).
-                    SlotState::AnswerHeld { resent: true, .. } => {
+                    crate::durable_ack::PubrelDecision::Release { clear_held: true } => {
                         let change = match self.plan_pubrel(slot, origin, draft)? {
                             Ok(change) => change,
                             Err(requested) => return Ok(requested),
@@ -4371,14 +4399,14 @@ impl Owner {
                         self.plan_held_release(session.id, Some(seen), draft)?;
                         Ok(change)
                     }
-                    SlotState::AwaitPubrel => match self.plan_pubrel(slot, origin, draft)? {
-                        Ok(change) | Err(change) => Ok(change),
-                    },
+                    crate::durable_ack::PubrelDecision::Release { clear_held: false } => {
+                        match self.plan_pubrel(slot, origin, draft)? {
+                            Ok(change) | Err(change) => Ok(change),
+                        }
+                    }
                     // No second release, and no PUBCOMP before the commit:
                     // it goes to the connection of this copy.
-                    SlotState::ReleaseRequested
-                    | SlotState::ReleasePending(_)
-                    | SlotState::ReleaseRetry(_) => {
+                    crate::durable_ack::PubrelDecision::AlreadyReleasing => {
                         if held
                             .place_origin
                             .is_some_and(|(asked, _)| asked == connection)
@@ -4390,7 +4418,7 @@ impl Owner {
                             pubrel: (connection, ingress_order),
                         })
                     }
-                    SlotState::AckPending { .. } => Err(IMPOSSIBLE),
+                    crate::durable_ack::PubrelDecision::Impossible => Err(IMPOSSIBLE),
                 }
             }
         }
@@ -4455,9 +4483,9 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<InFlight, Stop> {
         self.prepare_receipt_entry(recipe.get(), draft)?;
-        let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
-            return Err(IMPOSSIBLE);
-        };
+        let phase = crate::durable_ack::on_submit(CommandPhase::Prepared)
+            .ok_or(IMPOSSIBLE)?
+            .phase;
         let business = !matches!(recipe.get(), Recipe::SessionLifecycle(_));
         // A business answer is admitted before its `Persist` exists
         // (`ReplyRoom`); a lifecycle one was by its caller (`PersistRoom`).
@@ -5512,14 +5540,10 @@ impl Owner {
         &self,
         index: usize,
         finished: Finished,
-        reason: PubackReason,
+        frame: OutboundFrame,
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
         let slot = &self.slots[index];
-        let frame = OutboundFrame::Puback {
-            packet_id: slot.packet_id,
-            reason,
-        };
         if self.must_wait(slot) {
             return Ok(Change::Hold {
                 slot: index,
@@ -5635,50 +5659,35 @@ impl Owner {
         if !in_flight.answers.names(effect) {
             return Ok(Change::Nothing);
         }
-        let outcome = match reply {
-            StoreReply::Violation(StoreViolation::RecipeMismatch) => {
-                return Err(Stop::Fatal(CoreFault::RecipeMismatch { operation }));
-            }
-            StoreReply::Outcome(outcome) => *outcome,
-        };
-        let admission = matches!(slot.state, SlotState::AdmissionPending(..));
-        let verdict = in_flight
-            .phase
-            .on(CommandEvent::StoreResult(OutcomeClass::of(&outcome)));
+        let exchange = slot
+            .durable_exchange(self.is_ending(slot.session))
+            .ok_or(IMPOSSIBLE)?;
+        let admission = matches!(
+            exchange.kind,
+            crate::durable_ack::ExchangeKind::Admit { .. }
+        );
         let finished =
             |phase, facts| Finished::new(operation, in_flight.answers.clone(), phase, facts);
-        match (verdict, outcome) {
-            (Verdict::Transition(CommandPhase::Committed), StoreOutcome::Committed(facts)) => {
-                let expected = if admission {
-                    CommitFacts::PublicationAdmitted {
-                        publication: slot.publication,
-                        exchange: slot.exchange,
-                    }
-                } else {
-                    CommitFacts::InboundReleased {
-                        exchange: slot.exchange,
-                    }
-                };
-                if facts != expected {
-                    return Err(contradiction);
-                }
+        match crate::durable_ack::on_store_result(exchange, in_flight.phase, *reply) {
+            crate::durable_ack::ResultDecision::Committed {
+                facts,
+                frame,
+                await_pubrel,
+            } => {
                 draft.receipt_consumed = Some(operation);
-                let packet_id = slot.packet_id;
-                let reason = AckReason::Success;
                 // The owner publishes what depends on the commit in this
                 // transition: the command is consumed.
                 let finished = finished(CommandPhase::Consumed, Some(facts));
-                let change = if slot.retired {
-                    Change::End {
+                let change = match frame {
+                    None => Change::End {
                         slot: index,
                         finished,
+                    },
+                    Some(frame @ OutboundFrame::Puback { .. }) => {
+                        self.plan_puback(index, finished, frame, draft)?
                     }
-                } else if admission {
-                    if slot.qos == Qos::AtLeastOnce {
-                        self.plan_puback(index, finished, slot.puback_reason(), draft)?
-                    } else {
+                    Some(frame) if await_pubrel => {
                         // PUBREC becomes eligible here and nowhere earlier.
-                        let frame = OutboundFrame::Pubrec { packet_id, reason };
                         if self.must_wait(slot) {
                             Change::Hold {
                                 slot: index,
@@ -5695,11 +5704,12 @@ impl Owner {
                             }
                         }
                     }
-                } else {
-                    self.plan_answer(slot, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
-                    Change::End {
-                        slot: index,
-                        finished,
+                    Some(frame) => {
+                        self.plan_answer(slot, frame, draft)?;
+                        Change::End {
+                            slot: index,
+                            finished,
+                        }
                     }
                 };
                 if admission {
@@ -5712,10 +5722,10 @@ impl Owner {
                 }
                 Ok(change)
             }
-            (
-                Verdict::Transition(CommandPhase::RejectedCertain),
-                StoreOutcome::RejectedCertain(rejection),
-            ) => {
+            crate::durable_ack::ResultDecision::Rejected {
+                frame,
+                keep_release,
+            } => {
                 draft.receipt_consumed = Some(operation);
                 let finished = finished(CommandPhase::RejectedCertain, None);
                 if admission {
@@ -5726,70 +5736,44 @@ impl Owner {
                         draft.non_inline_resolved = Some((operation, false));
                     }
                 }
-                if slot.retired {
-                    return Ok(Change::End {
+                if keep_release {
+                    return Ok(Change::ReleaseKept {
                         slot: index,
                         finished,
+                        deadline: self.arm_deadline(draft)?,
                     });
                 }
-                if admission {
-                    if slot.qos == Qos::AtLeastOnce {
-                        return self.plan_puback(
-                            index,
-                            finished,
-                            PubackReason::refusing(rejection),
-                            draft,
-                        );
+                match frame {
+                    None => Ok(Change::End {
+                        slot: index,
+                        finished,
+                    }),
+                    Some(frame @ OutboundFrame::Puback { .. }) => {
+                        self.plan_puback(index, finished, frame, draft)
                     }
-                    // Nothing was admitted: the exchange ends and the
-                    // client is told, as the protocol says.
-                    let frame = OutboundFrame::Pubrec {
-                        packet_id: slot.packet_id,
-                        reason: AckReason::refusing(rejection),
-                    };
-                    if self.must_wait(slot) {
-                        return Ok(Change::Hold {
+                    Some(frame) => {
+                        // Nothing was admitted: the exchange ends and the
+                        // client is told, as the protocol says.
+                        if self.must_wait(slot) {
+                            return Ok(Change::Hold {
+                                slot: index,
+                                admission: Some(finished),
+                                frame,
+                                resent: false,
+                                publish_origin: None,
+                            });
+                        }
+                        self.plan_answer(slot, frame, draft)?;
+                        Ok(Change::End {
                             slot: index,
-                            admission: Some(finished),
-                            frame,
-                            resent: false,
-                            publish_origin: None,
-                        });
+                            finished,
+                        })
                     }
-                    self.plan_answer(slot, frame, draft)?;
-                    return Ok(Change::End {
-                        slot: index,
-                        finished,
-                    });
                 }
-                // The exchange is still durably open and the client will
-                // not send PUBREL again on a live connection. A fence that
-                // a resolution of this owner set before the command arrived
-                // ended the operation, not the release it was for: the
-                // release is kept and issued again one resolution delay
-                // later, under a fresh operation, as often as it is fenced
-                // (ADR 0071, section 4). So is one that the end of its
-                // session has overtaken: it ends with the session, or, if
-                // that end is not committed after all, the store refuses it
-                // again. Any other refusal would come back for the same
-                // reason: the owner stops rather than prepare it again.
-                let overtaken =
-                    rejection == RejectReason::PreconditionFailed && self.is_ending(slot.session);
-                if rejection != RejectReason::Fenced && !overtaken {
-                    return Err(Stop::Fatal(CoreFault::ReleaseRefused {
-                        operation,
-                        reason: rejection,
-                    }));
-                }
-                Ok(Change::ReleaseKept {
-                    slot: index,
-                    finished,
-                    deadline: self.arm_deadline(draft)?,
-                })
             }
-            (Verdict::Transition(CommandPhase::Indeterminate), _) => Ok(Change::Await {
+            crate::durable_ack::ResultDecision::Await { phase } => Ok(Change::Await {
                 slot: index,
-                phase: CommandPhase::Indeterminate,
+                phase,
                 resolution: None,
                 armed: if in_flight.deadline().is_none() {
                     Some(self.arm_deadline(draft)?)
@@ -5797,9 +5781,16 @@ impl Owner {
                     None
                 },
             }),
-            // S0 retires no identity space: the store cannot report that
-            // the detail of a result the exchange waits for is gone.
-            _ => Err(IMPOSSIBLE),
+            crate::durable_ack::ResultDecision::Fault(fault) => Err(match fault {
+                crate::durable_ack::ResultFault::RecipeMismatch => {
+                    Stop::Fatal(CoreFault::RecipeMismatch { operation })
+                }
+                crate::durable_ack::ResultFault::ContradictoryOutcome => contradiction,
+                crate::durable_ack::ResultFault::ReleaseRefused(reason) => {
+                    Stop::Fatal(CoreFault::ReleaseRefused { operation, reason })
+                }
+                crate::durable_ack::ResultFault::Impossible => IMPOSSIBLE,
+            }),
         }
     }
 
@@ -5911,9 +5902,9 @@ impl Owner {
         if in_flight.phase == CommandPhase::RejectedCertain {
             return self.plan_fenced_release_reissue(slot, in_flight, draft);
         }
-        let Verdict::Transition(phase) = in_flight.phase.on(CommandEvent::ResultTimeout) else {
-            return Err(IMPOSSIBLE);
-        };
+        let phase = crate::durable_ack::on_timeout(in_flight.phase)
+            .ok_or(IMPOSSIBLE)?
+            .phase;
         // Each resolution has its own effect identity and arms the next
         // deadline, so that a resolution whose answer is held or lost is
         // followed by another. Its answer is admitted first (`ReplyRoom`).
