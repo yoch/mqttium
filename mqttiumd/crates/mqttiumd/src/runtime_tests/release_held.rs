@@ -482,6 +482,7 @@ fn a_takeover_behind_a_fenced_release_waits_for_its_reissue() {
 /// store does: the packet of another client that waits for a place goes.
 /// The answer of the store, come again before or after, changes nothing,
 /// nor for a new session of the same Client Identifier.
+#[cfg(not(loom))]
 #[test]
 fn a_place_given_back_at_the_deadline_of_an_ended_release_is_taken() {
     use super::reconcile_schedules::{ALICE, BOB, alice, configure, turns_until};
