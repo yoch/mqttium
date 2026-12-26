@@ -486,7 +486,7 @@ fn packets_heard_push_nothing_onto_the_index() {
 }
 
 /// Runs `check` and returns the message it panicked with, if any.
-fn panic_of(check: impl FnOnce()) -> Option<String> {
+pub(super) fn panic_of(check: impl FnOnce()) -> Option<String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
         .err()
         .map(|payload| {
@@ -559,7 +559,7 @@ fn the_oracle_rejects_a_zero_wait_with_nothing_due() {
 }
 
 /// Plants `planted` in the index of this thread.
-fn set_planted(planted: Planted) {
+pub(super) fn set_planted(planted: Planted) {
     crate::runtime::peer_deadlines::PLANTED.with(|p| p.set(planted));
 }
 

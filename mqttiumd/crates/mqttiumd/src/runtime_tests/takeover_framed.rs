@@ -10,10 +10,13 @@
 //! The runtime is the real one, with its SQLite writer; the old
 //! connection's packets are framed by its real task while the test holds
 //! the coordinator.
+use super::peer_deadlines::{Uncapped, panic_of, set_planted};
+use super::read_deferral_wait::SkipsEmptySweeps;
 use super::read_record_gap::{Release, on_pool, stop_in_gap};
 use super::*;
 use crate::mono::Frozen;
 use crate::net::reactor::Reactors;
+use crate::runtime::peer_deadlines::Planted;
 
 const CLIENT: &[u8] = b"framed-takeover";
 
@@ -70,9 +73,14 @@ fn framed(runtime: &Runtime<'_>, world: &mut World, bytes: &[u8], packets: usize
 /// The CONNECT of the same client on a new connection, processed by the
 /// coordinator before anything else of the old one.
 fn connect_again(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+    client_again(runtime, CLIENT)
+}
+
+/// The same for the client `id`.
+fn client_again(runtime: &mut Runtime<'_>, id: &[u8]) -> (ConnectionGeneration, TcpStream) {
     let (new, client) = peer(runtime);
     runtime
-        .connect(new, will_connect(CLIENT, SessionExpiry::Never))
+        .connect(new, will_connect(id, SessionExpiry::Never))
         .unwrap();
     (new, client)
 }
@@ -308,10 +316,15 @@ fn busy(runtime: &mut Runtime<'_>, pool: &Reactors) -> (TcpStream, Release) {
 
 /// A client with a Will, served by the thread of `pool`.
 fn on_the_pool(runtime: &mut Runtime<'_>, pool: &Reactors) -> World {
+    client_on_the_pool(runtime, pool, CLIENT)
+}
+
+/// The same for the client `id`.
+fn client_on_the_pool(runtime: &mut Runtime<'_>, pool: &Reactors, id: &[u8]) -> World {
     let (old, _) = peer(runtime);
     let mut old_client = on_pool(runtime, old, pool);
     runtime
-        .connect(old, will_connect(CLIENT, SessionExpiry::Never))
+        .connect(old, will_connect(id, SessionExpiry::Never))
         .unwrap();
     assert_eq!(served_frame(runtime, &mut old_client).0, 0x20);
     let will = runtime.peers[&old].opened_by(runtime.origin()).unwrap();
@@ -412,5 +425,158 @@ fn a_takeover_does_not_wait_for_a_thread_that_stays_busy() {
         drop(release);
         assert_eq!(after_connack(runtime, &world, &mut client), None);
         assert_eq!(published(directory, world.will), 1, "a loss");
+    });
+}
+
+/// How long `served` waits for a signal before it takes it that none comes.
+const NO_SIGNAL: Duration = Duration::from_millis(50);
+
+/// Serves the runtime as the broker does, without the periodic pass of the
+/// tests: a pass follows another while there is something to do, then a signal, or
+/// the instant that the wait names. `clock` moves to that instant when no signal
+/// comes, up to `last`. It fails if the coordinator turns, or sleeps on
+/// `condition`.
+fn served(
+    runtime: &mut Runtime<'_>,
+    clock: &Frozen,
+    last: Instant,
+    condition: impl Fn(&Runtime<'_>) -> bool,
+) {
+    let _uncapped = Uncapped::on();
+    let _skips = SkipsEmptySweeps::on();
+    let deadline = Instant::now() + PATIENCE;
+    let mut waits_of_zero = 0;
+    while !condition(runtime) {
+        let now = clock.now();
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        let idle = runtime.progress == before;
+        let Some(until) = (runtime.served_end(idle, true, now)).and_then(|end| end.wait_until())
+        else {
+            continue;
+        };
+        if until.is_some_and(|at| at <= now) {
+            waits_of_zero += 1;
+            assert!(
+                waits_of_zero < 20,
+                "the coordinator turns for {:?}",
+                runtime.wait_sources(now, until.unwrap())
+            );
+            continue;
+        }
+        if !runtime.wake.wait_until(Some(Instant::now() + NO_SIGNAL)) {
+            match until.filter(|at| *at <= last) {
+                Some(at) => clock.advance(at - now),
+                None => assert!(
+                    Instant::now() < deadline,
+                    "the coordinator sleeps: {}",
+                    runtime.rest_report()
+                ),
+            }
+        }
+    }
+}
+
+/// Whether a takeover waits for what `old` has not read.
+fn is_looked_at(runtime: &Runtime<'_>, old: ConnectionGeneration) -> bool {
+    let cold = runtime.peers.get(&old).and_then(|old| old.cold.as_deref());
+    cold.is_some_and(|cold| cold.takeover_look.is_some() && cold.closing.is_none())
+}
+
+/// Two clients come back, one 5 ms after the other, and the thread of their old
+/// connections stays busy. While the takeovers wait, their CONNECTs have nothing
+/// to do and the coordinator rests: only the end of each wait wakes it, at its
+/// own instant.
+#[test]
+fn the_coordinator_rests_until_the_end_of_each_wait_before_a_takeover() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, _| {
+        let mut first = client_on_the_pool(runtime, &pool, b"first");
+        let mut second = client_on_the_pool(runtime, &pool, b"second");
+        let (_other, release) = busy(runtime, &pool);
+        for world in [&mut first, &mut second] {
+            world.old_client.write_all(&[0xc0, 0]).unwrap();
+        }
+        let clock = Frozen::at(Instant::now());
+        let begun = clock.now();
+        let apart = Duration::from_millis(5);
+        let (_, mut first_client) = client_again(runtime, b"first");
+        assert!(is_looked_at(runtime, first.old));
+        clock.advance(apart);
+        let (_, mut second_client) = client_again(runtime, b"second");
+        for (world, end) in [(&first, begun), (&second, begun + apart)] {
+            let end = end + READ_DEFER_STEP;
+            served(runtime, &clock, end, |r| !is_looked_at(r, world.old));
+            assert_eq!(clock.now(), end, "not before the end of its wait");
+        }
+        drop(clock);
+        drop(release);
+        for (world, client) in [(&first, &mut first_client), (&second, &mut second_client)] {
+            assert_eq!(after_connack(runtime, world, client), None);
+        }
+    });
+}
+
+/// The client had said DISCONNECT, or only sent a packet. Once its old connection
+/// has read it, the transport wakes the coordinator, and the takeover goes on.
+#[test]
+fn a_takeover_goes_on_once_the_old_connection_has_read_all() {
+    for sent in [[0xe0, 0], [0xc0, 0]] {
+        let pool = Reactors::new(1).unwrap();
+        with_runtime(128, |runtime, _| {
+            let mut world = on_the_pool(runtime, &pool);
+            let (_other, release) = busy(runtime, &pool);
+            world.old_client.write_all(&sent).unwrap();
+            if sent[0] == 0xe0 {
+                world
+                    .old_client
+                    .shutdown(std::net::Shutdown::Write)
+                    .unwrap();
+            }
+            let clock = Frozen::at(Instant::now());
+            let begun = clock.now();
+            let (_, mut client) = connect_again(runtime);
+            assert!(is_looked_at(runtime, world.old));
+            drop(release);
+            // The DISCONNECT ends the old connection, and the clock stands still.
+            // Else the transport hands the packet over just before it says that
+            // it no longer reads: seen in between, the end of the wait decides.
+            let last = match sent[0] {
+                0xe0 => begun,
+                _ => begun + READ_DEFER_STEP,
+            };
+            served(runtime, &clock, last, |r| r.session_requests.is_empty());
+            drop(clock);
+            assert_eq!(after_connack(runtime, &world, &mut client), None);
+        });
+    }
+}
+
+/// With the end of the wait not armed, nothing wakes the coordinator for it: the
+/// oracle of the deadlines says so at the first wait.
+#[test]
+fn a_takeover_whose_wait_has_no_end_is_seen() {
+    let pool = Reactors::new(1).unwrap();
+    with_runtime(128, |runtime, _| {
+        let mut world = on_the_pool(runtime, &pool);
+        let (_other, release) = busy(runtime, &pool);
+        world.old_client.write_all(&[0xc0, 0]).unwrap();
+        let clock = Frozen::at(Instant::now());
+        let last = clock.now() + READ_DEFER_STEP;
+        set_planted(Planted::NoTakeover);
+        let (_, mut client) = connect_again(runtime);
+        let seen = panic_of(|| served(runtime, &clock, last, |r| !is_looked_at(r, world.old)));
+        set_planted(Planted::None);
+        assert!(
+            (seen.as_deref()).is_some_and(|seen| seen.contains("owes a deadline (Takeover)")),
+            "{seen:?}"
+        );
+        // Armed, the same state goes on.
+        let old = runtime.peers.get_mut(&world.old).unwrap();
+        (runtime.peer_deadlines).arm(world.old, old, runtime.started, runtime.progress_at);
+        served(runtime, &clock, last, |r| !is_looked_at(r, world.old));
+        drop(clock);
+        drop(release);
+        assert_eq!(after_connack(runtime, &world, &mut client), None);
     });
 }

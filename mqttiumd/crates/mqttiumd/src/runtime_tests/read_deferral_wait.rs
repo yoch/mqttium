@@ -60,10 +60,10 @@ fn armed(
 /// Which comes first is a race in real time between the writer and the
 /// coordinator, so the passes a simulated second holds would depend on
 /// the machine's load.
-struct SkipsEmptySweeps(bool);
+pub(super) struct SkipsEmptySweeps(bool);
 
 impl SkipsEmptySweeps {
-    fn on() -> Self {
+    pub(super) fn on() -> Self {
         Self(SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.replace(true)))
     }
 }

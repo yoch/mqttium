@@ -211,8 +211,9 @@ impl Runtime<'_> {
     /// When `pump_will_connects` has work: the earliest retry of a pending
     /// CONNECT whose barrier nothing blocks (`takeover_blocked_by`), or
     /// whose incumbent is still open and not yet closing, which the pump
-    /// closes (`will_connect_due`). While something else blocks it, nothing
-    /// is due: the answer of what it waits for wakes the coordinator. A
+    /// closes (`will_connect_due`). While something else blocks it, or its
+    /// incumbent still has time to read, nothing is due: the answer of what
+    /// it waits for, or the end of that time, wakes the coordinator. A
     /// barrier due at `now` that the writer's control lane refused waits
     /// for a place.
     pub(super) fn will_barrier_due(&self, now: Instant) -> Option<Instant> {
@@ -425,17 +426,20 @@ impl Runtime<'_> {
             ));
         }
         // The Will barriers: `pump_will_connects`, which closes an
-        // incumbent still open for a pending CONNECT, and sends a barrier
-        // nothing blocks, of which one the writer's lane refused waits for
-        // a place.
+        // incumbent still open for a pending CONNECT, unless that one still
+        // has time to read (its end is a deadline of the connection,
+        // `check_peer_deadlines`), and sends a barrier nothing blocks, of
+        // which one the writer's lane refused waits for a place.
         for (connection, pending) in &self.will_connects {
             let Some(retry_at) = pending.retry_at.filter(|_| !pending.awaiting) else {
                 continue;
             };
             let client = pending.connect.client_id.as_slice();
-            let open_incumbent = self
-                .live_incumbent(client, *connection)
-                .map(|old| self.peers[&old].closing().is_none());
+            let open_incumbent = self.live_incumbent(client, *connection).map(|old| {
+                let old = &self.peers[&old];
+                let reads = (old.cold.as_ref()).is_some_and(|c| c.takeover_look.is_some());
+                old.closing().is_none() && !reads
+            });
             let owed_now = match open_incumbent {
                 Some(not_closing) => not_closing,
                 None => {

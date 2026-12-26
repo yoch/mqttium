@@ -736,6 +736,9 @@ pub(super) enum Planted {
     /// Keep Alive is never armed: missing once past, or behind an earlier
     /// entry of another kind.
     NoKeepAlive,
+    /// The end of a look at the old connection before a takeover is never
+    /// armed: nothing wakes the coordinator for it.
+    NoTakeover,
     /// A one-shot deadline (TLS grace) is recorded as fired when armed, and
     /// never held.
     OneShotForgotten,
@@ -747,7 +750,8 @@ pub(super) enum Planted {
 fn planted_unarmed(peer: &mut Peer, kind: PeerDeadline) -> bool {
     match (PLANTED.with(std::cell::Cell::get), kind) {
         (Planted::NoConnect, PeerDeadline::Connect)
-        | (Planted::NoKeepAlive, PeerDeadline::KeepAlive) => true,
+        | (Planted::NoKeepAlive, PeerDeadline::KeepAlive)
+        | (Planted::NoTakeover, PeerDeadline::Takeover) => true,
         (Planted::OneShotForgotten, PeerDeadline::TlsGrace) => {
             peer.cold_mut().tls_grace = false;
             true

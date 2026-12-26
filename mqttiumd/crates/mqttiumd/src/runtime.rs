@@ -13532,7 +13532,9 @@ impl Runtime<'_> {
     /// (the pump closes it for it), or when nothing blocks its takeover and
     /// the writer's control lane did not refuse its barrier at `now`.
     /// Otherwise nothing: what it waits for (an earlier open's answer, the
-    /// incumbent's close, a release) wakes the coordinator.
+    /// incumbent's close, a release) wakes the coordinator. So does the end of
+    /// the time that an incumbent has to read what its client sent
+    /// (`PeerDeadline::Takeover`): until then the pump has nothing to do.
     fn will_connect_due(
         &self,
         connection: ConnectionGeneration,
@@ -13548,7 +13550,10 @@ impl Runtime<'_> {
             return self
                 .peers
                 .get(&old)
-                .is_some_and(|peer| peer.closing().is_none())
+                .is_some_and(|peer| {
+                    let cold = peer.cold.as_deref();
+                    peer.closing().is_none() && cold.is_none_or(|c| c.takeover_look.is_none())
+                })
                 .then_some(retry_at);
         }
         (!(self.will_barrier_blocked && retry_at <= now)

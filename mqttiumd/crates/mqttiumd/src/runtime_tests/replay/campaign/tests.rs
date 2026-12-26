@@ -531,6 +531,29 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
     }
 }
 
+/// A client comes back while its old connection has not read its PUBACK, at K = 0
+/// and K = 2. The takeover waits for that, and the coordinator with it: no pass
+/// that a time-out began leaves something due. At K = 2 it once turned for ever,
+/// as the clock of a replay stands still while an actor can run (seed 430).
+#[test]
+fn a_takeover_over_an_unread_puback_lets_the_coordinator_rest() {
+    for (k, seed) in [(0, 459), (2, 430)] {
+        let outcome = run_seed(spec(Family::Takeover, k, true), seed, Mutant::None);
+        let run = &outcome.executed[0];
+        let at = |line: &str| run.find(line).unwrap_or(usize::MAX);
+        assert!(
+            at("\nhold-input A ") < at("\npuback A 1 ") && at("\npuback A 1 ") < at("\nopen A2 "),
+            "k={k} seed {seed} no longer comes back over an unread PUBACK:\n{run}"
+        );
+        assert!(
+            !run.contains("\ncoord # by time-out; wait 0ms"),
+            "k={k} seed {seed}: the coordinator turns:\n{}",
+            &run[..run.len().min(16_000)]
+        );
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    }
+}
+
 /// The faulted seeds of the next test, with the coordinator's 20 ms tick
 /// (`MQTTIUMD_CAPPED_IDLE=1`) and without it (the default run): the first
 /// seeds of the qos2 family, K = 0, with faults, whose run reaches every
