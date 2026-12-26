@@ -44,6 +44,20 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
+    /// The reason that the end of the connection is given.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Malformed => "ws_malformed_request",
+            Self::NotWebSocket => "ws_not_requested",
+            Self::Subprotocol => "ws_subprotocol",
+            Self::Origin => "ws_origin_not_allowed",
+            Self::Method => "ws_method",
+            Self::Version => "ws_version",
+            Self::TooLong => "ws_request_too_long",
+            Self::HttpVersion => "ws_http_version",
+        }
+    }
+
     /// The whole answer, after which the connection closes.
     pub(crate) fn answer(self) -> &'static str {
         match self {
@@ -92,6 +106,11 @@ impl Refusal {
 }
 
 impl Request {
+    /// The memory of what has come of it.
+    pub(crate) fn holds(&self) -> usize {
+        self.head.capacity()
+    }
+
     /// Takes the bytes that have come, up to the end of the request; `None`:
     /// all of them, and it goes on. It holds `limit` bytes at most. `origins`
     /// are those that the listener allows; without any, all are.
@@ -321,4 +340,4 @@ fn sha1_block(state: &mut [u32; 5], block: &[u8; 64]) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

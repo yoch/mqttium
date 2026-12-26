@@ -2567,6 +2567,7 @@ pub(super) mod tests {
             &core1.link,
             Box::new(super::super::Task {
                 core: Arc::clone(&core1),
+                framing: crate::net::Plain,
                 clock: shared_clock(),
                 leftover: None,
                 parser: Parser::default(),
@@ -3318,7 +3319,15 @@ pub(super) mod tests {
         .unwrap();
         let (server, socket) = socket_pair();
         let pool = Reactors::shared().unwrap();
-        let (core, connection) = open_with(pool, server, Wake::new(), None, true, limits).unwrap();
+        let (core, connection) = open_with(
+            pool,
+            server,
+            Wake::new(),
+            None,
+            crate::net::Wire::Tls,
+            limits,
+        )
+        .unwrap();
         let mut task = Task {
             core,
             state: ServerConnection::new(security.tls).unwrap(),

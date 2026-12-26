@@ -1,7 +1,345 @@
 //! MQTT over WebSocket (MQTT 5.0 and 3.1.1, section 6): the request that
-//! opens the connection, and its frames.
+//! opens the connection, then the packets in binary frames.
 //!
-//! Only what does not touch a socket is here: no listener offers it yet.
+//! `Framed` is the framing of such a connection (`Framing`). The rest of the
+//! task is that of MQTT on plain TCP: the parser takes the packets out of the
+//! data of the frames, wherever they are cut, and the limits on what a client
+//! sends, and on its time, are those of its packets. A frame that is no data
+//! is not a packet: a Ping does not keep a silent client (MQTT-3.1.2-22).
 
 mod frame;
 mod handshake;
+
+use super::framing::Framing;
+use super::{
+    COALESCE_BYTES, ConnCore, FrameBytes, FrameObservation, READ_BUFFER, ScratchSource,
+    Source as _, Wire, Write, WriteReport, grow_body,
+};
+use crate::codec;
+pub(super) use frame::HEADER_BYTES;
+use frame::{Control, Event, Header, Reader};
+use handshake::Request;
+use std::sync::Arc;
+
+#[cfg(test)]
+pub(crate) use {frame::tests::frame as client_frame, handshake::tests::EXAMPLE as REQUEST};
+
+/// The status of a Close that ends a connection as MQTT ends it.
+const NORMAL: u16 = 1000;
+
+/// What a listener asks of the request that opens a connection.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "no setting asks for it yet"))]
+pub(crate) struct WebSocket {
+    /// The most bytes it may have.
+    pub request_bytes: usize,
+    /// The origins it may come from; without any, all may.
+    pub origins: Vec<String>,
+}
+
+pub(super) struct Framed {
+    stage: Stage,
+    /// How many of the bytes at hand, from the first, are data: unmasked,
+    /// where they stand.
+    data: usize,
+    /// The answer to the request, until it goes out.
+    answer: Option<String>,
+    /// The Pong for the last Ping, until it goes out.
+    pong: Option<Box<Control>>,
+    /// What the client is told when the connection ends, if it is known.
+    last: Option<Last>,
+    writes_own: bool,
+}
+
+enum Stage {
+    Opening(Box<Opening>),
+    Open(Reader),
+}
+
+struct Opening {
+    request: Request,
+    settings: Arc<WebSocket>,
+}
+
+enum Last {
+    /// The answer to a request that is refused.
+    Refusal(&'static str),
+    Close(Box<Control>),
+}
+
+impl Framed {
+    pub(super) fn new(settings: Arc<WebSocket>) -> Self {
+        Self {
+            stage: Stage::Opening(Box::new(Opening {
+                request: Request::default(),
+                settings,
+            })),
+            data: 0,
+            answer: None,
+            pong: None,
+            last: None,
+            writes_own: false,
+        }
+    }
+
+    /// Reads `bytes` up to the next ones that are data, if any, and gives how
+    /// many come before them.
+    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, &'static str> {
+        let reader = match &mut self.stage {
+            Stage::Open(reader) => reader,
+            Stage::Opening(opening) => {
+                let WebSocket {
+                    request_bytes,
+                    origins,
+                } = &*opening.settings;
+                return match opening.request.read(bytes, *request_bytes, origins) {
+                    Ok(None) => Ok(bytes.len()),
+                    Ok(Some(granted)) => {
+                        self.stage = Stage::Open(Reader::default());
+                        self.answer = Some(granted.answer);
+                        Ok(granted.taken)
+                    }
+                    Err(refusal) => {
+                        self.last = Some(Last::Refusal(refusal.answer()));
+                        Err(refusal.code())
+                    }
+                };
+            }
+        };
+        match reader.read(bytes) {
+            Ok((taken, Event::More)) => Ok(taken),
+            Ok((taken, Event::Data(count))) => {
+                self.data = count;
+                Ok(taken - count)
+            }
+            Ok((taken, Event::Ping(pong))) => {
+                self.pong = Some(pong);
+                Ok(taken)
+            }
+            Ok((_, Event::Close(close))) => {
+                self.last = Some(Last::Close(close));
+                Err("ws_close")
+            }
+            Err(fault) => {
+                self.last = Some(Last::Close(Control::close(fault.status())));
+                Err(fault.code())
+            }
+        }
+    }
+}
+
+impl Framing for Framed {
+    const WIRE: Wire = Wire::WebSocket;
+
+    type Source<'a> = Source<'a>;
+
+    fn source<'a>(&'a mut self, socket: ScratchSource<'a>) -> Source<'a> {
+        Source {
+            socket,
+            framed: self,
+            moved: false,
+        }
+    }
+
+    fn socket<'s, 'a>(source: &'s mut Source<'a>) -> &'s mut ScratchSource<'a> {
+        &mut source.socket
+    }
+
+    fn moved(source: &Source<'_>) -> bool {
+        source.moved
+    }
+
+    /// The request, until it is answered: what a client sends before its
+    /// CONNECT takes its room as the CONNECT does.
+    fn holds(&self) -> usize {
+        match &self.stage {
+            Stage::Opening(opening) => opening.request.holds(),
+            Stage::Open(_) => 0,
+        }
+    }
+
+    fn own(&mut self) -> Option<Write> {
+        let bytes = match self.answer.take() {
+            Some(answer) => Some(FrameBytes::from(answer.into_bytes())),
+            None => (self.pong.take()).map(|pong| FrameBytes::from_slice(pong.as_bytes())),
+        };
+        self.writes_own = bytes.is_some();
+        bytes.map(|bytes| Write {
+            correlation: None,
+            bytes,
+            payload: None,
+            expiry: None,
+            report: WriteReport::None,
+            live: None,
+        })
+    }
+
+    fn writes_own(&self) -> bool {
+        self.writes_own
+    }
+
+    fn owes(&self) -> bool {
+        self.answer.is_some() || self.pong.is_some()
+    }
+
+    /// A small one is, as in a batch: its header costs no write of its own,
+    /// and no memory.
+    fn copies(frame: &Write) -> bool {
+        frame.can_coalesce(COALESCE_BYTES)
+    }
+
+    /// The header leaves with the first byte of the packet, and counts as a
+    /// part of it: a message that expires before leaves nothing on the wire.
+    fn wrap(frame: &mut Write) {
+        let header = Header::binary(frame.total_len());
+        let header = header.as_bytes();
+        let field = frame.expiry.as_mut().and_then(|e| e.value_offset.as_mut());
+        if let Some(at) = field {
+            *at += header.len();
+        }
+        let mut bytes = FrameBytes::from_slice(header);
+        bytes.extend_from_slice(&frame.bytes);
+        frame.bytes = bytes;
+    }
+
+    /// One frame holds the whole batch.
+    fn begin(batch: &[Write], out: &mut Vec<u8>) -> usize {
+        let header = Header::binary(batch.iter().map(Write::total_len).sum());
+        out.extend_from_slice(header.as_bytes());
+        header.as_bytes().len()
+    }
+
+    /// A client that has not had the answer to its request can read nothing
+    /// else. A Close that nothing asked for says that all has left: as a TLS
+    /// connection, one that ends with packets unsent just ends.
+    fn end(&mut self, core: &ConnCore, code: &'static str) -> Option<FrameBytes> {
+        if self.answer.is_some() {
+            return None;
+        }
+        let ends_well =
+            code == "cancelled" && matches!(self.stage, Stage::Open(_)) && core.outgoing_is_empty();
+        match self.last.take() {
+            Some(Last::Refusal(answer)) => Some(FrameBytes::from_slice(answer.as_bytes())),
+            Some(Last::Close(close)) => Some(FrameBytes::from_slice(close.as_bytes())),
+            None => ends_well.then(|| FrameBytes::from_slice(Control::close(NORMAL).as_bytes())),
+        }
+    }
+}
+
+/// The data of the frames, for one turn.
+pub(super) struct Source<'a> {
+    socket: ScratchSource<'a>,
+    framed: &'a mut Framed,
+    /// Bytes were taken that belong to no packet.
+    moved: bool,
+}
+
+impl Source<'_> {
+    /// Reads until data is at hand, or no more bytes come now; whether the
+    /// socket gave some.
+    fn fill(&mut self, partial: bool) -> Result<bool, &'static str> {
+        let mut came = false;
+        while self.framed.data == 0 {
+            if self.socket.at_hand().is_empty() {
+                if self.socket.refill_scratch(partial)? == 0 {
+                    break;
+                }
+                came = true;
+            }
+            let read = self.framed.read(self.socket.at_hand());
+            let taken = read.map_err(|code| match code {
+                "ws_close" if partial => "truncated_packet",
+                _ => code,
+            })?;
+            self.socket.pass(taken);
+            self.moved = true;
+        }
+        Ok(came)
+    }
+
+    /// How many of the next `most` bytes of the socket are data, if none of
+    /// its bytes is at hand.
+    fn data_ahead(&mut self, most: usize) -> usize {
+        match &self.framed.stage {
+            Stage::Open(reader) if self.socket.at_hand().is_empty() => reader.data_ahead(most),
+            _ => 0,
+        }
+    }
+}
+
+impl super::Source for Source<'_> {
+    fn ahead(&mut self, observed: &mut Option<FrameObservation>) -> Result<&[u8], &'static str> {
+        if self.fill(false)? {
+            *observed = None;
+        }
+        Ok(&self.socket.at_hand()[..self.framed.data])
+    }
+
+    fn pass(&mut self, count: usize) {
+        self.framed.data -= count;
+        self.socket.pass(count);
+    }
+
+    fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
+        self.fill(partial)?;
+        let count = self.framed.data.min(into.len());
+        into[..count].copy_from_slice(&self.socket.at_hand()[..count]);
+        self.pass(count);
+        Ok(count)
+    }
+
+    fn turn_ends(&self) -> bool {
+        self.socket.turn_ends()
+    }
+
+    /// As on plain TCP. What is at hand counts with the headers of its frames,
+    /// for they take the same memory: a client that cuts its packets into small
+    /// frames asks for room sooner, not later.
+    fn room_for(&mut self, header: codec::Header, arrived: usize) -> Option<usize> {
+        if header.remaining - arrived <= self.framed.data {
+            return Some(header.remaining);
+        }
+        let buffered = self.socket.buffered();
+        let arrived = header.encoded_len + arrived + buffered;
+        self.socket.allowed.room_for(header, arrived)
+    }
+
+    /// As on plain TCP, the bytes at hand are appended to the body, and a
+    /// large one is read straight into its packet, where it is unmasked.
+    fn pull_body(
+        &mut self,
+        body: &mut FrameBytes,
+        filled: usize,
+        total: usize,
+        partial: bool,
+    ) -> Result<usize, &'static str> {
+        let ahead = self.data_ahead(total - filled);
+        if filled.min(ahead) >= READ_BUFFER {
+            if body.len() <= filled {
+                grow_body(body, filled, total)?;
+                body.zero_to(body.room().min(total));
+            }
+            let into = &mut body[filled..];
+            let most = into.len().min(ahead);
+            let count = self.socket.read(partial, Some(&mut into[..most]))?;
+            if let Stage::Open(reader) = &mut self.framed.stage {
+                reader.unmask(&mut into[..count]);
+            }
+            return Ok(count);
+        }
+        if body.len() > filled {
+            return self.pull(&mut body[filled..], partial);
+        }
+        self.fill(partial)?;
+        let count = self.framed.data.min(total - filled);
+        if count > 0 {
+            grow_body(body, filled + count, total)?;
+            body.extend_from_slice(&self.socket.at_hand()[..count]);
+            self.pass(count);
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests;

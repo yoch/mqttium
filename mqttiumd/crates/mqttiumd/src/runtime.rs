@@ -5723,9 +5723,20 @@ impl Runtime<'_> {
         let source = stream.peer_addr().ok().map(|address| address.ip());
         let secure = self.secure_listener(listener);
         let tls = secure.is_some();
-        let io = match secure {
-            Some(secure) => net::spawn_tls(stream, secure, self.wake.clone(), Some(ready)),
-            None => net::spawn_with_ready(
+        let on = self.listeners.get(listener.index());
+        let websocket = on.and_then(|on| on.websocket.clone());
+        let io = match (secure, websocket) {
+            (Some(secure), _) => net::spawn_tls(stream, secure, self.wake.clone(), Some(ready)),
+            (None, Some(websocket)) => net::spawn_websocket(
+                stream,
+                self.clock.clone(),
+                self.wake.clone(),
+                ready,
+                self.system_clock,
+                self.transport_limits(),
+                websocket,
+            ),
+            (None, None) => net::spawn_with_ready(
                 stream,
                 self.clock.clone(),
                 self.wake.clone(),
@@ -7735,9 +7746,9 @@ impl Runtime<'_> {
     /// Begins the retirement of a connection under the facts of the first
     /// decision to close it (`code` when there was none). Every receipt its
     /// transport published is read first, to the lane's end. While a
-    /// tracked frame of the connection remains, of any kind, for TLS, and
-    /// for a connection that was given a live message, the transport must
-    /// finish before the close: its last receipts then follow, and the
+    /// tracked frame of the connection remains, of any kind, for a connection
+    /// that says its end (`Connection::says_end`), and for one that was given a
+    /// live message, the transport must finish before the close: its last receipts then follow, and the
     /// close fails only what none of them answered.
     fn close(
         &mut self,
@@ -7768,11 +7779,11 @@ impl Runtime<'_> {
         );
         self.peers[&generation].io.close();
         self.collect_written_to_empty(generation)?;
-        let tls = self.peers[&generation].io.is_tls();
-        if tls || self.frames_of(generation) || self.terminal_inputs_of(generation) {
+        let says_end = self.peers[&generation].io.says_end();
+        if says_end || self.frames_of(generation) || self.terminal_inputs_of(generation) {
             self.drain_inputs()?;
         }
-        if tls || self.frames_of(generation) || self.terminal_inputs_of(generation) {
+        if says_end || self.frames_of(generation) || self.terminal_inputs_of(generation) {
             // The transport's last receipts are published before
             // `is_finished` reads true.
             if !self.peers[&generation].io.is_finished() {

@@ -32,6 +32,7 @@ use crate::wake::Wake;
 #[cfg(all(loom, test))]
 mod activity_loom_tests;
 mod arrival;
+mod framing;
 #[cfg(test)]
 mod half_close_tests;
 mod intake;
@@ -53,14 +54,17 @@ mod room_tests;
 mod tls;
 #[cfg(test)]
 mod turn_tests;
-#[cfg_attr(not(test), expect(dead_code, reason = "no listener offers it yet"))]
 mod ws;
 
 pub(crate) use arrival::{Listener as SecureListener, Places};
+use framing::{Framing, Plain};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
 
 use intake::Reads;
 use reactor::{Driven, Link, Reactors, Turn};
+pub(crate) use ws::WebSocket;
+#[cfg(test)]
+pub(crate) use ws::{REQUEST, client_frame};
 
 pub const INPUT_SLOTS: usize = 32;
 pub const OUTPUT_SLOTS: usize = 256;
@@ -72,6 +76,8 @@ pub const MAX_PACKET_BYTES: usize = 1_048_576 + 65_536 + 1_024;
 const _: () = assert!(crate::writer::MAX_PAYLOAD + crate::writer::MAX_TOPIC < MAX_PACKET_BYTES);
 // The properties of a PUBLISH have no bound but that of their packet.
 const _: () = assert!(MAX_PACKET_BYTES <= mqttiumd_contract::properties::MAX_PROPERTY_BYTES);
+/// The longest write of one packet, with what its framing puts before it.
+const MAX_WRITE_BYTES: usize = MAX_PACKET_BYTES + ws::HEADER_BYTES;
 // A correlated frame publishes one receipt, its end: queued writes, one active
 // write and eight more. This is a receipt bound; it grants no additional
 // outgoing-frame admission capacity.
@@ -198,8 +204,8 @@ pub enum Incoming {
         code: &'static str,
     },
     /// The peer ended its input direction cleanly (`eof`, `truncated_packet`,
-    /// `partial_packet_timeout`, `tls_eof`, `tls_close_notify`), behind every
-    /// packet read before. The transport reads no more but still writes:
+    /// `partial_packet_timeout`, `tls_eof`, `tls_close_notify`, `ws_close`),
+    /// behind every packet read before. The transport reads no more but still writes:
     /// it ends when the runtime closes it, or on a failure of its socket.
     InputEnded {
         code: &'static str,
@@ -1409,6 +1415,9 @@ pub(super) struct ConnCore {
     /// Boxed: a connection without shards pays a pointer, not the route.
     shard_route: OnceLock<Box<ShardIoRoute>>,
     pub(super) principal: Option<Box<OnceLock<Principal>>>,
+    /// Its task has last bytes of its own to send when the core closes it
+    /// (`Connection::close`).
+    says_end: bool,
     /// How far a TLS transport has come towards its handshake.
     stage: arrival::Stage,
     to_core: Mutex<ToCoreState>,
@@ -2049,8 +2058,9 @@ impl ConnCore {
         link: Arc<Link>,
         wake: Wake,
         ready: Option<(Arc<ReadyQueue>, u64)>,
-        is_tls: bool,
+        wire: Wire,
     ) -> Arc<Self> {
+        let is_tls = wire == Wire::Tls;
         let initial_activity = ready.is_none();
         Arc::new(Self {
             stream,
@@ -2088,6 +2098,7 @@ impl ConnCore {
             shard_route_active: AtomicBool::new(false),
             shard_route: OnceLock::new(),
             principal: is_tls.then(|| Box::new(OnceLock::new())),
+            says_end: wire != Wire::Tcp,
             stage: arrival::Stage::new(is_tls),
             to_core: Mutex::new(ToCoreState {
                 incoming: VecDeque::new(),
@@ -4599,7 +4610,18 @@ fn open_on(
     is_tls: bool,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
     let limits = TransportLimits::writing(TEST_WRITE_TIMEOUT);
-    open_with(pool, stream, wake, ready, is_tls, &limits)
+    let wire = if is_tls { Wire::Tls } else { Wire::Tcp };
+    open_with(pool, stream, wake, ready, wire, &limits)
+}
+
+/// What stands between the packets of a connection and its socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wire {
+    Tcp,
+    /// The frames of WebSocket, on plain TCP.
+    WebSocket,
+    /// The records of TLS, the frames of WebSocket in them or not.
+    Tls,
 }
 
 /// The shared core of one connection of `pool` and the socket settings both
@@ -4612,7 +4634,7 @@ fn open_with(
     stream: TcpStream,
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
-    is_tls: bool,
+    wire: Wire,
     limits: &TransportLimits,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
     stream.set_nodelay(true)?;
@@ -4620,7 +4642,7 @@ fn open_with(
     let socket = socket2::SockRef::from(&stream);
     let send_buffer = u32::try_from(socket.send_buffer_size()?).unwrap_or(u32::MAX);
     let link = pool.link(wake.clone());
-    let core = ConnCore::new(stream, send_buffer, limits, link, wake, ready, is_tls);
+    let core = ConnCore::new(stream, send_buffer, limits, link, wake, ready, wire);
     let connection = Connection {
         #[cfg(test)]
         incoming: Inbound {
@@ -4675,6 +4697,7 @@ fn spawn_with_wake_on(
         false,
         false,
         TransportLimits::DEFAULT,
+        Plain,
     )
 }
 
@@ -4698,6 +4721,31 @@ pub(crate) fn spawn_with_ready(
         SHORT_RESTS_SUPPORTED,
         system_clock,
         limits,
+        Plain,
+    )
+}
+
+/// `spawn_with_ready` for a listener whose clients speak MQTT over WebSocket,
+/// as `settings` says.
+pub(crate) fn spawn_websocket(
+    stream: TcpStream,
+    clock: Arc<BrokerClock>,
+    wake: Wake,
+    ready: (Arc<ReadyQueue>, u64),
+    system_clock: bool,
+    limits: TransportLimits,
+    settings: Arc<WebSocket>,
+) -> io::Result<Connection> {
+    spawn_plain_on_pool(
+        Reactors::shared()?,
+        stream,
+        clock,
+        wake,
+        Some(ready),
+        SHORT_RESTS_SUPPORTED,
+        system_clock,
+        limits,
+        ws::Framed::new(settings),
     )
 }
 
@@ -4722,11 +4770,12 @@ pub(crate) fn spawn_with_ready_on(
         SHORT_RESTS_SUPPORTED,
         system_clock,
         TransportLimits::DEFAULT,
+        Plain,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_plain_on_pool(
+fn spawn_plain_on_pool<F: Framing>(
     pool: &Reactors,
     stream: TcpStream,
     clock: Arc<BrokerClock>,
@@ -4735,10 +4784,12 @@ fn spawn_plain_on_pool(
     short_rests: bool,
     may_hold_wakes: bool,
     limits: TransportLimits,
+    framing: F,
 ) -> io::Result<Connection> {
-    let (core, connection) = open_with(pool, stream, wake, ready, false, &limits)?;
+    let (core, connection) = open_with(pool, stream, wake, ready, F::WIRE, &limits)?;
     let task = Task {
         core: core.clone(),
+        framing,
         clock,
         leftover: None,
         parser: Parser::with_partial_timeout(limits.partial_packet),
@@ -4775,7 +4826,7 @@ pub(crate) fn spawn_tls_on(
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
 ) -> io::Result<Connection> {
-    let (core, connection) = open_with(pool, stream, wake, ready, true, &listener.limits)?;
+    let (core, connection) = open_with(pool, stream, wake, ready, Wire::Tls, &listener.limits)?;
     let task = arrival::Secure::Arriving(arrival::Arrival::new(core.clone(), listener));
     pool.register(&core.link, Box::new(task));
     Ok(connection)
@@ -5430,14 +5481,22 @@ impl Connection {
         self.core.input_unread()
     }
 
-    /// Ends the connection. A plain task is stopped here: its socket is
-    /// shut on this thread. A TLS task owns the state that seals the
-    /// close_notify alert (RFC 8446 §6.1), so it is only cancelled here: it
-    /// sends the alert, shuts the socket and records the reason on its own
-    /// thread when it ends. The owner of a TLS connection waits for
-    /// `is_finished` before it treats the socket as shut.
+    /// Whether the connection says that it ends, in bytes of its own: the
+    /// close_notify alert of TLS (RFC 8446 §6.1), the Close of WebSocket
+    /// (RFC 6455, section 7.1.1).
+    #[inline]
+    pub fn says_end(&self) -> bool {
+        self.core.says_end
+    }
+
+    /// Ends the connection. The task of one that has nothing to say is stopped
+    /// here: its socket is shut on this thread. The task of another owns what
+    /// makes its last bytes (`says_end`), so it is only cancelled here: it
+    /// sends them, shuts the socket and records the reason on its own thread
+    /// when it ends. The owner of such a connection waits for `is_finished`
+    /// before it treats the socket as shut.
     pub fn close(&self) {
-        if self.is_tls() {
+        if self.says_end() {
             self.core.cancelled.store(true, Ordering::Release);
         } else {
             self.core.stop("cancelled");
@@ -5927,6 +5986,15 @@ impl ScratchSource<'_> {
         leftover.map_or(0, Leftover::len) + self.scratch_end - self.scratch_start
     }
 
+    /// The bytes at hand, which may be changed where they stand.
+    #[inline]
+    fn at_hand(&mut self) -> &mut [u8] {
+        match self.leftover.as_deref_mut() {
+            Some(left) => &mut left.bytes[left.start..],
+            None => &mut self.scratch[self.scratch_start..self.scratch_end],
+        }
+    }
+
     #[inline]
     fn refill_scratch(&mut self, partial: bool) -> Result<usize, &'static str> {
         self.scratch_start = 0;
@@ -6217,6 +6285,7 @@ fn input_end(code: &'static str) -> bool {
             | ROOM_NEEDED
             | "tls_eof"
             | "tls_close_notify"
+            | "ws_close"
     )
 }
 
@@ -6668,7 +6737,7 @@ fn write_attempt(
     write: &mut impl FnMut(&[u8], &[u8]) -> io::Result<usize>,
 ) -> Result<Attempt, WriteFailure> {
     let total = active.frame.total_len();
-    if total > MAX_PACKET_BYTES {
+    if total > MAX_WRITE_BYTES {
         return Err(WriteFailure::Failed("output_packet_too_large"));
     }
     if active.offset < total {
@@ -6771,9 +6840,11 @@ fn write_attempts(
     result
 }
 
-/// One plain TCP connection task (~80 bytes when idle, zero heap buffers).
-struct Task {
+/// One plain TCP connection task (~80 bytes when idle, zero heap buffers),
+/// whose packets stand on the socket in `F`.
+struct Task<F = Plain> {
     core: Arc<ConnCore>,
+    framing: F,
     clock: Arc<BrokerClock>,
     leftover: Option<Box<Leftover>>,
     parser: Parser,
@@ -6843,7 +6914,7 @@ impl Watermark {
     }
 }
 
-impl Task {
+impl<F: Framing> Task<F> {
     /// Holds the completion of a correlated frame while a test asks for it.
     #[cfg(test)]
     fn held_by_test(&mut self) -> bool {
@@ -6903,6 +6974,11 @@ impl Task {
             if written >= TURN_BYTES {
                 break;
             }
+            if self.active.is_none()
+                && let Some(own) = self.framing.own()
+            {
+                self.active = Some(Box::new(Active::new(own)));
+            }
             if self.active.is_none() {
                 if self.has_stalled_reports() {
                     break;
@@ -6923,12 +6999,13 @@ impl Task {
                     break;
                 }
                 self.watermark.took(scratch.write_batch.len());
-                if scratch.write_batch.len() == 1 {
-                    let frame = scratch.write_batch.pop().expect("len == 1");
+                if scratch.write_batch.len() == 1 && !F::copies(&scratch.write_batch[0]) {
+                    let mut frame = scratch.write_batch.pop().expect("len == 1");
+                    F::wrap(&mut frame);
                     // Fast path: non-expiring single frame completing in one non-blocking write.
                     if frame.expiry.is_none() {
                         let total = frame.total_len();
-                        if total > MAX_PACKET_BYTES {
+                        if total > MAX_WRITE_BYTES {
                             self.active = Some(Box::new(Active::new(frame)));
                             return Err("output_packet_too_large");
                         }
@@ -7033,13 +7110,16 @@ impl Task {
                     // Coalesced batch fast path: flatten into reusable scratch bytes
                     // (zero heap allocation when the single write succeeds).
                     scratch.coalesce_bytes.clear();
+                    let lead = F::begin(&scratch.write_batch, &mut scratch.coalesce_bytes);
                     for f in &scratch.write_batch {
                         f.append_to_vec(&mut scratch.coalesce_bytes);
                     }
                     let total = scratch.coalesce_bytes.len();
                     let materialize =
                         |batch: &mut Vec<Write>, bytes: &[u8], offset: usize| -> Box<Active> {
-                            let entries: Vec<Kept> = batch.drain(..).map(Kept::from).collect();
+                            let mut entries: Vec<Kept> = batch.drain(..).map(Kept::from).collect();
+                            // What goes before the first frame leaves with it.
+                            entries[0].bytes += lead;
                             let mut act = Active::new(Write {
                                 correlation: None,
                                 bytes: FrameBytes::from(bytes.to_vec()),
@@ -7330,7 +7410,7 @@ impl Task {
         // The packets of one read were received together.
         let mut observed: Option<FrameObservation> = None;
         let held = self.leftover.is_some();
-        let mut source = ScratchSource {
+        let mut source = self.framing.source(ScratchSource {
             core: &self.core,
             leftover: &mut self.leftover,
             scratch: &mut scratch.read_buf,
@@ -7341,7 +7421,7 @@ impl Task {
             allowed: self.core.allowance(&self.parser),
             drained: false,
             retry: false,
-        };
+        });
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
             let before = self.parser.consumed;
@@ -7354,7 +7434,7 @@ impl Task {
                         heard_packet = true;
                     }
                     let to_core = credit.is_none() || !is_shard_ack(&packet);
-                    source.allowed.ends(&packet, to_core);
+                    F::socket(&mut source).allowed.ends(&packet, to_core);
                     scratch.incoming_batch.push(packet);
                     progressed = true;
                 }
@@ -7368,16 +7448,20 @@ impl Task {
                 }
             }
         }
-        progressed |= source.short || source.retry;
-        let source_short = source.short;
-        let source_retry = source.retry;
-        let drained = source.drained;
-        let allowed = source.allowed;
+        let moved = F::moved(&source);
+        let &mut ScratchSource {
+            short,
+            retry,
+            drained,
+            allowed,
+            ..
+        } = F::socket(&mut source);
         drop(source);
+        progressed |= moved || short || retry;
         // On Linux/Android with default 1-byte SO_RCVLOWAT, a short read proves
         // the receive queue held no more at that instant unless an edge also
         // reported EOF, error, or TCP urgent data (`short_rests`).
-        if drained || (source_short && self.short_rests && !source_retry) {
+        if drained || (short && self.short_rests && !retry) {
             self.read_owed = false;
         }
         #[cfg(test)]
@@ -7412,7 +7496,8 @@ impl Task {
             ended = true;
         }
         let behind = intake::Behind {
-            held: (self.leftover.as_deref()).map_or(0, |left| left.bytes.capacity()),
+            held: (self.leftover.as_deref()).map_or(0, |left| left.bytes.capacity())
+                + self.framing.holds(),
             record: 0,
         };
         progressed |= (self.core).count_input(&mut self.parser, behind, allowed)?;
@@ -7433,7 +7518,7 @@ impl Task {
     }
 }
 
-impl Driven for Task {
+impl<F: Framing> Driven for Task<F> {
     fn descriptor(&self) -> RawFd {
         self.core.stream.as_raw_fd()
     }
@@ -7473,13 +7558,13 @@ impl Driven for Task {
         match turned {
             Ok(moved) => {
                 progress |= moved;
-                let in_progress = self
-                    .active
-                    .as_ref()
-                    .map_or(0, |active| active.batch.len().max(1));
+                let in_progress = match &self.active {
+                    Some(active) if !self.framing.writes_own() => active.batch.len().max(1),
+                    _ => 0,
+                };
                 let held = self.has_stalled_reports();
                 self.watermark.advance(&self.core, in_progress, held);
-                let leaves = in_progress > 0 && !held;
+                let leaves = self.active.is_some() && !held;
                 self.core.note_output(leaves);
                 if leaves {
                     self.core.give_room()?;
@@ -7508,6 +7593,7 @@ impl Driven for Task {
             && !self.read_owed
             && self.leftover.is_none()
             && self.active.is_none()
+            && !self.framing.owes()
             && self.stalled.is_none()
             && self.parser.is_idle()
             && !self.core.outgoing_pending.load(Ordering::Acquire);
@@ -7529,6 +7615,13 @@ impl Driven for Task {
         task.core.trace("task", || {
             credit_record("End", serde_json::json!({ "code": code }))
         });
+        // Inside a frame, the client would take more bytes for a part of it.
+        if task.active.is_none()
+            && let Some(last) = task.framing.end(&task.core, code)
+        {
+            // One attempt, which never waits.
+            let _ = task.core.write_socket(&last, &[]);
+        }
         // `takeover` records the task's `End` in `stop`, where it installs
         // its terminal reason.
         task.core.stop(code);
@@ -7543,7 +7636,7 @@ impl Driven for Task {
         // left before the task ended.
         let (mut written, mut left) = (Vec::new(), Left::default());
         let active = match task.active.take() {
-            Some(act) => {
+            Some(act) if !task.framing.writes_own() => {
                 let unwritten = act.retire_written(&mut written, &mut left);
                 #[cfg(feature = "model-trace")]
                 retired.extend(written.iter().filter_map(|report| match report {
@@ -7555,7 +7648,7 @@ impl Driven for Task {
                 }));
                 unwritten
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         };
         #[cfg(feature = "model-trace")]
         task.core.trace("task", || {
@@ -8321,6 +8414,7 @@ mod tests {
         let (connection, _peer) = manual_pair();
         let mut task = Task {
             core: Arc::clone(&connection.core),
+            framing: Plain,
             clock: ticks_of(Arc::new(FakeClock::new(reading(100)))),
             leftover: None,
             parser: Parser::default(),
@@ -8510,6 +8604,7 @@ mod tests {
     pub(super) fn manual_task(connection: &Connection) -> Task {
         Task {
             core: Arc::clone(&connection.core),
+            framing: Plain,
             clock: ticks_of(Arc::new(FakeClock::new(reading(100)))),
             leftover: None,
             parser: Parser::default(),
@@ -8848,7 +8943,7 @@ mod tests {
         AtomicBool::new(false)
     }
 
-    fn reading(tick: u64) -> SessionClockReading {
+    pub(super) fn reading(tick: u64) -> SessionClockReading {
         SessionClockReading {
             domain: [1; 32],
             tick,
@@ -8856,7 +8951,7 @@ mod tests {
         }
     }
 
-    fn timed_frame() -> (Vec<u8>, WriteExpiry) {
+    pub(super) fn timed_frame() -> (Vec<u8>, WriteExpiry) {
         let encoded = codec::encode_qos0_expiring(
             &SharedBytes::copy_from(b"t", 1).unwrap(),
             &SharedBytes::copy_from(b"payload", 7).unwrap(),
@@ -9385,6 +9480,7 @@ mod tests {
                 write: TEST_WRITE_TIMEOUT,
                 ..TransportLimits::DEFAULT
             },
+            Plain,
         )
         .unwrap()
     }
@@ -9863,7 +9959,7 @@ mod tests {
             let limits = TransportLimits::writing(10 * SOON);
             let pool = Reactors::shared().unwrap();
             let (_, connection) =
-                open_with(pool, server, Wake::new(), None, false, &limits).unwrap();
+                open_with(pool, server, Wake::new(), None, Wire::Tcp, &limits).unwrap();
             let mut task = manual_task(&connection);
             let mut scratch = ReactorScratch::new();
             connection
@@ -11285,6 +11381,7 @@ mod tests {
                 partial_packet: Duration::from_secs(1),
                 ..TransportLimits::DEFAULT
             },
+            Plain,
         )
         .unwrap();
         let start = Instant::now();
@@ -11519,27 +11616,27 @@ mod tests {
     /// thread of a pool of its own, or on the test thread as the single
     /// owner does (`--io-threads 0`). Either way the pool counts the waits
     /// of its loop that their bound ended: its timed wake-ups.
-    enum Driver {
+    pub(super) enum Driver {
         Threads(Reactors),
         Owner(reactor::InlinePool),
     }
 
     impl Driver {
-        fn both() -> [Self; 2] {
+        pub(super) fn both() -> [Self; 2] {
             [
                 Self::Threads(Reactors::new(1).unwrap()),
                 Self::Owner(Reactors::inline_for_test()),
             ]
         }
 
-        fn pool(&self) -> &Reactors {
+        pub(super) fn pool(&self) -> &Reactors {
             match self {
                 Self::Threads(pool) => pool,
                 Self::Owner(owner) => &owner.0,
             }
         }
 
-        fn name(&self) -> &'static str {
+        pub(super) fn name(&self) -> &'static str {
             match self {
                 Self::Threads(_) => "reactor thread",
                 Self::Owner(_) => "single owner",
@@ -11552,7 +11649,7 @@ mod tests {
 
         /// Runs the transports until `done`, for at most `patience`: the
         /// owner makes its passes, each bound by what is left of it.
-        fn until(&self, patience: Duration, mut done: impl FnMut() -> bool) -> bool {
+        pub(super) fn until(&self, patience: Duration, mut done: impl FnMut() -> bool) -> bool {
             let end = Instant::now() + patience;
             loop {
                 if done() {
@@ -11579,6 +11676,7 @@ mod tests {
                 open_on(self.pool(), server, Wake::new(), None, false).unwrap();
             let task = Task {
                 core: Arc::clone(&core),
+                framing: Plain,
                 clock: system(),
                 leftover: None,
                 parser,

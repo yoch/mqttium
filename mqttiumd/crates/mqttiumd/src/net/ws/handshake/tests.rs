@@ -1,7 +1,7 @@
 use super::*;
 
 /// The example of RFC 6455, section 1.3, for MQTT.
-const EXAMPLE: &str = "GET /chat HTTP/1.1\r\n\
+pub(crate) const EXAMPLE: &str = "GET /chat HTTP/1.1\r\n\
      Host: server.example.com\r\n\
      Upgrade: websocket\r\n\
      Connection: Upgrade\r\n\
@@ -11,7 +11,7 @@ const EXAMPLE: &str = "GET /chat HTTP/1.1\r\n\
      Sec-WebSocket-Version: 13\r\n\r\n";
 
 /// Its answer, with the accept key that the RFC gives.
-const ANSWER: &str = "HTTP/1.1 101 Switching Protocols\r\n\
+pub(crate) const ANSWER: &str = "HTTP/1.1 101 Switching Protocols\r\n\
      Upgrade: websocket\r\n\
      Connection: Upgrade\r\n\
      Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\

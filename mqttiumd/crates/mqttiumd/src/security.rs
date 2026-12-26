@@ -184,6 +184,9 @@ pub struct ListenerRuntime {
     pub tls: Option<Arc<ServerConfig>>,
     /// The lowest TLS version a handshake may conclude with.
     pub min_tls_version: rustls::ProtocolVersion,
+    /// What it asks of a client that speaks MQTT over WebSocket; None for MQTT
+    /// alone.
+    pub(crate) websocket: Option<Arc<crate::net::WebSocket>>,
     /// The security settings in force on this listener (its own with
     /// `per_listener_settings true`, the broker's otherwise).
     pub scope: crate::config::SecurityScope,
@@ -209,6 +212,7 @@ impl ListenerRuntime {
             mode: SecurityMode::of(security),
             tls: security.map(|security| security.tls.clone()),
             min_tls_version: rustls::ProtocolVersion::TLSv1_3,
+            websocket: None,
             // As the command line's listener: anonymous on plain TCP; an
             // empty ClientID refused (the native profile; a configuration
             // file follows Mosquitto's default instead).

@@ -38,6 +38,16 @@ pub(crate) enum Fault {
 }
 
 impl Fault {
+    /// The reason that the end of the connection is given.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Text => "ws_text_frame",
+            Self::Unmasked => "ws_unmasked_frame",
+            Self::Length => "ws_invalid_length",
+            Self::Protocol => "ws_protocol_error",
+        }
+    }
+
     /// The status of the Close frame that answers it.
     pub(crate) fn status(self) -> u16 {
         match self {
@@ -268,13 +278,16 @@ fn may_close(status: u16) -> bool {
     matches!(status, 1000..=4999) && !matches!(status, 1004..=1006 | 1015)
 }
 
+/// The longest header of a frame of the server.
+pub(crate) const HEADER_BYTES: usize = 10;
+
 /// The header of a binary frame of the server, which masks nothing: its
 /// payload follows as it is.
-pub(crate) struct Header([u8; 10]);
+pub(crate) struct Header([u8; HEADER_BYTES]);
 
 impl Header {
     pub(crate) fn binary(length: usize) -> Self {
-        let mut bytes = [0; 10];
+        let mut bytes = [0; HEADER_BYTES];
         bytes[0] = FIN | BINARY;
         if length <= SHORT {
             bytes[1] = length as u8;
@@ -291,7 +304,7 @@ impl Header {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         let end = match self.0[1] {
             LENGTH_16 => 4,
-            LENGTH_64 => 10,
+            LENGTH_64 => HEADER_BYTES,
             _ => 2,
         };
         &self.0[..end]
@@ -299,4 +312,4 @@ impl Header {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

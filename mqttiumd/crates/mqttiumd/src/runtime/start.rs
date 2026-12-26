@@ -443,6 +443,7 @@ fn prepare_listeners(
                 mode,
                 tls,
                 min_tls_version,
+                websocket: None,
                 scope: listener.security.clone(),
                 max_connections: listener.max_connections,
                 // As many as the settings say once the run has them.
