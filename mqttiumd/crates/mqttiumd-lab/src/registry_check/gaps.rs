@@ -103,7 +103,7 @@ pub fn cause(derived: &Derived, probe: &Action) -> Cause {
                 Cause::Unclassified
             }
         }
-        Action::Publish { .. } => {
+        Action::Publish { .. } | Action::PublishAnother { .. } => {
             if derived.class == Class::Modelled("Absent") && !is("admission_limits", "ok") {
                 Cause::AdmissionLimits
             } else if derived.class == Class::Modelled("AwaitPubrel")

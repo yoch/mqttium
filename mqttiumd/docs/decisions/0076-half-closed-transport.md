@@ -6,7 +6,8 @@ Status: **Accepted** (13 December 2026, by the project owner; proposed
 project owner; the write budget and the two settable bounds stated 19 December
 2026, by the project owner; point 5 (the end of the client's input takes its
 turn) and the write deadline amended 26 December 2026, by the project
-owner. Amends the first rule of
+owner; point 5 amended 26 December 2026, by the project owner (a take-over
+looks once into the old connection). Amends the first rule of
 [ADR 0058](0058-client-disconnect-reasons-and-tls-close-notify.md), section
 "close_notify on an orderly TLS close". Applies to `mqttiumd` (`net.rs`:
 `Incoming::InputEnded`, `Parser::end`, `ConnCore::ended_input_turn`,
@@ -94,8 +95,8 @@ The end of the peer's input is no end of the transport.
    the transport, a deadline, the shutdown) by one writer
    (`Runtime::latch_close_facts`; a closing reply records its code and
    instant with `Peer::set_closing` and the same step latches its clock,
-   a take-over's in the step of the CONNECT that decided it, not at the
-   incumbent's next visit) and never written again. The end of the peer's
+   a take-over's in the step that decides it: the step of the CONNECT, or the one that ends
+   the wait below) and never written again. The end of the peer's
    input is decided before the inputs the core then applies: its facts are
    reserved before they are applied (`PeerCold::input_end`), so a closing
    reply or a close one of them decides takes the end's facts, even when
@@ -108,16 +109,22 @@ The end of the peer's input is no end of the transport.
    *Amendment (what decides a close).* Every packet that a connection's transport received
    whole before the connection's close is decided counts, in the order received; nothing
    received after that decision does. When the broker decides a close on a failure of the
-   transport, or for one of these reasons of its own: a
-   connection deadline (Keep Alive), the wire progress deadline, the receive look-ahead bound,
+   transport, or for one of these reasons of its own: a connection deadline (Keep Alive),
+   the receive look-ahead bound,
    a take-over, the shutdown, a delivery or frame the client cannot accept, a fault in
    attaching a delivery shard; and no close facts are latched yet, it first judges those
    received packets once,
    in order, with the ordinary decoding and the checks that need no session or store state,
    and admits none of them. The first protocol error among them before any valid DISCONNECT decides the close, as a loss;
    otherwise the first valid DISCONNECT decides it, with its own reason, session expiry and Will
-   decision; nothing after that DISCONNECT is judged; otherwise the broker's own reason decides. This judgement adds no wait, no
-   timer and no second close decision. The end of the client's input takes its turn, as a
+   decision; nothing after that DISCONNECT is judged; otherwise the broker's own reason
+   decides. This judgement adds no second close decision, and it waits in one case only.
+   What a client sent on its old connection may still be unread when its new CONNECT takes
+   the session over. The broker therefore looks into the old connection once. If something
+   waits there, it is read first, and the take-over is decided when nothing is left to read,
+   or after 20 ms at the latest. Until then the client's own DISCONNECT, a protocol error or
+   the end of its input may decide the close, as on any connection. The end of the client's
+   input takes its turn, as a
    DISCONNECT does: every packet received before it is processed first, as if the client had
    stayed. They are waited for as long as something moves: one of them is taken, the client
    takes some of the answers being written, or, for a packet in the line of the core, the head

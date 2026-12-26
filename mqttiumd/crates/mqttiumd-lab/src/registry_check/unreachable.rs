@@ -86,11 +86,10 @@ fn commit_of_a_refusal(derived: &Derived) -> bool {
     )
 }
 
-/// An identifier collision at a slot that holds an exchange.
-fn collision_at_an_exchange(derived: &Derived) -> bool {
-    derived.event == "PublishQos2"
-        && derived.class != Class::Modelled("Absent")
-        && derived.facts.get("publish_gate") == Some("collision")
+/// Another message under the identifier of no exchange.
+fn another_message_at_absent(derived: &Derived) -> bool {
+    derived.class == Class::Modelled("Absent")
+        && derived.facts.get("publish_gate") == Some("another_message")
 }
 
 /// The attempt of the release continuation for an exchange that is not
@@ -98,9 +97,6 @@ fn collision_at_an_exchange(derived: &Derived) -> bool {
 fn wake_outside_a_request(derived: &Derived) -> bool {
     derived.event == "ReleaseWake" && derived.class != Class::Modelled("ReleaseRequested")
 }
-
-const COLLISION: &str = "publish_gate: the collision is met only at an Absent slot (catalogue, \
-                         record 0074 as amended); the deriver yields it nowhere else";
 
 const WAKE: &str = "the continuation's attempt addresses only the exchange it selects, the \
                     requested release the shadow predicts (`Shadow::requested_release`), whose \
@@ -136,6 +132,24 @@ pub fn no_release_before_pubrel(world: &World) -> Result<(), String> {
             return Err(format!(
                 "PID {raw_pid} is stored as {:?} and its exchange has a release command",
                 stored.map(|raw| raw.state)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The answer of an exchange is held only while the connection that carried
+/// its last packet is the current one.
+pub fn held_answers_are_of_the_current_connection(world: &World) -> Result<(), String> {
+    for (raw_pid, slot) in &world.shadow.slots {
+        let stored = world.owner.raw_exchange(PRODUCER, pid(*raw_pid));
+        if matches!(
+            stored.map(|raw| raw.state),
+            Some(RawExchangeState::AnswerHeld { .. })
+        ) && world.shadow.conn != Some(slot.last_publish)
+        {
+            return Err(format!(
+                "PID {raw_pid} holds an answer for another connection than the current one"
             ));
         }
     }
@@ -276,52 +290,35 @@ pub const BACKINGS: &[(&str, Backing)] = &[
         },
     ),
     (
-        "inbound_qos2.admission_pending.publish.collision",
+        "inbound_qos2.absent.publish.another_message",
         Backing::GuardContradiction {
-            reason: COLLISION,
-            excludes: collision_at_an_exchange,
+            reason: "publish_gate: without an exchange under the identifier, no PUBLISH is another \
+                     message than its own",
+            excludes: another_message_at_absent,
         },
     ),
     (
-        "inbound_qos2.await_pubrel.publish.collision",
-        Backing::GuardContradiction {
-            reason: COLLISION,
-            excludes: collision_at_an_exchange,
+        "inbound_qos2.answer_held_accept.publish.another_message",
+        Backing::StateInvariant {
+            reason: "the answer of an exchange is held only on the connection of its last packet, \
+                     so no PUBLISH of another connection meets it",
+            check: held_answers_are_of_the_current_connection,
         },
     ),
     (
-        "inbound_qos2.release_requested.publish.collision",
-        Backing::GuardContradiction {
-            reason: COLLISION,
-            excludes: collision_at_an_exchange,
+        "inbound_qos2.answer_held_refusal.publish.another_message",
+        Backing::StateInvariant {
+            reason: "the answer of an exchange is held only on the connection of its last packet, \
+                     so no PUBLISH of another connection meets it",
+            check: held_answers_are_of_the_current_connection,
         },
     ),
     (
-        "inbound_qos2.release_pending.publish.collision",
-        Backing::GuardContradiction {
-            reason: COLLISION,
-            excludes: collision_at_an_exchange,
-        },
-    ),
-    (
-        "inbound_qos2.answer_held_accept.publish.collision",
-        Backing::GuardContradiction {
-            reason: COLLISION,
-            excludes: collision_at_an_exchange,
-        },
-    ),
-    (
-        "inbound_qos2.answer_held_refusal.publish.collision",
-        Backing::GuardContradiction {
-            reason: COLLISION,
-            excludes: collision_at_an_exchange,
-        },
-    ),
-    (
-        "inbound_qos2.answer_held_resent.publish.collision",
-        Backing::GuardContradiction {
-            reason: COLLISION,
-            excludes: collision_at_an_exchange,
+        "inbound_qos2.answer_held_resent.publish.another_message",
+        Backing::StateInvariant {
+            reason: "the answer of an exchange is held only on the connection of its last packet, \
+                     so no PUBLISH of another connection meets it",
+            check: held_answers_are_of_the_current_connection,
         },
     ),
     (

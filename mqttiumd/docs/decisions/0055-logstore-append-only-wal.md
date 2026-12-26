@@ -8,7 +8,9 @@ Amended 22 December 2026, by the project owner (the record tags of today, what t
 
 Note (21 December 2026, by the project owner). The formats named in this record are those of its date. Today the SQLite checkpoint is Schema 16 (17 with the access policy) and the log's header is the 44-byte version 2.
 
-Amended 26 December 2026, by the project owner (the formats of today). The SQLite checkpoint is Schema 20 (21 with the access policy) and the log's header is version 3. A file of another version is refused, and left as it is.
+Amended 26 December 2026, by the project owner (the formats of today). The SQLite checkpoint is Schema 22 (23 with the access policy) and the log's header is version 4: its frames are those of version 3, but a replay takes a subscription change that others of its group went before (record 0025). A file of another version is refused, and left as it is.
+
+An exchange at QoS 2 is stored with a digest of its message, 8 bytes that tell a copy of it from another message under the same Packet Identifier (record 0001). The log's frames do not have it: it is made again from the message when they are read. Its function belongs to both formats, and a change of it needs a new number for each. It is SipHash-1-3 under the key 0, of eight words absorbed in this order: the hash of the topic, the hash of the payload, RETAIN (0 or 1), the Payload Format Indicator plus one, then the hashes of the Content Type, of the Response Topic, of the Correlation Data and of the User Properties as they are in the packet. A part that the message does not have is 0. The hash of a part is SipHash-1-3 of its bytes under the key 0. The digest is stored most significant byte first.
 
 ## Context
 

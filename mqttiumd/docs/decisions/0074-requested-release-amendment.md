@@ -6,6 +6,9 @@ contracts in place, by one named amendment of the transition registry P1
 (`p1.catalog.json`, `p1.transitions.json`), `mqttiumd-core`, `mqttiumd-lab`
 and `mqttiumd`.
 
+Amended 26 December 2026, by the project owner (an identifier in use
+closes nothing; see the last amendment below).
+
 ## Context
 
 The row `inbound_qos2.await_pubrel.pubrel.defer` handed back a PUBREL of a
@@ -414,3 +417,27 @@ as stale no longer occurs).
 A commit that stalls past the successor's CONNECT deadline closes it there,
 as any CONNECT not yet answered. Witnesses: `ended_session::the_successor_of_an_unchanged_detach_waits_for_the_detachs_group_and_no_longer`
 and `ended_session::a_successor_waits_behind_an_unchanged_detach_of_its_session_and_keeps_it`.
+
+## Amendment of 26 December 2026: an identifier in use closes nothing
+
+The amendments of 7 and 8 December 2026 described what the owner did with
+a Packet Identifier shared by a message and a SUBSCRIBE or UNSUBSCRIBE: it
+closed the connection. MQTT binds only the client there (MQTT-2.2.1-3, and
+MQTT-2.3.1-2 in 3.1.1), and the two kinds of requests have answers of
+different types, each correlated to its own request. A client that
+restarts in the middle of an exchange at QoS 2 and counts from 1 again was
+closed for it, where nothing was ambiguous.
+
+- A SUBSCRIBE or UNSUBSCRIBE is served whatever exchange holds its
+  identifier. The exchange continues beside it.
+- While a SUBSCRIBE or UNSUBSCRIBE waits for its result, another one, and
+  any PUBLISH that this guard holds back, waits for it, the identifiers
+  being equal or not.
+- A PUBREL addresses the exchange of its identifier and nothing else.
+
+`publish_gate` loses the value `collision`; the nine rows that carry it
+are removed. The rows `.publish.held` cover their points: at the state
+Absent the PUBLISH waits instead of closing. The seven rows that were
+unreachable become ordinary points of `.publish.held`. The transition
+checker of `mqttiumd-lab` reaches them, its SUBSCRIBE taking the
+identifier of its PUBLISH.

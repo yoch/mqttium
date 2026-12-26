@@ -7,7 +7,8 @@ increment, not full P1/P2 reception, complete MQTT conformance or acceptance
 of historical proposed decisions.
 
 Amended 26 December 2026, by the project owner (the answer of the store
-to the end of a delivery that it no longer has).
+to the end of a delivery that it no longer has; the subscription changes of
+several sessions in one commit; an identifier that is still in use).
 
 Amendment of acceptance (21 November 2026).
 A QoS 1 or 2 delivery whose PUBLISH would exceed the Maximum Packet Size of
@@ -44,7 +45,11 @@ The existing single logical owner and FIFO SQLite writer add exact SUBSCRIBE
 and UNSUBSCRIBE with at most eight filters. Accepted QoS 1/2 subscription
 requests grant QoS 1; QoS 0 and unsupported options receive explicit refusal.
 Results retain request order. A bounded batch atomically upserts/removes the
-accepted filters for one durable SessionId/revision and expected route revision.
+accepted filters for one durable SessionId/revision. Up to 64 changes of
+different sessions may be in flight; each names the route revision it was
+planned on, and is refused for it only if the store has not reached it. A
+publication and a Will still name the present one. An UNSUBSCRIBE names only
+the filters that the session has; with none, it is answered without a command.
 It does not change the session lifecycle revision. Re-subscription has no
 remove/add gap. Unsubscribe retains obligations already admitted.
 
@@ -89,8 +94,10 @@ Outgoing identifiers are distinct from incoming identifiers and are never
 reused within a live connection; exhaustion closes it. Reconnection fences old
 bytes, restores outstanding identifiers and skips them during new allocation.
 This bounded policy protects wire PUBACK aliasing, which internal DeliveryId
-alone cannot solve. Incoming PUBLISH/SUBSCRIBE/UNSUBSCRIBE share their sender's
-identifier space and active collisions are explicit errors.
+alone cannot solve. Incoming PUBLISH/SUBSCRIBE/UNSUBSCRIBE share their
+sender's identifier space. A SUBSCRIBE or UNSUBSCRIBE whose identifier is
+still in use is served like any other (record 0074). What a PUBLISH under such
+an identifier becomes is in record 0001.
 
 ## A delivery larger than the peer's Maximum Packet Size
 

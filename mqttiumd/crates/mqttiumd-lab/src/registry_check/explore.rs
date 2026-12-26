@@ -250,6 +250,8 @@ pub fn signature(world: &World) -> String {
                 place,
                 slot.admission,
                 slot.releases.clone(),
+                slot.last_pubrel.is_some() && slot.last_pubrel == shadow.conn,
+                slot.payload.clone(),
             )
         });
         out.push_str(&format!("{raw_pid}:{state:?}:{slot:?}|"));
@@ -316,6 +318,12 @@ fn successors(world: &World) -> Vec<Action> {
                 Belief::AwaitPubrel | Belief::AnswerHeld { resent: true, .. }
             ) {
                 out.push(Action::PubrelShort { pid: *raw_pid });
+            }
+            // Another message under the identifier was handed back, and the
+            // adapter asks for the end of the exchange.
+            if slot.belief == Belief::AwaitPubrel && !shadow.published_here(*raw_pid) {
+                out.push(Action::Replace { pid: *raw_pid });
+                out.push(Action::ReplaceShort { pid: *raw_pid });
             }
         }
     }
@@ -418,7 +426,10 @@ fn probes(world: &World) -> Vec<(Action, bool)> {
                     },
                     false,
                 ));
+            } else {
+                out.push((Action::PublishAnother { pid: raw_pid }, true));
             }
+            out.push((Action::Replace { pid: raw_pid }, true));
             out.push((Action::Pubrel { pid: raw_pid }, true));
         }
     }
@@ -740,7 +751,7 @@ pub fn run_probe(
     let Some(retried) = derive(registry, &world, probe, free) else {
         return;
     };
-    let (Class::Modelled(state), Some("open")) =
+    let (Class::Modelled(state), Some("open" | "another_message")) =
         (retried.class.clone(), retried.facts.get("publish_gate"))
     else {
         let detail = format!(
@@ -905,6 +916,8 @@ fn judge(
 fn variant_context(world: &World, probe: &Action, fill: usize) -> String {
     let shape = match probe {
         Action::Publish { big, .. } => format!("PUBLISH{}", if *big { " oversized" } else { "" }),
+        Action::PublishAnother { .. } => "PUBLISH of another message".into(),
+        Action::Replace { .. } => "ReplaceExchange".into(),
         Action::Pubrel { .. } => "PUBREL".into(),
         Action::Result {
             effect, outcome, ..

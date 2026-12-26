@@ -112,8 +112,9 @@ opening throughput was capped at one client per `fsync` round-trip.
      of the deferred route packets kept where they are deferred and taken
      back). The read of the Will inventory needs no empty lifecycle. It
      stands in the line of the packets that found no place, behind one
-     subscription change at most, since each change is a commit of its own,
-     and goes past a packet that waits for an exchange of its client. The
+     subscription change at most, since a long line of them takes many
+     commits, and goes past a packet that waits for an exchange of its client.
+     The
      lifecycle operations that may go are handed over before the read is
      asked for: the page that it brings would hold them, each time. A Will
      that is due therefore goes while the opens and the ends of other
@@ -122,6 +123,20 @@ opening throughput was capped at one client per `fsync` round-trip.
      16 due expiries per pass (`SESSION_EXPIRY_PER_TURN`); queued expiries
      are admitted by the lifecycle choice, from the background class of the
      one lifecycle queue, not by a budget of their own.
+   - **Subscription changes and Wills beside them.** The subscription
+     changes of several sessions go to the store together (record 0025), 64
+     at most. Such a group closes as soon as something that is ready to go
+     waits for its end, a PUBLISH, a page of Wills or a lifecycle
+     operation: no change joins it until its last one is answered, so
+     nothing waits without end. The first change of the next group gives
+     way once to one group of the lifecycle operations that wait. The Wills
+     that are due are read by pages (record 0034). A page waits for five
+     groups of changes at most, however many changes wait: each is one
+     commit, or two if other commands stand between its changes; a change
+     waits for one page, and for one more for each change that was before
+     it; a PUBLISH to 1,024 receivers or fewer waits for one page at most
+     (record 0051 has the others).
+
    - **What is guaranteed.** Lifecycle operations are the session opens (each
      CONNECT), the closes, Will ends and detachments of a connection's
      session, and the expiries of detached sessions whose interval passed.

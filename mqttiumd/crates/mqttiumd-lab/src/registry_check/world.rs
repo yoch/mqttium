@@ -50,6 +50,8 @@ pub const MAX_EXCHANGES: usize = 4;
 /// The payload of a PUBLISH of the alphabet, and of an oversized one.
 pub const PAYLOAD: &[u8] = b"pay";
 pub const OVERSIZED: &[u8] = b"oversized";
+/// The payload of another message under the same Packet Identifier.
+pub const ANOTHER: &[u8] = b"new";
 pub const GRANT: TurnGrant = TurnGrant {
     work_limit: WorkUnits::new(64),
 };
@@ -133,6 +135,19 @@ pub enum Action {
         pid: u16,
         big: bool,
     },
+    /// The same PUBLISH with another payload: another message.
+    PublishAnother {
+        pid: u16,
+    },
+    /// The adapter asks for the end of the exchange for another message
+    /// (`Input::ReplaceExchange`).
+    Replace {
+        pid: u16,
+    },
+    /// The same with the effect box full.
+    ReplaceShort {
+        pid: u16,
+    },
     Pubrel {
         pid: u16,
     },
@@ -172,6 +187,9 @@ impl fmt::Display for Action {
         match self {
             Self::Publish { pid, big: false } => write!(f, "PUBLISH({pid})"),
             Self::Publish { pid, big: true } => write!(f, "PUBLISH({pid}, oversized)"),
+            Self::PublishAnother { pid } => write!(f, "PUBLISH({pid}, another message)"),
+            Self::Replace { pid } => write!(f, "ReplaceExchange({pid})"),
+            Self::ReplaceShort { pid } => write!(f, "ReplaceExchange({pid}), the box full"),
             Self::Pubrel { pid } => write!(f, "PUBREL({pid})"),
             Self::PubrelShort { pid } => write!(f, "PUBREL({pid}), the box full"),
             Self::Subscribe => write!(f, "SUBSCRIBE({CONTROL_PID})"),
@@ -403,8 +421,8 @@ impl World {
     pub fn input(&self, action: &Action) -> Option<Input> {
         let shadow = &self.shadow;
         match *action {
-            Action::Publish { pid: raw, big } => {
-                let payload: &[u8] = if big { OVERSIZED } else { PAYLOAD };
+            Action::Publish { pid: raw, .. } | Action::PublishAnother { pid: raw } => {
+                let payload = payload_of(action);
                 Some(Input::Packet {
                     connection: shadow.conn?,
                     ingress_order: self.order,
@@ -418,6 +436,12 @@ impl World {
                         packet_id: Some(pid(raw)),
                         payload: bytes(payload),
                     },
+                })
+            }
+            Action::Replace { pid: raw } | Action::ReplaceShort { pid: raw } => {
+                Some(Input::ReplaceExchange {
+                    connection: shadow.conn?,
+                    packet_id: pid(raw),
                 })
             }
             Action::Pubrel { pid: raw } | Action::PubrelShort { pid: raw } => Some(Input::Packet {
@@ -527,7 +551,7 @@ impl World {
     /// Applies `action`; the ingress order moves on for a packet.
     pub fn act(&mut self, action: &Action) -> Option<Stepped> {
         let input = self.input(action)?;
-        if let Action::PubrelShort { .. } = action {
+        if let Action::PubrelShort { .. } | Action::ReplaceShort { .. } = action {
             let free = self.owner.outbox().free_slots();
             self.fill(free);
         }
@@ -550,6 +574,7 @@ impl World {
         }
         match action {
             Action::Publish { .. }
+            | Action::PublishAnother { .. }
             | Action::Pubrel { .. }
             | Action::PubrelShort { .. }
             | Action::Subscribe => {
@@ -618,6 +643,13 @@ impl World {
             Input::ConnectionClosed { connection } => Input::ConnectionClosed {
                 connection: *connection,
             },
+            Input::ReplaceExchange {
+                connection,
+                packet_id,
+            } => Input::ReplaceExchange {
+                connection: *connection,
+                packet_id: *packet_id,
+            },
             Input::MaintainReceipts => Input::MaintainReceipts,
             Input::Continue {
                 continuation,
@@ -629,6 +661,15 @@ impl World {
             Input::Recovery { .. } => return None,
             _ => return None,
         })
+    }
+}
+
+/// The payload of the PUBLISH of `action`.
+pub fn payload_of(action: &Action) -> &'static [u8] {
+    match action {
+        Action::Publish { big: true, .. } => OVERSIZED,
+        Action::PublishAnother { .. } => ANOTHER,
+        _ => PAYLOAD,
     }
 }
 

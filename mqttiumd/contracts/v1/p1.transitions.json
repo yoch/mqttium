@@ -245,65 +245,19 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.absent.publish.collision). The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
-      "id": "inbound_qos2.absent.publish.collision",
+      "id": "inbound_qos2.absent.publish.another_message",
       "machine": "inbound_qos2",
       "state_class": "Absent",
       "event_class": "PublishQos2",
       "guard_partition": {
         "publish_gate": [
-          "collision"
-        ],
-        "effect_capacity": [
-          "sufficient"
+          "another_message"
         ]
       },
-      "disposition": "CLOSE",
-      "next_state_class": "Absent",
-      "required_effects": [
-        "CloseConnection"
-      ],
-      "forbidden_effects": [
-        "Persist",
-        "ResolveAndFence",
-        "LoadWork",
-        "EmitConnack",
-        "EmitPubrec",
-        "EmitPubrecRefusal",
-        "EmitPubcomp",
-        "EmitPubcompNotFound",
-        "ArmDeadline",
-        "Continue"
-      ],
-      "resource_delta_class": "none",
-      "requirements": [
-        "ARC-011",
-        "ADM-006"
-      ],
-      "witnesses": [
-        "P1-19"
-      ],
-      "mutations": [
-        "MU-25"
-      ],
-      "justification": "Record 0074, as amended: a PUBLISH that carries the Packet Identifier of a SUBSCRIBE or UNSUBSCRIBE waiting for its result on the same connection uses an identifier in use. The owner closes the connection for the protocol error before the guard every PUBLISH meets is examined, when the box has a usable place for the close: the collision takes precedence over inbound_qos2.absent.publish.held and every other PUBLISH row of the state. Without that place the PUBLISH is handed back (inbound_qos2.absent.publish.collision_defer). Nothing else is emitted and no exchange is created."
-    },
-    {
-      "id": "inbound_qos2.absent.publish.collision_defer",
-      "machine": "inbound_qos2",
-      "state_class": "Absent",
-      "event_class": "PublishQos2",
-      "guard_partition": {
-        "publish_gate": [
-          "collision"
-        ],
-        "effect_capacity": [
-          "insufficient"
-        ]
-      },
-      "disposition": "DEFER",
+      "disposition": "UNREACHABLE",
       "next_state_class": "Absent",
       "required_effects": [],
       "forbidden_effects": [
@@ -321,8 +275,7 @@
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "ARC-011",
-        "ADM-006"
+        "DEM-006"
       ],
       "witnesses": [
         "P1-19"
@@ -330,7 +283,7 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended 8 December 2026: the identifier collision is judged before the guard every PUBLISH meets, but the close it plans takes a place of the box. With no usable place (the places receipt maintenance keeps excluded), the PUBLISH is handed back intact and nothing changes; once a place is returned, its retry closes the connection, once (inbound_qos2.absent.publish.collision). An empty effect set."
+      "justification": "The value another_message needs an exchange under the identifier: at Absent there is none."
     },
     {
       "id": "inbound_qos2.admission_pending.publish.replay_after_reconnect",
@@ -488,19 +441,19 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.admission_pending.publish.collision). The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
-      "id": "inbound_qos2.admission_pending.publish.collision",
+      "id": "inbound_qos2.admission_pending.publish.another_message",
       "machine": "inbound_qos2",
       "state_class": "AdmissionPending",
       "event_class": "PublishQos2",
       "guard_partition": {
         "publish_gate": [
-          "collision"
+          "another_message"
         ]
       },
-      "disposition": "UNREACHABLE",
+      "disposition": "DEFER",
       "next_state_class": "AdmissionPending",
       "required_effects": [],
       "forbidden_effects": [
@@ -512,19 +465,21 @@
         "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
+        "CloseConnection",
         "ArmDeadline",
         "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "ARC-011",
-        "ADM-006"
+        "DEM-006"
       ],
       "witnesses": [
         "P1-19"
       ],
-      "mutations": [],
-      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0001, \"An identifier used again\": the exchange may still be refused, so nothing is asked of it. The PUBLISH is handed back intact and waits for the result; then the exchange awaits a PUBREL and is replaced (inbound_qos2.await_pubrel.replaced.release), or has ended. The answer of the exchange is not that of this PUBLISH. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.admission_pending.committed.authorize",
@@ -772,19 +727,19 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.await_pubrel.publish.collision). The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
-      "id": "inbound_qos2.await_pubrel.publish.collision",
+      "id": "inbound_qos2.await_pubrel.publish.another_message",
       "machine": "inbound_qos2",
       "state_class": "AwaitPubrel",
       "event_class": "PublishQos2",
       "guard_partition": {
         "publish_gate": [
-          "collision"
+          "another_message"
         ]
       },
-      "disposition": "UNREACHABLE",
+      "disposition": "DEFER",
       "next_state_class": "AwaitPubrel",
       "required_effects": [],
       "forbidden_effects": [
@@ -796,19 +751,21 @@
         "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
+        "CloseConnection",
         "ArmDeadline",
         "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "ARC-011",
-        "ADM-006"
+        "DEM-006"
       ],
       "witnesses": [
         "P1-19"
       ],
-      "mutations": [],
-      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0001, \"An identifier used again\": a PUBREC here would acknowledge a message that nothing stores. The PUBLISH is handed back intact and waits; the adapter then asks for the end of the exchange (inbound_qos2.await_pubrel.replaced.release). The packet emits nothing."
     },
     {
       "id": "inbound_qos2.await_pubrel.pubrel.release",
@@ -879,6 +836,124 @@
         "MU-25"
       ],
       "justification": "Record 0074, an amendment of revision 1. A PUBREL of a known exchange whose release lacks a temporary capacity (effect slots, the room for the answer of its Persist, receipts, alone or together) is consumed into the volatile state ReleaseRequested: no operation, receipt, Persist, deadline or PUBCOMP, nothing else changed (P1-19). DEM-006 holds: the input is applied. Its wake submits the release once (inbound_qos2.release_requested.wake.submit), or is handed back while still short (inbound_qos2.release_requested.wake.defer). An input that releases a held resource does not wait behind one that acquires it. A refused work grant still hands the PUBREL back before any plan. After a crash the exchange is recovered at AwaitPubrel and the client sends PUBREL again."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.replaced.release",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {
+        "connection": [
+          "resumed"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "ReleasePending",
+      "required_effects": [
+        "Persist"
+      ],
+      "forbidden_effects": [
+        "EmitPubcomp"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-02"
+      ],
+      "mutations": [
+        "MU-01"
+      ],
+      "justification": "Record 0001, \"An identifier used again\": the client that used the identifier again has forgotten the exchange and will send no PUBREL. Its message was delivered when it was admitted; the release only frees the identifier. It is the release of a PUBREL, but for the PUBCOMP, which has no connection to go to."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.replaced.request",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {
+        "connection": [
+          "resumed"
+        ],
+        "effect_capacity": [
+          "insufficient"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "DEM-006",
+        "ADM-005",
+        "ACK-001"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0001, \"An identifier used again\"; record 0074: as a PUBREL short of capacity, the request is consumed into ReleaseRequested, and the wake submits the release. No PUBCOMP is owed."
+    },
+    {
+      "id": "inbound_qos2.await_pubrel.replaced.same_connection",
+      "machine": "inbound_qos2",
+      "state_class": "AwaitPubrel",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {
+        "connection": [
+          "same"
+        ]
+      },
+      "disposition": "TRANSITION",
+      "next_state_class": "AwaitPubrel",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "The connection of the request carried the exchange: its client knows it, and ends it with a PUBREL."
     },
     {
       "id": "inbound_qos2.release_pending.committed.complete",
@@ -1607,6 +1682,43 @@
       ]
     },
     {
+      "id": "inbound_qos2.absent.replaced.nothing",
+      "machine": "inbound_qos2",
+      "state_class": "Absent",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "Absent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "There is no exchange to end."
+    },
+    {
       "id": "inbound_qos2.absent.admission_result.stale",
       "machine": "inbound_qos2",
       "state_class": "Absent",
@@ -1934,6 +2046,9 @@
       "state_class": "AdmissionPending",
       "event_class": "Pubrel",
       "guard_partition": {
+        "connection": [
+          "same"
+        ],
         "effect_capacity": [
           "sufficient"
         ]
@@ -1959,6 +2074,41 @@
         "MU-01"
       ],
       "justification": "No PUBREC of this exchange was ever made eligible, so a conforming client cannot send its PUBREL. The connection is closed for the protocol error; the admission keeps its operation and its resolution continues. Answering PUBCOMP would end an exchange whose admission may yet commit."
+    },
+    {
+      "id": "inbound_qos2.admission_pending.pubrel.not_found",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "Pubrel",
+      "guard_partition": {
+        "connection": [
+          "resumed"
+        ],
+        "effect_capacity": [
+          "sufficient"
+        ]
+      },
+      "disposition": "REJECT",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [
+        "EmitPubcompNotFound"
+      ],
+      "forbidden_effects": [
+        "Persist",
+        "EmitPubcomp"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ARC-011",
+        "ADM-005"
+      ],
+      "witnesses": [
+        "P1-10"
+      ],
+      "mutations": [
+        "MU-05"
+      ],
+      "justification": "Record 0001, \"An identifier used again\"; MQTT-4.3.3-11: no PUBREC of this exchange was ever made eligible, so a PUBREL on another connection is not of it: it ends an exchange that the client remembers and the broker does not, one that was refused for instance. It is answered as at Absent, and the admission continues."
     },
     {
       "id": "inbound_qos2.admission_pending.pubrel.defer",
@@ -1989,6 +2139,43 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.admission_pending.replaced.nothing",
+      "machine": "inbound_qos2",
+      "state_class": "AdmissionPending",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "AdmissionPending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "The exchange may still be refused: the message waits for the result."
     },
     {
       "id": "inbound_qos2.admission_pending.rejected.refuse",
@@ -3354,19 +3541,19 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.release_requested.publish.collision). The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
-      "id": "inbound_qos2.release_requested.publish.collision",
+      "id": "inbound_qos2.release_requested.publish.another_message",
       "machine": "inbound_qos2",
       "state_class": "ReleaseRequested",
       "event_class": "PublishQos2",
       "guard_partition": {
         "publish_gate": [
-          "collision"
+          "another_message"
         ]
       },
-      "disposition": "UNREACHABLE",
+      "disposition": "DEFER",
       "next_state_class": "ReleaseRequested",
       "required_effects": [],
       "forbidden_effects": [
@@ -3378,19 +3565,21 @@
         "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
+        "CloseConnection",
         "ArmDeadline",
         "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "ARC-011",
-        "ADM-006"
+        "DEM-006"
       ],
       "witnesses": [
         "P1-19"
       ],
-      "mutations": [],
-      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0001, \"An identifier used again\": the end of the exchange was asked for on another connection, so a PUBLISH here is a new message, whatever it says (MQTT-4.3.3-12). It is handed back intact and waits for the release. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.release_requested.pubrel.repeat",
@@ -3428,6 +3617,43 @@
         "MU-25"
       ],
       "justification": "Record 0074: a repeated PUBREL adds nothing to a requested release, whether what it lacked is still missing or back: no second request, no submission and no PUBCOMP. The wake submits the release once."
+    },
+    {
+      "id": "inbound_qos2.release_requested.replaced.nothing",
+      "machine": "inbound_qos2",
+      "state_class": "ReleaseRequested",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "ReleaseRequested",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "The end of the exchange was asked for already."
     },
     {
       "id": "inbound_qos2.release_requested.admission_result.contradiction",
@@ -3941,19 +4167,19 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.release_pending.publish.collision). The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
-      "id": "inbound_qos2.release_pending.publish.collision",
+      "id": "inbound_qos2.release_pending.publish.another_message",
       "machine": "inbound_qos2",
       "state_class": "ReleasePending",
       "event_class": "PublishQos2",
       "guard_partition": {
         "publish_gate": [
-          "collision"
+          "another_message"
         ]
       },
-      "disposition": "UNREACHABLE",
+      "disposition": "DEFER",
       "next_state_class": "ReleasePending",
       "required_effects": [],
       "forbidden_effects": [
@@ -3965,19 +4191,21 @@
         "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
+        "CloseConnection",
         "ArmDeadline",
         "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "ARC-011",
-        "ADM-006"
+        "DEM-006"
       ],
       "witnesses": [
         "P1-19"
       ],
-      "mutations": [],
-      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "Record 0001, \"An identifier used again\": the end of the exchange was asked for on another connection, so a PUBLISH here is a new message, whatever it says (MQTT-4.3.3-12). It is handed back intact and waits for the release. The packet emits nothing."
     },
     {
       "id": "inbound_qos2.release_pending.pubrel.replay",
@@ -4008,6 +4236,43 @@
         "MU-01"
       ],
       "justification": "ADM-005 and ACK-001: a replayed PUBREL asks for no second release and gets no PUBCOMP before the release is known committed. PUBCOMP goes to the connection of the last copy of the PUBREL."
+    },
+    {
+      "id": "inbound_qos2.release_pending.replaced.nothing",
+      "machine": "inbound_qos2",
+      "state_class": "ReleasePending",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "ReleasePending",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "The end of the exchange was asked for already."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.prepare_again",
@@ -5029,16 +5294,16 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.answer_held_accept.publish.collision). The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
-      "id": "inbound_qos2.answer_held_accept.publish.collision",
+      "id": "inbound_qos2.answer_held_accept.publish.another_message",
       "machine": "inbound_qos2",
       "state_class": "AnswerHeldAccept",
       "event_class": "PublishQos2",
       "guard_partition": {
         "publish_gate": [
-          "collision"
+          "another_message"
         ]
       },
       "disposition": "UNREACHABLE",
@@ -5053,19 +5318,21 @@
         "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
+        "CloseConnection",
         "ArmDeadline",
         "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "ARC-011",
-        "ADM-006"
+        "DEM-006"
       ],
       "witnesses": [
         "P1-19"
       ],
-      "mutations": [],
-      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "An answer is held only while the connection of the last packet of its exchange is the current one: when that connection ends, a held refusal ends the exchange and a held PUBREC counts as sent (record 0050). So the PUBLISH that reaches this state arrives on that connection and repeats the exchange."
     },
     {
       "id": "inbound_qos2.answer_held_accept.pubrel.close",
@@ -5128,6 +5395,43 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.answer_held_accept.replaced.nothing",
+      "machine": "inbound_qos2",
+      "state_class": "AnswerHeldAccept",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "AnswerHeldAccept",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "The connection of the request carried the exchange, whose answer has not left."
     },
     {
       "id": "inbound_qos2.answer_held_accept.admission_result.unanswered",
@@ -5698,16 +6002,16 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.answer_held_refusal.publish.collision). The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
-      "id": "inbound_qos2.answer_held_refusal.publish.collision",
+      "id": "inbound_qos2.answer_held_refusal.publish.another_message",
       "machine": "inbound_qos2",
       "state_class": "AnswerHeldRefusal",
       "event_class": "PublishQos2",
       "guard_partition": {
         "publish_gate": [
-          "collision"
+          "another_message"
         ]
       },
       "disposition": "UNREACHABLE",
@@ -5722,19 +6026,21 @@
         "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
+        "CloseConnection",
         "ArmDeadline",
         "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "ARC-011",
-        "ADM-006"
+        "DEM-006"
       ],
       "witnesses": [
         "P1-19"
       ],
-      "mutations": [],
-      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "An answer is held only while the connection of the last packet of its exchange is the current one: when that connection ends, a held refusal ends the exchange and a held PUBREC counts as sent (record 0050). So the PUBLISH that reaches this state arrives on that connection and repeats the exchange."
     },
     {
       "id": "inbound_qos2.answer_held_refusal.pubrel.close",
@@ -5797,6 +6103,43 @@
       "mutations": [
         "MU-25"
       ]
+    },
+    {
+      "id": "inbound_qos2.answer_held_refusal.replaced.nothing",
+      "machine": "inbound_qos2",
+      "state_class": "AnswerHeldRefusal",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "AnswerHeldRefusal",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "The connection of the request carried the exchange, whose answer has not left."
     },
     {
       "id": "inbound_qos2.answer_held_refusal.admission_result.unanswered",
@@ -6366,16 +6709,16 @@
       "mutations": [
         "MU-25"
       ],
-      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state but the identifier collision (inbound_qos2.answer_held_resent.publish.collision). The packet emits nothing."
+      "justification": "Record 0074, as amended: while a control result is pending or a lifecycle transition is under way, every PUBLISH is handed back intact before the slot of its identifier is examined, whatever the connection that carries it and the capacity of the owner; it waits for the result to be delivered. This guard takes precedence over every other PUBLISH row of the state. The packet emits nothing."
     },
     {
-      "id": "inbound_qos2.answer_held_resent.publish.collision",
+      "id": "inbound_qos2.answer_held_resent.publish.another_message",
       "machine": "inbound_qos2",
       "state_class": "AnswerHeldResent",
       "event_class": "PublishQos2",
       "guard_partition": {
         "publish_gate": [
-          "collision"
+          "another_message"
         ]
       },
       "disposition": "UNREACHABLE",
@@ -6390,19 +6733,21 @@
         "EmitPubrecRefusal",
         "EmitPubcomp",
         "EmitPubcompNotFound",
+        "CloseConnection",
         "ArmDeadline",
         "Continue"
       ],
       "resource_delta_class": "none",
       "requirements": [
-        "ARC-011",
-        "ADM-006"
+        "DEM-006"
       ],
       "witnesses": [
         "P1-19"
       ],
-      "mutations": [],
-      "justification": "Record 0074, as amended: the identifier of an exchange in this state is never that of a SUBSCRIBE or UNSUBSCRIBE pending on the connection. A SUBSCRIBE or UNSUBSCRIBE that reuses the identifier of an exchange closes the connection, and while one is pending a PUBLISH of its identifier on its connection closes it (inbound_qos2.absent.publish.collision): no exchange of that identifier is created. A PUBLISH carried by another connection meets the guard held, not the collision."
+      "mutations": [
+        "MU-25"
+      ],
+      "justification": "An answer is held only while the connection of the last packet of its exchange is the current one: when that connection ends, a held refusal ends the exchange and a held PUBREC counts as sent (record 0050). So the PUBLISH that reaches this state arrives on that connection and repeats the exchange."
     },
     {
       "id": "inbound_qos2.answer_held_resent.pubrel.release",
@@ -6475,6 +6820,43 @@
         "MU-25"
       ],
       "justification": "Record 0074, as amended; record 0078: a PUBREL served at AnswerHeldResent whose release lacks a temporary capacity (effect slots, the room for the answer of its Persist, receipts, alone or together, the room of the held answer of another exchange the step would release beside it included) is consumed into the volatile state ReleaseRequested, as at AwaitPubrel (inbound_qos2.await_pubrel.pubrel.request): no operation, receipt, Persist, deadline, PUBCOMP or held answer of another exchange. The held repeat of the PUBREC is dropped: the client already sent its PUBREL. Its wake submits the release and the held answer it may then release (inbound_qos2.release_requested.wake.submit). A refused work grant still hands the PUBREL back before any plan."
+    },
+    {
+      "id": "inbound_qos2.answer_held_resent.replaced.nothing",
+      "machine": "inbound_qos2",
+      "state_class": "AnswerHeldResent",
+      "event_class": "ExchangeReplaced",
+      "guard_partition": {},
+      "disposition": "TRANSITION",
+      "next_state_class": "AnswerHeldResent",
+      "required_effects": [],
+      "forbidden_effects": [
+        "Persist",
+        "ResolveAndFence",
+        "LoadWork",
+        "EmitConnack",
+        "EmitPubrec",
+        "EmitPubrecRefusal",
+        "EmitPubcomp",
+        "EmitPubcompNotFound",
+        "CloseConnection",
+        "ArmDeadline",
+        "Continue"
+      ],
+      "resource_delta_class": "none",
+      "requirements": [
+        "ADM-005",
+        "ACK-001",
+        "ARC-011"
+      ],
+      "witnesses": [
+        "P1-19"
+      ],
+      "mutations": [
+        "MU-05",
+        "MU-25"
+      ],
+      "justification": "The connection of the request carried the exchange, whose answer has not left."
     },
     {
       "id": "inbound_qos2.answer_held_resent.admission_result.unanswered",

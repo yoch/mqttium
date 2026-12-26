@@ -569,3 +569,62 @@ fn the_checker_reports_a_held_gate_row_that_lets_the_publish_through() {
     );
     assert_eq!(group.example.trace, [Action::Subscribe]);
 }
+
+#[test]
+fn an_identifier_used_again_is_checked_in_every_state_of_the_old_exchange() {
+    // Record 0001, "An identifier used again": another message waits for the
+    // end of the old exchange, which the adapter asks for, and a PUBREL of
+    // another connection is not of an admission that is pending.
+    use mqttiumd_lab::registry_check::explore::{Report, explore};
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    let registry = registry();
+    let mut report = Report::default();
+    explore(&registry, PROFILES[0], DEPTH, &mut report);
+    let exercised: BTreeSet<&str> = report
+        .coverage
+        .values()
+        .map(|coverage| coverage.rule.as_str())
+        .collect();
+    for rule in [
+        "inbound_qos2.admission_pending.publish.another_message",
+        "inbound_qos2.await_pubrel.publish.another_message",
+        "inbound_qos2.release_requested.publish.another_message",
+        "inbound_qos2.release_pending.publish.another_message",
+        "inbound_qos2.admission_pending.pubrel.close",
+        "inbound_qos2.admission_pending.pubrel.not_found",
+        "inbound_qos2.await_pubrel.replaced.release",
+        "inbound_qos2.await_pubrel.replaced.request",
+        "inbound_qos2.await_pubrel.replaced.same_connection",
+    ] {
+        assert!(exercised.contains(rule), "{rule} is never stepped");
+    }
+    assert!(report.groups.is_empty(), "{:?}", report.keys());
+}
+
+#[test]
+fn the_checker_reports_another_message_taken_for_a_copy() {
+    // The rule before record 0001 was amended, planted back in a copy of the
+    // registry held in memory: PUBREC for whatever carries the identifier.
+    use mqttiumd_lab::registry_check::explore::{Report, explore};
+    use mqttiumd_lab::registry_check::world::PROFILES;
+    const ROW: &str = "inbound_qos2.await_pubrel.publish.another_message";
+    let mut planted = registry();
+    let rule = planted
+        .rules
+        .iter_mut()
+        .find(|rule| rule.id == ROW)
+        .expect("the row");
+    rule.disposition = "TRANSITION".into();
+    rule.required = vec!["EmitPubrec".into()];
+    rule.forbidden.clear();
+    let mut report = Report::default();
+    explore(&planted, PROFILES[0], 3, &mut report);
+    let (_, group) = report
+        .groups
+        .iter()
+        .find(|((rule, kind, _), _)| rule == ROW && *kind == Kind::RequiredEffectMissing)
+        .expect("the planted row is reported");
+    println!("{}\n{}", group.example.detail, group.example.reproducer());
+    assert_eq!(group.example.probe, Some(Action::PublishAnother { pid: 1 }));
+    assert!(group.example.trace.contains(&Action::Reconnect));
+}

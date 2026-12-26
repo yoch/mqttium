@@ -7,7 +7,7 @@ historical proposed records or permission to merge main. The sentence on the
 partial-packet, CONNECT, write and Keep Alive deadlines amended 19 December
 2026, by the project owner; the broker's part of the CONNECT deadline amended
 21 December 2026, by the project owner; the partial-packet and write
-deadlines, and the start of the CONNECT deadline on TLS, amended 26
+deadlines, the start of the CONNECT deadline on TLS, and the room of the packets that arrive, amended 26
 December 2026, by the project owner.
 
 Amendment of acceptance (21 November 2026).
@@ -107,9 +107,9 @@ The initial product budgets are finite and compatible with durable recovery: 16 
 sessions/exchanges, packet 65,536 bytes, ClientID/topic 1,024 bytes, payload 32,768 bytes, input/output
 queues 4 per connection, writer queue 32, commands in flight 16, timers 512, receipt slots 8,192. Partial
 packet deadline 60 seconds without a byte of it by default (`mqttiumd_partial_packet_timeout`, 1 to 3,600
-seconds); on TLS, without a record. When the packets that are not whole hold more than their part of
-`mqttiumd_transit_messages_limit`, the largest, as few as it takes and never the last one, have 5 seconds in
-all from their first wait (`packet_room_needed`). No socket is left unread to make room. A CONNECT also has
+seconds); on TLS, without a record. The packets that arrive share a part of
+`mqttiumd_transit_messages_limit`: one that finds no room there waits in the socket of its client, and a
+connection that keeps the others waiting has less time (`packet_room_needed`, below). A CONNECT also has
 its own deadline, below, which nothing renews. Keep Alive timeout 1.5 times its value. CONNECT deadline 3
 seconds by default (`mqttiumd_connect_timeout`, 1 to 60 seconds), in two parts. The peer's part: a CONNECT
 that arrived on the connection within that time of the acceptance (of the start of its handshake on a TLS
@@ -140,13 +140,18 @@ open is reconciled, and frames still queued on any connection are cancelled. Unt
 CONNECT, and for Keep Alive, the coordinator defers its judgment while what the peer sent may be unread
 (bytes in the socket, a transport between its read and its record, or a CONNECT received and not yet taken),
 for at most 5 seconds from the instant the first deferral is recorded, whatever the partial-packet timeout,
-judging it again every 20 milliseconds. The partial-packet deadline and the TLS handshake deadline (2
+judging it again every 20 milliseconds. Keep Alive does not judge at all a client that the broker has
+stopped reading, while its bytes wait (record 0046). The partial-packet deadline and the TLS handshake
+deadline (2
 seconds by default, `mqttiumd_tls_handshake_timeout`, 1 to 30 seconds; on a broker with a TLS listener it
 must be shorter than the CONNECT deadline, or the start is refused) have no such deferral: the transport
 reads the bytes available and judges at once. Write deadline 60 seconds without progress by default
 (`mqttiumd_write_timeout`, 1 to 3,600 seconds), per active write (a frame, a coalesced batch, or an active
 TLS control output): it counts from the activation of the write, and again from each byte the transport
-accepts. One more attempt a second after the output stopped takes the last room that the system had, which
+accepts. It stops while the broker leaves unread what the client sends, since the client may be blocked in
+its own send, and starts again when the broker reads; it runs if that waits for the client itself, which
+does not read its answers or owes a PUBREL. One more attempt a second after the output stopped takes the
+last room that the system had, which
 would otherwise start the time again at its end. On a connection that the broker is closing, or whose peer
 has ended its input, that time is 2 seconds at most, not settable. A connection whose memory others need may
 be ended before that time, with a write cut short (`write_room_needed`, below). A write whose every byte the
@@ -164,6 +169,33 @@ nothing to write, is never ended for it. One that the broker left unread at any 
 counts as one that advances: it may read only once its own write is over. For a stored message only, when it
 has waited 4 seconds and none could be read for anybody meanwhile, the connections that advance are ended
 too, in the same order, until the need is covered.
+
+The packets that arrive count in one account, a third of `mqttiumd_transit_messages_limit`, from their first
+byte until the broker has taken them. The answer to a long SUBSCRIBE or UNSUBSCRIBE counts in the place of
+its request until it has left. Each connection has 2 KiB of its own, which do not count. A longer packet
+takes the room of its whole length once, and is then read to its end; without room it waits, and those that
+wait are served in their order. A packet of 9 bytes at most neither counts nor waits, so an acknowledgement
+without properties passes. A quarter of the part is for the connections that hold 64 KiB at most: a short
+packet does not wait behind long ones.
+
+The store gives most of this room back by itself, and nobody is ended while that is enough for the first
+that waits. When it is not, that one goes past the part: one connection at a time, for two of the longest
+packets at most, so that connections do not wait for one another for ever. And a connection that holds room
+that only its client can give back (a packet or a TLS record that is not whole, packets behind a PUBREL that
+it owes or behind answers that it does not read, a long answer that has not left) is ended once it has had
+its time (`packet_room_needed`), and its session is kept. That time is 5 seconds, and 1 second more for each
+32 KiB that it sends, counted while others wait. The time for which it waits for room itself is not in it.
+The one that goes past has as much for its two packets.
+
+A CONNECT never waits. The CONNECTs count apart, in an eighth of the part and never less than two of the
+longest packets. One that finds no room there ends its connection at once (`connect_room_full`); one of 2
+KiB at most never does.
+
+No single time bounds the turn of a client that waits for room. One that is gone meanwhile is found, and its
+Will published, one and a half Keep Alive after its turn has come: half a minute later behind a hundred
+clients that are gone in the middle of a packet of 1 MiB on a machine of 1 GiB, and two hours later at most
+behind as many as the default allows (calculated). Its own next connection takes its place without that
+wait.
 
 Receipt/epoch-0 collection limits remain explicit; indefinite operation is not
 promised. Exact effective settings and narrower test budgets are kept with the

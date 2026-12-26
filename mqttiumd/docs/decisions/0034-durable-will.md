@@ -10,7 +10,8 @@ Amended by 0058 (accepted): every client DISCONNECT whose reason code is not
 Amended 23 December 2026, by the project owner (the message of a Will takes
 the place its Will had; see "Capacity and progress").
 Amended 26 December 2026, by the project owner (a Will goes to the store
-with the publications, and one of unknown outcome holds its own client and the
+with the publications, and one of unknown outcome holds its own client; the
+Wills that are due are read together; and the
 readers it was claimed for; the limits are settings; see "Capacity and
 progress").
 Amended by 0037. The zero-delay QoS 1 Will supports both Retain values. Size
@@ -78,9 +79,14 @@ existing intention is evicted. Temporary message-capacity or fanout failure
 keeps Pending state, with observable deferral and bounded fair rediscovery.
 The last free receipt is kept for a Will. A Will goes to the store as a
 PUBLISH does, behind the publications that wait before it, and may share its
-commit with them. The owner reads the next intention once the store has said
-something of the last one: that it is stored, that it is refused, or that the
-outcome is not known. A deadline that passes is no such answer. The owner
+commit with them. The owner reads the intentions that are due in their order,
+up to 32 at once and 256 KiB, at least one. It reads the next ones once the
+store has said something of each of these: that it is stored, that it is
+refused, or that the outcome is not known. One that the store refuses leaves
+the others of its read. One that finds no receipt ends it, and the reads go on
+with it once there is a receipt. One for more than 1,024 receivers waits for
+its turn among the messages to as many (record 0051). A deadline that passes
+is no such answer. The owner
 keeps at most 64 Wills without a final answer; past that the next ones wait in
 the store, and none is lost. There is no permanent row per historical client.
 
@@ -117,7 +123,7 @@ messages that are replaced while a new subscriber has yet to receive them) and
 one in number (`mqttiumd_max_stored_messages`), one for each receiver. Of
 each, seven eighths are for the ordinary messages and an eighth
 for the Wills, armed or pending. A Will counts its payload (65,535 bytes at
-most), its topic, the ClientID and the user of its client, and 1,024 bytes,
+most), its topic, the ClientID and the user of its client, and 1,280 bytes,
 and one in number.
 
 | Command | Compared with |
@@ -167,6 +173,7 @@ What follows from it:
   client that returns so empties its queue.
 - A CONNECT still waits behind its Will in three cases: the retained inventory
   has no room for it; it has more receivers than `mqttiumd_max_receivers`
-  allows (1,024 at most); or it has several
-  absent receivers and the last eighth has no room for the 256 bytes, and the
+  allows, which only a value written lower than the number of clients makes
+  possible; or it has several absent receivers and the last eighth has no room
+  for the 960 bytes, and the
   one in number, of each after the first.

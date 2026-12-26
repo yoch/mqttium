@@ -20,8 +20,12 @@ stored and retained messages, Wills and receivers, is set in the configuration
 file. The number of connections may be 1 to 1,000,000. By default it is that
 of the sessions, 4,096, or less if the open files that the system allows, or
 an eighth of the memory, hold fewer: `Limits::new` no longer brings a value to
-a bound of 128 or 4,096. More connections than sessions are never served. What
-derives from the connection limit still does, by the rule below;
+a bound of 128 or 4,096. More connections than sessions are never served. The
+window of a connection is a setting too (`max_inflight_messages`, twenty by
+default, record 0060): the ordinary inputs of the table below count as many
+places per connection as the window, not eight. The outgoing identifier
+bindings are now as many as the stored messages. What derives from the
+connection limit still does, by the rule below;
 `docs/product-tcp.md` has each setting, its default and its range.
 
 ## Context

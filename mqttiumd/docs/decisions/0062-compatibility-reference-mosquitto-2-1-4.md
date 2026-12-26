@@ -8,6 +8,13 @@ Mosquitto 2.1.4 while the bench was pinned to 2.0.21.
 holds the evidence. No code of the broker, public type, durable encoding
 or schema changes.
 
+Amended 26 December 2026, by the project owner (the two scenarios of
+the ninth exchange). A session may have twenty exchanges open, as on the
+reference (record 0061). The two scenarios are now
+`session/one-more-exchange-after-reconnection-v4` and `-v5`: twenty
+exchanges are left open, and one more is published. What each broker
+answers has not changed.
+
 ## Context
 
 Record 0049 names Mosquitto 2.0.21 as the broker the product is meant to

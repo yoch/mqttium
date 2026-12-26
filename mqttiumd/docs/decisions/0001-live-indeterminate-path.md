@@ -7,7 +7,8 @@ Applied by lots L1 (transitions), L3 (registry rows, oracle) and L4
 Amended by 0015 (record 0047): step 3 of scenario P1-02b is corrected there.
 
 Amended 26 December 2026, by the project owner (the connection that gets
-an answer; what keeps `ArmDeadline` behind its `Persist`).
+an answer; what keeps `ArmDeadline` behind its `Persist`; an identifier used
+again for another message).
 
 ## Context
 
@@ -91,6 +92,30 @@ client owes the copy (MQTT-4.4.0-1), and the copy is answered when it
 arrives. An answer sent earlier would free the Packet Identifier while the
 copy is on its way, and the next message under it could be taken for a copy:
 acknowledged, and never stored.
+
+### An identifier used again
+
+A PUBLISH on a connection that has not carried the exchange of its Packet
+Identifier may be a copy or another message: a client that lost its state
+counts its identifiers from the start again. It is a copy only if both are
+at QoS 2 and its retain flag, topic, application properties and payload
+are those of the exchange. A digest of 64 bits tells them (record 0055);
+it is stored with the exchange, so that a restart changes nothing. Any
+other one is a new message. The DUP flag decides nothing: it does not
+prove that an earlier copy was received (MQTT 5.0, 3.3.1.1). So a QoS 1
+PUBLISH sent again while its first copy is being stored is stored twice,
+which QoS 1 allows.
+
+A new message never gets the answer of the old exchange. The old exchange
+ends first, with no answer: at QoS 1 its command completes on its own; at
+QoS 2 it is released by a durable command, and the new message is admitted
+once that release is committed. While a release is under way, a PUBLISH
+from another connection waits for its end and is then a new message
+(MQTT-4.3.3-12).
+
+A PUBREL from another connection does not belong to an exchange whose
+admission has no answer yet: its client has no PUBREC of it. It is
+answered as one whose Packet Identifier is not found (MQTT-4.3.3-11).
 
 ## Consequences
 

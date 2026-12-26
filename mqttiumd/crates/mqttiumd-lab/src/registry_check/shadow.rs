@@ -11,7 +11,7 @@ use mqttiumd_core::contract::ids::{
     OperationId, SessionId,
 };
 use mqttiumd_core::contract::outcome::{CommitFacts, StoreOutcome, StoreReply};
-use mqttiumd_core::contract::packet::{AckReason, InboundPacket, OutboundFrame};
+use mqttiumd_core::contract::packet::{AckReason, InboundPacket, OutboundFrame, SharedBytes};
 
 /// The session whose exchanges are checked.
 pub const PRODUCER: SessionId = SessionId::new(1);
@@ -102,6 +102,9 @@ pub struct Exchange {
     pub last_publish: ConnectionGeneration,
     /// The connection of its latest PUBREL: the same for PUBCOMP.
     pub last_pubrel: Option<ConnectionGeneration>,
+    /// The payload of the PUBLISH that created it: the one part of a message
+    /// that changes in the alphabet.
+    pub payload: SharedBytes,
     pub admission: usize,
     pub releases: Vec<usize>,
     pub belief: Belief,
@@ -308,6 +311,32 @@ impl Shadow {
         self.conn.is_some() && packet == self.conn
     }
 
+    /// Whether the current connection carried a PUBLISH of the exchange of
+    /// `pid`, or there is none (guard `connection`).
+    pub fn published_here(&self, pid: u16) -> bool {
+        self.slots.get(&pid).is_none_or(|slot| {
+            self.conn
+                .is_some_and(|conn| slot.publish_conns.contains(&conn))
+        })
+    }
+
+    /// Whether a PUBLISH of `payload` on the current connection is another
+    /// message under the identifier of an exchange that has not ended
+    /// (record 0001, "An identifier used again").
+    pub fn another_message(&self, pid: u16, payload: &[u8]) -> bool {
+        self.slots.get(&pid).is_some_and(|slot| {
+            let here = self.conn == Some(slot.last_publish)
+                || (slot.last_pubrel.is_some() && slot.last_pubrel == self.conn);
+            let ends = matches!(
+                slot.belief,
+                Belief::ReleaseRequested
+                    | Belief::ReleasePending { .. }
+                    | Belief::ReleaseFenced { .. }
+            );
+            !here && (ends || slot.payload.as_slice() != payload)
+        })
+    }
+
     /// Whether the exchange of `pid` has no answer yet: its admission
     /// pending or its own answer held.
     pub fn unanswered(&self, pid: u16) -> bool {
@@ -451,14 +480,15 @@ impl Shadow {
                     }
                     match kind {
                         OpKind::Admit => {
-                            let (conn, order) = match input {
-                                Input::Packet {
-                                    connection,
-                                    ingress_order,
-                                    ..
-                                } => (*connection, *ingress_order),
-                                _ => (ConnectionGeneration::new(0), 0),
+                            let Input::Packet {
+                                connection: conn,
+                                ingress_order: order,
+                                packet: InboundPacket::Publish { payload, .. },
+                            } = input
+                            else {
+                                panic!("an admission without its PUBLISH");
                             };
+                            let (conn, order) = (*conn, *order);
                             match self.free.pop() {
                                 Some(index) => self.table[index] = Some(pid),
                                 None => self.table.push(Some(pid)),
@@ -471,6 +501,7 @@ impl Shadow {
                                     places: vec![(conn, order)],
                                     last_publish: conn,
                                     last_pubrel: None,
+                                    payload: payload.clone(),
                                     admission: op,
                                     releases: Vec::new(),
                                     belief: Belief::AdmissionPending { op },
@@ -541,6 +572,11 @@ impl Shadow {
                         );
                         match frame {
                             OutboundFrame::Pubrec { .. } => answered.push((pid, success)),
+                            // It answers no exchange.
+                            OutboundFrame::Pubcomp {
+                                reason: AckReason::PacketIdentifierNotFound,
+                                ..
+                            } => {}
                             OutboundFrame::Pubcomp { .. } => answered.push((pid, false)),
                             _ => {}
                         }
@@ -563,7 +599,10 @@ impl Shadow {
                 ..
             } => {
                 let pid = packet_id.get();
-                if let Some(slot) = self.slots.get_mut(&pid) {
+                // A PUBREL that finds the admission pending is not of it.
+                if let Some(slot) = self.slots.get_mut(&pid)
+                    && !matches!(slot.belief, Belief::AdmissionPending { .. })
+                {
                     slot.last_pubrel = Some(*connection);
                 }
                 let released = touched.is_some_and(|op| {
@@ -575,6 +614,17 @@ impl Shadow {
                         slot.belief,
                         Belief::AwaitPubrel | Belief::AnswerHeld { resent: true, .. }
                     )
+                {
+                    slot.belief = Belief::ReleaseRequested;
+                }
+            }
+            // The end of an exchange for another message, asked and not yet
+            // submitted for want of room.
+            Input::ReplaceExchange { packet_id, .. } => {
+                let pid = packet_id.get();
+                if !self.published_here(pid)
+                    && let Some(slot) = self.slots.get_mut(&pid)
+                    && slot.belief == Belief::AwaitPubrel
                 {
                     slot.belief = Belief::ReleaseRequested;
                 }

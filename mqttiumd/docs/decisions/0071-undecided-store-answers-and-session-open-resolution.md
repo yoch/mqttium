@@ -371,6 +371,12 @@ the capacity had come back at once.
   owed only while the flag of its cause is set; the retry deadline stays
   armed. With no Will waiting for a capacity, its release reads nothing: a
   healthy delivery tests one flag.
+- **To wait for a turn is no refusal.** A Will for more than 1,024
+  receivers may have to wait for the turn of the Wills among the messages
+  to as many (record 0051), and the journal says nothing of that wait. If
+  the store refuses it at its turn, it waits for the deadline or the
+  release as above, then goes behind the other Wills that wait for a turn.
+
 - **An over-approximation, never a miss.** The owner does not know the size
   of a retained value it replaces: every committed retained mutation counts
   as a release of references and bytes, and a read it owes finds the Will

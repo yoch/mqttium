@@ -32,7 +32,7 @@
     {
       "decision": "0001",
       "path": "docs/decisions/0001-live-indeterminate-path.md",
-      "sha256": "678d83aa12a96de0bd90efe9e71be44cae4a37495f8635912574c9f9295f52bd"
+      "sha256": "ab541ae0ec2330705b52df5018073cf0e3474e1ff370a49675c25321579e263e"
     },
     {
       "decision": "0002",
@@ -132,7 +132,7 @@
     {
       "decision": "0022",
       "path": "docs/decisions/0022-product-tcp-qos2.md",
-      "sha256": "8346bb6730087badffd1cb94471000cf5c097746097d6f17d1fe46ad114c060b"
+      "sha256": "fd3a27a6240f371b35c86063cd255a9ce202826727ecc6378386840b3c97ef9b"
     },
     {
       "decision": "0023",
@@ -142,12 +142,12 @@
     {
       "decision": "0024",
       "path": "docs/decisions/0024-receive-wire-progress.md",
-      "sha256": "ff201ddca5d1e39271a21dc730b613712b7ca3927e5f39c58c1ce324425be4dd"
+      "sha256": "5f4b0aac82275d32122efe480df7bdda0d8004a20695af13873b62cc4e29a4ec"
     },
     {
       "decision": "0025",
       "path": "docs/decisions/0025-exact-pubsub.md",
-      "sha256": "7220279d52c9925732d8ff392e89e3155d1d0c1cbf1f8ab42839a7330a44c87d"
+      "sha256": "88b4c361f19eab26443bc3d123eb057606c79def1396e9707725bdf8a788c83e"
     },
     {
       "decision": "0026",
@@ -192,7 +192,7 @@
     {
       "decision": "0034",
       "path": "docs/decisions/0034-durable-will.md",
-      "sha256": "df1e535c3601b5c041cd23aaeccd8a5ed0fc088aa23270137988188c71047a0a"
+      "sha256": "343721d9e4ee9fe2f11e13dcd059c370aa823cdbae46bd2f528a80a41dc5ee46"
     },
     {
       "decision": "0035",
@@ -252,7 +252,7 @@
     {
       "decision": "0046",
       "path": "docs/decisions/0046-input-backpressure.md",
-      "sha256": "9244d69f5fd4e4c97f2618e836fc33940d7508dcd1862efd6de951bec0efcd26"
+      "sha256": "e103e429401f656a66c73750592012cb4723fbd27e28324a34cedf85b1b646ba"
     },
     {
       "decision": "0047",
@@ -262,12 +262,12 @@
     {
       "decision": "0048",
       "path": "docs/decisions/0048-runtime-limits.md",
-      "sha256": "e9255f9a4896c635289f654512f48c93809a37cc3c43908f99a98efebd5edb98"
+      "sha256": "7b0140e9e2e3a89fa9a481deb19518500beea94cf580ad6fd7932e67b8d112de"
     },
     {
       "decision": "0049",
       "path": "docs/decisions/0049-functional-compatibility.md",
-      "sha256": "a38ff661d439256621975702cd61ddacc7ad8150a78d5df95e2ec9334a190edc"
+      "sha256": "ed47f196d3d6de189326ad8fe267ede2a5d8dbeeba87399e4c9dc07b7b21e5b4"
     },
     {
       "decision": "0050",
@@ -277,7 +277,7 @@
     {
       "decision": "0051",
       "path": "docs/decisions/0051-core-scaling-indexed-routing-and-credits.md",
-      "sha256": "96471c444f3eb2e399c46146915e8b6aefcaeb56de18e3a0e473643613aa8bd0"
+      "sha256": "3b7f11b487701622fefbcd1bf66dc360a494878fde4f0f15140ab9858df72ba5"
     },
     {
       "decision": "0052",
@@ -292,22 +292,22 @@
     {
       "decision": "0054",
       "path": "docs/decisions/0054-mosquitto-config-subset.md",
-      "sha256": "1b95137b18ec8a03779412481bda845c10b70d3e74d9d7969403e84ffcf87e31"
+      "sha256": "da8ebeadf14d90c0b414b11a745c4cdb8cc014be98aca7292b6ccc6db7d69bba"
     },
     {
       "decision": "0055",
       "path": "docs/decisions/0055-logstore-append-only-wal.md",
-      "sha256": "7049e1af8032140d3e0faff4987f96eec319902a59d326ef3e234dfac1d8c017"
+      "sha256": "a6afd2e402db5bdd1ab5598e4da5c7a3c922be77f51c23228be3052a2feadd14"
     },
     {
       "decision": "0056",
       "path": "docs/decisions/0056-claimed-publication-and-core-optimizations.md",
-      "sha256": "12b2e89bb39ba01abc9fdc0968ebd1f53b70b67383a5c9507e00ef6f1ec19428"
+      "sha256": "72af7f8647bcbf23629acdb955b39bb9722698029d7b0729bff7d14dfa7823ec"
     },
     {
       "decision": "0057",
       "path": "docs/decisions/0057-flatmap-direct-volatile-and-zero-alloc-framing.md",
-      "sha256": "c5a5250119286e694089f29148f1eee6adabbfc3c263441c8a2aa8263d53cf82"
+      "sha256": "eae2cdb8bf6e4c850e2a3388e903e9d5c506c6ec2eb55dd09189309b2d6f49ef"
     },
     {
       "decision": "0058",
@@ -322,17 +322,17 @@
     {
       "decision": "0060",
       "path": "docs/decisions/0060-reading-behind-a-waiting-publication.md",
-      "sha256": "fc9e909c467f6e61a7b8ef7260b871165aa54786c3383fcb48b2e943fabe9fb5"
+      "sha256": "098fb54602ba3451a42eab75ef943ca652ef2075384a243f36456c4f50c519a7"
     },
     {
       "decision": "0061",
       "path": "docs/decisions/0061-session-exchange-bound.md",
-      "sha256": "0b3718d3312eab1a9aa10f02366559ee335c738df36004eb93e1d4c3675c3ebf"
+      "sha256": "794ac9c99c2a583d1fbe05b75480ea6e522591acf023c8d320e33b2917922308"
     },
     {
       "decision": "0062",
       "path": "docs/decisions/0062-compatibility-reference-mosquitto-2-1-4.md",
-      "sha256": "64a06b8e99a8dab440828017a8922e7c171a0c4d14d56b368fe884e36de7cab5"
+      "sha256": "2163d0172717c3ed8d51e562a50dba5bd85f1c5d74866cc8d6347784ddf4ef7a"
     },
     {
       "decision": "0063",
@@ -347,12 +347,12 @@
     {
       "decision": "0065",
       "path": "docs/decisions/0065-lot9-refusals-fairness-and-atomic-fanout.md",
-      "sha256": "946b1753ba52a71ab8e7f08ffca19c1ab6903313c6d99798cde4f39782eefea7"
+      "sha256": "2e00a952e2c0cbe00d2d5f27fbb2e98cfaaa142c6af50c243c2a1bc86f6c9a20"
     },
     {
       "decision": "0069",
       "path": "docs/decisions/0069-concurrent-distinct-session-open-batching.md",
-      "sha256": "78572688d2922a8f72bc2df3bbff81cd473f41b1c9fc793d0d08872ac9a1f847"
+      "sha256": "d62119811f525230e8199b90317c1a34e2b291320cf5171d31c334223fb3eda4"
     },
     {
       "decision": "0070",
@@ -362,7 +362,7 @@
     {
       "decision": "0071",
       "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
-      "sha256": "22ebc739a7f30714f7b39efc6c25266aa9e23f43a2e2cb1978846f5aa1ccf582"
+      "sha256": "d334aac98961760fbcc824effcd12fd3f4f885a7a583ab28b799f3c3f73a8415"
     },
     {
       "decision": "0072",
@@ -377,7 +377,7 @@
     {
       "decision": "0074",
       "path": "docs/decisions/0074-requested-release-amendment.md",
-      "sha256": "94d0b99f49d9f4bcb914ec11aee99e38f81a0f7176f583ed974c0ac00944769b"
+      "sha256": "4852ac0223fe50ebdc2322ab2dcf3f319de7f0cbe06cbfe298624e1bdb123bf4"
     },
     {
       "decision": "0075",
@@ -387,7 +387,7 @@
     {
       "decision": "0076",
       "path": "docs/decisions/0076-half-closed-transport.md",
-      "sha256": "2276ffae857690b56c8e604603d2fde4913bec0450d70b1a8fea20acabf90537"
+      "sha256": "54cadabfee4bb8c9117ed3844d47c3821d9bb1a336d0fd46afc2d6f788693d75"
     },
     {
       "decision": "0077",
@@ -428,6 +428,11 @@
       "decision": "0084",
       "path": "docs/decisions/0084-claim-reading-follows-the-witness-code.md",
       "sha256": "47d923440c11cbde7799f40bafd17900f9c1620abe33a2b7bfdb918c8f87aa6f"
+    },
+    {
+      "decision": "0085",
+      "path": "docs/decisions/0085-message-contents-by-number.md",
+      "sha256": "9b638df858810518a6a04f241c03cfa9e0dae17e35ba4e7b4712bfd792a7ffc1"
     }
   ],
   "entries": [
