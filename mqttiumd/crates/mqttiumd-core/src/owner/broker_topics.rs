@@ -59,6 +59,12 @@ impl Owner {
             .unwrap_or_default()
     }
 
+    /// Whether `session` still has its subscription to `filter`.
+    #[must_use]
+    pub fn subscribes(&self, session: SessionId, filter: &SharedBytes) -> bool {
+        self.route_by_key.contains_key(&(session, filter.clone()))
+    }
+
     /// `changes` are to be applied to the subscriptions of `session`.
     pub(super) fn note_broker_readers(
         &mut self,

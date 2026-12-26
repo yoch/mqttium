@@ -57,6 +57,18 @@ fn changed(sys: &mut SysTree) -> Vec<String> {
         .collect()
 }
 
+/// A broker that follows another in one process counts what it carried itself.
+#[test]
+fn the_sums_are_those_since_the_start() {
+    let own = Traffic {
+        bytes_sent: 7,
+        packets_received: 1,
+        ..Traffic::default()
+    };
+    let before = figures().carried;
+    assert_eq!(before.plus(own).since(before), own);
+}
+
 /// Distinct figures, so that a value under another's name is seen.
 fn figures() -> Figures {
     Figures {

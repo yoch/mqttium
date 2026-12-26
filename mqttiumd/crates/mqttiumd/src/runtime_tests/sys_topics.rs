@@ -208,3 +208,46 @@ fn the_figures_follow_the_broker() {
         }
     });
 }
+
+/// A client that subscribes again and again before its turn comes has every
+/// value then, and no more waits for it than for one that asked twice.
+#[test]
+fn subscribing_again_and_again_makes_no_more_wait() {
+    with_runtime(1_024, |runtime, _| {
+        publishes(runtime);
+        let (reader, mut socket) = client(runtime, b"reader", 8);
+        subscribe(runtime, reader, "$SYS/#", 0);
+        assert_eq!(frame(runtime, &mut socket, PATIENCE).unwrap().0, 0x90);
+        messages(runtime, &mut socket, ALL);
+        let session = runtime.owner.session_for_connection(reader).unwrap();
+        let filter = SharedBytes::copy_from(b"$SYS/#", 6).unwrap();
+        for _ in 0..1_000 {
+            runtime.owe_present_values(vec![(session, filter.clone())]);
+            assert!(runtime.sys.readers.len() <= 2);
+        }
+        let mut read = std::collections::BTreeSet::new();
+        while let Some((header, body)) = frame(runtime, &mut socket, Duration::from_millis(200)) {
+            assert_eq!(header, 0x31);
+            read.insert(body[2..2 + usize::from(body[1])].to_vec());
+        }
+        assert_eq!(read.len(), ALL);
+        assert!(runtime.sys.readers.is_empty());
+    });
+}
+
+/// A subscription that ended while its values waited gets none of them.
+#[test]
+fn a_subscription_that_ended_is_owed_nothing() {
+    both_modes(|mode, runtime, _| {
+        publishes(runtime);
+        let (reader, mut socket) = client(runtime, b"reader", 8);
+        subscribe(runtime, reader, "$SYS/broker/uptime", 0);
+        assert_eq!(frame(runtime, &mut socket, PATIENCE).unwrap().0, 0x90);
+        messages(runtime, &mut socket, 1);
+        let session = runtime.owner.session_for_connection(reader).unwrap();
+        let ended = SharedBytes::copy_from(b"$SYS/broker/version", 19).unwrap();
+        runtime.owe_present_values(vec![(session, ended)]);
+        nothing_comes(runtime, &mut socket, mode);
+        assert!(runtime.sys.readers.is_empty(), "{mode}");
+    });
+}

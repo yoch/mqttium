@@ -19,10 +19,11 @@ use crate::events::{Events, LocalTallies};
 use crate::net::Traffic;
 use crate::wake::Wake;
 use crate::writer::StoredMessages;
+use mqttiumd_contract::ids::SessionId;
 use mqttiumd_contract::packet::{InboundPacket, SharedBytes};
 use mqttiumd_contract::pubsub::{LiveOrigin, Qos0DropReason, Qos0Origin};
 use mqttiumd_core::owner::{DelegatedQos0Batch, Population, ShardStepOutcome};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const PREFIX: &str = "$SYS/broker/";
@@ -179,6 +180,14 @@ fn shared(text: &str) -> SharedBytes {
     SharedBytes::copy_from(text.as_bytes(), text.len()).expect("no more than its own length")
 }
 
+/// A subscription that is owed the present values.
+pub(super) struct Reader {
+    session: SessionId,
+    filter: SharedBytes,
+    /// How many of the topics it has had its turn for.
+    past: usize,
+}
+
 /// The topics of the broker, and when they are read again.
 pub(crate) struct SysTree {
     /// `sys_interval`; `None`: 0, there are none.
@@ -188,13 +197,20 @@ pub(crate) struct SysTree {
     read_at: Instant,
     due: OwedInstant<{ DeadlineSource::SysTopics as u8 }>,
     pub(super) counts: Counts,
+    /// What the connections of the process had carried at the start: a program
+    /// may run one broker after another.
+    before: Traffic,
     /// The highest `clients/total` of a reading.
     maximum: u64,
     loads: [Load; FLOWS],
     /// Under the end of their name.
     topics: BTreeMap<String, Topic>,
-    /// The messages that go to the clients, in order.
+    /// The messages of a reading that go to the clients, in order.
     leaving: VecDeque<DelegatedQos0Batch>,
+    /// The subscriptions that are owed the present values, in turn. A message
+    /// is made when it leaves, so that what waits is bounded by the
+    /// subscriptions and has the last value.
+    pub(super) readers: VecDeque<Reader>,
     /// The records of `log_dest topic`.
     log: Option<ForTopics>,
 }
@@ -224,10 +240,12 @@ impl SysTree {
             read_at: now,
             due,
             counts: Counts::default(),
+            before: crate::net::carried(),
             maximum: 0,
             loads: [Load::default(); FLOWS],
             topics: BTreeMap::new(),
             leaving: VecDeque::new(),
+            readers: VecDeque::new(),
             log: None,
         }
     }
@@ -295,28 +313,73 @@ impl Runtime<'_> {
     /// the topics when their time has come and gives those that changed.
     #[inline]
     pub(super) fn sys_topics_at(&mut self, now: Instant) -> Result<(), Failure> {
-        if self.owner.broker_subscriptions() != 0 {
-            for (session, filter) in self.owner.take_new_broker_readers() {
-                let read = |topic: &&Topic| {
-                    let (filter, name) = (filter.as_slice(), topic.name.as_slice());
-                    mqttiumd_contract::topic::matches(filter, name)
-                };
-                for topic in self.sys.topics.values().filter(read) {
-                    let present = (self.owner).broker_message_to(session, &topic.name, &topic.text);
-                    self.sys.leaving.extend(present);
-                }
-            }
-            if !self.sys.leaving.is_empty() {
-                self.give_sys_messages()?;
-            }
+        let new = self.owner.take_new_broker_readers();
+        if !new.is_empty() {
+            self.owe_present_values(new);
+        }
+        if !self.sys.leaving.is_empty() {
+            self.give_sys_messages()?;
+        }
+        if !self.sys.readers.is_empty() {
+            self.give_present_values()?;
         }
         if self.sys.due.get().is_some_and(|due| due <= now) {
             self.read_sys_topics(now)?;
             self.give_sys_messages()?;
         }
-        let waits = !self.sys.leaving.is_empty() && self.owner.broker_subscriptions() != 0;
-        if !waits && self.sys.log.as_ref().is_some_and(|log| log.some.take()) {
+        if self.sys.leaving.is_empty() && self.sys.log.as_ref().is_some_and(|log| log.some.take()) {
             self.publish_records()?;
+        }
+        Ok(())
+    }
+
+    /// The subscriptions `new` are owed the present values, from the first.
+    #[cold]
+    pub(super) fn owe_present_values(&mut self, new: Vec<(SessionId, SharedBytes)>) {
+        let readers = &mut self.sys.readers;
+        readers.extend(new.into_iter().map(|(session, filter)| Reader {
+            session,
+            filter,
+            past: 0,
+        }));
+        // A client may ask again and again before its turn comes: the last
+        // time it asked is the one that counts.
+        if readers.len() > 2 * self.owner.broker_subscriptions() {
+            let mut kept = BTreeSet::new();
+            for reader in std::mem::take(readers).into_iter().rev() {
+                if self.owner.subscribes(reader.session, &reader.filter)
+                    && kept.insert((reader.session, reader.filter.clone()))
+                {
+                    readers.push_front(reader);
+                }
+            }
+        }
+    }
+
+    /// Gives the present values to the subscriptions that are owed them, each
+    /// in its turn. One whose message finds no place goes on at the next pass,
+    /// after the others.
+    #[cold]
+    fn give_present_values(&mut self) -> Result<(), Failure> {
+        while let Some(mut reader) = self.sys.readers.pop_front() {
+            if !self.owner.subscribes(reader.session, &reader.filter) {
+                continue;
+            }
+            while let Some(topic) = self.sys.topics.values().nth(reader.past) {
+                let (filter, name) = (reader.filter.as_slice(), topic.name.as_slice());
+                let present = mqttiumd_contract::topic::matches(filter, name)
+                    .then(|| {
+                        (self.owner).broker_message_to(reader.session, &topic.name, &topic.text)
+                    })
+                    .flatten();
+                if let Some(message) = present
+                    && self.give_sys_message(message)?.is_some()
+                {
+                    self.sys.readers.push_back(reader);
+                    return Ok(());
+                }
+                reader.past += 1;
+            }
         }
         Ok(())
     }
@@ -369,7 +432,7 @@ impl Runtime<'_> {
         let figures = Figures {
             owner: self.owner.population(),
             stored: self.writer.stored(),
-            carried: crate::net::carried(),
+            carried: crate::net::carried().since(self.sys.before),
             counts: self.sys.counts,
             dropped: self.events.copies_dropped(),
         };
@@ -385,29 +448,42 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// Each message goes to the shards of its receivers, or to the owner's queue
-    /// of live messages. One that finds no place for its effect waits, with
-    /// those that follow it, for the next pass.
+    /// Gives the messages of the last reading. One that finds no place waits,
+    /// with those that follow it, for the next pass; nobody waits for them once
+    /// the last subscription has ended.
     #[cold]
     fn give_sys_messages(&mut self) -> Result<(), Failure> {
+        if self.owner.broker_subscriptions() == 0 {
+            self.sys.leaving.clear();
+        }
         while let Some(message) = self.sys.leaving.pop_front() {
-            if let Some(shards) = self.shards.as_mut() {
-                shards.send_qos0(message);
-                continue;
-            }
-            match self.owner.step_shard_qos0(&message, None) {
-                ShardStepOutcome::Applied { .. } => {
-                    self.progress = self.progress.wrapping_add(1);
-                }
-                ShardStepOutcome::NeedCapacity(_) => {
-                    self.sys.leaving.push_front(message);
-                    break;
-                }
-                ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("core_exhausted")),
-                ShardStepOutcome::Fatal(_) => return Err(Failure::plain("core_fault")),
+            if let Some(message) = self.give_sys_message(message)? {
+                self.sys.leaving.push_front(message);
+                break;
             }
         }
         Ok(())
+    }
+
+    /// `message` goes to the shards of its receivers, or to the owner's queue of
+    /// live messages. It comes back if there is no place for its effect.
+    fn give_sys_message(
+        &mut self,
+        message: DelegatedQos0Batch,
+    ) -> Result<Option<DelegatedQos0Batch>, Failure> {
+        if let Some(shards) = self.shards.as_mut() {
+            shards.send_qos0(message);
+            return Ok(None);
+        }
+        match self.owner.step_shard_qos0(&message, None) {
+            ShardStepOutcome::Applied { .. } => {
+                self.progress = self.progress.wrapping_add(1);
+                Ok(None)
+            }
+            ShardStepOutcome::NeedCapacity(_) => Ok(Some(message)),
+            ShardStepOutcome::Exhausted(_) => Err(Failure::plain("core_exhausted")),
+            ShardStepOutcome::Fatal(_) => Err(Failure::plain("core_fault")),
+        }
     }
 }
 

@@ -74,6 +74,13 @@ impl Traffic {
         }
     }
 
+    /// What was carried since the sums were `before`.
+    #[must_use]
+    pub(crate) fn since(self, before: Self) -> Self {
+        let (now, before) = (self.fields(), before.fields());
+        Self::of(std::array::from_fn(|at| now[at].wrapping_sub(before[at])))
+    }
+
     #[must_use]
     pub(crate) fn plus(self, other: Self) -> Self {
         let (one, other) = (self.fields(), other.fields());
