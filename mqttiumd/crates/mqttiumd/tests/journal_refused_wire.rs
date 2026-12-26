@@ -417,14 +417,16 @@ fn at_audit_a_full_journal_ends_the_run() {
 }
 
 /// `logrotate` with the lines of a Mosquitto package: it moves the file, or
-/// a person removes it, and SIGHUP follows. The next records are in a new
+/// a person removes it, and SIGHUP follows, or SIGRTMIN, on which Mosquitto
+/// opens its logs again and nothing more. The next records are in a new
 /// file, the moved one is not touched any more, and no record is missing.
 #[test]
 fn a_journal_moved_away_is_left_at_the_next_sighup() {
-    for (log, kept) in [
-        ("log_type warning\n", true),
-        ("log_type all\n", true),
-        ("log_type all\n", false),
+    for (log, kept, hangup) in [
+        ("log_type warning\n", true, true),
+        ("log_type all\n", true, true),
+        ("log_type all\n", false, true),
+        ("log_type all\n", true, false),
     ] {
         let mut broker = Broker::start("moved", log);
         drop(Client::connect(broker.address, "before"));
@@ -438,11 +440,20 @@ fn a_journal_moved_away_is_left_at_the_next_sighup() {
         } else {
             std::fs::remove_file(broker.journal()).unwrap();
         }
-        broker.signal(Signal::SIGHUP);
-        until("the reload in a file at the path", || {
-            let filed = std::fs::read_to_string(broker.journal()).unwrap_or_default();
-            filed.contains("policy_reload_completed")
-        });
+        if hangup {
+            broker.signal(Signal::SIGHUP);
+            until("the reload in a file at the path", || {
+                let filed = std::fs::read_to_string(broker.journal()).unwrap_or_default();
+                filed.contains("policy_reload_completed")
+            });
+        } else {
+            let (signal, pid) = (nix::libc::SIGRTMIN(), broker.child.id());
+            let kill = std::process::Command::new("kill")
+                .args([format!("-{signal}"), pid.to_string()])
+                .status();
+            assert!(kill.unwrap().success());
+            until("a file at the path", || broker.journal().exists());
+        }
         let before = std::fs::read_to_string(&moved).unwrap_or_default();
         drop(Client::connect(broker.address, "after"));
         assert!(broker.stop().success(), "{}", broker.stderr.lock().unwrap());

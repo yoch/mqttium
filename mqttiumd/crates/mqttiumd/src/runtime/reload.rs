@@ -61,9 +61,10 @@ pub(crate) mod trace;
 #[derive(Default)]
 pub(super) struct Reload {
     pub(super) request: ReloadRequest,
-    /// SIGUSR1's and SIGUSR2's requests (`Requests`).
+    /// The requests of the other signals (`Requests`).
     pub(super) save: Asked,
     pub(super) tree: Asked,
+    pub(super) journal: Asked,
     pub(super) source: Option<Source>,
     /// The configuration the run uses for what a reload does not apply:
     /// the file as read at start-up, taken at the first reload. A
@@ -271,6 +272,7 @@ impl Reload {
             reload: self.request.clone(),
             save: self.save.clone(),
             tree: self.tree.clone(),
+            journal: self.journal.clone(),
         }
     }
 }
@@ -280,7 +282,8 @@ impl Runtime<'_> {
     /// else than a stop. SIGUSR1 is Mosquitto's order to write its database:
     /// the store writes what it has not written yet, or says that nothing
     /// waits. SIGUSR2 prints Mosquitto's subscriptions for its developers:
-    /// not done here, and the journal says so.
+    /// not done here, and the journal says so. SIGRTMIN opens the journal's
+    /// file again, as SIGHUP does, and nothing else.
     pub(super) fn answer_signals(&mut self) -> Result<(), Failure> {
         if self.reload.save.take() {
             self.writer.save_now();
@@ -292,6 +295,9 @@ impl Runtime<'_> {
                     json!({"details": {"signal": "SIGUSR2"}}),
                 )
                 .map_err(event_failure)?;
+        }
+        if self.reload.journal.take() {
+            self.events.reopen_file().map_err(event_failure)?;
         }
         self.reload_if_asked()
     }

@@ -1,12 +1,13 @@
 //! The signals the broker answers: SIGINT and SIGTERM stop the run; SIGHUP
 //! asks for a reload of the configuration, SIGUSR1 for what the store has
-//! not written yet, and SIGUSR2 for the subscriptions, which are not
-//! printed. The coordinator looks at these requests on its next turn.
+//! not written yet, SIGUSR2 for the subscriptions, which are not printed,
+//! and SIGRTMIN (Linux) for the journal's file to be opened again. The
+//! coordinator looks at these requests on its next turn.
 //!
 //! A program that owns its process (the executable) calls `block` in its
 //! main thread before it starts any other: every thread inherits the mask,
-//! and one waiting thread takes the signals (`sigwait`), so no handler runs
-//! inside an arbitrary thread and SIGHUP, SIGUSR1 and SIGUSR2 never take
+//! and one waiting thread takes the signals, so no handler runs inside an
+//! arbitrary thread and SIGHUP, SIGUSR1, SIGUSR2 and SIGRTMIN never take
 //! their default action (terminate).
 //!
 //! A program that embeds the broker keeps its own threads' signal masks:
@@ -14,7 +15,7 @@
 //! calling thread does not block SIGINT, SIGTERM and SIGHUP, the run
 //! installs a process-wide handler for these three instead: one taken by
 //! any thread of the process stops the run cleanly, SIGHUP included, and
-//! SIGUSR1 and SIGUSR2 stay the program's own. Such a program gets what
+//! the others stay the program's own. Such a program gets what
 //! the executable does by calling `block` before it starts any thread.
 //!
 //! A signal's disposition belongs to the process: the waiting thread or
@@ -38,6 +39,59 @@ fn answered() -> SigSet {
     set.add(Signal::SIGUSR1);
     set.add(Signal::SIGUSR2);
     set
+}
+
+/// The signals that `block` keeps for the waiting thread: those answered.
+#[cfg(not(target_os = "linux"))]
+fn kept() -> SigSet {
+    answered()
+}
+
+/// The signals that `block` keeps for the waiting thread: those answered,
+/// and every real-time one, since the binding has no name for SIGRTMIN
+/// alone. The others of these are taken and ignored.
+#[cfg(target_os = "linux")]
+fn kept() -> SigSet {
+    let (mut set, answered) = (SigSet::all(), answered());
+    for signal in Signal::iterator().filter(|&signal| !answered.contains(signal)) {
+        set.remove(signal);
+    }
+    set
+}
+
+/// Takes the signals kept, one after the other, for ever.
+#[cfg(not(target_os = "linux"))]
+fn wait_for_ever() -> std::io::Result<impl FnOnce() + Send> {
+    let set = kept();
+    Ok(move || {
+        loop {
+            // EINTR, or a signal outside the set: wait again.
+            if let Ok(signal) = set.wait() {
+                deliver(signal);
+            }
+        }
+    })
+}
+
+/// Takes the signals kept, one after the other, for ever: from a descriptor,
+/// which gives a real-time one by its number.
+#[cfg(target_os = "linux")]
+fn wait_for_ever() -> std::io::Result<impl FnOnce() + Send> {
+    let taken = nix::sys::signalfd::SignalFd::new(&kept())?;
+    Ok(move || {
+        loop {
+            // EINTR: wait again.
+            let Ok(Some(signal)) = taken.read_signal() else {
+                continue;
+            };
+            let number = signal.ssi_signo.cast_signed();
+            if let Ok(signal) = Signal::try_from(number) {
+                deliver(signal);
+            } else if number == nix::libc::SIGRTMIN() {
+                ROUTES.reopen_journal();
+            }
+        }
+    })
 }
 
 /// What a signal asks of a run that goes on: requests raised before it is
@@ -92,12 +146,14 @@ pub struct Requests {
     pub save: Request,
     /// SIGUSR2: the subscriptions, which this version does not print.
     pub tree: Request,
+    /// SIGRTMIN: the journal's file is opened again.
+    pub journal: Request,
 }
 
 impl Requests {
     /// Installs the coordinator's wake for each (`Request::install`).
     pub fn install(&self, wake: &Wake) {
-        for request in [&self.reload, &self.save, &self.tree] {
+        for request in [&self.reload, &self.save, &self.tree, &self.journal] {
             request.install(wake);
         }
     }
@@ -136,7 +192,16 @@ impl Registry {
             .retain(|(registered, _)| *registered != number);
     }
 
-    /// What the waiting thread or the handler does with `signal`.
+    /// What the waiting thread does with SIGRTMIN.
+    #[cfg(target_os = "linux")]
+    fn reopen_journal(&self) {
+        let routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, route) in routes.iter() {
+            route.asked.journal.raise();
+        }
+    }
+
+    /// What the waiting thread or the handler does with any other `signal`.
     fn deliver(&self, signal: Signal) {
         let routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
         for (_, route) in routes.iter() {
@@ -173,7 +238,7 @@ static HANDLER: OnceLock<Result<(), ()>> = OnceLock::new();
 /// # Errors
 /// The mask cannot be set.
 pub fn block() -> Result<(), &'static str> {
-    answered().thread_block().map_err(|_| "signal_mask")
+    kept().thread_block().map_err(|_| "signal_mask")
 }
 
 /// Delivers `signal` to the live runs of the process.
@@ -208,8 +273,8 @@ pub fn install(
     asked: &Requests,
 ) -> Result<Routed, &'static str> {
     let mask = SigSet::thread_get_mask().map_err(|_| "signal_mask")?;
-    // A program that blocks these three alone has them waited for: SIGUSR1
-    // and SIGUSR2 keep what it gave them.
+    // A program that blocks these three alone has them waited for: the others
+    // keep what it gave them.
     let waited = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]
         .into_iter()
         .all(|signal| mask.contains(signal));
@@ -225,15 +290,7 @@ pub fn install(
         let started = WAITER.get_or_init(|| {
             std::thread::Builder::new()
                 .name("mqttiumd-signals".into())
-                .spawn(|| {
-                    let set = answered();
-                    loop {
-                        // EINTR, or a signal outside the set: wait again.
-                        if let Ok(signal) = set.wait() {
-                            deliver(signal);
-                        }
-                    }
-                })
+                .spawn(wait_for_ever()?)
                 .map(drop)
         });
         started.as_ref().map_err(|_| "signal_handler")?;

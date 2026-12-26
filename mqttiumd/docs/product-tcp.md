@@ -1764,7 +1764,7 @@ claims, checked causal identities and storage budgets remain finite.
 
 ### Signals
 
-SIGINT and SIGTERM [stop the broker](#stopping-the-broker). Three others ask
+SIGINT and SIGTERM [stop the broker](#stopping-the-broker). Four others ask
 something of it while it serves, as they do of Mosquitto:
 
 | Signal | What the broker does |
@@ -1772,6 +1772,7 @@ something of it while it serves, as they do of Mosquitto:
 | SIGHUP | Opens the path of its journal file again if the file was moved, as `logrotate` does. Reads its configuration file again, and the [certificate and key](migration-from-mosquitto.md#certificates-read-again) of each TLS listener |
 | SIGUSR1 | Writes what its store has not written yet. In `volatile` mode with snapshots, an image, whatever the interval: `volatile_snapshot_saved`, with `forced` true, says that the file is whole and holds everything acknowledged before the signal. Otherwise nothing waits, and `save_without_effect` says why in `cause`: `each_change_is_on_disk` (`durable` and `log`), `store_in_memory_only` (no file to write), `snapshot_is_current` (nothing changed since the last image) |
 | SIGUSR2 | Nothing but the record `signal_not_served`. Mosquitto prints its subscriptions and retained topics for its developers |
+| SIGRTMIN (Linux) | Opens the journal's file again if it was moved, and nothing else |
 
 After SIGUSR1 the file of `volatile` mode may be copied, since each image
 replaces the last one whole. The files of `durable` and `log` modes are
@@ -1790,15 +1791,16 @@ The stop's closes cancel what is still queued on a connection, a busy or
 refusal CONNACK queued before the stop included.
 
 A program that embeds the broker must block the signals itself for SIGHUP to
-mean "reload" rather than "stop", and for SIGUSR1 and SIGUSR2 to reach the
+mean "reload" rather than "stop", and for the three others to reach the
 broker: it calls `mqttiumd::signals::block()` in its main thread before it
 starts any other thread and before the run, as the executable does, so that
 every thread inherits the mask and the broker's one waiting thread takes them.
 A run never changes the signal mask of a thread it did not start: when the
 calling thread has not blocked SIGINT, SIGTERM and SIGHUP, the run installs a
 process-wide handler for these three instead, and any of them, SIGHUP
-included, stops the run cleanly. SIGUSR1 and SIGUSR2 are then the program's
-own.
+included, stops the run cleanly. The others are then the program's own. On
+Linux `block()` keeps every real-time signal for the broker, which answers
+SIGRTMIN alone.
 
 The stop lasts as long as it advances. The listeners end first. Then its
 phases follow one another: the clients (their connections closed, the ends of
