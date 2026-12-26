@@ -20,11 +20,11 @@ mod shorten;
 pub mod sink;
 mod suspension;
 mod wall_time;
-pub(crate) use wall_time::day;
 pub(crate) use line::Line;
 pub(crate) use shorten::insert_text;
 use sink::{Sink, Target};
 use suspension::{Attendant, Repair, Suspension};
+pub(crate) use wall_time::day;
 
 /// The mode of a journal file: the broker's records are its own.
 const FILE_MODE: u32 = 0o600;

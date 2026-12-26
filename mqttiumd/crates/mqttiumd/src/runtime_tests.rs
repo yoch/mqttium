@@ -11505,6 +11505,7 @@ fn tls_test_client_on(
         policy: Some(security.policy),
         min_version: rustls::ProtocolVersion::TLSv1_3,
         places: net::Places::new(1),
+        websocket: None,
         handshake_timeout: crate::security::HANDSHAKE_TIMEOUT,
         limits: crate::net::TransportLimits::DEFAULT,
         clock: runtime.clock.clone(),
@@ -13175,6 +13176,8 @@ mod unread_output;
 mod wait_bound_oracle;
 #[path = "runtime_tests/wait_bound_registry.rs"]
 mod wait_bound_registry;
+#[path = "runtime_tests/websocket.rs"]
+mod websocket;
 #[path = "runtime_tests/wide_expiry.rs"]
 mod wide_expiry;
 #[path = "runtime_tests/wide_turns.rs"]

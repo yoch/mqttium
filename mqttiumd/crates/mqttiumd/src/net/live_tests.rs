@@ -113,6 +113,7 @@ impl Bench {
         };
         let task = Box::new(Task {
             core,
+            framing: Plain,
             clock: ticks_of(Arc::new(FakeClock::new(reading))),
             leftover: None,
             parser: Parser::default(),

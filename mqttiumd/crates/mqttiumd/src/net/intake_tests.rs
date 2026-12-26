@@ -36,11 +36,11 @@ pub(super) fn stopped_behind(length: usize) -> Vec<u8> {
 
 pub(super) const BEHIND: usize = 16;
 
-fn limits(limit: usize) -> (TransportLimits, Arc<InputRoom>) {
+pub(super) fn limits(limit: usize) -> (TransportLimits, Arc<InputRoom>) {
     limits_for(limit, PACKET_ROOM)
 }
 
-fn limits_for(limit: usize, longest: usize) -> (TransportLimits, Arc<InputRoom>) {
+pub(super) fn limits_for(limit: usize, longest: usize) -> (TransportLimits, Arc<InputRoom>) {
     let room = Arc::new(InputRoom::new(limit, longest));
     let limits = TransportLimits {
         room: Some(Arc::clone(&room)),
@@ -68,7 +68,8 @@ impl Side {
     fn before_its_connect(limits: &TransportLimits) -> Self {
         let (server, peer) = socket_pair();
         let pool = Reactors::shared().unwrap();
-        let (_, connection) = open_with(pool, server, Wake::new(), None, false, limits).unwrap();
+        let (_, connection) =
+            open_with(pool, server, Wake::new(), None, Wire::Tcp, limits).unwrap();
         Self {
             task: manual_task(&connection),
             connection,
@@ -359,6 +360,7 @@ fn a_silent_client_ends_when_others_need_its_room() {
             SHORT_RESTS_SUPPORTED,
             false,
             limits.clone(),
+            Plain,
         )
         .unwrap();
         connection.open_input(0);
@@ -464,7 +466,7 @@ fn an_end_for_room_comes_behind_what_the_store_takes() {
 }
 
 /// A CONNECT, whatever is in it, whose body has `length` bytes.
-fn connect(length: usize) -> Vec<u8> {
+pub(super) fn connect(length: usize) -> Vec<u8> {
     let mut bytes = whole(length);
     bytes[0] = 0x10;
     bytes

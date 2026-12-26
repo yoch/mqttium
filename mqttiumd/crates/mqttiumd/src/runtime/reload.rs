@@ -48,7 +48,7 @@ use serde_json::json;
 use super::{Failure, Request, Runtime, event_failure};
 use crate::auth::acl::{AclPolicy, AclRules};
 use crate::auth::gate::{ListenerAuth, ScopedPolicy};
-use crate::config::{ListenerTransport, ParsedConfig};
+use crate::config::{ListenerTransport, ParsedConfig, WebSocket};
 use crate::signals::{ReloadRequest, Request as Asked, Requests};
 
 #[cfg(feature = "model-trace")]
@@ -1487,6 +1487,21 @@ pub(crate) fn restart_required(old: &ParsedConfig, new: &ParsedConfig) -> Vec<&'
             .map(|l| l.max_connections)
             .eq(new.listeners.iter().map(|l| l.max_connections)),
         "max_connections",
+    );
+    check(
+        any(&|a, b| a.websocket.is_some() != b.websocket.is_some()),
+        "protocol",
+    );
+    let asks = |differs: fn(&WebSocket, &WebSocket) -> bool| {
+        pairs().any(|(a, b)| match (&a.websocket, &b.websocket) {
+            (Some(a), Some(b)) => differs(a, b),
+            _ => false,
+        })
+    };
+    check(asks(|a, b| a.origins != b.origins), "websockets_origin");
+    check(
+        asks(|a, b| a.request_bytes != b.request_bytes),
+        "packet_buffer_size",
     );
     check(old.io_threads != new.io_threads, "mqttiumd_io_threads");
     check(

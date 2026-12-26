@@ -452,6 +452,7 @@ fn prepare_listeners(
                 tls,
                 min_tls_version,
                 served,
+                websocket: listener.websocket.clone().map(Arc::new),
                 scope: listener.security.clone(),
                 versions: listener.versions,
                 max_connections: listener.max_connections,
@@ -550,6 +551,10 @@ fn listener_mode(listener: &ListenerRuntime) -> String {
             "TLS 1.2 and 1.3, no client certificate".to_owned()
         }
         (Some(_), _) => "TLS 1.3, no client certificate".to_owned(),
+    };
+    let transport = match listener.websocket {
+        Some(_) => format!("WebSocket on {transport}"),
+        None => transport,
     };
     let anonymous = listener.scope.allow_anonymous == Some(true);
     let passwords = listener.scope.password_file.is_some();

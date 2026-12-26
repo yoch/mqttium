@@ -9103,6 +9103,150 @@
         "witness": "74c3292d54e25417f5e729c3608088161d429a36234658a059eba44438042fb2",
         "mutant": "7df1637673ccb936ce2b1907a62303e8df4a0016388f9f138a43cf46db2ce4bf"
       }
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-6.0.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+        "test": "the_packets_stand_anywhere_in_the_frames",
+        "package": "mqttiumd",
+        "target": "websocket_wire",
+        "path": "the_packets_stand_anywhere_in_the_frames"
+      },
+      "assertion": "websocket-packets-in-binary-frames",
+      "mutant": {
+        "runtime": "websocket-packets-in-text"
+      },
+      "mutant_does": "The packets leave in WebSocket text frames",
+      "excludes": "Excludes a broker that sends its MQTT 5 packets in WebSocket text frames."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-6.0.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+        "test": "legacy_packets_stand_anywhere_in_the_frames",
+        "package": "mqttiumd",
+        "target": "websocket_wire",
+        "path": "legacy_packets_stand_anywhere_in_the_frames"
+      },
+      "assertion": "websocket-packets-in-binary-frames",
+      "mutant": {
+        "runtime": "legacy-websocket-packets-in-reserved"
+      },
+      "mutant_does": "The packets leave in WebSocket frames of the reserved opcode 3",
+      "excludes": "Excludes a broker that sends its MQTT 3.1.1 packets in data frames that are not binary."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-6.0.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+        "test": "a_text_frame_ends_the_connection",
+        "package": "mqttiumd",
+        "target": "websocket_wire",
+        "path": "a_text_frame_ends_the_connection"
+      },
+      "assertion": "websocket-text-frame-closes",
+      "mutant": {
+        "runtime": "websocket-text-read"
+      },
+      "mutant_does": "A WebSocket text frame is read as a binary one",
+      "excludes": "Excludes a broker that takes the packets of a WebSocket text frame on an MQTT 5 connection."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-6.0.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+        "test": "a_text_frame_ends_a_legacy_connection",
+        "package": "mqttiumd",
+        "target": "websocket_wire",
+        "path": "a_text_frame_ends_a_legacy_connection"
+      },
+      "assertion": "websocket-text-frame-closes",
+      "mutant": {
+        "runtime": "legacy-websocket-text-skipped"
+      },
+      "mutant_does": "A WebSocket text frame is passed over and the connection goes on",
+      "excludes": "Excludes a broker that ignores a WebSocket text frame on an MQTT 3.1.1 connection and keeps it open."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-6.0.0-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+        "test": "the_packets_stand_anywhere_in_the_frames",
+        "package": "mqttiumd",
+        "target": "websocket_wire",
+        "path": "the_packets_stand_anywhere_in_the_frames"
+      },
+      "assertion": "websocket-packets-across-frames",
+      "mutant": {
+        "runtime": "websocket-frame-tail-dropped"
+      },
+      "mutant_does": "What follows a whole packet in its WebSocket frame is dropped",
+      "excludes": "Excludes a broker that takes only the first of several MQTT 5 packets of one WebSocket frame."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-6.0.0-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+        "test": "legacy_packets_stand_anywhere_in_the_frames",
+        "package": "mqttiumd",
+        "target": "websocket_wire",
+        "path": "legacy_packets_stand_anywhere_in_the_frames"
+      },
+      "assertion": "websocket-packets-across-frames",
+      "mutant": {
+        "runtime": "legacy-websocket-packet-cut-refused"
+      },
+      "mutant_does": "A packet that goes on in the next WebSocket frame ends the connection",
+      "excludes": "Excludes a broker that refuses an MQTT 3.1.1 packet cut between two WebSocket frames."
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-6.0.0-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+        "test": "the_subprotocol_is_mqtt",
+        "package": "mqttiumd",
+        "target": "websocket_wire",
+        "path": "the_subprotocol_is_mqtt"
+      },
+      "assertion": "websocket-subprotocol-mqtt",
+      "mutant": {
+        "runtime": "websocket-subprotocol-unnamed"
+      },
+      "mutant_does": "The answer to a WebSocket request names no subprotocol",
+      "excludes": "Excludes a broker that opens the WebSocket connection of an MQTT 5 client without the name of the subprotocol."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-6.0.0-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/websocket_wire.rs",
+        "test": "the_subprotocol_of_a_legacy_client_is_mqtt",
+        "package": "mqttiumd",
+        "target": "websocket_wire",
+        "path": "the_subprotocol_of_a_legacy_client_is_mqtt"
+      },
+      "assertion": "websocket-subprotocol-mqtt",
+      "mutant": {
+        "runtime": "legacy-websocket-subprotocol-old"
+      },
+      "mutant_does": "The answer to a WebSocket request names the subprotocol `mqttv3.1`",
+      "excludes": "Excludes a broker that answers an MQTT 3.1.1 client with the subprotocol `mqttv3.1`."
     }
   ]
 }

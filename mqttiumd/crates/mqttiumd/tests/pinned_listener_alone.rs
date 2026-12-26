@@ -202,6 +202,7 @@ fn listener(transport: ListenerTransport, allow_anonymous: bool) -> ParsedListen
         },
         versions: mqttiumd::codec::Versions::default(),
         max_connections: None,
+        websocket: None,
     }
 }
 
