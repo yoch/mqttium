@@ -105,8 +105,7 @@ and 0066):
 
 | Option | Values | Default |
 | - | - | - |
-| `--io-threads N` | 0 to 32. `0` is the single-owner mode: the coordinator thread also does the network I/O, with no reactor thread; it serves plain TCP with `--delivery-shards 0` only, and is refused at start-up with TLS or delivery shards. `N >= 1` runs `N` reactor threads beside the coordinator (the threaded mode). The configuration file sets the same with `mqttiumd_io_threads N`; the command line wins | Single-owner for a plain TCP listener without delivery shards; otherwise the threaded mode, with as many reactor threads as the CPUs available, within 2 to 4 |
-| `--delivery-shards K` | 0 to 16. With `K >= 1`, deliveries to subscribers are served by `K` more threads, each the owner of the sessions it is given. **Experimental**: the readiness line says so; of the protocol between the threads only the inline-claim lease has a model (`models/inline-lease`), and the open conditions are listed in `docs/reception/open-conditions.md` | 0: one owner, the runtime of record 0044 |
+| `--io-threads N` | 0 to 32. `0` is the single-owner mode: the coordinator thread also does the network I/O, with no reactor thread; it serves plain TCP only, and is refused at start-up with TLS. `N >= 1` runs `N` reactor threads beside the coordinator (the threaded mode). The configuration file sets the same with `mqttiumd_io_threads N`; the command line wins | Single-owner for a plain TCP listener; otherwise the threaded mode, with as many reactor threads as the CPUs available, within 2 to 4 |
 | `--max-connections N` | 1 to 1,000,000; another value is refused. Each connection needs a session: a value above `global_max_clients` serves as many connections as that, with a start-up warning | That of `global_max_connections` below; 16 in a build with `test-hooks`, the profile of the earlier receptions |
 | `--stored-messages-limit LIMIT` | What the stored messages may take, a percentage or a size: `mqttiumd_stored_messages_limit` below | 25% |
 | `--event-level LEVEL` | `ops` writes lifecycle, refusal and fault records and counts every per-message observation in one `counters` record per second; `audit` writes every record, and the broker goes no further without it: the thread whose record it is waits for the journal file, and a file that refuses it ends the run. At `ops` the file has a thread of its own: neither a slow file nor a full one holds the broker or ends the run | `ops`; `audit` in a build with `test-hooks` |
@@ -123,10 +122,10 @@ in its `restart_required` record.
 | `mqttiumd_events_max_bytes` | Size of the event journal's file before it rotates to `.previous` | 16,777,216 bytes | 1,048,576 to 1,073,741,824 bytes | Raising keeps a longer history on disk, at up to twice the value; lowering rotates sooner and keeps less |
 | `mqttiumd_events_queue_bytes` | Records that wait for the event journal's file, while it is slow or refuses them, before it lacks the next ones and counts them. Not used at `mqttiumd_event_level audit`, where none waits | 1,048,576 bytes | 65,536 to 16,777,216 bytes, and `mqttiumd_events_max_bytes` at most | Raising keeps more records through a longer stall or a longer time without room, for up to twice as much memory while they wait; lowering loses some sooner |
 | `mqttiumd_log_checkpoint_bytes` | Size of the log of `mqttiumd_storage_mode log` before a checkpoint compacts it into a new image | 134,217,728 bytes | 16,777,216 to 1,073,741,824 bytes | Raising checkpoints less often, at the cost of more disk (while an image is written, the two segments may together reach four times the value, and the image comes on top) and a longer start-up replay; lowering bounds both, at the cost of more frequent image writes |
-| `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) and, with delivery shards, the registration of every shard's receipts, one bound for them all (`shard_startup_deadline`, `shard_receipt_registration_deadline`) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
+| `mqttiumd_startup_timeout` | Time the store may take to open, and the broker epoch to be written, without completing a step (pages checked, a row read, a record of the log replayed, 16 MiB of a new image synced) before the start is refused with `startup_deadline`, and bound of each later step of the start-up, each from its own start: a recovery page (`recovery_deadline`), the queued counts (`queued_counts_deadline`), the collection of closed receipts (`startup_collection_deadline`, from the last pass that removed some), the registration of the run's receipts (`receipt_registration_deadline`), the access policy's reconciliation (`startup_reconcile_deadline`, from the last page it read or session it ended) | 60 s | 10 to 600 s | A large store or a long `log` replay does not need it raised: it advances. Raising tolerates a disk that stops answering for longer; it also delays the refusal of a start-up that cannot end |
 | `mqttiumd_clock_timeout` | How long the machine has been up when the start waits no more for the civil clock to be set, after a restart of the machine and only if the store's last anchor knew that clock ([the broker's time](#the-brokers-time-record-0030)) | 60 s | 0 to 600 s; 0 never waits | Raising gives a slow network the time to set the clock of a machine without a battery; lowering opens the broker sooner, and a stop may then not be counted |
 | `mqttiumd_clock_trusted` | Says that the civil clock of this host is right when the broker starts: a stop is then counted, and the start does not wait ([the broker's time](#the-brokers-time-record-0030)) | `false` | `true` or `false` | `true` is for a host without a hardware clock whose time is set by something else than systemd-timesyncd, and for a container on such a host, or where `session_clock_stop_not_counted` comes at each start. If that clock is wrong all the same, sessions and messages may expire early, by its error |
-| `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, the delivery shards and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer. Keep it longer than `mqttiumd_credit_timeout`: the end of a connection may wait that long for what its client sent before it |
+| `mqttiumd_stop_timeout` | Time a phase of the stop may take without completing a step (a connection closed, a command committed, 16 MiB of the last image synced) before it is given up and the stop reported incomplete (`shutdown_incomplete`): the clients, then their transports, and the store | 60 s | 5 to 600 s | Many clients or a large final image do not need it raised: the stop advances. Raising tolerates a disk that stops answering for longer; it also delays the exit of a broker whose store does not answer. Keep it longer than `mqttiumd_credit_timeout`: the end of a connection may wait that long for what its client sent before it |
 | `mqttiumd_connect_timeout` | Time from a connection's acceptance, or on a TLS listener from the start of its handshake, to the reception of its CONNECT, and then, from the instant the broker takes that CONNECT, the budget of what the broker does for it until its CONNACK enters the connection's output, judged at the start of the broker's first turn past it; a connection still pending past either is closed (`connect_deadline`, or `server_busy` after a busy CONNACK). The session open's prompt resolution waits a third of it, and at most the fixed 10 s resolution delay (from a CONNECT timeout of 30 s up it is that delay), and a CONNECT past it is never advanced: with no takeover begun for it (no live connection of its ClientID selected for closure), one whose password check or its verdict, reload hold, Will lookup or session open not yet with the owner still waits is answered Server busy at it; one whose takeover began, or whose open was planned or may still commit in the store, is closed without a CONNACK | 3 s | 1 to 60 s | Raising lets a burst of reconnections on a slow disk complete, at the cost of holding unauthenticated connections longer; lowering closes slow or silent clients sooner. A CONNECT for which a takeover began has that budget extended once by a fixed 2 s (the close-flush fallback of the connection it replaces), the total measured from the take, with no part of it reserved for the store |
 | `mqttiumd_credit_timeout` | Silence of the broker (no credit returned, no store answer applied) a publication waiting for a credit tolerates before its connection is closed (`input_capacity`); also how long the end of a connection waits, without progress, for the packets received before it | 5 s | 1 to 60 s | Raising keeps a publisher waiting through a longer store stall; lowering closes it sooner, its session kept, and gives up sooner what a client sent just before it left |
 | `mqttiumd_partial_packet_timeout` | Time a packet a client has started may wait without a byte of it arriving: past it the connection ends (`partial_packet_timeout`). Each byte starts the time again, so a client on a slow link sends a long packet whole. On TLS, a record a client has started has the same time, whatever its Keep Alive, 0 included; one that brings nothing to a packet does not start the time of that packet again. When other clients wait for the memory that its packets hold, it has 5 s and 1 s more for each 32 KiB that it sends (`packet_room_needed`, see `mqttiumd_transit_messages_limit`). A CONNECT must also be whole within `mqttiumd_connect_timeout` of the accept, however it advances | 60 s | 1 to 3,600 s | Raising serves clients whose link stops for longer in the middle of a packet; lowering frees sooner what a client that disappeared had begun to send. It does not change the fixed 5 s for which a deadline charged to the peer waits while what the peer sent is read (see [Bounds and transport](#bounds-and-transport)) |
@@ -148,8 +147,7 @@ in its `restart_required` record.
 | `mqttiumd_max_wills` | Wills, those of the connected clients included; past it a CONNECT with a Will is refused (0x97, or return code 3 in MQTT 3.1.1). At most an eighth of `mqttiumd_max_stored_messages` | 1 for each client of `global_max_clients`, 4,096 at least | 1 to 1,000,000 | Raising lets more clients have a Will |
 | `mqttiumd_max_receivers` | Receivers of one message, and subscribers of one filter. A message for more is delivered to none: at QoS 1 or 2 the connection of its publisher is closed (DISCONNECT 0x97 in MQTT 5), at QoS 0 there is one `qos0_dropped` record. A SUBSCRIBE of one more client to the same filter is refused (0x97, or 0x80 in MQTT 3.1.1) | 1 for each client of `global_max_clients`: no message has too many | 1 to 1,000,000 | Lowering bounds what one publication may cost |
 
-These nine say what the broker holds at most. The address space they reserve is that of a broker without delivery shards; each
-shard (`--delivery-shards`) reserves half as much again.
+These nine settings bound what the broker holds.
 `global_max_clients 100000` alone is enough to serve so many clients: the
 subscriptions, the stored messages and the Wills left out follow it. A
 setting left out whose default would pass one that is written is lowered to
@@ -259,9 +257,7 @@ three equal parts: the messages at QoS 0 that wait for the turn of their
 client, those at QoS 1 and 2 loaded from the store to be sent, and the packets
 that arrive and are not whole yet. It is a percentage of the memory of the
 machine, or of its container, or a size, written as above. Where it is not
-written, it is 9%, and never less than 12 MiB, for each delivery shard if there
-are any; it is 192 MiB where the system does not tell its memory. With delivery
-shards, each has an equal share of the two first parts.
+written, it is 9%, with a minimum of 12 MiB. The default is 192 MiB if the system does not report its memory.
 
 The packets that arrive count from their first byte until the broker has taken
 them: stored, answered or refused. Those that were read at once, 32 KiB at most,
@@ -285,9 +281,7 @@ quarter: what it has counts with the long packets from then on. What has no
 place in their three quarters is missing in the quarter until some of it ends.
 
 A packet of 9 bytes at most neither counts nor waits, so an acknowledgement or a
-PINGREQ always passes. Known limit: with delivery shards, a longer
-acknowledgement, one that has properties, does not count from the end of its
-packet to its shard.
+PINGREQ always passes.
 
 On TLS a record can be read only once it is whole. One that has begun counts what
 the broker needs to keep it, its length or 24 KiB at most, until it is whole, and
@@ -467,9 +461,8 @@ with `store_format_unsupported`, its `format` and those that this version
 the reverse, with `security_policy_mismatch`.
 
 **Serving modes.** When neither the command line nor the configuration
-file sets the I/O threads, a plain TCP listener without delivery shards is
-served in the single-owner mode, and a TLS listener or a run with delivery
-shards in the threaded mode. A setting always wins. At the rates measured
+file sets the I/O threads, plain TCP uses the single-owner mode and TLS uses the
+threaded mode. An explicit setting takes precedence. At the rates measured
 for this choice (5,000 to 40,000 messages per second) the single-owner mode
 spends less CPU per delivered message and wakes fewer times per idle
 PINGREQ; the threaded mode keeps a higher peak throughput, mostly for bulk
@@ -477,8 +470,7 @@ large payloads. Choose `--io-threads N` (`N >= 1`) for the highest peak
 throughput, or to keep the earlier default. The readiness line names the
 mode and why it was chosen, for example
 `io=single-owner experimental (default for plain TCP)`,
-`io=threaded (default with TLS)`, `io=threaded (default with delivery
-shards)` or `io=threaded (set)`; the `ready` event records the mode in
+`io=threaded (default with TLS)` or `io=threaded (set)`. The `ready` event records the mode in
 `single_owner`. The single-owner mode is still marked **experimental**: its
 pass, its wait and the wake of its owner have no model
 (`models/reactor-wake/README.md`, "Not covered"), and its open conditions
@@ -508,13 +500,11 @@ A stop asked for meanwhile is heard at the next step: the start ends with
 `startup_cancelled`, and no epoch is opened after it. Each later step of the start-up that
 waits for the store (a recovery page, the queued counts, the collection of closed
 receipts, the registration of the run's receipts, the access policy's
-reconciliation, and with delivery shards the registration of every
-shard's receipts, one bound for them all) has the same bound from its own
+reconciliation) has the same bound from its own
 start, or from its last progress for the two whose work grows with the store
 (the closed receipts and the reconciliation), and its own refusal (`recovery_deadline`, `queued_counts_deadline`,
 `startup_collection_deadline`, `receipt_registration_deadline`,
-`startup_reconcile_deadline`, `shard_startup_deadline` or
-`shard_receipt_registration_deadline`).
+`startup_reconcile_deadline`).
 `mqttiumd_startup_timeout` sets the bound (60 s by default, settable from 10
 to 600 s).
 With an available journal, every refusal, at start-up or while serving,
@@ -523,10 +513,7 @@ before the journal is open (an unreadable configuration, a journal file
 that cannot be opened) cannot be journalled and is printed only. The
 run's own result survives the writer's shutdown: the first refusal's code
 is the one the run returns and the process prints (`mqttiumd refused: ...`)
-before it exits with status 2. One exception: a delivery shard left
-running at the stop (`shard_shutdown_deadline`, journalled as
-`shutdown_incomplete`) is the run's result, and an earlier failure is
-journalled before it as a refusal.
+before it exits with status 2.
 The writer is then waited for as in any stop (below, "Stopping the
 broker"). One given up is journalled after the refusal as
 `shutdown_incomplete` (`writer_deadline`, outcome unknown), and no `stopped`
@@ -1028,8 +1015,7 @@ client that reads is never slowed. Known limit: the room is read when the
 packets are taken, not reserved. A connection whose output has room may
 send up to the packets of one visit (32, or 256 PUBRELs and PUBRECs)
 while, in the same turn and before their answers are dispatched, other
-frames to that same connection (QoS 0 deliveries, or a delivery shard's
-writes) take that room: those answers then wait in the effect box, at most
+frames to that same connection (QoS 0 deliveries) take that room. Those answers then wait in the effect box, at most
 the packets of that one visit, once per connection, until that client
 reads or leaves. Reserving each answer's place in the connection's own
 output when its packet is taken, deliveries seeing the room less those
@@ -1043,11 +1029,7 @@ outgoing delivery table of 65,536 entries: one
 entry for every reference the durable account admits. A restart gives an entry
 to each stored delivery already claimed for its client; those still queued stay
 in the store until their session has room to send them.
-A delivery shard binds the packet identifier of each QoS 1 or 2 PUBLISH and each
-PUBREL it sends to its delivery, until the client has answered it: at most
-65,536 bindings in each shard, whatever `--max-connections`, since each names a
-distinct live delivery. The coordinator has none: its own table finds the
-delivery by its packet identifier. A binding is not a place of the PUBLISH
+The coordinator finds each delivery by its packet identifier. A binding does not occupy a place in the PUBLISH
 window: PUBRELs a resumed session is sent again take none of the new
 connection's window, so one connection may hold more bindings than its window.
 QoS 0 messages have
@@ -1387,9 +1369,7 @@ absent session, but may wait for older messages of its topic, as said below. A
 Will, whatever its QoS, reaches the connected sessions that get it at QoS 0 by
 the same path, once its command is committed: a crash cannot send it twice. It
 goes to the connection that a session had when the Will was given to the store:
-a client that reconnects before the commit does not get it. With delivery
-shards, a session that comes back counts as absent until its CONNACK is queued:
-its copy then comes before the live messages.
+a client that reconnects before the commit does not get it.
 
 ### The order of QoS 0 messages, and what may be lost
 
@@ -1728,14 +1708,13 @@ work is not rearmed unconditionally, and work notifications are not lost: a
 session whose notification finds the ordinary lane full is kept until there
 is room. No periodic scan looks for work.
 
-Without delivery shards the coordinator does not wake periodically: it waits
+The coordinator does not wake periodically: it waits
 for a signal of a producer (a transport, the writer, a reactor timer) or for
 the earliest deadline it owes (connection deadlines, session expiries, the
 clock checkpoint, throttled receipt maintenance, the Will
 inventory read and the message-expiry sweep while one is owed, the counters
 summary). The only bounded re-check is the boot-time timer's fallback
-(`session_timer_fallback`). With delivery shards (`--delivery-shards`, K > 0)
-the coordinator keeps a 20 ms tick.
+(`session_timer_fallback`).
 
 Correlations/stamps reject stale pages after finish, consumption or takeover.
 The start checks every stored row, and each page of work the rows that it
@@ -1812,7 +1791,7 @@ SIGRTMIN alone.
 The stop lasts as long as it advances. The listeners end first. Then its
 phases follow one another: the clients (their connections closed, the ends of
 their sessions and the commands already accepted committed), the transports,
-the delivery shards, and the store with its last image (`log` and `volatile`
+and the store with its last image (`log` and `volatile`
 modes); the journal has a `shutdown_step` for each one complete. A phase
 is given up once it has completed no step for `mqttiumd_stop_timeout`
 (60 s by default, settable from 5 to 600 s); one that waits for a store
@@ -1834,7 +1813,7 @@ DISCONNECT discarded. So is the end of a session whose interval had passed.
 
 A phase given up is reported by `shutdown_incomplete`, whose `code` names it
 (`pending_or_unknown` for the clients, `socket_deadline`,
-`boot_timer_deadline`, `shard_deadline`, `writer_deadline`); the next ones
+`boot_timer_deadline`, `writer_deadline`); the next ones
 follow all the same, no `stopped` record is written and the exit status is 2.
 Nor is one written when the broker stops because it failed while it served: it
 then commits no end at all.
@@ -1867,8 +1846,7 @@ the folders of Mosquitto (`mosquitto-paths.conf`).
 
 The broker also answers a watchdog (`WatchdogSec`), which our unit does not ask
 for and Mosquitto's does: its main loop says that it is alive twice in that
-time, and at each step of the image that it writes itself (`volatile` mode
-without delivery shards), so that a long one is not taken for a broker that
+time, and at each step of the image that it writes itself (`volatile` mode), so that a long one is not taken for a broker that
 hangs. With `mqttiumd_event_level audit`, a loop that waits for a slow disk to
 take a line of the journal says nothing meanwhile: 3 minutes, as in
 Mosquitto's unit, leave room for that, and a few seconds do not.
@@ -2563,8 +2541,7 @@ inventory, when a stored delivery ends, a retained value is cleared or replaced,
 a QoS 2 exchange is released;
 one refused for the receipt window when receipts are collected. A reconnect of its
 ClientID waiting behind it is then answered within the CONNECT deadline. A fenced
-Will keeps the delay. A retained value removed by message expiry, and a delivery
-finished by a delivery shard, are not observed: such a release waits for the retry
+Will keeps the delay. The broker does not observe a retained value removed by message expiry here. Such a release waits for the retry
 deadline.
 The Wills are read in the order in which their clients connected, in passes over
 those there were when the pass began: newer clients that keep dying do not hold
