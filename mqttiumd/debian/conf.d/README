@@ -1,0 +1,9 @@
+Every file of this folder whose name ends in .conf is read after
+/etc/mqttiumd/mqttiumd.conf, in alphabetical order, in the same format. For
+instance, listener.conf:
+
+listener 1883
+password_file /etc/mqttiumd/passwords
+
+`mqttiumd check-config /etc/mqttiumd/mqttiumd.conf` says what is wrong, and
+`systemctl reload mqttiumd` applies what can change while the broker serves.

@@ -1,0 +1,24 @@
+Source: mqttiumd
+Section: net
+Priority: optional
+Maintainer: Yoch Melka <795960+yoch@users.noreply.github.com>
+# Cargo and the compiler of rust-toolchain.toml come from rustup: no release of
+# Debian has them yet.
+Build-Depends: debhelper-compat (= 13), dh-sequence-installsysusers, python3
+Standards-Version: 4.7.2
+Homepage: https://github.com/yoch/mqttium
+Vcs-Browser: https://github.com/yoch/mqttium/tree/main/mqttiumd
+Vcs-Git: https://github.com/yoch/mqttium.git
+Rules-Requires-Root: no
+
+Package: mqttiumd
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: MQTT 5.0 and 3.1.1 broker
+ A broker for the MQTT protocol, which reads the configuration, the password
+ files and the access files of Mosquitto.
+ .
+ The service is not started at the installation, so that it never takes the
+ port of a broker that already serves:
+ .
+  systemctl enable --now mqttiumd

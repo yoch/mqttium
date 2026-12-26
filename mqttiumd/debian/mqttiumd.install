@@ -1,0 +1,3 @@
+target/release/mqttiumd usr/bin
+service/mqttiumd.conf etc/mqttiumd
+debian/conf.d/README etc/mqttiumd/conf.d
