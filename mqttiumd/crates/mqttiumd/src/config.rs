@@ -34,9 +34,10 @@ pub const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_CONFIG_LINES: usize = 4_096;
 /// The directives that set a `SecurityScope`: that of the listener they
 /// follow with `per_listener_settings true`.
-const SECURITY_RULES: [&str; 8] = [
+const SECURITY_RULES: [&str; 9] = [
     "allow_anonymous",
     "password_file",
+    "plugin",
     "plugin_opt_password_file",
     "acl_file",
     "plugin_opt_acl_file",
@@ -380,6 +381,12 @@ struct Accumulator {
     /// default one). Each file begins without one, and an included file
     /// leaves that of the file which includes it.
     current: Option<usize>,
+    /// The last `plugin` line of this file while it waits for its file: its
+    /// report, the directive that its option is read as, and the listener it
+    /// stands under (`security_listener`).
+    plugin: Option<(usize, &'static str, Option<usize>)>,
+    /// The password and access files that a plugin gave, with their listener.
+    plugin_files: Vec<(Option<usize>, &'static str)>,
     /// `user`: the account root drops to.
     user: Option<String>,
     /// `per_listener_settings`: the security settings belong to the
@@ -433,6 +440,13 @@ impl Accumulator {
     fn listener(&mut self) -> &mut ListenerAcc {
         self.default_listener();
         &mut self.listeners[self.current.unwrap_or(0)]
+    }
+
+    /// The listener whose security scope the directives read now apply to:
+    /// none with `per_listener_settings false`, where it is the broker's.
+    fn security_listener(&self) -> Option<usize> {
+        self.per_listener_settings
+            .then(|| self.current.unwrap_or(0))
     }
 
     /// The security scope the directives read now apply to: the current
@@ -670,11 +684,11 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                 );
                 for entry_path in entries {
                     acc.included_files += 1;
-                    let current = acc.current.take();
+                    let (current, plugin) = (acc.current.take(), acc.plugin.take());
                     if let Err(err) = parse_file(acc, &entry_path, depth + 1) {
                         acc.errors.push(err);
                     }
-                    acc.current = current;
+                    (acc.current, acc.plugin) = (current, plugin);
                 }
             }
             _ => {
@@ -750,7 +764,7 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 line_no,
                 directive,
                 DirectiveStatus::Blocking,
-                "per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, allow_zero_length_clientid, auto_id_prefix)",
+                "per_listener_settings must precede every security setting (allow_anonymous, password_file, acl_file, plugin, allow_zero_length_clientid, auto_id_prefix)",
             ),
             Some(false) if acc.per_listener_settings => acc.record(
                 path,
@@ -1064,7 +1078,7 @@ fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             Some(v) => {
                 acc.scope().allow_anonymous = Some(v);
                 if !v {
-                    let listener = acc.per_listener_settings.then(|| acc.current.unwrap_or(0));
+                    let listener = acc.security_listener();
                     acc.anonymous_off.push((acc.reports.len(), listener));
                 }
                 acc.record(
@@ -2532,33 +2546,78 @@ pub const STORE_SUFFIX: &str = ".mqttiumd.sqlite";
 /// plugins Mosquitto ships, whose `plugin_opt_password_file` and
 /// `plugin_opt_acl_file` are read as `password_file` and `acl_file`. Any
 /// other plugin is left to the authentication family, which refuses it.
+///
+/// In Mosquitto a file belongs to the listener of its `plugin` line, and
+/// several files of one listener are asked in turn. Here an option is taken
+/// only when it cannot be about another listener or beside another file: the
+/// last `plugin` line of its own file is the plugin that reads it, still
+/// waits for its file, and stands under the same listener.
 fn directive_plugin(acc: &mut Accumulator, line: &Line<'_>) -> bool {
-    let as_directive = match line.directive {
+    let listener = acc.security_listener();
+    let refused = |acc: &mut Accumulator, reason: String| {
+        let status = DirectiveStatus::Blocking;
+        acc.record(line.path, line.line_no, line.directive, status, reason);
+        true
+    };
+    let twice = |reads| format!("`{reads}` is given twice, once by a plugin: keep one");
+    let reads = match line.directive {
         "plugin" | "global_plugin" => {
-            let name = Path::new(line.rest)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            let reads = match name {
-                "mosquitto_password_file.so" => "password_file",
-                "mosquitto_acl_file.so" => "acl_file",
+            let name = Path::new(line.rest).file_name();
+            let reads = match name.and_then(|name| name.to_str()) {
+                Some("mosquitto_password_file.so") => "password_file",
+                Some("mosquitto_acl_file.so") => "acl_file",
                 _ => return false,
             };
-            acc.record(
-                line.path,
-                line.line_no,
-                line.directive,
-                DirectiveStatus::Equivalent,
-                format!("{name}: its `plugin_opt_{reads}` is read as `{reads}`"),
+            acc.security_set = true;
+            if line.directive == "global_plugin" && acc.per_listener_settings {
+                acc.plugin = None;
+                return refused(
+                    acc,
+                    format!(
+                        "with `per_listener_settings true`, a `global_plugin` is about every listener, which is not supported: write `{reads}` under each `listener` instead"
+                    ),
+                );
+            }
+            // Refused until its file is read.
+            acc.plugin = Some((acc.reports.len(), reads, listener));
+            return refused(
+                acc,
+                format!(
+                    "requires `plugin_opt_{reads}` below it, in the same file and under the same listener"
+                ),
             );
-            return true;
         }
         "plugin_opt_password_file" => "password_file",
         "plugin_opt_acl_file" => "acl_file",
+        old if acc.plugin_files.contains(&(listener, old)) => return refused(acc, twice(old)),
         _ => return false,
     };
+    let Some((report, _, _)) = acc
+        .plugin
+        .take()
+        .filter(|&(_, plugin, under)| (plugin, under) == (reads, listener))
+    else {
+        return refused(
+            acc,
+            format!(
+                "requires above it, in the same file and under the same listener, a `plugin` line of `mosquitto_{reads}.so` that has no file yet"
+            ),
+        );
+    };
+    let scope = acc.scope();
+    let given = match reads {
+        "password_file" => scope.password_file.is_some(),
+        _ => scope.acl_file.is_some(),
+    };
+    if given {
+        return refused(acc, twice(reads));
+    }
+    acc.reports[report].status = DirectiveStatus::Equivalent;
+    acc.reports[report].reason =
+        format!("mosquitto_{reads}.so: its `plugin_opt_{reads}` is read as `{reads}`");
+    acc.plugin_files.push((listener, reads));
     let translated = Line {
-        directive: as_directive,
+        directive: reads,
         ..*line
     };
     directive_auth(acc, &translated) || directive_acl(acc, &translated)
@@ -3827,6 +3886,113 @@ log_dest file ./events.jsonl
             "listener 1883 127.0.0.1\nallow_anonymous true\nplugin /usr/lib/x/mosquitto_dynamic_security.so\n",
         );
         assert!(!report.ok);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A password or access file in the plugin form belongs to one listener,
+    /// that of its `plugin` line: a file where it could belong to another one,
+    /// to every one, or come beside a second one is refused.
+    #[test]
+    fn a_plugin_and_its_file_stand_together_under_one_listener() {
+        let dir = temp_dir("plugin-listener");
+        fs::create_dir(dir.join("inc")).unwrap();
+        let own = "per_listener_settings true\n";
+        let (a, b) = ("listener 1884 127.0.0.1\n", "listener 1885 127.0.0.1\n");
+        for (old, other) in [("password_file", "acl_file"), ("acl_file", "password_file")] {
+            for name in ["f", "g"] {
+                fs::write(dir.join(name), "").unwrap();
+            }
+            let plugin = format!("plugin /usr/lib/mosquitto/mosquitto_{old}.so\n");
+            let other = format!("plugin /usr/lib/mosquitto/mosquitto_{other}.so\n");
+            let (option, plain) = (format!("plugin_opt_{old} f\n"), format!("{old} g\n"));
+            fs::write(dir.join("inc").join("a.conf"), &option).unwrap();
+            let together = "in the same file and under the same listener";
+            // The file, and the reason of its refusal; or the listeners that
+            // have the plugin's file.
+            for (body, expected) in [
+                (format!("{own}{a}{plugin}{option}"), Ok(vec![1884])),
+                (format!("{own}{a}{plugin}{option}{b}"), Ok(vec![1884])),
+                (format!("{own}{a}{b}{plugin}{option}"), Ok(vec![1885])),
+                (format!("{plugin}{a}{option}{b}"), Ok(vec![1884, 1885])),
+                (
+                    format!("global_{plugin}{a}{b}{option}"),
+                    Ok(vec![1884, 1885]),
+                ),
+                (
+                    format!("{own}{a}{plain}{b}{plugin}{option}"),
+                    Ok(vec![1885]),
+                ),
+                (format!("{own}{a}{plugin}{b}{option}"), Err(together)),
+                (
+                    format!("{own}{a}{b}global_{plugin}{option}"),
+                    Err("under each `listener`"),
+                ),
+                (format!("{own}{a}{plugin}{other}{option}{b}"), Err(together)),
+                (format!("{own}{a}{other}{option}{b}"), Err(together)),
+                (format!("{own}{a}{plugin}{b}"), Err(together)),
+                (format!("{own}{a}{option}{b}"), Err(together)),
+                (
+                    format!("{own}{a}{plugin}{option}{option}{b}"),
+                    Err(together),
+                ),
+                (
+                    format!("{own}{a}{plugin}include_dir inc\n{b}"),
+                    Err(together),
+                ),
+                (
+                    format!("{own}{a}{plugin}{option}{plugin}{option}{b}"),
+                    Err("given twice"),
+                ),
+                (
+                    format!("{own}{a}{plain}{plugin}{option}{b}"),
+                    Err("given twice"),
+                ),
+                (
+                    format!("{own}{a}{plugin}{option}{plain}{b}"),
+                    Err("given twice"),
+                ),
+                (format!("{plugin}{option}{a}{plain}"), Err("given twice")),
+                (format!("{plugin}{own}{a}{option}{b}"), Err("must precede")),
+            ] {
+                let (report, parsed) = check(&dir, "m.conf", &body);
+                let Err(reason) = expected else {
+                    // Access files that differ between listeners are refused
+                    // in every form.
+                    let differ = report
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("the same acl_file"));
+                    if old == "acl_file" && differ {
+                        assert_eq!(expected.map(|given| given.len()), Ok(1), "{body}");
+                        let mut lines = report.reports.iter();
+                        assert!(
+                            lines.all(|r| r.status != DirectiveStatus::Blocking),
+                            "{body}"
+                        );
+                        continue;
+                    }
+                    let parsed = parsed.unwrap_or_else(|| {
+                        panic!("{body}{:?} {:?}", report.errors, report.reports)
+                    });
+                    let file = Some(dir.join("f"));
+                    let given = parsed.listeners.iter().filter(|listener| {
+                        let rules = &listener.security;
+                        rules.password_file == file || rules.acl_file == file
+                    });
+                    let given: Vec<u16> = given.map(|listener| listener.port).collect();
+                    assert_eq!(Ok(given), expected, "{body}");
+                    continue;
+                };
+                assert!(parsed.is_none(), "{body}");
+                let mut refusals = report.reports.iter();
+                assert!(
+                    refusals.any(|r| r.status == DirectiveStatus::Blocking
+                        && r.reason.contains(reason)),
+                    "{body}{:?}",
+                    report.reports
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
