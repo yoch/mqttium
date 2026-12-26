@@ -1,8 +1,8 @@
 # MQTT preview for private networks
 
 A broker started from a `mosquitto.conf` serves its listeners: plain TCP on
-any interface, TLS 1.2 and 1.3 without client certificate, password files
-and access rules; the [migration guide](migration-from-mosquitto.md) states what it reads and how it differs from
+any interface, TLS 1.2 and 1.3 without client certificate, either of them with
+[WebSocket](#mqtt-over-websocket), password files and access rules; the [migration guide](migration-from-mosquitto.md) states what it reads and how it differs from
 Mosquitto 2.1.4. Started from its command line alone, it serves one
 anonymous plain TCP listener (`--listen`, 127.0.0.1:1883 by default). The
 optional pinned-certificate listener uses TLS 1.3, explicit client certificate pins,
@@ -1235,6 +1235,50 @@ results remain correlated after socket closure. Generations do not repeat,
 and the runtime checks its live map before core delivery even after the core's
 bounded closed-generation memory evicts an old entry. Late store results may
 reconcile knowledge but do not authorize output on a retired connection.
+
+### MQTT over WebSocket
+
+A listener with `protocol websockets` serves the clients that speak MQTT over
+WebSocket (RFC 6455, and section 6 of MQTT 3.1.1 and MQTT 5), the browsers
+among them, and no others: MQTT without WebSocket needs a listener of its own.
+
+```text
+listener 9001
+protocol websockets
+websockets_origin https://dashboard.example.com
+```
+
+A client opens it with an HTTP/1.1 request, for any path, that offers the
+subprotocol `mqtt`. With `websockets_origin`, once for each origin, the request
+must come from one of them, written as the browser sends it: scheme, host, and
+port if it is not that of the scheme. That holds back the pages of other sites
+in a browser and nothing else, since any other program sends the origin that it
+likes: the access is still for the passwords and the access rules to decide.
+A request that is refused has its answer and the connection ends:
+
+| Answer | `connection_closed` | Cause |
+| - | - | - |
+| 400 | `ws_malformed_request`, `ws_not_requested` | Not an HTTP request, or one that asks for no WebSocket connection: a client of MQTT alone, a page opened in a browser |
+| 400 | `ws_subprotocol` | The client does not offer `mqtt`, alone or among others: offer it, `mqttv3.1` is not enough |
+| 403 | `ws_origin_not_allowed` | No origin, or one that no `websockets_origin` names |
+| 405, 426, 505 | `ws_method`, `ws_version`, `ws_http_version` | Not `GET`; not version 13 of WebSocket; not HTTP/1 |
+| 431 | `ws_request_too_long` | More bytes than `packet_buffer_size`, 4,096 by default: cookies, most often |
+
+The packets then travel in binary frames, wherever the frames are cut. A frame
+of text ends the connection (`ws_text_frame`), and so does a fault of the
+frames (`ws_unmasked_frame`, `ws_invalid_length`, `ws_protocol_error`). No
+extension is accepted, so nothing is compressed. The broker answers a Ping, but
+it is no packet: the Keep Alive of a client asks for a PINGREQ. The limits and
+the times are those of any other connection: the request, and the CONNECT behind
+it, have `mqttiumd_connect_timeout` together and take the same room, and the
+limits on the sizes count the packets without their frames.
+
+`wss://` is the same listener with `certfile` and `keyfile`. The broker names no
+application protocol in the TLS handshake (ALPN): the clients of WebSocket go on
+with HTTP/1.1 then. A proxy in front of the broker must speak HTTP/1.1 to it, not
+`h2`.
+
+`crates/mqttiumd/tests/websocket_wire.rs` drives such listeners.
 
 ## Filters, ordering and initially QoS 0
 

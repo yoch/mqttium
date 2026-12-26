@@ -186,7 +186,7 @@ pub struct ListenerRuntime {
     pub min_tls_version: rustls::ProtocolVersion,
     /// What it asks of a client that speaks MQTT over WebSocket; None for MQTT
     /// alone.
-    pub(crate) websocket: Option<Arc<crate::net::WebSocket>>,
+    pub(crate) websocket: Option<Arc<crate::config::WebSocket>>,
     /// The security settings in force on this listener (its own with
     /// `per_listener_settings true`, the broker's otherwise).
     pub scope: crate::config::SecurityScope,

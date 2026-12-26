@@ -60,9 +60,9 @@ pub(crate) use arrival::{Listener as SecureListener, Places};
 use framing::{Framing, Plain};
 pub(crate) use intake::{Owes, ROOM_NEEDED, connect_own, counted};
 
+use crate::config::WebSocket;
 use intake::Reads;
 use reactor::{Driven, Link, Reactors, Turn};
-pub(crate) use ws::WebSocket;
 #[cfg(test)]
 pub(crate) use ws::{REQUEST, client_frame};
 

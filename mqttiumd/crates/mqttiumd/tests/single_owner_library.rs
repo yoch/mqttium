@@ -31,6 +31,7 @@ fn config(dir: &std::path::Path, name: &str) -> Config {
                 ..mqttiumd::config::SecurityScope::default()
             },
             max_connections: None,
+            websocket: None,
         }],
         user: None,
         events: Some(dir.join(format!("{name}.jsonl"))),

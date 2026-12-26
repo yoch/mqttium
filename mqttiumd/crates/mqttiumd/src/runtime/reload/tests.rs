@@ -419,6 +419,31 @@ fn a_changed_user_or_listener_bound_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What a WebSocket listener asks is not applied by a reload either. On one of
+/// MQTT alone nothing asks it, and nothing changes.
+#[test]
+fn a_changed_websocket_listener_is_named() {
+    let dir = std::env::temp_dir().join(format!("mqttiumd-reload-ws-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mqtt = "listener 1884 127.0.0.1\nallow_anonymous true\n";
+    let websocket = format!("{mqtt}protocol websockets\n");
+    let changes = |old: &str, new: &str| restart_required(&parsed(&dir, old), &parsed(&dir, new));
+    let origin = "websockets_origin http://a\n";
+    let size = "packet_buffer_size 512\n";
+    assert_eq!(changes(mqtt, &websocket), ["protocol"]);
+    assert_eq!(
+        changes(&websocket, &format!("{websocket}{origin}")),
+        ["websockets_origin"]
+    );
+    assert_eq!(
+        changes(&websocket, &format!("{websocket}{size}")),
+        ["packet_buffer_size"]
+    );
+    let asked = format!("{mqtt}{origin}{size}");
+    assert_eq!(changes(mqtt, &asked), [""; 0]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A changed directive that a reload cannot apply is named; the access
 /// directives are not.
 #[test]

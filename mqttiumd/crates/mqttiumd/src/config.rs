@@ -167,7 +167,23 @@ pub struct ParsedListener {
     pub security: SecurityScope,
     /// `max_connections` of this listener; `None`: the broker's bound only.
     pub max_connections: Option<usize>,
+    /// What it asks of its clients, which speak MQTT over WebSocket
+    /// (`protocol websockets`); `None` for MQTT alone.
+    pub websocket: Option<WebSocket>,
 }
+
+/// What a listener asks of the HTTP request that opens a connection of MQTT
+/// over WebSocket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WebSocket {
+    /// The most bytes it may have.
+    pub request_bytes: usize,
+    /// The origins it may come from; without any, all may.
+    pub origins: Vec<String>,
+}
+
+/// The bytes of such a request without `packet_buffer_size`, as in Mosquitto.
+const REQUEST_BYTES: usize = 4_096;
 
 /// Where a listener binds.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -352,6 +368,10 @@ struct ListenerAcc {
     /// `max_connections` of this listener (a listener setting in
     /// Mosquitto, whatever `per_listener_settings` says).
     max_connections: Option<usize>,
+    /// `protocol websockets`.
+    websocket: bool,
+    /// Each `websockets_origin` line, and the index of its report.
+    origins: Vec<(String, usize)>,
 }
 
 /// Mosquitto's two options that name a client by its certificate:
@@ -414,6 +434,8 @@ struct Accumulator {
     event_level: Option<Level>,
     io_threads: Option<usize>,
     delivery_shards: Option<usize>,
+    /// `packet_buffer_size`, or its other name `websockets_headers_size`.
+    request_bytes: Option<usize>,
     reports: Vec<DirectiveReport>,
     /// Each `allow_anonymous false` line: its report, and the listener it
     /// follows under `per_listener_settings true` (`None`: the broker's
@@ -713,6 +735,7 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                     continue;
                 }
                 let known = directive_listener(acc, &line)
+                    || directive_websocket(acc, &line)
                     || directive_plugin(acc, &line)
                     || directive_auth(acc, &line)
                     || directive_acl(acc, &line)
@@ -878,23 +901,22 @@ fn directive_listener(acc: &mut Accumulator, line: &Line<'_>) -> bool {
             Err(reason) => acc.record(path, line_no, directive, DirectiveStatus::Blocking, reason),
         },
         "protocol" => {
-            if rest == "mqtt" {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
+            let (status, reason) = match rest {
+                "mqtt" => (
                     DirectiveStatus::Equivalent,
-                    "native MQTT over TCP/TLS",
-                );
-            } else {
-                acc.record(
-                    path,
-                    line_no,
-                    directive,
+                    "native MQTT over TCP/TLS".to_owned(),
+                ),
+                "websockets" => (
+                    DirectiveStatus::Equivalent,
+                    "MQTT over WebSocket on this listener, and no MQTT without it".to_owned(),
+                ),
+                _ => (
                     DirectiveStatus::Blocking,
-                    format!("protocol `{rest}` is unsupported (only `mqtt` is supported)"),
-                );
-            }
+                    format!("protocol `{rest}` is unsupported (`mqtt` or `websockets`)"),
+                ),
+            };
+            acc.listener().websocket = rest == "websockets";
+            acc.record(path, line_no, directive, status, reason);
         }
         "certfile" => {
             let p = resolve_path(base_dir, rest);
@@ -1064,6 +1086,47 @@ fn parse_bind(raw: &str) -> Result<BindTo, String> {
 }
 
 /// Authentication directives: anonymous access, password files, plugins. Whether `directive` belongs to this family.
+fn directive_websocket(acc: &mut Accumulator, line: &Line<'_>) -> bool {
+    let (status, reason) = match line.directive {
+        // Its report is restated once the protocol of the listener is known.
+        "websockets_origin" if !line.rest.is_empty() => {
+            let origin = (line.rest.to_owned(), acc.reports.len());
+            acc.listener().origins.push(origin);
+            (
+                DirectiveStatus::Equivalent,
+                format!("requests from `{}` may open a connection", line.rest),
+            )
+        }
+        "websockets_origin" => (DirectiveStatus::Blocking, "no origin".to_owned()),
+        "packet_buffer_size" | "websockets_headers_size" => match line.rest.parse::<usize>() {
+            Ok(bytes @ 256..=65_535) => {
+                acc.request_bytes = Some(bytes);
+                (
+                    DirectiveStatus::Translated,
+                    format!(
+                        "at most {bytes} bytes for the request that opens a WebSocket connection; the other buffers have their own sizes"
+                    ),
+                )
+            }
+            _ => (
+                DirectiveStatus::Blocking,
+                format!("{} must be 256..=65535", line.directive),
+            ),
+        },
+        "websockets_log_level" => (
+            DirectiveStatus::Translated,
+            "no effect: `log_type` says what is written".to_owned(),
+        ),
+        "http_dir" => (
+            DirectiveStatus::Blocking,
+            "this broker gives no files over HTTP: a web server does".to_owned(),
+        ),
+        _ => return false,
+    };
+    acc.record(line.path, line.line_no, line.directive, status, reason);
+    true
+}
+
 fn directive_auth(acc: &mut Accumulator, line: &Line<'_>) -> bool {
     let Line {
         path,
@@ -2195,6 +2258,8 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
                     .any(|&(option, ..)| option == IdentityOption::Subject),
             ),
             ("max_connections", default.max_connections.is_some()),
+            ("protocol websockets", default.websocket),
+            ("websockets_origin", !default.origins.is_empty()),
         ];
         for (name, set) in stray {
             if set {
@@ -2226,6 +2291,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         };
         let transport = resolve_transport(acc, index, &name);
         resolve_identity_options(acc, index, &name, &transport);
+        let websocket = resolve_websocket(acc, index);
         let mut security = acc.effective_scope(index).clone();
         security.allow_anonymous.get_or_insert(local_only);
         security.allow_zero_length_clientid.get_or_insert(true);
@@ -2246,6 +2312,7 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
             transport,
             security,
             max_connections: acc.listeners[index].max_connections,
+            websocket,
         });
     }
     // Who an `allow_anonymous false` leaves able to connect, on the
@@ -2277,6 +2344,28 @@ fn resolve_listeners(acc: &mut Accumulator) -> Vec<ParsedListener> {
         );
     }
     parsed
+}
+
+/// What the listener `index` asks of a client that speaks MQTT over WebSocket,
+/// if its clients do. On another, `websockets_origin` has no effect, as in
+/// Mosquitto.
+fn resolve_websocket(acc: &mut Accumulator, index: usize) -> Option<WebSocket> {
+    let listener = &mut acc.listeners[index];
+    let origins = std::mem::take(&mut listener.origins);
+    if listener.websocket {
+        return Some(WebSocket {
+            request_bytes: acc.request_bytes.unwrap_or(REQUEST_BYTES),
+            origins: origins.into_iter().map(|(origin, _)| origin).collect(),
+        });
+    }
+    for (_, report) in origins {
+        if let Some(report) = acc.reports.get_mut(report) {
+            report.status = DirectiveStatus::Translated;
+            "no effect on a listener without `protocol websockets`, as in Mosquitto"
+                .clone_into(&mut report.reason);
+        }
+    }
+    None
 }
 
 /// `use_identity_as_username` and `use_subject_as_username` of the listener
@@ -3316,6 +3405,57 @@ log_dest file ./events.jsonl
             "listener 1883 127.0.0.1\nallow_anonymous true\n",
         );
         assert_eq!(parsed.unwrap().listeners[0].max_connections, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `protocol websockets` and `websockets_origin` belong to the listener
+    /// they follow; the size of a request is one for all.
+    #[test]
+    fn a_websocket_listener_asks_what_its_lines_say() {
+        let dir = temp_dir("websockets");
+        let start = "listener 1883 127.0.0.1\nallow_anonymous true\n";
+        let websocket = |lines: &str| {
+            let (report, parsed) = check(&dir, "w.conf", &format!("{start}{lines}"));
+            assert!(report.ok, "{lines}: {:?}", statuses(&report));
+            let listeners = parsed.unwrap().listeners;
+            let asked = listeners.into_iter().map(|listener| listener.websocket);
+            (asked.collect::<Vec<_>>(), report.reports)
+        };
+        let asks = |request_bytes, origins: &[&str]| {
+            Some(WebSocket {
+                request_bytes,
+                origins: origins.iter().map(|&origin| origin.to_owned()).collect(),
+            })
+        };
+        assert_eq!(websocket("").0, [None]);
+        assert_eq!(websocket("protocol mqtt\n").0, [None]);
+        assert_eq!(websocket("protocol websockets\n").0, [asks(4_096, &[])]);
+        // The origins may come first, and the size from any place in the file.
+        let (asked, _) = websocket(
+            "websockets_origin https://a\nprotocol websockets\nwebsockets_origin https://b:8443\n\
+             listener 1884\nprotocol websockets\nlistener 1885\nwebsockets_headers_size 65535\n",
+        );
+        let both = asks(65_535, &["https://a", "https://b:8443"]);
+        assert_eq!(asked, [both, asks(65_535, &[]), None]);
+        let (asked, reports) = websocket("websockets_origin https://a\npacket_buffer_size 256\n");
+        assert_eq!(asked, [None]);
+        let origin = reports.iter().find(|r| r.directive == "websockets_origin");
+        assert!(origin.unwrap().reason.contains("no effect"), "{origin:?}");
+        for (line, why) in [
+            ("protocol http_api", "`mqtt` or `websockets`"),
+            ("packet_buffer_size 255", "256..=65535"),
+            (
+                "websockets_headers_size 65536",
+                "websockets_headers_size must",
+            ),
+            ("http_dir /srv", "web server"),
+        ] {
+            let (report, _) = check(&dir, "x.conf", &format!("{start}{line}\n"));
+            assert!(!report.ok, "{line}");
+            let last = report.reports.last().unwrap();
+            assert_eq!(last.status, DirectiveStatus::Blocking, "{line}");
+            assert!(last.reason.contains(why), "{line}: {}", last.reason);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

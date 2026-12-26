@@ -79,6 +79,7 @@ fn command_line_listeners(
                 config::ListenerTransport::Pinned,
             ),
             max_connections: None,
+            websocket: None,
         }]);
     };
     if listen.is_none() && pinned.is_none() {

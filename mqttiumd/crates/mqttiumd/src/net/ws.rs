@@ -17,6 +17,7 @@ use super::{
     Source as _, Wire, Write, WriteReport, grow_body, tls,
 };
 use crate::codec;
+use crate::config::WebSocket;
 pub(super) use frame::HEADER_BYTES;
 use frame::{Control, Event, Header, Reader};
 use handshake::Request;
@@ -28,16 +29,6 @@ pub(crate) use {frame::tests::frame as client_frame, handshake::tests::EXAMPLE a
 
 /// The status of a Close that ends a connection as MQTT ends it.
 const NORMAL: u16 = 1000;
-
-/// What a listener asks of the request that opens a connection.
-#[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "no setting asks for it yet"))]
-pub(crate) struct WebSocket {
-    /// The most bytes it may have.
-    pub request_bytes: usize,
-    /// The origins it may come from; without any, all may.
-    pub origins: Vec<String>,
-}
 
 pub(super) struct Framed {
     stage: Stage,

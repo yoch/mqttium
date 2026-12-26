@@ -2,7 +2,8 @@
 //! section 6).
 use super::qos0_order::both_modes;
 use super::*;
-use crate::net::{REQUEST, WebSocket, client_frame};
+use crate::config::WebSocket;
+use crate::net::{REQUEST, client_frame};
 
 fn over_websocket(runtime: &mut Runtime<'_>) {
     runtime.listeners[0].websocket = Some(Arc::new(WebSocket {

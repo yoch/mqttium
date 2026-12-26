@@ -201,6 +201,7 @@ fn listener(transport: ListenerTransport, allow_anonymous: bool) -> ParsedListen
             ..SecurityScope::default()
         },
         max_connections: None,
+        websocket: None,
     }
 }
 
