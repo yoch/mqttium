@@ -467,12 +467,6 @@ fn a_volatile_store_with_more_deliveries_than_exchange_slots_starts_again() {
 }
 
 #[test]
-fn delivery_shards_start_again_with_more_deliveries_than_exchange_slots() {
-    let mode = "durable --delivery-shards 2";
-    starts_again(mode, "slots", &PAST_THE_EXCHANGE_SLOTS);
-}
-
-#[test]
 fn a_durable_store_with_many_closed_receipts_starts_again() {
     starts_again("durable", "receipts", &MANY_RECEIPTS);
 }

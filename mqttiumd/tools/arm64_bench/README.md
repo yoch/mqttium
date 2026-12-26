@@ -24,8 +24,7 @@ Reproducible C/Python load generator and idle-memory harness used for
   (with or without a Will, Keep Alive K including 0, PINGREQ every K/2 s), CPU
   ms/s from `/proc/<pid>/task/<tid>/schedstat` and voluntary / involuntary
   context switches per second of each broker thread (named by `comm`), plus
-  `/proc/<pid>/io` rates; storage modes, `--io-threads` and
-  `--delivery-shards` passed through; targets interleaved; JSON lines out.
+  `/proc/<pid>/io` rates, storage modes and `--io-threads`. The runner interleaves targets and writes JSON lines.
   The pairs and matrix runners record the same per-thread breakdown over
   their measured window as `broker_threads_window`.
 

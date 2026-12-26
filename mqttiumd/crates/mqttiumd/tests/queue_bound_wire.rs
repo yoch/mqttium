@@ -29,16 +29,11 @@ struct Broker {
 
 impl Broker {
     fn start(dir: &Path, limit: u32) -> Self {
-        Self::start_with(dir, limit, 0)
-    }
-
-    /// `start` with `shards` delivery shards.
-    fn start_with(dir: &Path, limit: u32, shards: usize) -> Self {
         let conf = dir.join("mosquitto.conf");
         std::fs::write(
             &conf,
             format!(
-                "listener 0 127.0.0.1\nallow_anonymous true\npersistence true\npersistence_location {}\nlog_dest file {}\nmax_queued_messages {limit}\nmqttiumd_delivery_shards {shards}\n",
+                "listener 0 127.0.0.1\nallow_anonymous true\npersistence true\npersistence_location {}\nlog_dest file {}\nmax_queued_messages {limit}\n",
                 dir.display(),
                 dir.join("events.jsonl").display()
             ),
@@ -311,11 +306,10 @@ fn an_offline_session_keeps_the_three_oldest_of_five() {
 }
 
 /// A slow online client with Receive Maximum 2 that acknowledges nothing
-/// holds 2 in flight and 3 + 2 × 2 in all: it ends with 2 + 5. With
-/// delivery shards, the completions reach the count through the shard.
-fn slow_online_client(shards: usize) {
-    let dir = temp_dir(&format!("online-{shards}"));
-    let broker = Broker::start_with(&dir, 3, shards);
+/// holds 2 in flight and 3 + 2 × 2 in all: it ends with 2 + 5.
+fn slow_online_client() {
+    let dir = temp_dir("online");
+    let broker = Broker::start(&dir, 3);
     let (mut sub, _) = Client::connect(broker.addr, b"slow", true, 2);
     sub.subscribe(b"q/#");
     let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);
@@ -348,12 +342,7 @@ fn slow_online_client(shards: usize) {
 
 #[test]
 fn a_slow_online_client_holds_the_limit_plus_twice_its_window() {
-    slow_online_client(0);
-}
-
-#[test]
-fn a_slow_online_client_holds_the_limit_plus_twice_its_window_with_shards() {
-    slow_online_client(2);
+    slow_online_client();
 }
 
 /// The counts come back from the store: after a restart, an offline
@@ -407,14 +396,13 @@ fn connect_with_will(addr: SocketAddr, id: &[u8], topic: &[u8], payload: &[u8]) 
     stream
 }
 
-/// With delivery shards, a session that received and acknowledged as many
-/// messages as its bound holds has room again for a Will: the completions
-/// its shard reported are read where the Will chooses its receivers, as
-/// for any publication.
+/// A session that received and acknowledged as many messages as its bound holds
+/// has room again for a Will: the completions are read where the Will chooses
+/// its receivers, as for any publication.
 #[test]
-fn a_will_reaches_a_session_that_acknowledged_up_to_its_bound_with_shards() {
-    let dir = temp_dir("will-shards");
-    let broker = Broker::start_with(&dir, 3, 2);
+fn a_will_reaches_a_session_that_acknowledged_up_to_its_bound() {
+    let dir = temp_dir("will-online");
+    let broker = Broker::start(&dir, 3);
     let (mut sub, _) = Client::connect(broker.addr, b"full", true, 2);
     sub.subscribe(b"q/#");
     let (mut publisher, _) = Client::connect(broker.addr, b"pub", true, 20);

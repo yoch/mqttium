@@ -124,9 +124,9 @@
         "note": "Re-read at the stated commit: the test is unchanged, and the planted defect does the same thing where the decision is now taken, in the last arm of a refused result, which only a refused QoS 2 admission reaches; the file of the test names one more file of tests, which it does not call. An exchange keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message; one without a digest takes any other message for a copy. Neither weakens the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. A message can wait for a place at the store, or for a change of subscriptions or of a session: the test sets no bound and has no such change under way, so its second PUBLISH waits for neither."
       },
       "reviewed": {
-        "by": "independent review, the decisions of the acknowledgements in one module",
-        "at": "47974b73d",
-        "witness": "e7ebb3089cb52e0c40742a4f4b7a5fadd7d79fedd75b7eadfdef781b4e3eeaf7",
+        "by": "independent review, the decisions of the acknowledgements in one module, then removal of delivery shards",
+        "at": "1b29885d1",
+        "witness": "f4a9741e1535c55ff426a53843eeebae1c6aed665d736ff6fe3d71b5ee449246",
         "mutant": "bd6832482e5a52df92218dcd3e618faf5e45bb4157791afafcc03b590fa0d9ee"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
@@ -582,10 +582,10 @@
         "note": "Re-read at the stated commit: the planted defect is the one read before; the names beside two of its lines have changed. Several subscription changes can now be with the store together, and an UNSUBSCRIBE from filters that the session does not have goes to it no more. The one of the test removes a filter that its session has: it goes to the store, and its answer passes where the defect notes the deliveries that were started. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
+        "by": "independent review, messages to many receivers, then removal of delivery shards",
+        "at": "1b29885d1",
         "witness": "8f887bab531b1eb5258793291b72634484e05c7d47e752f183750ce0fb9901c8",
-        "mutant": "a5d35e0d48f17c944ead6b8de20fc9ff475c432f5462bbe0c0f62be4f1c4d41b"
+        "mutant": "5849f9ed0beba12574ad4d54027280940edfd7b41584ee1927f2192feb36364b"
       },
       "excludes": "Excludes abandoning a started QoS 2 delivery when its filter is removed: the broker must send same-ID PUBREL, replay it on resume before PUBCOMP, and retire the delivery after PUBCOMP."
     },
@@ -611,10 +611,10 @@
         "note": "Re-read at the stated commit: the planted defect is the one read before; the names beside two of its lines have changed. Several subscription changes can now be with the store together, and an UNSUBSCRIBE from filters that the session does not have goes to it no more. The one of the test removes a filter that its session has: it goes to the store, and its answer passes where the defect notes the deliveries that were started. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
+        "by": "independent review, messages to many receivers, then removal of delivery shards",
+        "at": "1b29885d1",
         "witness": "92b7250c741cab8c0db82f54e17eed6c86df6029f1ccae03355a3e24a9fa5d4b",
-        "mutant": "1aa7413e7d4c808c79c05148db8af1cac4cdf5284c8539ac29e2b5d34abb5b9f"
+        "mutant": "d40b828854760868821e42ed3247c5c4e7640ff1e50be97a5e893d11b956af8e"
       },
       "excludes": "Excludes ignoring PUBACK after unsubscribe or discarding the delivery on disconnect without PUBACK: the acknowledged claim retires while connected, and the unacknowledged control replays with DUP and its original identifier."
     },
@@ -724,10 +724,10 @@
         "note": "Re-read at the stated commit: the planted defect is the one read before; the names beside two of its lines have changed. Several subscription changes can now be with the store together, and an UNSUBSCRIBE from filters that the session does not have goes to it no more. The one of the test removes a filter that its session has: it goes to the store, and its answer passes where the defect notes the deliveries that were started. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
+        "by": "independent review, messages to many receivers, then removal of delivery shards",
+        "at": "1b29885d1",
         "witness": "f194c0916336b9d92c5ad6b945635e2ba4ddb20302a9a1d7c660261d06a12ac5",
-        "mutant": "de897380ca12344fd0dbd552b44aafd9f742cf568cb9709d21414efd0943b1bf"
+        "mutant": "5c3e90fa70fd88de08178543a56fb3f3492ae85022034cedc15a5c4dd451d870"
       },
       "excludes": "Excludes losing the started QoS 2 exchange at unsubscribe or before PUBCOMP on disconnect: the resumed session must replay same-ID PUBREL and retire the delivery after PUBCOMP."
     },
@@ -753,10 +753,10 @@
         "note": "Re-read at the stated commit: the planted defect is the one read before; the names beside two of its lines have changed. Several subscription changes can now be with the store together, and an UNSUBSCRIBE from filters that the session does not have goes to it no more. The one of the test removes a filter that its session has: it goes to the store, and its answer passes where the defect notes the deliveries that were started. The test is unchanged."
       },
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
+        "by": "independent review, messages to many receivers, then removal of delivery shards",
+        "at": "1b29885d1",
         "witness": "fd89cb159f8f559906b9692c18d05984861108e3600d589b1228b5ec12045493",
-        "mutant": "ffe6033ad560d9d1084eca33c9dc12f89771120f7095e88650cfd007a26e8276"
+        "mutant": "fb28049bb7f1fe801ca131a6c0f867c901862e8fd38a4759f910ddd3ae2e3561"
       },
       "excludes": "Excludes leaving the acknowledged delivery outstanding until disconnect or losing the unacknowledged delivery that must replay with DUP and its original identifier."
     },
@@ -5907,9 +5907,9 @@
       },
       "excludes": "Excludes sending PUBACK before the held QoS 1 admission commits or failing to return an accepting PUBACK with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
-        "witness": "eeb2c5038c8766b2ba040a1ec75f00d55e9cb91dfb24d935a38ec77d573b0d23",
+        "by": "independent review, messages to many receivers, then removal of delivery shards",
+        "at": "1b29885d1",
+        "witness": "9457029d3dec107e3fc240e0bb6eec1ad7ef1adb0d00740a02251d848997d566",
         "mutant": "0b0a798fd9dfaf55a9ac06b19ac6446e39be64886ae3ebb25ee9efd285692d61"
       }
     },
@@ -5939,9 +5939,9 @@
       },
       "excludes": "Excludes sending PUBREC before the held QoS 2 admission commits or failing to return a successful PUBREC with the original identifier after the committed store result is released.",
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
-        "witness": "b9fd28ccc767c33ca5065d3d16bd17932b83fb0e8625d81538906f06fbe3b297",
+        "by": "independent review, messages to many receivers, then removal of delivery shards",
+        "at": "1b29885d1",
+        "witness": "ab8af7401a375b614bf8e94360f1334ea272916f6c5b50fc79d0f44bca36594e",
         "mutant": "e2b0553fea3d141f7435858606408e6488ff786be1bb4b058df251d3cbfcc722"
       }
     },
@@ -6055,9 +6055,9 @@
       },
       "excludes": "Excludes premature PUBREC, missing same-identifier PUBREC or duplicate onward delivery on a repeated PUBLISH before PUBREL, wrong PUBCOMP, and suppressing the new payload when the completed identifier is reused.",
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
-        "witness": "4f0f04c570565289803e06a5968d5e216da491ad98301c9c47d811525fe4607e",
+        "by": "independent review, messages to many receivers, then removal of delivery shards",
+        "at": "1b29885d1",
+        "witness": "9a3bed5fa73b30ab416fe2df664dc9a3686a950ff394ee4de2261b8349d7fa5f",
         "mutant": "c6457de8afb4cc52f5b2aeefaeaa16bb78ec79b9971ea3f775125d452b4dd62f"
       }
     },
@@ -8424,9 +8424,9 @@
       },
       "excludes": "Excludes PUBACK before the held ownership commit and excludes dropping the new publication or failing to acknowledge its reused identifier with either DUP setting.",
       "reviewed": {
-        "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
-        "witness": "a52784e413f1a7fb5ef8d02a633330aced8607b8ba387a849fabc73fda81bf1a",
+        "by": "independent review, messages to many receivers, then removal of delivery shards",
+        "at": "1b29885d1",
+        "witness": "dcda84db314bb89525ca84e41659906b6ae4626af7552c385f5a83d0fa48a8cc",
         "mutant": "99a2e07bb59f28803b1c05033dcf632379af6a3f6cb052ad33408f39cb356dbb"
       }
     },

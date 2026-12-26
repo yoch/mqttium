@@ -17,16 +17,10 @@ use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// The store and the delivery shards of each run.
-const RUNS: [(&str, &str); 4] = [
-    ("durable", "0"),
-    ("log", "0"),
-    ("durable", "2"),
-    ("log", "2"),
-];
+const RUNS: [&str; 2] = ["durable", "log"];
 
 /// Those of the messages published at QoS 0, which no store keeps.
-const QOS0_RUNS: [(&str, &str); 2] = [("durable", "0"), ("durable", "2")];
+const QOS0_RUNS: [&str; 1] = ["durable"];
 
 /// The longest message of the broker, longer than the room divided by nine.
 const LONG: usize = 1 << 20;
@@ -38,15 +32,15 @@ struct Broker {
 }
 
 impl Broker {
-    /// The messages loaded from the store have 8 MiB, the live ones at QoS 0
-    /// as much, or 4 MiB in each of two delivery shards.
-    fn start(run: (&str, &str)) -> Self {
+    /// The messages loaded from the store have 8 MiB, and the live ones at
+    /// QoS 0 as much.
+    fn start(run: &str) -> Self {
         Self::start_with(run, "24M", 5)
     }
 
     /// One whose messages on their way out have `room`, and which waits
     /// `credit` seconds for what holds a publication back.
-    fn start_with((storage, shards): (&str, &str), room: &str, credit: u8) -> Self {
+    fn start_with(storage: &str, room: &str, credit: u8) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-slow-client-{}-{}",
             std::process::id(),
@@ -66,7 +60,7 @@ impl Broker {
             .arg(&conf)
             .arg("--db")
             .arg(dir.join("store.sqlite"))
-            .args(["--storage-mode", storage, "--delivery-shards", shards])
+            .args(["--storage-mode", storage])
             // A build with `test-hooks` serves 16 where nothing says how many.
             .args(["--max-connections", "128"])
             .args(["--listen", "127.0.0.1:0", "--event-level", "audit"])
@@ -286,8 +280,7 @@ fn a_client_that_reads_is_served_beside_those_that_do_not() {
             publisher.publish(id, "fast", &id.to_be_bytes());
             assert_eq!(reader.next_message("fast"), id.to_be_bytes());
         }
-        // Seven of them fill the room, or three that of a shard, which has
-        // twelve: four rounds of 2.2 s, and the rest is for the store to read
+        // Seven of them fill the room: four rounds of 2.2 s, and the rest is for the store to read
         // 24 MiB beside the other tests. Closed one at a time, ten of those
         // twelve would take 22 s, and the write limit alone 60 s.
         let took = sent.elapsed();
@@ -358,7 +351,7 @@ fn a_client_that_reads_slowly_is_not_closed_for_those_that_do_not() {
 fn a_broker_with_nothing_else_to_do_gives_the_room_back() {
     for run in RUNS {
         // 1 MiB for the messages loaded from the store.
-        let broker = Broker::start_with(run, if run.1 == "0" { "3M" } else { "6M" }, 5);
+        let broker = Broker::start_with(run, "3M", 5);
         let mut silent = Client::narrow(&broker, "silent");
         silent.subscribe("slow");
         let mut reader = Client::connect(&broker, "reader");
@@ -369,10 +362,7 @@ fn a_broker_with_nothing_else_to_do_gives_the_room_back() {
         }
         publisher.publish(5, "fast", b"at last");
         assert_eq!(reader.next_message("fast"), b"at last", "{run:?}");
-        // With shards, the two may not share the same room.
-        if run.1 == "0" {
-            assert_eq!(broker.closes_for_room(1), 1, "{run:?}");
-        }
+        assert_eq!(broker.closes_for_room(1), 1, "{run:?}");
     }
 }
 
@@ -439,7 +429,7 @@ fn a_message_over_the_window_is_taken_when_its_client_ends_and_goes_on_reading()
     }
 }
 
-fn a_window_and_one_behind_a_long_one(run: (&str, &str), ends: bool) {
+fn a_window_and_one_behind_a_long_one(run: &str, ends: bool) {
     let broker = Broker::start_with(run, "24M", if ends { 1 } else { 5 });
     let mut slow = Client::narrow(&broker, "slow");
     slow.subscribe("long");
@@ -516,7 +506,7 @@ fn a_device_that_comes_back_does_not_wait_for_its_blocked_connection() {
 /// needs half a minute to write as much in the log: it is not played here.)
 #[test]
 fn publishers_that_read_nothing_do_not_hold_back_the_others() {
-    for run in [("durable", "0"), ("durable", "2"), ("volatile", "0")] {
+    for run in ["durable", "volatile"] {
         let broker = Broker::start_with(run, "96M", 5);
         let mut silent: Vec<_> = (0..6)
             .map(|index| Client::narrow(&broker, &format!("silent-{index}")))

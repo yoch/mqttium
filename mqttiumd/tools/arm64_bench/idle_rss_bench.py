@@ -178,7 +178,6 @@ def main() -> None:
     ap.add_argument("--out", default="/tmp/idle_rss_results.json")
     ap.add_argument("--plain-counts", default="128,256,400,512,768")
     ap.add_argument("--mtls-counts", default="128,256,400")
-    ap.add_argument("--delivery-shards", type=int, default=0)
     ap.add_argument("--only-mqttiumd", action="store_true")
     ap.add_argument("--skip-mtls", action="store_true")
     ap.add_argument(
@@ -196,7 +195,6 @@ def main() -> None:
 
     plain_counts = [int(x) for x in args.plain_counts.split(",")]
     mtls_counts = [int(x) for x in args.mtls_counts.split(",")]
-    shard_args = ["--delivery-shards", str(args.delivery_shards)] if args.delivery_shards > 0 else []
     tmp = Path(tempfile.mkdtemp(prefix="mqttiumd-idle-rss-"))
 
     def mode_args(name: str) -> list[str]:
@@ -239,7 +237,6 @@ def main() -> None:
                 args.max_connections,
                 "--io-threads",
                 args.io_threads,
-                *shard_args,
             ],
             p,
             plain_counts,
@@ -285,7 +282,6 @@ def main() -> None:
                 args.max_connections,
                 "--io-threads",
                 args.io_threads,
-                *shard_args,
                 "--tls-cert",
                 str(pki / "server.crt"),
                 "--tls-key",

@@ -334,7 +334,6 @@ def main():
     ap.add_argument("--binary", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--broker-cpus", help="taskset CPU list for the broker")
-    ap.add_argument("--shards", type=int, choices=(0, 2, 3), default=0)
     ap.add_argument("--sessions", type=int, default=1)
     ap.add_argument("--rounds", type=int, default=30)
     ap.add_argument("--depth", type=int, default=12)
@@ -364,7 +363,7 @@ def main():
         ap.error("the bounded co-tenant applies to the qos0 profile")
     with tempfile.TemporaryDirectory(prefix="mqttiumd-runtime-load-") as tmp:
         pki = make_pki(Path(tmp), args.fanout) if args.tls else None
-        extra = ["--delivery-shards", str(args.shards)]
+        extra = []
         if pki:
             extra.extend(("--tls-cert", str(pki / "server.crt"), "--tls-key", str(pki / "server.key"),
                           "--client-ca", str(pki / "ca.crt"), "--identities", str(pki / "identities.json")))

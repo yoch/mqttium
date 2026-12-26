@@ -924,13 +924,13 @@ fn a_request_with_the_identifier_of_an_open_exchange_is_served() {
 
 /// A client that reads loses no message of a subscription that it has while it
 /// subscribes to something else, whether that takes one request of the core or
-/// several. Nor does the other client of its shard.
+/// several.
 #[test]
 fn a_client_that_subscribes_loses_no_message_of_its_other_subscriptions() {
     const TOGETHER: usize = 20;
     let live = |n: usize| [&b"\0\x04live\0"[..], format!("{n:06}").as_bytes()].concat();
-    for shards in ["0", "1"] {
-        let broker = Broker::start_with(&["--delivery-shards", shards]);
+    {
+        let broker = Broker::start_with(&[]);
         let mut publisher = connected(&broker, V5, b"publisher", None);
         let mut subscribes = connected(&broker, V5, b"subscribes", None);
         let mut beside = connected(&broker, V5, b"beside", None);
@@ -956,7 +956,7 @@ fn a_client_that_subscribes_loses_no_message_of_its_other_subscriptions() {
                     Read1::Packet(0x90, _) => {}
                     Read1::Packet(0x30, body) => read.push(body),
                     other => panic!(
-                        "{shards} shards, SUBSCRIBE {turn}: {other:02x?} after {} of {TOGETHER}",
+                        "SUBSCRIBE {turn}: {other:02x?} after {} of {TOGETHER}",
                         read.len()
                     ),
                 }
@@ -976,8 +976,8 @@ fn a_client_that_subscribes_loses_no_message_of_its_other_subscriptions() {
 /// meanwhile that it is sent, it has them all.
 #[test]
 fn the_suback_comes_before_the_messages_of_its_filters_however_many_they_are() {
-    for shards in ["0", "1"] {
-        let broker = Broker::start_with(&["--delivery-shards", shards]);
+    {
+        let broker = Broker::start_with(&[]);
         let mut publisher = connected(&broker, V5, b"publisher", None);
         for qos in 1..3 {
             let topic = [b"kept/", &[b'0' + qos][..]].concat();
@@ -1002,14 +1002,14 @@ fn the_suback_comes_before_the_messages_of_its_filters_however_many_they_are() {
             let first = reader.read();
             assert!(
                 matches!(&first, Read1::Packet(0x90, body) if body.len() == 3 + count),
-                "{shards} shards, {count} filters: {first:02x?}"
+                "{count} filters: {first:02x?}"
             );
             // All of the others may have come before the SUBSCRIBE was taken.
             publisher.send(&packet(0x30, b"\0\x04live\0\x64"));
             let (mut kept, mut last) = (0, None);
             while kept < 3 || last != Some(100) {
                 let Read1::Packet(first, body) = reader.read() else {
-                    panic!("{shards} shards, {count} filters: closed after {kept} kept")
+                    panic!("{count} filters: closed after {kept} kept")
                 };
                 assert_eq!(first >> 4, 3, "{body:02x?}");
                 if body.ends_with(b"kept") {
@@ -1028,8 +1028,8 @@ fn the_suback_comes_before_the_messages_of_its_filters_however_many_they_are() {
 /// that wait for the SUBACK come after it, all of them and in their order.
 #[test]
 fn a_client_that_subscribes_to_more_loses_no_message() {
-    for shards in ["0", "1"] {
-        let broker = Broker::start_with(&["--delivery-shards", shards]);
+    {
+        let broker = Broker::start_with(&[]);
         let mut publisher = connected(&broker, V5, b"publisher", None);
         let mut reader = connected(&broker, V5, b"reader", None);
         reader.send(&packet(0x82, &list_body(V5, 1, &[(b"live", Some(0))])));
@@ -1049,10 +1049,10 @@ fn a_client_that_subscribes_to_more_loses_no_message() {
             match reader.read() {
                 Read1::Packet(0x90, body) => assert_eq!(body.len(), 3 + 200),
                 Read1::Packet(0x30, body) => {
-                    assert_eq!(body.last(), Some(&next), "{shards} shards");
+                    assert_eq!(body.last(), Some(&next));
                     next += 1;
                 }
-                other => panic!("{shards} shards, before {next}: {other:02x?}"),
+                other => panic!("before {next}: {other:02x?}"),
             }
         }
     }

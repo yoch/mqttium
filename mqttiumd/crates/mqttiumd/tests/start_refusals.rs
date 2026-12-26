@@ -323,8 +323,6 @@ fn a_store_over_a_count_of_the_run_names_the_setting_to_raise() {
 
 /// `mqttiumd_transit_messages_limit` is recorded at each start: a third for the
 /// messages that go out at QoS 0, a third for those loaded from the store, in
-/// equal shares for the delivery shards, and a third for the packets that
-/// arrive. The smallest size starts with the most shards.
 #[test]
 fn a_start_records_what_the_messages_in_transit_may_take() {
     let dir = temp_dir("transit");
@@ -335,10 +333,10 @@ fn a_start_records_what_the_messages_in_transit_may_take() {
         "allow_anonymous true\nmqttiumd_transit_messages_limit 1M\n",
     )
     .unwrap();
-    for (shards, shares, third) in [("0", 1, "349525"), ("16", 16, "21845")] {
+    {
+        let (shares, third) = (1, "349525");
         let mut args = vec!["-c".to_owned(), conf.to_str().unwrap().to_owned()];
         args.extend(limited(&db, "durable", "4M"));
-        args.extend(["--delivery-shards".to_owned(), shards.to_owned()]);
         Broker::start(&args).stop();
         let limit = details(&db, "transit_messages_limit");
         assert_eq!(limit["setting"], "1048576", "{limit}");
@@ -351,16 +349,13 @@ fn a_start_records_what_the_messages_in_transit_may_take() {
 }
 
 /// Places the system does not give refuse the start: the record names the
-/// limit, how many places it has, their size and the setting to lower, for the
-/// coordinator as for a delivery shard, whose own come after.
+/// limit, how many places it has, their size and the setting to lower.
 #[test]
 #[cfg(target_os = "linux")]
 fn places_that_cannot_be_reserved_are_named() {
-    for (messages, shards, code) in [
-        ("100000000", "0", "owner_creation"),
-        ("10000000", "2", "shard_owner_creation"),
-    ] {
-        let dir = temp_dir(&format!("places-{shards}"));
+    {
+        let (messages, code) = ("100000000", "owner_creation");
+        let dir = temp_dir("places");
         let db = dir.join("store.sqlite");
         let conf = dir.join("mosquitto.conf");
         std::fs::write(
@@ -373,7 +368,7 @@ fn places_that_cannot_be_reserved_are_named() {
         let output = Command::new("sh")
             .args(["-c", "ulimit -v 5242880 && exec \"$0\" \"$@\""])
             .arg(env!("CARGO_BIN_EXE_mqttiumd"))
-            .args(["-c", conf.to_str().unwrap(), "--delivery-shards", shards])
+            .args(["-c", conf.to_str().unwrap()])
             .args(limited(&db, "volatile", "64M"))
             .output()
             .unwrap();

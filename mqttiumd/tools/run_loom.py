@@ -10,7 +10,7 @@ Enforces four fail-closed checks:
 1. Non-test compilation under ``cfg(loom)`` must fail with the compile_error!
    guard in ``crates/mqttiumd/src/sync.rs``.
 2. The compiled test binary's ``--list`` inventory for
-   ``delivery_shard::loom_tests::``, ``wake::loom_tests::``,
+   ``wake::loom_tests::``,
    ``events::loom_tests::`` and ``events::queue::loom_tests::`` must
    match the explicit manifest below
    (no silently unverified or missing harnesses).
@@ -30,12 +30,6 @@ import tomllib
 from pathlib import Path
 
 HARNESSES: tuple[tuple[str, bool], ...] = (
-    ("delivery_shard::loom_tests::loom_inline_lease_stale_publish_rejected", False),
-    ("delivery_shard::loom_tests::loom_inline_lease_missing_recheck_mutant_fails", True),
-    ("delivery_shard::loom_tests::loom_inline_lease_concurrent_release_and_reuse", False),
-    ("delivery_shard::loom_tests::loom_inline_lease_release_reuse_cap_mutant_fails", True),
-    ("delivery_shard::loom_tests::loom_shard_stop_receive_drains_across_empty_and_budget", False),
-    ("delivery_shard::loom_tests::loom_shard_stop_missing_redrain_mutant_fails", True),
     ("wake::loom_tests::loom_indefinite_wait_sees_a_publication", False),
     ("wake::loom_tests::loom_indefinite_wait_check_outside_lock_mutant_fails", True),
     ("wake::loom_tests::loom_reply_space_wakes_the_refused_writer", False),
@@ -64,7 +58,6 @@ HARNESSES: tuple[tuple[str, bool], ...] = (
 
 # The modules whose harnesses `--list` must show exactly as listed above.
 MODULES: tuple[str, ...] = (
-    "delivery_shard::loom_tests::",
     "wake::loom_tests::",
     "events::loom_tests::",
     "events::queue::loom_tests::",

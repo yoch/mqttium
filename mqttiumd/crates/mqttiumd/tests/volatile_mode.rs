@@ -253,7 +253,7 @@ fn signal_answered(child: &Child, signal: nix::sys::signal::Signal, events: &Pat
 
 /// SIGUSR1, Mosquitto's order to write its database, writes the image at
 /// once in `volatile` mode, long before its interval, whether the store is
-/// on the coordinator's thread (no delivery shard) or on its own. In
+/// on the coordinator's thread or on its own. In
 /// `durable` mode nothing waits to be written, and the journal says so.
 /// SIGUSR2, on which Mosquitto prints its subscriptions, is answered in the
 /// journal alone. The broker serves after each.
@@ -262,10 +262,10 @@ fn sigusr1_writes_the_image_now_and_sigusr2_is_answered_in_the_journal() {
     use nix::sys::signal::Signal::{SIGUSR1, SIGUSR2};
     let volatile = ["volatile", "volatile_snapshot_saved"];
     let durable = ["durable", "each_change_is_on_disk"];
-    for (shards, [mode, answer]) in [("0", volatile), ("1", volatile), ("0", durable)] {
+    for [mode, answer] in [volatile, durable] {
         let dir = temp_dir("sigusr");
         let (db, events) = (dir.join("store.sqlite"), dir.join("events.jsonl"));
-        let mut options = vec!["--delivery-shards", shards, "--storage-mode", mode];
+        let mut options = vec!["--storage-mode", mode];
         if mode == "volatile" {
             options.extend(["--snapshot-interval", "3600"]);
         }
@@ -275,7 +275,7 @@ fn sigusr1_writes_the_image_now_and_sigusr2_is_answered_in_the_journal() {
         signal_answered(&child, SIGUSR1, &events, answer);
         if mode == "volatile" {
             let image = SqliteStore::inspect(&db).expect("the image is whole");
-            assert!(image.retained.contains_key(b"kept".as_slice()), "{shards}");
+            assert!(image.retained.contains_key(b"kept".as_slice()));
         }
         signal_answered(&child, SIGUSR2, &events, "signal_not_served");
         publish_qos1(&mut client, 2, "kept", b"v2", true);

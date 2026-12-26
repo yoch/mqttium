@@ -527,9 +527,7 @@ fn a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message() {
     }
 }
 
-/// The protocol level and the delivery shards of the brokers a client comes
-/// back to.
-const RETURNS: [(u8, &str); 3] = [(V5, "0"), (V311, "0"), (V311, "2")];
+const RETURNS: [u8; 2] = [V5, V311];
 
 /// A publisher that comes back on a second connection while its message
 /// waits in the store.
@@ -550,7 +548,7 @@ impl ComesBack {
     /// its session on another connection. That connection is answered first,
     /// then the message is stored and `reader` has it. `back` has read its
     /// CONNACK only.
-    fn before_its_copy(run: (u8, &str), qos: u8) -> Self {
+    fn before_its_copy(run: u8, qos: u8) -> Self {
         let mut comes = Self::while_its_message_is_stored(run, qos);
         comes.stored();
         comes
@@ -558,16 +556,11 @@ impl ComesBack {
 
     /// The same, before the message is stored: its admission is the next one
     /// to let through (`stored`).
-    fn while_its_message_is_stored((level, shards): (u8, &str), qos: u8) -> Self {
+    fn while_its_message_is_stored(level: u8, qos: u8) -> Self {
         // Messages that keep the store busy: a session comes back between two
         // of them, before the message of the publisher that waits behind.
         const AHEAD: u16 = 4;
-        let broker = Broker::start_with(&[
-            "--test-pause",
-            "admission.prepared",
-            "--delivery-shards",
-            shards,
-        ]);
+        let broker = Broker::start_with(&["--test-pause", "admission.prepared"]);
         let mut reader = Client::connected(&broker, level, b"back-reader");
         reader.subscribe(level, b"back/t", 1);
         let mut other = Client::connected(&broker, level, b"back-other");
@@ -715,7 +708,7 @@ fn copy_of(mut publish: Vec<u8>) -> Vec<u8> {
 #[test]
 fn a_message_sent_after_a_copy_is_not_taken_for_it() {
     for run in RETURNS {
-        let level = run.0;
+        let level = run;
         let mut comes = ComesBack::before_its_copy(run, 1);
         let first = publish(level, 1, b"back/t", 7, b"first");
         let second = publish(level, 1, b"back/t", 7, b"second");
@@ -757,8 +750,8 @@ fn a_message_sent_after_a_copy_is_not_taken_for_it() {
 /// connection before the broker had it.
 #[test]
 fn a_message_under_the_identifier_of_one_being_stored_is_stored_too() {
-    for run in [RETURNS[0], RETURNS[2]] {
-        let level = run.0;
+    for run in RETURNS {
+        let level = run;
         for (first, second, dup) in [(1, 1, true), (1, 2, false), (2, 1, false), (2, 2, true)] {
             let case = format!("level {level}, QoS {first} then {second}, DUP {dup}");
             let mut comes = ComesBack::while_its_message_is_stored(run, first);
@@ -798,8 +791,8 @@ fn a_message_under_the_identifier_of_one_being_stored_is_stored_too() {
 /// that its client has forgotten. The first message stays delivered, once.
 #[test]
 fn a_message_under_the_identifier_of_one_that_waits_for_its_pubrel_is_stored_too() {
-    for run in [RETURNS[0], RETURNS[2]] {
-        let level = run.0;
+    for run in RETURNS {
+        let level = run;
         for (second, dup) in [(1, false), (2, false), (2, true)] {
             let case = format!("level {level}, QoS 2 then {second}, DUP {dup}");
             let mut comes = ComesBack::before_its_copy(run, 2);
@@ -835,9 +828,9 @@ fn a_message_under_the_identifier_of_one_that_waits_for_its_pubrel_is_stored_too
 /// its identifier: the reader has each once.
 #[test]
 fn a_message_whose_identifier_was_taken_is_still_owed_to_its_reader() {
-    for run in [RETURNS[0], RETURNS[2]] {
-        let level = run.0;
-        let broker = Broker::start_with(&["--delivery-shards", run.1]);
+    for run in RETURNS {
+        let level = run;
+        let broker = Broker::start_with(&[]);
         let session = |client_id: &[u8]| {
             let mut client = Client::resuming(&broker, level, client_id);
             assert!(client.resumed(Duration::from_secs(5)).is_some());
@@ -869,8 +862,8 @@ fn a_message_whose_identifier_was_taken_is_still_owed_to_its_reader() {
 /// clients send them: one PUBREC, and the message is delivered once.
 #[test]
 fn the_same_content_again_at_qos_2_is_a_copy_whatever_dup_says() {
-    for run in [RETURNS[0], RETURNS[2]] {
-        let level = run.0;
+    for run in RETURNS {
+        let level = run;
         for dup in [false, true] {
             let mut comes = ComesBack::before_its_copy(run, 2);
             let mut again = publish(level, 2, b"back/t", 7, b"first");
@@ -893,7 +886,7 @@ fn the_same_content_again_at_qos_2_is_a_copy_whatever_dup_says() {
 #[test]
 fn the_copy_of_a_stored_message_gets_the_only_pubrec() {
     for run in RETURNS {
-        let level = run.0;
+        let level = run;
         let mut comes = ComesBack::before_its_copy(run, 2);
         let pubrel = packet(0x62, &7u16.to_be_bytes());
         let early = comes.back.until_pong();
@@ -926,12 +919,12 @@ fn the_copy_of_a_stored_message_gets_the_only_pubrec() {
     }
 }
 
-/// A SUBSCRIBE waits for a slow store. The other client of the same shard is
+/// A SUBSCRIBE waits for a slow store. The other client on the same broker is
 /// sent its messages meanwhile, and none is lost of those published for the one
 /// that waits, before its SUBSCRIBE or after it.
 #[test]
 fn a_suback_that_waits_costs_no_message_of_a_reader() {
-    let broker = Broker::start_with(&["--test-pause", PREPARED, "--delivery-shards", "1"]);
+    let broker = Broker::start_with(&["--test-pause", PREPARED]);
     let mut waits = Client::connected(&broker, V311, b"slow-waits");
     waits.subscribe(V311, b"slow/own", 0);
     let mut beside = Client::connected(&broker, V311, b"slow-beside");

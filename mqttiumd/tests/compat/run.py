@@ -132,7 +132,7 @@ def play_backend(scenario, backend: str, binary: Path, scratch: Path, out: dict,
     return raw
 
 
-def play(scenario, binaries: dict, scratch: Path, *, delivery_shards=0, plugin=None, io_threads=None) -> dict:
+def play(scenario, binaries: dict, scratch: Path, *, plugin=None, io_threads=None) -> dict:
     """Both normalized transcripts of one scenario, or the error met.
 
     When mqttiumd differs only by quiet steps in which it sent nothing while
@@ -142,7 +142,7 @@ def play(scenario, binaries: dict, scratch: Path, *, delivery_shards=0, plugin=N
     and the first pass is kept as the raw transcript `mqttiumd-first-pass`.
     """
     out = {"name": scenario.name, "incidents": {}, "fingerprint": None, "raw": {}}
-    options = {"delivery_shards": delivery_shards, "plugin": plugin, "io_threads": io_threads}
+    options = {"plugin": plugin, "io_threads": io_threads}
     try:
         for backend in harness.BACKENDS:
             raw = play_backend(scenario, backend, binaries[backend], scratch, out, **options)
@@ -329,8 +329,7 @@ def markdown(matrix) -> str:
         f"# Compatibility matrix: mqttiumd against Mosquitto {version}", "",
         "Written by `tests/compat/run.py`: regenerate it with the command in",
         "`tests/compat/README.md` and copy `matrix.md` here; do not edit it by hand.", "",
-        f"- broker: `mqttiumd` built from commit `{matrix['broker']['commit']}`, "
-        f"with `--delivery-shards {matrix['broker']['delivery_shards']}`",
+        f"- broker: `mqttiumd` built from commit `{matrix['broker']['commit']}`",
         f"- reference: Mosquitto {version}, the version `tests/compat/build-reference.sh` builds",
         f"- scenarios played: {len(rows)}" + ("" if matrix["complete"] else " (a partial run)"), "",
         "`same` means equal normalized transcripts on the scenario played, nothing",
@@ -412,8 +411,6 @@ def main(argv=None) -> int:
                         help="built mosquitto_persist_sqlite.so (default: beside the pinned source build)")
     parser.add_argument("--io-threads", type=int, choices=range(33), default=None,
                         help="pass --io-threads N to mqttiumd (0: the single-owner mode)")
-    parser.add_argument("--delivery-shards", type=int, choices=range(17), default=0,
-                        help="mqttiumd delivery shards (default 0)")
     parser.add_argument("--broker", type=Path, help="the mqttiumd executable")
     parser.add_argument("--out", type=Path, default=HERE.parents[1] / "target/compat",
                         help="directory for matrix.md, matrix.json and the transcripts")
@@ -468,7 +465,7 @@ def main(argv=None) -> int:
     with tempfile.TemporaryDirectory(prefix="mqttiumd-compat-") as scratch:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             results = list(pool.map(lambda name: play(registry[name], binaries, Path(scratch),
-                                                      delivery_shards=args.delivery_shards, plugin=plugin, io_threads=args.io_threads), names))
+                                                      plugin=plugin, io_threads=args.io_threads), names))
     elapsed = time.monotonic() - started
 
     if args.update_fingerprints:
@@ -522,7 +519,7 @@ def main(argv=None) -> int:
     matrix = {"format": FORMAT,
               "reference": {"version": version, "sha256": sha256(reference),
                             "sqlite_plugin_sha256": sha256(plugin) if plugin else None},
-              "broker": {"commit": broker_commit(), "sha256": sha256(broker), "delivery_shards": args.delivery_shards, "io_threads": args.io_threads},
+              "broker": {"commit": broker_commit(), "sha256": sha256(broker), "io_threads": args.io_threads},
               "complete": not args.only, "scenario_count": len(rows), "summary": summary,
               "problems": [list(item) for item in problems], "incidents": incidents,
               "expectations": expected, "expectation_summary": summarize_expectations(expected), "counts": counts,

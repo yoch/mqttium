@@ -368,13 +368,10 @@ MODES = {
     "durable": ["--storage-mode", "durable"],
     "single-owner": ["--storage-mode", "volatile", "--io-threads", "0"],
     "threaded": ["--storage-mode", "volatile", "--io-threads", "2"],
-    "delivery-shards": ["--storage-mode", "volatile", "--delivery-shards", "1"],
     "many-connections": ["--storage-mode", "volatile", "--max-connections", "5000"],
 }
 
-# Without a setting of the I/O threads, plain TCP without delivery shards is
-# served by the single owner; delivery shards keep the reactor threads.
-THREADED_MODES = {"threaded", "delivery-shards"}
+THREADED_MODES = {"threaded"}
 
 
 def complete_records(text: str) -> list[str]:

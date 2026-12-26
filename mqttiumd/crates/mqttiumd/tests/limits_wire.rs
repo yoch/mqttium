@@ -915,13 +915,12 @@ fn the_announced_limits_are_the_production_constants() {
 }
 
 /// The limits a configuration lowers, each at its last unit and one past it,
-/// in every storage mode and with delivery shards.
+/// in every storage mode.
 fn small(lines: &str, check: impl Fn(&Broker)) {
     for extra in [
         &["--storage-mode", "durable"][..],
         &["--storage-mode", "log"],
         &["--storage-mode", "volatile"],
-        &["--storage-mode", "durable", "--delivery-shards", "2"],
     ] {
         eprintln!("{extra:?}");
         check(&Broker::configured(lines, extra));
@@ -1094,9 +1093,9 @@ fn a_small_limit_of_stored_messages() {
 /// and their session still gets them, though no place is free.
 #[test]
 fn a_store_as_full_as_its_limit_is_delivered() {
-    for (mode, shards) in [("durable", "0"), ("durable", "2"), ("log", "0")] {
-        eprintln!("{mode}, {shards} shards");
-        let extra = ["--storage-mode", mode, "--delivery-shards", shards];
+    for mode in ["durable", "log"] {
+        eprintln!("{mode}");
+        let extra = ["--storage-mode", mode];
         let broker = Broker::configured("mqttiumd_max_stored_messages 32\n", &extra);
         let (mut away, _) = Client::session(broker.addr, "away", true, KEEP);
         assert_eq!(away.subscribe(1, &[("held", 1)]), [1]);
@@ -1131,7 +1130,6 @@ fn messages_never_acknowledged_take_nothing_from_the_others() {
     const EACH: usize = 16;
     for extra in [
         &["--storage-mode", "durable"][..],
-        &["--storage-mode", "durable", "--delivery-shards", "2"],
         &["--storage-mode", "log"],
         &["--storage-mode", "volatile", "--snapshot-interval", "3600"],
     ] {
@@ -1251,15 +1249,10 @@ fn the_longest_client_id_and_will_are_served() {
         payload: vec![b'w'; 65_535],
         retain: false,
     };
-    for (mode, shards) in [
-        ("durable", "0"),
-        ("log", "0"),
-        ("volatile", "0"),
-        ("durable", "2"),
-    ] {
-        let what = format!("{mode}, {shards} shards");
+    for mode in ["durable", "log", "volatile"] {
+        let what = mode.to_owned();
         let longest = "mqttiumd_max_client_id_bytes 65535\n";
-        let options = ["--storage-mode", mode, "--delivery-shards", shards];
+        let options = ["--storage-mode", mode];
         let mut broker = Broker::configured(longest, &options);
         assert_eq!(number(&broker.ready()["max_client_id_bytes"]), Some(65_535));
         let (mut witness, _) = Client::session(broker.addr, "witness", true, 0);
@@ -1308,14 +1301,9 @@ fn the_longest_topics_are_served() {
         retain: false,
     };
     let over = "g".repeat(1_025);
-    for (mode, shards) in [
-        ("durable", "0"),
-        ("log", "0"),
-        ("volatile", "0"),
-        ("durable", "2"),
-    ] {
-        let what = format!("{mode}, {shards} shards");
-        let options = ["--storage-mode", mode, "--delivery-shards", shards];
+    for mode in ["durable", "log", "volatile"] {
+        let what = mode.to_owned();
+        let options = ["--storage-mode", mode];
         let broker = Broker::configured("mqttiumd_max_topic_bytes 65535\n", &options);
         assert_eq!(number(&broker.ready()["max_topic_bytes"]), Some(65_535));
         let (mut keeper, _) = Client::session(broker.addr, "keeper", true, KEEP);
@@ -1369,9 +1357,8 @@ fn the_longest_topics_are_served() {
     }
 }
 
-/// `mqttiumd_transit_messages_limit` 12M, 2 MiB for the QoS 0 messages of each
-/// of two shards: one of 1 MiB reaches its eight receivers, since its payload
-/// is counted once.
+/// `mqttiumd_transit_messages_limit` 12M: one message of 1 MiB reaches its
+/// eight receivers, since its payload is counted once.
 #[test]
 fn a_message_to_many_counts_its_payload_once() {
     small("mqttiumd_transit_messages_limit 12M\n", |broker| {
@@ -1392,27 +1379,16 @@ fn a_message_to_many_counts_its_payload_once() {
     });
 }
 
-/// 1 MiB for the stored messages on their way out, in each shard if there are
-/// some, on the durable store: `silent` sessions subscribed to `big`, away,
+/// 1 MiB for the stored messages on their way out, on the durable store:
+/// `silent` sessions subscribed to `big`, away,
 /// have `messages` each when `check` starts.
-fn with_a_backlog(
-    silent: usize,
-    shards: usize,
-    messages: &[Vec<u8>],
-    check: impl Fn(&Broker, &mut Client),
-) {
-    eprintln!("{silent} sessions, {shards} shards");
-    let lines = format!(
-        "mqttiumd_transit_messages_limit {}M\nmax_inflight_messages 4\n",
-        3 * shards.max(1)
-    );
-    let (count, connections) = (shards.to_string(), CONNECTIONS.to_string());
+fn with_a_backlog(silent: usize, messages: &[Vec<u8>], check: impl Fn(&Broker, &mut Client)) {
+    eprintln!("{silent} sessions");
+    let lines = "mqttiumd_transit_messages_limit 3M\nmax_inflight_messages 4\n";
+    let connections = CONNECTIONS.to_string();
     let mut extra = vec!["--storage-mode", "durable"];
     extra.extend(["--max-connections", &connections]);
-    if shards > 0 {
-        extra.extend(["--delivery-shards", &count]);
-    }
-    let broker = Broker::configured(&lines, &extra);
+    let broker = Broker::configured(lines, &extra);
     for n in 0..silent {
         let (mut client, _) = Client::session(broker.addr, &format!("away{n}"), true, KEEP);
         assert_eq!(client.subscribe(1, &[("big", 1)]), [1]);
@@ -1445,8 +1421,8 @@ fn clients_that_acknowledge_nothing_leave_the_room_to_the_others() {
     let messages: Vec<Vec<u8>> = (0..12u8)
         .map(|n| vec![n; [700 << 10, 100 << 10, 10, 300 << 10][usize::from(n) % 4]])
         .collect();
-    for (silent, shards) in [(5, 0), (5, 2), (50, 0), (50, 2)] {
-        with_a_backlog(silent, shards, &messages, |broker, source| {
+    for silent in [5, 50] {
+        with_a_backlog(silent, &messages, |broker, source| {
             let (mut other, _) = Client::session(broker.addr, "other", true, 0);
             assert_eq!(other.subscribe(1, &[("small", 1)]), [1]);
             let (full, answered) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -1524,8 +1500,8 @@ fn growth(broker: &Broker, readers: usize, read: impl Fn(usize) + Sync) -> u64 {
 fn many_clients_read_their_messages_within_the_limit() {
     const CLIENTS: usize = 64;
     let messages = vec![vec![b'm'; 256 << 10]; 8];
-    for shards in [0, 2] {
-        with_a_backlog(CLIENTS, shards, &messages, |broker, source| {
+    {
+        with_a_backlog(CLIENTS, &messages, |broker, source| {
             let took = growth(broker, CLIENTS, |n| {
                 let name = format!("away{n}");
                 let (mut client, present) = Client::session(broker.addr, &name, false, KEEP);
@@ -2863,7 +2839,7 @@ fn completed(client: &mut Client) -> Message {
 
 /// Each of the subscribers of one filter gets each message once, at any QoS,
 /// a retained one and a Will too, and no other: in both stores that keep
-/// messages on disk, and with delivery shards.
+/// messages on disk.
 #[test]
 fn every_subscriber_of_one_filter_gets_the_message() {
     use nix::sys::resource::{Resource, getrlimit, setrlimit};
@@ -2872,7 +2848,6 @@ fn every_subscriber_of_one_filter_gets_the_message() {
     for extra in [
         &["--storage-mode", "durable"][..],
         &["--storage-mode", "log"],
-        &["--storage-mode", "durable", "--delivery-shards", "2"],
     ] {
         let start = Instant::now();
         let broker = Broker::start(extra);

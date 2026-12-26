@@ -823,7 +823,7 @@
             "test": "a_tiny_nonzero_peer_limit_is_retained_for_the_writer"
           }
         ],
-        "note": "A refusal larger than the client's limit is not written, and a PUBLISH above it is never emitted (see MQTT-3.1.2-25 for what happens instead). Witnessed on the wire (`properties/diagnostics-within-maximum-packet-size-v5#closed-without-oversized-connack`, runtime mutant `sink-size-check-lifted`): a client announcing 23 bytes, less than the 24-byte CONNACK, is closed without receiving any packet. Partial (regrade of 7d334bd8, kept): the assembled SUBACK over the limit (`runtime.rs`, `outgoing_packet_limit`, 20 filters at 24 bytes: closed without a SUBACK, observed but not witnessed by a claim), the other server DISCONNECT sites and the sharded writer have no claim of their own.",
+        "note": "A refusal larger than the client's limit is not written, and a PUBLISH above it is never emitted (see MQTT-3.1.2-25 for what happens instead). Witnessed on the wire (`properties/diagnostics-within-maximum-packet-size-v5#closed-without-oversized-connack`, runtime mutant `sink-size-check-lifted`): a client announcing 23 bytes, less than the 24-byte CONNACK, is closed without receiving any packet. Partial (regrade of 7d334bd8, kept): the assembled SUBACK over the limit (`runtime.rs`, `outgoing_packet_limit`, 20 filters at 24 bytes: closed without a SUBACK, observed but not witnessed by a claim), the other server DISCONNECT sites have no claim of their own.",
         "evidence_kind": "partial"
       },
       {
@@ -1831,17 +1831,13 @@
             "test": "retained_qos0_replay_waits_for_the_subscriber_output"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_retained.rs",
-            "test": "sharded_retained_qos0_waits_for_its_subscriber_and_stays_with_its_generation"
-          },
-          {
             "file": "mqttiumd/crates/mqttiumd/tests/session_wire.rs",
             "test": "a_retained_message_is_sent_again_after_unsubscribe_and_resubscribe"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_0_sends_the_retained_message`): a subscription with Retain Handling 0 to a topic holding a retained message gets it first, before a live publication (`rh0-retained-sent`). Runtime mutant `retain-handling-0-read-as-2`. Previous note: Wire tests cover Retain Handling 0 on new and repeated subscriptions. The coordinator and shard tests hold a QoS 0 output full and check delivery after the reader resumes."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_0_sends_the_retained_message`): a subscription with Retain Handling 0 to a topic holding a retained message gets it first, before a live publication (`rh0-retained-sent`). Runtime mutant `retain-handling-0-read-as-2`. Previous note: Wire tests cover Retain Handling 0 on new and repeated subscriptions. The coordinator tests hold a QoS 0 output full and check delivery after the reader resumes."
       },
       {
         "id": "MQTT-3.3.1-10",
@@ -2704,7 +2700,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a Reason String (`pubrel-reason-string-within-limit`). Runtime mutant `pubrel-reason-string`. The sharded writer path is not exercised. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a Reason String (`pubrel-reason-string-within-limit`). Runtime mutant `pubrel-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
       },
       {
         "id": "MQTT-3.6.2-3",
@@ -4365,7 +4361,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_work",
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission"
         ],
-        "note": "With the committed result of a first admission kept unknown to the core by a test barrier, a second publication of the same client is admitted and acknowledged, and the subscriber still reads the first then the second: asserted on real sockets for both protocol versions at QoS 1 and 2 (instrumented build). Partial: one publisher and one subscriber, two messages; the order at a takeover, across a crash inside a group commit and when the write itself is late is not asserted. A session that was offline reads twelve messages in order across the two pages its window cuts them into, in both versions at QoS 1 and 2 (`a_resumed_session_reads_its_backlog_in_the_order_of_reception`). The compatibility scenario `publish/burst-qos0-v4` compares the order of the QoS 0 messages of a burst. This evidence is from the default single-owner runtime. With delivery shards (`--delivery-shards` of 1 or more, record 0066) a delivery reaches its subscriber through an inline claim of the coordinator or through the store path of its shard, and no test asserts the order across the two."
+        "note": "With the committed result of a first admission kept unknown to the core by a test barrier, a second publication of the same client is admitted and acknowledged, and the subscriber still reads the first then the second: asserted on real sockets for both protocol versions at QoS 1 and 2 (instrumented build). Partial: one publisher and one subscriber, two messages; the order at a takeover, across a crash inside a group commit and when the write itself is late is not asserted. A session that was offline reads twelve messages in order across the two pages its window cuts them into, in both versions at QoS 1 and 2 (`a_resumed_session_reads_its_backlog_in_the_order_of_reception`). The compatibility scenario `publish/burst-qos0-v4` compares the order of the QoS 0 messages of a burst. This evidence is from the default single-owner runtime."
       },
       {
         "id": "MQTT-4.6.0-6",
@@ -4387,7 +4383,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_work",
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission"
         ],
-        "note": "Every topic takes one path and there is no unordered mode. That the path keeps the order of reception is the evidence of MQTT-4.6.0-5, with its limits. This evidence is from the default single-owner runtime. With delivery shards (`--delivery-shards` of 1 or more, record 0066) a delivery reaches its subscriber through an inline claim of the coordinator or through the store path of its shard, and no test asserts the order across the two."
+        "note": "Every topic takes one path and there is no unordered mode. That the path keeps the order of reception is the evidence of MQTT-4.6.0-5, with its limits. This evidence is from the default single-owner runtime."
       },
       {
         "id": "MQTT-4.7.0-1",
@@ -6315,7 +6311,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_live_delivery_has_retain_0`, level 4): a level-4 subscriber of a live retained QoS 1 publication reads it with RETAIN 0 (`legacy-live-retain-0`). Diff mutant `MQTT-3.3.1-9-both-layers.mutant`. The mutant sets every target of the core retain mask and keeps RETAIN in the 3.1.1 writer together; the writer alone is certified by the cross-level claim of this row. Previous note: Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_level_5_rap_route_resumed_at_level_4_gets_retain_0`, level 4): a session made at level 5 with a Retain As Published 1 subscription, resumed at level 4: a live retained QoS 1 publication arrives with RETAIN 0. For that route the core retain mask keeps RETAIN; only the 3.1.1 writer clears it (`runtime/sink.rs`, `delivery_shard.rs`, through `codec::legacy_live_retain_kept`) (`legacy-resumed-rap-retain-0`). Runtime mutant `legacy-live-retain-kept`. A route made at level 4 has RAP 0 and is cleared by both layers: `a_legacy_live_delivery_has_retain_0`, claim with the diff mutant `MQTT-3.3.1-9-both-layers.mutant`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime/sink.rs:try_submit) For a 3.1.1 connection the writer clears RETAIN unless the delivery is a retained replay; this version-specific branch is not exercised."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_live_delivery_has_retain_0`, level 4): a level-4 subscriber of a live retained QoS 1 publication reads it with RETAIN 0 (`legacy-live-retain-0`). Diff mutant `MQTT-3.3.1-9-both-layers.mutant`. The mutant sets every target of the core retain mask and keeps RETAIN in the 3.1.1 writer together; the writer alone is certified by the cross-level claim of this row. Previous note: Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_level_5_rap_route_resumed_at_level_4_gets_retain_0`, level 4): a session made at level 5 with a Retain As Published 1 subscription, resumed at level 4: a live retained QoS 1 publication arrives with RETAIN 0. For that route the core retain mask keeps RETAIN; only the 3.1.1 writer clears it (`runtime/sink.rs`, through `codec::legacy_live_retain_kept`) (`legacy-resumed-rap-retain-0`). Runtime mutant `legacy-live-retain-kept`. A route made at level 4 has RAP 0 and is cleared by both layers: `a_legacy_live_delivery_has_retain_0`, claim with the diff mutant `MQTT-3.3.1-9-both-layers.mutant`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime/sink.rs:try_submit) For a 3.1.1 connection the writer clears RETAIN unless the delivery is a retained replay; this version-specific branch is not exercised."
       },
       {
         "id": "MQTT-3.3.1-10",
@@ -7413,7 +7409,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_work",
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission"
         ],
-        "note": "Every topic takes one path and there is no unordered mode. That the path keeps the order of reception is the evidence described under MQTT-4.6.0-6, with its limits. This evidence is from the default single-owner runtime. With delivery shards (`--delivery-shards` of 1 or more, record 0066) a delivery reaches its subscriber through an inline claim of the coordinator or through the store path of its shard, and no test asserts the order across the two."
+        "note": "Every topic takes one path and there is no unordered mode. That the path keeps the order of reception is the evidence described under MQTT-4.6.0-6, with its limits. This evidence is from the default single-owner runtime."
       },
       {
         "id": "MQTT-4.6.0-6",
@@ -7443,7 +7439,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_work",
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission"
         ],
-        "note": "Both requirements have a witness, each partial. The order of deliveries: with the committed result of a first admission kept unknown to the core by a test barrier, a second publication of the same client is admitted and acknowledged, and the subscriber still reads the first then the second: asserted on real sockets for both protocol versions at QoS 1 and 2 (instrumented build). Partial: one publisher and one subscriber, two messages; the order at a takeover, across a crash inside a group commit and when the write itself is late is not asserted. A session that was offline reads twelve messages in order across the two pages its window cuts them into, in both versions at QoS 1 and 2 (`a_resumed_session_reads_its_backlog_in_the_order_of_reception`). The compatibility scenario `publish/burst-qos0-v4` compares the order of the QoS 0 messages of a burst. The other requirement, 'the rules listed above when delivering messages to each of its subscribers', covers the order of PUBREL after PUBREC on a delivery: see MQTT-4.6.0-4. This evidence is from the default single-owner runtime. With delivery shards (`--delivery-shards` of 1 or more, record 0066) a delivery reaches its subscriber through an inline claim of the coordinator or through the store path of its shard, and no test asserts the order across the two."
+        "note": "Both requirements have a witness, each partial. The order of deliveries: with the committed result of a first admission kept unknown to the core by a test barrier, a second publication of the same client is admitted and acknowledged, and the subscriber still reads the first then the second: asserted on real sockets for both protocol versions at QoS 1 and 2 (instrumented build). Partial: one publisher and one subscriber, two messages; the order at a takeover, across a crash inside a group commit and when the write itself is late is not asserted. A session that was offline reads twelve messages in order across the two pages its window cuts them into, in both versions at QoS 1 and 2 (`a_resumed_session_reads_its_backlog_in_the_order_of_reception`). The compatibility scenario `publish/burst-qos0-v4` compares the order of the QoS 0 messages of a burst. The other requirement, 'the rules listed above when delivering messages to each of its subscribers', covers the order of PUBREL after PUBREC on a delivery: see MQTT-4.6.0-4. This evidence is from the default single-owner runtime."
       },
       {
         "id": "MQTT-4.7.1-1",

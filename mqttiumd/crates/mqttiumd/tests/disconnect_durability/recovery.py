@@ -23,16 +23,16 @@ MARKER = b"post-recovery ordering witness"
 
 
 @contextmanager
-def server(binary, case, pki, label, mode, shards, pause=None):
+def server(binary, case, pki, label, mode, pause=None):
     options = (*(tls_args(pki) if pki else ()), "--storage-mode", mode, "--io-threads", "4",
-               "--delivery-shards", str(shards), "--event-level", "audit")
+               "--event-level", "audit")
     if mode == "volatile":
         options += ("--snapshot-interval", "2")
     broker = Broker(binary, case, label=label, pauses=(pause,) if pause else (), extra_args=options)
     try:
         ready = broker.ready()["details"]
         assert (ready["profile"], ready["storage_mode"], ready["delivery_shards"]) == (
-            "mtls-will-pubsub-v1" if pki else "tcp-will-pubsub-v1", mode, shards), ready
+            "mtls-will-pubsub-v1" if pki else "tcp-will-pubsub-v1", mode, 0), ready
         yield broker
     except Exception:
         print(f"Broker stderr: {broker.stderr_path.read_text()}", file=sys.stderr)
@@ -86,8 +86,8 @@ def end_and_read(peer, reason):
     return "TLS close_notify" if peer.tls else "TCP EOF"
 
 
-def durability(binary, case, pki, mode, cut, reason, shards, survives):
-    with server(binary, case, pki, "cut", mode, shards,
+def durability(binary, case, pki, mode, cut, reason, survives):
+    with server(binary, case, pki, "cut", mode,
                 None if cut.endswith("snapshot") else cut) as broker, ExitStack() as peers:
         monitor = peers.enter_context(peer(broker, pki, MONITOR))
         assert not monitor.open(MONITOR, expiry=600)
@@ -116,7 +116,7 @@ def durability(binary, case, pki, mode, cut, reason, shards, survives):
             assert sessions == (3 if survives else 2)
             if survives:
                 assert wills == 1
-    with server(binary, case, pki, "reopened", mode, shards) as broker, ExitStack() as peers:
+    with server(binary, case, pki, "reopened", mode) as broker, ExitStack() as peers:
         monitor = peers.enter_context(peer(broker, pki, MONITOR))
         assert monitor.open(MONITOR, expiry=600)
         witness = peers.enter_context(peer(broker, pki, WITNESS))
@@ -146,9 +146,9 @@ def durability(binary, case, pki, mode, cut, reason, shards, survives):
                 received_will=published is not None, received_retained_will=retained is not None)
 
 
-def takeover(binary, case, pki, shards, allow_drain, *, barrier_delay=0.0):
+def takeover(binary, case, pki, allow_drain, *, barrier_delay=0.0):
     point = "tls.frame.first_bytes"
-    with server(binary, case, pki, "takeover", "durable", shards, point) as broker, ExitStack() as peers:
+    with server(binary, case, pki, "takeover", "durable", point) as broker, ExitStack() as peers:
         old = peers.enter_context(peer(broker, pki, MONITOR))
         assert not old.open(MONITOR, expiry=600)
         old.subscribe(1, [(STATUS, 1)])
@@ -240,23 +240,21 @@ def main():
                 print(json.dumps(row, sort_keys=True), file=result_file, flush=True)
 
         if suite == "takeover":
-            for shards in (0, 2):
-                for drain in (True, False):
-                    play(f"takeover-k{shards}-{drain}", takeover, pki, shards, drain,
-                         suite=suite, transport="mtls", shards=shards, drain=drain)
+            for drain in (True, False):
+                play(f"takeover-{drain}", takeover, pki, drain,
+                     suite=suite, transport="mtls", drain=drain)
             # Regression for R7: a test barrier held within the 2 s that a write
             # of a closing connection may wait must drain cleanly on release.
-            play("takeover-k0-delayed-drain", lambda *a: takeover(*a, barrier_delay=0.30),
-                 pki, 0, True, suite=suite, transport="mtls", shards=0, drain=True)
+            play("takeover-delayed-drain", lambda *a: takeover(*a, barrier_delay=0.30),
+                 pki, True, suite=suite, transport="mtls", drain=True)
             return
         mode = "volatile" if suite == "volatile-pre-apply" else suite
         for transport, credentials in (("tcp", None), ("mtls", pki)):
             for cut, survives in cuts[suite]:
                 for reason in (0, 4):
-                    for shards in (0, 2):
-                        label = f"{transport}-{cut}-{reason}-k{shards}"
-                        play(label, durability, credentials, mode, cut, reason, shards, survives,
-                             suite=suite, transport=transport, shards=shards, cut=cut, reason=reason)
+                    label = f"{transport}-{cut}-{reason}"
+                    play(label, durability, credentials, mode, cut, reason, survives,
+                         suite=suite, transport=transport, cut=cut, reason=reason)
 
 
 if __name__ == "__main__":

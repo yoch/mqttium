@@ -46,8 +46,7 @@ headers are in `libssl-dev`, `libcjson-dev` and `libsqlite3-dev`.
 The build includes the bundled SQLite persistence plugin. The runner locates it
 in the build tree or takes an explicit `--reference-sqlite-plugin PATH`. When
 the corpus uses it, `matrix.json` records its SHA-256 alongside the binaries.
-Set `--delivery-shards N` to run the same corpus against another mqttiumd
-configuration. Use a distinct output directory per run.
+Use a distinct output directory per run.
 
 The output directory receives:
 

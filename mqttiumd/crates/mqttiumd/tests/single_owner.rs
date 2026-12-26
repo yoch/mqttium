@@ -1,5 +1,5 @@
-//! The single-owner mode (`--io-threads 0`, the default for plain TCP
-//! without delivery shards): what it refuses, and the fairness and timer
+//! The single-owner mode (`--io-threads 0`, the default for plain TCP):
+//! what it refuses, and the fairness and timer
 //! obligations of running the socket turns on the coordinator thread. The
 //! fairness tests also run against the threaded mode (`--io-threads 2`), as
 //! the reference.
@@ -198,9 +198,7 @@ fn flood(addr: SocketAddr, stop: Arc<AtomicBool>, payload: usize) -> Vec<thread:
 /// The single-owner mode refuses what it does not support, at startup,
 /// with a reason, instead of half supporting it.
 #[test]
-fn single_owner_refuses_tls_and_delivery_shards_at_startup() {
-    let shards = refusal(&["--io-threads", "0", "--delivery-shards", "1"]);
-    assert!(shards.contains("--io-threads 0"), "{shards}");
+fn single_owner_refuses_tls_at_startup() {
     let tls = refusal(&[
         "--io-threads",
         "0",

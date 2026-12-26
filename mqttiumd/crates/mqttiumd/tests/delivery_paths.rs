@@ -1,6 +1,4 @@
-//! End-to-end TCP wire and crash-recovery integration tests of the
-//! multi-core resident `DeliveryShard` workers (`--delivery-shards K`,
-//! record 0066).
+//! Delivery, wire order and crash recovery over TCP.
 #![cfg(target_os = "linux")]
 #[path = "support/journal.rs"]
 mod journal;
@@ -25,41 +23,31 @@ struct Broker {
 }
 
 impl Broker {
-    fn start(name: &str, mode: &str, shards: usize) -> Self {
+    fn start(name: &str, mode: &str) -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-shards-{name}-{}-{}",
+            "mqttiumd-delivery-{name}-{}-{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        Self::spawn_in(directory, mode, shards, false, false, 0)
+        Self::spawn_in(directory, mode, false, false, 0)
     }
 
     fn spawn_in(
         directory: PathBuf,
         mode: &str,
-        shards: usize,
         existing_db: bool,
         keep_dir: bool,
         generation: usize,
     ) -> Self {
-        Self::spawn_with_args(
-            directory,
-            mode,
-            shards,
-            existing_db,
-            keep_dir,
-            generation,
-            &[],
-        )
+        Self::spawn_with_args(directory, mode, existing_db, keep_dir, generation, &[])
     }
 
     fn spawn_with_args(
         directory: PathBuf,
         mode: &str,
-        shards: usize,
         existing_db: bool,
         keep_dir: bool,
         generation: usize,
@@ -73,7 +61,6 @@ impl Broker {
             .arg("--events")
             .arg(directory.join(format!("events-{generation}.jsonl")))
             .args(["--storage-mode", mode])
-            .args(["--delivery-shards", &shards.to_string()])
             .args(["--max-connections", "128"])
             .args(extra_args)
             .stdout(Stdio::piped())
@@ -97,16 +84,16 @@ impl Broker {
     }
 
     /// `start` with `extra_args` on the command line.
-    fn start_with_args(name: &str, mode: &str, shards: usize, extra_args: &[&str]) -> Self {
+    fn start_with_args(name: &str, mode: &str, extra_args: &[&str]) -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-shards-{name}-{}-a{}",
+            "mqttiumd-delivery-{name}-{}-a{}",
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        Self::spawn_with_args(directory, mode, shards, false, false, 0, extra_args)
+        Self::spawn_with_args(directory, mode, false, false, 0, extra_args)
     }
 
     /// The committed store results of `command_kind` the journal of
@@ -185,7 +172,7 @@ impl Drop for Broker {
 
 #[test]
 fn startup_reports_the_effective_collection_identifier_and_expiry_bounds() {
-    let broker = Broker::start("limits", "volatile", 2);
+    let broker = Broker::start("limits", "volatile");
     let text = recorded::recorded("the bounds", || {
         let text = journal::journal_file_text(broker.directory.join("events-0.jsonl"));
         ["ready", "message_expiry_clock", "receipt_policy"]
@@ -375,7 +362,7 @@ fn send_ack(stream: &mut TcpStream, first: u8, pid: u16) {
 }
 
 fn run_fanout_1x16(mode: &'static str, total: usize) {
-    let broker = Broker::start(&format!("fanout-{mode}"), mode, 2);
+    let broker = Broker::start(&format!("fanout-{mode}"), mode);
     let addr = broker.address;
     let n_subs = 16usize;
 
@@ -445,15 +432,15 @@ fn run_fanout_1x16(mode: &'static str, total: usize) {
 }
 
 #[test]
-fn sharded_fanout_1x16_qos1_fifo_exact_delivery_across_storage_modes() {
+fn fanout_1x16_qos1_fifo_exact_delivery_across_storage_modes() {
     run_fanout_1x16("volatile", 400);
     run_fanout_1x16("log", 400);
     run_fanout_1x16("durable", 60);
 }
 
 #[test]
-fn sharded_slow_subscriber_isolation_and_fifo_drain() {
-    let broker = Broker::start("slow-iso", "log", 2);
+fn slow_subscriber_isolation_and_fifo_drain() {
+    let broker = Broker::start("slow-iso", "log");
     let addr = broker.address;
     let total = 80usize;
     // The slow subscriber drains in at least 80 * 40 ms = 3.2 s, and a
@@ -493,7 +480,6 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
         }));
     }
 
-    // 3 fast subscribers across shards
     for i in 0..3usize {
         let ready = Arc::clone(&ready);
         let fast_done = Arc::clone(&fast_done);
@@ -552,8 +538,8 @@ fn sharded_slow_subscriber_isolation_and_fifo_drain() {
 }
 
 #[test]
-fn sharded_bidirectional_fanin_qos2_and_max_packet_discard() {
-    let broker = Broker::start("bidi-q2", "log", 2);
+fn bidirectional_fanin_qos2_and_max_packet_discard() {
+    let broker = Broker::start("bidi-q2", "log");
     let addr = broker.address;
 
     // Part A: 8 bidirectional clients on the SAME TCP socket (publish QoS 1 + receive QoS 1 + PUBACK)
@@ -612,7 +598,7 @@ fn sharded_bidirectional_fanin_qos2_and_max_packet_discard() {
         h.join().unwrap();
     }
 
-    // Part B: QoS 2 end-to-end (PUBLISH -> PUBREC -> PUBREL -> PUBCOMP) through DeliveryShard
+    // Part B: QoS 2 end-to-end (PUBLISH -> PUBREC -> PUBREL -> PUBCOMP)
     let mut sub2 = connect_v5(addr, "q2-sub");
     subscribe_v5(&mut sub2, 1, "q2/topic", 2);
     let sub2_handle = thread::spawn(move || {
@@ -699,14 +685,14 @@ fn sharded_bidirectional_fanin_qos2_and_max_packet_discard() {
 
 #[test]
 fn full_retained_inventory_rejects_a_new_topic_and_replays_every_admitted_topic() {
-    for shards in [0, 2] {
-        check_full_retained_inventory(shards);
+    {
+        check_full_retained_inventory();
     }
 }
 
-fn check_full_retained_inventory(shards: usize) {
+fn check_full_retained_inventory() {
     const TOPICS: u16 = 4_096;
-    let broker = Broker::start("retained-inventory", "volatile", shards);
+    let broker = Broker::start("retained-inventory", "volatile");
     let mut publisher = connect_v5(broker.address, "inventory-writer");
     for batch in (1..=TOPICS).step_by(8) {
         let mut packets = Vec::new();
@@ -774,10 +760,10 @@ fn check_full_retained_inventory(shards: usize) {
 }
 
 #[test]
-fn sharded_qos0_live_burst_and_retained_replay() {
+fn qos0_live_burst_and_retained_replay() {
     const BURST: usize = 150;
     for mode in ["volatile", "log"] {
-        let broker = Broker::start(&format!("qos0-ret-{mode}"), mode, 2);
+        let broker = Broker::start(&format!("qos0-ret-{mode}"), mode);
         let addr = broker.address;
 
         // Publish retained QoS 1 and retained QoS 0 before subscribers exist.
@@ -866,8 +852,8 @@ fn sharded_qos0_live_burst_and_retained_replay() {
 }
 
 #[test]
-fn sharded_churn_takeover_and_persistent_reconnect_replay() {
-    let broker = Broker::start("churn-persist", "log", 2);
+fn churn_takeover_and_persistent_reconnect_replay() {
+    let broker = Broker::start("churn-persist", "log");
     let addr = broker.address;
 
     let (mut psub, present0) = connect_v5_opts(addr, "persist-sub", true, 300, None, None);
@@ -1014,14 +1000,14 @@ fn takeover_then_live(
     }
 }
 
-/// The schedule `sharded_churn_takeover_and_persistent_reconnect_replay`
+/// The schedule `churn_takeover_and_persistent_reconnect_replay`
 /// meets only when its takeover overtakes the broker's reading of the last
 /// PUBACKs, made certain: the subscriber does not acknowledge 53..60
 /// before the takeover. They are redelivered to the new connection, in
 /// order, each once, with DUP, before the live messages.
 #[test]
 fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
-    let broker = Broker::start("takeover-unacked", "log", 2);
+    let broker = Broker::start("takeover-unacked", "log");
     let addr = broker.address;
     let (mut psub, present0) = connect_v5_opts(addr, "persist-sub", true, 300, None, None);
     assert!(!present0);
@@ -1089,8 +1075,8 @@ fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
 }
 
 #[test]
-fn sharded_malformed_puback_closes_only_offending_connection() {
-    let broker = Broker::start("bad-puback", "log", 2);
+fn malformed_puback_closes_only_offending_connection() {
+    let broker = Broker::start("bad-puback", "log");
     let addr = broker.address;
 
     let mut bad = connect_v5(addr, "bad-ack-sub");
@@ -1127,7 +1113,7 @@ const AUDIT: &[&str] = &["--event-level", "audit"];
 /// meet a detached session.
 fn run_sigkill_crash_recovery(mode: &str) {
     let dir = {
-        let broker = Broker::start_with_args(&format!("kill-{mode}"), mode, 2, AUDIT);
+        let broker = Broker::start_with_args(&format!("kill-{mode}"), mode, AUDIT);
         let addr = broker.address;
 
         let (mut sub, _) = connect_v5_opts(addr, "crash-sub", true, 300, None, None);
@@ -1135,7 +1121,6 @@ fn run_sigkill_crash_recovery(mode: &str) {
 
         let mut pub_stream = connect_v5(addr, "crash-pub");
         let finished = broker.committed(0, "Finish");
-        // Phase 1: Deliver and ACK 0..10 (finished by shard owner 1..=2)
         for seq in 0..10usize {
             pub_stream
                 .write_all(&publish_packet(
@@ -1180,9 +1165,8 @@ fn run_sigkill_crash_recovery(mode: &str) {
         broker.kill_hard()
     };
 
-    // Restart #1: --delivery-shards 2 -> verify 10..25 delivered, none of 0..10 redelivered!
     let dir2 = {
-        let broker = Broker::spawn_with_args(dir.clone(), mode, 2, true, true, 1, AUDIT);
+        let broker = Broker::spawn_with_args(dir.clone(), mode, true, true, 1, AUDIT);
         let addr = broker.address;
         let (mut sub, present) = connect_v5_opts(addr, "crash-sub", false, 300, None, None);
         assert!(present, "session lost across SIGKILL in {mode}");
@@ -1202,7 +1186,6 @@ fn run_sigkill_crash_recovery(mode: &str) {
         drop(sub);
         broker.await_committed(1, "SessionDetach", detached + 1);
 
-        // Publish 25..35, then SIGKILL again to test cross-mode recovery (--delivery-shards 0)!
         let mut pub_stream = connect_v5(addr, "crash-pub-2");
         for seq in 25..35usize {
             pub_stream
@@ -1220,9 +1203,8 @@ fn run_sigkill_crash_recovery(mode: &str) {
         broker.kill_hard()
     };
 
-    // Restart #2: --delivery-shards 0 (cross-mode recovery from sharded store!)
     {
-        let broker = Broker::spawn_in(dir2.clone(), mode, 0, true, false, 2);
+        let broker = Broker::spawn_in(dir2.clone(), mode, true, false, 2);
         let addr = broker.address;
         let (mut sub, present) = connect_v5_opts(addr, "crash-sub", false, 300, None, None);
         assert!(present, "session lost across cross-mode SIGKILL in {mode}");
@@ -1243,7 +1225,7 @@ fn run_sigkill_crash_recovery(mode: &str) {
 }
 
 #[test]
-fn sharded_sigkill_crash_and_cross_mode_recovery_log_and_durable() {
+fn sigkill_crash_and_recovery_log_and_durable() {
     run_sigkill_crash_recovery("log");
     run_sigkill_crash_recovery("durable");
 }
@@ -1257,8 +1239,8 @@ fn sharded_sigkill_crash_and_cross_mode_recovery_log_and_durable() {
 /// had one, and gives it that of the eighth.
 #[test]
 fn a_start_gives_no_identifier_that_a_later_message_holds() {
-    for shards in [0, 2] {
-        let broker = Broker::start("later-identifier", "durable", shards);
+    {
+        let broker = Broker::start("later-identifier", "durable");
         let address = broker.address;
         let mut subscriber = connect_v5_opts(address, "absent", true, 300, Some(10), None).0;
         subscribe_v5(&mut subscriber, 1, "later", 1);
@@ -1288,7 +1270,7 @@ fn a_start_gives_no_identifier_that_a_later_message_holds() {
         assert_eq!(moved.unwrap(), 1);
         stored.close().unwrap();
 
-        let broker = Broker::spawn_in(directory, "durable", shards, true, false, 1);
+        let broker = Broker::spawn_in(directory, "durable", true, false, 1);
         let (mut subscriber, present) =
             connect_v5_opts(broker.address, "absent", false, 300, None, None);
         assert!(present);
@@ -1302,16 +1284,15 @@ fn a_start_gives_no_identifier_that_a_later_message_holds() {
             send_ack(&mut subscriber, 0x40, identifier.unwrap());
         }
         let all: Vec<u8> = (1..=11).collect();
-        assert_eq!(got, all, "{shards} shards");
+        assert_eq!(got, all);
     }
 }
 
 #[test]
-fn sharded_receipt_collection_under_sustained_fanout() {
+fn receipt_collection_under_sustained_fanout() {
     // Sustained 1:8 fan-out of 1,200 QoS 1 publications across 3 delivery
-    // shards generates 9,600 shard FinishDelivery operations, forcing several
-    // receipt collections on the shards and on the coordinator.
-    let broker = Broker::start("receipt-wrap", "log", 3);
+    // receivers generate 9,600 completions and force receipt collection.
+    let broker = Broker::start("receipt-wrap", "log");
     let addr = broker.address;
     let total = 1_200usize;
     let n_subs = 8usize;
@@ -1375,15 +1356,11 @@ fn sharded_receipt_collection_under_sustained_fanout() {
     }
 }
 
-/// The readiness line tells the operator that the sharded mode is
-/// experimental, and says nothing of shards without them.
 #[test]
-fn the_readiness_line_marks_the_sharded_mode_experimental() {
-    for shards in [0usize, 2] {
-        let directory = std::env::temp_dir().join(format!(
-            "mqttiumd-ready-line-{}-{shards}",
-            std::process::id()
-        ));
+fn the_readiness_line_marks_the_default_io_mode() {
+    {
+        let directory =
+            std::env::temp_dir().join(format!("mqttiumd-ready-line-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
@@ -1392,7 +1369,6 @@ fn the_readiness_line_marks_the_sharded_mode_experimental() {
             .args(["--listen", "127.0.0.1:0"])
             .arg("--events")
             .arg(directory.join("events.jsonl"))
-            .args(["--delivery-shards", &shards.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
@@ -1405,19 +1381,8 @@ fn the_readiness_line_marks_the_sharded_mode_experimental() {
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&directory);
         assert!(line.starts_with("mqttiumd ready "), "{line:?}");
-        assert_eq!(
-            line.contains("delivery_shards=2 experimental"),
-            shards == 2,
-            "{line:?}"
-        );
-        assert_eq!(line.contains("delivery_shards"), shards != 0, "{line:?}");
-        // Without a setting of the I/O threads, shards keep the threaded
-        // mode and a plain TCP listener without them is single-owner.
-        let mode = if shards == 0 {
-            "io=single-owner experimental (default for plain TCP)"
-        } else {
-            "io=threaded (default with delivery shards)"
-        };
+        assert!(!line.contains("delivery_shards"));
+        let mode = "io=single-owner experimental (default for plain TCP)";
         assert!(line.contains(mode), "{line:?}");
     }
 }
@@ -1425,10 +1390,10 @@ fn the_readiness_line_marks_the_sharded_mode_experimental() {
 /// D7 audit parity: a successful QoS 1 PUBLISH write emits one `frame_written`
 /// audit event matching the queued effect and wire byte count at both K=0 and K=1.
 #[test]
-fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
-    for shards in [0usize, 1] {
+fn qos1_write_emits_matching_frame_written() {
+    {
         let dir = std::env::temp_dir().join(format!(
-            "mqttiumd-shards-frame-written-k{shards}-{}",
+            "mqttiumd-delivery-frame-written-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1436,7 +1401,6 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
         let broker = Broker::spawn_with_args(
             dir,
             "volatile",
-            shards,
             false,
             false,
             0,
@@ -1453,7 +1417,7 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
         let wire = publish_packet(1, false, Some(7), "audit/q1", payload);
         pub_client.write_all(&wire).unwrap();
         let (ack_hdr, _) = read_packet(&mut pub_client).unwrap();
-        assert_eq!(ack_hdr, 0x40, "K={shards}: expected PUBACK for publisher");
+        assert_eq!(ack_hdr, 0x40, "expected PUBACK for publisher");
 
         let (hdr, body) = read_packet(&mut sub).unwrap();
         let (qos, _, topic, pid, got_payload) = decode_v5_publish(hdr, &body);
@@ -1467,7 +1431,7 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
         // and flushed to the audit journal before we inspect it.
         sub.write_all(&[0xc0, 0x00]).unwrap();
         let (ping_hdr, _) = read_packet(&mut sub).unwrap();
-        assert_eq!(ping_hdr, 0xd0, "K={shards}: expected PINGRESP");
+        assert_eq!(ping_hdr, 0xd0, "expected PINGRESP");
 
         let expected_bytes = encode_packet(hdr, &body).len() as u64;
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -1500,25 +1464,25 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
         assert_eq!(
             publish_queued.len(),
             1,
-            "K={shards}: expected exactly one PUBLISH frame_queued, got {publish_queued:?}"
+            "expected exactly one PUBLISH frame_queued, got {publish_queued:?}"
         );
         assert_eq!(
             publish_written.len(),
             1,
-            "K={shards}: expected exactly one PUBLISH frame_written, got {publish_written:?}"
+            "expected exactly one PUBLISH frame_written, got {publish_written:?}"
         );
         assert_eq!(
             publish_written[0]["details"]["effect"], publish_queued[0]["details"]["effect"],
-            "K={shards}: frame_written effect must match frame_queued"
+            "frame_written effect must match frame_queued"
         );
         assert_eq!(
             publish_written[0]["details"]["bytes"],
             serde_json::json!(expected_bytes),
-            "K={shards}: frame_written bytes must match wire length"
+            "frame_written bytes must match wire length"
         );
         assert_eq!(
             publish_written[0]["connection"], publish_queued[0]["connection"],
-            "K={shards}: frame_written connection must match frame_queued"
+            "frame_written connection must match frame_queued"
         );
     }
 }

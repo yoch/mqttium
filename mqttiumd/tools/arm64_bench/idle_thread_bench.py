@@ -195,8 +195,6 @@ def run_case(
         ]
         if mode != "volatile":
             broker_args += ["--db", str(work / "broker.sqlite")]
-        if args.delivery_shards is not None:
-            broker_args += ["--delivery-shards", str(args.delivery_shards)]
         if args.max_connections is not None:
             broker_args += ["--max-connections", str(args.max_connections)]
         broker_args += extra
@@ -254,7 +252,6 @@ def run_case(
                 "will": will,
                 "keep_alive": keep_alive,
                 "io_threads": args.io_threads,
-                "delivery_shards": args.delivery_shards,
                 "window": window,
                 "pings_in_window": (pinger.sent if pinger else 0) - pings0,
                 **thread_window(threads0, threads1, seconds),
@@ -343,7 +340,6 @@ def main() -> int:
     ap.add_argument("--wills", default="off", help="comma-separated off,on: every client with or without a Will")
     ap.add_argument("--keep-alives", default="0", help="Keep Alive seconds, comma-separated; 0 sends no PINGREQ")
     ap.add_argument("--io-threads", type=int, default=2)
-    ap.add_argument("--delivery-shards", type=int, default=None)
     ap.add_argument("--max-connections", type=int, default=None)
     ap.add_argument("--reps", type=int, default=1, help="fresh brokers per case and target")
     ap.add_argument("--windows", type=int, default=2, help="consecutive windows per broker")

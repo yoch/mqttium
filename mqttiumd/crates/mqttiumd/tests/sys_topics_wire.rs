@@ -253,7 +253,8 @@ fn a_client_reads_the_topics_it_may() {
         "sys_interval 1\npersistence false\nacl_file {}\n",
         rules.display()
     );
-    for options in [&[][..], &["--delivery-shards", "2"]] {
+    {
+        let options = &[];
         let broker = Broker::start(&dir.0, &settings, options);
         let mut wild = Client::connect(broker.addr, "wild");
         wild.subscribe("#");
@@ -281,14 +282,10 @@ fn a_broker_without_an_interval_has_no_topics() {
 /// it would be sent them without end.
 #[test]
 fn the_records_of_the_journal_are_published() {
-    for shards in ["", "mqttiumd_delivery_shards 1\n"] {
-        let dir = Dir::new(if shards.is_empty() {
-            "log"
-        } else {
-            "log-shards"
-        });
-        let settings = format!("log_dest topic\nlog_type all\nsys_interval 0\n{shards}");
-        let broker = Broker::start(&dir.0, &settings, &[]);
+    {
+        let dir = Dir::new("log");
+        let settings = "log_dest topic\nlog_type all\nsys_interval 0\n";
+        let broker = Broker::start(&dir.0, settings, &[]);
         let mut watcher = Client::connect(broker.addr, "watcher");
         watcher.subscribe("$SYS/broker/log/#");
         drop(Client::connect(broker.addr, "visitor"));

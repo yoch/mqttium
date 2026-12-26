@@ -1474,12 +1474,12 @@ fn a_level_5_rap_route_resumed_at_level_4_gets_retain_0() {
 /// connected at once with what Mosquitto gives it: its own messages do not
 /// come back to it, whichever of its filters they match, and a live message
 /// keeps its RETAIN flag. A client of level 4 on the same broker has
-/// neither. The messages are delivered by the coordinator, then by a shard.
+/// neither.
 #[test]
 fn a_mosquitto_bridge_gets_no_echo_and_the_retain_flag() {
     const BRIDGE: u8 = 0x80 | V311;
-    for shards in ["0", "1"] {
-        let broker = Broker::start_with(&["--delivery-shards", shards]);
+    {
+        let broker = Broker::start_with(&[]);
         let mut client = connected(&broker, V5, b"client");
         for (level, own, flag) in [(BRIDGE, false, 1), (V311, true, 0)] {
             let name = format!("remote-{level}");
@@ -1496,7 +1496,7 @@ fn a_mosquitto_bridge_gets_no_echo_and_the_retain_flag() {
             for (n, qos) in [(0, 1), (39, 1), (39, 0)] {
                 let topic = format!("{level}/{n}");
                 let topic = topic.as_bytes();
-                let place = format!("level {level:#x}, shards {shards}, qos {qos}");
+                let place = format!("level {level:#x}, qos {qos}");
                 let mut body = Vec::new();
                 bytes_field(topic, &mut body);
                 let id = body.len()..body.len() + 2;
@@ -1560,8 +1560,8 @@ fn a_qos0_message_does_not_pass_the_one_stored_before_a_restart() {
         assert!(is_success(&read), "{read:02x?}");
         client
     };
-    for (storage, shards) in [("durable", "2"), ("log", "0")] {
-        let extra = ["--storage-mode", storage, "--delivery-shards", shards];
+    for storage in ["durable", "log"] {
+        let extra = ["--storage-mode", storage];
         let broker = Broker::start_with(&extra);
         let mut subscriber = back(&broker);
         subscribe(&mut subscriber, V5, 1, b"r/u", 1, 1);
@@ -1597,17 +1597,11 @@ fn a_qos0_message_does_not_pass_the_one_stored_before_a_restart() {
 fn a_qos0_message_the_store_has_no_room_for_leaves_no_older_value() {
     let mut large = b"\0\x03r/t\0".to_vec();
     large.resize(large.len() + 600_000, b'b');
-    for (storage, shards) in [("durable", "2"), ("durable", "0"), ("log", "0")] {
+    for storage in ["durable", "log"] {
         for leaves in [false, true] {
             // The retained messages have less than 600,000 bytes of it.
-            let broker = Broker::start_with(&[
-                "--storage-mode",
-                storage,
-                "--delivery-shards",
-                shards,
-                "--stored-messages-limit",
-                "1M",
-            ]);
+            let broker =
+                Broker::start_with(&["--storage-mode", storage, "--stored-messages-limit", "1M"]);
             let [mut reader, mut publisher, mut other, mut later] =
                 [&b"reader"[..], b"publisher", b"other", b"later"]
                     .map(|id| connected(&broker, V5, id));
@@ -1626,7 +1620,7 @@ fn a_qos0_message_the_store_has_no_room_for_leaves_no_older_value() {
             assert_eq!(
                 (read.first & 1, &read.payload[..]),
                 (0, &b"c"[..]),
-                "{storage}, {shards} shards, leaves: {leaves}"
+                "{storage}, leaves: {leaves}"
             );
         }
     }
@@ -1637,15 +1631,9 @@ fn a_qos0_message_the_store_has_no_room_for_leaves_no_older_value() {
 /// the absent session misses the message, as QoS 0 allows.
 #[test]
 fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
-    for (storage, shards) in [("durable", "2"), ("durable", "0"), ("log", "0")] {
-        let broker = Broker::start_with(&[
-            "--storage-mode",
-            storage,
-            "--delivery-shards",
-            shards,
-            "--stored-messages-limit",
-            "1M",
-        ]);
+    for storage in ["durable", "log"] {
+        let broker =
+            Broker::start_with(&["--storage-mode", storage, "--stored-messages-limit", "1M"]);
         let [mut reader, mut publisher, mut later] =
             [&b"reader"[..], b"publisher", b"later"].map(|id| connected(&broker, V5, id));
         subscribe(&mut reader, V5, 1, b"r/t", 1, 1);
@@ -1672,7 +1660,7 @@ fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
         assert_eq!(forwarded(&mut reader, V5).payload, b"b");
 
         let (mut absent, present) = persistent(&broker, V5, b"absent");
-        assert!(present, "{storage}, {shards} shards");
+        assert!(present, "{storage}");
         assert_eq!(forwarded(&mut absent, V5).payload.len(), rest.len());
         // There is room again once its acknowledgement is stored.
         let granted = (1..=200).any(|packet_id| {
@@ -1680,19 +1668,15 @@ fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
             later.send(&subscribe_request(V5, packet_id, b"r/t", 1));
             matches!(later.read(), Read1::Packet(0x90, body) if body[3] == 1)
         });
-        assert!(granted, "{storage}, {shards} shards");
+        assert!(granted, "{storage}");
         let read = forwarded(&mut later, V5);
         assert_eq!(
             (read.first & 1, &read.payload[..]),
             (1, &b"b"[..]),
-            "{storage}, {shards} shards"
+            "{storage}"
         );
         publish(&mut publisher, V5, 4, b"r/t", 1, false, b"c");
-        assert_eq!(
-            forwarded(&mut absent, V5).payload,
-            b"c",
-            "{storage}, {shards} shards"
-        );
+        assert_eq!(forwarded(&mut absent, V5).payload, b"c", "{storage}");
     }
 }
 
@@ -1700,15 +1684,9 @@ fn a_qos0_message_is_retained_without_the_copy_the_store_has_no_room_for() {
 /// session from ending: it is published, once, when there is room.
 #[test]
 fn a_will_at_qos0_waits_for_the_room_to_be_retained() {
-    for (storage, shards) in [("durable", "2"), ("durable", "0"), ("log", "0")] {
-        let broker = Broker::start_with(&[
-            "--storage-mode",
-            storage,
-            "--delivery-shards",
-            shards,
-            "--stored-messages-limit",
-            "1M",
-        ]);
+    for storage in ["durable", "log"] {
+        let broker =
+            Broker::start_with(&["--storage-mode", storage, "--stored-messages-limit", "1M"]);
         let [mut reader, mut publisher, mut later] =
             [&b"reader"[..], b"publisher", b"later"].map(|id| connected(&broker, V5, id));
         subscribe(&mut reader, V5, 1, b"r/t", 1, 1);
@@ -1729,7 +1707,7 @@ fn a_will_at_qos0_waits_for_the_room_to_be_retained() {
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !deferred() {
-            assert!(Instant::now() < deadline, "{storage}, {shards} shards");
+            assert!(Instant::now() < deadline, "{storage}");
             std::thread::sleep(Duration::from_millis(10));
         }
         publish(&mut publisher, V5, 2, b"r/f", 1, true, b"");
@@ -1739,11 +1717,7 @@ fn a_will_at_qos0_waits_for_the_room_to_be_retained() {
         let read = forwarded(&mut later, V5);
         assert_eq!((read.first, read.payload.len()), (0x31, 30_000));
         publish(&mut publisher, V5, 3, b"r/t", 1, false, b"c");
-        assert_eq!(
-            forwarded(&mut reader, V5).payload,
-            b"c",
-            "{storage}, {shards} shards"
-        );
+        assert_eq!(forwarded(&mut reader, V5).payload, b"c", "{storage}");
     }
 }
 

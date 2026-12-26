@@ -13,13 +13,7 @@ use std::time::Duration;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// The store and the delivery shards of each run.
-const RUNS: [(&str, &str); 4] = [
-    ("durable", "0"),
-    ("log", "0"),
-    ("durable", "2"),
-    ("log", "2"),
-];
+const RUNS: [&str; 2] = ["durable", "log"];
 
 struct Broker {
     child: Child,
@@ -28,7 +22,7 @@ struct Broker {
 }
 
 impl Broker {
-    fn start((storage, shards): (&str, &str)) -> Self {
+    fn start(storage: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-qos0-order-{}-{}",
             std::process::id(),
@@ -42,7 +36,7 @@ impl Broker {
         let mut child = command
             .arg("--db")
             .arg(dir.join("store.sqlite"))
-            .args(["--storage-mode", storage, "--delivery-shards", shards])
+            .args(["--storage-mode", storage])
             .args(["--listen", "127.0.0.1:0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
