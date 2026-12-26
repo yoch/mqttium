@@ -8,7 +8,7 @@ use crate::{
     receiving::Terminal,
     security::{self, ListenerId, ListenerRuntime, Security, SecurityMode},
     service_manager::ServiceManager,
-    topic_aliases::TopicAliases,
+    topic_aliases::{Aliases, TopicAliases},
     writer::{
         Boot, ControlRequest, ControlResponse, DirectWriter, Failure, Hooks, Request, Response,
         Session, StoreHandle, Writer,
@@ -2085,6 +2085,15 @@ impl PeerTable {
         self.entries
             .iter_mut()
             .filter_map(|slot| slot.as_mut().map(|(_, p)| p))
+    }
+}
+
+/// The aliases of a connection, which is looked up if they are asked for.
+struct AliasesOf<'a>(&'a mut PeerTable, ConnectionGeneration);
+
+impl Aliases for AliasesOf<'_> {
+    fn table(&mut self) -> Option<&mut TopicAliases> {
+        self.0.get_mut(&self.1).map(|peer| &mut peer.aliases)
     }
 }
 
@@ -13740,15 +13749,14 @@ impl Runtime<'_> {
             bridge,
             ..self.bounds()
         };
+        let mut aliases = AliasesOf(&mut self.peers, generation);
         let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
             &mut body,
             bounds,
             Some(&mut self.topic_cache),
-            self.peers
-                .get_mut(&generation)
-                .map(|peer| &mut peer.aliases),
+            Some(&mut aliases),
         ) {
             Ok(v) => v,
             Err(error) => {

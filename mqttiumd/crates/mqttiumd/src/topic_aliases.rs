@@ -1,7 +1,7 @@
 //! How many Topic Aliases a listener lets its clients give (MQTT 5
 //! §3.3.2.3.4).
 
-pub(crate) use mqttiumd_wire::topic_aliases::{DEFAULT, TopicAliases};
+pub(crate) use mqttiumd_wire::topic_aliases::{Aliases, DEFAULT, TopicAliases};
 
 /// What an alias takes beside the bytes of its topic: its place, twice that
 /// while the table grows, and the header of its allocation.

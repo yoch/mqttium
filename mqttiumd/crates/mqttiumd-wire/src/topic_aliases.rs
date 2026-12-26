@@ -17,6 +17,18 @@ pub struct TopicAliases {
     topics: Option<Arc<Vec<Option<SharedBytes>>>>,
 }
 
+/// Where the aliases of the connection of a packet are. The decoder asks for a
+/// PUBLISH that has an alias, and for no other packet.
+pub trait Aliases {
+    fn table(&mut self) -> Option<&mut TopicAliases>;
+}
+
+impl Aliases for TopicAliases {
+    fn table(&mut self) -> Option<&mut TopicAliases> {
+        Some(self)
+    }
+}
+
 impl TopicAliases {
     /// None yet, and `maximum` at most: every one up to it is accepted
     /// (MQTT-3.3.2-12).

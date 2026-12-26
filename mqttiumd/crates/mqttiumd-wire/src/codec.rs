@@ -18,7 +18,7 @@ use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, Will
 use mqttiumd_contract::window::Acknowledgement;
 
 use crate::FrameBytes;
-use crate::topic_aliases::TopicAliases;
+use crate::topic_aliases::{Aliases, TopicAliases};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Version {
@@ -1272,7 +1272,7 @@ fn valid_publish(
     body: &[u8],
     bounds: Bounds,
     mut topic_cache: Option<&mut TopicCache>,
-    aliases: Option<&mut TopicAliases>,
+    aliases: Option<&mut dyn Aliases>,
 ) -> Result<ValidPublish, Error> {
     let mut input = Cursor::new(body);
     let topic_bytes = input.binary()?;
@@ -1346,6 +1346,10 @@ fn valid_publish(
         });
     }
     let props = versioned_properties(version, &mut input, Context::Publish)?;
+    let aliases = match props.topic_alias {
+        Some(_) => aliases.and_then(|aliases| aliases.table()),
+        None => None,
+    };
     let maximum = aliases.as_deref().map_or(0, TopicAliases::maximum);
     #[cfg(feature = "mutants")]
     let maximum = crate::mutant::topic_alias_maximum(maximum, props.topic_alias);
@@ -1512,7 +1516,7 @@ fn publish(
     body: &[u8],
     bounds: Bounds,
     topic_cache: Option<&mut TopicCache>,
-    aliases: Option<&mut TopicAliases>,
+    aliases: Option<&mut dyn Aliases>,
 ) -> Result<Packet, Error> {
     let valid = valid_publish(version, first, body, bounds, topic_cache, aliases)?;
     #[cfg(feature = "mutants")]
@@ -2219,7 +2223,7 @@ pub fn decode_frame(
     body: &mut FrameBytes,
     bounds: Bounds,
     topic_cache: Option<&mut TopicCache>,
-    aliases: Option<&mut TopicAliases>,
+    aliases: Option<&mut dyn Aliases>,
 ) -> Result<Packet, Error> {
     let FrameBytes::Heap(frame) = body else {
         return decode_for_with(version, first, body, bounds, topic_cache, aliases);
@@ -2317,7 +2321,7 @@ pub fn decode_for_with(
     body: &[u8],
     bounds: Bounds,
     topic_cache: Option<&mut TopicCache>,
-    aliases: Option<&mut TopicAliases>,
+    aliases: Option<&mut dyn Aliases>,
 ) -> Result<Packet, Error> {
     frame_admitted(first, body.len(), bounds)?;
     match first >> 4 {
