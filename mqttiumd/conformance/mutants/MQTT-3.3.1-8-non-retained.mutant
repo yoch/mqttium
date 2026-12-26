@@ -1,10 +1,10 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index a7511736c..0775632fa 100644
+index 5cc35e2f5..ce9073f98 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -4140,6 +4140,8 @@ impl Owner {
-         {
-             return Err(IMPOSSIBLE);
+@@ -4541,6 +4541,8 @@ impl Owner {
+         if !self.message_goes() {
+             return Err(pubsub::blocked());
          }
 +        // MUTANT MQTT-3.3.1-8: a non-retained QoS 1/2 PUBLISH is admitted as retained.
 +        let retain: &bool = &true;
