@@ -3034,7 +3034,7 @@ pub(super) fn run_inner_with(
             stop_acceptors(acceptors, events, stop);
             return Err(failure);
         }
-        manager.ready();
+        runtime.serves(&manager);
         // The line names the serving mode and why it was chosen. The
         // sharded mode has no model of its own protocol yet and known open
         // conditions (record 0066): the operator is told. So is the
@@ -3320,6 +3320,8 @@ pub(super) fn runtime_on_boot<'a>(
         progress: 0,
         wake,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        manager: ServiceManager::default(),
+        alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
         limits,
         listeners: ListenerRuntime::single(security.as_ref()),

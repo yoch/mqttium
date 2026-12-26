@@ -11,7 +11,8 @@
 //!   earliest entry of the connection-deadline index (`PeerDeadlines`:
 //!   every entry goes in through `PeerDeadlines::push`), the
 //!   counters summary (`counters_due`, written only by
-//!   `Runtime::counters_at`) and the earliest pending count of copies the queue
+//!   `Runtime::counters_at`), the next word to the watchdog (`alive_due`,
+//!   written when it is said) and the earliest pending count of copies the queue
 //!   bound dropped (`QueueDroppedJournal::due`, written only with the
 //!   counts, by `Runtime::write_queue_dropped`);
 //! - the part computed from several of the coordinator's fields, kept
@@ -96,6 +97,9 @@ deadline_sources! {
     PeerDeadlines => "peers",
     /// The counters summary (`Runtime::counters_due`).
     CountersSummary => "counters",
+    /// The next word to the service manager's watchdog
+    /// (`Runtime::alive_due`).
+    Watchdog => "watchdog",
     /// The counts of copies the queue bound dropped
     /// (`QueueDroppedJournal::due`).
     QueueDropped => "queue-dropped",
@@ -131,6 +135,7 @@ impl DeadlineSource {
             Self::CoreTimers
             | Self::PeerDeadlines
             | Self::CountersSummary
+            | Self::Watchdog
             | Self::QueueDropped
             | Self::SessionExpiry
             | Self::Tick
@@ -284,6 +289,7 @@ pub(super) struct HotBound {
     core_timers: Option<Instant>,
     peer_deadlines: Option<Instant>,
     counters_summary: Option<Instant>,
+    watchdog: Option<Instant>,
     queue_dropped: Option<Instant>,
     session_expiry: Option<Instant>,
     tick: Option<Instant>,
@@ -330,6 +336,7 @@ impl HotBound {
             core_timers,
             peer_deadlines,
             counters_summary,
+            watchdog,
             queue_dropped,
             session_expiry,
             tick,
@@ -344,7 +351,7 @@ impl HotBound {
                 ),
                 earliest(session_expiry, scalars.earliest()),
             ),
-            earliest(tick, page_room),
+            earliest(earliest(tick, page_room), watchdog),
         )
     }
 
@@ -357,6 +364,7 @@ impl HotBound {
             DeadlineSource::CoreTimers => self.core_timers,
             DeadlineSource::PeerDeadlines => self.peer_deadlines,
             DeadlineSource::CountersSummary => self.counters_summary,
+            DeadlineSource::Watchdog => self.watchdog,
             DeadlineSource::QueueDropped => self.queue_dropped,
             DeadlineSource::SessionExpiry => self.session_expiry,
             DeadlineSource::Tick => self.tick,
@@ -426,6 +434,7 @@ impl Runtime<'_> {
                 self.peer_deadlines.earliest(),
             ),
             counters_summary: read_source(DeadlineSource::CountersSummary, self.counters_due.get()),
+            watchdog: read_source(DeadlineSource::Watchdog, self.alive_due.get()),
             queue_dropped: read_source(DeadlineSource::QueueDropped, self.queue_dropped.due.get()),
             session_expiry: read_source(DeadlineSource::SessionExpiry, sessions),
             tick: read_source(DeadlineSource::Tick, tick),
@@ -457,6 +466,7 @@ impl Runtime<'_> {
                 .and_then(|(_, earliest)| self.timers_due_from(earliest, now)),
             DeadlineSource::PeerDeadlines => self.peer_deadlines.earliest(),
             DeadlineSource::CountersSummary => self.counters_due.get(),
+            DeadlineSource::Watchdog => self.alive_due.get(),
             DeadlineSource::QueueDropped => self.queue_dropped.due_recomputed(),
             DeadlineSource::SessionExpiry => self.session_wait_until(now),
             DeadlineSource::Tick => self.tick_bound(now),

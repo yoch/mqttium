@@ -1701,6 +1701,14 @@ The other files of [`service/`](../service/) are the account
 (`mqttiumd.conf`), and what to add to the unit to keep the configuration and
 the folders of Mosquitto (`mosquitto-paths.conf`).
 
+The broker also answers a watchdog (`WatchdogSec`), which our unit does not ask
+for and Mosquitto's does: its main loop says that it is alive twice in that
+time, and at each step of the image that it writes itself (`volatile` mode
+without delivery shards), so that a long one is not taken for a broker that
+hangs. A loop that waits for a slow disk to take a line of the journal says
+nothing meanwhile: 3 minutes, as in Mosquitto's unit, leave room for that, and
+a few seconds do not.
+
 systemd waits 90 s for a start and for a stop unless `TimeoutStartSec` and
 `TimeoutStopSec` say more. Keep both above `mqttiumd_startup_timeout` and
 `mqttiumd_stop_timeout`. A container runtime hears nothing of this and kills

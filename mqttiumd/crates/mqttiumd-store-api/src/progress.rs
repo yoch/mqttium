@@ -19,6 +19,17 @@ struct Watched {
     steps: AtomicU64,
     stop: Arc<AtomicBool>,
     gave_up: AtomicBool,
+    told: Told,
+}
+
+/// Whom each step is told, on the thread that works.
+#[derive(Default)]
+struct Told(Option<Box<dyn Fn() + Send + Sync>>);
+
+impl std::fmt::Debug for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Told").field(&self.0.is_some()).finish()
+    }
 }
 
 thread_local! {
@@ -31,6 +42,17 @@ impl Progress {
     pub fn until(stop: Arc<AtomicBool>) -> Self {
         Self(Arc::new(Watched {
             stop,
+            ..Watched::default()
+        }))
+    }
+
+    /// The same, and each step calls `told`: for a work done by the thread
+    /// that others wait for.
+    #[must_use]
+    pub fn telling(stop: Arc<AtomicBool>, told: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Watched {
+            stop,
+            told: Told(Some(Box::new(told))),
             ..Watched::default()
         }))
     }
@@ -68,6 +90,9 @@ impl Progress {
 
     fn step(&self) -> bool {
         self.0.steps.fetch_add(1, Ordering::Relaxed);
+        if let Some(told) = &self.0.told.0 {
+            told();
+        }
         let go_on = !self.0.stop.load(Ordering::Relaxed);
         if !go_on {
             self.0.gave_up.store(true, Ordering::Relaxed);
@@ -116,6 +141,22 @@ mod tests {
         });
         assert!(advance());
         assert_eq!(progress.steps(), 2);
+    }
+
+    #[test]
+    fn each_step_is_told_until_the_stop_and_with_it() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let heard = Arc::new(AtomicU64::new(0));
+        let progress = Progress::telling(Arc::clone(&stop), {
+            let heard = Arc::clone(&heard);
+            move || {
+                heard.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert!(progress.watch(|| advance() && advance()));
+        stop.store(true, Ordering::Relaxed);
+        assert!(!progress.watch(advance));
+        assert_eq!((heard.load(Ordering::Relaxed), progress.steps()), (3, 3));
     }
 
     #[test]

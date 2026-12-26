@@ -1,6 +1,7 @@
 //! Exclusive SQLite worker. A closed socket never cancels an accepted command.
 use crate::capacities::Capacities;
 use crate::events::{Events, UndecidedCause, operation};
+use crate::service_manager::ServiceManager;
 use crate::session_time::{
     BrokerClock, CivilClock, ClockStart, SessionClock, SystemClock, start_reading,
 };
@@ -258,18 +259,19 @@ impl StoreBackend {
     }
 
     /// The periodic image, if one is owed at `now`, and when the next is.
-    /// None once the run is told to `stop`, and the one under way is given
-    /// up at its next step then: the last image holds all it would.
+    /// None once the run is told to `stop`, and the one under way, watched by
+    /// `image`, is given up at its next step then: the last image holds all it
+    /// would.
     fn periodic_image(
         &mut self,
         events: &Events,
         stop: &Arc<AtomicBool>,
         now: Instant,
+        image: impl FnOnce() -> Progress,
     ) -> Option<Instant> {
         let over = matches!(self, Self::Volatile { .. }) && stop.load(Ordering::Relaxed);
         if !over && self.snapshot_due().is_some_and(|due| due <= now) {
-            let _ =
-                Progress::until(Arc::clone(stop)).watch(|| self.maybe_snapshot(events, false, now));
+            let _ = image().watch(|| self.maybe_snapshot(events, false, now));
         }
         self.report_stall(events, now);
         self.snapshot_due().filter(|_| !over)
@@ -3031,7 +3033,7 @@ impl WriterLoop {
             let now = crate::mono::now();
             state.refusals.look(store, events, cancel, now);
             let owed = store
-                .periodic_image(events, cancel, now)
+                .periodic_image(events, cancel, now, || Progress::until(Arc::clone(cancel)))
                 .into_iter()
                 .chain(state.refusals.due())
                 .min()
@@ -3085,6 +3087,8 @@ pub(crate) struct DirectWriter {
     state: BusinessState,
     responses: VecDeque<Response>,
     control_responses: VecDeque<ControlResponse>,
+    /// Told that the run is alive during a periodic image.
+    pub(crate) manager: ServiceManager,
     /// Scripted store answers of the runtime tests (`ScriptedReply`).
     #[cfg(test)]
     pub(crate) script: Option<StoreScript>,
@@ -3180,6 +3184,7 @@ impl DirectWriter {
                 state: BusinessState::default(),
                 responses: VecDeque::new(),
                 control_responses: VecDeque::new(),
+                manager: ServiceManager::default(),
                 #[cfg(test)]
                 script: None,
                 #[cfg(test)]
@@ -3335,7 +3340,12 @@ impl DirectWriter {
     /// coordinator's pass: the instant `StoreBackend::snapshot_due` names,
     /// for which the coordinator's wait ends.
     pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
-        self.store.periodic_image(&self.events, &self.cancel, now);
+        // The coordinator's own thread writes it, for as long as the store
+        // is large: each step says that the broker is alive.
+        self.store
+            .periodic_image(&self.events, &self.cancel, now, || {
+                self.manager.working(Arc::clone(&self.cancel))
+            });
     }
 
     /// What the store owes at `now` without a command: the periodic snapshot,

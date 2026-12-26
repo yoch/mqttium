@@ -7,6 +7,7 @@ use crate::{
     net,
     receiving::Terminal,
     security::{self, ListenerId, ListenerRuntime, Security, SecurityMode},
+    service_manager::ServiceManager,
     writer::{
         Boot, ControlRequest, ControlResponse, DirectWriter, Failure, Hooks, Request, Response,
         Session, StoreHandle, Writer,
@@ -2188,6 +2189,10 @@ struct Runtime<'a> {
     /// first pass that found a count unwritten (`counters_at`); none while
     /// every count is written.
     counters_due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::CountersSummary as u8 }>,
+    /// The manager told that the run is alive, and when it is next
+    /// (`Runtime::serves`); none if it does not ask for it.
+    manager: ServiceManager,
+    alive_due: wait_bound::OwedInstant<{ wait_bound::DeadlineSource::Watchdog as u8 }>,
     /// The fast counts this coordinator makes on its own thread, added into
     /// the journal's shared counters when the summary takes them.
     local_tallies: crate::events::LocalTallies,
@@ -2954,11 +2959,25 @@ impl Runtime<'_> {
         self.pass_now = Some(now);
         let before = self.progress;
         let turned = self.turn_from(now).and_then(|()| self.counters_at(now));
+        if self.alive_due.get().is_some_and(|due| now >= due) {
+            self.alive_due.set(self.manager.alive(now));
+        }
         self.pass_now = None;
         if self.progress != before {
             self.forget_refusals();
         }
         turned
+    }
+
+    /// The clients are served from now on: the service manager is told, and
+    /// told that the run is alive until it stops.
+    fn serves(&mut self, manager: &ServiceManager) {
+        manager.ready();
+        self.manager = manager.clone();
+        if let StoreHandle::Direct(direct) = &mut self.writer {
+            direct.manager = manager.clone();
+        }
+        self.alive_due.set(manager.alive(crate::mono::now()));
     }
 
     /// The counters summary after a pass at `now`: owed from the first

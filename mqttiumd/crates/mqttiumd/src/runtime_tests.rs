@@ -528,6 +528,8 @@ fn with_runtime_at(
         session_scan_left: false,
         pass_now: None,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        manager: ServiceManager::default(),
+        alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
@@ -12408,6 +12410,8 @@ fn direct_runtime<'a>(
         session_scan_left: false,
         pass_now: None,
         counters_due: super::wait_bound::OwedInstant::NONE,
+        manager: ServiceManager::default(),
+        alive_due: super::wait_bound::OwedInstant::NONE,
         local_tallies: events.local_tallies(),
         message_expiry_refused: false,
         message_expiry_blocked: false,
@@ -13330,6 +13334,8 @@ mod closed_collection;
 mod page_behind_an_end;
 #[path = "runtime_tests/scripted_answers.rs"]
 mod scripted_answers;
+#[path = "runtime_tests/watchdog.rs"]
+mod watchdog;
 
 #[path = "runtime_tests/way_back_in_a_flow.rs"]
 mod way_back_in_a_flow;
