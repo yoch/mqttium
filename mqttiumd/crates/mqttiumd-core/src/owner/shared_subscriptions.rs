@@ -370,6 +370,47 @@ fn a_session_gets_a_copy_for_itself_and_for_each_group() {
     assert_eq!(sent(&effects), [(3, vec![9])]);
 }
 
+/// A session gets one copy at once, at QoS 0, and one from the store: each has
+/// its own identifiers, whichever of them is for the group.
+#[test]
+fn a_copy_sent_at_once_and_a_stored_one_have_their_own_identifiers() {
+    let (zero, one) = (Qos::AtMostOnce, Qos::AtLeastOnce);
+    for (own, of_group, stored) in [(zero, one, None), (one, zero, Some(7))] {
+        let mut owner = world_with(2, 16);
+        connect(&mut owner, 2);
+        subscribe(&mut owner, 2, "c", own, Some(7));
+        subscribe(&mut owner, 2, "$share/g/c", of_group, None);
+        let effects = run(&mut owner, publish(1, ONE, b"c", None));
+        let stored = [(2, stored.into_iter().collect())];
+        assert_eq!(named(&effects), stored, "{own:?}");
+        let mut copies = sent(&effects);
+        copies.extend(sent(&commit(&mut owner, &effects)));
+        assert_eq!(sorted(copies), [(2, vec![]), (2, vec![7])], "{own:?}");
+    }
+}
+
+/// A message that may not have so many receivers passes the turn of no group,
+/// even of one that had chosen its member.
+#[test]
+fn a_refused_message_passes_no_turn() {
+    let (mut owner, copies) = three_copies_for_one_session();
+    for maximum in 1..=4 {
+        let (mut selected, mut draft) = (Selection::empty(), owner.new_draft());
+        let message = Published {
+            source: Some(b"another"),
+            topic: b"c",
+            qos: Qos::AtLeastOnce,
+            maximum,
+        };
+        let choice = owner.choose_receivers(message, &mut selected, &mut draft);
+        let is_refused = maximum < copies.len() as u32;
+        let refusal = is_refused.then_some(Refusal::Capacity);
+        assert_eq!(choice.err(), refusal, "{maximum}");
+        let turns = if is_refused { 0 } else { copies.len() - 1 };
+        assert_eq!(draft.turns.len(), turns, "{maximum}");
+    }
+}
+
 /// A copy for a group and one for the session itself are two in a wide command
 /// too.
 #[test]

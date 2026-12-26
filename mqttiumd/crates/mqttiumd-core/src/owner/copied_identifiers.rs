@@ -599,6 +599,9 @@ fn a_subscribe_that_could_pass_the_identifiers_of_a_copy_is_refused() {
     let listed = |session, count| (SessionId::new(session), count, true);
     let both = [listed(2, MAX_WILDCARD_IDS + 1), listed(3, MAX_WILDCARD_IDS)];
     assert_eq!(owner.identified.listed(), both);
+    // The copy for a group has its own identifier alone: it takes no place here.
+    assert_eq!(subscribe(&mut owner, 3, most, &["$share/g/#"]), [1]);
+    assert_eq!(owner.identified.listed(), both);
     owner.retire_session(SessionId::new(2)).expect("held");
     assert_eq!(owner.identified.listed(), both[1..]);
 }
