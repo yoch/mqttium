@@ -69,20 +69,24 @@ pub(super) struct Reload {
     /// the file as read at start-up, taken at the first reload. A
     /// directive that needs a restart is compared with it, never with
     /// the last file read.
-    pub(super) running: Option<ParsedConfig>,
+    pub(super) running: Option<Arc<ParsedConfig>>,
     /// Incremented by each reload that parsed.
     pub(super) generation: u64,
     pub(super) event: Option<Box<Event>>,
-    /// The thread that reads the certificates, while it has some to read.
+    /// The thread that reads the files, while it has some to read.
     pub(super) reading: Option<super::reading::Reading>,
+    /// Tests: no thread can be made, and the file is read by the turn that
+    /// takes its signal.
+    #[cfg(test)]
+    pub(super) no_thread: bool,
     /// The access rules in force, as read with the configuration in force
     /// (the basis of the next reload's `narrowed`).
     pub(super) rules: Option<Arc<AclPolicy>>,
     /// `check_retain_source false` in force.
     pub(super) retain_source_ignored: bool,
-    /// A SIGHUP arrived during the event: the file is read again at its
-    /// end (any number of them coalesce into one).
-    pub(super) pending: bool,
+    /// What the last SIGHUP has read, until its event begins: at once, or at
+    /// the end of the event under way (any number of them coalesce into one).
+    pub(super) pending: Option<FileRead>,
     /// The last batch of expired deliveries the drain took was the
     /// event's (a refusal gives it back to the event).
     pub(super) expired_taken: bool,
@@ -292,92 +296,65 @@ impl Runtime<'_> {
         self.reload_if_asked()
     }
 
-    /// Reads a SIGHUP raised since the last turn: the configuration file is
-    /// read again. A file that cannot be read or parsed, or that does not
-    /// say what the rules of each running listener are, changes nothing and
-    /// is journalled (`policy_reload_failed`); a changed directive that
-    /// cannot be reloaded is left as it was and named (`restart_required`).
-    /// A broker started from its command line has no file to read again.
-    /// During an event, a SIGHUP is kept for its end. The certificates are
-    /// read again whatever becomes of the file.
+    /// Has the files read again for a SIGHUP raised since the last turn
+    /// (`reading`), and applies what was read. A configuration file that
+    /// cannot be read or parsed, or that does not say what the rules of each
+    /// running listener are, changes nothing and is journalled
+    /// (`policy_reload_failed`); a changed directive that cannot be reloaded
+    /// is left as it was and named (`restart_required`). A broker started from
+    /// its command line has no such file. During an event, what was read is
+    /// kept for its end. The certificates are read again whatever becomes of
+    /// the file.
     pub(super) fn reload_if_asked(&mut self) -> Result<(), Failure> {
-        self.certificates_found()?;
-        if !self.reload.request.take() {
-            return Ok(());
+        self.files_found()?;
+        if self.reload.request.take() {
+            self.files_ask()?;
         }
         if self.reload.event.is_some() {
-            self.reload.pending = true;
             return Ok(());
         }
-        self.reload_read(Vec::new()).map(drop)
+        match self.reload.pending.take() {
+            Some(read) => self.reload_read(read, Vec::new()).map(drop),
+            None => Ok(()),
+        }
     }
 
-    /// Reads the file again and begins its event, into which the CONNECTs
-    /// `carried` (held by the event just ended) go; gives them back when
-    /// no event began.
-    fn reload_read(&mut self, carried: Vec<Held>) -> Result<Vec<Held>, Failure> {
-        let Some(source) = self.reload.source.as_ref() else {
-            self.certificates_ask(None)?;
-            return Ok(carried);
-        };
+    /// Takes the file as it was `read` and begins its event, into which the
+    /// CONNECTs `carried` (held by the event just ended) go; gives them back
+    /// when no event began.
+    fn reload_read(&mut self, read: FileRead, carried: Vec<Held>) -> Result<Vec<Held>, Failure> {
         let generation = self.reload.generation.wrapping_add(1);
-        let parsed = match crate::config::check_file(&source.path) {
-            Ok((_, Some(parsed))) => parsed,
-            Ok((report, None)) => {
-                self.reload_failed(
-                    generation,
-                    report.errors.len().max(1),
-                    report.errors.first(),
-                )?;
-                self.certificates_ask(None)?;
-                return Ok(carried);
-            }
-            Err(error) => {
-                self.reload_failed(generation, 1, Some(&error))?;
-                self.certificates_ask(None)?;
+        let accepted = match read {
+            Ok(accepted) => accepted,
+            Err(errors) => {
+                self.reload_failed(generation, &errors)?;
                 return Ok(carried);
             }
         };
-        let running = self
-            .reload
-            .running
-            .get_or_insert_with(|| source.loaded.clone());
-        let parsed = match for_running(running, self.auth.scopes(), parsed) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                self.reload_failed(generation, 1, Some(&error))?;
-                self.certificates_ask(None)?;
-                return Ok(carried);
-            }
-        };
-        let restart = restart_required(running, &parsed);
-        if !restart.is_empty() {
+        if !accepted.restart.is_empty() {
             self.events
                 .emit(
                     "restart_required",
-                    json!({"details": {"generation": generation, "directives": restart}}),
+                    json!({"details": {
+                        "generation": generation,
+                        "directives": accepted.restart,
+                    }}),
                 )
                 .map_err(event_failure)?;
         }
-        self.certificates_ask(Some(&parsed.listeners))?;
-        self.reload_begin(generation, parsed, carried)
+        self.reload_begin(generation, *accepted, carried)
     }
 
     /// The reload of `generation` read no usable file: the configuration in
     /// force stays whole.
-    fn reload_failed(
-        &mut self,
-        generation: u64,
-        errors: usize,
-        first: Option<&String>,
-    ) -> Result<(), Failure> {
+    fn reload_failed(&mut self, generation: u64, errors: &[String]) -> Result<(), Failure> {
         self.events
             .emit(
                 "policy_reload_failed",
                 json!({"details": {
                     "generation": generation,
-                    "errors": errors,
-                    "first": first,
+                    "errors": errors.len().max(1),
+                    "first": errors.first(),
                     "effect": "the configuration in force is kept whole: nothing of the new file applies, a removed user included, until it is corrected and read again, or the broker restarted",
                 }}),
             )
@@ -389,20 +366,13 @@ impl Runtime<'_> {
     /// without their Will, the planning of Wills held. The CONNECTs
     /// `carried` from the event before are judged as the connections are:
     /// one this file ends is refused, the others wait for this event's
-    /// end. Gives them back when no event began.
+    /// end.
     fn reload_begin(
         &mut self,
         generation: u64,
-        parsed: ParsedConfig,
+        Accepted { parsed, rules, .. }: Accepted,
         mut carried: Vec<Held>,
     ) -> Result<Vec<Held>, Failure> {
-        let rules = match rules_of(&parsed) {
-            Ok(rules) => rules,
-            Err(error) => {
-                self.reload_failed(generation, 1, Some(&error))?;
-                return Ok(carried);
-            }
-        };
         let source = self.reload.source.as_ref().expect("a source");
         let live: Vec<Live> = self
             .peers
@@ -980,14 +950,13 @@ impl Runtime<'_> {
         if let (Some(source), Some(parsed)) = (self.reload.source.as_mut(), event.parsed) {
             source.loaded = parsed;
         }
-        // A SIGHUP that came meanwhile is read now: its event begins
+        // What a SIGHUP read meanwhile is applied now: its event begins
         // before the held CONNECTs go on, and holds them (the Wills stay
         // gated); they go on here only when no event began.
         let held = event.held;
-        let held = if std::mem::take(&mut self.reload.pending) {
-            self.reload_read(held)?
-        } else {
-            held
+        let held = match self.reload.pending.take() {
+            Some(read) => self.reload_read(read, held)?,
+            None => held,
         };
         if self.reload.event.is_some() {
             return Ok(());
@@ -1133,6 +1102,59 @@ impl Runtime<'_> {
 pub struct Source {
     pub path: PathBuf,
     pub loaded: ParsedConfig,
+}
+
+/// What a reload read of the configuration file: what the running listeners
+/// take of it, or the errors for which nothing of it applies.
+pub(super) type FileRead = Result<Box<Accepted>, Vec<String>>;
+
+/// A configuration file read again, that the running listeners may take.
+pub(super) struct Accepted {
+    /// Its listeners in the order of those that run (`for_running`).
+    pub(super) parsed: ParsedConfig,
+    rules: Option<Arc<AclPolicy>>,
+    /// The directives whose change waits for a restart.
+    restart: Vec<&'static str>,
+}
+
+/// The configuration file to read again, and what it is read against.
+pub(super) struct FileToRead {
+    path: PathBuf,
+    running: Arc<ParsedConfig>,
+    /// The rules in force on the running listeners.
+    runs: Vec<ListenerAuth>,
+}
+
+impl FileToRead {
+    /// Reads the file, and the password and access files it names: all that a
+    /// reload does before it looks at who is connected.
+    pub(super) fn read(&self) -> FileRead {
+        let one = |error| vec![error];
+        let (report, parsed) = crate::config::check_file(&self.path).map_err(one)?;
+        let parsed = parsed.ok_or(report.errors)?;
+        let parsed = for_running(&self.running, &self.runs, parsed).map_err(one)?;
+        Ok(Box::new(Accepted {
+            rules: rules_of(&parsed).map_err(one)?,
+            restart: restart_required(&self.running, &parsed),
+            parsed,
+        }))
+    }
+}
+
+impl Runtime<'_> {
+    /// The configuration file that a SIGHUP reads again, if there is one.
+    pub(super) fn file_to_read(&mut self) -> Option<FileToRead> {
+        let source = self.reload.source.as_ref()?;
+        let running = self
+            .reload
+            .running
+            .get_or_insert_with(|| Arc::new(source.loaded.clone()));
+        Some(FileToRead {
+            path: source.path.clone(),
+            running: Arc::clone(running),
+            runs: self.auth.scopes().to_vec(),
+        })
+    }
 }
 
 /// The access rules of a configuration's `acl_file`, read once: every

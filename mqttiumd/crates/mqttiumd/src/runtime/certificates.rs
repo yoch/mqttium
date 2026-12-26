@@ -30,7 +30,8 @@ pub(super) struct Refused {
 }
 
 impl Refused {
-    /// The files were not read: no thread could be made to read them.
+    /// The files were not read: no thread could be made to read them, or it
+    /// ended before its answer.
     pub(super) const NO_THREAD: Self = Self {
         why: TlsRefusal {
             directive: "certfile",

@@ -13111,6 +13111,9 @@ mod release_requested;
 mod reload_held_gone;
 #[path = "runtime_tests/reload_progress.rs"]
 mod reload_progress;
+#[cfg(not(loom))]
+#[path = "runtime_tests/reload_reading.rs"]
+mod reload_reading;
 #[path = "runtime_tests/reload_replays.rs"]
 mod reload_replays;
 #[cfg(not(loom))]

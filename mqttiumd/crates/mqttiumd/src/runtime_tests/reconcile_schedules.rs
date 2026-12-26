@@ -708,7 +708,7 @@ pub(super) fn write_config_of(directory: &Path, lines: &[&str], acl: Option<&str
 }
 
 /// Gives the run the configuration of `conf` as the one in force, and the
-/// file a SIGHUP reads again.
+/// file a SIGHUP reads again, in the turn that takes it.
 pub(super) fn configure(runtime: &mut Runtime<'_>, conf: &Path) {
     let (report, parsed) = crate::config::check_file(conf).unwrap();
     let parsed = parsed.unwrap_or_else(|| panic!("{:?}", report.errors));
@@ -717,6 +717,7 @@ pub(super) fn configure(runtime: &mut Runtime<'_>, conf: &Path) {
         path: conf.to_owned(),
         loaded: parsed,
     });
+    runtime.reload.no_thread = true;
 }
 
 /// `alice`'s CONNECT of `client`, with her password, at `version`.
@@ -2394,7 +2395,10 @@ fn second_sighup_judges_the_connects_the_first_held(second: SecondFile) {
         write_config_of(directory, lines, Some("user alice\ntopic read nothing/x\n"));
         runtime.reload.request.raise();
         runtime.turn_at(Instant::now()).unwrap();
-        assert!(runtime.reload.pending, "the second SIGHUP was not kept");
+        assert!(
+            runtime.reload.pending.is_some(),
+            "the second SIGHUP was not kept"
+        );
         // The first event ends; the second stalls.
         runtime.reload.test_deferrals = 0;
         turns_until(runtime, Instant::now, |_| {

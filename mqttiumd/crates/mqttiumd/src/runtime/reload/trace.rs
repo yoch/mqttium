@@ -101,7 +101,7 @@ impl Runtime<'_> {
             .map(|event| self.trace_event(event));
         json!({
             "gen": self.reload.generation,
-            "pending": self.reload.pending,
+            "pending": self.reload.pending.is_some(),
             "event": event,
         })
     }
