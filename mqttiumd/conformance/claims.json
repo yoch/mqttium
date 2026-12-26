@@ -121,12 +121,12 @@
       "review": {
         "verdict": "sound",
         "source": "audit:L17-CLAIMS",
-        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. An exchange now keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message. It does not weaken the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. The tests that this file has gained or changed beside it are not reached by it."
+        "note": "Re-read at the stated commit: the test and the planted defect are unchanged. An exchange keeps a digest of its message, by which a client that comes back on another connection is told a copy from a new message; one without a digest takes any other message for a copy. Neither weakens the test: the second PUBLISH comes on the same connection, with the same content, so it would be taken for a copy if the refused exchange were still there, which is what the planted defect does. The messages that may be with the store at once now have a bound: this test sets none, so its second PUBLISH never waits for a place. The tests that this file has gained or changed beside it are not reached by it."
       },
       "reviewed": {
         "by": "independent review, messages to many receivers",
-        "at": "86e512c8e",
-        "witness": "abf2b32a64019676500a311742c47d4d9b632b40022576a04c37d4ee2692b7ff",
+        "at": "2222e1899",
+        "witness": "c014eee6385f915ed3363cbe8c78554fa8c2e08d3d6e7776acd0481bb322dd20",
         "mutant": "295cca0066465c2c645662b337695e2e15dceb935d0a69398fc5b266cc3850c6"
       },
       "excludes": "Excludes treating a QoS 2 PUBLISH that reuses an identifier after a negative PUBREC as a duplicate of the refused exchange, with either value of DUP."
