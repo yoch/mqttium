@@ -149,7 +149,7 @@ fn the_command_line_pins_only_a_listener_without_another_way_in() {
         .unwrap();
         let (code, stderr) = launch(&conf, &files)
             .unwrap_or_else(|| panic!("{name}: the pinned listener started with `{conflict}`"));
-        assert_eq!(code, Some(2), "{name}: {stderr}");
+        assert_eq!(code, Some(78), "{name}: {stderr}");
         assert!(
             stderr.contains(conflict) && stderr.contains("pinned"),
             "{name}: the refusal names the conflict: {stderr}"

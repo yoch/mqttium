@@ -1,7 +1,8 @@
 //! A refusal to start says why, alone: the command-line usage text follows
 //! only an error of the command line itself, never a refusal that comes
-//! from the configuration file, the store or a start-up check. Every one
-//! exits with status 2.
+//! from the configuration file, the store or a start-up check. The first two
+//! exit with status 78, since nothing but a correction can help; the store
+//! and the checks exit with status 2, and may pass at the next start.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -42,7 +43,7 @@ fn a_configuration_refusal_prints_its_message_alone() {
     )
     .unwrap();
     let (code, stderr) = start(&["-c", conf.to_str().unwrap()]);
-    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(code, 78, "{stderr}");
     assert!(stderr.contains("configuration refused"), "{stderr}");
     assert!(stderr.contains("connection"), "{stderr}");
     assert!(!stderr.contains("usage:"), "{stderr}");
@@ -64,7 +65,7 @@ fn an_unreadable_access_file_prints_its_message_alone() {
     )
     .unwrap();
     let (code, stderr) = start(&["-c", conf.to_str().unwrap()]);
-    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(code, 78, "{stderr}");
     assert!(stderr.contains("no-such-acl"), "{stderr}");
     assert!(!stderr.contains("usage:"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -93,7 +94,7 @@ fn a_store_refusal_prints_its_message_alone() {
 #[test]
 fn a_command_line_error_prints_the_usage() {
     let (code, stderr) = start(&["--no-such-option", "x"]);
-    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(code, 78, "{stderr}");
     assert!(stderr.contains("unknown or unavailable option"), "{stderr}");
     assert!(stderr.contains("usage: mqttiumd"), "{stderr}");
 }

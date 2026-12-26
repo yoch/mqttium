@@ -1685,15 +1685,16 @@ publishes the Will of each client whose end was not committed.
 Under systemd, the broker says when it is ready, when it stops, and that it
 still advances, so the two timeouts of the unit only bound a broker that says
 nothing. [`service/mqttiumd.service`](../service/mqttiumd.service) is a whole
-unit, with the restrictions that the broker bears: no privilege, no
-capability, and a system that it can only read, but for its own folders. A
-reload checks the configuration first (`mqttiumd check-config`), so
-`systemctl reload` fails on a mistake and the broker keeps what it has. The
-unit starts the broker as its own account, and the drop of privileges
-(`user`) then has nothing to do. For a port under 1024 it needs the capability
-that the unit names. In a unit of a user's own session (`systemctl --user`),
-leave out `ProtectHome`: it hides the socket on which the broker says that it
-is ready.
+unit, with the restrictions that the broker bears: no privilege, no capability,
+and a system that it can only read, but for its own folders. A reload checks
+the configuration first (`mqttiumd check-config`), so `systemctl reload` fails
+on a mistake and the broker keeps what it has. A broker that ends on a fault is
+started again after 2 s, for as long as it takes, unless its configuration is
+wrong (exit status 78). The unit starts the broker as its own account, and the
+drop of privileges (`user`) then has nothing to do. For a port under 1024 it
+needs the capability that the unit names. In a unit of a user's own session
+(`systemctl --user`), leave out `ProtectHome`: it hides the socket on which the
+broker says that it is ready.
 
 The other files of [`service/`](../service/) are the account
 (`sysusers.conf`), the configuration that a new installation starts with

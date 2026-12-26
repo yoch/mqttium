@@ -119,6 +119,12 @@ fn command_line_listeners(
     Ok(listeners)
 }
 
+/// The exit status of a command line or a configuration file that starts no
+/// broker (`EX_CONFIG` of `sysexits.h`): the same start would be refused
+/// again, so whoever supervises the broker has nothing to try. Every other
+/// refusal, and a run that fails, exits with 2.
+const WRONG_CONFIGURATION: i32 = 78;
+
 /// Why the command line starts no broker.
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
@@ -656,13 +662,13 @@ fn main() {
         Ok(c) => c,
         Err(Refusal::Configuration(e)) => {
             mqttiumd::console::err(format_args!("mqttiumd: {e}"));
-            std::process::exit(2);
+            std::process::exit(WRONG_CONFIGURATION);
         }
         Err(Refusal::Usage(e)) => {
             mqttiumd::console::err(format_args!(
                 "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS [--events NEW_JSONL_PATH (default: beside the store, or standard error)] [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards; default: single-owner for plain TCP without delivery shards, otherwise 2 to 4 reactor threads)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--max-queued-messages N (default 1000, as Mosquitto; 0: no bound)] [--stored-messages-limit PERCENT%|SIZE (default 25% of the memory, or of the file system of a durable store)] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
             ));
-            std::process::exit(2);
+            std::process::exit(WRONG_CONFIGURATION);
         }
     };
     // This process is the broker's: the signals it answers go to its

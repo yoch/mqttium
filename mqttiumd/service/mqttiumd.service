@@ -3,6 +3,8 @@ Description=MQTTium MQTT broker
 Documentation=https://github.com/yoch/mqttium/tree/main/mqttiumd/docs
 After=network-online.target
 Wants=network-online.target
+# Tried again for as long as it takes: see Restart.
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -14,7 +16,12 @@ ExecStart=/usr/bin/mqttiumd -c /etc/mqttiumd/mqttiumd.conf
 # the one it has.
 ExecReload=/usr/bin/mqttiumd check-config /etc/mqttiumd/mqttiumd.conf
 ExecReload=/bin/kill -HUP $MAINPID
+# An address that is not there yet, a disk that is full: the next start may
+# succeed. Status 78 says that the configuration is wrong, and only a
+# correction helps.
 Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=78
 StateDirectory=mqttiumd
 StateDirectoryMode=0750
 LogsDirectory=mqttiumd
