@@ -257,19 +257,37 @@ impl StoreBackend {
         ending.watch(|| self.maybe_snapshot(events, true, crate::mono::now()))
     }
 
-    /// The periodic image, if one is owed at `now`, and when the next is.
-    /// None once the run is told to `stop`, and the one under way is given
-    /// up at its next step then: the last image holds all it would.
+    /// Why a store that is `asked` to write its image has none to write:
+    /// `None` for one that has.
+    fn nothing_to_save(&self) -> Option<&'static str> {
+        match self {
+            Self::Durable(_) | Self::Log(_) => Some("each_change_is_on_disk"),
+            Self::Volatile {
+                snapshot_interval: None,
+                ..
+            } => Some("store_in_memory_only"),
+            Self::Volatile { dirty, .. } => (!*dirty).then_some("snapshot_is_current"),
+        }
+    }
+
+    /// The periodic image, if one is owed at `now` or `asked` for
+    /// (SIGUSR1), and when the next is. A store that is asked and has none
+    /// to write says why. None once the run is told to `stop`, and the one
+    /// under way is given up at its next step then: the last image holds
+    /// all it would.
     fn periodic_image(
         &mut self,
         events: &Events,
         stop: &Arc<AtomicBool>,
+        asked: bool,
         now: Instant,
     ) -> Option<Instant> {
         let over = matches!(self, Self::Volatile { .. }) && stop.load(Ordering::Relaxed);
-        if !over && self.snapshot_due().is_some_and(|due| due <= now) {
+        if let Some(cause) = self.nothing_to_save().filter(|_| asked) {
+            let _ = events.emit("save_without_effect", json!({"details":{"cause":cause}}));
+        } else if !over && (asked || self.snapshot_due().is_some_and(|due| due <= now)) {
             let _ =
-                Progress::until(Arc::clone(stop)).watch(|| self.maybe_snapshot(events, false, now));
+                Progress::until(Arc::clone(stop)).watch(|| self.maybe_snapshot(events, asked, now));
         }
         self.report_stall(events, now);
         self.snapshot_due().filter(|_| !over)
@@ -1385,6 +1403,8 @@ pub struct Writer {
     pub(crate) ending: Progress,
     /// Signalled after each reply the worker publishes.
     pub wake: crate::wake::Wake,
+    /// Asks the worker for an image (`StoreHandle::save_now`).
+    save: crate::signals::Request,
     /// Shared mirror of `StoreBackend::has_expiring_publications()` so the
     /// reactor can skip empty 100 ms `MessageExpiry` sweeps without waking
     /// the writer thread or starving write batches on the control lane.
@@ -1785,6 +1805,8 @@ impl Writer {
         // refused it is signalled on its own wake by the worker's take.
         let requests = crate::wake::Wake::new();
         let wake = crate::wake::Wake::new();
+        let save = crate::signals::Request::default();
+        save.install(&requests);
         let ((tx, rx), (ctx, crx)) = owner_request_lanes(QUEUE, CONTROL_QUEUE, &requests, &wake);
         let (rtx, rrx) = crate::wake::bounded_with_space(QUEUE * 2, &requests);
         let (btx, brx) = mpsc::sync_channel(1);
@@ -1859,6 +1881,7 @@ impl Writer {
                 opening: opening.clone(),
                 ending: ending.clone(),
                 wake,
+                save: save.clone(),
                 has_expiring,
                 lifecycle_resolve_pending,
                 entered,
@@ -1880,6 +1903,7 @@ impl Writer {
                 ending,
                 lanes,
                 requests,
+                save,
                 events,
                 hooks,
                 cancel,
@@ -1945,6 +1969,7 @@ pub(crate) struct WriterStart {
     ending: Progress,
     lanes: Vec<OwnerLane>,
     requests: crate::wake::Wake,
+    save: crate::signals::Request,
     events: Events,
     hooks: Hooks,
     cancel: Arc<AtomicBool>,
@@ -2015,6 +2040,7 @@ impl WriterStart {
             ending,
             lanes,
             requests,
+            save,
             events,
             hooks,
             cancel,
@@ -2081,6 +2107,7 @@ impl WriterStart {
             store,
             lanes,
             requests,
+            save,
             events,
             hooks,
             cancel,
@@ -2233,6 +2260,8 @@ pub(crate) struct WriterLoop {
     lanes: Vec<OwnerLane>,
     /// Signalled by every request lane; the writer waits on it.
     requests: crate::wake::Wake,
+    /// Raised for an image now (`Writer::save`).
+    save: crate::signals::Request,
     events: Events,
     hooks: Hooks,
     cancel: Arc<AtomicBool>,
@@ -2334,6 +2363,7 @@ impl WriterLoop {
         let WriterLoop {
             store,
             lanes,
+            save,
             events,
             hooks,
             cancel,
@@ -3031,7 +3061,7 @@ impl WriterLoop {
             let now = crate::mono::now();
             state.refusals.look(store, events, cancel, now);
             let owed = store
-                .periodic_image(events, cancel, now)
+                .periodic_image(events, cancel, save.take(), now)
                 .into_iter()
                 .chain(state.refusals.due())
                 .min()
@@ -3083,6 +3113,8 @@ pub(crate) struct DirectWriter {
     hooks: Hooks,
     cancel: Arc<AtomicBool>,
     state: BusinessState,
+    /// An image is asked for, whatever the interval (`save_now`).
+    save_asked: bool,
     responses: VecDeque<Response>,
     control_responses: VecDeque<ControlResponse>,
     /// Scripted store answers of the runtime tests (`ScriptedReply`).
@@ -3178,6 +3210,7 @@ impl DirectWriter {
                 hooks,
                 cancel,
                 state: BusinessState::default(),
+                save_asked: false,
                 responses: VecDeque::new(),
                 control_responses: VecDeque::new(),
                 #[cfg(test)]
@@ -3335,7 +3368,9 @@ impl DirectWriter {
     /// coordinator's pass: the instant `StoreBackend::snapshot_due` names,
     /// for which the coordinator's wait ends.
     pub(crate) fn maybe_periodic_snapshot(&mut self, now: Instant) {
-        self.store.periodic_image(&self.events, &self.cancel, now);
+        let asked = std::mem::take(&mut self.save_asked);
+        self.store
+            .periodic_image(&self.events, &self.cancel, asked, now);
     }
 
     /// What the store owes at `now` without a command: the periodic snapshot,
@@ -3618,6 +3653,15 @@ impl StoreHandle<'_> {
     pub(crate) fn on_timer(&mut self, now: Instant) {
         if let Self::Direct(direct) = self {
             direct.on_timer(now);
+        }
+    }
+
+    /// SIGUSR1: the store writes an image of what it has not written yet, at
+    /// the end of this pass or on the writer's own thread.
+    pub(crate) fn save_now(&mut self) {
+        match self {
+            Self::Threaded(writer) => writer.save.raise(),
+            Self::Direct(direct) => direct.save_asked = true,
         }
     }
 

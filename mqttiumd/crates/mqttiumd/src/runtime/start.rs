@@ -302,14 +302,14 @@ fn pinned_alone(
 }
 
 /// Routes the signals the broker answers to this run: SIGINT and SIGTERM
-/// stop it, SIGHUP reloads its configuration where the caller blocked the
-/// three signals (`crate::signals`).
+/// stop it, and the others ask what `Requests` names where the caller
+/// blocked them (`crate::signals`).
 fn install_signals(
     cancel: &Arc<AtomicBool>,
     stop: &crate::wake::StopWaiter,
-    reload: &crate::signals::ReloadRequest,
+    requests: &crate::signals::Requests,
 ) -> Result<crate::signals::Routed, Failure> {
-    crate::signals::install(cancel, stop, reload).map_err(Failure::plain)
+    crate::signals::install(cancel, stop, requests).map_err(Failure::plain)
 }
 
 /// A listener of the run: its runtime form, and the addresses it binds.
@@ -631,7 +631,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         ..Default::default()
     };
     // Signalled until the run returns.
-    let _routed = install_signals(&cancel, &asked, &reload.request)?;
+    let _routed = install_signals(&cancel, &asked, &reload.requests())?;
     let disk_db_active = config.stores_on_disk();
     check_written_paths(&config, disk_db_active)?;
     // The store's existing files are made 0600 again, as the user the run
@@ -2615,7 +2615,7 @@ pub(super) fn run_inner_with(
         _ => return Err(Failure::plain("startup_protocol")),
     };
     stop.install(&wake);
-    reload.request.install(&wake);
+    reload.requests().install(&wake);
     for over in &boot.over_budget {
         let details = crate::stored_memory::over_budget(over);
         if let Some(warning) = details["warning"].as_str() {

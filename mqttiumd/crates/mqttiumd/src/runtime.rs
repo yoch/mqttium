@@ -3037,7 +3037,7 @@ impl Runtime<'_> {
         if self.auth.lane_due() {
             self.drain_auth_results()?;
         }
-        self.reload_if_asked()?;
+        self.answer_signals()?;
         self.promote_checks_owed()?;
         if !self.owner.outbox_is_empty() {
             self.dispatch()?;

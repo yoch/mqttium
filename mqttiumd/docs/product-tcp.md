@@ -1626,11 +1626,25 @@ removes the cumulative receipt ceiling described below. Outgoing QoS 1 numbers
 are recycled after known durable Finish application; session capacity, active
 claims, checked causal identities and storage budgets remain finite.
 
+### Signals
+
+SIGINT and SIGTERM [stop the broker](#stopping-the-broker). Three others ask
+something of it while it serves, as they do of Mosquitto:
+
+| Signal | What the broker does |
+| - | - |
+| SIGHUP | Reads its configuration file again (see the migration guide) |
+| SIGUSR1 | Writes what its store has not written yet. In `volatile` mode with snapshots, an image, whatever the interval: `volatile_snapshot_saved`, with `forced` true, says that the file is whole and holds everything acknowledged before the signal. Otherwise nothing waits, and `save_without_effect` says why in `cause`: `each_change_is_on_disk` (`durable` and `log`), `store_in_memory_only` (no file to write), `snapshot_is_current` (nothing changed since the last image) |
+| SIGUSR2 | Nothing but the record `signal_not_served`. Mosquitto prints its subscriptions and retained topics for its developers |
+
+After SIGUSR1 the file of `volatile` mode may be copied, since each image
+replaces the last one whole. The files of `durable` and `log` modes are
+written all the time: copy them while the broker is stopped.
+
 ### Stopping the broker
 
 SIGINT and SIGTERM close sockets and drain accepted writer work before releasing
-the writer; SIGHUP reloads the configuration (see the migration guide). At the
-stop, before the first connection is closed, every taken CONNECT not yet
+the writer. At the stop, before the first connection is closed, every taken CONNECT not yet
 answered, past its budget or not, is closed `shutdown` with the stop's own
 facts, unless a packet the transport decoded behind it decides the close (a
 DISCONNECT keeps its Session Expiry Interval and its Will decision): the stop
@@ -1639,15 +1653,16 @@ close reads), and a committed open is reconciled as at any close.
 The stop's closes cancel what is still queued on a connection, a busy or
 refusal CONNACK queued before the stop included.
 
-A program that embeds the broker must block SIGINT, SIGTERM and SIGHUP itself
-for SIGHUP to mean "reload" rather than "stop": it calls
-`mqttiumd::signals::block()` in its main thread before it starts any other
-thread and before the run, as the executable does, so that every thread
-inherits the mask and the broker's one waiting thread takes the three
-signals. A run never changes the signal mask of a thread it did not start:
-when the calling thread has not blocked them, the run installs a process-wide
-handler instead, and any of the three signals, SIGHUP included, stops the run
-cleanly.
+A program that embeds the broker must block the signals itself for SIGHUP to
+mean "reload" rather than "stop", and for SIGUSR1 and SIGUSR2 to reach the
+broker: it calls `mqttiumd::signals::block()` in its main thread before it
+starts any other thread and before the run, as the executable does, so that
+every thread inherits the mask and the broker's one waiting thread takes them.
+A run never changes the signal mask of a thread it did not start: when the
+calling thread has not blocked SIGINT, SIGTERM and SIGHUP, the run installs a
+process-wide handler for these three instead, and any of them, SIGHUP
+included, stops the run cleanly. SIGUSR1 and SIGUSR2 are then the program's
+own.
 
 The stop lasts as long as it advances. The listeners end first. Then its
 phases follow one another: the clients (their connections closed, the ends of

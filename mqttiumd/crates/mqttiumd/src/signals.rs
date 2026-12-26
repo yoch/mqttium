@@ -1,20 +1,21 @@
 //! The signals the broker answers: SIGINT and SIGTERM stop the run; SIGHUP
-//! asks for a reload of the configuration, which the coordinator performs
-//! on its next turn.
+//! asks for a reload of the configuration, SIGUSR1 for what the store has
+//! not written yet, and SIGUSR2 for the subscriptions, which are not
+//! printed. The coordinator looks at these requests on its next turn.
 //!
 //! A program that owns its process (the executable) calls `block` in its
 //! main thread before it starts any other: every thread inherits the mask,
-//! and one waiting thread takes the three signals (`sigwait`), so no
-//! handler runs inside an arbitrary thread and SIGHUP never takes its
-//! default action (terminate).
+//! and one waiting thread takes the signals (`sigwait`), so no handler runs
+//! inside an arbitrary thread and SIGHUP, SIGUSR1 and SIGUSR2 never take
+//! their default action (terminate).
 //!
 //! A program that embeds the broker keeps its own threads' signal masks:
 //! a run never changes the mask of a thread it did not start. If the
-//! calling thread does not block the three signals, the run installs a
-//! process-wide handler instead, as the broker did before it reloaded: a
-//! signal taken by any thread of the process stops the run cleanly, SIGHUP
-//! included. Such a program gets the reload by blocking the three signals
-//! in all its threads before the run, as the executable does.
+//! calling thread does not block SIGINT, SIGTERM and SIGHUP, the run
+//! installs a process-wide handler for these three instead: one taken by
+//! any thread of the process stops the run cleanly, SIGHUP included, and
+//! SIGUSR1 and SIGUSR2 stay the program's own. Such a program gets what
+//! the executable does by calling `block` before it starts any thread.
 //!
 //! A signal's disposition belongs to the process: the waiting thread or
 //! the handler is installed once, by the first run, and a signal reaches
@@ -34,16 +35,18 @@ fn answered() -> SigSet {
     set.add(Signal::SIGINT);
     set.add(Signal::SIGTERM);
     set.add(Signal::SIGHUP);
+    set.add(Signal::SIGUSR1);
+    set.add(Signal::SIGUSR2);
     set
 }
 
-/// A reload asked for by SIGHUP: requests raised before it is taken
-/// coalesce into one.
+/// What a signal asks of a run that goes on: requests raised before it is
+/// taken coalesce into one.
 #[derive(Clone, Default)]
-pub struct ReloadRequest(Arc<(AtomicBool, Mutex<Option<Wake>>)>);
+pub struct Request(Arc<(AtomicBool, Mutex<Option<Wake>>)>);
 
-impl ReloadRequest {
-    /// Asks for a reload and wakes the coordinator if it is installed.
+impl Request {
+    /// Asks, and wakes whoever answers if it is installed.
     pub fn raise(&self) {
         self.0.0.store(true, Ordering::SeqCst);
         let waiter = self
@@ -57,32 +60,54 @@ impl ReloadRequest {
         }
     }
 
-    /// Installs the coordinator's wake; a request raised before is read by
-    /// the next `take`.
+    /// Installs the wake of the thread that answers; a request raised
+    /// before is read by the next `take`.
     pub fn install(&self, wake: &Wake) {
         *self.0.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(wake.clone());
     }
 
-    /// Whether a reload was asked for since the last call. Read first,
-    /// taken only when set: `raise` stores before it wakes, so a request
-    /// raised after the read wakes the coordinator, whose next pass reads
-    /// it.
+    /// Whether it was asked since the last call. Read first, taken only
+    /// when set: `raise` stores before it wakes, so a request raised after
+    /// the read wakes the thread that answers, whose next pass reads it.
     pub fn take(&self) -> bool {
         self.0.0.load(Ordering::SeqCst) && self.0.0.swap(false, Ordering::SeqCst)
     }
 
-    /// Whether a reload waits to be taken (read without taking it).
+    /// Whether a request waits to be taken (read without taking it).
     #[must_use]
     pub fn raised(&self) -> bool {
         self.0.0.load(Ordering::SeqCst)
     }
 }
 
-/// Where the signals of the process go: a live run's stop and reload.
+/// SIGHUP's request, by the name the models give it.
+pub type ReloadRequest = Request;
+
+/// The requests a signal can make of a run, one for each.
+#[derive(Clone, Default)]
+pub struct Requests {
+    /// SIGHUP: the configuration is read again.
+    pub reload: ReloadRequest,
+    /// SIGUSR1: what the store has not written yet is written.
+    pub save: Request,
+    /// SIGUSR2: the subscriptions, which this version does not print.
+    pub tree: Request,
+}
+
+impl Requests {
+    /// Installs the coordinator's wake for each (`Request::install`).
+    pub fn install(&self, wake: &Wake) {
+        for request in [&self.reload, &self.save, &self.tree] {
+            request.install(wake);
+        }
+    }
+}
+
+/// Where the signals of the process go: a live run's stop and requests.
 struct Route {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: StopWaiter,
-    reload: ReloadRequest,
+    asked: Requests,
 }
 
 /// The live runs of the process, by registration number: a signal reaches
@@ -115,10 +140,11 @@ impl Registry {
     fn deliver(&self, signal: Signal) {
         let routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
         for (_, route) in routes.iter() {
-            if signal == Signal::SIGHUP {
-                route.reload.raise();
-            } else {
-                route.stop.stop(&route.cancel);
+            match signal {
+                Signal::SIGHUP => route.asked.reload.raise(),
+                Signal::SIGUSR1 => route.asked.save.raise(),
+                Signal::SIGUSR2 => route.asked.tree.raise(),
+                _ => route.stop.stop(&route.cancel),
             }
         }
     }
@@ -167,10 +193,10 @@ impl Drop for Routed {
     }
 }
 
-/// Routes the answered signals to this run's `cancel`/`stop` and
-/// `reload` while the returned registration lives. Where the calling
-/// thread blocks them (`block`), the process's waiting thread takes them;
-/// otherwise a process-wide handler stops the run on any of them. The
+/// Routes the answered signals to this run's `cancel`/`stop` and `asked`
+/// while the returned registration lives. Where the calling thread blocks
+/// them (`block`), the process's waiting thread takes them; otherwise a
+/// process-wide handler stops the run on SIGINT, SIGTERM or SIGHUP. The
 /// calling thread's mask is never changed.
 ///
 /// # Errors
@@ -179,17 +205,21 @@ impl Drop for Routed {
 pub fn install(
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: &StopWaiter,
-    reload: &ReloadRequest,
+    asked: &Requests,
 ) -> Result<Routed, &'static str> {
     let mask = SigSet::thread_get_mask().map_err(|_| "signal_mask")?;
-    let waited = answered().iter().all(|signal| mask.contains(signal));
+    // A program that blocks these three alone has them waited for: SIGUSR1
+    // and SIGUSR2 keep what it gave them.
+    let waited = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]
+        .into_iter()
+        .all(|signal| mask.contains(signal));
     // The route exists before anything can take a signal: one that was
     // pending while the caller blocked it, taken by the waiting thread the
     // moment it starts, finds this run. Dropped on an error below.
     let routed = Routed(ROUTES.register(Route {
         cancel: cancel.clone(),
         stop: stop.clone(),
-        reload: reload.clone(),
+        asked: asked.clone(),
     }));
     if waited {
         let started = WAITER.get_or_init(|| {
@@ -222,22 +252,27 @@ mod loom_tests;
 mod tests {
     use super::*;
 
-    /// SIGHUP raises a reload and never stops the run; SIGTERM and SIGINT
-    /// stop it. The test harness's other threads do not block the signals,
-    /// so the waiting thread's dispatch is driven directly; the wire test
-    /// sends real signals to a broker process.
+    /// SIGHUP, SIGUSR1 and SIGUSR2 each raise their own request and never
+    /// stop the run; SIGTERM and SIGINT stop it. The test harness's other
+    /// threads do not block the signals, so the waiting thread's dispatch is
+    /// driven directly; the wire tests send real signals to a broker process.
     #[test]
     fn signals_hup_raises_reload_term_stops() {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = StopWaiter::default();
-        let reload = ReloadRequest::default();
+        let asked = Requests::default();
         block().unwrap();
-        let _routed = install(&cancel, &stop, &reload).unwrap();
+        let _routed = install(&cancel, &stop, &asked).unwrap();
+        let take = || [asked.reload.take(), asked.save.take(), asked.tree.take()];
         deliver(Signal::SIGHUP);
         deliver(Signal::SIGHUP);
-        assert!(!cancel.load(Ordering::SeqCst), "SIGHUP never stops");
-        assert!(reload.take(), "SIGHUP asks for a reload");
-        assert!(!reload.take(), "two requests coalesce into one");
+        assert_eq!(take(), [true, false, false], "SIGHUP asks for a reload");
+        assert_eq!(take(), [false; 3], "two requests coalesce into one");
+        deliver(Signal::SIGUSR1);
+        assert_eq!(take(), [false, true, false], "SIGUSR1 asks for a save");
+        deliver(Signal::SIGUSR2);
+        assert_eq!(take(), [false, false, true], "SIGUSR2 asks for the tree");
+        assert!(!cancel.load(Ordering::SeqCst), "none of them stops");
         deliver(Signal::SIGTERM);
         assert!(cancel.load(Ordering::SeqCst), "SIGTERM stops");
         cancel.store(false, Ordering::SeqCst);
