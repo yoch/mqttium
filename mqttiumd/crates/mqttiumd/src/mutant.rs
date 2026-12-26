@@ -1553,6 +1553,30 @@ pub fn reused_identifier_dropped(version: Version, qos2: bool, id: u16) -> bool 
     previous == u32::from(id) && active(mutant)
 }
 
+/// The first byte of a WebSocket frame of the broker under the selected
+/// mutant.
+pub fn websocket_frame(first: u8) -> u8 {
+    if active(Mutant::WebsocketPacketsInText) {
+        0x81
+    } else if active(Mutant::LegacyWebsocketPacketsInReserved) {
+        0x83
+    } else {
+        first
+    }
+}
+
+/// The answer to a WebSocket request under the selected mutant.
+pub fn websocket_answer(answer: String) -> String {
+    const NAME: &str = "Sec-WebSocket-Protocol: mqtt\r\n";
+    if active(Mutant::WebsocketSubprotocolUnnamed) {
+        answer.replace(NAME, "")
+    } else if active(Mutant::LegacyWebsocketSubprotocolOld) {
+        answer.replace(NAME, "Sec-WebSocket-Protocol: mqttv3.1\r\n")
+    } else {
+        answer
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1595,29 +1619,5 @@ mod tests {
                 mutant.name()
             );
         }
-    }
-}
-
-/// The first byte of a WebSocket frame of the broker under the selected
-/// mutant.
-pub fn websocket_frame(first: u8) -> u8 {
-    if active(Mutant::WebsocketPacketsInText) {
-        0x81
-    } else if active(Mutant::LegacyWebsocketPacketsInReserved) {
-        0x83
-    } else {
-        first
-    }
-}
-
-/// The answer to a WebSocket request under the selected mutant.
-pub fn websocket_answer(answer: String) -> String {
-    const NAME: &str = "Sec-WebSocket-Protocol: mqtt\r\n";
-    if active(Mutant::WebsocketSubprotocolUnnamed) {
-        answer.replace(NAME, "")
-    } else if active(Mutant::LegacyWebsocketSubprotocolOld) {
-        answer.replace(NAME, "Sec-WebSocket-Protocol: mqttv3.1\r\n")
-    } else {
-        answer
     }
 }
