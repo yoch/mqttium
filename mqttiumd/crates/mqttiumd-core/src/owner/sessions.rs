@@ -752,6 +752,11 @@ impl Owner {
         }
         (flight.ends).is_some_and(|session| self.messages_unanswered(session))
     }
+    /// Whether a command that has left the box ends `session`, and has no last
+    /// answer: the store may have ended the session already.
+    pub(super) fn is_ending(&self, session: SessionId) -> bool {
+        (self.lifecycle.iter()).any(|flight| flight.ends == Some(session) && !flight.held)
+    }
     /// The commands that wait no longer may leave the box.
     pub(super) fn release_held_commands(&mut self) {
         for at in 0..self.lifecycle.len() {

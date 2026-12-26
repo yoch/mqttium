@@ -1322,8 +1322,9 @@ enum Change {
     },
     /// A fenced release never executed and is still owed: its operation
     /// is kept, finished, until `deadline`, one resolution delay later,
-    /// issues the release again under a fresh operation.
-    ReleaseFenceKept {
+    /// issues the release again under a fresh operation. So is one refused
+    /// while its session ends, whose end has no answer yet.
+    ReleaseKept {
         slot: usize,
         finished: Finished,
         deadline: DeadlineToken,
@@ -2913,8 +2914,9 @@ impl Owner {
     /// logical close of the session's connection, its end and the open of
     /// a session taking it over wait for none to be left. The revocation of
     /// a session (`Input::RevokeSession`) is the one end that does not: a
-    /// removed user is out at once. The deadline of a fenced release then
-    /// gives back its place (`ended_release_kept_until`).
+    /// removed user is out at once. The deadline of a release that was
+    /// fenced, or refused behind that end, then gives back its place
+    /// (`ended_release_kept_until`).
     #[must_use]
     pub fn releases_unresolved(&self, session: SessionId) -> bool {
         self.slots_by_session.get(&session).is_some_and(|indices| {
@@ -2929,8 +2931,8 @@ impl Owner {
         })
     }
 
-    /// Whether `token` is the deadline of a fenced release whose session
-    /// ended meanwhile (`plan_fenced_release_reissue`): its step gives back
+    /// Whether `token` is the deadline of a release that is kept and whose
+    /// session ended meanwhile (`plan_fenced_release_reissue`): its step gives back
     /// the place of the exchange, and no answer of the store says so.
     #[must_use]
     pub fn ended_release_kept_until(&self, token: DeadlineToken) -> bool {
@@ -5766,17 +5768,24 @@ impl Owner {
                 // ended the operation, not the release it was for: the
                 // release is kept and issued again one resolution delay
                 // later, under a fresh operation, as often as it is fenced
-                // (ADR 0071, section 4). Any other refusal would come back
-                // for the same reason: the owner stops rather than prepare
-                // it again.
-                match rejection {
-                    RejectReason::Fenced => Ok(Change::ReleaseFenceKept {
-                        slot: index,
-                        finished,
-                        deadline: self.arm_deadline(draft)?,
-                    }),
-                    reason => Err(Stop::Fatal(CoreFault::ReleaseRefused { operation, reason })),
+                // (ADR 0071, section 4). So is one that the end of its
+                // session has overtaken: it ends with the session, or, if
+                // that end is not committed after all, the store refuses it
+                // again. Any other refusal would come back for the same
+                // reason: the owner stops rather than prepare it again.
+                let overtaken =
+                    rejection == RejectReason::PreconditionFailed && self.is_ending(slot.session);
+                if rejection != RejectReason::Fenced && !overtaken {
+                    return Err(Stop::Fatal(CoreFault::ReleaseRefused {
+                        operation,
+                        reason: rejection,
+                    }));
                 }
+                Ok(Change::ReleaseKept {
+                    slot: index,
+                    finished,
+                    deadline: self.arm_deadline(draft)?,
+                })
             }
             (Verdict::Transition(CommandPhase::Indeterminate), _) => Ok(Change::Await {
                 slot: index,
@@ -6709,7 +6718,7 @@ impl Owner {
                 self.slots[slot].state = SlotState::ReleaseRetry(alloc::boxed::Box::new(refused));
                 self.index_slot_state(slot);
             }
-            Change::ReleaseFenceKept {
+            Change::ReleaseKept {
                 slot,
                 finished,
                 deadline,
