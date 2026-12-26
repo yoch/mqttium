@@ -51,6 +51,9 @@ pub struct Settings {
     /// `mqttiumd_events_max_bytes`: the size of the event journal's file
     /// before it rotates to `.previous`.
     pub events_max_bytes: u64,
+    /// `mqttiumd_events_queue_bytes`: what waits for the event journal's
+    /// file at most.
+    pub events_queue_bytes: u64,
     /// `mqttiumd_log_checkpoint_bytes`: the size of a `log` store's log
     /// before a checkpoint compacts it.
     pub log_checkpoint_bytes: u64,
@@ -125,6 +128,7 @@ impl Default for Settings {
             max_packet_size: None,
             check_retain_source: true,
             events_max_bytes: crate::events::MAX_LOG as u64,
+            events_queue_bytes: crate::events::QUEUE_BYTES as u64,
             log_checkpoint_bytes: mqttiumd_store_volatile::log::DEFAULT_CHECKPOINT_BYTES,
             stored_messages_limit: None,
             transit_messages_limit: None,
@@ -141,6 +145,21 @@ impl Default for Settings {
             log_type_none: false,
             log_timestamp: true,
         }
+    }
+}
+
+impl Settings {
+    /// The refusal of a journal queue that holds more than a whole segment
+    /// of the journal's file, or `None`: the file changes its segment once
+    /// at most among the lines it is given together.
+    #[must_use]
+    pub fn events_queue_refusal(&self) -> Option<String> {
+        (self.events_queue_bytes > self.events_max_bytes).then(|| {
+            format!(
+                "mqttiumd_events_queue_bytes {} must be at most mqttiumd_events_max_bytes {}",
+                self.events_queue_bytes, self.events_max_bytes
+            )
+        })
     }
 }
 
@@ -245,6 +264,15 @@ pub const NATIVE: &[Native] = &[
         bounds: "event journal file size before rotation to `.previous`",
         set: |settings, value| settings.events_max_bytes = value,
         get: |settings| settings.events_max_bytes,
+    },
+    Native {
+        directive: "mqttiumd_events_queue_bytes",
+        min: 64 << 10,
+        max: 16 << 20,
+        unit: "bytes",
+        bounds: "records that wait for the event journal's file, before it lacks the next ones and counts them (not at `mqttiumd_event_level audit`, where none waits)",
+        set: |settings, value| settings.events_queue_bytes = value,
+        get: |settings| settings.events_queue_bytes,
     },
     Native {
         directive: "mqttiumd_log_checkpoint_bytes",
@@ -1006,6 +1034,27 @@ mod tests {
         for file in [&path, &previous] {
             assert!(std::fs::metadata(file).unwrap().len() <= 1 << 20);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The queue of the journal holds one of its files at most.
+    #[test]
+    fn a_journal_queue_larger_than_the_file_is_refused() {
+        let dir = directory("events-queue-bytes");
+        let file = "mqttiumd_events_max_bytes 1048576\n";
+        let (_, settings) = configured(
+            &dir,
+            &format!("{file}mqttiumd_events_queue_bytes 1048576\n"),
+        );
+        assert_eq!(settings.unwrap().events_queue_bytes, 1 << 20);
+        let (report, settings) = configured(
+            &dir,
+            &format!("{file}mqttiumd_events_queue_bytes 1048577\n"),
+        );
+        assert!(settings.is_none());
+        let refusal =
+            "mqttiumd_events_queue_bytes 1048577 must be at most mqttiumd_events_max_bytes 1048576";
+        assert!(format!("{report:?}").contains(refusal), "{report:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

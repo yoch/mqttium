@@ -7156,8 +7156,8 @@ mod tests {
         ] {
             assert_eq!(start(run, told), waited, "run {run}");
         }
-        let said: Vec<_> = std::fs::read_to_string(&journal)
-            .unwrap()
+        let said: Vec<_> = events
+            .filed_for_test(&journal)
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .map(|event| (event["kind"].clone(), event["details"]["code"].clone()))
@@ -8034,8 +8034,8 @@ mod tests {
         events.flush_tallies().unwrap();
         assert!(!events.lost_records());
 
-        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
-            .unwrap()
+        let rows: Vec<serde_json::Value> = events
+            .filed_for_test(&path)
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
@@ -8181,8 +8181,9 @@ mod tests {
             self.events.flush_tallies().unwrap();
             assert!(!self.events.lost_records());
             assert!(!self.cancel.load(Ordering::Relaxed));
-            let rows: Vec<serde_json::Value> = std::fs::read_to_string(&self.path)
-                .unwrap()
+            let rows: Vec<serde_json::Value> = self
+                .events
+                .filed_for_test(&self.path)
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
@@ -9517,8 +9518,8 @@ mod tests {
             }
         }
         assert_eq!(refused, 3, "writes at the cap are refused");
-        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&journal)
-            .unwrap()
+        let rows: Vec<serde_json::Value> = events
+            .filed_for_test(&journal)
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .filter(|row: &serde_json::Value| row["kind"] == "log_checkpoint_stalled")
@@ -9614,8 +9615,8 @@ mod tests {
         refuse_once(&mut store, &mut create);
         // One pass of the writer's report, as before a Stop: both episodes.
         assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
-        let rows = std::fs::read_to_string(&journal)
-            .unwrap()
+        let rows = events
+            .filed_for_test(&journal)
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .filter(|row| row["kind"] == "log_checkpoint_stalled")
@@ -9688,9 +9689,9 @@ mod tests {
     }
 
     #[cfg(feature = "test-hooks")]
-    fn journal_rows(journal: &Path) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(journal)
-            .unwrap()
+    fn journal_rows(events: &Events, journal: &Path) -> Vec<serde_json::Value> {
+        events
+            .filed_for_test(journal)
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
@@ -9788,7 +9789,7 @@ mod tests {
                 _ => {}
             }
             assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
-            let rows = journal_rows(&journal);
+            let rows = journal_rows(&events, &journal);
             if failing.load(Ordering::SeqCst)
                 && rows.iter().any(|r| r["kind"] == "log_checkpoint_failed")
             {
@@ -9800,7 +9801,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let rows = journal_rows(&journal);
+        let rows = journal_rows(&events, &journal);
         let count = |kind: &str| rows.iter().filter(|row| row["kind"] == kind).count();
         assert!(deferred >= 1, "a clock checkpoint at the cap is deferred");
         assert!(
@@ -9859,7 +9860,7 @@ mod tests {
                     client_id: vec![b'l', n],
                 })
                 .is_err();
-            let failed = journal_rows(&journal)
+            let failed = journal_rows(&events, &journal)
                 .iter()
                 .any(|row| row["kind"] == "log_checkpoint_failed");
             if refused && failed {
@@ -9891,7 +9892,7 @@ mod tests {
         };
         assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
         assert_eq!(
-            refusals(&journal_rows(&journal)),
+            refusals(&journal_rows(&events, &journal)),
             [0],
             "the entry is reported"
         );
@@ -9905,16 +9906,20 @@ mod tests {
                     .maybe_snapshot(&events, false, at - Duration::from_millis(1))
                     .is_ok()
             );
-            assert_eq!(refusals(&journal_rows(&journal)).len(), k as usize, "early");
+            assert_eq!(
+                refusals(&journal_rows(&events, &journal)).len(),
+                k as usize,
+                "early"
+            );
             assert!(store.maybe_snapshot(&events, false, at).is_ok());
             assert_eq!(
-                refusals(&journal_rows(&journal)).last(),
+                refusals(&journal_rows(&events, &journal)).last(),
                 Some(&(30_000 * k)),
                 "report {k}"
             );
         }
         assert_eq!(
-            journal_rows(&journal)
+            journal_rows(&events, &journal)
                 .iter()
                 .filter(|row| row["kind"] == "log_checkpoint_stalled")
                 .count(),
@@ -9997,8 +10002,8 @@ mod tests {
             assert!(store.maybe_snapshot(&events, false, Instant::now()).is_ok());
         }
         assert!(store.maybe_snapshot(&events, true, Instant::now()).is_err());
-        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&journal)
-            .unwrap()
+        let rows: Vec<serde_json::Value> = events
+            .filed_for_test(&journal)
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .filter(|row: &serde_json::Value| row["kind"] == "log_store_stalled")

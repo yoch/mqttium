@@ -166,6 +166,19 @@ impl Broker {
         }
     }
 
+    /// The records of `kind`, in order, once one is of `connection`.
+    fn up_to(&self, kind: &str, connection: &serde_json::Value) -> Vec<serde_json::Value> {
+        let patience = Instant::now() + PATIENCE;
+        loop {
+            let records = self.records(kind);
+            if records.iter().any(|it| it["connection"] == *connection) {
+                return records;
+            }
+            assert!(Instant::now() < patience, "no {kind} of {connection}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// The first record of `kind`, once there is one.
     fn recorded(&self, kind: &str) -> serde_json::Value {
         let patience = Instant::now() + PATIENCE;
@@ -349,11 +362,12 @@ fn a_flood_of_one_address_does_not_hold_another_back() {
     let served = codes.iter().filter(|code| **code == ACCEPTED).count();
     assert_eq!(refused + served, flood.len(), "{codes:?}");
     assert!(served >= 60, "{served} waited");
+    broker.all("connect_busy", refused);
     assert_eq!(
         broker.busy(),
         HashMap::from([("auth_source_wait_full".to_owned(), refused)])
     );
-    let order = broker.records("connect_validated");
+    let order = broker.up_to("connect_validated", &honest_opened["connection"]);
     let before = order
         .iter()
         .position(|record| record["connection"] == honest_opened["connection"])

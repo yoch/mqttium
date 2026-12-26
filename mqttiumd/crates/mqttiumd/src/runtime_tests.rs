@@ -6328,7 +6328,7 @@ fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() 
         "the cancelled run failed: {:?}",
         result.err()
     );
-    let journal = std::fs::read_to_string(&event_path).unwrap();
+    let journal = events.filed_for_test(&event_path);
     let dropped: u64 = journal
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())

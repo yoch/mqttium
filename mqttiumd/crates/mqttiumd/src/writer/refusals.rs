@@ -307,7 +307,7 @@ mod tests {
     };
     use mqttiumd_contract::will::{WillPublication, WillSpec};
     use mqttiumd_store_api::progress::Progress;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::slice::from_ref;
     use std::sync::Arc;
 
@@ -320,15 +320,19 @@ mod tests {
         direct: DirectWriter,
         grant: EpochGrant,
         operations: u64,
+        events: Events,
+        journal: PathBuf,
     }
 
     impl Store {
         fn open(dir: &Path, mode: StorageMode) -> Self {
             crate::child_spawns::settle();
+            let journal = dir.join("events.jsonl");
+            let events = Events::open_at(&journal, crate::events::Level::Ops).unwrap();
             let (direct, boot) = DirectWriter::open(
                 &Progress::default(),
                 dir.join("store.sqlite"),
-                Events::open_at(&dir.join("events.jsonl"), crate::events::Level::Ops).unwrap(),
+                events.clone(),
                 Hooks::default(),
                 Arc::new(AtomicBool::new(false)),
                 None,
@@ -342,6 +346,8 @@ mod tests {
                 direct,
                 grant: boot.grant,
                 operations: 0,
+                events,
+                journal,
             }
         }
 
@@ -410,17 +416,17 @@ mod tests {
                 StoreReply::Outcome(StoreOutcome::Committed(_))
             ));
         }
-    }
 
-    /// The records of the refusals in `dir`, by their details.
-    fn journal(dir: &Path) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(dir.join("events.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|row| row["kind"] == "stored_messages_refused")
-            .map(|row| row["details"].clone())
-            .collect()
+        /// The details of the records of the refusals.
+        fn told(&self) -> Vec<serde_json::Value> {
+            self.events
+                .filed_for_test(&self.journal)
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["kind"] == "stored_messages_refused")
+                .map(|row| row["details"].clone())
+                .collect()
+        }
     }
 
     /// In each mode: one record at the first refusal and none for the others,
@@ -443,11 +449,7 @@ mod tests {
             let mut wills: Vec<_> = (0..WILLS)
                 .map(|_| store.connect().expect("there is room"))
                 .collect();
-            assert_eq!(
-                journal(&dir),
-                [json!(null); 0],
-                "{name}: full, none refused"
-            );
+            assert_eq!(store.told(), [json!(null); 0], "{name}: full, none refused");
             assert_eq!(store.direct.timer_due(), None, "{name}");
 
             assert_eq!(store.connect(), None);
@@ -459,7 +461,7 @@ mod tests {
                 "held": held.to_string(),
                 "allowed": allowed.to_string(),
             });
-            assert_eq!(journal(&dir), from_ref(&refusing), "{name}");
+            assert_eq!(store.told(), from_ref(&refusing), "{name}");
             // To and fro around the limit, for a minute and a half.
             for _ in 0..9 {
                 clock.advance(Duration::from_secs(10));
@@ -468,19 +470,19 @@ mod tests {
                 wills.push(store.connect().expect("the place of the last"));
                 assert_eq!(store.connect(), None, "{name}");
             }
-            assert_eq!(journal(&dir), from_ref(&refusing), "{name}");
+            assert_eq!(store.told(), from_ref(&refusing), "{name}");
 
             // One place of twenty is not room enough.
             store.disconnect(wills.pop().unwrap());
             clock.advance(QUIET);
             assert_eq!(store.direct.timer_due(), Some(clock.now()), "{name}");
             store.direct.on_timer(clock.now());
-            assert_eq!(journal(&dir), from_ref(&refusing), "{name}");
+            assert_eq!(store.told(), from_ref(&refusing), "{name}");
             // Two are, at the next look and not before.
             store.disconnect(wills.pop().unwrap());
             clock.advance(QUIET - Duration::from_millis(1));
             store.direct.on_timer(clock.now());
-            assert_eq!(journal(&dir), from_ref(&refusing), "{name}");
+            assert_eq!(store.told(), from_ref(&refusing), "{name}");
             clock.advance(Duration::from_millis(1));
             store.direct.on_timer(clock.now());
             let resumed = json!({
@@ -492,7 +494,7 @@ mod tests {
                 "refused": "10",
                 "since_ms": 150_000,
             });
-            assert_eq!(journal(&dir), [refusing.clone(), resumed.clone()], "{name}");
+            assert_eq!(store.told(), [refusing.clone(), resumed.clone()], "{name}");
             assert_eq!(store.direct.timer_due(), None, "{name}");
 
             for _ in 0..2 {
@@ -500,7 +502,7 @@ mod tests {
             }
             assert_eq!(store.connect(), None);
             assert_eq!(
-                journal(&dir),
+                store.told(),
                 [refusing.clone(), resumed, refusing],
                 "{name}"
             );

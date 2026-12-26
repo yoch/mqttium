@@ -250,7 +250,7 @@ fn the_messages_written_without_a_report_are_counted() {
     bench.turn().unwrap();
     assert_eq!(bench.reports().len(), 1, "that of the one that expired");
     events.flush_tallies().unwrap();
-    let counts = std::fs::read_to_string(&journal).unwrap();
+    let counts = events.filed_for_test(&journal);
     std::fs::remove_dir_all(&directory).unwrap();
     let counts: serde_json::Value = serde_json::from_str(counts.trim()).unwrap();
     assert_eq!(counts["details"]["counts"]["frame_written"], "2");

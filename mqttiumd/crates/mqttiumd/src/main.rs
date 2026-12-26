@@ -262,7 +262,10 @@ fn configuration(options: Vec<String>, flags: Flags) -> Result<Config, Refusal> 
         ));
     }
     if flags.verbose {
-        config.event_level = mqttiumd::events::Level::Audit;
+        // As `log_type all`: the detail alone, not the promise of `audit`.
+        if config.event_level != mqttiumd::events::Level::Audit {
+            config.event_level = mqttiumd::events::Level::Detail;
+        }
         config.settings.log_type_none = false;
     }
     config.settings.log_type_none |= flags.quiet;
@@ -987,7 +990,9 @@ mod tests {
         let two = read(&["-v", "-p", "1884", "-d", "--port", "1885"]).unwrap();
         assert_eq!(served(&two), [here(1884), here(1885)]);
         assert_eq!(two.auth.len(), 2);
-        assert_eq!(two.event_level, mqttiumd::events::Level::Audit);
+        let audit = cfg!(feature = "test-hooks");
+        assert_eq!(two.event_level == mqttiumd::events::Level::Audit, audit);
+        assert_ne!(two.event_level, mqttiumd::events::Level::Ops);
         assert!(read(&["-q", "-v"]).unwrap().settings.log_type_none);
 
         // A store that the command line names stays the durable one.

@@ -403,6 +403,7 @@ fn a_listener_serves_the_versions_that_it_accepts() {
             }
         }
     }
+    journalled(&broker.dir, "packet_refused", 4);
     assert_eq!(journal_count(&broker.dir, "packet_refused"), 4);
 }
 
@@ -859,6 +860,7 @@ fn a_late_client_loses_its_room_on_a_full_listener_only() {
     assert!(established(&client, address, "one-too-many").is_err());
     let kept = [&first, &second, &third];
     assert!(kept.iter().all(|session| still_open(&session.sock)));
+    journalled(&dir, "connection_refused", 1);
     assert_eq!(closed_for(&dir, "connection_limit"), 1);
     assert_eq!(journal_count(&dir, "connection_refused"), 1);
 }

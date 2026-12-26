@@ -296,10 +296,11 @@ impl Runtime<'_> {
         self.reload_if_asked()
     }
 
-    /// Has the files read again for a SIGHUP raised since the last turn
-    /// (`reading`), and applies what was read. A configuration file that
-    /// cannot be read or parsed, or that does not say what the rules of each
-    /// running listener are, changes nothing and is journalled
+    /// For a SIGHUP raised since the last turn, opens the path of the
+    /// journal's file again if it leads elsewhere, then has the other files
+    /// read again (`reading`); applies what was read. A configuration file
+    /// that cannot be read or parsed, or that does not say what the rules of
+    /// each running listener are, changes nothing and is journalled
     /// (`policy_reload_failed`); a changed directive that cannot be reloaded
     /// is left as it was and named (`restart_required`). A broker started from
     /// its command line has no such file. During an event, what was read is
@@ -308,6 +309,7 @@ impl Runtime<'_> {
     pub(super) fn reload_if_asked(&mut self) -> Result<(), Failure> {
         self.files_found()?;
         if self.reload.request.take() {
+            self.events.reopen_file().map_err(event_failure)?;
             self.files_ask()?;
         }
         if self.reload.event.is_some() {

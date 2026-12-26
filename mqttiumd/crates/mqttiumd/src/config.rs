@@ -2351,10 +2351,10 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 ),
             );
         }
-        // As Mosquitto: it takes back what the lines above it ask for, and
-        // one below it asks again.
+        // As Mosquitto: it takes back what the `log_type` lines above it ask
+        // for, and one below it asks again.
         "log_type" if rest == "none" => {
-            acc.event_level = None;
+            acc.event_level = acc.event_level.filter(|level| *level == Level::Audit);
             acc.settings.log_type_none = true;
             acc.record(
                 path,
@@ -2376,14 +2376,18 @@ fn directive_ops(acc: &mut Accumulator, line: &Line<'_>) -> bool {
                 );
             }
             "debug" | "all" => {
-                acc.event_level = Some(Level::Audit);
                 acc.settings.log_type_none = false;
+                // The detail alone: only `mqttiumd_event_level audit` asks
+                // that the broker goes no further without its journal.
+                if acc.event_level != Some(Level::Audit) {
+                    acc.event_level = Some(Level::Detail);
+                }
                 acc.record(
                     path,
                     line_no,
                     directive,
                     DirectiveStatus::Translated,
-                    "mapped to JSONL event level `audit`",
+                    "every record is written; the broker goes on without a journal file that refuses them, unlike with `mqttiumd_event_level audit`",
                 );
             }
             "subscribe" | "unsubscribe" | "websockets" => {
@@ -3550,6 +3554,9 @@ fn resolve(mut acc: Accumulator) -> (ConfigReport, Option<ParsedConfig>) {
     if let Some(refusal) = acc.settings.bounds.tls_handshake_refusal(any_tls) {
         acc.errors.push(refusal);
     }
+    if let Some(refusal) = acc.settings.events_queue_refusal() {
+        acc.errors.push(refusal);
+    }
     acc.settings.startup_warnings = crate::settings::StartupWarnings(acc.warnings.clone());
 
     if let Some(facility) = acc.log_facility {
@@ -3767,6 +3774,33 @@ mqttiumd_delivery_shards 2
             assert!(parsed.is_none());
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `log_type` says what is written. That nothing goes on without its
+    /// record is asked by `mqttiumd_event_level audit` alone, wherever the
+    /// two stand.
+    #[test]
+    fn log_type_asks_for_the_detail_and_the_native_level_for_the_guarantee() {
+        let dir = temp_dir("log-type");
+        let conf = dir.join("mosquitto.conf");
+        for (lines, level) in [
+            ("log_type notice", Level::Ops),
+            ("log_type debug", Level::Detail),
+            ("log_type all", Level::Detail),
+            ("log_type all\nlog_type error", Level::Detail),
+            ("log_type error\nlog_type all", Level::Detail),
+            ("mqttiumd_event_level audit", Level::Audit),
+            ("mqttiumd_event_level audit\nlog_type all", Level::Audit),
+            ("log_type all\nmqttiumd_event_level audit", Level::Audit),
+            ("mqttiumd_event_level audit\nlog_type error", Level::Audit),
+        ] {
+            let text = format!("listener 1884 127.0.0.1\nallow_anonymous true\n{lines}\n");
+            fs::write(&conf, text).unwrap();
+            let (report, parsed) = check_file(&conf).unwrap();
+            assert!(report.ok, "{lines}: {report:?}");
+            assert_eq!(parsed.unwrap().event_level, level, "{lines}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4104,7 +4138,16 @@ log_dest file ./events.jsonl
                 false,
                 Some(Level::Ops),
             ),
-            ("log_type none\nlog_type debug\n", false, Some(Level::Audit)),
+            (
+                "log_type none\nlog_type debug\n",
+                false,
+                Some(Level::Detail),
+            ),
+            (
+                "mqttiumd_event_level audit\nlog_type none\nlog_type all\n",
+                false,
+                Some(Level::Audit),
+            ),
         ] {
             let parsed = accepted("log-type-none", &format!("{own}{lines}"));
             assert_eq!(parsed.settings.log_type_none, none, "{lines}");
@@ -4169,8 +4212,8 @@ log_dest file ./events.jsonl
         let dir = temp_dir("log-type-subscribe");
         for (lines, level) in [
             ("log_type subscribe\n", Level::Ops),
-            ("log_type debug\nlog_type subscribe\n", Level::Audit),
-            ("log_type unsubscribe\nlog_type all\n", Level::Audit),
+            ("log_type debug\nlog_type subscribe\n", Level::Detail),
+            ("log_type unsubscribe\nlog_type all\n", Level::Detail),
         ] {
             let (_, parsed) = check(
                 &dir,

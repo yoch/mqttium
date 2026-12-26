@@ -6,9 +6,9 @@ use mqttiumd_contract::pubsub::{Qos0DropReason, Qos0Origin};
 use mqttiumd_store_api::UnknownCause;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::io;
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,18 +16,18 @@ use std::time::{Duration, Instant};
 
 pub mod lifecycle;
 mod line;
+mod queue;
+mod segment;
 mod shorten;
 pub mod sink;
-mod suspension;
 mod wall_time;
 pub(crate) use line::Line;
+pub(crate) use queue::QUEUE_BYTES;
+use queue::{Others, Queue, Writer, Writing};
+use segment::Segment;
 pub(crate) use shorten::insert_text;
 use sink::{Sink, Target};
-use suspension::{Attendant, Repair, Suspension};
 pub(crate) use wall_time::day;
-
-/// The mode of a journal file: the broker's records are its own.
-const FILE_MODE: u32 = 0o600;
 
 /// Where a run's records go: a file, the sinks of `log_dest`, or both.
 /// Without either, standard error (Mosquitto's default), unless
@@ -38,6 +38,9 @@ pub struct Journal {
     pub sinks: Vec<Target>,
     /// The size of the file before it rotates to `.previous`.
     pub max_bytes: usize,
+    /// What waits for the file at most, in bytes, unless
+    /// [`Level::Audit`].
+    pub queue_bytes: usize,
     /// `log_dest none`: no standard error when nothing is named.
     pub none: bool,
     /// `log_timestamp`: every record carries `time`, the wall clock when
@@ -51,6 +54,7 @@ impl Default for Journal {
             file: None,
             sinks: Vec::new(),
             max_bytes: MAX_LOG,
+            queue_bytes: QUEUE_BYTES,
             none: false,
             timestamps: true,
         }
@@ -98,20 +102,30 @@ const LINE_CAPACITY: usize = 2 * MAX_TIMED_RECORD;
 /// The default size of the journal file before it rotates
 /// (`mqttiumd_events_max_bytes`).
 pub(crate) const MAX_LOG: usize = 16 * 1024 * 1024;
-/// What the event file records, and what a file that refuses a record does
-/// to the run.
+/// What the event file records, and what the run owes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Level {
     /// Every observation, including one record per frame and per command.
-    /// Every record is owed: one the file refuses ends the run.
+    /// Every record is owed: the thread that emits it writes it before it
+    /// goes on, and one the file refuses ends the run.
     #[default]
     Audit,
+    /// Every observation too, and none is owed (`log_type debug` and
+    /// `all`): the file is written later, by a thread of its own, and says
+    /// how many lines it lacks (`queue`).
+    Detail,
     /// Lifecycle, refusals and faults. Observations made per message are
     /// counted and reported as one `counters` record per interval, so a
     /// drop or a refusal on the data path stays visible without a write
-    /// per message. The run goes on without a file that refuses its records
-    /// (`suspension`).
+    /// per message. The file is written as at [`Self::Detail`].
     Ops,
+}
+
+impl Level {
+    /// Whether nothing goes on before the file has the record of it.
+    fn owes_every_record(self) -> bool {
+        self == Self::Audit
+    }
 }
 
 impl std::str::FromStr for Level {
@@ -148,6 +162,7 @@ const OPS_KINDS: &[&str] = &[
     "log_checkpoint_failed",
     "log_checkpoint_saved",
     "log_checkpoint_stalled",
+    REOPEN_FAILED,
     "log_rotated",
     "log_store_leftovers",
     "log_store_stalled",
@@ -605,9 +620,9 @@ impl Counted<'_> {
 
 #[derive(Clone)]
 pub struct Events {
-    /// The thread that tries a refusing file again, at [`Level::Ops`].
+    /// The thread that writes the file, unless every record is owed.
     /// Declared before `out`: it has ended when the sinks are closed.
-    _attendant: Option<Arc<Attendant>>,
+    _writing: Option<Arc<Writing>>,
     out: Arc<Outputs>,
     tallies: crate::sync::Arc<Tallies>,
     level: Level,
@@ -618,8 +633,25 @@ pub struct Events {
     lost: Arc<AtomicBool>,
 }
 
+/// Held by a run: whichever way it returns, the drop of the value waits
+/// until the file has the lines that wait for it, as
+/// [`Events::wait_for_the_file`].
+pub(crate) struct UntilTheEnd(Option<Arc<JournalFile>>);
+
+impl Drop for UntilTheEnd {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            file.finish();
+        }
+    }
+}
+
+/// The record of a point where a test holds the broker.
+const BARRIER: &str = "barrier_hit";
 /// The member of `stopped` that says how many lines the file lacks.
 const EVENTS_LOST: &str = "events_lost";
+/// The record of a file whose path could not be opened again.
+const REOPEN_FAILED: &str = "log_reopen_failed";
 
 /// The records `connection_messages false` counts instead of writing.
 const CONNECTION_KINDS: [&str; 2] = ["connection_closed", "connection_opened"];
@@ -699,10 +731,10 @@ impl Clock {
 }
 
 /// The outputs of a journal. With a file, a record takes its sequence and
-/// its time under the file's lock, is written, then handed to each sink in
-/// that order. Without one, it takes its sequence from `seq` and goes to
-/// the sinks; with the clock on, it takes the sequence and the time under
-/// `stamp`, held for these two reads alone.
+/// its time under the journal's lock, is written or added to the file's
+/// queue, and handed to each sink in that order. Without one, it takes its
+/// sequence from `seq` and goes to the sinks; with the clock on, it takes the
+/// sequence and the time under `stamp`, held for these two reads alone.
 struct Outputs {
     file: Option<Arc<JournalFile>>,
     sinks: Vec<Sink>,
@@ -724,8 +756,8 @@ struct Outputs {
 /// The journal's file, and what its own thread and the stop wait on.
 struct JournalFile {
     log: crate::sync::Mutex<Log>,
-    /// Signalled when the file is suspended, at the end of each try, when a
-    /// try is asked for and at the end.
+    /// Signalled when a line is added while the file's thread sleeps, when
+    /// the file took or refused the lines it was given, and at the end.
     changed: crate::sync::Condvar,
 }
 
@@ -733,19 +765,25 @@ impl JournalFile {
     fn lock(&self) -> std::sync::LockResult<crate::sync::MutexGuard<'_, Log>> {
         self.log.lock()
     }
+
+    fn is_queued(&self) -> bool {
+        self.lock().is_ok_and(|mut log| log.queue_mut().is_some())
+    }
 }
 
-/// Whether the file takes the records.
-enum State {
-    Writing,
-    /// [`Level::Audit`]: a write, a sync or a change of file failed. What
-    /// the file holds is no longer known, so it is written no more. `seq`
-    /// then counts past every number the file may hold, and the other
-    /// destinations keep receiving the records.
-    Unusable,
-    /// [`Level::Ops`]: the same failure. The run goes on without the file
-    /// until it takes lines again.
-    Suspended(Box<Suspension>),
+/// Who writes the file.
+enum Medium {
+    /// [`Level::Audit`]: the thread that emits a record, before it goes on.
+    Direct {
+        segment: Segment,
+        /// False once a write, a sync or a change of file failed. What the
+        /// file holds is no longer known, so it is written no more. `seq`
+        /// then counts past every number the file may hold, and the other
+        /// destinations keep receiving the records.
+        usable: bool,
+    },
+    /// The other levels: a thread of its own, from this queue.
+    Queued(Box<Queue>),
 }
 
 impl Outputs {
@@ -758,37 +796,28 @@ impl Outputs {
 }
 
 struct Log {
-    /// The file; none while it is suspended, which holds it.
-    file: Option<File>,
-    path: PathBuf,
-    previous: PathBuf,
+    medium: Medium,
+    /// The last number given.
     seq: u64,
+    /// The bytes of the segment, the lines that wait for the file included.
     bytes: usize,
     /// The size of the file before it rotates.
     max_bytes: usize,
+    /// The room of the file's queue, if it has one.
+    queue_bytes: usize,
     first_seq: u64,
     /// The process identity every record carries.
     pid: u32,
     /// The buffer each record is formatted into, kept between records.
     line: Vec<u8>,
-    state: State,
-    /// Whether the run goes on without a file that refuses its records
-    /// ([`Level::Ops`]).
-    goes_on: bool,
-    /// The lines the file lacked at any moment of the run.
+    /// The lines the file lacks, of the whole run.
     lost: u64,
     /// Standard error, opened for the lines about a suspended file when the
     /// run has no other destination.
     stderr: Option<Sink>,
-    /// No line follows: the run's last record is written, or the journal is
-    /// being dropped.
-    closing: bool,
     /// The kind whose next record a test makes fail, once.
     #[cfg(test)]
     fail_next: Option<&'static str>,
-    /// Tests: the next sync of the file fails, once, after its write.
-    #[cfg(test)]
-    fail_sync: bool,
     /// Tests: the next append of a record of this kind fails, once, after
     /// it took its sequence and was formatted.
     #[cfg(test)]
@@ -799,30 +828,63 @@ struct Log {
     owe_at: Option<(&'static str, u64)>,
     /// Tests: the calls on the file that fail.
     #[cfg(test)]
-    faults: Arc<Mutex<suspension::faults::Faults>>,
+    faults: Arc<Mutex<segment::faults::Faults>>,
 }
 
 impl Log {
-    fn suspension_mut(&mut self) -> Option<&mut Suspension> {
-        match &mut self.state {
-            State::Suspended(suspension) => Some(suspension),
-            State::Writing | State::Unusable => None,
+    /// The journal of a file written by the threads that emit.
+    fn new(segment: Segment, max_bytes: usize) -> Self {
+        Self {
+            #[cfg(test)]
+            faults: segment.faults.clone(),
+            medium: Medium::Direct {
+                segment,
+                usable: true,
+            },
+            seq: 0,
+            bytes: 0,
+            max_bytes,
+            queue_bytes: QUEUE_BYTES,
+            first_seq: 1,
+            pid: std::process::id(),
+            line: Vec::with_capacity(MAX_TIMED_RECORD),
+            lost: 0,
+            stderr: None,
+            #[cfg(test)]
+            fail_next: None,
+            #[cfg(test)]
+            fail_append: None,
+            #[cfg(test)]
+            owe_at: None,
         }
     }
 
-    /// One more line of `kind` the file lacks.
-    fn count_lost(&mut self, kind: &str) {
-        self.lost = self.lost.saturating_add(1);
-        if let Some(suspension) = self.suspension_mut() {
-            suspension.count(kind);
+    /// The same, its file written by a thread of its own.
+    fn queued(mut self) -> Self {
+        if let Medium::Direct { segment, .. } = self.medium {
+            self.medium = Medium::Queued(Box::new(Queue::new(segment)));
+        }
+        self
+    }
+
+    fn queue_mut(&mut self) -> Option<&mut Queue> {
+        match &mut self.medium {
+            Medium::Queued(queue) => Some(queue),
+            Medium::Direct { .. } => None,
         }
     }
 
-    /// The file, which only a suspension takes.
-    fn open(&mut self) -> io::Result<&mut File> {
-        self.file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("event file suspended"))
+    /// The file, for a record of [`Level::Audit`].
+    fn segment(&mut self) -> io::Result<&mut Segment> {
+        match &mut self.medium {
+            Medium::Direct {
+                segment,
+                usable: true,
+            } => Ok(segment),
+            Medium::Direct { .. } | Medium::Queued(_) => {
+                Err(io::Error::other("event file unusable"))
+            }
+        }
     }
 
     /// The next sequence number.
@@ -831,13 +893,53 @@ impl Log {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("event counter"))
     }
+
+    /// Whether the segment has no room for `bytes` more.
+    fn segment_is_full(&self, bytes: usize) -> bool {
+        self.bytes
+            .checked_add(bytes)
+            .is_none_or(|total| total > self.max_bytes)
+    }
+
+    /// Formats into `line` the first record of the next segment, at `seq`.
+    fn rotation_marker(&self, line: &mut Vec<u8>, time: Option<u64>, seq: u64) {
+        event_bytes(line, seq, time, "log_rotated", self.pid, &|line| {
+            line.object("details", |details| {
+                details.u64_text("discarded_through", self.first_seq - 1);
+                details.u64_text("previous_last_seq", self.seq);
+                details.u64_text("retained_from", self.first_seq);
+            });
+        });
+    }
+
+    /// A segment begins with its marker, of `bytes`, at `seq`.
+    fn begin_segment(&mut self, seq: u64, bytes: usize) {
+        self.seq = seq;
+        self.begins(seq, bytes);
+    }
+
+    /// The first of the segment's records is `first`; it has `bytes` so far.
+    fn begins(&mut self, first: u64, bytes: usize) {
+        self.first_seq = first;
+        self.bytes = bytes;
+    }
+
+    /// Opens the path of a file that the emitting threads write again
+    /// ([`Segment::reopen`]).
+    fn reopen(&mut self) -> io::Result<()> {
+        if self.segment()?.reopen()? {
+            self.begins(self.next_seq()?, 0);
+        }
+        Ok(())
+    }
 }
 
 impl Events {
     /// Makes the next sync of the file fail, once, after its write.
     #[cfg(test)]
     pub(crate) fn fail_next_sync_for_test(&self) {
-        self.log_for_test().lock().unwrap().fail_sync = true;
+        let log = self.log_for_test().lock().unwrap();
+        log.faults.lock().unwrap().fail_next_sync = true;
     }
 
     /// Makes each of `calls` on the file fail with `errno` until
@@ -845,7 +947,7 @@ impl Events {
     #[cfg(test)]
     fn refuse_file_for_test(
         &self,
-        calls: &[suspension::faults::Call],
+        calls: &[segment::faults::Call],
         errno: nix::errno::Errno,
         taken: usize,
     ) {
@@ -857,7 +959,7 @@ impl Events {
     /// `accept_file_for_test`: the next line is cut after a few bytes.
     #[cfg(test)]
     pub(crate) fn fill_disk_for_test(&self, errno: nix::errno::Errno) {
-        self.refuse_file_for_test(&suspension::faults::FULL_DISK, errno, 7);
+        self.refuse_file_for_test(&segment::faults::FULL_DISK, errno, 7);
     }
 
     /// Ends the faults of `refuse_file_for_test`.
@@ -868,6 +970,22 @@ impl Events {
             .lock()
             .unwrap()
             .refuse(&[], nix::errno::Errno::EIO, 0);
+    }
+
+    /// Holds the next write to the file, which neither ends nor fails until
+    /// the value is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold_file_for_test(&self) -> segment::faults::Held {
+        let log = self.log_for_test().lock().unwrap();
+        segment::faults::Held::next(&log.faults, segment::faults::Call::Append)
+    }
+
+    /// The text of the file at `path`, once it has every line emitted so
+    /// far.
+    #[cfg(test)]
+    pub(crate) fn filed_for_test(&self, path: &Path) -> String {
+        self.out.file.as_ref().unwrap().written_for_test();
+        std::fs::read_to_string(path).unwrap()
     }
 
     /// Makes the next append of a record of `kind` to the file fail, once.
@@ -894,7 +1012,7 @@ impl Events {
     ) -> io::Result<Self> {
         let sink = Sink::to_writer("stdout", out)?;
         let file = Self::open_file(path, MAX_LOG)?;
-        Self::from_outputs(Some(file), vec![sink], level, Clock::System).attended()
+        Self::from_outputs(Some(file), vec![sink], level, Clock::System).writing()
     }
 
     /// Tests: once the next record of `kind` is offered, each sink owes
@@ -950,7 +1068,7 @@ impl Events {
         if self.muted(kind) {
             return false;
         }
-        if self.level == Level::Audit {
+        if self.level != Level::Ops {
             return true;
         }
         if kind == "session_cardinality" || fast_tally_index(kind).is_some() {
@@ -1088,7 +1206,7 @@ impl Events {
             level,
             Clock::System,
         )
-        .attended()
+        .writing()
     }
 
     /// Tests: a journal on the file at `path` whose records carry the time
@@ -1099,12 +1217,13 @@ impl Events {
         level: Level,
         micros: &Arc<AtomicU64>,
     ) -> io::Result<Self> {
-        Ok(Self::from_outputs(
+        Self::from_outputs(
             Some(Self::open_file(path, MAX_LOG)?),
             Vec::new(),
             level,
             Clock::Set(micros.clone()),
-        ))
+        )
+        .writing()
     }
 
     /// The journal of a run: its file, if any, and its sinks, standard
@@ -1114,7 +1233,11 @@ impl Events {
             .file
             .as_deref()
             .map(|path| Self::open_file(path, journal.max_bytes))
-            .transpose()?;
+            .transpose()?
+            .map(|mut log| {
+                log.queue_bytes = journal.queue_bytes;
+                log
+            });
         let sinks = journal
             .effective_sinks()
             .into_iter()
@@ -1125,19 +1248,23 @@ impl Events {
         } else {
             Clock::Off
         };
-        Self::from_outputs(file, sinks, level, clock).attended()
+        Self::from_outputs(file, sinks, level, clock).writing()
     }
 
     fn from_outputs(file: Option<Log>, sinks: Vec<Sink>, level: Level, clock: Clock) -> Self {
-        let file = file.map(|mut log| {
-            log.goes_on = level == Level::Ops;
+        let file = file.map(|log| {
+            let log = if level.owes_every_record() {
+                log
+            } else {
+                log.queued()
+            };
             Arc::new(JournalFile {
                 log: crate::sync::Mutex::new(log),
                 changed: crate::sync::Condvar::new(),
             })
         });
         Self {
-            _attendant: None,
+            _writing: None,
             out: Arc::new(Outputs {
                 file,
                 sinks,
@@ -1154,14 +1281,12 @@ impl Events {
         }
     }
 
-    /// This journal, with the thread that tries a refusing file again when
-    /// the run goes on without it.
-    fn attended(mut self) -> io::Result<Self> {
-        if self.level == Level::Ops
-            && let Some(file) = &self.out.file
-        {
-            let attendant = Attendant::spawn(file.clone(), Arc::downgrade(&self.out))?;
-            self._attendant = Some(Arc::new(attendant));
+    /// This journal, with the thread that writes its file unless every
+    /// record is owed.
+    fn writing(mut self) -> io::Result<Self> {
+        let file = self.out.file.as_ref();
+        if let Some(writer) = file.and_then(|file| Writer::new(file, &self.out)) {
+            self._writing = Some(Arc::new(Writing::spawn(writer)?));
         }
         Ok(self)
     }
@@ -1179,86 +1304,11 @@ impl Events {
         self.mute_connections && CONNECTION_KINDS.contains(&kind)
     }
 
+    /// The file at `path`, once a prior run's is the previous segment.
     fn open_file(path: &Path, max_bytes: usize) -> io::Result<Log> {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".previous");
-        let previous = PathBuf::from(name);
-        match std::fs::symlink_metadata(&previous) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "previous event path is not a regular file",
-                    ));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        // If a prior run left an event journal at `path`, acquire an exclusive
-        // non-blocking lock on it first (so a live broker's journal is never
-        // displaced), then rotate it atomically to `.previous` before opening
-        // a fresh segment with sequence 1.
-        let held_prior = match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "event path is not a regular file",
-                    ));
-                }
-                let existing = OpenOptions::new().write(true).open(path)?;
-                existing.try_lock().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "event file is locked by another process",
-                    )
-                })?;
-                std::fs::rename(path, &previous)?;
-                Some(existing)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(path)?;
-        file.try_lock().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "event file is locked by another process",
-            )
-        })?;
-        drop(held_prior);
-        Ok(Log {
-            file: Some(file),
-            path: path.to_owned(),
-            previous,
-            seq: 0,
-            bytes: 0,
-            max_bytes,
-            first_seq: 1,
-            pid: std::process::id(),
-            line: Vec::with_capacity(MAX_TIMED_RECORD),
-            state: State::Writing,
-            goes_on: false,
-            lost: 0,
-            stderr: None,
-            closing: false,
-            #[cfg(test)]
-            fail_next: None,
-            #[cfg(test)]
-            fail_sync: false,
-            #[cfg(test)]
-            fail_append: None,
-            #[cfg(test)]
-            owe_at: None,
-            #[cfg(test)]
-            faults: Arc::default(),
-        })
+        Ok(Log::new(Segment::open(path)?, max_bytes))
     }
+
     #[inline]
     pub fn emit(&self, kind: &str, fields: Value) -> io::Result<()> {
         if self.muted(kind) {
@@ -1382,14 +1432,48 @@ impl Events {
     /// Announces now every drop the sinks have not announced, whether
     /// writes resumed since or not, and however recent the last
     /// announcement: before a run's last record, which announces none
-    /// after it. A suspended file is tried once more first.
+    /// after it. The file has the lines that wait for it first, or a moment
+    /// to take them.
     pub(crate) fn announce_owed_drops(&self) {
         if let Some(file) = &self.out.file {
-            suspension::try_now(file);
+            file.settle();
         }
         if !self.out.sinks.is_empty() {
             self.announce_drops_taking(Sink::take_all_owed);
         }
+    }
+
+    /// Opens the path of the journal's file again if it no longer leads to
+    /// the file in use, as once a program that rotates logs moved it: every
+    /// record emitted after this call is in the file at the path. The thread
+    /// that writes the file does it. When it cannot, the file stays in use
+    /// and has a `log_reopen_failed` record.
+    pub(crate) fn reopen_file(&self) -> io::Result<()> {
+        let Some(file) = &self.out.file else {
+            return Ok(());
+        };
+        let mut log = file.lock().map_err(|_| io::Error::other("event lock"))?;
+        if let Some(queue) = log.queue_mut() {
+            queue.reopen();
+            file.changed.notify_all();
+            return Ok(());
+        }
+        let reopened = log.reopen();
+        drop(log);
+        reopened.or_else(|error| self.emit_fields(REOPEN_FAILED, reopen_failed(&error)))
+    }
+
+    /// Waits until the file has every line emitted so far, or refuses one:
+    /// a moment at most, for a medium that does neither.
+    pub(crate) fn wait_for_the_file(&self) {
+        if let Some(file) = &self.out.file {
+            file.wait_a_moment();
+        }
+    }
+
+    /// What the run holds until it returns.
+    pub(crate) fn until_the_end(&self) -> UntilTheEnd {
+        UntilTheEnd(self.out.file.clone())
     }
 
     /// Writes a run's last record, `stopped` with `details`, once
@@ -1398,9 +1482,9 @@ impl Events {
     /// the journal lost no record, itself included. Drops a sink makes from
     /// here on are counted and not announced.
     ///
-    /// When the run went on without its file, `details.events_lost` says how
-    /// many lines the file lacks. With the file still suspended the record
-    /// goes to the other destinations.
+    /// A run that owes its file nothing goes on without it:
+    /// `details.events_lost` says how many lines the file lacks, and the
+    /// record goes to the other destinations when the file does not take it.
     pub(crate) fn emit_stopped(&self, details: serde_json::Map<String, Value>) -> io::Result<()> {
         let lost = std::cell::Cell::new(0);
         let details = std::cell::RefCell::new(details);
@@ -1414,7 +1498,11 @@ impl Events {
                 let _ = line.members(&details);
             });
         };
-        if let Err(error) = self.write_record_as("stopped", &fields, Some(&lost)) {
+        let written = match &self.out.file {
+            Some(file) if file.is_queued() => self.out.add_last(file, "stopped", &fields, &lost),
+            _ => self.write_record_as("stopped", &fields, true),
+        };
+        if let Err(error) = written {
             self.lost.store(true, Ordering::Release);
             return Err(error);
         }
@@ -1455,18 +1543,17 @@ impl Events {
     }
 
     fn write_record(&self, kind: &str, fields: &dyn Fn(&mut Line<'_>)) -> io::Result<()> {
-        self.write_record_as(kind, fields, None)
+        self.write_record_as(kind, fields, false)
     }
 
     /// [`Self::write_record`]; a record the file refused once it took its
-    /// sequence still reaches the other destinations, unless the run ends at
-    /// that refusal and the record is its `last`. The last record is given
-    /// how many lines the file lacks before `fields` writes its members.
+    /// sequence still reaches the other destinations, unless it is the run's
+    /// `last`.
     fn write_record_as(
         &self,
         kind: &str,
         fields: &dyn Fn(&mut Line<'_>),
-        last: Option<&std::cell::Cell<u64>>,
+        last: bool,
     ) -> io::Result<()> {
         let Some(file) = &self.out.file else {
             return self.write_to_sinks(kind, fields);
@@ -1477,54 +1564,28 @@ impl Events {
             log.fail_next = None;
             return Err(io::Error::other("injected event write failure"));
         }
-        let log = &mut *log;
         let mut line = std::mem::take(&mut log.line);
         // Read under the lock that orders the sequence.
         let time = self.out.time();
-        if let Some(lost) = last {
-            lost.set(log.lost);
-        }
-        let written = match log.state {
-            State::Writing => {
-                let sinks = &self.out.sinks;
-                match Self::write_locked(log, &mut line, time, kind, fields, sinks) {
-                    Err(_) if matches!(log.state, State::Suspended(_)) => {
-                        self.out.suspend(log, &mut line, time, kind, fields, last)
-                    }
-                    written => written,
-                }
-            }
-            State::Unusable => Self::write_without_file(log, &mut line, time, kind, fields)
-                .and_then(|()| Err(io::Error::other("event file unusable"))),
-            State::Suspended(_) => self
-                .out
-                .write_suspended(log, &mut line, time, kind, fields, last),
+        let written = if matches!(log.medium, Medium::Queued(_)) {
+            let all = Others::All;
+            self.out.add(&mut log, &mut line, time, kind, fields, all)
+        } else {
+            self.out
+                .write_through(&mut log, &mut line, time, kind, fields, last)
         };
-        match (&written, &log.state) {
-            // Under the lock: the sinks receive the records in sequence.
-            (Ok(()), State::Writing) => {
-                offer(&self.out.sinks, kind, &line);
-                #[cfg(test)]
-                if let Some((at, dropped)) = log.owe_at
-                    && at == kind
-                {
-                    log.owe_at = None;
-                    for sink in &self.out.sinks {
-                        sink.owe_for_test(dropped);
-                    }
-                }
-            }
-            (Err(_), State::Unusable) if last.is_none() && line.first() == Some(&b'{') => {
-                offer(&self.out.sinks, kind, &line);
-            }
-            // Offered already, or in no destination.
-            (_, State::Writing | State::Unusable | State::Suspended(_)) => {}
-        }
-        log.closing |= last.is_some();
         if line.capacity() > LINE_CAPACITY {
             line = Vec::with_capacity(MAX_TIMED_RECORD);
         }
         log.line = line;
+        // A barrier is acknowledged only after its observation is outside
+        // the broker.
+        if kind == BARRIER
+            && let Some(queue) = log.queue_mut()
+        {
+            queue.sync();
+            file.wait_for_the_file(log);
+        }
         written
     }
 
@@ -1568,138 +1629,99 @@ impl Events {
         last.offer(severity, line);
         Ok(())
     }
+}
 
-    /// A record the file does not take: it takes the next sequence and is
-    /// formatted for the other destinations. `bytes` is left empty when no
-    /// sequence number is left.
-    fn write_without_file(
+/// [`Level::Audit`]: the file, written by the thread that emits.
+impl Outputs {
+    /// Writes the record of `kind` to the file, then hands it to the other
+    /// destinations, a run's `last` one only if the file took it. Once the
+    /// file refused a record every later one fails; it still takes the next
+    /// number, for the other destinations.
+    fn write_through(
+        &self,
         log: &mut Log,
-        bytes: &mut Vec<u8>,
+        line: &mut Vec<u8>,
         time: Option<u64>,
         kind: &str,
         fields: &dyn Fn(&mut Line<'_>),
+        last: bool,
     ) -> io::Result<()> {
-        bytes.clear();
-        let seq = log.next_seq()?;
-        event_bytes(bytes, seq, time, kind, log.pid, fields);
-        log.seq = seq;
-        Ok(())
-    }
-
-    /// The file refused `through`, at `step`: a write, a sync or a change of
-    /// file failed. It may hold every number up to that one. From here on it
-    /// is written no more, or no more until it takes lines again
-    /// ([`State`]).
-    fn latch(log: &mut Log, through: u64, step: &'static str, error: io::Error) -> io::Error {
-        log.seq = log.seq.max(through);
-        log.state = match log.file.take_if(|_| log.goes_on) {
-            Some(file) => {
-                let repair = Repair {
-                    file,
-                    path: log.path.clone(),
-                    previous: log.previous.clone(),
-                    bytes: log.bytes,
-                    max_bytes: log.max_bytes,
-                    kept: true,
-                    #[cfg(test)]
-                    faults: log.faults.clone(),
-                };
-                State::Suspended(Box::new(Suspension::new(repair, through, step, &error)))
-            }
-            None => State::Unusable,
+        line.clear();
+        let written = if log.segment().is_ok() {
+            self.write_locked(log, line, time, kind, fields)
+        } else {
+            let seq = log.next_seq()?;
+            event_bytes(line, seq, time, kind, log.pid, fields);
+            log.seq = seq;
+            Err(io::Error::other("event file unusable"))
         };
-        error
-    }
-
-    /// Syncs the file's data (tests: fails once on request).
-    fn sync(log: &mut Log) -> io::Result<()> {
-        #[cfg(test)]
-        if std::mem::take(&mut log.fail_sync) {
-            return Err(io::Error::other("injected event sync failure"));
+        // Under the lock: the sinks receive the records in sequence. The
+        // line is empty when the record found no number, or no segment.
+        if !line.is_empty() && (written.is_ok() || !last) {
+            offer(&self.sinks, kind, line);
         }
         #[cfg(test)]
-        suspension::faults::injected(&log.faults, suspension::faults::Call::Sync)?;
-        log.open()?.sync_data()
-    }
-
-    /// Writes `bytes` at the end of the file.
-    fn append(log: &mut Log, bytes: &[u8]) -> io::Result<()> {
-        #[cfg(test)]
+        if written.is_ok()
+            && let Some((at, dropped)) = log.owe_at
+            && at == kind
         {
-            let faults = log.faults.clone();
-            suspension::faults::append(&faults, log.open()?, bytes)
+            log.owe_at = None;
+            for sink in &self.sinks {
+                sink.owe_for_test(dropped);
+            }
         }
-        #[cfg(not(test))]
-        log.open()?.write_all(bytes)
+        written
     }
 
-    /// Opens the next segment and writes `marker` into it, synced.
-    fn rotate(log: &mut Log, marker: &[u8]) -> io::Result<()> {
-        #[cfg(test)]
-        suspension::faults::injected(&log.faults, suspension::faults::Call::Rename)?;
-        std::fs::rename(&log.path, &log.previous)?;
-        #[cfg(test)]
-        suspension::faults::injected(&log.faults, suspension::faults::Call::Create)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&log.path)?;
-        file.try_lock().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "event file is locked by another process",
-            )
-        })?;
-        log.file = Some(file);
-        log.bytes = 0;
-        Self::append(log, marker)?;
-        Self::sync(log)
+    /// The file refused `through`: a write, a sync or a change of file
+    /// failed. It may hold every number up to that one, and is written no
+    /// more.
+    fn latch(log: &mut Log, through: u64, error: io::Error) -> io::Error {
+        log.seq = log.seq.max(through);
+        if let Medium::Direct { usable, .. } = &mut log.medium {
+            *usable = false;
+        }
+        error
     }
 
     /// Writes the record at the next sequence and at `time`, under the
     /// file's lock. A rotation's marker takes the same time as the record
-    /// that caused it, and goes to `sinks` once it is in the new file, so
+    /// that caused it, and goes to the sinks once it is in the new file, so
     /// that every destination receives the sequence without a gap.
     fn write_locked(
+        &self,
         log: &mut Log,
         bytes: &mut Vec<u8>,
         time: Option<u64>,
         kind: &str,
         fields: &dyn Fn(&mut Line<'_>),
-        sinks: &[Sink],
     ) -> io::Result<()> {
         let mut seq = log.next_seq()?;
         event_bytes(bytes, seq, time, kind, log.pid, fields);
-        if log
-            .bytes
-            .checked_add(bytes.len())
-            .is_none_or(|total| total > log.max_bytes)
-        {
+        if log.segment_is_full(bytes.len()) {
             // Reserve both sequence values before changing files. A rotation
             // marker is a real observation with its own continuous sequence.
             let next = seq
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("event counter"))?;
-            let (first_seq, last_seq) = (log.first_seq, log.seq);
-            event_bytes(bytes, seq, time, "log_rotated", log.pid, &|line| {
-                rotation_marker(line, first_seq - 1, last_seq, first_seq);
-            });
+            log.rotation_marker(bytes, time, seq);
             // From the rename on, a failure leaves the files in a state no
             // longer known.
-            if let Err(error) = Self::rotate(log, bytes) {
+            let segment = log.segment()?;
+            let rotated = segment
+                .rotate()
+                .and_then(|()| segment.append(bytes))
+                .and_then(|()| segment.sync());
+            if let Err(error) = rotated {
                 bytes.clear();
-                return Err(Self::latch(log, seq, "rotation", error));
+                return Err(Self::latch(log, seq, error));
             }
             // Before the buffer takes the record itself.
-            offer(sinks, "log_rotated", bytes);
-            log.seq = seq;
-            log.first_seq = seq;
-            log.bytes = bytes.len();
+            offer(&self.sinks, "log_rotated", bytes);
+            log.begin_segment(seq, bytes.len());
             seq = next;
             event_bytes(bytes, seq, time, kind, log.pid, fields);
         }
-        // A barrier is acknowledged only after its observation is outside the broker.
         #[cfg(test)]
         let refused = (log.fail_append == Some(kind)).then(|| {
             log.fail_append = None;
@@ -1707,18 +1729,21 @@ impl Events {
         });
         #[cfg(not(test))]
         let refused: Option<io::Error> = None;
+        let segment = log.segment()?;
         let appended = refused
-            .map_or_else(|| Self::append(log, bytes), Err)
+            .map_or_else(|| segment.append(bytes), Err)
             .and_then(|()| {
-                if kind == "barrier_hit" {
-                    Self::sync(log)
+                // A barrier is acknowledged only after its observation is
+                // outside the broker.
+                if kind == BARRIER {
+                    segment.sync()
                 } else {
                     Ok(())
                 }
             });
         if let Err(error) = appended {
             // The other destinations still receive the record.
-            return Err(Self::latch(log, seq, "append", error));
+            return Err(Self::latch(log, seq, error));
         }
         log.seq = seq;
         log.bytes = log
@@ -1727,16 +1752,6 @@ impl Events {
             .ok_or_else(|| io::Error::other("event budget"))?;
         Ok(())
     }
-}
-/// The members of a segment's first record: the first number the previous
-/// segment holds (`retained`) and its last (`last`), those before it being
-/// `discarded`.
-fn rotation_marker(line: &mut Line<'_>, discarded: u64, last: u64, retained: u64) {
-    line.object("details", |details| {
-        details.u64_text("discarded_through", discarded);
-        details.u64_text("previous_last_seq", last);
-        details.u64_text("retained_from", retained);
-    });
 }
 
 /// The members of the `counters` records that carry `counts`: one, or more
@@ -1765,6 +1780,25 @@ fn summaries(
         }
         (!counted.is_empty()).then(|| object("details", object("counts", counted)))
     })
+}
+
+/// The members of the record of a file whose path could not be opened again.
+fn reopen_failed(error: &io::Error) -> impl Fn(&mut Line<'_>) + use<> {
+    let cause = cause_of(error);
+    move |line| {
+        line.object("details", |details| {
+            details.str("cause", &cause);
+            details.str("sink", "file");
+        });
+    }
+}
+
+/// The name of a refusal of the system, or of its kind.
+fn cause_of(error: &io::Error) -> String {
+    error.raw_os_error().map_or_else(
+        || format!("{:?}", error.kind()),
+        |code| format!("{:?}", nix::errno::Errno::from_raw(code)),
+    )
 }
 
 /// Hands a copy of a record to every sink.
@@ -2115,7 +2149,7 @@ mod tests {
             }
         }
         events.flush_tallies().unwrap();
-        let rows = read(&path);
+        let rows = rows(&events.filed_for_test(&path));
         assert!(rows.len() > 1, "{} record", rows.len());
         let mut counts = BTreeMap::new();
         for row in &rows {
@@ -2137,6 +2171,7 @@ mod tests {
         let directory = Directory::new();
         let path = directory.0.join("events.jsonl");
         let events = Events::open_at(&path, Level::Ops).unwrap();
+        let filed = || rows(&events.filed_for_test(&path));
         assert!(events.records("ready"));
         assert!(!events.records("frame_queued"));
         events.emit("ready", json!({})).unwrap();
@@ -2150,14 +2185,14 @@ mod tests {
         events.emit("connection_closed", json!({})).unwrap();
         // Nothing per message was written, and nothing was lost either.
         assert_eq!(
-            read(&path)
+            filed()
                 .iter()
                 .map(|row| row["kind"].as_str().unwrap().to_owned())
                 .collect::<Vec<_>>(),
             ["ready", "connection_closed"]
         );
         events.flush_tallies().unwrap();
-        let rows = read(&path);
+        let rows = filed();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2]["kind"], "counters");
         assert_eq!(rows[2]["details"]["counts"]["frame_queued"], "3");
@@ -2168,7 +2203,7 @@ mod tests {
         );
         // An interval without a suppressed record writes nothing.
         events.flush_tallies().unwrap();
-        assert_eq!(read(&path).len(), 3);
+        assert_eq!(filed().len(), 3);
     }
 
     /// A CONNECT answered Server busy is written at the operations level,
@@ -2192,7 +2227,7 @@ mod tests {
                 json!({"connection":"7","details":{"code":"server_busy"}}),
             )
             .unwrap();
-        let rows = read(&path);
+        let rows = rows(&events.filed_for_test(&path));
         assert_eq!(
             rows.iter()
                 .map(|row| row["kind"].as_str().unwrap().to_owned())
@@ -2243,7 +2278,7 @@ mod tests {
         emit(failing, CommandKind::Admission, 1_000);
         emit(failing, CommandKind::Admission, 1_001);
         events.flush_tallies().unwrap();
-        let rows = read(&path);
+        let rows = rows(&events.filed_for_test(&path));
         let written: Vec<(&str, &str, &str)> = rows
             .iter()
             .filter(|row| row["kind"] == "store_result_undecided")
@@ -2542,8 +2577,9 @@ mod tests {
         }
         clock.store(KNOWN + 86_400_000_000, Ordering::Relaxed);
         events.emit("stopped", json!({})).unwrap();
+        let current = rows(&events.filed_for_test(&path));
         let mut rows = read(&previous);
-        rows.extend(read(&path));
+        rows.extend(current);
         let kinds: Vec<&str> = rows
             .iter()
             .map(|row| row["kind"].as_str().unwrap())
@@ -2941,28 +2977,7 @@ mod loom_tests {
     /// A journal at `Level::Ops` whose records go nowhere, with the
     /// coordinator's signal and the planted omission, if any.
     fn journal(wake: &Wake, planted: u8) -> Events {
-        let file = OpenOptions::new().write(true).open("/dev/null").unwrap();
-        let log = Log {
-            file: Some(file),
-            path: PathBuf::from("/dev/null"),
-            previous: PathBuf::from("/dev/null"),
-            seq: 0,
-            bytes: 0,
-            max_bytes: MAX_LOG,
-            first_seq: 1,
-            pid: std::process::id(),
-            line: Vec::new(),
-            state: State::Writing,
-            goes_on: true,
-            lost: 0,
-            stderr: None,
-            closing: false,
-            fail_next: None,
-            fail_sync: false,
-            fail_append: None,
-            owe_at: None,
-            faults: Arc::default(),
-        };
+        let log = Log::new(Segment::nowhere(), MAX_LOG);
         let events = Events::from_outputs(Some(log), Vec::new(), Level::Ops, Clock::Off);
         events.tallies.planted.store(planted, Ordering::Relaxed);
         events.notify(wake);
