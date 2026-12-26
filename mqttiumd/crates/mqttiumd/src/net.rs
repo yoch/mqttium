@@ -14015,6 +14015,7 @@ mod tests {
                     write: TEST_WRITE_TIMEOUT,
                     ..TransportLimits::DEFAULT
                 },
+                Plain,
             )
             .unwrap();
             connection.core.trace_run.store(run, Ordering::Relaxed);
